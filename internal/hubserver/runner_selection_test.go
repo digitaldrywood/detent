@@ -1194,18 +1194,22 @@ func TestRankedShortlistResumesPastNinetySixRejectedForeignItems(t *testing.T) {
 	}
 	lowerIssue := lower.create(t, "lower ready work")
 	claim := tracker.NativeClaim{PolicyID: hubTestPolicy().ID, MachineID: r.binding.MachineID, SessionID: "lower-attempt-1", TTLSeconds: 90, ProtocolMajor: 2, Capabilities: []string{"native_issues", "scoped_collaboration"}}
-	claim.SessionID = "lower-attempt-1"
-	requireNativeStatus(t, performHubAPIRequest(t, higher.service, http.MethodPost, lower.base+"/claims", r.redemption.Credential, claim), http.StatusConflict)
+	preview := func(want int) {
+		t.Helper()
+		resp := performHubAPIRequest(t, higher.service, http.MethodPost, lower.base+"/claims/preview", r.redemption.Credential, tracker.NativeCapacityPreview{NativeClaim: claim, CheckCapacity: true})
+		requireNativeStatus(t, resp, http.StatusOK)
+		var page tracker.NativeCapacityPage
+		decodeHubResponse(t, resp, &page)
+		if len(page.Items) != want || want == 1 && page.Items[0].WorkItemID != lowerIssue.WorkItemID {
+			t.Fatalf("preview returned %d items, want %d matching local work", len(page.Items), want)
+		}
+	}
+	preview(1)
 	now = now.Add(6 * time.Second)
 	claim.SessionID = "lower-attempt-2"
 	requireNativeStatus(t, performHubAPIRequest(t, higher.service, http.MethodPost, lower.base+"/claims", r.redemption.Credential, claim), http.StatusConflict)
-	previewResp := performHubAPIRequest(t, higher.service, http.MethodPost, lower.base+"/claims/preview", r.redemption.Credential, tracker.NativeCapacityPreview{NativeClaim: claim, CheckCapacity: true})
-	requireNativeStatus(t, previewResp, http.StatusOK)
-	var previewPage tracker.NativeCapacityPage
-	decodeHubResponse(t, previewResp, &previewPage)
-	if len(previewPage.Items) != 0 {
-		t.Fatalf("contested project preview returned %d items while higher project had ready work", len(previewPage.Items))
-	}
+	preview(1)
+	preview(0)
 	requireNativeStatus(t, performHubAPIRequest(t, higher.service, http.MethodPost, lower.base+"/machines/"+string(r.binding.MachineID)+"/heartbeat", r.redemption.Credential, map[string]any{
 		"display_name": "Runner", "capacity": 4, "version": "test", "backend_isolation": r.redemption.BackendIsolation,
 		"admission": map[string]any{
@@ -1233,8 +1237,7 @@ func TestRankedShortlistResumesPastNinetySixRejectedForeignItems(t *testing.T) {
 		t.Fatalf("runner %s missing from runtime admission: %+v", r.binding.RunnerID, runtimeEvidence.Admission)
 	}
 	setSelectionFixtureState(t, higher, ready97.WorkItemID, "Done")
-	claim.SessionID = "lower-attempt-3-build-continuation"
-	requireNativeStatus(t, performHubAPIRequest(t, higher.service, http.MethodPost, lower.base+"/claims", r.redemption.Credential, claim), http.StatusConflict)
+	preview(1)
 	thirdIssue := third.create(t, "newly added eligible work in previously empty higher project")
 	if _, err := admin.ExecContext(t.Context(), "UPDATE issues SET native_created_at = $1 WHERE native_id = $2", now.Add(-time.Minute), thirdIssue.WorkItemID); err != nil {
 		t.Fatal(err)
@@ -1245,11 +1248,15 @@ func TestRankedShortlistResumesPastNinetySixRejectedForeignItems(t *testing.T) {
 	claim.SessionID = "lower-attempt-3b-third-project-invalidates"
 	requireNativeStatus(t, performHubAPIRequest(t, higher.service, http.MethodPost, lower.base+"/claims", r.redemption.Credential, claim), http.StatusConflict)
 	setSelectionFixtureState(t, third, thirdIssue.WorkItemID, "Done")
-	claim.SessionID = "lower-attempt-3c-rebuild-continuation"
-	requireNativeStatus(t, performHubAPIRequest(t, higher.service, http.MethodPost, lower.base+"/claims", r.redemption.Credential, claim), http.StatusConflict)
+	preview(1)
 	updateSelectionFixtureBody(t, higher, firstRejected, "now eligible after edit")
 	claim.SessionID = "lower-attempt-4-invalidated"
 	requireNativeStatus(t, performHubAPIRequest(t, higher.service, http.MethodPost, lower.base+"/claims", r.redemption.Credential, claim), http.StatusConflict)
+	setSelectionFixtureState(t, higher, firstRejected.WorkItemID, "Done")
+	extra := higher.create(t, "last rejected item")
+	updateSelectionFixtureBody(t, higher, extra, extra.Body+"\n<!-- detent:no-dispatch -->")
+	claim.SessionID = "local-after-rejections"
+	requireNativeStatus(t, performHubAPIRequest(t, higher.service, http.MethodPost, lower.base+"/claims", r.redemption.Credential, claim), http.StatusOK)
 }
 
 func TestRankedShortlistEqualRankABCWithLateBudgetRefusal(t *testing.T) {
