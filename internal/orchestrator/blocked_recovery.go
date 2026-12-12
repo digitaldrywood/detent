@@ -306,7 +306,7 @@ func (o *Orchestrator) currentBlockedOperatorStop(ctx context.Context, state *St
 	}
 	switch strings.TrimSpace(entry.Event.Reason) {
 	case string(store.WorkAttemptTerminalOperatorStopped):
-		return strings.TrimSpace(entry.Metadata.HumanAction) != ""
+		return strings.TrimSpace(entry.Metadata.HumanAction) != "" || entry.Metadata.BlockedRecovery != nil && entry.Metadata.BlockedRecovery.Owner == blockedRecoveryOwnerOperator
 	case "operator_move":
 		return entry.Metadata.Provenance.Basis == provenance.BasisAuthenticatedHuman
 	}

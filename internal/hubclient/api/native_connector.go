@@ -210,9 +210,9 @@ func (c *NativeConnector) issueWithLanding(ctx context.Context, native tracker.N
 		}
 		if lane, ok := tracker.CurrentNativeBlockerLane(native, history); ok {
 			switch {
-			case lane.Data.Operation == "operator_stop":
+			case lane.Data.Operation == "operator_stop" || lane.Actor.Kind == "human":
 				issue.Metadata["hub_operator_stop"] = "true"
-				issue.BlockerReason = lane.Data.Operation
+				issue.BlockerReason = "operator_stop"
 			case lane.Actor.Kind == "runner":
 				signal, reported := workpad.SignalFromComment(lane.Data.ReasonDetail, "", string(native.ProjectID))
 				if reported && signal != nil && signal.Invalid == nil && signal.Status == workpad.StatusBlocked && signal.HumanAction != "" {

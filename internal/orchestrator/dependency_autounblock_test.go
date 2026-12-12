@@ -231,8 +231,8 @@ func TestTickRecoversCurrentWorkpadDependencyBlockers(t *testing.T) {
 			recordDependencyLaneEntry(t, metrics, waiting, "In Progress", "dispatch", tt.previousLaneStarted)
 			var metadata workflowLaneMetadata
 			if tt.stickyReason == string(store.WorkAttemptTerminalOperatorStopped) {
-				metadata.HumanAction = "Resume after the operator stop"
-				metadata.ReasonDetail = workpad.BlockedDetail("", metadata.HumanAction)
+				metadata = orch.newBlockedRecoveryMetadata(t.Context(), waiting, RunModeImplement, tt.stickyReason, blockedStatusState, DiffStats{})
+				metadata.BlockedRecovery.Owner = blockedRecoveryOwnerOperator
 			}
 			recordDependencyLaneEntry(t, metrics, waiting, blockedStatusState, tt.stickyReason, parkedAt, metadata)
 			state := newState(orch.cfg)
