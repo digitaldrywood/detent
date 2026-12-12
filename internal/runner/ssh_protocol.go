@@ -101,7 +101,7 @@ func (p *SSHPeer) Call(ctx context.Context, method string, result any, args ...a
 	p.mu.Unlock()
 	defer func() { p.mu.Lock(); delete(p.pending, message.ID); p.mu.Unlock() }()
 	switch method {
-	case "execution.Validate", "execution.Checkpoint", "source.diff", "source.change":
+	case "execution.Validate", "execution.Checkpoint", "execution.ObserveRuntime", "source.diff", "source.change":
 		message.Deadline, _ = ctx.Deadline()
 	}
 	if err := p.send(ctx, message); err != nil {

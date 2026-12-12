@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -209,6 +210,17 @@ type finalizingTestExecution struct {
 	onPublication    func()
 	validation       *gate.CommandResult
 	disposition      *tracker.NativeDisposition
+	heartbeatMu      sync.Mutex
+	heartbeats       []tracker.NativeRuntimeObservation
+}
+
+func (e *finalizingTestExecution) ObserveRuntime(ctx context.Context, observation tracker.NativeRuntimeObservation) error {
+	if !observation.HeartbeatAt.IsZero() {
+		e.heartbeatMu.Lock()
+		e.heartbeats = append(e.heartbeats, observation)
+		e.heartbeatMu.Unlock()
+	}
+	return e.testExecution.ObserveRuntime(ctx, observation)
 }
 
 func (e *finalizingTestExecution) ProviderCompleted(at time.Time) {
@@ -998,6 +1010,44 @@ func TestCompletedNativeTurnFinalization(t *testing.T) {
 				}
 				if test.validationDelay > 0 && !failed && (execution.validation == nil || execution.validation.HeadSHA != "completed-head" || execution.validation.ExitCode != 0) {
 					t.Fatalf("successful finalized-head validation was not published: %+v", execution.validation)
+				}
+				if !failed && !publicationFailed && test.validatorDelay >= 2*finalizationHeartbeatInterval {
+					execution.heartbeatMu.Lock()
+					var validationBeats int
+					for _, obs := range execution.heartbeats {
+						if obs.Phase == "validation" {
+							validationBeats++
+						}
+					}
+					execution.heartbeatMu.Unlock()
+					if validationBeats < int(test.validatorDelay/finalizationHeartbeatInterval) {
+						t.Fatalf("long validator emitted %d validation heartbeats during %s, want at least %d", validationBeats, test.validatorDelay, int(test.validatorDelay/finalizationHeartbeatInterval))
+					}
+				}
+				if !failed && !publicationFailed && test.validationDelay >= 2*finalizationHeartbeatInterval {
+					execution.heartbeatMu.Lock()
+					var implBeats int
+					for _, obs := range execution.heartbeats {
+						if obs.Phase == "implementation" {
+							implBeats++
+						}
+					}
+					execution.heartbeatMu.Unlock()
+					if implBeats < int(test.validationDelay/finalizationHeartbeatInterval) {
+						t.Fatalf("long source validation emitted %d implementation heartbeats during %s, want at least %d", implBeats, test.validationDelay, int(test.validationDelay/finalizationHeartbeatInterval))
+					}
+				}
+				if test.validationTimeout {
+					execution.heartbeatMu.Lock()
+					beatsAfterCancel := len(execution.heartbeats)
+					execution.heartbeatMu.Unlock()
+					time.Sleep(2 * finalizationHeartbeatInterval)
+					execution.heartbeatMu.Lock()
+					laterBeats := len(execution.heartbeats)
+					execution.heartbeatMu.Unlock()
+					if laterBeats != beatsAfterCancel {
+						t.Fatalf("cancelled validation kept emitting heartbeats: before=%d after=%d", beatsAfterCancel, laterBeats)
+					}
 				}
 
 			})

@@ -708,6 +708,8 @@ type ValidatorRequest struct {
 type SecurityAuditRequest struct {
 	landing         bool
 	usageExecution  Execution
+	workAttemptID   int64
+	generation      uint64
 	complete        func(context.Context, SecurityAuditExecution) error
 	evidence        ValidationEvidenceExecution
 	OnUsageUpdate   UsageUpdateHandler
