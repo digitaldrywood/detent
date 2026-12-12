@@ -180,7 +180,7 @@ func (s *Scheduler) heartbeatNativeMachine(ctx context.Context, source *NativeCo
 	owner := s.updateOwner
 	runtimeHeartbeatOnly := s.updateOnHeartbeat
 	s.mu.Unlock()
-	if ownerView == nil && !last.IsZero() && now.Before(last.Add(s.heartbeatInterval)) {
+	if ownerView == nil && retryErr == nil && !last.IsZero() && now.Before(last.Add(s.heartbeatInterval)) {
 		heartbeat.Unlock()
 		locked = false
 		if runtimeHeartbeat && runtimeHeartbeatOnly && owner != nil {
