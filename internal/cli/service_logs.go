@@ -27,22 +27,22 @@ const (
 )
 
 type serviceLog struct {
-	path                         string
-	stream                       *os.File
-	pruneRoot                    *os.Root
-	pruneDir                     *os.File
-	rotateProbeIndex             int
-	rotateGapIndex               int
-	rotateEvictGap               bool
-	rotateProbedSlots            []os.FileInfo
-	onBackupProbe                func(name string)
-	onPublishAfterMove           func(name string) error
-	onPublishAfterTruncate       func(snapshotName string) error
-	onTrimBeforeRename           func(name string) error
-	onTrimAfterRename            func(name string) error
-	onCompactAfterTruncate       func(snapshotName string) error
-	onCompactAfterPublish        func(snapshotName string) error
-	onCompactAfterSecondTruncate func(snapshotName string) error
+	path                   string
+	stream                 *os.File
+	pruneRoot              *os.Root
+	pruneDir               *os.File
+	rotateProbeIndex       int
+	rotateGapIndex         int
+	rotateEvictGap         bool
+	rotateProbedSlots      []os.FileInfo
+	onBackupProbe          func(name string)
+	onPublishAfterMove     func(name string) error
+	onPublishAfterTruncate func(snapshotName string) error
+	onTrimBeforeRename     func(name string) error
+	onTrimAfterRename      func(name string) error
+	onCompactAfterTruncate func(snapshotName string) error
+	onCompactAfterPublish  func(snapshotName string) error
+	onCompactAfterRestore  func(snapshotName string) error
 }
 
 type excessBackupCandidate struct {
@@ -792,6 +792,21 @@ func (log *serviceLog) compactActiveInRoot(
 	maxSizeBytes int64,
 	copySnapshot func(io.Writer, io.Reader) (int64, error),
 ) (owned bool, retErr error) {
+	return log.compactActiveInRootWithHooks(dir, dirInfo, dirRoot, base, installID, streamID, streamInfo, maxSizeBytes, copySnapshot, true)
+}
+
+func (log *serviceLog) compactActiveInRootWithHooks(
+	dir string,
+	dirInfo os.FileInfo,
+	dirRoot *os.Root,
+	base string,
+	installID string,
+	streamID string,
+	streamInfo os.FileInfo,
+	maxSizeBytes int64,
+	copySnapshot func(io.Writer, io.Reader) (int64, error),
+	runHooks bool,
+) (owned bool, retErr error) {
 	log.resetRotateState()
 	if maxSizeBytes <= 0 {
 		return true, nil
@@ -842,12 +857,12 @@ func (log *serviceLog) compactActiveInRoot(
 		return owned, err
 	}
 	truncated = true
-	if log.onCompactAfterTruncate != nil {
+	if runHooks && log.onCompactAfterTruncate != nil {
 		if err := log.onCompactAfterTruncate(backupName); err != nil {
 			return true, err
 		}
 	}
-	return log.finishCompactInRoot(dir, dirInfo, dirRoot, base, installID, streamID, streamInfo, maxSizeBytes, backupName, backupInfo, 0, 0, "")
+	return log.finishCompactInRootWithHooks(dir, dirInfo, dirRoot, base, installID, streamID, streamInfo, maxSizeBytes, backupName, backupInfo, 0, 0, "", runHooks)
 }
 
 func (log *serviceLog) finishCompactInRoot(
@@ -864,6 +879,25 @@ func (log *serviceLog) finishCompactInRoot(
 	consumedEnd int64,
 	consumedLen int64,
 	consumedSHA256 string,
+) (bool, error) {
+	return log.finishCompactInRootWithHooks(dir, dirInfo, dirRoot, base, installID, streamID, streamInfo, maxSizeBytes, snapName, snapInfo, consumedEnd, consumedLen, consumedSHA256, true)
+}
+
+func (log *serviceLog) finishCompactInRootWithHooks(
+	dir string,
+	dirInfo os.FileInfo,
+	dirRoot *os.Root,
+	base string,
+	installID string,
+	streamID string,
+	streamInfo os.FileInfo,
+	maxSizeBytes int64,
+	snapName string,
+	snapInfo os.FileInfo,
+	consumedEnd int64,
+	consumedLen int64,
+	consumedSHA256 string,
+	runHooks bool,
 ) (bool, error) {
 	cleanupCompact := func(name string, info os.FileInfo) error {
 		markerErr := removeServiceLogCompactMarkerInRoot(dir, dirInfo, dirRoot, base, installID, streamID, streamInfo)
@@ -897,9 +931,11 @@ func (log *serviceLog) finishCompactInRoot(
 			return true, cleanupCompact(snapName, snapInfo)
 		}
 	}
-	hasConsumed := consumedEnd > 0 && consumedLen > 0 && consumedSHA256 != ""
+	if curInfo.Size() > maxSizeBytes {
+		return true, cleanupCompact(snapName, snapInfo)
+	}
 	startOffset := int64(0)
-	if hasConsumed {
+	if consumedEnd > 0 && consumedLen > 0 && consumedSHA256 != "" {
 		matches, stillOwned, err := log.activeMatchesPublishedTailInRoot(dir, dirInfo, dirRoot, base, streamInfo, consumedEnd, consumedLen, consumedSHA256)
 		if err != nil || !stillOwned {
 			return stillOwned, err
@@ -907,20 +943,6 @@ func (log *serviceLog) finishCompactInRoot(
 		if matches {
 			startOffset = consumedEnd
 		}
-	}
-	clearConsumed := func() (bool, error) {
-		if !hasConsumed {
-			return true, nil
-		}
-		recorded, err := writeServiceLogCompactMarkerInRoot(dir, dirInfo, dirRoot, base, installID, streamID, streamInfo, snapName, snapInfo, 0, 0, "")
-		if err != nil {
-			return true, err
-		}
-		if !recorded {
-			return false, log.close()
-		}
-		hasConsumed = false
-		return true, nil
 	}
 	publishUnconsumed := func(offset int64) (int64, bool, bool, error) {
 		unconsumed, activeEnd, windowLen, windowSHA256, owned, err := log.readAppendedTailWithDigestInRoot(dir, dirInfo, dirRoot, base, streamInfo, offset, maxSizeBytes)
@@ -941,7 +963,6 @@ func (log *serviceLog) finishCompactInRoot(
 		if !recorded {
 			return offset, false, false, errors.Join(removeOwnedSnapshotInRoot(dir, dirInfo, dirRoot, combinedName, combinedInfo), log.close())
 		}
-		hasConsumed = true
 		oldName, oldInfo := snapName, snapInfo
 		snapName, snapInfo = combinedName, combinedInfo
 		if err := removeOwnedSnapshotInRoot(dir, dirInfo, dirRoot, oldName, oldInfo); err != nil {
@@ -954,29 +975,47 @@ func (log *serviceLog) finishCompactInRoot(
 		return stillOwned, err
 	}
 	if published {
-		if log.onCompactAfterPublish != nil {
+		if runHooks && log.onCompactAfterPublish != nil {
 			if err := log.onCompactAfterPublish(snapName); err != nil {
 				return true, err
 			}
 		}
-		if _, _, stillOwned, err = publishUnconsumed(nextOffset); err != nil || !stillOwned {
+		if nextOffset, _, stillOwned, err = publishUnconsumed(nextOffset); err != nil || !stillOwned {
 			return stillOwned, err
-		}
-	}
-	stillOwned, err = log.truncateActiveInRoot(dir, dirInfo, dirRoot, base, installID, streamID, streamInfo)
-	if err != nil || !stillOwned {
-		return stillOwned, err
-	}
-	if stillOwned, err = clearConsumed(); err != nil || !stillOwned {
-		return stillOwned, err
-	}
-	if log.onCompactAfterSecondTruncate != nil {
-		if err := log.onCompactAfterSecondTruncate(snapName); err != nil {
-			return true, err
 		}
 	}
 	const maxCompactRestoreAttempts = 4
 	for attempt := range maxCompactRestoreAttempts {
+		snapLen := min(snapInfo.Size(), maxSizeBytes)
+		snapSkip := snapInfo.Size() - snapLen
+		stillOwned, oversized, err := log.overwriteCompactSnapshotInRoot(dir, dirInfo, dirRoot, base, streamInfo, snapName, snapInfo, snapSkip, snapLen)
+		if err != nil || !stillOwned {
+			return stillOwned, err
+		}
+		if !oversized {
+			if runHooks && attempt == 0 && log.onCompactAfterRestore != nil {
+				if err := log.onCompactAfterRestore(snapName); err != nil {
+					return true, err
+				}
+			}
+			if err := cleanupCompact(snapName, snapInfo); err != nil {
+				return true, err
+			}
+			curInfo, err = log.stream.Stat()
+			if err != nil {
+				return true, err
+			}
+			if !service.SingleLinkFile(log.stream, curInfo) || !os.SameFile(curInfo, streamInfo) || !sameOwnedRegularFileInRoot(dir, dirInfo, dirRoot, base, streamInfo) {
+				return false, log.close()
+			}
+			if curInfo.Size() <= maxSizeBytes || !runHooks {
+				return true, nil
+			}
+			return log.compactActiveInRootWithHooks(dir, dirInfo, dirRoot, base, installID, streamID, streamInfo, maxSizeBytes, io.Copy, false)
+		}
+		if attempt+1 == maxCompactRestoreAttempts {
+			return true, nil
+		}
 		curInfo, err = log.stream.Stat()
 		if err != nil {
 			return true, err
@@ -984,32 +1023,96 @@ func (log *serviceLog) finishCompactInRoot(
 		if !service.SingleLinkFile(log.stream, curInfo) || !os.SameFile(curInfo, streamInfo) || !sameOwnedRegularFileInRoot(dir, dirInfo, dirRoot, base, streamInfo) {
 			return false, log.close()
 		}
-		if curInfo.Size() == 0 {
-			snapLen := min(snapInfo.Size(), maxSizeBytes)
-			snapSkip := snapInfo.Size() - snapLen
-			if snapLen > 0 {
-				stillOwned, err = log.restoreCompactSnapshotInRoot(dir, dirInfo, dirRoot, base, snapName, snapInfo, snapSkip, snapLen)
-				if err != nil || !stillOwned {
-					return stillOwned, err
-				}
+		if curInfo.Size() > maxSizeBytes {
+			if err := cleanupCompact(snapName, snapInfo); err != nil {
+				return true, err
 			}
-			return true, cleanupCompact(snapName, snapInfo)
+			if !runHooks {
+				return true, nil
+			}
+			return log.compactActiveInRootWithHooks(dir, dirInfo, dirRoot, base, installID, streamID, streamInfo, maxSizeBytes, io.Copy, false)
 		}
-		if attempt+1 == maxCompactRestoreAttempts {
-			return true, nil
-		}
-		if _, _, stillOwned, err = publishUnconsumed(0); err != nil || !stillOwned {
-			return stillOwned, err
-		}
-		stillOwned, err = log.truncateActiveInRoot(dir, dirInfo, dirRoot, base, installID, streamID, streamInfo)
+		nextOffset, _, stillOwned, err = publishUnconsumed(nextOffset)
 		if err != nil || !stillOwned {
-			return stillOwned, err
-		}
-		if stillOwned, err = clearConsumed(); err != nil || !stillOwned {
 			return stillOwned, err
 		}
 	}
 	return true, nil
+}
+
+func (log *serviceLog) overwriteCompactSnapshotInRoot(
+	dir string,
+	dirInfo os.FileInfo,
+	dirRoot *os.Root,
+	base string,
+	streamInfo os.FileInfo,
+	snapshotName string,
+	snapInfo os.FileInfo,
+	skip int64,
+	length int64,
+) (owned bool, oversized bool, retErr error) {
+	if length <= 0 {
+		return true, false, nil
+	}
+	if !sameOwnedRegularFileInRoot(dir, dirInfo, dirRoot, base, streamInfo) ||
+		!sameOwnedRegularFileInRoot(dir, dirInfo, dirRoot, snapshotName, snapInfo) {
+		return false, false, log.close()
+	}
+	opened, err := dirRoot.Open(snapshotName)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, false, log.close()
+		}
+		return true, false, err
+	}
+	defer func() {
+		retErr = errors.Join(retErr, opened.Close())
+	}()
+	openedInfo, err := opened.Stat()
+	if err != nil {
+		return true, false, err
+	}
+	if !service.SingleLinkFile(opened, openedInfo) || !os.SameFile(openedInfo, snapInfo) || !sameOwnedRegularFileInRoot(dir, dirInfo, dirRoot, snapshotName, snapInfo) {
+		return false, false, log.close()
+	}
+	dst, err := dirRoot.OpenFile(base, os.O_WRONLY, 0)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, false, log.close()
+		}
+		return true, false, err
+	}
+	defer func() {
+		retErr = errors.Join(retErr, dst.Close())
+	}()
+	dstInfo, err := dst.Stat()
+	if err != nil {
+		return true, false, err
+	}
+	if !service.SingleLinkFile(dst, dstInfo) || !os.SameFile(dstInfo, streamInfo) || !sameOwnedRegularFileInRoot(dir, dirInfo, dirRoot, base, streamInfo) {
+		return false, false, log.close()
+	}
+	if dstInfo.Size() > length {
+		return true, true, nil
+	}
+	const chunkSize = 64 * 1024
+	buf := make([]byte, min(int64(chunkSize), length))
+	reader := io.NewSectionReader(opened, skip, length)
+	var offset int64
+	for offset < length {
+		n := min(int64(len(buf)), length-offset)
+		if _, err := io.ReadFull(reader, buf[:n]); err != nil {
+			return true, false, fmt.Errorf("read service log compact snapshot: %w", err)
+		}
+		if _, err := dst.WriteAt(buf[:n], offset); err != nil {
+			return true, false, fmt.Errorf("restore service log tail: %w", err)
+		}
+		offset += n
+	}
+	if _, err := log.stream.Seek(0, io.SeekEnd); err != nil {
+		return true, false, err
+	}
+	return true, false, nil
 }
 
 func stageCombinedCompactSnapshotInRoot(

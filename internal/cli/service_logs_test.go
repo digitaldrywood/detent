@@ -2893,7 +2893,7 @@ func TestEnrolledRunnerServiceLogRetention(t *testing.T) {
 					_, err := secondTruncateStderr.WriteString("!")
 					return err
 				},
-				onCompactAfterSecondTruncate: func(snapshotName string) error {
+				onCompactAfterRestore: func(snapshotName string) error {
 					secondTruncateSnapshotName = snapshotName
 					return secondTruncateInterruptErr
 				},
@@ -2907,7 +2907,7 @@ func TestEnrolledRunnerServiceLogRetention(t *testing.T) {
 			if secondTruncateSnapshotName == "" {
 				t.Fatal("expected published compact snapshot before second-truncate interruption")
 			}
-			assertServiceLogText(t, upgradeErrPath, "")
+			assertServiceLogText(t, upgradeErrPath, "oldINFO!")
 			if _, err := os.Lstat(compactMarkerPath); err != nil {
 				t.Fatalf("compact marker missing after second-truncate interruption: %v", err)
 			}
@@ -2958,7 +2958,7 @@ func TestEnrolledRunnerServiceLogRetention(t *testing.T) {
 					_, err := postSecondTruncateStderr.WriteString("!")
 					return err
 				},
-				onCompactAfterSecondTruncate: func(string) error {
+				onCompactAfterRestore: func(string) error {
 					_, err := postSecondTruncateStderr.WriteString("?")
 					return err
 				},
@@ -3017,11 +3017,8 @@ func TestEnrolledRunnerServiceLogRetention(t *testing.T) {
 					_, err := repeatedSecondTruncateStderr.WriteString("!")
 					return err
 				},
-				onCompactAfterSecondTruncate: func(snapshotName string) error {
+				onCompactAfterRestore: func(snapshotName string) error {
 					repeatedSecondTruncateSnapshotName = snapshotName
-					if _, err := repeatedSecondTruncateStderr.WriteString("INFO!"); err != nil {
-						return err
-					}
 					return repeatedSecondTruncateInterruptErr
 				},
 			}
@@ -3034,15 +3031,24 @@ func TestEnrolledRunnerServiceLogRetention(t *testing.T) {
 			if repeatedSecondTruncateSnapshotName == "" {
 				t.Fatal("expected published compact snapshot before repeated-write second-truncate interruption")
 			}
-			assertServiceLogText(t, upgradeErrPath, "INFO!")
-			if _, err := os.Lstat(compactMarkerPath); err != nil {
-				t.Fatalf("compact marker missing after repeated-write second-truncate interruption: %v", err)
+			assertServiceLogText(t, upgradeErrPath, "oldINFO!")
+			markerRaw, err := os.ReadFile(compactMarkerPath)
+			if err != nil {
+				t.Fatalf("compact marker missing after repeated-write restore interruption: %v", err)
+			}
+			parsedMarker, ok := parseServiceLogCompactMarker(filepath.Base(upgradeErrPath), markerRaw)
+			if !ok || parsedMarker.consumedEnd != 5 || parsedMarker.consumedLen != 5 || parsedMarker.consumedSHA256 == "" {
+				t.Fatalf("compact marker before restart = %q (parsed=%+v, ok=%v), want consumed marker preserved", string(markerRaw), parsedMarker, ok)
 			}
 			repeatedSecondTruncateSnapshotPath := filepath.Join(upgradeLogDir, repeatedSecondTruncateSnapshotName)
 			if _, err := os.Lstat(repeatedSecondTruncateSnapshotPath); err != nil {
-				t.Fatalf("published compact snapshot missing after repeated-write second-truncate interruption: %v", err)
+				t.Fatalf("published compact snapshot missing after repeated-write restore interruption: %v", err)
 			}
 			repeatedSecondTruncateRecoverStderr := openServiceLogFixture(t, upgradeErrPath)
+			if _, err := repeatedSecondTruncateRecoverStderr.WriteString("INFO!"); err != nil {
+				t.Fatal(err)
+			}
+			assertServiceLogText(t, upgradeErrPath, "oldINFO!INFO!")
 			repeatedSecondTruncateRecoverLog := &serviceLog{
 				path:   upgradeErrPath,
 				stream: repeatedSecondTruncateRecoverStderr,
