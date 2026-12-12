@@ -19,6 +19,8 @@ function isCheckOnlyRunner(runner: FleetRunner): boolean {
   return tags.some((tag) => CHECK_ONLY_TAGS.has(tag.trim().toLowerCase()));
 }
 
+const MAX_PROVIDER_COLUMNS = 3;
+
 const SLOT_TONES = {
   running: "border-primary bg-primary",
   free: "border-muted-foreground bg-muted-foreground/20",
@@ -86,6 +88,17 @@ export function CapacityPanel({ runners, appUpdates, onOpen, showProviders = tru
   const providerColumns = [...providerColumnMap.entries()]
     .map(([key, label]) => ({ key, label }))
     .sort((left, right) => left.key.localeCompare(right.key));
+  const stackProviders = providerColumns.length > MAX_PROVIDER_COLUMNS;
+  const providerCells = (matching: (typeof hostRows)[number]["providers"], showRunnerName: boolean) => matching.map(({ runner, capacity, aliases }) => (
+    <ProviderCapacityCell
+      key={`${runner.id}-${capacity.provider}-${capacity.backend}-${capacity.billing ?? "unknown"}-${capacity.account_label ?? capacity.account_alias}`}
+      runnerName={runner.display_name || runner.hostname}
+      showRunnerName={showRunnerName}
+      capacity={capacity}
+      aliases={aliases}
+      now={now}
+    />
+  ));
   return (
     <section aria-label="Capacity right now" className="min-w-0 space-y-3">
       <h2 className="text-sm font-medium">Capacity right now</h2>
@@ -103,7 +116,7 @@ export function CapacityPanel({ runners, appUpdates, onOpen, showProviders = tru
               <TableHead className="w-[1%]">Runner</TableHead>
               {appUpdates ? <TableHead className="w-[1%]">Version</TableHead> : null}
               <TableHead className="w-[1%]">Slots</TableHead>
-              {providerColumns.map((column) => (
+              {stackProviders ? <TableHead>Providers</TableHead> : providerColumns.map((column) => (
                 <TableHead key={column.key} className="whitespace-nowrap">
                   {column.label}
                 </TableHead>
@@ -150,22 +163,31 @@ export function CapacityPanel({ runners, appUpdates, onOpen, showProviders = tru
                     {host.capacity > 64 ? <span className="text-muted-foreground">+{host.capacity - 64}</span> : null}
                   </div>
                 </TableCell>
-                {providerColumns.map((column) => {
+                {stackProviders ? (
+                  <TableCell className="align-top whitespace-normal">
+                    {providers.length > 0 ? (
+                      <div className="flex flex-wrap gap-x-4 gap-y-2">
+                        {providerColumns.map((column) => {
+                          const matching = providers.filter(({ capacity }) => capacity.backend.trim().toLowerCase() === column.key);
+                          return matching.length > 0 ? (
+                            <div key={column.key} role="group" aria-label={column.label} className="flex min-w-48 flex-col items-start gap-1 whitespace-nowrap">
+                              <span className="px-1.5 font-medium">{column.label}</span>
+                              {providerCells(matching, agentRunners.length > 1)}
+                            </div>
+                          ) : null;
+                        })}
+                      </div>
+                    ) : (
+                      <span className="text-muted-foreground/40" aria-label="Not configured">–</span>
+                    )}
+                  </TableCell>
+                ) : providerColumns.map((column) => {
                   const matching = providers.filter(({ capacity }) => capacity.backend.trim().toLowerCase() === column.key);
                   return (
                     <TableCell key={column.key} className="align-top">
                       {matching.length > 0 ? (
                         <div className="flex flex-col items-start gap-1.5">
-                          {matching.map(({ runner, capacity, aliases }) => (
-                            <ProviderCapacityCell
-                              key={`${runner.id}-${capacity.provider}-${capacity.backend}-${capacity.billing ?? "unknown"}-${capacity.account_label ?? capacity.account_alias}`}
-                              runnerName={runner.display_name || runner.hostname}
-                              showRunnerName={agentRunners.length > 1}
-                              capacity={capacity}
-                              aliases={aliases}
-                              now={now}
-                            />
-                          ))}
+                          {providerCells(matching, agentRunners.length > 1)}
                         </div>
                       ) : (
                         <span className="text-muted-foreground/40" aria-label="Not configured">–</span>

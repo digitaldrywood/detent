@@ -959,6 +959,35 @@ describe("shared host capacity", () => {
     expect(screen.getByText(/35% used/)).toBeTruthy();
   });
 
+  it("stacks providers in one column once a fourth provider would not fit", () => {
+    const now = Date.parse("2026-10-15T12:00:00Z");
+    const observed = new Date(now - 30_000).toISOString();
+    const reset = new Date(now + 3_600_000).toISOString();
+    const capacityFor = (backend: string) => ({
+      ...FLEET.runners[0]!.provider_capacity[0]!,
+      provider: backend,
+      backend,
+      account_alias: "default",
+      billing: "subscription" as const,
+      usage_windows: [{ kind: "weekly", percent_used: 35, observed_at: observed, reset_at: reset }],
+    });
+    const backends = ["antigravity", "claude", "codex", "opencode"];
+    const full = { ...active, provider_capacity: backends.map(capacityFor) };
+    const partial = { ...active, id: "runner_other_host", machine_id: "machine_other_host", display_name: "Other host", provider_capacity: backends.slice(0, 2).map(capacityFor) };
+    const bare = { ...active, id: "runner_bare_host", machine_id: "machine_bare_host", display_name: "Bare host", provider_capacity: [] };
+    const columns = render(<CapacityPanel runners={[{ ...active, provider_capacity: backends.slice(0, 3).map(capacityFor) }]} onOpen={vi.fn()} now={now} />);
+    expect(screen.getAllByRole("columnheader").map((header) => header.textContent)).toEqual(["Runner", "Slots", ...backends.slice(0, 3)]);
+    columns.unmount();
+    render(<CapacityPanel runners={[full, partial, bare]} onOpen={vi.fn()} now={now} />);
+    expect(screen.getAllByRole("columnheader").map((header) => header.textContent)).toEqual(["Runner", "Slots", "Providers"]);
+    const rows = screen.getAllByTestId("runner-capacity");
+    expect(within(rows[0]!).getAllByRole("group").map((group) => group.getAttribute("aria-label"))).toEqual(backends);
+    expect(within(within(rows[0]!).getByRole("group", { name: "opencode" })).getAllByTestId("provider-capacity-item")).toHaveLength(1);
+    expect(within(rows[1]!).getAllByRole("group").map((group) => group.getAttribute("aria-label"))).toEqual(["antigravity", "claude"]);
+    expect(within(rows[2]!).queryByRole("group")).toBeNull();
+    expect(within(rows[2]!).getByLabelText("Not configured")).toBeTruthy();
+  });
+
   it.each([
     ["check_only flag", { check_only: true }],
     ["remote_check tag", { tags: ["remote_check"] }],
