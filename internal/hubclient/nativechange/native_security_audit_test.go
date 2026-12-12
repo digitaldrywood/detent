@@ -109,12 +109,9 @@ func TestNativeSecurityAuditReusesUnchangedVerdict(t *testing.T) {
 
 type reservedAuditBackend struct {
 	check    func()
+	model    string
 	calls    int
 	deadline time.Time
-}
-
-func (*reservedAuditBackend) ListModels(context.Context, runner.AgentProcessRequest) ([]runner.AgentModel, error) {
-	return []runner.AgentModel{{ID: "complex-model", Model: "complex-model"}}, nil
 }
 
 func (b *reservedAuditBackend) RunTurn(ctx context.Context, request runner.AgentTurnRequest, update runner.AgentUpdateHandler) (runner.AgentTurnResult, error) {
@@ -128,11 +125,11 @@ func (b *reservedAuditBackend) RunTurn(ctx context.Context, request runner.Agent
 	if request.Resume.ThreadID != "" || request.Resume.SessionID != "" {
 		return runner.AgentTurnResult{}, errors.New("verification resumed a session")
 	}
+	if request.Model != b.model {
+		return runner.AgentTurnResult{}, errors.New("security audit left its configured model")
+	}
 	body := `{"verdict":"undetermined","summary":"Potential authorization bypass","findings":[{"id":"auth","certainty":"undetermined","body":"Potential p2 requires caller context","unresolved_fact":"Whether caller authorizes tenant access","status":"unresolved"}]}`
 	if b.calls == 2 {
-		if request.Model != "complex-model" {
-			return runner.AgentTurnResult{}, errors.New("verification did not select complex model")
-		}
 		body = `{"verdict":"pass","summary":"Lead rejected","findings":[{"id":"auth","certainty":"disproved","body":"Caller authorizes tenant access","status":"rejected"}]}`
 	}
 	for _, event := range []runner.AgentUpdate{
@@ -197,8 +194,8 @@ func TestNativeSecurityAuditRetainsProviderReservation(t *testing.T) {
 	view := fixtureClaims(h.scheduler)[issue.ID]
 	execution := &nativeExecution{claim: nativeClaim{source: view.source, lease: view.lease, recovery: view.recovery, deadline: view.deadline}}
 	reservation := execution.ProviderCapacity()
-	if reservation == nil {
-		t.Fatal("audit has no provider reservation")
+	if reservation == nil || reservation.Requirement != requirement {
+		t.Fatalf("audit reservation = %+v, want the configured audit requirement", reservation)
 	}
 	owner := h.scheduler.RunExecution(issue.ID)
 	if err := owner.Start(t.Context(), tracker.NativeExecutionIdentity{Role: runner.RoleSecurityAudit, Backend: "audit", Model: "audit-model"}); err != nil {
@@ -237,7 +234,7 @@ func TestNativeSecurityAuditRetainsProviderReservation(t *testing.T) {
 		}
 		probeClaims++
 	}
-	backend := &reservedAuditBackend{check: check}
+	backend := &reservedAuditBackend{check: check, model: requirement.Model}
 	cfg := config.Default()
 	cfg.Agents.ModelSelection.Enabled = new(false)
 	cfg.Agents.Backends = []config.AgentBackend{{ID: "audit", Kind: config.AgentBackendCodex, Protocol: "app-server", Command: "test-audit"}}
@@ -248,7 +245,7 @@ func TestNativeSecurityAuditRetainsProviderReservation(t *testing.T) {
 		t.Fatal(err)
 	}
 	result, err := agent.Audit(sessions.BindExecution(t.Context(), h.scheduler.RunExecution(issue.ID)), runner.SecurityAuditRequest{Issue: candidates[0], Snapshot: securityaudit.Snapshot{ProjectID: string(h.project), IssueID: issue.ID, Repository: "owner/repository", BaseSHA: "base", HeadSHA: "head", Diff: "+change"}})
-	if err != nil || backend.calls != 2 || result.Verification == nil {
+	if err != nil || backend.calls != 2 || result.Verification == nil || result.RuntimeIdentity.RequestedModel.Value != requirement.Model {
 		t.Fatalf("audit escalation: calls=%d result=%+v error=%v", backend.calls, result, err)
 	}
 	check()
