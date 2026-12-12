@@ -86,12 +86,11 @@ func (e *nativeExecution) prepareReview(ctx context.Context, expected tracker.Na
 			return reviewRefusal("source_owner_mismatch")
 		}
 		if e.recoveredSource != nil && *e.recoveredSource == expected {
-			for _, attempt := range e.claim.recovery.Attempts {
-				if attempt.AttemptID == version.AttemptID && (attempt.RunID != version.RunID || attempt.PolicyID != version.PolicyID) {
-					return reviewRefusal("source_owner_mismatch")
-				}
-				if attempt.RunID == version.RunID && attempt.AttemptID != version.AttemptID {
-					return reviewRefusal("source_owner_mismatch")
+			if recorded := e.claim.recovery.ChangeDetail; recorded != nil && recorded.Change.ID == expected.ChangeID {
+				for _, prior := range recorded.Versions {
+					if prior.ID == version.ID && (prior.AttemptID != version.AttemptID || prior.RunID != version.RunID || prior.PolicyID != version.PolicyID) {
+						return reviewRefusal("source_owner_mismatch")
+					}
 				}
 			}
 		} else if version.AttemptID != e.data.AttemptID || version.RunID != e.data.RunID {

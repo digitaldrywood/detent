@@ -345,7 +345,7 @@ func TestNativeRetryResumesPersistedSessionAfterRunnerRestart(t *testing.T) {
 		{name: "killed clean attempt", status: "cancelled"},
 		{name: "killed unpushed attempt", status: "cancelled", unpushed: true},
 		{name: "legacy unpushed checkpoint in private checkout", status: "cancelled", unpushed: true, privateCheckout: true},
-		{name: "private checkout refuses changed legacy checkpoint", status: "cancelled", unpushed: true, privateCheckout: true, alteredCheckpoint: true},
+		{name: "private checkout preserves changed legacy checkpoint", status: "cancelled", unpushed: true, privateCheckout: true, alteredCheckpoint: true},
 		{name: "ordinary failed retry", status: "failed"},
 		{name: "unchanged git checkpoint after restart", status: "cancelled", gitRef: true},
 		{name: "unchanged git checkpoint on failed retry", status: "failed", gitRef: true},
@@ -366,7 +366,8 @@ func TestNativeRetryResumesPersistedSessionAfterRunnerRestart(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
-			fresh := test.changedHead || test.changedModel || test.conversationModel != "" || test.dirty || test.rebase || test.conversationEffort != "" || test.configuredEffort != test.priorEffort || test.overrideEffort != "" && test.overrideEffort != test.priorEffort || test.legacyEffort && test.priorEffort != test.configuredEffort
+			separateCheckout := test.privateCheckout || test.changedHead || test.dirty
+			fresh := separateCheckout || test.changedModel || test.conversationModel != "" || test.dirty || test.rebase || test.conversationEffort != "" || test.configuredEffort != test.priorEffort || test.overrideEffort != "" && test.overrideEffort != test.priorEffort || test.legacyEffort && test.priorEffort != test.configuredEffort
 			ctx := t.Context()
 			started := time.Date(2026, 10, 29, 14, 0, 0, 0, time.UTC)
 			approved := runnerTestPolicy()
@@ -502,39 +503,28 @@ func TestNativeRetryResumesPersistedSessionAfterRunnerRestart(t *testing.T) {
 			session.preferences.Model = test.conversationModel
 			session.preferences.ReasoningEffort = test.conversationEffort
 			ctx = newTestConversationRun(session).Attach(ctx)
+			request := RunRequest{AttemptWorkspace: workspaceIssue.AttemptWorkspace, ProjectID: "native", Policy: approved, Issue: issue, Mode: RunModeImplement, Execution: runExecution}
+			if separateCheckout {
+				request.AttemptWorkspace = workspace.AttemptWorkspace{Organization: "org_example", Project: "native", Attempt: "attempt_22222222222222222222222222222222"}
+				if test.alteredCheckpoint {
+					runRunnerGit(t, info.Path, "commit", "--allow-empty", "-m", "altered source")
+				}
+				runRunnerGit(t, source, "commit", "--allow-empty", "-m", "advance verified base")
+				runRunnerGit(t, source, "push", "origin", "main")
+			}
 			before, err := gitWorkspace.RecoveryState(ctx, info, workspaceIssue)
 			if err != nil {
 				t.Fatal(err)
 			}
-			request := RunRequest{AttemptWorkspace: workspaceIssue.AttemptWorkspace, ProjectID: "native", Policy: approved, Issue: issue, Mode: RunModeImplement, Execution: runExecution}
-			if test.privateCheckout {
-				request.AttemptWorkspace = workspace.AttemptWorkspace{Organization: "org_example", Project: "native", Attempt: "attempt_22222222222222222222222222222222"}
-				execution.recovery.Attempts[0].AttemptID = "attempt_11111111111111111111111111111111"
-				owner.attempts["attempt_11111111111111111111111111111111"] = owner.attempts["attempt_previous"]
-				if test.alteredCheckpoint {
-					runRunnerGit(t, info.Path, "commit", "--allow-empty", "-m", "altered source")
-				}
-			}
 			_, err = restarted.Run(ctx, request)
-			if test.alteredCheckpoint {
-				if !errors.Is(err, ErrNativeRecoveryRequired) || !strings.Contains(err.Error(), "local_checkpoint_changed") || agent.calls != 0 {
-					t.Fatalf("changed checkpoint: error=%v provider calls=%d", err, agent.calls)
-				}
-				candidate := workspaceIssue
-				candidate.AttemptWorkspace = request.AttemptWorkspace
-				if _, err := gitWorkspace.Existing(candidate); !errors.Is(err, workspace.ErrMissingWorkspace) {
-					t.Fatalf("changed evidence prepared a new checkout: %v", err)
-				}
-				if retained, err := gitWorkspace.Existing(workspaceIssue); err != nil || retained.Path != info.Path {
-					t.Fatalf("legacy source lost: %+v %v", retained, err)
-				}
-				return
-			}
 			wantResume := resume
 			wantAction, wantReason := "resume_session", "verified_local_session"
 			if fresh {
 				wantResume = AgentResume{}
 				wantAction, wantReason = "fresh_checkout", "session_restart_required"
+			}
+			if separateCheckout {
+				wantReason = "local_checkpoint_changed"
 			}
 			if test.recoveryReason != "" {
 				wantReason = test.recoveryReason
@@ -558,15 +548,24 @@ func TestNativeRetryResumesPersistedSessionAfterRunnerRestart(t *testing.T) {
 				t.Errorf("persisted native identity = %+v, want %+v", execution.identity, wantIdentity)
 			}
 			decision := execution.runtime.Recovery
-			if decision == nil || decision.Action != wantAction || decision.Reason != wantReason || (agent.request.Workspace != info.Path) != test.privateCheckout {
+			if decision == nil || decision.Action != wantAction || decision.Reason != wantReason || (agent.request.Workspace != info.Path) != separateCheckout {
 				t.Fatalf("restart lost recovery or workspace: decision=%+v workspace=%s", decision, agent.request.Workspace)
 			}
-			if test.privateCheckout {
-				if !strings.Contains(runRunnerGit(t, agent.request.Workspace, "show", "HEAD:feature.md"), "retained feature") {
-					t.Fatal("private checkout lost the retained commit")
+			if separateCheckout {
+				wantHead := strings.TrimSpace(runRunnerGit(t, source, "rev-parse", "HEAD"))
+				if head := strings.TrimSpace(runRunnerGit(t, agent.request.Workspace, "rev-parse", "HEAD")); head != wantHead {
+					t.Fatalf("replacement used %s instead of verified repository base %s", head, wantHead)
+				}
+				if got := strings.TrimSpace(runRunnerGit(t, agent.request.Workspace, "status", "--porcelain")); got != "" {
+					t.Fatalf("replacement inherited uncommitted files: %q", got)
+				}
+				if test.privateCheckout {
+					if _, err := os.Stat(filepath.Join(agent.request.Workspace, "feature.md")); !errors.Is(err, os.ErrNotExist) {
+						t.Fatalf("replacement inherited an unpublished feature: %v", err)
+					}
 				}
 				if strings.TrimSpace(runRunnerGit(t, info.Path, "branch", "--show-current")) != info.Branch {
-					t.Fatal("legacy checkout lost its branch")
+					t.Fatal("previous checkout lost its branch")
 				}
 			}
 			after, err := gitWorkspace.RecoveryState(ctx, info, workspaceIssue)
@@ -630,6 +629,9 @@ func TestNativeInterruptedCodeRecoversPersistedSession(t *testing.T) {
 		configuredDefaultLabel bool
 		rework                 bool
 		foreign                string
+		retainedLease          bool
+		replacementCheckout    bool
+		recoveryReason         string
 	}{
 		{name: "interrupted unpushed rework", rework: true},
 		{name: "rework foreign digest", rework: true, foreign: "digest", blocked: true},
@@ -643,11 +645,11 @@ func TestNativeInterruptedCodeRecoversPersistedSession(t *testing.T) {
 			e.recovery.Attempts[0].Checkpoint.EffectState = "ambiguous"
 		}},
 		{name: "policy changed with revoked authority", rework: true, changedPolicy: true, blocked: true, edit: func(e *testExecution, _ *fakeCodexClient) { e.validateErr = ErrExecutionAuthorityUnavailable }},
-		{name: "rework unavailable checkpoint", rework: true, blocked: true, edit: func(e *testExecution, _ *fakeCodexClient) {
+		{name: "rework unavailable checkpoint", rework: true, restartSession: true, replacementCheckout: true, recoveryReason: "checkpoint_unavailable", edit: func(e *testExecution, _ *fakeCodexClient) {
 			e.recovery.Attempts[0].Checkpoint.Availability = "inaccessible"
 		}},
 		{name: "rework unavailable session", rework: true, restartSession: true, startupFailsAgain: true, edit: func(_ *testExecution, a *fakeCodexClient) { a.verifyErr = errors.New("session unavailable") }},
-		{name: "running retained lease resumes session", edit: func(e *testExecution, _ *fakeCodexClient) {
+		{name: "running retained lease resumes session", retainedLease: true, edit: func(e *testExecution, _ *fakeCodexClient) {
 			e.recovery.Attempts[0].Status = "running"
 			e.recovery.Attempts[0].LeaseID = e.recovery.Lease.ID
 			e.recovery.Attempts[0].FencingToken = e.recovery.Lease.FencingToken
@@ -659,20 +661,20 @@ func TestNativeInterruptedCodeRecoversPersistedSession(t *testing.T) {
 		{name: "historical startup synthetic turn", providerNotStarted: true, startupFailsAgain: true, legacyTurns: true},
 		{name: "historical default model startup", providerNotStarted: true, startupFailsAgain: true, legacyTurns: true, defaultModel: true},
 		{name: "configured provider_default model", providerNotStarted: true, startupFailsAgain: true, configuredDefaultLabel: true},
-		{name: "historical startup provider effect pending", providerNotStarted: true, legacyTurns: true, blocked: true, edit: func(e *testExecution, _ *fakeCodexClient) {
+		{name: "historical startup provider effect pending", providerNotStarted: true, legacyTurns: true, edit: func(e *testExecution, _ *fakeCodexClient) {
 			e.recovery.Attempts[0].Checkpoint.ExternalEffect = "provider_turn"
 			e.recovery.Attempts[0].Checkpoint.EffectState = "pending"
 		}},
-		{name: "historical startup provider effect ambiguous", providerNotStarted: true, legacyTurns: true, blocked: true, edit: func(e *testExecution, _ *fakeCodexClient) {
+		{name: "historical startup provider effect ambiguous", providerNotStarted: true, legacyTurns: true, edit: func(e *testExecution, _ *fakeCodexClient) {
 			e.recovery.Attempts[0].Checkpoint.ExternalEffect = "provider_turn"
 			e.recovery.Attempts[0].Checkpoint.EffectState = "ambiguous"
 		}},
 		{name: "provider start identity retained", providerNotStarted: true, startupFailsAgain: true, observedProvider: true},
 		{name: "provider identity missing after turn without external effect", providerNotStarted: true, providerHadTurns: true, restartSession: true, startupFailsAgain: true},
-		{name: "dirty provider never started", providerNotStarted: true, dirty: true, blocked: true},
+		{name: "dirty provider never started", providerNotStarted: true, dirty: true, replacementCheckout: true},
 		{name: "startup policy changed", providerNotStarted: true, changedPolicy: true},
 		{name: "startup host changed", providerNotStarted: true, restartSession: true, startupFailsAgain: true, edit: func(e *testExecution, _ *fakeCodexClient) { e.recovery.Lease.MachineID = "other-host" }},
-		{name: "startup digest changed", providerNotStarted: true, restartSession: true, startupFailsAgain: true, edit: func(e *testExecution, _ *fakeCodexClient) {
+		{name: "startup digest changed", providerNotStarted: true, restartSession: true, startupFailsAgain: true, recoveryReason: "local_checkpoint_changed", edit: func(e *testExecution, _ *fakeCodexClient) {
 			e.recovery.Attempts[0].Checkpoint.WorkspaceDigest = "other-digest"
 		}},
 		{name: "dirty 181", dirty: true},
@@ -683,12 +685,12 @@ func TestNativeInterruptedCodeRecoversPersistedSession(t *testing.T) {
 		{name: "rework persisted session missing", rework: true, restartSession: true, startupFailsAgain: true, edit: func(e *testExecution, _ *fakeCodexClient) { e.recovery.Attempts[0].AttemptID = "attempt_missing" }},
 		{name: "persisted policy differs", dirty: true, changedPolicy: true},
 		{name: "policy changed", dirty: true, changedPolicy: true},
-		{name: "model authority changed", dirty: true, blocked: true, edit: func(e *testExecution, _ *fakeCodexClient) { e.recovery.Attempts[0].Identity.Model = "other-model" }},
-		{name: "clean checkpoint unavailable", blocked: true, edit: func(e *testExecution, _ *fakeCodexClient) {
+		{name: "model authority changed", dirty: true, restartSession: true, replacementCheckout: true, recoveryReason: "checkpoint_unavailable", edit: func(e *testExecution, _ *fakeCodexClient) { e.recovery.Attempts[0].Identity.Model = "other-model" }},
+		{name: "clean checkpoint unavailable", restartSession: true, replacementCheckout: true, recoveryReason: "checkpoint_unavailable", edit: func(e *testExecution, _ *fakeCodexClient) {
 			e.recovery.Attempts[0].Checkpoint.Availability = "inaccessible"
 		}},
-		{name: "local attempt missing", dirty: true, restartSession: true, startupFailsAgain: true, edit: func(e *testExecution, _ *fakeCodexClient) { e.recovery.Attempts[0].AttemptID = "attempt_missing" }},
-		{name: "workspace changed", dirty: true, blocked: true, edit: func(e *testExecution, _ *fakeCodexClient) {
+		{name: "local attempt missing", dirty: true, restartSession: true, startupFailsAgain: true, replacementCheckout: true, recoveryReason: "checkpoint_unavailable", edit: func(e *testExecution, _ *fakeCodexClient) { e.recovery.Attempts[0].AttemptID = "attempt_missing" }},
+		{name: "workspace changed", dirty: true, restartSession: true, replacementCheckout: true, recoveryReason: "checkpoint_unavailable", edit: func(e *testExecution, _ *fakeCodexClient) {
 			e.recovery.Attempts[0].Checkpoint.WorkspaceDigest = "other-digest"
 		}},
 		{name: "ambiguous effect", dirty: true, blocked: true, edit: func(e *testExecution, _ *fakeCodexClient) {
@@ -699,6 +701,12 @@ func TestNativeInterruptedCodeRecoversPersistedSession(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
 			ctx := t.Context()
+			retainLease := test.retainedLease || test.dirty && !test.replacementCheckout
+			scope := workspace.AttemptWorkspace{Organization: "org_example", Project: "native", Attempt: "attempt_11111111111111111111111111111111"}
+			previousAttempt := "attempt_previous"
+			if retainLease || test.replacementCheckout {
+				previousAttempt = scope.Attempt
+			}
 			approved := runnerTestPolicy()
 			owner := newNativeSessionOwner(approved)
 			sessions := owner.client("attempt_current")
@@ -726,9 +734,9 @@ func TestNativeInterruptedCodeRecoversPersistedSession(t *testing.T) {
 			if test.providerHadTurns {
 				priorTurns = 1
 			}
-			sessionID := owner.seed("attempt_previous", store.SessionStart{ProjectID: "native", IssueID: "work", StartedAt: started, RequestedModel: model, Model: model, AgentBackendID: "codex", AgentBackendKind: "codex", AgentRole: role, RuntimeIdentity: identity}, originalResume, store.SessionFinish{Turns: priorTurns, CompletedAt: started.Add(18 * time.Second), FinalState: "failed"})
+			sessionID := owner.seed(previousAttempt, store.SessionStart{ProjectID: "native", IssueID: "work", StartedAt: started, RequestedModel: model, Model: model, AgentBackendID: "codex", AgentBackendKind: "codex", AgentRole: role, RuntimeIdentity: identity}, originalResume, store.SessionFinish{Turns: priorTurns, CompletedAt: started.Add(18 * time.Second), FinalState: "failed"})
 			source := initRunnerSourceRepo(t)
-			if test.rework || test.published {
+			if test.rework || test.published || retainLease || test.replacementCheckout {
 				remote := filepath.Join(t.TempDir(), "origin.git")
 				runRunnerGit(t, source, "init", "--bare", "-b", "main", remote)
 				runRunnerGit(t, source, "remote", "add", "origin", remote)
@@ -742,7 +750,11 @@ func TestNativeInterruptedCodeRecoversPersistedSession(t *testing.T) {
 			if test.rework {
 				issue.State = "Rework"
 			}
-			info, err := gitWorkspace.Create(ctx, runworkspace.Issue("native", issue))
+			priorWorkspace := runworkspace.Issue("native", issue)
+			if retainLease || test.replacementCheckout {
+				priorWorkspace.AttemptWorkspace = scope
+			}
+			info, err := gitWorkspace.Create(ctx, priorWorkspace)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -770,7 +782,7 @@ func TestNativeInterruptedCodeRecoversPersistedSession(t *testing.T) {
 				runRunnerGit(t, source, "commit", "-m", "conflicting base")
 				runRunnerGit(t, source, "push", "origin", "main")
 			}
-			local, err := gitWorkspace.RecoveryState(ctx, info, runworkspace.Issue("native", issue))
+			local, err := gitWorkspace.RecoveryState(ctx, info, priorWorkspace)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -784,7 +796,7 @@ func TestNativeInterruptedCodeRecoversPersistedSession(t *testing.T) {
 				publishedHead = local.HeadSHA
 				runRunnerGit(t, info.Path, "push", "origin", info.Branch)
 				runRunnerGit(t, info.Path, "commit", "--allow-empty", "-m", "unpushed checkpoint")
-				local, err = gitWorkspace.RecoveryState(ctx, info, runworkspace.Issue("native", issue))
+				local, err = gitWorkspace.RecoveryState(ctx, info, priorWorkspace)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -804,7 +816,14 @@ func TestNativeInterruptedCodeRecoversPersistedSession(t *testing.T) {
 			if test.defaultModel {
 				nativeIdentity.Model = "provider_default"
 			}
-			execution := &testExecution{recovery: tracker.NativeRecovery{Lease: tracker.NativeLease{MachineID: "host", PolicyID: approved.ID}, Attempts: []tracker.NativeAttempt{{Status: "interrupted", NativeRunData: tracker.NativeRunData{AttemptID: "attempt_previous", MachineID: "host", PolicyID: approved.ID, Identity: &nativeIdentity, Runtime: &tracker.NativeRuntimeObservation{Identity: identity}}, Checkpoint: &sourceCheckpoint}}}}
+			execution := &testExecution{recovery: tracker.NativeRecovery{Lease: tracker.NativeLease{ID: "lease-current", FencingToken: 2, MachineID: "host", PolicyID: approved.ID}, Attempts: []tracker.NativeAttempt{{Status: "interrupted", NativeRunData: tracker.NativeRunData{AttemptID: previousAttempt, LeaseID: "lease-previous", FencingToken: 1, MachineID: "host", PolicyID: approved.ID, Identity: &nativeIdentity, Runtime: &tracker.NativeRuntimeObservation{Identity: identity}}, Checkpoint: &sourceCheckpoint}}}}
+			if retainLease {
+				execution.recovery.Attempts[0].LeaseID = execution.recovery.Lease.ID
+				execution.recovery.Attempts[0].FencingToken = execution.recovery.Lease.FencingToken
+				if !test.retainedLease {
+					execution.recovery.Attempts[0].Outcome = "interrupted"
+				}
+			}
 			if test.edit != nil {
 				test.edit(execution, agent)
 			}
@@ -819,11 +838,18 @@ func TestNativeInterruptedCodeRecoversPersistedSession(t *testing.T) {
 			case "branch":
 				runRunnerGit(t, info.Path, "checkout", "-b", "foreign")
 			}
-			beforeRun, err := gitWorkspace.RecoveryState(ctx, info, runworkspace.Issue("native", issue))
+			beforeRun, err := gitWorkspace.RecoveryState(ctx, info, priorWorkspace)
 			if err != nil {
 				t.Fatal(err)
 			}
+			verifiedBase := strings.TrimSpace(runRunnerGit(t, source, "rev-parse", "HEAD"))
 			backend.beforePreparation = func() {
+				if test.replacementCheckout {
+					if !execution.started || execution.checkpoint == nil || execution.checkpoint.HeadSHA != verifiedBase || execution.checkpoint.Resume != "fresh_checkout" {
+						t.Fatalf("fresh rework did not prepare verified repository source: %+v", execution.checkpoint)
+					}
+					return
+				}
 				if test.restartSession {
 					if !execution.started || execution.checkpoint == nil || execution.checkpoint.HeadSHA != beforeRun.HeadSHA || execution.checkpoint.WorkspaceDigest != beforeRun.WorkspaceFingerprint || execution.checkpoint.Resume != "fresh_checkout" {
 						t.Fatalf("fresh turn lost retained source before preparation: %+v", execution.checkpoint)
@@ -859,7 +885,11 @@ func TestNativeInterruptedCodeRecoversPersistedSession(t *testing.T) {
 			if test.missingWorktree {
 				runRunnerGit(t, source, "worktree", "remove", info.Path)
 			}
-			result, err := r.Run(ctx, RunRequest{ProjectID: "native", Policy: approved, Execution: execution, Issue: issue, Mode: RunModeImplement})
+			request := RunRequest{ProjectID: "native", Policy: approved, Execution: execution, Issue: issue, Mode: RunModeImplement, AttemptWorkspace: priorWorkspace.AttemptWorkspace}
+			if test.replacementCheckout {
+				request.AttemptWorkspace.Attempt = "attempt_22222222222222222222222222222222"
+			}
+			result, err := r.Run(ctx, request)
 			if test.fresh && !test.blocked {
 				if !errors.Is(err, overload) || agent.calls != 1 || !agentResumeEmpty(agent.request.Resume) || !agentResumeEmpty(agent.verifiedResume) || !execution.started || backend.afterRun {
 					t.Fatalf("stale checkpoint did not start fresh: error=%v calls=%d resume=%+v verified=%+v started=%t", err, agent.calls, agent.request.Resume, agent.verifiedResume, execution.started)
@@ -871,7 +901,7 @@ func TestNativeInterruptedCodeRecoversPersistedSession(t *testing.T) {
 						t.Fatalf("published branch changed: %v", got)
 					}
 				}
-				observed, readErr := gitWorkspace.RecoveryState(ctx, info, runworkspace.Issue("native", issue))
+				observed, readErr := gitWorkspace.RecoveryState(ctx, info, priorWorkspace)
 				if readErr != nil || observed.HeadSHA != wantHead || len(observed.TrackedPaths) != 0 || len(observed.UntrackedPaths) != 0 || execution.checkpoint == nil || execution.checkpoint.HeadSHA != wantHead {
 					t.Fatalf("fresh checkout retained stale source: %+v checkpoint=%+v error=%v", observed, execution.checkpoint, readErr)
 				}
@@ -897,7 +927,7 @@ func TestNativeInterruptedCodeRecoversPersistedSession(t *testing.T) {
 				if test.providerNotStarted || test.restartSession && agent.verifyErr == nil {
 					verified = AgentResume{}
 				}
-				if !errors.Is(err, overload) || agent.calls != 1 || agent.request.Resume != want || agent.verifiedResume != verified || (!test.providerNotStarted && !test.restartSession && (agent.request.Model != model || agent.request.ReasoningEffort != "high")) || agent.request.Workspace != info.Path {
+				if !errors.Is(err, overload) || agent.calls != 1 || agent.request.Resume != want || agent.verifiedResume != verified || (!test.providerNotStarted && !test.restartSession && (agent.request.Model != model || agent.request.ReasoningEffort != "high")) || (agent.request.Workspace != info.Path) != test.replacementCheckout {
 					t.Fatalf("recovery: error=%v turns=%d resume=%+v verified=%+v model=%s", err, agent.calls, agent.request.Resume, agent.verifiedResume, agent.request.Model)
 				}
 				if result.NativeChange != nil || result.FinalState != FinalStateFailed {
@@ -912,8 +942,19 @@ func TestNativeInterruptedCodeRecoversPersistedSession(t *testing.T) {
 					wantCheckpoint = "fresh_checkout"
 				}
 				checkpointState := local
-				if test.rework {
-					checkpointState, err = gitWorkspace.RecoveryState(ctx, info, runworkspace.Issue("native", issue))
+				if test.replacementCheckout {
+					target := runworkspace.Issue("native", issue)
+					target.AttemptWorkspace = request.AttemptWorkspace
+					checkout, existingErr := gitWorkspace.Existing(target)
+					if existingErr != nil || checkout.Path != agent.request.Workspace {
+						t.Fatalf("replacement lacked an independent checkout: %+v %v", checkout, existingErr)
+					}
+					checkpointState, err = gitWorkspace.RecoveryState(ctx, checkout, target)
+					if err != nil || checkpointState.HeadSHA != verifiedBase || len(checkpointState.TrackedPaths) != 0 || len(checkpointState.UntrackedPaths) != 0 {
+						t.Fatalf("replacement inherited old source: %+v %v", checkpointState, err)
+					}
+				} else if test.rework {
+					checkpointState, err = gitWorkspace.RecoveryState(ctx, info, priorWorkspace)
 					if err != nil || !backend.prepared || checkpointState.HeadSHA != local.HeadSHA || checkpointState.WorkspaceFingerprint != local.WorkspaceFingerprint {
 						t.Fatalf("rework preparation altered unpushed source: %+v, want %+v, prepared=%t, err=%v", checkpointState, local, backend.prepared, err)
 					}
@@ -929,6 +970,9 @@ func TestNativeInterruptedCodeRecoversPersistedSession(t *testing.T) {
 					wantReason := "session_restart_required"
 					if agent.verifyErr != nil {
 						wantReason = "resume_unavailable: " + agent.verifyErr.Error()
+					}
+					if test.recoveryReason != "" {
+						wantReason = test.recoveryReason
 					}
 					decision := execution.runtime.Recovery
 					if decision == nil || decision.Action != "fresh_checkout" || decision.Reason != wantReason {
@@ -963,6 +1007,13 @@ func TestNativeInterruptedCodeRecoversPersistedSession(t *testing.T) {
 					}
 				}
 			}
+			if test.replacementCheckout {
+				after, readErr := gitWorkspace.RecoveryState(ctx, info, priorWorkspace)
+				if readErr != nil || after.HeadSHA != beforeRun.HeadSHA || after.WorkspaceFingerprint != beforeRun.WorkspaceFingerprint || backend.afterRun {
+					t.Fatalf("replacement changed the previous checkout: %+v %v", after, readErr)
+				}
+				return
+			}
 			if test.rework {
 				if backend.afterRun {
 					t.Fatal("rework checkpoint was cleaned")
@@ -973,7 +1024,7 @@ func TestNativeInterruptedCodeRecoversPersistedSession(t *testing.T) {
 			if readErr != nil || string(got) != string(contents) || backend.afterRun {
 				t.Fatalf("continuation workspace changed: %q error=%v cleaned=%v", got, readErr, backend.afterRun)
 			}
-			observed, err := gitWorkspace.RecoveryState(ctx, info, runworkspace.Issue("native", issue))
+			observed, err := gitWorkspace.RecoveryState(ctx, info, priorWorkspace)
 			if err != nil || observed.HeadSHA != local.HeadSHA || observed.WorkspaceFingerprint != local.WorkspaceFingerprint {
 				t.Fatalf("workspace authority changed: %+v error=%v", observed, err)
 			}
@@ -1251,14 +1302,7 @@ func TestNativeReplacementCheckoutRequiresSelectedStart(t *testing.T) {
 			if got := gitfixture.ReadFile(t, draft); got != draftText {
 				t.Fatalf("prior dirty checkout changed: %q", got)
 			}
-			if test.stale {
-				if !errors.Is(err, ErrNativeRecoveryRequired) || !strings.Contains(err.Error(), "local_checkpoint_changed") || agent.calls != 0 || result.TurnStarted {
-					t.Fatalf("stale replacement reached execution: head=%s calls=%d error=%v", agent.head, agent.calls, err)
-				}
-				if got := strings.TrimSpace(runRunnerGit(t, existing.Path, "rev-parse", "HEAD")); got != older {
-					t.Fatalf("stale replacement was changed: head=%s want=%s", got, older)
-				}
-			} else if agent.calls != 1 || agent.head != expected || !result.TurnStarted {
+			if agent.calls != 1 || agent.head != expected || !result.TurnStarted {
 				t.Fatalf("selected replacement did not reach execution: head=%s want=%s calls=%d error=%v", agent.head, expected, agent.calls, err)
 			}
 		})

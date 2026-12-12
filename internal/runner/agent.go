@@ -2444,6 +2444,9 @@ func (s *runnerRun) prepareWorkspaceIssue(ctx context.Context) error {
 				return fmt.Errorf("%w: recover native Change source: %w", ErrNativeRecoveryRequired, s.sourceErr)
 			}
 			restoreRunWorkspaceCheckpoint(s.req, s.runWorkspace, &s.workspaceIssue, s.nativeLanding)
+			if s.workspaceIssue.PinStartHead && s.workspaceIssue.Source == nil && s.workspaceIssue.Checkpoint == nil {
+				s.workspaceIssue.FreshCheckout = true
+			}
 		}
 	}
 	if s.reviewRecovery != nil && !s.repairResume && s.workspaceIssue.Source != nil {

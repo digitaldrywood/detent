@@ -331,6 +331,9 @@ func TestNativePrepareReviewAcrossAttempts(t *testing.T) {
 				{name: "run", code: "source_owner_mismatch", mutate: func(d *tracker.ChangeDetail) { d.Versions[0].RunID = "run_other" }},
 				{name: "unrecovered source", code: "source_owner_mismatch", prepare: func(e *nativeExecution) { e.recoveredSource = nil }},
 				{name: "source owner absent from attempt history", wantReady: true, prepare: func(e *nativeExecution) { e.claim.recovery.Attempts = nil }},
+				{name: "same run includes another attempt", wantReady: true, prepare: func(e *nativeExecution) {
+					e.claim.recovery.Attempts = []tracker.NativeAttempt{{NativeRunData: tracker.NativeRunData{RunID: original.Versions[0].RunID, AttemptID: "another_attempt"}}}
+				}},
 			} {
 				t.Run(test.name, func(t *testing.T) {
 					savedChange, savedDisposition := second.change, second.preparedDisposition

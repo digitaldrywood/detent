@@ -7,6 +7,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/agentidentity"
 	"github.com/digitaldrywood/detent/internal/policy"
 	"github.com/digitaldrywood/detent/internal/runnersession"
+	sessionmodel "github.com/digitaldrywood/detent/internal/runnersession/model"
 	"github.com/digitaldrywood/detent/internal/store"
 )
 
@@ -63,6 +64,16 @@ func (s *nativeSessionClient) StartSession(ctx context.Context, start store.Sess
 func (s *nativeSessionClient) FinishSession(ctx context.Context, id int64, finish store.SessionFinish) error {
 	s.owner.snapshots[id].Finish = &finish
 	return s.fakeSessionStore.FinishSession(ctx, id, finish)
+}
+
+func (s *nativeSessionClient) ReconcileSessionFinalization(ctx context.Context, id int64, finalization *sessionmodel.Finalization) error {
+	if err := s.fakeSessionStore.ReconcileSessionFinalization(ctx, id, finalization); err != nil {
+		return err
+	}
+	if finalization != nil {
+		s.owner.snapshots[id].Finish = &finalization.Finish
+	}
+	return nil
 }
 
 func (s *nativeSessionClient) UpdateSessionIdentity(ctx context.Context, id int64, identity agentidentity.Identity) error {
