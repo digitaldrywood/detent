@@ -37,6 +37,7 @@ type serviceLog struct {
 	rotateProbedSlots            []os.FileInfo
 	onBackupProbe                func(name string)
 	onPublishAfterMove           func(name string) error
+	onPublishAfterTruncate       func(snapshotName string) error
 	onTrimBeforeRename           func(name string) error
 	onTrimAfterRename            func(name string) error
 	onCompactAfterTruncate       func(snapshotName string) error
@@ -712,7 +713,7 @@ func (log *serviceLog) finishPendingTruncateInRoot(
 	slot1Info os.FileInfo,
 	copiedEnd int64,
 	maxSizeBytes int64,
-) (bool, error) {
+) (owned bool, retErr error) {
 	carryover, owned, err := log.readAppendedTailInRoot(dir, dirInfo, dirRoot, base, streamInfo, copiedEnd, maxSizeBytes)
 	if err != nil {
 		return owned, err
@@ -724,15 +725,54 @@ func (log *serviceLog) finishPendingTruncateInRoot(
 	if err != nil || !owned {
 		return owned, err
 	}
+	var snapName string
+	var snapInfo os.FileInfo
+	truncated := false
+	if len(carryover) > 0 {
+		snapName, snapInfo, owned, err = stageCombinedCompactSnapshotInRoot(dir, dirInfo, dirRoot, base, streamID, "", nil, carryover, maxSizeBytes)
+		if err != nil {
+			return owned, err
+		}
+		if !owned {
+			return false, log.close()
+		}
+		defer func() {
+			if truncated {
+				return
+			}
+			retErr = errors.Join(retErr, removeOwnedSnapshotInRoot(dir, dirInfo, dirRoot, snapName, snapInfo))
+		}()
+		recorded, err := writeServiceLogCompactMarkerInRoot(dir, dirInfo, dirRoot, base, installID, streamID, streamInfo, snapName, snapInfo, 0, 0, "")
+		if err != nil {
+			return true, err
+		}
+		if !recorded {
+			return false, log.close()
+		}
+		defer func() {
+			if truncated {
+				return
+			}
+			retErr = errors.Join(retErr, removeServiceLogCompactMarkerInRoot(dir, dirInfo, dirRoot, base, installID, streamID, streamInfo))
+		}()
+	}
 	owned, err = log.truncateActiveInRoot(dir, dirInfo, dirRoot, base, installID, streamID, streamInfo)
 	if err != nil || !owned {
 		return owned, err
 	}
-	if _, err := log.stream.Seek(0, io.SeekStart); err != nil {
-		return true, err
+	truncated = true
+	if log.onPublishAfterTruncate != nil {
+		if err := log.onPublishAfterTruncate(snapName); err != nil {
+			return true, err
+		}
 	}
 	if len(carryover) > 0 {
-		if _, err := log.stream.Write(carryover); err != nil {
+		owned, err = log.finishCompactInRoot(dir, dirInfo, dirRoot, base, installID, streamID, streamInfo, maxSizeBytes, snapName, snapInfo, 0, 0, "")
+		if err != nil || !owned {
+			return owned, err
+		}
+	} else {
+		if _, err := log.stream.Seek(0, io.SeekStart); err != nil {
 			return true, err
 		}
 	}
@@ -955,7 +995,7 @@ func stageCombinedCompactSnapshotInRoot(
 	}()
 	keepSnapshot := max(0, maxSizeBytes-int64(len(carryover)))
 	var copyErr error
-	if keepSnapshot > 0 && backupInfo.Size() > 0 {
+	if keepSnapshot > 0 && backupInfo != nil && backupInfo.Size() > 0 {
 		if !sameOwnedRegularFileInRoot(dir, dirInfo, dirRoot, backupName, backupInfo) {
 			return "", nil, false, combined.Close()
 		}
