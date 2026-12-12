@@ -1184,6 +1184,9 @@ func (d Deps) claimNativeIssueTenantWithPlan(ctx context.Context, scope hubscope
 				return ProviderWait("runner_capacity", "Runner has no available execution slots")
 			}
 			if sourceRefusal, err = claimsource.Refusal(ctx, w, scope.Project, item, plan.Source, string(identity.MachineID), identity.RunnerID); !workspaceItem && (err != nil || sourceRefusal != "") {
+				if !explicitItem && errors.Is(err, corestore.ErrRevisionConflict) {
+					return ErrNoClaimableWork
+				}
 				placementRefusal = sourceRefusal
 				return cmp.Or(err, ErrNoClaimableWork)
 			}
