@@ -213,6 +213,24 @@ func TestProblemDetails(t *testing.T) {
 			forbidden: []string{"correct", "horse", "battery", "staple"},
 			required:  "MODULE_NOT_FOUND",
 		},
+		{
+			name:      "YAML block mapping comma plain scalar password",
+			input:     "password: alpha,bravo\nError: MODULE_NOT_FOUND",
+			forbidden: []string{"alpha", "bravo"},
+			required:  "MODULE_NOT_FOUND",
+		},
+		{
+			name:      "YAML block mapping leading comma plain scalar password",
+			input:     "password: ,bravo\nError: MODULE_NOT_FOUND",
+			forbidden: []string{"bravo"},
+			required:  "MODULE_NOT_FOUND",
+		},
+		{
+			name:      "YAML indented comma plain scalar password",
+			input:     "password:\n  alpha,bravo\nError: MODULE_NOT_FOUND",
+			forbidden: []string{"alpha", "bravo"},
+			required:  "MODULE_NOT_FOUND",
+		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			p := SanitizeProblem(Problem{ErrorOutput: test.input, Check: test.input})

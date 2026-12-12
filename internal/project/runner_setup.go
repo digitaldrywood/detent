@@ -75,10 +75,12 @@ type runnerSetupOutput struct {
 	secretTupleState    runnerSetupTupleState
 	secretValuePending  bool
 	secretPlainScalar   bool
+	secretPlainFlow     bool
 	secretBlockActive   bool
 	secretBlockSkipLine bool
 	secretBlockIndent   int
 	lineIndent          int
+	lineFlowDepth       int
 	truncated           bool
 }
 
@@ -190,8 +192,13 @@ func (b *runnerSetupOutput) consumeSecrets(buf []byte) []byte {
 			continue
 		}
 		if b.secretPlainScalar {
-			if idx := bytes.IndexAny(buf, "\r\n,}]"); idx >= 0 {
+			stop := "\r\n"
+			if b.secretPlainFlow {
+				stop = "\r\n,}]"
+			}
+			if idx := bytes.IndexAny(buf, stop); idx >= 0 {
 				b.secretPlainScalar = false
+				b.secretPlainFlow = false
 				buf = buf[idx:]
 				continue
 			}
@@ -213,20 +220,32 @@ func (b *runnerSetupOutput) consumeSecrets(buf []byte) []byte {
 			b.secretValuePending = false
 			switch rest[0] {
 			case '[':
+				b.secretPlainFlow = false
 				b.secretArrayDepth = 1
 				b.secretArrayQuote = 0
 				b.secretArrayEscaped = false
 				buf = rest[1:]
 			case '"', '\'':
+				b.secretPlainFlow = false
 				b.secretQuote = rest[0]
 				b.secretEscaped = false
 				b.secretStructured = true
 				buf = rest[1:]
-			case '{', ',', '}', ']':
+			case '{':
+				b.secretPlainFlow = false
 				buf = rest
+			case ',', '}', ']':
+				if b.secretPlainFlow {
+					b.secretPlainFlow = false
+					buf = rest
+				} else {
+					b.secretPlainScalar = true
+					buf = rest
+				}
 			case '|', '>':
 				if loc := runnerSetupYAMLBlockIndicator.FindIndex(rest); loc != nil {
 					b.appendRing([]byte("\n"))
+					b.secretPlainFlow = false
 					b.secretBlockActive = true
 					b.secretBlockIndent = b.lineIndent
 					buf = rest[loc[1]:]
@@ -249,6 +268,7 @@ func (b *runnerSetupOutput) consumeSecrets(buf []byte) []byte {
 				b.appendRing([]byte("[redacted]"))
 				b.secretHeaderRecord = false
 				b.secretValuePending = true
+				b.secretPlainFlow = true
 				buf = buf[valLoc[1]:]
 				continue
 			}
@@ -306,6 +326,7 @@ func (b *runnerSetupOutput) consumeSecrets(buf []byte) []byte {
 				b.appendRing([]byte("[redacted]"))
 				b.secretTupleState = runnerSetupTupleNone
 				b.secretValuePending = true
+				b.secretPlainFlow = true
 				buf = buf[1:]
 				continue
 			}
@@ -351,6 +372,7 @@ func (b *runnerSetupOutput) consumeSecrets(buf []byte) []byte {
 			(pemLoc == nil || pendingLoc[0] < pemLoc[0]) &&
 			(quotedLoc == nil || pendingLoc[0] < quotedLoc[0]) {
 			b.appendRing(buf[:pendingLoc[0]])
+			b.secretPlainFlow = b.lineFlowDepth > 0
 			b.appendRing([]byte("[redacted]"))
 			b.secretValuePending = true
 			buf = buf[pendingLoc[1]:]
@@ -493,6 +515,9 @@ func (b *runnerSetupOutput) processLine(line []byte) {
 	if !b.inPEM && b.secretQuote == 0 && !b.secretTail && b.secretArrayDepth == 0 && !b.secretValuePending && !b.secretPlainScalar && !b.secretBlockActive && !b.secretBlockSkipLine && len(rem) > 0 {
 		b.appendRing(rem)
 	}
+	if len(line) > 0 && line[len(line)-1] == '\n' {
+		b.lineFlowDepth = 0
+	}
 }
 
 func (b *runnerSetupOutput) flushOversizedPending() {
@@ -508,10 +533,28 @@ func (b *runnerSetupOutput) flushOversizedPending() {
 	b.pending = append(b.pending[:0], rem[flush:]...)
 }
 
+func (b *runnerSetupOutput) updateLineFlowDepth(p []byte) {
+	if idx := bytes.LastIndexByte(p, '\n'); idx >= 0 {
+		b.lineFlowDepth = 0
+		p = p[idx+1:]
+	}
+	for _, c := range p {
+		switch c {
+		case '{', '[':
+			b.lineFlowDepth++
+		case '}', ']':
+			if b.lineFlowDepth > 0 {
+				b.lineFlowDepth--
+			}
+		}
+	}
+}
+
 func (b *runnerSetupOutput) appendRing(p []byte) {
 	if len(p) == 0 {
 		return
 	}
+	b.updateLineFlowDepth(p)
 	if len(p) > runnerSetupOutputLimit {
 		b.data = append(b.data[:0], p[len(p)-runnerSetupOutputLimit:]...)
 		b.truncated = true
@@ -542,10 +585,12 @@ func (b *runnerSetupOutput) String() string {
 		secretTupleState:    b.secretTupleState,
 		secretValuePending:  b.secretValuePending,
 		secretPlainScalar:   b.secretPlainScalar,
+		secretPlainFlow:     b.secretPlainFlow,
 		secretBlockActive:   b.secretBlockActive,
 		secretBlockSkipLine: b.secretBlockSkipLine,
 		secretBlockIndent:   b.secretBlockIndent,
 		lineIndent:          b.lineIndent,
+		lineFlowDepth:       b.lineFlowDepth,
 		truncated:           b.truncated,
 	}
 	b.mu.Unlock()

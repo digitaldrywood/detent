@@ -174,6 +174,7 @@ var problemSecrets = []*regexp.Regexp{
 	regexp.MustCompile(`(?i)["']?values?["']?\s*[:=]\s*` + problemSecretHeaderRecordValue + `[^{}]*?["']?` + problemSecretHeaderField + `["']?\s*[:=]\s*` + problemSecretHeaderValue),
 	regexp.MustCompile(`(?i)\[\s*["']` + problemSecretHeaderName + `["']\s*,\s*` + problemSecretHeaderRecordValue + `(?:\s*\])?`),
 	regexp.MustCompile(`(?i)["']?` + problemSecretKeyName + `["']?` + problemSecretColonSep + problemSecretStructuredArray),
+	regexp.MustCompile(`(?im)^[ \t]*(?:-[ \t]+)?["']?` + problemSecretKeyName + `["']?` + problemSecretColonSep + `(?:` + problemSecretStructuredArray + `|` + problemSecretDoubleQuoted + `|` + problemSecretSingleQuoted + `|[^\s"'\\{][^\r\n]*)`),
 	regexp.MustCompile(`(?i)["']?` + problemSecretKeyName + `["']?[ \t]*:(?:[ \t]+#[^\r\n]*\r?\n|[ \t]*\r?\n)` + problemSecretYAMLCommentLines + problemSecretStructuredValue),
 	regexp.MustCompile(`(?i)(?:(?:proxy-)?authorization|(?:set-)?cookie)\s*:[^\r\n]*`),
 	regexp.MustCompile(`(?i)'` + problemSecretKeyName + `=(?:[^']*'|[^'\r\n]*)` + problemSecretShellTail),

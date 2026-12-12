@@ -1676,26 +1676,58 @@ func TestRunnerSetupRetainsBoundedRedactedDiagnostics(t *testing.T) {
 	})
 
 	t.Run("YAML multiword plain scalar password", func(t *testing.T) {
-		words := []string{"correct", "horse", "battery", "staple"}
+		defaultWords := []string{"correct", "horse", "battery", "staple"}
 		for _, tc := range []struct {
-			name    string
-			payload string
+			name      string
+			payload   string
+			script    string
+			forbidden []string
 		}{
 			{
-				name:    "same line",
-				payload: "password: correct horse battery staple\nError: MODULE_NOT_FOUND\n",
+				name:      "same line",
+				payload:   "password: correct horse battery staple\nError: MODULE_NOT_FOUND\n",
+				forbidden: defaultWords,
 			},
 			{
-				name:    "indented next line",
-				payload: "password:\n  correct horse battery staple\nError: MODULE_NOT_FOUND\n",
+				name:      "indented next line",
+				payload:   "password:\n  correct horse battery staple\nError: MODULE_NOT_FOUND\n",
+				forbidden: defaultWords,
 			},
 			{
-				name:    "inline comment before indented next line",
-				payload: "password: # configured by CI\n  correct horse battery staple\nError: MODULE_NOT_FOUND\n",
+				name:      "inline comment before indented next line",
+				payload:   "password: # configured by CI\n  correct horse battery staple\nError: MODULE_NOT_FOUND\n",
+				forbidden: defaultWords,
 			},
 			{
-				name:    "comment spanning truncation boundary before indented next line",
-				payload: strings.Repeat("noise line padding padding padding\n", 50) + "password: # " + strings.Repeat("c", 1800) + "\n  correct horse battery staple\nError: MODULE_NOT_FOUND\n",
+				name:      "comment spanning truncation boundary before indented next line",
+				payload:   strings.Repeat("noise line padding padding padding\n", 50) + "password: # " + strings.Repeat("c", 1800) + "\n  correct horse battery staple\nError: MODULE_NOT_FOUND\n",
+				forbidden: defaultWords,
+			},
+			{
+				name:      "comma in block mapping plain scalar",
+				payload:   "password: alpha,bravo\nError: MODULE_NOT_FOUND\n",
+				forbidden: []string{"alpha", "bravo"},
+			},
+			{
+				name:      "leading comma in block mapping plain scalar",
+				payload:   "password: ,bravo\nError: MODULE_NOT_FOUND\n",
+				forbidden: []string{"bravo"},
+			},
+			{
+				name:      "comma in indented next line plain scalar",
+				payload:   "password:\n  alpha,bravo\nError: MODULE_NOT_FOUND\n",
+				forbidden: []string{"alpha", "bravo"},
+			},
+			{
+				name:      "comma suffix split across writes",
+				payload:   "password: " + strings.Repeat("a", runnerSetupOutputLimit+100) + ",bravo\nError: MODULE_NOT_FOUND\n",
+				script:    "printf '%s' \"password: alpha\" >&2\nprintf '%s\\n' ',bravo' >&2\ncat stderr.txt >&2\nexit 1\n",
+				forbidden: []string{"alpha", "bravo"},
+			},
+			{
+				name:      "flow mapping preserves sibling diagnostic",
+				payload:   "{token: alpha, password: bravo, error: Error: MODULE_NOT_FOUND}\n",
+				forbidden: []string{"alpha", "bravo"},
 			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
@@ -1711,7 +1743,11 @@ func TestRunnerSetupRetainsBoundedRedactedDiagnostics(t *testing.T) {
 				if err := os.WriteFile(filepath.Join(root, "stderr.txt"), []byte(tc.payload), 0o600); err != nil {
 					t.Fatal(err)
 				}
-				if err := os.WriteFile(filepath.Join(root, "setup.sh"), []byte("cat stderr.txt >&2\nexit 1\n"), 0o600); err != nil {
+				script := tc.script
+				if script == "" {
+					script = "cat stderr.txt >&2\nexit 1\n"
+				}
+				if err := os.WriteFile(filepath.Join(root, "setup.sh"), []byte(script), 0o600); err != nil {
 					t.Fatal(err)
 				}
 				var logs bytes.Buffer
@@ -1734,7 +1770,7 @@ func TestRunnerSetupRetainsBoundedRedactedDiagnostics(t *testing.T) {
 				if len(problems) != 1 || !strings.Contains(problems[0].ErrorOutput, "Error: MODULE_NOT_FOUND") {
 					t.Fatalf("reported problem missing diagnostic: %+v", problems)
 				}
-				for _, word := range words {
+				for _, word := range tc.forbidden {
 					if strings.Contains(msg, word) {
 						t.Fatalf("error leaked YAML password word %q: %q", word, msg)
 					}
