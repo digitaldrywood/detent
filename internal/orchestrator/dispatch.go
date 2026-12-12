@@ -459,13 +459,25 @@ func (o *Orchestrator) hydrateDispatchIssue(ctx context.Context, state *State, i
 	}
 	for _, hydrated := range issues {
 		if hydrated.ID == issue.ID {
+			merged := mergeIssueTrackerFields(issue, hydrated)
+			association := hydrated
 			if issue.PRVerifiedAt.After(hydrated.PRVerifiedAt) {
-				hydrated.PRNumber, hydrated.PullRequest = issue.PRNumber, issue.PullRequest
+				association = issue
 			}
-			return mergeIssueTrackerFields(issue, hydrated), true
+			if !association.PRVerifiedAt.IsZero() {
+				applyDispatchAssociation(&merged, association)
+			}
+			return merged, true
 		}
 	}
 	return issue, false
+}
+
+func applyDispatchAssociation(issue *connector.Issue, association connector.Issue) {
+	current := cloneIssue(association)
+	issue.PRNumber, issue.PullRequest = current.PRNumber, current.PullRequest
+	issue.PRRepository, issue.PRSource, issue.PRVerifiedAt = current.PRRepository, current.PRSource, current.PRVerifiedAt
+	issue.PRHeadSHA, issue.PRHeadCommittedAt = current.PRHeadSHA, current.PRHeadCommittedAt
 }
 
 func (o *Orchestrator) dispatchCandidates(ctx context.Context, state *State, issues []connector.Issue, now time.Time) {
