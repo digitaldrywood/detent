@@ -517,9 +517,9 @@ func (s *Service) readNativeRecoveryFactsTenant(ctx context.Context, scope hubsc
 		metadata[snapshot.Attempt.ID] = snapshot
 	}
 	hydrated := make(map[string]*tracker.NativeAttempt)
-	loadAttempt := func(id string) (*tracker.NativeAttempt, error) {
+	loadAttempt := func(id string) (bool, error) {
 		if attempt, ok := hydrated[id]; ok {
-			return attempt, nil
+			return attempt != nil, nil
 		}
 		checkpoint, inspected := checkpointsByAttempt[id]
 		snapshot, ok := metadata[id]
@@ -530,12 +530,12 @@ func (s *Service) readNativeRecoveryFactsTenant(ctx context.Context, scope hubsc
 				var missing *hubapi.NativeError
 				if errors.As(err, &missing) && missing.Status == http.StatusNotFound {
 					if checkpoint.UncertainForgeEffect() {
-						return nil, hubapi.NativeRunEventStorageUnavailable()
+						return false, hubapi.NativeRunEventStorageUnavailable()
 					}
 					hydrated[id] = nil
-					return nil, nil
+					return false, nil
 				}
-				return nil, fmt.Errorf("read selected recovery attempt metadata: %w", err)
+				return false, fmt.Errorf("read selected recovery attempt metadata: %w", err)
 			}
 		}
 		if inspected {
@@ -544,11 +544,11 @@ func (s *Service) readNativeRecoveryFactsTenant(ctx context.Context, scope hubsc
 		optional := id != changeAttemptID && id != landingAttemptID && !snapshot.LeaseObservation.Unexpired
 		attempt, found, err := s.hydrateRecoveryAttempt(ctx, snapshot, checkpoint, optional)
 		if err != nil {
-			return nil, fmt.Errorf("hydrate selected recovery attempt: %w", err)
+			return false, fmt.Errorf("hydrate selected recovery attempt: %w", err)
 		}
 		if !found {
 			hydrated[id] = nil
-			return nil, nil
+			return false, nil
 		}
 		attempt.Runtime = attempt.Runtime.WithoutActivitySpans()
 		if id == landingAttemptID && landingValue != nil {
@@ -558,7 +558,7 @@ func (s *Service) readNativeRecoveryFactsTenant(ctx context.Context, scope hubsc
 			attempt.Runtime.Landing = landingValue
 		}
 		hydrated[id] = &attempt
-		return &attempt, nil
+		return true, nil
 	}
 	if len(checkpointCandidates) > 0 {
 		checkpointAttemptID = checkpointCandidates[0].attempt.ID
@@ -575,11 +575,11 @@ func (s *Service) readNativeRecoveryFactsTenant(ctx context.Context, scope hubsc
 		if !checkpoint.PreservesSource() {
 			continue
 		}
-		attempt, err := loadAttempt(id)
+		found, err := loadAttempt(id)
 		if err != nil {
 			return result, err
 		}
-		if attempt != nil {
+		if found {
 			sourceAttemptID = id
 			break
 		}
@@ -606,17 +606,17 @@ func (s *Service) readNativeRecoveryFactsTenant(ctx context.Context, scope hubsc
 		if id == "" || slices.Contains(selected[:index], id) {
 			continue
 		}
-		attempt, err := loadAttempt(id)
+		found, err := loadAttempt(id)
 		if err != nil {
 			return result, err
 		}
-		if attempt == nil {
+		if !found {
 			if id == result.SourceAttemptID {
 				result.SourceAttemptID = ""
 			}
 			continue
 		}
-		result.Attempts = append(result.Attempts, *attempt)
+		result.Attempts = append(result.Attempts, *hydrated[id])
 	}
 	sort.Slice(result.Attempts, func(i, j int) bool { return result.Attempts[i].FencingToken < result.Attempts[j].FencingToken })
 	if attemptPage.Next != (leasestore.AttemptCursor{}) || len(result.Attempts) < len(attemptPage.Items) {

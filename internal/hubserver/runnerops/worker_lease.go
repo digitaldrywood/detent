@@ -35,14 +35,15 @@ import (
 var errLatestRunEventMismatch = fmt.Errorf("latest run event does not continue the running attempt: %w", artifact.ErrIntegrity)
 
 type PreparedLeaseCancellation struct {
-	Expired          bool
-	Attempt          leasestore.Attempt
-	WorkItem         corestore.WorkItem
-	PayloadReference attachment.ArchiveReference
-	Event            tracker.NativeRunEvent
-	History          eventstore.Event
-	cleanupRequired  bool
-	failure          *leasestore.AttemptFailure
+	Expired           bool
+	Attempt           leasestore.Attempt
+	WorkItem          corestore.WorkItem
+	PayloadReference  attachment.ArchiveReference
+	pendingCheckpoint attachment.ArchiveReference
+	Event             tracker.NativeRunEvent
+	History           eventstore.Event
+	cleanupRequired   bool
+	failure           *leasestore.AttemptFailure
 }
 
 type LeaseCommandReader struct {
@@ -675,12 +676,18 @@ func (p *PreparedLeaseCancellation) AttemptCancellation() *leasestore.AttemptCan
 		return nil
 	}
 	attempt := p.Attempt
-	return &leasestore.AttemptCancellation{
+	cancellation := &leasestore.AttemptCancellation{
 		Attempt: leasestore.AttemptEvent{ID: attempt.ID, RunID: attempt.RunID, Fence: leasestore.Fence{LeaseID: attempt.LeaseID, FencingToken: attempt.FencingToken},
 			Sequence: attempt.Sequence + 1, Status: "cancelled", DispatchGeneration: attempt.DispatchGeneration,
 			PayloadObjectKey: p.PayloadReference.Key, PayloadReference: p.PayloadReference, WorkerCleanupRequired: new(p.cleanupRequired), Failure: p.failure, Identity: leasestore.NewAttemptIdentity(p.Event.Data)},
 		History: p.History,
 	}
+	if p.pendingCheckpoint.Key != "" {
+		cancellation.Attempt.CheckpointObjectKey = &p.pendingCheckpoint.Key
+		cancellation.Attempt.CheckpointReference = p.pendingCheckpoint
+		cancellation.Attempt.CheckpointPreservesSource = new(true)
+	}
+	return cancellation
 }
 
 func (s *Service) readLeaseCancellationRun(ctx context.Context, attempt leasestore.Attempt, event eventstore.Event) (*tracker.NativeRunData, error) {
@@ -731,7 +738,19 @@ func (s *Service) prepareAttemptCancellationContent(ctx context.Context, organiz
 			if mismatch := hubrecords.NativeAttemptRunMismatch(snapshot, run); mismatch != nil {
 				return nil, mismatch
 			}
-			return s.prepareCancelledRunContent(ctx, organization, project, lease, attempt, workItem, run, reason, true)
+			prepared, err := s.prepareCancelledRunContent(ctx, organization, project, lease, attempt, workItem, run, reason, true)
+			if err != nil || !run.Handoff.UncertainForgeEffect() {
+				return prepared, err
+			}
+			raw, err := json.Marshal(hubrecords.CheckpointPayload{Checkpoint: run.Handoff, ArtifactIDs: run.ArtifactIDs})
+			if err != nil {
+				return nil, err
+			}
+			prepared.pendingCheckpoint, err = eventstore.NewContent(s.deps.RunDetailStore()).PreparePayload(ctx, organization, raw)
+			if err != nil {
+				return nil, fmt.Errorf("preserve pending publication checkpoint: %w", err)
+			}
+			return prepared, nil
 		}
 		if !errors.Is(err, artifact.ErrMissing) || !hubrecords.IsPermanentArtifactCorruption(err) {
 			return nil, err
