@@ -106,7 +106,9 @@ func writeCheckoutStagingIdentityWithPayload(stagingDir, workdir, projectID, rep
 	return writeCheckoutIdentityFile(filepath.Join(stagingDir, CheckoutIdentityFile), record)
 }
 
-func WriteCheckoutIdentity(checkoutDir, workdir, projectID, repository string) error {
+var errCheckoutNotGitDir = errors.New("checkout is not a git directory")
+
+func WriteCheckoutIdentity(ctx context.Context, checkoutDir, workdir, projectID, repository string) error {
 	dirInfo, err := os.Lstat(checkoutDir)
 	if err != nil {
 		return fmt.Errorf("inspect checkout directory: %w", err)
@@ -129,10 +131,10 @@ func WriteCheckoutIdentity(checkoutDir, workdir, projectID, repository string) e
 	} else if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
 		return fmt.Errorf("checkout git metadata is not a directory: %s", gitDir)
 	}
-	tagCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	tagCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	provisionedTags, err := readCheckoutProvisionedTags(tagCtx, filepath.Dir(canonicalCheckoutRetentionPath(checkoutDir)), gitDir)
-	if err != nil {
+	if err != nil && !errors.Is(err, errCheckoutNotGitDir) {
 		return err
 	}
 	record := CheckoutIdentity{
@@ -149,7 +151,7 @@ func WriteCheckoutIdentity(checkoutDir, workdir, projectID, repository string) e
 
 func readCheckoutProvisionedTags(ctx context.Context, ceiling, gitDir string) (map[string]string, error) {
 	if !isCheckoutGitDir(gitDir) {
-		return nil, nil
+		return nil, errCheckoutNotGitDir
 	}
 	out, err := runCheckoutRetentionGit(ctx, ceiling, gitDir, "--git-dir="+gitDir, "for-each-ref", "--format=%(objectname) %(refname)", "refs/tags")
 	if err != nil {

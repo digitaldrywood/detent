@@ -51,7 +51,7 @@ func TestRunnerCheckoutRetentionReclaimsInterruptedRetirementAfterRestart(t *tes
 	cloneDir := filepath.Join(workspaceRoot, "prj_retire_crash")
 	runGit(base, "clone", "-q", origin, cloneDir)
 	runGit(cloneDir, "remote", "set-url", "origin", cloneURL)
-	if err := WriteCheckoutIdentity(cloneDir, cloneDir, "prj_retire_crash", repo); err != nil {
+	if err := WriteCheckoutIdentity(t.Context(), cloneDir, cloneDir, "prj_retire_crash", repo); err != nil {
 		t.Fatalf("WriteCheckoutIdentity() error = %v", err)
 	}
 
@@ -151,7 +151,7 @@ func TestRunnerCheckoutRetentionReclaimsInterruptedRetirementAfterRestart(t *tes
 		dirtyCloneDir := filepath.Join(subWorkspaceRoot, "prj_retire_dirty")
 		runGit(subBase, "clone", "-q", subOrigin, dirtyCloneDir)
 		runGit(dirtyCloneDir, "remote", "set-url", "origin", cloneURL)
-		if err := WriteCheckoutIdentity(dirtyCloneDir, dirtyCloneDir, "prj_retire_dirty", repo); err != nil {
+		if err := WriteCheckoutIdentity(t.Context(), dirtyCloneDir, dirtyCloneDir, "prj_retire_dirty", repo); err != nil {
 			t.Fatalf("WriteCheckoutIdentity() error = %v", err)
 		}
 
@@ -241,7 +241,7 @@ func TestRunnerCheckoutRetentionReclaimsInterruptedRetirementAfterRestart(t *tes
 		dirtyCloneDir := filepath.Join(subWorkspaceRoot, "prj_retire_dirty_normal")
 		runGit(subBase, "clone", "-q", subOrigin, dirtyCloneDir)
 		runGit(dirtyCloneDir, "remote", "set-url", "origin", cloneURL)
-		if err := WriteCheckoutIdentity(dirtyCloneDir, dirtyCloneDir, "prj_retire_dirty_normal", repo); err != nil {
+		if err := WriteCheckoutIdentity(t.Context(), dirtyCloneDir, dirtyCloneDir, "prj_retire_dirty_normal", repo); err != nil {
 			t.Fatalf("WriteCheckoutIdentity() error = %v", err)
 		}
 
@@ -336,7 +336,7 @@ func TestRunnerCheckoutRetentionReclaimsInterruptedRetirementAfterRestart(t *tes
 				runGit(subBase, "clone", "-q", subOrigin, stagedCheckout)
 				runGit(stagedCheckout, "remote", "set-url", "origin", cloneURL)
 				if tc.isRetire {
-					if err := WriteCheckoutIdentity(stagedCheckout, targetWorkdir, "prj_staging_swap", repo); err != nil {
+					if err := WriteCheckoutIdentity(t.Context(), stagedCheckout, targetWorkdir, "prj_staging_swap", repo); err != nil {
 						t.Fatalf("WriteCheckoutIdentity() error = %v", err)
 					}
 				}
@@ -726,7 +726,7 @@ func TestRunnerCheckoutRetentionSerializesCommonDir(t *testing.T) {
 	cloneDir := filepath.Join(workspaceRoot, "prj_locked")
 	runGit(t, base, "clone", "-q", origin, cloneDir)
 	runGit(t, cloneDir, "remote", "set-url", "origin", cloneURL)
-	if err := WriteCheckoutIdentity(cloneDir, cloneDir, "prj_locked", repo); err != nil {
+	if err := WriteCheckoutIdentity(t.Context(), cloneDir, cloneDir, "prj_locked", repo); err != nil {
 		t.Fatalf("WriteCheckoutIdentity() error = %v", err)
 	}
 
@@ -795,7 +795,7 @@ func TestRunnerCheckoutRetentionSerializesCommonDir(t *testing.T) {
 		ownedDir := filepath.Join(subWorkspaceRoot, "prj_swap")
 		runGit(t, subBase, "clone", "-q", subOrigin, ownedDir)
 		runGit(t, ownedDir, "remote", "set-url", "origin", cloneURL)
-		if err := WriteCheckoutIdentity(ownedDir, ownedDir, "prj_swap", repo); err != nil {
+		if err := WriteCheckoutIdentity(t.Context(), ownedDir, ownedDir, "prj_swap", repo); err != nil {
 			t.Fatalf("WriteCheckoutIdentity() error = %v", err)
 		}
 

@@ -104,7 +104,7 @@ func prepareRunnerCheckoutWithClone(ctx context.Context, selected globalconfig.P
 	if err := clone(ctx, cloneURL, checkoutTarget); err != nil {
 		return err
 	}
-	if err := workspace.WriteCheckoutIdentity(checkoutTarget, selected.Workdir, selected.ID, repository); err != nil {
+	if err := workspace.WriteCheckoutIdentity(ctx, checkoutTarget, selected.Workdir, selected.ID, repository); err != nil {
 		return err
 	}
 	if empty {
