@@ -265,18 +265,20 @@ func (s *Service) applyLinkedIssueRecordOnce(ctx context.Context, scope hubscope
 		}
 		if request.Snapshot.Provenance.UpdatedAt.Before(old.Provenance.UpdatedAt) {
 			snapshotStale = true
-			canAdmitOnStaleSnapshot = labelUpdate && sameLabels(request.Snapshot.Labels, old.Labels)
+			canAdmitOnStaleSnapshot = labelUpdate && sameLabels(request.Snapshot.Labels, old.Labels) && request.Snapshot.Body == old.Body
 		} else if request.Snapshot.Provenance.UpdatedAt.Equal(old.Provenance.UpdatedAt) {
-			if sameLabels(request.Snapshot.Labels, old.Labels) {
+			if sameLabels(request.Snapshot.Labels, old.Labels) && request.Snapshot.Body == old.Body {
 				snapshotStale = true
 				canAdmitOnStaleSnapshot = labelUpdate
 			} else if operation != "github.webhook" || !request.Snapshot.SourceAuthenticated {
 				snapshotStale = true
 			} else if live, liveErr := s.resolveLinkedIssueSnapshot(ctx, scope, canonical); liveErr != nil || live == nil || live.Provenance.UpdatedAt.Before(old.Provenance.UpdatedAt) {
-				narrowed := intersectLabels(old.Labels, request.Snapshot.Labels)
-				if !sameLabels(narrowed, old.Labels) {
+				mergedLabels := mergeConflictLabels(old.Labels, request.Snapshot.Labels)
+				mergedBody := s.mergeConflictBody(ctx, scope, old.Body, request.Snapshot.Body)
+				if !sameLabels(mergedLabels, old.Labels) || mergedBody != old.Body {
 					narrowedSnapshot := old
-					narrowedSnapshot.Labels = narrowed
+					narrowedSnapshot.Labels = mergedLabels
+					narrowedSnapshot.Body = mergedBody
 					narrowedSnapshot.Comments = request.Snapshot.Comments
 					request.Snapshot = narrowedSnapshot
 					conflictNarrowed = true
@@ -292,7 +294,7 @@ func (s *Service) applyLinkedIssueRecordOnce(ctx context.Context, scope hubscope
 				if labelUpdate {
 					scope.ScheduledRepair = s.observeImportedScheduledRepair(ctx, scope, request.Snapshot, true)
 				}
-				if request.Snapshot.Provenance.UpdatedAt.Equal(old.Provenance.UpdatedAt) && sameLabels(request.Snapshot.Labels, old.Labels) {
+				if request.Snapshot.Provenance.UpdatedAt.Equal(old.Provenance.UpdatedAt) && sameLabels(request.Snapshot.Labels, old.Labels) && request.Snapshot.Body == old.Body {
 					snapshotStale = true
 					canAdmitOnStaleSnapshot = labelUpdate
 				}
@@ -546,6 +548,34 @@ func sameLabels(a, b []string) bool {
 	slices.Sort(left)
 	slices.Sort(right)
 	return slices.Equal(left, right)
+}
+
+func mergeConflictLabels(existing, incoming []string) []string {
+	merged := intersectLabels(existing, incoming)
+	if !hasLabelFold(merged, "requires-human-review") {
+		if label, ok := findLabelFold(incoming, "requires-human-review"); ok {
+			merged = append(merged, label)
+		} else if label, ok := findLabelFold(existing, "requires-human-review"); ok {
+			merged = append(merged, label)
+		}
+	}
+	return merged
+}
+
+func (s *Service) mergeConflictBody(ctx context.Context, scope hubscope.NativeScope, existing, incoming string) string {
+	if existing == incoming {
+		return existing
+	}
+	if hasNoDispatchHold(existing) {
+		return existing
+	}
+	if hasNoDispatchHold(incoming) {
+		return incoming
+	}
+	if !s.bodyBreaksScheduledAdmission(ctx, scope, existing) && s.bodyBreaksScheduledAdmission(ctx, scope, incoming) {
+		return incoming
+	}
+	return existing
 }
 
 func intersectLabels(a, b []string) []string {

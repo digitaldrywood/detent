@@ -387,6 +387,57 @@ func TestScheduledWebhookImportEndToEnd(t *testing.T) {
 				labelUpdatedAt: "2026-10-01T00:00:05Z",
 			},
 			{
+				name:      "comment with label then same-timestamp hold label with unavailable read then delayed labeled preserves triage",
+				wantState: "Triage",
+				preLabelWebhook: func(t *testing.T, sendWebhook func(string, string, string, string, []string, string), sendComment func(string, string, string, string, []string), body string) {
+					sendComment("comment-with-label-before-hold-unavail", "IC_comment_before_hold_unavail", "2026-10-01T00:00:05Z", "Operator applied auto-fix label", []string{"hotfix", "detent:auto-fix"})
+					sendWebhook("hold-label-same-ts-unavail", "labeled", "2026-10-01T00:00:05Z", body, []string{"hotfix", "detent:auto-fix", "requires-human-review"}, "requires-human-review")
+				},
+				extraSteps: func(repository, _ string) []restStep {
+					return []restStep{
+						{method: http.MethodGet, path: "/repos/" + repository + "/issues/19", err: errors.New("issue read unavailable")},
+						{method: http.MethodGet, path: "/repos/" + repository + "/issues/19", err: errors.New("issue read unavailable")},
+					}
+				},
+				labelUpdatedAt: "2026-10-01T00:00:05Z",
+			},
+			{
+				name:      "comment with label then same-timestamp edit adding no-dispatch with unavailable read then delayed labeled preserves triage",
+				wantState: "Triage",
+				preLabelWebhook: func(t *testing.T, sendWebhook func(string, string, string, string, []string, string), sendComment func(string, string, string, string, []string), body string) {
+					sendComment("comment-with-label-before-edit-unavail", "IC_comment_before_edit_unavail", "2026-10-01T00:00:05Z", "Operator applied auto-fix label", []string{"hotfix", "detent:auto-fix"})
+					sendWebhook("edit-nodispatch-same-ts-unavail", "edited", "2026-10-01T00:00:05Z", body+"\n<!-- detent:no-dispatch -->", []string{"hotfix", "detent:auto-fix"}, "")
+				},
+				extraSteps: func(repository, _ string) []restStep {
+					return []restStep{
+						{method: http.MethodGet, path: "/repos/" + repository + "/issues/19", err: errors.New("issue read unavailable")},
+						{method: http.MethodGet, path: "/repos/" + repository + "/issues/19", err: errors.New("issue read unavailable")},
+					}
+				},
+				labelUpdatedAt: "2026-10-01T00:00:05Z",
+			},
+			{
+				name:      "comment with label then same-timestamp edit adding no-dispatch with authoritative read then delayed labeled preserves triage",
+				wantState: "Triage",
+				preLabelWebhook: func(t *testing.T, sendWebhook func(string, string, string, string, []string, string), sendComment func(string, string, string, string, []string), body string) {
+					sendComment("comment-with-label-before-edit-live", "IC_comment_before_edit_live", "2026-10-01T00:00:05Z", "Operator applied auto-fix label", []string{"hotfix", "detent:auto-fix"})
+					sendWebhook("edit-nodispatch-same-ts-live", "edited", "2026-10-01T00:00:05Z", body+"\n<!-- detent:no-dispatch -->", []string{"hotfix", "detent:auto-fix"}, "")
+				},
+				extraSteps: func(repository, body string) []restStep {
+					issueResp := map[string]any{
+						"id": 19, "node_id": "I_label_report", "number": 19, "title": "Scheduled Verify failure", "body": body + "\n<!-- detent:no-dispatch -->",
+						"html_url": "https://github.com/" + repository + "/issues/19", "state": "open",
+						"user":   map[string]string{"login": "github-actions[bot]"},
+						"labels": []map[string]string{{"name": "hotfix"}, {"name": "detent:auto-fix"}}, "created_at": "2026-10-01T00:00:00Z", "updated_at": "2026-10-01T00:00:05Z",
+					}
+					return []restStep{
+						{method: http.MethodGet, path: "/repos/" + repository + "/issues/19", response: issueResp},
+						{method: http.MethodGet, path: "/repos/" + repository + "/issues/19", response: issueResp},
+					}
+				},
+				labelUpdatedAt: "2026-10-01T00:00:05Z",
+			},
+			{
 				name:      "same-timestamp labeled differing only in unrelated label admits when authoritative read confirms cached labels",
 				wantState: "Todo",
 				wantAdmit: true,

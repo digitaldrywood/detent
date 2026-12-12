@@ -109,10 +109,55 @@ func validateConfiguredWorkflowPolicy(project projectstore.Record, descriptor po
 	return validateNativeWorkflowPolicy(project, descriptor, found)
 }
 
+func hasNoDispatchHold(body string) bool {
+	return strings.Contains(strings.ToLower(body), "detent:no-dispatch")
+}
+
 func hasLabelFold(labels []string, target string) bool {
 	return slices.ContainsFunc(labels, func(label string) bool {
 		return strings.EqualFold(strings.TrimSpace(label), target)
 	})
+}
+
+func findLabelFold(labels []string, target string) (string, bool) {
+	for _, label := range labels {
+		if strings.EqualFold(strings.TrimSpace(label), target) {
+			return label, true
+		}
+	}
+	return "", false
+}
+
+func (s *Service) bodyBreaksScheduledAdmission(ctx context.Context, scope hubscope.NativeScope, body string) bool {
+	if hasNoDispatchHold(body) {
+		return true
+	}
+	origin, machine := issueorigin.Parse(body)
+	if !machine || origin.Kind != "doctor" || origin.Instance != "github-actions" {
+		return true
+	}
+	approval, err := s.ReadTenantProjectPolicy(ctx, scope.Organization, scope.Project)
+	if err != nil || approval.Policy.ID == "" || approval.Policy.Authored == nil {
+		return false
+	}
+	contract, err := config.ResolvePolicyIssueContract(approval.Policy)
+	if err != nil || contract.ScheduledImportBody() == "" {
+		return false
+	}
+	digests := config.IssueContractSectionDigests(body)
+	for section, digest := range config.IssueContractSectionDigests(contract.ScheduledImportBody()) {
+		if digests[section] != digest {
+			return true
+		}
+	}
+	if repository, repoErr := s.scheduledRepository(ctx, scope); repoErr == nil {
+		for _, item := range gate.ParseScheduledEvidence(body) {
+			if !strings.EqualFold(repository, item.Repository) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (s *Service) ObserveImportedScheduledRepair(ctx context.Context, scope hubscope.NativeScope, snapshot tracker.GitHubIssueSnapshot) *hubscope.NativeScheduledRepair {
