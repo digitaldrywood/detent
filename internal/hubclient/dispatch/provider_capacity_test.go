@@ -16,7 +16,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"testing/synctest"
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/backendcapacity"
@@ -1726,60 +1725,58 @@ func (e *startupRoundTestExecution) RecordRoundVerdict(_ context.Context, verdic
 
 func TestNativeImplementStalledCodexInitializeRoutesToInstanceOwner(t *testing.T) {
 	t.Parallel()
-	synctest.Test(t, func(t *testing.T) {
-		transport := &stalledInitializeTransport{}
-		server, err := codex.NewAppServer(transport)
-		if err != nil {
-			t.Fatalf("codex.NewAppServer() error = %v", err)
-		}
-		backend, err := codex.NewAgentBackend(server, codex.Options{StallTimeout: 30 * time.Second})
-		if err != nil {
-			t.Fatalf("codex.NewAgentBackend() error = %v", err)
-		}
-		workspaces, err := workspace.NewFilesystem(workspace.FilesystemOptions{Root: t.TempDir()})
-		if err != nil {
-			t.Fatalf("workspace.NewFilesystem() error = %v", err)
-		}
-		cfg := config.Default()
-		cfg.Tracker.Kind = config.TrackerHubNative
-		cfg.Codex.StallTimeoutMS = int((30 * time.Second) / time.Millisecond)
-		cfg.Agent.MaxTurnDurationMS = int((5 * time.Minute) / time.Millisecond)
-		localRunner, err := runner.NewRunner(runner.Dependencies{
-			ProcessSource: emptyProcessSource,
-			Workflow:      config.Workflow{Config: cfg, Prompt: "Complete the native issue"},
-			Workspace:     workspaces,
-			AgentBackend:  backend,
-		})
-		if err != nil {
-			t.Fatalf("runner.NewRunner() error = %v", err)
-		}
-
-		execution := &startupRoundTestExecution{}
-		_, err = localRunner.Run(t.Context(), runner.RunRequest{
-			ProjectID: "local",
-			Mode:      runner.RunModeImplement,
-			Execution: execution,
-			Issue:     connector.Issue{ID: "wi_stalled_init", Identifier: "PRJ#1957", State: "Rework"},
-		})
-		if err == nil {
-			t.Fatal("Run() error = nil, want classified startup timeout")
-		}
-		capacityErr, ok := backendcapacity.As(err)
-		if !ok || capacityErr.Details.Type != backendcapacity.ErrorTypeTransientOverload || capacityErr.Details.Kind != backendcapacity.StartupTimeoutKind {
-			t.Fatalf("Run() error = %v (capacity=%+v, %v), want transient startup timeout", err, capacityErr, ok)
-		}
-		decision, attributed := runner.FailureDecision(err)
-		if !attributed || decision.Outcome != "instance" {
-			t.Fatalf("FailureDecision() = %+v, %v, want instance", decision, attributed)
-		}
-		if len(execution.verdicts) != 0 {
-			t.Fatalf("round verdicts recorded on stalled initialize: %+v", execution.verdicts)
-		}
-		if transport.starts != 1 {
-			t.Fatalf("transport starts = %d, want 1 (no round loop continuation or judge)", transport.starts)
-		}
-		if len(transport.methods) != 1 || transport.methods[0] != "initialize" {
-			t.Fatalf("transport methods = %v, want [initialize]", transport.methods)
-		}
+	transport := &stalledInitializeTransport{}
+	server, err := codex.NewAppServer(transport, codex.WithReadTimeout(25*time.Millisecond))
+	if err != nil {
+		t.Fatalf("codex.NewAppServer() error = %v", err)
+	}
+	backend, err := codex.NewAgentBackend(server, codex.Options{StallTimeout: 30 * time.Second})
+	if err != nil {
+		t.Fatalf("codex.NewAgentBackend() error = %v", err)
+	}
+	workspaces, err := workspace.NewFilesystem(workspace.FilesystemOptions{Root: t.TempDir()})
+	if err != nil {
+		t.Fatalf("workspace.NewFilesystem() error = %v", err)
+	}
+	cfg := config.Default()
+	cfg.Tracker.Kind = config.TrackerHubNative
+	cfg.Codex.StallTimeoutMS = int((30 * time.Second) / time.Millisecond)
+	cfg.Agent.MaxTurnDurationMS = int((5 * time.Minute) / time.Millisecond)
+	localRunner, err := runner.NewRunner(runner.Dependencies{
+		ProcessSource: emptyProcessSource,
+		Workflow:      config.Workflow{Config: cfg, Prompt: "Complete the native issue"},
+		Workspace:     workspaces,
+		AgentBackend:  backend,
 	})
+	if err != nil {
+		t.Fatalf("runner.NewRunner() error = %v", err)
+	}
+
+	execution := &startupRoundTestExecution{}
+	_, err = localRunner.Run(t.Context(), runner.RunRequest{
+		ProjectID: "local",
+		Mode:      runner.RunModeImplement,
+		Execution: execution,
+		Issue:     connector.Issue{ID: "wi_stalled_init", Identifier: "PRJ#1957", State: "Rework"},
+	})
+	if err == nil {
+		t.Fatal("Run() error = nil, want classified startup timeout")
+	}
+	capacityErr, ok := backendcapacity.As(err)
+	if !ok || capacityErr.Details.Type != backendcapacity.ErrorTypeTransientOverload || capacityErr.Details.Kind != backendcapacity.StartupTimeoutKind {
+		t.Fatalf("Run() error = %v (capacity=%+v, %v), want transient startup timeout", err, capacityErr, ok)
+	}
+	decision, attributed := runner.FailureDecision(err)
+	if !attributed || decision.Outcome != "instance" {
+		t.Fatalf("FailureDecision() = %+v, %v, want instance", decision, attributed)
+	}
+	if len(execution.verdicts) != 0 {
+		t.Fatalf("round verdicts recorded on stalled initialize: %+v", execution.verdicts)
+	}
+	if transport.starts != 1 {
+		t.Fatalf("transport starts = %d, want 1 (no round loop continuation or judge)", transport.starts)
+	}
+	if len(transport.methods) != 1 || transport.methods[0] != "initialize" {
+		t.Fatalf("transport methods = %v, want [initialize]", transport.methods)
+	}
 }

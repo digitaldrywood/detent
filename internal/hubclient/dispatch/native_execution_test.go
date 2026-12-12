@@ -208,8 +208,14 @@ func TestRetiredControllerRenewsClaimsWithoutReportingOldBuild(t *testing.T) {
 		if _, err := h.scheduler.RenewClaim(t.Context(), issue.ID, time.Now()); err != nil {
 			t.Fatalf("renew active lease while resumed=%t: %v", resumed, err)
 		}
+		if reports.Load() != before {
+			t.Fatalf("lease renewal sent machine report while resumed=%t: before=%d after=%d", resumed, before, reports.Load())
+		}
+		if err := h.scheduler.Heartbeat(t.Context()); err != nil {
+			t.Fatalf("heartbeat while resumed=%t: %v", resumed, err)
+		}
 		if sent := reports.Load() > before; sent != resumed {
-			t.Fatalf("controller machine reports after renewal: sent=%t resumed=%t", sent, resumed)
+			t.Fatalf("controller machine reports after heartbeat: sent=%t resumed=%t", sent, resumed)
 		}
 	}
 	resume = h.scheduler.PauseController()

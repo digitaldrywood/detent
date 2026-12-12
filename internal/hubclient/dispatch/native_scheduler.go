@@ -901,9 +901,6 @@ func (s *Scheduler) renewNativeClaim(ctx context.Context, issueID string, claim 
 	if err := s.checkClaimPolicyApproval(ctx, issueID, claim.lease.PolicyID); err != nil {
 		return orchestrator.Claimed{}, s.nativeClaimError(ctx, issueID, claim.lease.FencingToken, err)
 	}
-	if err := s.ensureNativeMachine(ctx, claim.source); err != nil {
-		return orchestrator.Claimed{}, s.nativeClaimError(ctx, issueID, claim.lease.FencingToken, err)
-	}
 	renewable, err := s.nativeClaimRenewable(ctx, claim)
 	if err != nil {
 		return orchestrator.Claimed{}, s.nativeClaimError(ctx, issueID, claim.lease.FencingToken, err)

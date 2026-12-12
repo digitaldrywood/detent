@@ -20,6 +20,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubclient/dispatch"
 	"github.com/digitaldrywood/detent/internal/isolation"
 	"github.com/digitaldrywood/detent/internal/orchestrator"
+	"github.com/digitaldrywood/detent/internal/policy"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
@@ -253,6 +254,229 @@ func TestRunHeartbeatsRecoversIsolationProbeTimeoutWithBackoff(t *testing.T) {
 		}
 		if problems := api.IsolationProblems(recovered.BackendIsolation, isolation.NativeTrusted, nil); len(problems) != 0 {
 			t.Fatalf("attempt 4: recovered runner still refuses its tier: %+v", problems)
+		}
+	})
+}
+
+func TestRunHeartbeatsAllowsActiveClaimRenewalDuringProbeBackoff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "private", "identity.json")
+		file, err := runnerauth.Initialize(path, "https://hub.test")
+		if err != nil {
+			t.Fatal(err)
+		}
+		file.Identity.OrganizationID = "org_test"
+		file.Identity.ProjectIDs = []tracker.ProjectID{"prj_test"}
+		file.Identity.ExpiresAt = time.Now().Add(runnerauth.CredentialTTL)
+		if err := runnerauth.Save(path, file); err != nil {
+			t.Fatal(err)
+		}
+
+		approved := policy.Descriptor{
+			SourceRevision: strings.Repeat("a", 40),
+			SourceDigest:   policy.Digest([]byte("source")),
+			ConfigDigest:   policy.Digest([]byte("config")),
+			Gates:          policy.Gates{Kind: "command", PlanReview: "human", PlanStopDigest: policy.Digest([]byte("Plan Review")), AutomatedReview: "optional", MergeMethod: "squash"},
+		}.WithID()
+		type nativeCapabilities struct {
+			Version        string   `json:"version"`
+			ProtocolMajors []int    `json:"protocol_majors"`
+			EventSchemas   []int    `json:"event_schema_versions"`
+			Features       []string `json:"features"`
+		}
+
+		var mu sync.Mutex
+		renewals := 0
+		transport := heartbeatRoundTrip(func(r *http.Request) (*http.Response, error) {
+			w := httptest.NewRecorder()
+			w.Header().Set("Content-Type", "application/json")
+			now := time.Now().UTC()
+			switch {
+			case strings.HasSuffix(r.URL.Path, "/capabilities"):
+				_ = json.NewEncoder(w).Encode(nativeCapabilities{
+					Version:        "test",
+					ProtocolMajors: []int{2},
+					EventSchemas:   []int{1},
+					Features:       []string{"native_issues", "scoped_collaboration", "repository_policy", tracker.NativeExecutionCapability},
+				})
+			case strings.HasSuffix(r.URL.Path, "/projects/prj_test"):
+				_ = json.NewEncoder(w).Encode(tracker.NativeProject{ID: "prj_test", Profile: "native"})
+			case strings.HasSuffix(r.URL.Path, "/heartbeat"):
+				_ = json.NewEncoder(w).Encode(runnerauth.RoutingSnapshot{
+					RunnerID: file.Identity.RunnerID,
+					Revision: 1,
+					Routing: runnerauth.Routing{
+						DisplayName:   "Runner",
+						State:         "active",
+						CapacityLimit: 1,
+						IsolationTier: isolation.NativeTrusted,
+					}.Normalized(),
+				})
+			case strings.HasSuffix(r.URL.Path, "/policy/observed"):
+				w.WriteHeader(http.StatusNoContent)
+			case strings.HasSuffix(r.URL.Path, "/routing"):
+				_ = json.NewEncoder(w).Encode(runnerauth.Runner{
+					OrganizationID:   file.Identity.OrganizationID,
+					Binding:          file.Identity.Binding,
+					HostCapacity:     1,
+					ReportedCapacity: 1,
+					Routing: runnerauth.Routing{
+						DisplayName:   "Runner",
+						State:         "active",
+						CapacityLimit: 1,
+						IsolationTier: isolation.NativeTrusted,
+					}.Normalized(),
+				})
+			case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/claims"):
+				_ = json.NewEncoder(w).Encode(tracker.NativeLease{
+					ID:              "lease_1",
+					WorkItemID:      "wi_active",
+					PolicyID:        approved.ID,
+					FencingToken:    1,
+					IsolationPolicy: &isolation.Policy{Tier: isolation.NativeTrusted},
+					ServerTime:      now,
+					ExpiresAt:       now.Add(5 * time.Minute),
+				})
+			case strings.HasSuffix(r.URL.Path, "/work-items/wi_active"):
+				_ = json.NewEncoder(w).Encode(tracker.NativeRecovery{
+					Issue: tracker.NativeIssue{
+						NativeReference:    tracker.NativeReference{OrganizationID: "org_test", ProjectID: "prj_test", WorkItemID: "wi_active", Number: 1957},
+						Title:              "Active issue",
+						State:              "In Progress",
+						SchedulingEligible: new(true),
+					},
+					ContinuationEligible: new(true),
+				})
+			case strings.HasSuffix(r.URL.Path, "/renew"):
+				mu.Lock()
+				renewals++
+				mu.Unlock()
+				_ = json.NewEncoder(w).Encode(tracker.NativeLease{
+					ID:           "lease_1",
+					WorkItemID:   "wi_active",
+					PolicyID:     approved.ID,
+					FencingToken: 1,
+					ServerTime:   now,
+					RenewedAt:    now,
+					ExpiresAt:    now.Add(5 * time.Minute),
+				})
+			case strings.HasSuffix(r.URL.Path, "/validate"):
+				_ = json.NewEncoder(w).Encode(runnerauth.Runner{
+					OrganizationID: file.Identity.OrganizationID,
+					Binding:        file.Identity.Binding,
+				})
+			default:
+				t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+			}
+			return w.Result(), nil
+		})
+
+		client, err := api.New(api.Config{
+			Now:          time.Now,
+			URL:          file.HubURL,
+			IdentityFile: path,
+			HTTPClient:   &http.Client{Transport: transport},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		var probeMu sync.Mutex
+		var probeStarts []time.Time
+		expireProbes := false
+		probeExpired := make(chan time.Time, 1)
+		recovered := make(chan struct{}, 1)
+		scheduler, err := dispatch.NewScheduler(client, dispatch.SchedulerConfig{
+			OrganizationID:    "org_test",
+			NativeProjects:    map[string]tracker.ProjectID{"native": "prj_test"},
+			Machine:           dispatch.Machine{ID: file.Identity.MachineID, Hostname: "host", DisplayName: "host", Capacity: 1, Version: "test"},
+			HeartbeatInterval: 30 * time.Second,
+			LeaseTTL:          time.Minute,
+			Now:               time.Now,
+			IsolationReport: func(probeCtx context.Context) (isolation.Report, []runnerauth.Problem) {
+				probeMu.Lock()
+				probeStarts = append(probeStarts, time.Now())
+				shouldExpire := expireProbes
+				probeMu.Unlock()
+				if shouldExpire {
+					<-probeCtx.Done()
+					select {
+					case probeExpired <- time.Now():
+					default:
+					}
+					return isolation.Report{"example-project/codex": {}}, nil
+				}
+				select {
+				case recovered <- struct{}{}:
+				default:
+				}
+				return isolation.Report{"example-project/codex": {isolation.NativeTrusted}}, nil
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		issues, err := scheduler.FetchCandidateIssues(t.Context(), orchestrator.SchedulingRequest{
+			ProjectID:      "native",
+			Policy:         approved,
+			AdmissionLimit: 1,
+			WorkflowStates: []string{"Todo", "In Progress"},
+		})
+		if err != nil || len(issues) != 1 {
+			t.Fatalf("FetchCandidateIssues() = (%d issues, %v), want 1 active claim", len(issues), err)
+		}
+		select {
+		case <-recovered:
+		default:
+		}
+
+		probeMu.Lock()
+		expireProbes = true
+		probeMu.Unlock()
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			runHeartbeats(ctx, scheduler, nil, func(time.Duration) time.Duration { return 0 }, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		}()
+
+		expiredAt := <-probeExpired
+		synctest.Wait()
+		time.Sleep(10 * time.Second)
+
+		if _, err := scheduler.RenewClaim(ctx, issues[0].ID, time.Now()); err != nil {
+			t.Fatalf("RenewClaim() during probe backoff error = %v, want Hub renewal", err)
+		}
+
+		mu.Lock()
+		gotRenewals := renewals
+		mu.Unlock()
+		if gotRenewals != 1 {
+			t.Fatalf("Hub renewals during probe backoff = %d, want 1", gotRenewals)
+		}
+
+		probeMu.Lock()
+		gotProbesDuringBackoff := len(probeStarts)
+		expireProbes = false
+		probeMu.Unlock()
+		if gotProbesDuringBackoff != 2 {
+			t.Fatalf("probeCount during backoff = %d, want 2 (no second probe before retry is due)", gotProbesDuringBackoff)
+		}
+
+		<-recovered
+		cancel()
+		<-done
+
+		probeMu.Lock()
+		defer probeMu.Unlock()
+		if len(probeStarts) != 3 {
+			t.Fatalf("total probes = %d, want 3", len(probeStarts))
+		}
+		if retryWait := probeStarts[2].Sub(expiredAt); retryWait != 30*time.Second {
+			t.Fatalf("retry probe waited %s after expiry, want 30s", retryWait)
 		}
 	})
 }
