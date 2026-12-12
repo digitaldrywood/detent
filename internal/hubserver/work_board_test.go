@@ -351,7 +351,7 @@ func TestWorkBoardEncodingNegotiation(t *testing.T) {
 		tokenID := hubapi.NewID("credential")
 		rawToken := hubapi.NewID("token")
 		now := service.config.Clock().UTC().Truncate(time.Microsecond)
-		if err := counter.Repository.WriteTenant(t.Context(), org, corestore.Serving, func(w tenantstore.Writer) error {
+		if err := counter.WriteTenant(t.Context(), org, corestore.Serving, func(w tenantstore.Writer) error {
 			row := accessstore.Credential{OrganizationID: org, ID: tokenID, Name: "Example operator " + tokenID, Hash: apikey.HashToken(rawToken), Scope: "operator", NativeOnly: true, Kind: "service", ProjectAccess: "selected", CreatedAt: now, UpdatedAt: now}
 			if err := w.CreateAccessCredential(t.Context(), row); err != nil {
 				return err
@@ -389,7 +389,7 @@ func TestWorkBoardEncodingNegotiation(t *testing.T) {
 				if n != 1 {
 					return
 				}
-				if err := counter.Repository.WriteTenant(t.Context(), org, corestore.Serving, func(w tenantstore.Writer) error {
+				if err := counter.WriteTenant(t.Context(), org, corestore.Serving, func(w tenantstore.Writer) error {
 					return w.DeleteAccessTokenGrant(t.Context(), cred.ID, fixture.project.ID)
 				}); err != nil {
 					t.Errorf("revoke token grant: %v", err)
