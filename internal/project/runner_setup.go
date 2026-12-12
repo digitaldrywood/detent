@@ -32,8 +32,8 @@ const (
 	runnerSetupCleanupTimeout    = 15 * time.Second
 	runnerSetupMaxSymlinkHops    = 40
 	runnerSetupMaxSubmoduleDepth = 8
-	runnerSetupSecretKeyName     = `(?:[a-z0-9_]*(?:token|secret|password|api[_-]?key|credential)[a-z0-9_]*|[a-z0-9_]*_auth|(?:proxy[_-])?authorization|(?:set[_-])?cookie)`
-	runnerSetupSecretHeaderName  = `(?:(?:proxy[_-])?authorization|(?:set[_-])?cookie|[a-z0-9_-]*(?:token|secret|password|api[_-]?key|credential)[a-z0-9_-]*)`
+	runnerSetupSecretKeyName     = `(?:[a-z0-9_]*(?:token|secret|password|passphrase|passwd|private[_-]?key|api[_-]?key|credential)[a-z0-9_]*|[a-z0-9_]*_auth|(?:proxy[_-])?authorization|(?:set[_-])?cookie)`
+	runnerSetupSecretHeaderName  = `(?:(?:proxy[_-])?authorization|(?:set[_-])?cookie|[a-z0-9_-]*(?:token|secret|password|passphrase|passwd|private[_-]?key|api[_-]?key|credential)[a-z0-9_-]*)`
 )
 
 type runnerSetupTupleState uint8
@@ -48,7 +48,7 @@ var (
 	runnerSetupURLCredentials          = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)[^\s/?#"]+@`)
 	runnerSetupPEMBegin                = regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY[A-Z0-9 ]*-----`)
 	runnerSetupPEMEnd                  = regexp.MustCompile(`-----END [A-Z0-9 ]*PRIVATE KEY[A-Z0-9 ]*-----`)
-	runnerSetupQuotedSecretStart       = regexp.MustCompile(`(?i)(?:'` + runnerSetupSecretKeyName + `=|"` + runnerSetupSecretKeyName + `=|["']?` + runnerSetupSecretKeyName + `["']?\s*[:=]\s*['"]|["']?` + runnerSetupSecretKeyName + `["']?\s*:\s*\[|--(?:[a-z_-]*(?:token|secret|password|api[_-]?key|credential)[a-z_-]*|[a-z_-]*_auth)\s+['"]|\B--(?:proxy-)?user(?:=|[ \t]+)['"]|\B-[uU][ \t]*(?:'[^'\r\n:]*:|"[^"\r\n:]*:)|\B--cookie(?:=|[ \t]+)['"]|(?-i:\B-b[ \t]*(?:'[^'\r\n=]*=|"[^"\r\n=]*=))|\b(?:machine[ \t]+\S+|default)(?:[ \t]+(?:login|account)[ \t]+\S+)*[ \t]+password[ \t]+['"]|(?m:^[ \t]*(?:(?:login|account)[ \t]+\S+[ \t]+)*password[ \t]+['"]))`)
+	runnerSetupQuotedSecretStart       = regexp.MustCompile(`(?i)(?:'` + runnerSetupSecretKeyName + `=|"` + runnerSetupSecretKeyName + `=|["']?` + runnerSetupSecretKeyName + `["']?\s*[:=]\s*['"]|["']?` + runnerSetupSecretKeyName + `["']?\s*:\s*\[|--(?:[a-z_-]*(?:token|secret|password|passphrase|passwd|private[_-]?key|api[_-]?key|credential)[a-z_-]*|[a-z_-]*_auth)\s+['"]|\B--(?:proxy-)?user(?:=|[ \t]+)['"]|\B-[uU][ \t]*(?:'[^'\r\n:]*:|"[^"\r\n:]*:)|\B--cookie(?:=|[ \t]+)['"]|(?-i:\B-b[ \t]*(?:'[^'\r\n=]*=|"[^"\r\n=]*=))|\b(?:machine[ \t]+\S+|default)(?:[ \t]+(?:login|account)[ \t]+\S+)*[ \t]+password[ \t]+['"]|(?m:^[ \t]*(?:(?:login|account)[ \t]+\S+[ \t]+)*password[ \t]+['"]))`)
 	runnerSetupStructuredSecretPending = regexp.MustCompile(`(?i)["']?` + runnerSetupSecretKeyName + `["']?[ \t]*:`)
 	runnerSetupYAMLSecretBlockStart    = regexp.MustCompile(`(?i)^([ \t]*)(?:-[ \t]+)?["']?` + runnerSetupSecretKeyName + `["']?[ \t]*:[ \t]*[|>](?:[+-][1-9]?|[1-9][+-]?)?[ \t]*(?:#[^\r\n]*)?\r?\n`)
 	runnerSetupYAMLBlockIndicator      = regexp.MustCompile(`^[|>](?:[+-][1-9]?|[1-9][+-]?)?[ \t]*(?:#[^\r\n]*)?\r?\n`)

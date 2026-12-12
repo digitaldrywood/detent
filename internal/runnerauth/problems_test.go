@@ -261,6 +261,18 @@ func TestProblemDetails(t *testing.T) {
 			forbidden: []string{"fixture-word"},
 			required:  "MODULE_NOT_FOUND",
 		},
+		{
+			name:      "YAML passphrase plain scalar",
+			input:     "passphrase: example phrase\nError: MODULE_NOT_FOUND",
+			forbidden: []string{"example", "phrase"},
+			required:  "MODULE_NOT_FOUND",
+		},
+		{
+			name:      "env and flag passphrase",
+			input:     "ssh_passphrase=example --passphrase 'second phrase'\nError: MODULE_NOT_FOUND",
+			forbidden: []string{"example", "second", "phrase"},
+			required:  "MODULE_NOT_FOUND",
+		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			p := SanitizeProblem(Problem{ErrorOutput: test.input, Check: test.input})

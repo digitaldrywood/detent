@@ -1769,6 +1769,16 @@ func TestRunnerSetupRetainsBoundedRedactedDiagnostics(t *testing.T) {
 				payload:   "{\n  \"credentials\": {\n" + strings.Repeat("    \"pad\": \"padding-line-padding-line\",\n", 60) + "    \"pass\": \"fixture-word\"\n  }\n}\nError: MODULE_NOT_FOUND\n",
 				forbidden: []string{"fixture-word"},
 			},
+			{
+				name:      "passphrase plain scalar",
+				payload:   "passphrase: example phrase\nError: MODULE_NOT_FOUND\n",
+				forbidden: []string{"example", "phrase"},
+			},
+			{
+				name:      "passphrase spanning truncation boundary",
+				payload:   "passphrase: |\n" + strings.Repeat("  pad pad pad pad\n", 120) + "  example phrase\nError: MODULE_NOT_FOUND\n",
+				forbidden: []string{"example", "phrase"},
+			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				root := t.TempDir()
