@@ -54,6 +54,7 @@ type ProviderOutageReader interface {
 	ListProviderOutages(context.Context) ([]providercapacity.Outage, error)
 	ListProviderOutagesByLease(context.Context, string, int64) ([]providercapacity.Outage, error)
 	ProviderOutage(context.Context, providercapacity.OutageScope) (providercapacity.Outage, bool, error)
+	OwnedProviderOutageProbe(context.Context, providercapacity.OutageScope, ProviderOutageProbeOwner, time.Time) (providercapacity.Outage, bool, error)
 	MatchingProviderOutage(context.Context, providercapacity.OutageScope) (providercapacity.Outage, bool, error)
 	MatchingProviderOutageForReport(context.Context, providercapacity.Report) (providercapacity.Outage, bool, error)
 }

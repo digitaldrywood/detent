@@ -81,10 +81,20 @@ func nullableRecordTime(value time.Time) any {
 
 func clampString(value string, limit int) string {
 	value = strings.TrimSpace(value)
+	if limit <= 0 {
+		return ""
+	}
 	if len(value) <= limit {
 		return value
 	}
-	return value[:limit]
+	end := 0
+	for i := range value {
+		if i > limit {
+			break
+		}
+		end = i
+	}
+	return value[:end]
 }
 
 func (s *session) ListProviderOutages(ctx context.Context) ([]providercapacity.Outage, error) {
@@ -141,6 +151,41 @@ func (s *session) ProviderOutage(ctx context.Context, scope providercapacity.Out
 		FROM provider_outages
 		WHERE organization_id=$1 AND backend_id=$2 AND backend_kind=$3 AND provider=$4`,
 		s.organization, scope.BackendID, scope.BackendKind, scope.Provider))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return providercapacity.Outage{}, false, nil
+	}
+	if err != nil {
+		return providercapacity.Outage{}, false, mapError(ctx, err)
+	}
+	return item, true, nil
+}
+
+func (s *session) OwnedProviderOutageProbe(ctx context.Context, scope providercapacity.OutageScope, owner claimstore.ProviderOutageProbeOwner, now time.Time) (providercapacity.Outage, bool, error) {
+	scope = scope.Normalize()
+	if err := scope.Validate(); err != nil || now.IsZero() || owner.FencingToken < 0 || owner.ProbeAttempt < 0 {
+		return providercapacity.Outage{}, false, claimstore.ErrInvalidCandidateFact
+	}
+	item, err := scanProviderOutage(s.db.QueryRow(ctx, `SELECT `+providerOutageColumns+`
+		FROM provider_outages
+		WHERE organization_id=$1
+			AND backend_id=$2
+			AND backend_kind=$3
+			AND ($4='' OR provider='' OR provider=$4)
+			AND `+probeOwnerPredicate("$6", "$7", "$8", "$9", "$10", "$11", "$5")+`
+		ORDER BY CASE WHEN provider=$4 THEN 1 ELSE 0 END DESC, provider DESC
+		LIMIT 1`,
+		s.organization,
+		scope.BackendID,
+		scope.BackendKind,
+		scope.Provider,
+		recordTime(now),
+		clampString(owner.IssueID, 256),
+		clampString(owner.RunnerID, 128),
+		clampString(owner.LeaseID, 128),
+		owner.FencingToken,
+		owner.ProbeAttempt,
+		clampString(owner.ClaimID, 128),
+	))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return providercapacity.Outage{}, false, nil
 	}
@@ -250,38 +295,16 @@ func (s *session) UpsertProviderOutage(ctx context.Context, outage providercapac
 		next_probe_at=CASE
 			WHEN (provider_outages.probe_issue_id<>'' AND (provider_outages.probe_expires_at IS NULL OR provider_outages.probe_expires_at>EXCLUDED.updated_at))
 				OR $19
-				OR provider_outages.probe_attempts>EXCLUDED.probe_attempts
+				OR provider_outages.probe_attempts<>EXCLUDED.probe_attempts
+				OR (provider_outages.last_observed_at=EXCLUDED.last_observed_at AND provider_outages.next_probe_at IS NOT NULL AND provider_outages.next_probe_at<=provider_outages.last_observed_at)
 				OR (provider_outages.last_probe_at IS NOT NULL AND provider_outages.last_probe_at>=EXCLUDED.last_observed_at AND provider_outages.next_probe_at IS NOT NULL AND (EXCLUDED.next_probe_at IS NULL OR provider_outages.next_probe_at>EXCLUDED.next_probe_at))
 			THEN provider_outages.next_probe_at
 			ELSE EXCLUDED.next_probe_at
 		END,
-		last_probe_at=CASE
-			WHEN (provider_outages.probe_issue_id<>'' AND (provider_outages.probe_expires_at IS NULL OR provider_outages.probe_expires_at>EXCLUDED.updated_at))
-				OR $19
-				OR provider_outages.probe_attempts>EXCLUDED.probe_attempts
-			THEN provider_outages.last_probe_at
-			ELSE EXCLUDED.last_probe_at
-		END,
-		last_probe_result=CASE
-			WHEN (provider_outages.probe_issue_id<>'' AND (provider_outages.probe_expires_at IS NULL OR provider_outages.probe_expires_at>EXCLUDED.updated_at))
-				OR $19
-				OR provider_outages.probe_attempts>EXCLUDED.probe_attempts
-			THEN provider_outages.last_probe_result
-			ELSE EXCLUDED.last_probe_result
-		END,
-		last_probe_detail=CASE
-			WHEN (provider_outages.probe_issue_id<>'' AND (provider_outages.probe_expires_at IS NULL OR provider_outages.probe_expires_at>EXCLUDED.updated_at))
-				OR $19
-				OR provider_outages.probe_attempts>EXCLUDED.probe_attempts
-			THEN provider_outages.last_probe_detail
-			ELSE EXCLUDED.last_probe_detail
-		END,
-		probe_attempts=CASE
-			WHEN (provider_outages.probe_issue_id<>'' AND (provider_outages.probe_expires_at IS NULL OR provider_outages.probe_expires_at>EXCLUDED.updated_at))
-				OR $19
-			THEN provider_outages.probe_attempts
-			ELSE GREATEST(provider_outages.probe_attempts,EXCLUDED.probe_attempts)
-		END,
+		last_probe_at=provider_outages.last_probe_at,
+		last_probe_result=provider_outages.last_probe_result,
+		last_probe_detail=provider_outages.last_probe_detail,
+		probe_attempts=provider_outages.probe_attempts,
 		probe_claim_id=CASE
 			WHEN provider_outages.probe_issue_id<>'' AND (provider_outages.probe_expires_at IS NULL OR provider_outages.probe_expires_at>EXCLUDED.updated_at)
 			THEN provider_outages.probe_claim_id
@@ -367,7 +390,8 @@ func (s *session) ScheduleProviderOutageProbe(ctx context.Context, scope provide
 		return providercapacity.Outage{}, false, err
 	}
 	row, err := scanProviderOutage(s.db.QueryRow(ctx, `UPDATE provider_outages
-		SET next_probe_at=$5,
+		SET last_observed_at=GREATEST(last_observed_at,$5),
+			next_probe_at=$5,
 			probe_attempts=0,
 			probe_claim_id='',
 			probe_issue_id='',

@@ -4606,6 +4606,34 @@ type ProjectWorkflowTransition struct {
 	TransitionRank int64
 }
 
+type ProviderOutage struct {
+	OrganizationID       tracker.OrganizationID
+	BackendID            string
+	BackendKind          string
+	Provider             string
+	Kind                 string
+	Reason               string
+	Trigger              string
+	DetectedAt           time.Time
+	LastObservedAt       time.Time
+	ResetAt              *time.Time
+	ResumeAt             *time.Time
+	NextProbeAt          *time.Time
+	LastProbeAt          *time.Time
+	LastProbeResult      string
+	LastProbeDetail      string
+	ProbeAttempts        int32
+	ProbeClaimID         string
+	ProbeIssueID         string
+	ProbeRunnerID        string
+	ProbeLeaseID         string
+	ProbeFencingToken    int64
+	ProbeClaimedAt       *time.Time
+	ProbeExpiresAt       *time.Time
+	QuotaReadUnsupported bool
+	UpdatedAt            time.Time
+}
+
 type ProviderReservation struct {
 	OrganizationID     tracker.OrganizationID
 	LeaseID            string

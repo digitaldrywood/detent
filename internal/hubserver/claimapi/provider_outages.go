@@ -125,30 +125,17 @@ func (d Deps) MutateProviderOutageTenant(ctx context.Context, scope hubscope.Nat
 			if mutation.ObservedAt != nil && !mutation.ObservedAt.IsZero() && !mutation.ObservedAt.After(now) {
 				observedAt = mutation.ObservedAt.UTC()
 			}
-			readOutage := w.ProviderOutage
 			if mutation.CapacityProbe {
-				readOutage = w.MatchingProviderOutage
-			}
-			existing, found, err := readOutage(ctx, outageScope)
-			if err != nil {
-				return err
-			}
-			priorLastProbeAt := existing.LastProbeAt
-			priorNextProbeAt := existing.NextProbeAt
-			priorResumeAt := existing.ResumeAt
-			if !mutation.CapacityProbe && found && observedAt.Before(existing.LastObservedAt) {
-				evaluated := existing.EvaluateProbe(now)
-				response.Outage = &evaluated
-				return nil
-			}
-			if mutation.CapacityProbe {
-				if !found {
-					return ProviderWait("provider_probe_stale", "Provider outage probe ownership has changed")
-				}
 				if err := validateActiveProbeLease(ctx, w, probeOwner.LeaseID, probeOwner.FencingToken, now); err != nil {
 					return err
 				}
-				existing.Scope = outageScope
+				existing, found, err := w.OwnedProviderOutageProbe(ctx, outageScope, probeOwner, now)
+				if err != nil {
+					return err
+				}
+				if !found {
+					return ProviderWait("provider_probe_stale", "Provider outage probe ownership has changed")
+				}
 				existing.Kind = strings.TrimSpace(mutation.Kind)
 				existing.Reason = strings.TrimSpace(mutation.Reason)
 				existing.Trigger = strings.TrimSpace(mutation.Trigger)
@@ -183,6 +170,18 @@ func (d Deps) MutateProviderOutageTenant(ctx context.Context, scope hubscope.Nat
 					return err
 				}
 				evaluated := saved.EvaluateProbe(now)
+				response.Outage = &evaluated
+				return nil
+			}
+			existing, found, err := w.ProviderOutage(ctx, outageScope)
+			if err != nil {
+				return err
+			}
+			priorLastProbeAt := existing.LastProbeAt
+			priorNextProbeAt := existing.NextProbeAt
+			priorResumeAt := existing.ResumeAt
+			if found && observedAt.Before(existing.LastObservedAt) {
+				evaluated := existing.EvaluateProbe(now)
 				response.Outage = &evaluated
 				return nil
 			}
@@ -370,7 +369,7 @@ func (d Deps) MutateProviderOutageTenant(ctx context.Context, scope hubscope.Nat
 			if err := validateActiveProbeLease(ctx, w, probeOwner.LeaseID, probeOwner.FencingToken, now); err != nil {
 				return err
 			}
-			existing, found, err := w.MatchingProviderOutage(ctx, outageScope)
+			existing, found, err := w.OwnedProviderOutageProbe(ctx, outageScope, probeOwner, now)
 			if err != nil {
 				return err
 			}
@@ -385,7 +384,7 @@ func (d Deps) MutateProviderOutageTenant(ctx context.Context, scope hubscope.Nat
 			delay := providercapacity.OutageProbeDelayForAttempt(attempts)
 			nextProbeAt := providercapacity.OutageBoundedProbeAt(existing.ResumeAt, failedAt.Add(delay), failedAt)
 			saved, err := w.DeferProviderOutageProbe(ctx, claimstore.ProviderOutageProbeDefer{
-				Scope:           outageScope,
+				Scope:           existing.Scope,
 				Owner:           probeOwner,
 				FailedAt:        failedAt,
 				NextProbeAt:     nextProbeAt,

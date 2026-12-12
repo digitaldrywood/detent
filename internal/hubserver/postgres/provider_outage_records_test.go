@@ -675,6 +675,142 @@ func TestUpsertProviderOutagePreservesConcurrentProbeClaim(t *testing.T) {
 		}
 	})
 
+	t.Run("ordinary_report_preserves_committed_credential_reset", func(t *testing.T) {
+		resetAt := baseTime.Add(10 * time.Second)
+		for _, tc := range []struct {
+			name       string
+			observedAt time.Time
+			updatedAt  time.Time
+		}{
+			{
+				name:       "earlier_observation",
+				observedAt: baseTime.Add(5 * time.Second),
+				updatedAt:  baseTime.Add(12 * time.Second),
+			},
+			{
+				name:       "same_timestamp_observation",
+				observedAt: resetAt,
+				updatedAt:  resetAt,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				key := scope
+				key.Provider = "cred-reset-" + tc.name
+				seeded := providercapacity.Outage{
+					Scope:           key,
+					Kind:            "http_503",
+					Reason:          "upstream 503 with backoff",
+					Trigger:         "worker_failure",
+					DetectedAt:      baseTime.Add(-20 * time.Minute),
+					LastObservedAt:  baseTime,
+					ResumeAt:        baseTime.Add(20 * time.Minute),
+					NextProbeAt:     baseTime.Add(20 * time.Minute),
+					LastProbeAt:     baseTime,
+					LastProbeResult: "capacity_exhausted",
+					LastProbeDetail: "attempt 2 failed",
+					ProbeAttempts:   2,
+					UpdatedAt:       baseTime,
+				}
+				if err := repository.WriteTenant(ctx, org, corestore.Serving, func(w tenantstore.Writer) error {
+					if _, _, err := w.DeleteProviderOutage(ctx, key); err != nil {
+						return err
+					}
+					_, err := w.UpsertProviderOutage(ctx, seeded)
+					return err
+				}); err != nil {
+					t.Fatalf("seed outage with attempts: %v", err)
+				}
+
+				aRead := make(chan struct{})
+				bCommitted := make(chan struct{})
+				t.Cleanup(func() {
+					select {
+					case <-bCommitted:
+					default:
+						close(bCommitted)
+					}
+				})
+
+				type txResult struct {
+					outage providercapacity.Outage
+					err    error
+				}
+				aDone := make(chan txResult, 1)
+				go func() {
+					var saved providercapacity.Outage
+					err := repository.WriteTenant(ctx, org, corestore.Serving, func(w tenantstore.Writer) error {
+						existing, found, err := w.ProviderOutage(ctx, key)
+						if err != nil {
+							return err
+						}
+						if !found || existing.ProbeAttempts != 2 {
+							return fmt.Errorf("tx A expected attempt-2 outage, got found=%t outage=%+v", found, existing)
+						}
+						close(aRead)
+						<-bCommitted
+						existing.Reason = "delayed ordinary report before credential change"
+						existing.LastObservedAt = tc.observedAt
+						existing.ResumeAt = tc.observedAt.Add(20 * time.Minute)
+						existing.NextProbeAt = tc.observedAt.Add(20 * time.Minute)
+						existing.UpdatedAt = tc.updatedAt
+						saved, err = w.UpsertProviderOutage(ctx, existing)
+						return err
+					})
+					aDone <- txResult{outage: saved, err: err}
+				}()
+
+				select {
+				case <-aRead:
+				case res := <-aDone:
+					t.Fatalf("tx A exited before reading outage: err=%v outage=%+v", res.err, res.outage)
+				}
+
+				if err := repository.WriteTenant(ctx, org, corestore.Serving, func(w tenantstore.Writer) error {
+					scheduled, ok, err := w.ScheduleProviderOutageProbe(ctx, key, resetAt)
+					if err != nil {
+						return err
+					}
+					if !ok || scheduled.ProbeAttempts != 0 || !scheduled.NextProbeAt.Equal(resetAt) {
+						return fmt.Errorf("tx B schedule reset = (%+v, %t), want attempts=0 next=%s", scheduled, ok, resetAt)
+					}
+					return nil
+				}); err != nil {
+					t.Fatalf("tx B credential reset: %v", err)
+				}
+				close(bCommitted)
+
+				res := <-aDone
+				if res.err != nil {
+					t.Fatalf("tx A delayed upsert failed: %v", res.err)
+				}
+
+				var persisted providercapacity.Outage
+				var found bool
+				if err := repository.ReadTenant(ctx, org, corestore.Serving, func(r tenantstore.Reader) error {
+					var err error
+					persisted, found, err = r.ProviderOutage(ctx, key)
+					return err
+				}); err != nil {
+					t.Fatalf("fresh runner read after credential reset race: %v", err)
+				}
+				if !found {
+					t.Fatal("outage missing after credential reset race")
+				}
+
+				for label, got := range map[string]providercapacity.Outage{
+					"tx A returned": res.outage,
+					"fresh read":    persisted,
+				} {
+					evaluated := got.EvaluateProbe(resetAt)
+					if got.ProbeAttempts != 0 || !got.NextProbeAt.Equal(resetAt) || !evaluated.ProbeEligible || evaluated.ProbeDueReason != "next_probe_due" {
+						t.Fatalf("%s lost committed credential reset: attempts=%d next=%s eligible=%t reason=%q (want attempts=0 next=%s eligible=true reason=next_probe_due)",
+							label, got.ProbeAttempts, got.NextProbeAt, evaluated.ProbeEligible, evaluated.ProbeDueReason, resetAt)
+					}
+				}
+			})
+		}
+	})
+
 }
 
 func TestMatchingProviderOutageForReportPrecedence(t *testing.T) {

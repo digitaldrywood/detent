@@ -8,6 +8,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/digitaldrywood/detent/internal/providercapacity"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
@@ -1632,6 +1633,174 @@ func TestProviderOutagesAndProbeRecoveryAcrossRunnersAndTenantsPostgres(t *testi
 			t.Fatalf("replacement read at Hub + 5m = %+v (server_time=%s), want NextProbeAt=%s due", due, dueList.ServerTime, wantNext)
 		}
 		mutate(runnerA1, tracker.ProviderOutageMutation{Action: "clear", ScopeFilter: scope.BackendID}, http.StatusOK)
+	})
+
+	t.Run("wide probe failure and defer derive backoff from owned row not narrower outage", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			finish func(mutate func(runnerFixture, providercapacity.OutageScope, tracker.ProviderOutageMutation, int) tracker.ProviderOutageMutationResponse, wideScope providercapacity.OutageScope, claimed providercapacity.Outage) tracker.ProviderOutageMutationResponse
+		}{
+			{
+				name: "report_probe_failure",
+				finish: func(mutate func(runnerFixture, providercapacity.OutageScope, tracker.ProviderOutageMutation, int) tracker.ProviderOutageMutationResponse, wideScope providercapacity.OutageScope, claimed providercapacity.Outage) tracker.ProviderOutageMutationResponse {
+					return mutate(runnerA1, wideScope, tracker.ProviderOutageMutation{
+						Action:        "report",
+						CapacityProbe: true,
+						Kind:          "http_503",
+						Reason:        "wide outage still failing on attempt 2",
+						ProbeClaimID:  claimed.ProbeClaimID,
+						ProbeIssueID:  claimed.ProbeIssueID,
+						ProbeAttempt:  claimed.ProbeAttempts,
+					}, http.StatusOK)
+				},
+			},
+			{
+				name: "defer_probe",
+				finish: func(mutate func(runnerFixture, providercapacity.OutageScope, tracker.ProviderOutageMutation, int) tracker.ProviderOutageMutationResponse, wideScope providercapacity.OutageScope, claimed providercapacity.Outage) tracker.ProviderOutageMutationResponse {
+					return mutate(runnerA1, wideScope, tracker.ProviderOutageMutation{
+						Action:          "defer_probe",
+						ProbeClaimID:    claimed.ProbeClaimID,
+						ProbeIssueID:    claimed.ProbeIssueID,
+						ProbeAttempt:    claimed.ProbeAttempts,
+						LastProbeResult: "failed",
+						LastProbeDetail: "wide probe deferred on attempt 2",
+					}, http.StatusOK)
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				backendID := "overlap-" + tc.name
+				wideScope := providercapacity.OutageScope{BackendID: backendID, BackendKind: "codex"}
+				narrowScope := providercapacity.OutageScope{BackendID: backendID, BackendKind: "codex", Provider: "openai"}
+				mutate := func(runner runnerFixture, scope providercapacity.OutageScope, request tracker.ProviderOutageMutation, status int) tracker.ProviderOutageMutationResponse {
+					t.Helper()
+					request.Scope = scope
+					rec := performHubAPIRequest(t, tenantA.service, http.MethodPost, tenantA.base+"/provider-outages", runner.redemption.Credential, request)
+					requireNativeStatus(t, rec, status)
+					var response tracker.ProviderOutageMutationResponse
+					if status == http.StatusOK {
+						decodeHubResponse(t, rec, &response)
+					}
+					return response
+				}
+				findOutage := func(runner runnerFixture, target providercapacity.OutageScope) *providercapacity.Outage {
+					t.Helper()
+					var list tracker.ProviderOutageList
+					decodeHubResponse(t, performHubAPIRequest(t, tenantA.service, http.MethodGet, tenantA.base+"/provider-outages", runner.redemption.Credential, nil), &list)
+					for i := range list.Items {
+						if list.Items[i].Scope == target {
+							return &list.Items[i]
+						}
+					}
+					return nil
+				}
+
+				initial := mutate(runnerA1, wideScope, tracker.ProviderOutageMutation{
+					Action: "report",
+					Kind:   "http_503",
+					Reason: "backend-wide 503",
+				}, http.StatusOK)
+				if initial.Outage == nil {
+					t.Fatal("initial wide outage was nil")
+				}
+
+				setNow(initial.Outage.NextProbeAt)
+				claim1 := mutate(runnerA1, wideScope, tracker.ProviderOutageMutation{
+					Action:       "claim_probe",
+					ProbeIssueID: "wi_wide_attempt_1",
+				}, http.StatusOK)
+				if claim1.Outage == nil || claim1.Outage.ProbeAttempts != 1 {
+					t.Fatalf("claim1 = %+v, want attempt 1", claim1.Outage)
+				}
+				fail1 := mutate(runnerA1, wideScope, tracker.ProviderOutageMutation{
+					Action:        "report",
+					CapacityProbe: true,
+					Kind:          "http_503",
+					Reason:        "wide outage failed attempt 1",
+					ProbeClaimID:  claim1.Outage.ProbeClaimID,
+					ProbeIssueID:  claim1.Outage.ProbeIssueID,
+					ProbeAttempt:  claim1.Outage.ProbeAttempts,
+				}, http.StatusOK)
+				if fail1.Outage == nil {
+					t.Fatal("fail1 outage was nil")
+				}
+
+				setNow(fail1.Outage.NextProbeAt)
+				claim2 := mutate(runnerA1, wideScope, tracker.ProviderOutageMutation{
+					Action:       "claim_probe",
+					ProbeIssueID: "wi_wide_attempt_2",
+				}, http.StatusOK)
+				if claim2.Outage == nil || claim2.Outage.ProbeAttempts != 2 {
+					t.Fatalf("claim2 = %+v, want attempt 2", claim2.Outage)
+				}
+
+				narrow := mutate(runnerA1, narrowScope, tracker.ProviderOutageMutation{
+					Action: "report",
+					Kind:   "http_503",
+					Reason: "new provider-specific 503 with zero attempts",
+				}, http.StatusOK)
+				if narrow.Outage == nil || narrow.Outage.ProbeAttempts != 0 {
+					t.Fatalf("narrow outage = %+v, want attempt 0", narrow.Outage)
+				}
+
+				finishAt := getNow()
+				wantNext := finishAt.Add(20 * time.Minute)
+				finished := tc.finish(mutate, wideScope, *claim2.Outage)
+				if finished.Outage == nil || finished.Outage.Scope != wideScope || finished.Outage.ProbeAttempts != 2 || !finished.Outage.NextProbeAt.Equal(wantNext) {
+					t.Fatalf("%s response = %+v, want wide scope attempt 2 NextProbeAt=%s (20m)", tc.name, finished.Outage, wantNext)
+				}
+
+				setNow(finishAt.Add(10 * time.Minute))
+				atMin10 := findOutage(runnerA2, wideScope)
+				if atMin10 == nil || atMin10.ProbeEligible || atMin10.ProbeDueReason != "waiting_for_next_probe" || !atMin10.NextProbeAt.Equal(wantNext) || atMin10.ProbeAttempts != 2 {
+					t.Fatalf("replacement runner at minute 10 = %+v, want held until %s", atMin10, wantNext)
+				}
+
+				setNow(wantNext)
+				atMin20 := findOutage(runnerA2, wideScope)
+				if atMin20 == nil || !atMin20.ProbeEligible || atMin20.ProbeDueReason != "next_probe_due" || !atMin20.NextProbeAt.Equal(wantNext) {
+					t.Fatalf("replacement runner at minute 20 = %+v, want eligible at %s", atMin20, wantNext)
+				}
+
+				mutate(runnerA1, wideScope, tracker.ProviderOutageMutation{Action: "clear", ScopeFilter: backendID}, http.StatusOK)
+			})
+		}
+	})
+
+	t.Run("multibyte outage reason spanning clamp boundary persists valid utf8", func(t *testing.T) {
+		scope := providercapacity.OutageScope{BackendID: "utf8-clamp-backend", BackendKind: "codex", Provider: "openai"}
+		prefix := strings.Repeat("a", 1022)
+		multibyteReason := prefix + "—upstream-gateway-timeout"
+		rec := performHubAPIRequest(t, tenantA.service, http.MethodPost, tenantA.base+"/provider-outages", runnerA1.redemption.Credential, tracker.ProviderOutageMutation{
+			Action: "report",
+			Scope:  scope,
+			Kind:   "http_503",
+			Reason: multibyteReason,
+		})
+		requireNativeStatus(t, rec, http.StatusOK)
+		var resp tracker.ProviderOutageMutationResponse
+		decodeHubResponse(t, rec, &resp)
+		if resp.Outage == nil || !utf8.ValidString(resp.Outage.Reason) || len(resp.Outage.Reason) > 1024 || resp.Outage.Reason != prefix {
+			t.Fatalf("report response = %+v, want valid UTF-8 clamped reason %q (len=%d)", resp.Outage, prefix, len(prefix))
+		}
+
+		var replacement tracker.ProviderOutageList
+		decodeHubResponse(t, performHubAPIRequest(t, tenantA.service, http.MethodGet, tenantA.base+"/provider-outages", runnerA2.redemption.Credential, nil), &replacement)
+		var found *providercapacity.Outage
+		for i := range replacement.Items {
+			if replacement.Items[i].Scope == scope {
+				found = &replacement.Items[i]
+				break
+			}
+		}
+		if found == nil || !utf8.ValidString(found.Reason) || found.Reason != prefix {
+			t.Fatalf("replacement read after multibyte reason = %+v, want persisted reason %q", found, prefix)
+		}
+		clearRec := performHubAPIRequest(t, tenantA.service, http.MethodPost, tenantA.base+"/provider-outages", runnerA1.redemption.Credential, tracker.ProviderOutageMutation{
+			Action:      "clear",
+			ScopeFilter: scope.BackendID,
+		})
+		requireNativeStatus(t, clearRec, http.StatusOK)
 	})
 
 }
