@@ -1089,6 +1089,7 @@ func (r *Runner) prepareExecutionCompletion(ctx context.Context, req RunRequest,
 			diagnostics.HostOperation("workspace.finalize_native_work", r.now(), resultErr, false)
 		}()
 	}
+	defer r.startRuntimeHeartbeat(ctx, req, nativeRuntimePhase(req))()
 	finalizationErr := executionCancellation(req)
 	var incomplete *workspace.SourceFinalizationIncomplete
 	if req.finalizeNativeWork && !req.reviewOnly && finalizationErr == nil && ctx.Err() == nil && !req.retainCheckpoint {
@@ -1717,6 +1718,52 @@ func prepareNoChangeReviewWorkspace(ctx context.Context, req RunRequest, input N
 	return &cloned, cleanup, nil
 }
 
+const finalizationHeartbeatInterval = time.Minute
+
+func (r *Runner) emitRuntimeHeartbeat(ctx context.Context, req RunRequest, phase string, at time.Time) error {
+	runtime, ok := req.Execution.(RuntimeExecution)
+	if !ok {
+		return nil
+	}
+	return runtime.ObserveRuntime(ctx, tracker.NativeRuntimeObservation{
+		LocalAttemptID: req.WorkAttemptID,
+		Generation:     req.Generation,
+		Phase:          phase,
+		HeartbeatAt:    at,
+	})
+}
+
+func (r *Runner) startRuntimeHeartbeat(ctx context.Context, req RunRequest, phase string) func() {
+	if _, ok := req.Execution.(RuntimeExecution); !ok {
+		return func() {}
+	}
+	nowFn := r.now
+	if nowFn == nil {
+		nowFn = func() time.Time { return time.Now().UTC() }
+	}
+	beatCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(finalizationHeartbeatInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-beatCtx.Done():
+				return
+			case <-ticker.C:
+				if err := r.emitRuntimeHeartbeat(beatCtx, req, phase, nowFn()); errors.Is(err, ErrExecutionAuthorityUnavailable) {
+					return
+				}
+			}
+		}
+	}()
+	return func() {
+		cancel()
+		<-done
+	}
+}
+
 func (r *Runner) validateNativeChange(ctx context.Context, req RunRequest) (err error) {
 	defer func() { err = failedStep("validator", err) }()
 	if approved, err := r.auditNativeChange(ctx, req); err != nil || !approved {
@@ -1745,6 +1792,7 @@ func (r *Runner) validateNativeChange(ctx context.Context, req RunRequest) (err 
 	_, _, backend, routeErr := agentselect.SelectBackendForRole(runtime.backendSet(), req.Issue, runworkspace.SelectorContext(req.SelectorContext, workflow), RoleValidator)
 	ctx, cancel := r.finalizationContext(ctx, r.nativeWorkTimeout(workflow.Config, backend, durationFromMillis(cfg.TurnTimeoutMS)), NewCancellationCause(context.DeadlineExceeded, "runner.finalization"))
 	defer cancel()
+	defer r.startRuntimeHeartbeat(ctx, req, "validation")()
 	input, err := execution.ValidatorVersion(ctx)
 	if err != nil || input.Version == nil {
 		if err != nil {
@@ -1819,6 +1867,7 @@ func (r *Runner) reviewNativeChange(ctx context.Context, req RunRequest) (approv
 	_, _, backend, routeErr := agentselect.SelectBackendForRole(runtime.backendSet(), req.Issue, runworkspace.SelectorContext(req.SelectorContext, workflow), RoleReview)
 	ctx, cancel := r.finalizationContext(ctx, r.nativeWorkTimeout(workflow.Config, backend, 0), NewCancellationCause(context.DeadlineExceeded, "runner.finalization"))
 	defer cancel()
+	defer r.startRuntimeHeartbeat(ctx, req, "validation")()
 	input, err := execution.ReviewVersion(ctx)
 	if err != nil || input.Version == nil {
 		return err == nil, err

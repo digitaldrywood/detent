@@ -51,7 +51,7 @@ if [ "$platform_fresh" -eq 0 ]; then
   passed_lanes=""
 fi
 
-echo "Validating $branch @ $sha on $host (6 lanes, 2-way waves, \$0 Fly cost):"
+echo "Validating $branch @ $sha on $host (6 lanes, sequential, \$0 Fly cost):"
 for mode in "${modes[@]}"; do
   lane_ctx="sprite-ci/$mode"
   if printf '%s\n' "$passed_lanes" | grep -Fxq "$lane_ctx"; then
@@ -64,7 +64,7 @@ echo "Logs: $log_dir"
 
 gh api -X POST "repos/$repository/statuses/$sha" -f context="$context" -f state=pending -f description="Prometheus Linux validation running" >/dev/null
 
-# Fetch once on the remote host before fanning out waves so parallel lanes never race on git refs.
+# Fetch once on the remote host before running lanes so git refs never race.
 ssh "$host" bash -s -- "$branch" "$remote_repo" <<'FETCH'
   set -euo pipefail
   DETENT_BRANCH="$1"
@@ -86,9 +86,11 @@ run_lane() {
     export TZ=UTC
     export PATH="$HOME/.local/bin:/usr/local/go/bin:/usr/lib/postgresql/17/bin:/usr/local/bin:/usr/bin:/bin"
     export PLAYWRIGHT_BROWSERS_PATH="$HOME/.cache/ms-playwright"
+    export GOCACHE="$HOME/.cache/detent-validate/go-build"
+    export GOLANGCI_LINT_CACHE="$HOME/.cache/detent-validate/golangci-lint"
     export DETENT_TOOLS_CACHE="$HOME/.cache/detent-validate/tools"
     run_root="$HOME/.cache/detent-validate/run"
-    mkdir -p -m 700 "$DETENT_TOOLS_CACHE" "$run_root"
+    mkdir -p -m 700 "$GOCACHE" "$GOLANGCI_LINT_CACHE" "$DETENT_TOOLS_CACHE" "$run_root"
     repo_dir="$(eval echo "$DETENT_REPO")"
     out="$(mktemp -d "${run_root}/${DETENT_MODE}.XXXXXX")"
     chmod 700 "$out"
@@ -153,45 +155,26 @@ started=$SECONDS
 failed=0
 skipped_count=0
 summary=()
-waves=(
-  "lint-build app-browser"
-  "race-1 race-2"
-  "full-2 full-1"
-)
 
-for wave in "${waves[@]}"; do
-  wave_pids=()
-  wave_modes=()
-  wave_logs=()
-  for mode in $wave; do
-    lane_ctx="sprite-ci/$mode"
-    log_file="$log_dir/$mode.log"
-    if printf '%s\n' "$passed_lanes" | grep -Fxq "$lane_ctx"; then
-      echo "[$host $mode] skipped (already green on $sha)"
-      skipped_count=$((skipped_count + 1))
-      continue
-    fi
-    wave_modes+=("$mode")
-    wave_logs+=("$log_file")
-    run_lane "$mode" "$log_file" &
-    wave_pids+=($!)
-  done
-  for idx in "${!wave_pids[@]}"; do
-    mode="${wave_modes[$idx]}"
-    log_file="${wave_logs[$idx]}"
-    lane_ctx="sprite-ci/$mode"
-    rc=0
-    wait "${wave_pids[$idx]}" || rc=$?
-    lane_elapsed=$((SECONDS - started))
-    echo "[$host $mode] exit=$rc elapsed=${lane_elapsed}s (log: $log_file)"
-    if [ "$rc" -eq 0 ]; then
-      gh api -X POST "repos/$repository/statuses/$sha" -f context="$lane_ctx" -f state=success -f description="Passed on $host in ${lane_elapsed}s" >/dev/null || true
-    else
-      gh api -X POST "repos/$repository/statuses/$sha" -f context="$lane_ctx" -f state=failure -f description="Failed on $host (exit=$rc) after ${lane_elapsed}s" >/dev/null || true
-      failed=1
-      summary+=("$mode=$rc")
-    fi
-  done
+for mode in "${modes[@]}"; do
+  lane_ctx="sprite-ci/$mode"
+  log_file="$log_dir/$mode.log"
+  if printf '%s\n' "$passed_lanes" | grep -Fxq "$lane_ctx"; then
+    echo "[$host $mode] skipped (already green on $sha)"
+    skipped_count=$((skipped_count + 1))
+    continue
+  fi
+  rc=0
+  run_lane "$mode" "$log_file" || rc=$?
+  lane_elapsed=$((SECONDS - started))
+  echo "[$host $mode] exit=$rc elapsed=${lane_elapsed}s (log: $log_file)"
+  if [ "$rc" -eq 0 ]; then
+    gh api -X POST "repos/$repository/statuses/$sha" -f context="$lane_ctx" -f state=success -f description="Passed on $host in ${lane_elapsed}s" >/dev/null || true
+  else
+    gh api -X POST "repos/$repository/statuses/$sha" -f context="$lane_ctx" -f state=failure -f description="Failed on $host (exit=$rc) after ${lane_elapsed}s" >/dev/null || true
+    failed=1
+    summary+=("$mode=$rc")
+  fi
 done
 
 elapsed=$((SECONDS - started))
