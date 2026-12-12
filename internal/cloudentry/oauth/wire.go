@@ -6,6 +6,21 @@ const Scope = "detent:mcp"
 
 const ScopeCLI = "detent:cli"
 
+const DeviceGrantType = "urn:ietf:params:oauth:grant-type:device_code"
+
+const DeviceLifetime = 10 * time.Minute
+
+const DevicePollInterval = 5 * time.Second
+
+type DeviceAuthorization struct {
+	DeviceCode              string `json:"device_code"`
+	UserCode                string `json:"user_code"`
+	VerificationURI         string `json:"verification_uri"`
+	VerificationURIComplete string `json:"verification_uri_complete"`
+	ExpiresIn               int    `json:"expires_in"`
+	Interval                int    `json:"interval"`
+}
+
 const AccessPrefix = "oauth_access_"
 
 const AccessLifetime = time.Hour

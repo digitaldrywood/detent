@@ -9,7 +9,7 @@ import { CapacityPanel } from "../../src/app/fleet/CapacityPanel.tsx";
 import { ProviderSummary } from "../../src/app/usage/ProviderSummary.tsx";
 import { RunnersSectionView as RunnersList } from "../../src/app/fleet/RunnersSection.tsx";
 import type { SpritePoolMember } from "../../src/app/fleet/runnerPresentation.ts";
-import { spriteBootstrapPin } from "../../src/app/fleet/EnrollRunner.tsx";
+import { RunnerSetupSteps, spriteBootstrapPin } from "../../src/app/fleet/EnrollRunner.tsx";
 import type { FleetResponse, RunnerRouting } from "../../src/contracts/account.ts";
 import { decodeFleet, type SuggestedLimit } from "../../src/contracts/account.ts";
 import { useRunnerSuggestions } from "../../src/app/fleet/runnerSuggestions.ts";
@@ -35,6 +35,17 @@ const ROUTING: RunnerRouting = {
 };
 const RUNNER = { can_edit_projects: true, ...FLEET.runners[0]!, editable: true, claim_refusal_reason: "", routing: ROUTING, revision: 7 };
 const PROJECTS = [{ id: "prj_known", name: "Known project" }, { id: "prj_second", name: "Second project" }];
+
+it.each([false, true])("shows remote browser approval instructions (project-only: %s)", (projectOnly) => {
+  render(<RunnerSetupSteps projectOnly={projectOnly} hubUrl="https://hub.example.test" projectName="example-project" />);
+  const approval = screen.getByText("Approve in the browser").closest("li");
+  expect(approval?.textContent).toContain("--remote");
+  expect(approval?.textContent).toContain("detent connect --help");
+  expect(approval?.textContent).toContain("sign in, enter the code and confirm the computer");
+  expect(approval?.textContent).toContain("Approve within 10 minutes");
+  expect(approval?.textContent).toContain("Leave the command running until it reports connected");
+  expect(approval?.textContent).not.toContain("127.0.0.1");
+});
 
 function RunnersSectionView(props: React.ComponentProps<typeof RunnersList> & {
   onSaveRouting?: React.ComponentProps<typeof RunnerDetailPage>["onSave"];

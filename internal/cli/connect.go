@@ -56,20 +56,23 @@ type connectResult struct {
 }
 
 type connectDeps struct {
-	version      string
-	goos         string
-	lookupEnv    func(string) string
-	startService runnerServiceStarter
-	httpClient   *http.Client
-	openBrowser  func(context.Context, string) error
-	hostname     func() (string, error)
-	getwd        func() (string, error)
-	gitOrigin    func(context.Context, string) (string, error)
-	checkCommand func(context.Context, string, ...string) bool
-	probe        func(context.Context, globalconfig.Config) (isolation.Report, []runnerauth.Problem)
-	register     func(*cobra.Command, connectRegisterInput) error
-	interactive  func(io.Reader) bool
-	resolvePaths func(configPath, workspaceRoot string) (runnerPaths, error)
+	version       string
+	goos          string
+	lookupEnv     func(string) string
+	startService  runnerServiceStarter
+	httpClient    *http.Client
+	openBrowser   func(context.Context, string) error
+	approvalTimer func(time.Duration) *time.Timer
+	approvalNow   func() time.Time
+	approvalRand  func(int64) int64
+	hostname      func() (string, error)
+	getwd         func() (string, error)
+	gitOrigin     func(context.Context, string) (string, error)
+	checkCommand  func(context.Context, string, ...string) bool
+	probe         func(context.Context, globalconfig.Config) (isolation.Report, []runnerauth.Problem)
+	register      func(*cobra.Command, connectRegisterInput) error
+	interactive   func(io.Reader) bool
+	resolvePaths  func(configPath, workspaceRoot string) (runnerPaths, error)
 }
 
 type connectRegisterInput struct {
@@ -106,14 +109,14 @@ func newConnectCommand(version string, lookupEnv func(string) string, startServi
 func newConnectCommandWithDeps(deps connectDeps) *cobra.Command {
 	var hubURL, name, isolationTier, configPath, workspaceRoot, projectName, provider string
 	var capacity int
-	var service, noBrowser, noProject, yes, force bool
+	var service, noBrowser, remote, noProject, yes, force bool
 
 	cmd := &cobra.Command{
 		Use:   "connect",
 		Short: "Sign in to Detent Cloud, enroll this computer as a runner, and optionally link this repository",
 		Long: "Checks local coding tools, signs in to Detent Cloud in your browser without copy-pasting tokens, " +
 			"enrolls this computer as a background runner, and offers to link the current Git repository as a project.",
-		Example:      "detent connect\ndetent connect --no-browser\ndetent connect --force\ndetent connect --yes --name \"Build host\"",
+		Example:      "detent connect\ndetent connect --remote\ndetent connect --force\ndetent connect --yes --name \"Build host\"",
 		Args:         NoArgs,
 		SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, _ []string) error {
@@ -128,6 +131,7 @@ func newConnectCommandWithDeps(deps connectDeps) *cobra.Command {
 				capacity:      capacity,
 				service:       service,
 				noBrowser:     noBrowser,
+				remote:        remote,
 				noProject:     noProject,
 				yes:           yes,
 				force:         force,
@@ -143,7 +147,8 @@ func newConnectCommandWithDeps(deps connectDeps) *cobra.Command {
 	cmd.Flags().StringVar(&configPath, "config", "", "runner configuration path (default: ~/.config/detent-runner/global.yaml)")
 	cmd.Flags().StringVar(&workspaceRoot, "workspace-root", "", "where project checkouts live (default: ~/detent-runner)")
 	cmd.Flags().BoolVar(&service, "service", true, "install and start the runner as a background service")
-	cmd.Flags().BoolVar(&noBrowser, "no-browser", false, "print the sign-in URL instead of opening a browser")
+	cmd.Flags().BoolVar(&noBrowser, "no-browser", false, "print the loopback sign-in URL instead of opening a browser")
+	cmd.Flags().BoolVar(&remote, "remote", false, "sign in with a code in a browser on another computer")
 	cmd.Flags().StringVar(&projectName, "project", "", "project name to create or link for the current repository")
 	cmd.Flags().BoolVar(&noProject, "no-project", false, "skip linking the current Git repository")
 	cmd.Flags().BoolVar(&yes, "yes", false, "accept defaults without prompting")
@@ -162,6 +167,7 @@ type connectOptions struct {
 	capacity      int
 	service       bool
 	noBrowser     bool
+	remote        bool
 	noProject     bool
 	yes           bool
 	force         bool
@@ -247,7 +253,18 @@ func runConnect(cmd *cobra.Command, deps connectDeps, opts connectOptions) error
 		client = &http.Client{Timeout: 30 * time.Second, Transport: transport}
 	}
 
-	tokenResp, err := connectOAuthLogin(ctx, client, baseURL, runnerName, opts.noBrowser || isHeadlessSession(deps.lookupEnv), deps.openBrowser, errOut)
+	in := cmd.InOrStdin()
+	ssh := isHeadlessSession(deps.lookupEnv)
+	remote := opts.remote
+	if !remote && ssh && !opts.yes && deps.interactive != nil && deps.interactive(in) {
+		remote = confirmConnectPromptDefaultNo(in, errOut, "Is your browser on a different computer than this one? [y/N] ")
+	}
+	var tokenResp oauth.TokenResponse
+	if remote {
+		tokenResp, err = connectOAuthDeviceLogin(ctx, client, baseURL, runnerName, deps.approvalNow, deps.approvalTimer, deps.approvalRand, errOut)
+	} else {
+		tokenResp, err = connectOAuthLogin(ctx, client, baseURL, runnerName, opts.noBrowser || ssh, deps.openBrowser, deps.approvalTimer, errOut)
+	}
 	if err != nil {
 		return err
 	}
@@ -295,7 +312,7 @@ func runConnect(cmd *cobra.Command, deps connectDeps, opts connectOptions) error
 		tokenResp.OrganizationID,
 		tokenResp.OrganizationName,
 		runnerName,
-		cmd.InOrStdin(),
+		in,
 		errOut,
 	)
 	if err != nil {
@@ -364,8 +381,8 @@ func runConnect(cmd *cobra.Command, deps connectDeps, opts connectOptions) error
 			wantProject = path.Base(detectedRepo)
 		}
 		link := opts.yes
-		if !link && deps.interactive != nil && deps.interactive(cmd.InOrStdin()) {
-			link = confirmConnectPrompt(cmd.InOrStdin(), errOut, fmt.Sprintf("Link %s as project %q? [Y/n] ", detectedRepo, wantProject))
+		if !link && deps.interactive != nil && deps.interactive(in) {
+			link = confirmConnectPrompt(in, errOut, fmt.Sprintf("Link %s as project %q? [Y/n] ", detectedRepo, wantProject))
 		}
 		if link {
 			projectID, err := linkConnectProject(ctx, client, orgURL, tokenResp.OrganizationID, tokenResp.AccessToken, wantProject, detectedRepo)
@@ -492,6 +509,7 @@ func connectOAuthLogin(
 	runnerName string,
 	noBrowser bool,
 	openBrowser func(context.Context, string) error,
+	newTimer func(time.Duration) *time.Timer,
 	statusOut io.Writer,
 ) (oauth.TokenResponse, error) {
 	var lc net.ListenConfig
@@ -508,8 +526,9 @@ func connectOAuthLogin(
 		}
 	}()
 
-	redirectURI := fmt.Sprintf("http://%s/callback", listener.Addr().String())
-	registered, err := registerConnectOAuthClient(ctx, client, baseURL, runnerName, redirectURI)
+	redirect := url.URL{Scheme: "http", Host: listener.Addr().String(), Path: "/callback"}
+	redirectURI := redirect.String()
+	registered, err := registerConnectOAuthClient(ctx, client, baseURL, runnerName, redirectURI, "authorization_code")
 	if err != nil {
 		return oauth.TokenResponse{}, err
 	}
@@ -539,48 +558,21 @@ func connectOAuthLogin(
 	}
 	authURL := baseURL + "/oauth/authorize?" + authParams.Encode()
 
-	type callbackResult struct {
-		code        string
-		runnerScope string
-		err         error
-	}
-	results := make(chan callbackResult, 1)
-
+	results := make(chan connectCallback, 1)
 	mux := http.NewServeMux()
-	mux.HandleFunc("/callback", func(w http.ResponseWriter, r *http.Request) {
-		q := r.URL.Query()
-		if q.Get("state") != state {
-			http.Error(w, "Invalid sign-in state.", http.StatusBadRequest)
+	mux.HandleFunc(redirect.Path, func(w http.ResponseWriter, r *http.Request) {
+		result, valid := validateConnectCallback(r.URL.Query(), state, baseURL)
+		if !valid {
+			writeConnectCallbackPage(w, http.StatusBadRequest, "This approval could not be completed", connectCallbackReturn)
 			return
 		}
-		if iss := strings.TrimRight(q.Get("iss"), "/"); iss != "" && iss != baseURL {
-			http.Error(w, "Unexpected authorization issuer.", http.StatusBadRequest)
-			return
-		}
-		if errCode := q.Get("error"); errCode != "" {
-			w.Header().Set("Content-Type", "text/html; charset=utf-8")
-			w.WriteHeader(http.StatusOK)
-			if _, err := io.WriteString(w, "<!doctype html><html><body><h1>Sign-in cancelled</h1><p>You can close this tab and return to your terminal.</p></body></html>"); err != nil {
-				slog.Warn("write oauth callback response", "error", err)
-			}
-			select {
-			case results <- callbackResult{err: fmt.Errorf("sign-in cancelled (%s)", errCode)}:
-			default:
-			}
-			return
-		}
-		code := q.Get("code")
-		if code == "" {
-			http.Error(w, "Missing authorization code.", http.StatusBadRequest)
-			return
-		}
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		w.WriteHeader(http.StatusOK)
-		if _, err := io.WriteString(w, "<!doctype html><html><body><h1>Detent CLI connected</h1><p>You can close this tab and return to your terminal.</p></body></html>"); err != nil {
-			slog.Warn("write oauth callback response", "error", err)
+		if result.err != nil {
+			writeConnectCallbackPage(w, http.StatusOK, "Approval cancelled", connectCallbackReturn)
+		} else {
+			writeConnectCallbackPage(w, http.StatusOK, "Approval received", "Return to your terminal to finish connecting.")
 		}
 		select {
-		case results <- callbackResult{code: code, runnerScope: q.Get("runner_scope")}:
+		case results <- result:
 		default:
 		}
 	})
@@ -604,29 +596,29 @@ func connectOAuthLogin(
 		<-serveDone
 	}()
 
-	if !noBrowser && openBrowser != nil {
-		if err := openBrowser(ctx, authURL); err == nil {
-			fmt.Fprintf(statusOut, "\nOpened browser to sign in and approve this computer.\nIf it did not open, visit:\n  %s\n\nWaiting for approval...\n", authURL)
-		} else {
-			fmt.Fprintf(statusOut, "\nOpen this URL in your browser to sign in and approve this computer:\n  %s\n\nWaiting for approval...\n", authURL)
-		}
-	} else {
-		fmt.Fprintf(statusOut, "\nOpen this URL in your browser to sign in and approve this computer:\n  %s\n\nWaiting for approval...\n", authURL)
+	instructions := "Open this URL in your browser to sign in and approve this computer."
+	if !noBrowser && openBrowser != nil && openBrowser(ctx, authURL) == nil {
+		instructions = "Opened your browser to sign in and approve this computer. If it did not open, use this URL."
 	}
+	fmt.Fprintf(statusOut, "\n%s\n%s\n\nApprove only once. This link expires in 10 minutes.\nIf your browser is on a different computer, stop this and run detent connect --remote.\n\nWaiting for approval...\n", instructions, authURL)
 
-	waitTimer := time.NewTimer(5 * time.Minute)
+	if newTimer == nil {
+		newTimer = time.NewTimer
+	}
+	waitTimer := newTimer(10 * time.Minute)
 	defer waitTimer.Stop()
 
-	var cb callbackResult
+	var cb connectCallback
 	select {
 	case cb = <-results:
 	case serveErr := <-serveErrCh:
 		return oauth.TokenResponse{}, fmt.Errorf("serve sign-in callback: %w", serveErr)
 	case <-waitTimer.C:
-		return oauth.TokenResponse{}, errors.New("timed out waiting for browser sign-in approval")
+		return oauth.TokenResponse{}, errors.New("approval was not received. Run detent connect again")
 	case <-ctx.Done():
 		return oauth.TokenResponse{}, ctx.Err()
 	}
+
 	if cb.err != nil {
 		return oauth.TokenResponse{}, cb.err
 	}
@@ -641,7 +633,67 @@ func connectOAuthLogin(
 	return token, nil
 }
 
-func registerConnectOAuthClient(ctx context.Context, client *http.Client, baseURL, runnerName, redirectURI string) (oauth.Client, error) {
+type connectCallback struct {
+	code        string
+	runnerScope string
+	err         error
+}
+
+func validateConnectCallback(query url.Values, state, issuer string) (connectCallback, bool) {
+	if query.Get("state") != state {
+		return connectCallback{}, false
+	}
+	if iss := strings.TrimRight(query.Get("iss"), "/"); iss != "" && iss != issuer {
+		return connectCallback{}, false
+	}
+	if errCode := query.Get("error"); errCode != "" {
+		return connectCallback{err: fmt.Errorf("sign-in cancelled (%s)", errCode)}, true
+	}
+	code := query.Get("code")
+	if code == "" {
+		return connectCallback{}, false
+	}
+	return connectCallback{code: code, runnerScope: query.Get("runner_scope")}, true
+}
+
+const connectCallbackReturn = "You can close this tab and return to your terminal."
+
+const connectCallbackPage = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>%s · Detent</title>
+<style>
+:root { color-scheme: dark; --background: #0b0d10; --foreground: #edf0f4; --card: #11151b; --border: #262b33; --accent: #2dd4bf; }
+@media (prefers-color-scheme: light) {
+  :root { color-scheme: light; --background: #f7f8fa; --foreground: #1a1f27; --card: #ffffff; --border: #e4e7ec; --accent: #0f766e; }
+}
+body { box-sizing: border-box; margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 1rem; background: var(--background); color: var(--foreground); font: 1rem/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+main { max-width: 26rem; padding: 1.75rem; border: 1px solid var(--border); border-radius: .75rem; background: var(--card); }
+svg { display: block; width: 2rem; height: 2rem; color: var(--accent); }
+h1 { margin: .75rem 0 .5rem; font-size: 1.5rem; line-height: 1.25; }
+p { margin: 0; }
+</style>
+</head>
+<body>
+<main>
+<svg viewBox="0 0 100 100" aria-hidden="true" fill="currentColor"><path fill-rule="evenodd" d="M22 15 H50 C73 15 87 31 87 50 C87 69 73 85 50 85 H22 Z M41 32 H50 C63 32 70 41 70 50 C70 59 63 68 50 68 H41 Z"/><circle cx="51.5" cy="55.5" r="7.4"/></svg>
+<h1>%s</h1>
+<p>%s</p>
+</main>
+</body>
+</html>`
+
+func writeConnectCallbackPage(w http.ResponseWriter, status int, title, message string) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(status)
+	if _, err := fmt.Fprintf(w, connectCallbackPage, title, title, message); err != nil {
+		slog.Warn("write oauth callback response", "error", err)
+	}
+}
+
+func registerConnectOAuthClient(ctx context.Context, client *http.Client, baseURL, runnerName, redirectURI, grantType string) (oauth.Client, error) {
 	clientName := "Detent CLI (" + runnerName + ")"
 	if len(clientName) > 120 {
 		clientName = clientName[:120]
@@ -650,7 +702,7 @@ func registerConnectOAuthClient(ctx context.Context, client *http.Client, baseUR
 		Name:          clientName,
 		RedirectURIs:  []string{redirectURI},
 		AuthMethod:    "none",
-		GrantTypes:    []string{"authorization_code", "refresh_token"},
+		GrantTypes:    []string{grantType, "refresh_token"},
 		ResponseTypes: []string{"code"},
 	})
 	if err != nil {

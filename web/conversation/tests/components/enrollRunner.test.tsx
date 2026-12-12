@@ -559,6 +559,15 @@ describe("the Enroll dialog", () => {
     expect(draft).toContain("command -v detent");
     expect(draft).toContain("ask me before updating");
     expect(draft).toContain("1.2.3 or newer");
+    expect(draft).toContain("Ask me whether the browser I will approve in is on this same computer");
+    expect(draft).toContain("detent connect --url https://hub.example.test --remote");
+    expect(draft).toContain("detent connect --help");
+    expect(draft).toContain("ask me before updating detent");
+    expect(draft).toContain("Show me the link and code exactly as printed");
+    expect(draft).toContain("sign in, enter the code, confirm the computer, choose the projects and approve within 10 minutes");
+    expect(draft).toContain("Leave the command running until it reports connected");
+    expect(draft).toContain("Do not rerun it while I am approving");
+    expect(draft).not.toContain("127.0.0.1");
     expect(draft).toContain("```sh\n   detent connect --url https://hub.example.test\n   ```");
     expect(draft).toContain("\"All current and future projects\"");
     expect(draft).not.toContain("hub runner register");
@@ -578,6 +587,9 @@ describe("the Enroll dialog", () => {
     expect(draft).not.toContain("Sprite pool");
     const machine = runnerMachinePrompt({ projectOnly: true, hubUrl: "https://hub.example.test", minimumVersion: "1.2.3" });
     expect(machine).toContain("add this computer as a Detent runner for this project only");
+    expect(machine).toContain("Ask me whether the browser I will approve in is on this same computer");
+    expect(machine).toContain("--remote");
+    expect(machine).toContain("Show me the link and code exactly as printed");
     expect(machine).toContain("\"Only the projects I select\" and tick this project");
     expect(machine).not.toContain("Fly Sprite");
     const named = runnerMachinePrompt({ projectOnly: true, projectName: "example-project", hubUrl: "https://hub.example.test" });
@@ -621,7 +633,7 @@ describe("the Enroll dialog", () => {
     expect(screen.getByRole("heading", { name: "Hand this to your AI" })).toBeTruthy();
     expect(screen.getByRole("heading", { name: "Or connect from your terminal" })).toBeTruthy();
     expect(document.body.textContent).toContain("detent connect --url https://hub.example.test");
-    expect(document.body.textContent).toContain("opencode");
+    expect(document.body.textContent).toContain("supported coding CLI");
     await act(() => vi.advanceTimersByTimeAsync(0));
     fireEvent.click(screen.getByRole("button", { name: "Copy prompt for your AI" }));
     expect(writeText).toHaveBeenCalledWith(expect.stringContaining("command -v detent"));
@@ -629,7 +641,7 @@ describe("the Enroll dialog", () => {
     expect(writeText).toHaveBeenCalledWith(expect.stringContaining("ask me before updating"));
     expect(writeText).toHaveBeenCalledWith(expect.stringContaining("1.2.3 or newer"));
     expect(writeText).toHaveBeenCalledWith(expect.stringContaining("detent connect --url https://hub.example.test"));
-    expect(writeText).toHaveBeenCalledWith(expect.stringContaining("`claude`, `codex`, `agy`, or `opencode`"));
+    expect(writeText).toHaveBeenCalledWith(expect.stringContaining("supported Detent coding CLIs"));
     expect(writeText).toHaveBeenCalledWith(expect.stringContaining("ask me which one to use"));
     expect(writeText).toHaveBeenCalledWith(expect.stringContaining("gh auth status"));
     expect(writeText).toHaveBeenCalledWith(expect.stringContaining("detent doctor"));
