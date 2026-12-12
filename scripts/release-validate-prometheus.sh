@@ -89,7 +89,13 @@ run_lane() {
     export GOCACHE="$HOME/.cache/detent-validate/go-build"
     export GOLANGCI_LINT_CACHE="$HOME/.cache/detent-validate/golangci-lint"
     export DETENT_TOOLS_CACHE="$HOME/.cache/detent-validate/tools"
-    run_root="$HOME/.cache/detent-validate/run"
+    if [ -d /mnt/ci-tmp ] && [ -w /mnt/ci-tmp ]; then
+      run_root="/mnt/ci-tmp/detent-validate/run"
+      full_procs=4
+    else
+      run_root="$HOME/.cache/detent-validate/run"
+      full_procs=2
+    fi
     mkdir -p -m 700 "$GOCACHE" "$GOLANGCI_LINT_CACHE" "$DETENT_TOOLS_CACHE" "$run_root"
     repo_dir="$(eval echo "$DETENT_REPO")"
     out="$(mktemp -d "${run_root}/${DETENT_MODE}.XXXXXX")"
@@ -105,11 +111,12 @@ run_lane() {
     trap cleanup EXIT
     flock "$lock_file" git -C "$repo_dir" worktree add --detach "$wt" "$DETENT_SHA" >/dev/null
 
-    systemd-run --user --scope -p Delegate=yes -- bash -s -- "$wt" "$DETENT_MODE" "$DETENT_SHA" <<'INNER'
+    systemd-run --user --scope -p Delegate=yes -p CPUWeight=20 -p IOWeight=10 -- ionice -c 3 bash -s -- "$wt" "$DETENT_MODE" "$DETENT_SHA" "$full_procs" <<'INNER'
       set -euo pipefail
       wt="$1"
       DETENT_MODE="$2"
       DETENT_SHA="$3"
+      full_procs="$4"
       cg_rel="$(awk -F: '/^0::/{print $3}' /proc/self/cgroup)"
       cg_dir="/sys/fs/cgroup${cg_rel}"
       mkdir -p "${cg_dir}/detent-runner"
@@ -135,11 +142,11 @@ run_lane() {
           DETENT_RACE_SHARD=2/2 TEST_PARALLEL=4 RACE_TEST_TIMEOUT=14m nice -n 10 bash scripts/check-release.sh 6 race
           ;;
         full-2)
-          DETENT_FULL_EXCLUDE_HUBSERVER=true DETENT_FULL_EXCLUDE_WORKSPACE=true DETENT_FULL_SHARD=2/2 TEST_PARALLEL=2 TEST_TIMEOUT=14m nice -n 10 bash scripts/check-release.sh 4 full
+          DETENT_FULL_EXCLUDE_HUBSERVER=true DETENT_FULL_EXCLUDE_WORKSPACE=true DETENT_FULL_SHARD=2/2 TEST_PARALLEL=2 TEST_TIMEOUT=14m nice -n 10 bash scripts/check-release.sh "$full_procs" full
           env -u DETENT_API_TOKEN DETENT_TEST_POSTGRES=binary nice -n 10 go test -p 1 -parallel 1 -timeout=6m ./internal/cli
           ;;
         full-1)
-          DETENT_FULL_EXCLUDE_HUBSERVER=true DETENT_FULL_EXCLUDE_WORKSPACE=true DETENT_FULL_SHARD=1/2 TEST_PARALLEL=2 TEST_TIMEOUT=14m nice -n 10 bash scripts/check-release.sh 4 full
+          DETENT_FULL_EXCLUDE_HUBSERVER=true DETENT_FULL_EXCLUDE_WORKSPACE=true DETENT_FULL_SHARD=1/2 TEST_PARALLEL=2 TEST_TIMEOUT=14m nice -n 10 bash scripts/check-release.sh "$full_procs" full
           env -u DETENT_API_TOKEN DETENT_TEST_POSTGRES=binary nice -n 10 go test -p 1 -parallel 1 -timeout=5m ./internal/workspace/validationcmd ./internal/workspace/landing ./internal/workspace
           ;;
       esac
