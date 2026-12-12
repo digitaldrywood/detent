@@ -3611,4 +3611,55 @@ func TestAppServerStartupDerivesDeadlineFromCallerContext(t *testing.T) {
 			}
 		})
 	})
+
+	t.Run("configured read timeout with caller deadline records shorter effective budget", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name           string
+			readTimeout    time.Duration
+			callerDeadline time.Duration
+			wantDeadline   time.Duration
+		}{
+			{
+				name:           "earlier caller deadline wins over read timeout",
+				readTimeout:    time.Minute,
+				callerDeadline: 10 * time.Second,
+				wantDeadline:   10 * time.Second,
+			},
+			{
+				name:           "shorter read timeout wins over longer caller deadline",
+				readTimeout:    10 * time.Second,
+				callerDeadline: time.Minute,
+				wantDeadline:   10 * time.Second,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				synctest.Test(t, func(t *testing.T) {
+					transport := &delayedAppServerTransport{}
+					server, err := NewAppServer(staticTransportFactory{transport: transport}, WithReadTimeout(tc.readTimeout))
+					if err != nil {
+						t.Fatalf("NewAppServer() error = %v", err)
+					}
+					ctx, cancel := context.WithTimeout(t.Context(), tc.callerDeadline)
+					defer cancel()
+
+					_, err = server.RunTurn(ctx, RunTurnRequest{
+						Workspace: "/worktree",
+						Prompt:    "complete task",
+					}, nil)
+					if !errors.Is(err, context.DeadlineExceeded) {
+						t.Fatalf("RunTurn() error = %v, want context.DeadlineExceeded", err)
+					}
+					evidence, ok := startupEvidence(err)
+					if !ok || evidence.Stage != "initialize" {
+						t.Fatalf("startup evidence = %+v, %v", evidence, ok)
+					}
+					if evidence.DeadlineMS != tc.wantDeadline.Milliseconds() {
+						t.Fatalf("startup evidence DeadlineMS = %d, want %d", evidence.DeadlineMS, tc.wantDeadline.Milliseconds())
+					}
+				})
+			})
+		}
+	})
 }

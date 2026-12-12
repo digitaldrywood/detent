@@ -2852,13 +2852,16 @@ func (s *AppServer) closeTimeout() time.Duration {
 }
 
 func (s *AppServer) startupDeadline(ctx context.Context, startedAt time.Time) time.Duration {
-	if s.readTimeout > 0 {
-		return s.readTimeout
+	budget := s.readTimeout
+	if ctx != nil {
+		if deadline, ok := ctx.Deadline(); ok {
+			remaining := max(deadline.Sub(startedAt), 0)
+			if budget <= 0 || remaining < budget {
+				budget = remaining
+			}
+		}
 	}
-	if deadline, ok := ctx.Deadline(); ok {
-		return max(deadline.Sub(startedAt), 0)
-	}
-	return 0
+	return budget
 }
 
 func closeTransport(ctx context.Context, transport Transport, timeout time.Duration) error {

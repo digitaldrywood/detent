@@ -40,6 +40,7 @@ func TestNativeTerminalFailureSignatureEvidence(t *testing.T) {
 		{"provider idle timeout", &sessiontimeout.Error{Kind: sessiontimeout.Idle, Limit: 5 * time.Minute}, "session_idle_timeout", "session_idle_timeout after 5m0s", ""},
 		{"provider command deadline", &sessiontimeout.Error{Kind: sessiontimeout.CommandDeadline, Limit: time.Hour}, "command_deadline", "command_deadline after 1h0m0s", ""},
 		{"startup timeout", ErrMergeWorkerStartupTimeout, "backend_startup", "merge worker startup timed out", ""},
+		{"startup idle timeout", backendcapacity.NewError(backendcapacity.Scope{}, backendcapacity.Details{Type: backendcapacity.ErrorTypeTransientOverload, Kind: backendcapacity.StartupTimeoutKind}, &sessiontimeout.Error{Kind: sessiontimeout.Idle, Limit: 5 * time.Minute}), "backend_startup", "session_idle_timeout after 5m0s", ""},
 		{"startup failure", backendcapacity.NewError(backendcapacity.Scope{}, backendcapacity.Details{Kind: backendcapacity.StartupFailureKind}, errors.New("start backend failed")), "backend_startup", "start backend failed", ""},
 		{"protocol", &testProviderResponseError{operation: "turn/start"}, "protocol", "provider request refused", ""},
 		{"provider body omitted", signatureProviderError{}, "protocol", "codex turn_start: count 2 failed [redacted]", ""},

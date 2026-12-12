@@ -16,6 +16,7 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/runner/phaserecovery"
 
+	"github.com/digitaldrywood/detent/internal/backendcapacity"
 	"github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/failureattribution"
@@ -25,6 +26,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/securityaudit"
 	"github.com/digitaldrywood/detent/internal/sessiontimeout"
 	"github.com/digitaldrywood/detent/internal/store"
+	"github.com/digitaldrywood/detent/internal/telemetry"
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workspace"
 )
@@ -1231,19 +1233,28 @@ func (*deadlineRoundWorkspace) PreserveItemPhaseHistory(context.Context, workspa
 
 type deadlineRoundBackend struct {
 	fakeCodexClient
-	run func(context.Context, AgentTurnRequest, AgentUpdateHandler) (AgentTurnResult, error)
+	run      func(context.Context, AgentTurnRequest, AgentUpdateHandler) (AgentTurnResult, error)
+	classify func(error, *telemetry.RateLimits, time.Time) (backendcapacity.Details, bool)
 }
 
 func (b *deadlineRoundBackend) RunTurn(ctx context.Context, req AgentTurnRequest, update AgentUpdateHandler) (AgentTurnResult, error) {
 	return b.run(ctx, req, update)
 }
 
+func (b *deadlineRoundBackend) ClassifyCapacityError(err error, limits *telemetry.RateLimits, now time.Time) (backendcapacity.Details, bool) {
+	if b.classify == nil {
+		return backendcapacity.Details{}, false
+	}
+	return b.classify(err, limits, now)
+}
+
 type deadlineRoundScenario struct {
-	expireSession bool
-	memoryCeiling bool
-	humanAction   string
-	judgeBlocked  bool
-	answer        string
+	expireSession      bool
+	memoryCeiling      bool
+	startupIdleTimeout bool
+	humanAction        string
+	judgeBlocked       bool
+	answer             string
 }
 
 func runNativeDeadlineRounds(t *testing.T, scenario deadlineRoundScenario) {
@@ -1293,6 +1304,9 @@ func runNativeDeadlineRounds(t *testing.T, scenario deadlineRoundScenario) {
 			t.Fatalf("implementation %d used a different worktree %s", impl, req.Workspace)
 		}
 		if impl == 1 {
+			if scenario.startupIdleTimeout {
+				return AgentTurnResult{}, &sessiontimeout.Error{Kind: sessiontimeout.Idle, Limit: deadline}
+			}
 			if err := update(AgentUpdate{Type: AgentUpdateTurnStarted, ThreadID: resume.ThreadID, TurnID: "round-1"}); err != nil {
 				return AgentTurnResult{}, err
 			}
@@ -1322,6 +1336,18 @@ func runNativeDeadlineRounds(t *testing.T, scenario deadlineRoundScenario) {
 		}
 		return AgentTurnResult{ThreadID: resume.ThreadID, SessionID: resume.SessionID}, update(AgentUpdate{Type: AgentUpdateTurnCompleted, ThreadID: resume.ThreadID, TurnID: "round-2", Status: "completed"})
 	}}
+	if scenario.startupIdleTimeout {
+		agent.classify = func(err error, _ *telemetry.RateLimits, _ time.Time) (backendcapacity.Details, bool) {
+			if errors.Is(err, sessiontimeout.ErrIdle) {
+				return backendcapacity.Details{
+					Type:   backendcapacity.ErrorTypeTransientOverload,
+					Kind:   backendcapacity.StartupTimeoutKind,
+					Reason: "codex initialize timed out",
+				}, true
+			}
+			return backendcapacity.Details{}, false
+		}
+	}
 	agentConfig := config.Agent{MaxTurns: 1, MaxTurnDurationMS: int(deadline / time.Millisecond)}
 	r, err := NewRunner(Dependencies{ProcessSource: emptyProcessSource, Store: sessions, Workspace: source, AgentBackend: agent, Logger: slog.New(slog.NewTextHandler(&logs, nil)),
 		Workflow: config.Workflow{Config: config.Config{Agent: agentConfig}, Prompt: "Complete the native issue"},
@@ -1334,6 +1360,17 @@ func runNativeDeadlineRounds(t *testing.T, scenario deadlineRoundScenario) {
 		r.sessionLimit = sessionLimit.Context
 	}
 	result, err := r.Run(t.Context(), RunRequest{Execution: execution, Mode: RunModeImplement, Issue: connector.Issue{ID: "native", Identifier: "native#1", State: "Rework"}})
+	if scenario.startupIdleTimeout {
+		capacityErr, classified := backendcapacity.As(err)
+		decision, ok := FailureDecision(err)
+		terminal := nativeTerminalFailure(err, time.Now(), false)
+		if !classified || capacityErr.Details.Type != backendcapacity.ErrorTypeTransientOverload || capacityErr.Details.Kind != backendcapacity.StartupTimeoutKind ||
+			!ok || decision.Outcome != "instance" || terminal == nil || terminal.ErrorClass != "backend_startup" ||
+			impl != 1 || judgments != 0 || len(execution.verdicts) != 0 {
+			t.Fatalf("startup idle timeout: classified=%v capacity=%+v decision=%+v terminal=%+v impl=%d judgments=%d verdicts=%+v error=%v", classified, capacityErr, decision, terminal, impl, judgments, execution.verdicts, err)
+		}
+		return
+	}
 	if scenario.memoryCeiling {
 		decision, ok := FailureDecision(err)
 		if !errors.Is(err, ErrSessionMemoryCeilingExceeded) || !ok || decision.Outcome != "instance" || judgments != 0 || len(execution.verdicts) != 0 {
@@ -1465,6 +1502,7 @@ func TestNativeImplementationSessionCeilingOutcomes(t *testing.T) {
 		{"blocked verdict normalizes to continue and retires expired session", deadlineRoundScenario{expireSession: true, judgeBlocked: true}},
 		{"continue retires the expired session", deadlineRoundScenario{expireSession: true}},
 		{"memory ceiling stays instance owned", deadlineRoundScenario{memoryCeiling: true}},
+		{"startup idle expiry routes to instance owner without round verdict", deadlineRoundScenario{startupIdleTimeout: true}},
 		{"human action", deadlineRoundScenario{expireSession: true, humanAction: "Which requirement should take precedence?"}},
 	} {
 		t.Run(test.name, func(t *testing.T) {

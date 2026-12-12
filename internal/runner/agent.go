@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/agentidentity"
+	"github.com/digitaldrywood/detent/internal/backendcapacity"
 	"github.com/digitaldrywood/detent/internal/budget"
 	"github.com/digitaldrywood/detent/internal/changerequest"
 	"github.com/digitaldrywood/detent/internal/compute"
@@ -3640,6 +3641,7 @@ func (s *runnerRun) runTurnLoop(ctx context.Context, sessionCtx context.Context,
 			s.afterRunPending = false
 			return execution.result, execution.err
 		}
+		execution.err = classifyAgentCapacityError(s.backend, s.selection, s.backendConfig, execution.result.RuntimeIdentity, execution.err, execution.result.RateLimits, s.runStartedAt)
 		verdictAttempted, shouldContinue, doneResult, doneErr, done := s.handleRoundDeadline(ctx, sessionCtx, &execution)
 		if done {
 			return doneResult, doneErr
@@ -3651,7 +3653,6 @@ func (s *runnerRun) runTurnLoop(ctx context.Context, sessionCtx context.Context,
 		if !s.usingOrphanPrompt {
 			s.r.rememberPrompt(s.promptKey, s.prompt, execution)
 		}
-		execution.err = classifyAgentCapacityError(s.backend, s.selection, s.backendConfig, execution.result.RuntimeIdentity, execution.err, execution.result.RateLimits, s.runStartedAt)
 		s.retryAfterResumeFailure(ctx, sessionCtx, &execution)
 		if s.req.ForgeRetry != nil && forgeRetryReadOperation(s.req.ForgeRetry.Operation) {
 			execution.result.ForgeWriteCompleted = true
@@ -3724,7 +3725,7 @@ func (s *runnerRun) runTurnLoop(ctx context.Context, sessionCtx context.Context,
 			}
 		}
 		if s.nativeImplement && errors.Is(context.Cause(sessionCtx), ErrSessionDurationExceeded) &&
-			!errors.Is(execution.err, ErrSessionDurationExceeded) && ctx.Err() == nil && turnErr != nil && !resumeVerifyFatalError(turnErr) {
+			!errors.Is(execution.err, ErrSessionDurationExceeded) && ctx.Err() == nil && turnErr != nil && !resumeVerifyFatalError(turnErr) && !isClassifiedStartupFailure(turnErr) {
 			execution.result = result
 			s.priorSource = &execution
 			afterRunCancel()
@@ -3734,11 +3735,17 @@ func (s *runnerRun) runTurnLoop(ctx context.Context, sessionCtx context.Context,
 	}
 }
 
+func isClassifiedStartupFailure(err error) bool {
+	capacity, ok := backendcapacity.As(err)
+	return ok && backendcapacity.IsStartupFailureKind(capacity.Details.Kind)
+}
+
 func (s *runnerRun) handleRoundDeadline(ctx context.Context, sessionCtx context.Context, execution *agentTurnExecution) (bool, bool, RunResult, error, bool) {
 	var providerTimeout *sessiontimeout.Error
 	timedOut := errors.As(execution.err, &providerTimeout)
 	reviewDue := errors.Is(execution.err, ErrTurnDurationExceeded)
 	if !s.nativeImplement || (!timedOut && !reviewDue) || execution.cleanupErr != nil ||
+		isClassifiedStartupFailure(execution.err) ||
 		errors.Is(execution.err, ErrSessionMemoryCeilingExceeded) || sessionCtx.Err() != nil {
 		return false, false, RunResult{}, nil, false
 	}
@@ -3869,6 +3876,7 @@ func (s *runnerRun) finalizeTurnExecution(ctx context.Context, cancelSession con
 		}
 		result.FinalState = finalStateForTurnError(turnErr)
 		if s.nativeImplement && cleanupErr == nil && !errors.Is(turnErr, ErrWorkerProcessReap) &&
+			!isClassifiedStartupFailure(turnErr) &&
 			!errors.Is(turnErr, ErrSessionMemoryCeilingExceeded) && !errors.Is(turnErr, ErrSessionTokenCeilingExceeded) && !errors.Is(turnErr, ErrSessionBudgetProjectionExceeded) && executionCancellation(s.req) == nil {
 			_, verdictErr := s.r.decideRound(ctx, s.req, s.runWorkspace, s.info, s.workspaceIssue, "implement", s.deadlines.Evidence(), result, turnErr, false, nil)
 			*verdictAttempted = true
@@ -4095,6 +4103,7 @@ func (s *runnerRun) continuationPrompt(resume AgentResume, instruction string) s
 
 func (s *runnerRun) finishRunResult(ctx context.Context, result RunResult, turnErr error, cleanupErr error, cleanupWorkspace bool, verdictAttempted bool, turns int64, turnResult AgentTurnResult, deliverableState *workspace.DeliverableState) (RunResult, error) {
 	if !verdictAttempted && result.TurnStarted && cleanupErr == nil && ctx.Err() == nil &&
+		!isClassifiedStartupFailure(turnErr) &&
 		!errors.Is(turnErr, ErrSessionMemoryCeilingExceeded) && executionCancellation(s.req) == nil {
 		_, verdictErr := s.r.decideRound(ctx, s.req, s.runWorkspace, s.info, s.workspaceIssue, "implement", "", result, turnErr, false, nil)
 		turnErr = errors.Join(turnErr, verdictErr)

@@ -53,6 +53,8 @@ func nativeTerminalFailure(err error, at time.Time, turnStartRefused bool) *trac
 	case errors.Is(err, ErrSessionDurationExceeded):
 		failure.ErrorClass = FinalStateSessionDurationExceeded
 		failure.Stage = "provider_session"
+	case failure.ErrorClass == "backend_startup":
+		failure.ErrorClass = "backend_startup"
 	case errors.As(err, &timeout):
 		failure.ErrorClass = string(timeout.Kind)
 		failure.Stage = "provider_session"
