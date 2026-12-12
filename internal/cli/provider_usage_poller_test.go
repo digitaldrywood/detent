@@ -1167,6 +1167,150 @@ func TestProviderUsagePoller(t *testing.T) {
 			<-done3
 		})
 	})
+
+	t.Run("provider capacity file updates between hourly ticks propagate to next heartbeat", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			overridePath := filepath.Join(t.TempDir(), "provider-capacity.json")
+			writeOverride := func(availability string, observedAt, resetAt time.Time) {
+				t.Helper()
+				raw, err := json.Marshal([]providercapacity.Report{{
+					Billing:       "subscription",
+					Provider:      "openai",
+					Backend:       "codex",
+					AccountAlias:  "example-runner",
+					AccountLabel:  "ops@example.com",
+					Models:        []string{"gpt-5"},
+					MaxConcurrent: 4,
+					Availability:  availability,
+					ResetAt:       resetAt,
+					ObservedAt:    observedAt,
+				}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(overridePath, raw, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			start := time.Now().UTC()
+			writeOverride("available", start, time.Time{})
+
+			cfg := globalconfig.Config{
+				Client: globalconfig.HubClient{ProviderCapacityFile: overridePath},
+				Global: globalconfig.Settings{
+					MaxConcurrentAgents: 4,
+					Agents: workflowconfig.Agents{
+						Backends: []workflowconfig.AgentBackend{
+							{ID: "codex", Kind: workflowconfig.AgentBackendCodex},
+						},
+					},
+				},
+			}
+			configuration := func() globalconfig.Config { return cfg }
+			usage := &runner.ProviderUsage{}
+			var snapshot atomic.Pointer[providerConfigurationSnapshot]
+			var cliPolls atomic.Int32
+
+			pollerCtx, cancel := context.WithCancel(t.Context())
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				runProviderUsagePoller(pollerCtx, providerUsagePoller{
+					configuration:  configuration,
+					usage:          usage,
+					publishConfigs: snapshot.Store,
+					interval:       time.Hour,
+					jitter:         func(d time.Duration) time.Duration { return d },
+					buildBackend: func(context.Context, workflowconfig.AgentBackend) (runner.AgentBackend, error) {
+						return fakePollerCapacityBackend{
+							account: "codex-home",
+							read: func(context.Context) (runner.CapacityObservation, error) {
+								cliPolls.Add(1)
+								return runner.CapacityObservation{
+									AccountID:    "acct-1",
+									AccountLabel: "ops@example.com",
+									AccountKnown: true,
+									Billing:      "subscription",
+									Status:       runner.CapacityStatus{Available: true},
+								}, nil
+							},
+						}, nil
+					},
+				})
+			}()
+			defer func() {
+				cancel()
+				<-done
+			}()
+
+			synctest.Wait()
+			source := runnerProviderReportsWithProbes(t.Context(), configuration, "example-runner", time.Now, providerReportProbes{
+				configs: snapshot.Load,
+				models:  cachedProviderModels(usage),
+			}, usage)
+
+			initialReports, err := source()
+			if err != nil {
+				t.Fatalf("initial heartbeat error = %v", err)
+			}
+			initialCodex := findReportByBackend(t, initialReports, "codex")
+			if initialCodex.Availability != "available" || initialCodex.State(time.Now().UTC()) != "available" {
+				t.Fatalf("initial codex report = %+v, want available", initialCodex)
+			}
+			if got := cliPolls.Load(); got != 1 {
+				t.Fatalf("initial CLI poll count = %d, want 1", got)
+			}
+
+			time.Sleep(time.Minute)
+			synctest.Wait()
+			exhaustedAt := time.Now().UTC()
+			resetAt := exhaustedAt.Add(30 * time.Minute)
+			writeOverride("exhausted", exhaustedAt, resetAt)
+
+			time.Sleep(defaultProviderCapacityFileInterval)
+			synctest.Wait()
+
+			updatedReports, err := source()
+			if err != nil {
+				t.Fatalf("updated heartbeat error = %v", err)
+			}
+			updatedCodex := findReportByBackend(t, updatedReports, "codex")
+			if updatedCodex.Availability != "exhausted" || updatedCodex.State(time.Now().UTC()) != "exhausted" || !updatedCodex.ResetAt.Equal(resetAt) {
+				t.Fatalf("updated codex report = %+v (state=%q), want exhausted with reset_at=%v", updatedCodex, updatedCodex.State(time.Now().UTC()), resetAt)
+			}
+			if got := cliPolls.Load(); got != 1 {
+				t.Fatalf("CLI poll count between hourly ticks = %d, want 1", got)
+			}
+
+			time.Sleep(2 * time.Minute)
+			synctest.Wait()
+			refreshedAt := time.Now().UTC()
+			writeOverride("exhausted", refreshedAt, resetAt)
+
+			time.Sleep(defaultProviderCapacityFileInterval)
+			synctest.Wait()
+
+			pastMaxAgeReports, err := source()
+			if err != nil {
+				t.Fatalf("post-MaxAge heartbeat error = %v", err)
+			}
+			pastMaxAgeCodex := findReportByBackend(t, pastMaxAgeReports, "codex")
+			if pastMaxAgeCodex.Availability != "exhausted" || pastMaxAgeCodex.State(time.Now().UTC()) != "exhausted" || !pastMaxAgeCodex.ResetAt.Equal(resetAt) {
+				t.Fatalf("post-MaxAge codex report = %+v (state=%q), want fresh exhausted past 2m boundary", pastMaxAgeCodex, pastMaxAgeCodex.State(time.Now().UTC()))
+			}
+			if got := cliPolls.Load(); got != 1 {
+				t.Fatalf("CLI poll count past 2m boundary = %d, want 1", got)
+			}
+
+			time.Sleep(time.Hour)
+			synctest.Wait()
+			if got := cliPolls.Load(); got != 2 {
+				t.Fatalf("CLI poll count after hourly interval = %d, want 2", got)
+			}
+		})
+	})
 }
 
 type pollerCloudWorkflow struct {
