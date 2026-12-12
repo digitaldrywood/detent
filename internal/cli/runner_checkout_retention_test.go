@@ -89,6 +89,8 @@ func TestRunnerCheckoutRetentionFixture(t *testing.T) {
 		t.Fatal(err)
 	}
 	origin := initRetentionOriginRepo(t, filepath.Join(base, "origin"))
+	runDoctorWorkflowSourceGit(t, origin, "-c", "user.name=Detent Test", "-c", "user.email=test@example.com", "-c", "tag.gpgsign=false", "tag", "-a", "v1.0.0", "-m", "origin release tag", "HEAD")
+	runDoctorWorkflowSourceGit(t, origin, "tag", "v1.0.0-lw", "HEAD")
 	workspaceRoot := filepath.Join(base, "workspaces")
 	if err := os.MkdirAll(workspaceRoot, 0o700); err != nil {
 		t.Fatal(err)
@@ -470,6 +472,30 @@ func TestRunnerCheckoutRetentionPreservationGuards(t *testing.T) {
 			},
 		},
 		{
+			name: "live non-detent local branch reference",
+			setup: func(t *testing.T, _, _, _, clonePath string) (map[string]struct{}, workspace.ProcessSource, func()) {
+				runDoctorWorkflowSourceGit(t, clonePath, "branch", "feature-live", "HEAD")
+				return nil, nil, nil
+			},
+			verifySurvived: func(t *testing.T, _, clonePath string) {
+				if out := strings.TrimSpace(runDoctorWorkflowSourceGit(t, clonePath, "rev-parse", "--verify", "refs/heads/feature-live")); out == "" {
+					t.Fatal("non-detent local branch did not survive")
+				}
+			},
+		},
+		{
+			name: "live non-branch local ref",
+			setup: func(t *testing.T, _, _, _, clonePath string) (map[string]struct{}, workspace.ProcessSource, func()) {
+				runDoctorWorkflowSourceGit(t, clonePath, "update-ref", "refs/notes/commits", "HEAD")
+				return nil, nil, nil
+			},
+			verifySurvived: func(t *testing.T, _, clonePath string) {
+				if out := strings.TrimSpace(runDoctorWorkflowSourceGit(t, clonePath, "rev-parse", "--verify", "refs/notes/commits")); out == "" {
+					t.Fatal("local non-branch ref did not survive")
+				}
+			},
+		},
+		{
 			name: "stash reference",
 			setup: func(t *testing.T, _, _, _, clonePath string) (map[string]struct{}, workspace.ProcessSource, func()) {
 				if err := os.WriteFile(filepath.Join(clonePath, "WORKFLOW.md"), []byte("stashed\n"), 0o600); err != nil {
@@ -730,6 +756,8 @@ func TestRunnerCheckoutRetentionViaRunnerSweepRetention(t *testing.T) {
 		t.Fatal(err)
 	}
 	origin := initRetentionOriginRepo(t, filepath.Join(base, "origin"))
+	runDoctorWorkflowSourceGit(t, origin, "-c", "user.name=Detent Test", "-c", "user.email=test@example.com", "-c", "tag.gpgsign=false", "tag", "-a", "v1.0.0", "-m", "origin release tag", "HEAD")
+	runDoctorWorkflowSourceGit(t, origin, "tag", "v1.0.0-lw", "HEAD")
 	workspaceRoot := filepath.Join(base, "workspaces")
 	if err := os.MkdirAll(workspaceRoot, 0o700); err != nil {
 		t.Fatal(err)
@@ -819,6 +847,8 @@ func TestRunnerCheckoutRetentionBoundedPasses(t *testing.T) {
 		t.Fatal(err)
 	}
 	origin := initRetentionOriginRepo(t, filepath.Join(base, "origin"))
+	runDoctorWorkflowSourceGit(t, origin, "-c", "user.name=Detent Test", "-c", "user.email=test@example.com", "-c", "tag.gpgsign=false", "tag", "-a", "v1.0.0", "-m", "origin release tag", "HEAD")
+	runDoctorWorkflowSourceGit(t, origin, "tag", "v1.0.0-lw", "HEAD")
 	workspaceRoot := filepath.Join(base, "workspaces")
 	if err := os.MkdirAll(workspaceRoot, 0o700); err != nil {
 		t.Fatal(err)
@@ -895,6 +925,7 @@ func TestRunnerProjectsProvisionDetachAndRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	originAlpha := initRetentionOriginRepo(t, filepath.Join(base, "origin-alpha"))
+	runDoctorWorkflowSourceGit(t, originAlpha, "-c", "user.name=Detent Test", "-c", "user.email=test@example.com", "-c", "tag.gpgsign=false", "tag", "-a", "v1.0.0", "-m", "alpha release tag", "HEAD")
 	originBeta := initRetentionOriginRepo(t, filepath.Join(base, "origin-beta"))
 	originBorrowed := initRetentionOriginRepo(t, filepath.Join(base, "origin-borrowed"))
 	workspaceRoot := filepath.Join(base, "workspaces")

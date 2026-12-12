@@ -595,7 +595,8 @@ func reconcileInterruptedStaging(
 		if isRetire {
 			expectedRepo = movedIdentity.Repository
 		}
-		if !stagingPayloadSafeToRemove(ctx, canonicalRoot, checkoutSubdir, checkoutRoot, expectedRepo, movedIdentity.ProvisionedTags, isRetire, scanWorkspacePaths) {
+		allowUnrecordedOriginTags := !isRetire && movedIdentity.Schema == 0
+		if !stagingPayloadSafeToRemove(ctx, canonicalRoot, checkoutSubdir, checkoutRoot, expectedRepo, movedIdentity.ProvisionedTags, allowUnrecordedOriginTags, isRetire, scanWorkspacePaths) {
 			return nil
 		}
 		if !verifyStagingHandles() {
@@ -726,7 +727,7 @@ func retireDetachedClone(
 	if !checkoutRepositoryMatches(ctx, canonicalRoot, fullPath, lockedIdentity.Repository) {
 		return nil
 	}
-	if !checkoutSafeToRetire(ctx, canonicalRoot, fullPath, lockedIdentity.ProvisionedTags, scanWorkspacePaths) {
+	if !checkoutSafeToRetire(ctx, canonicalRoot, fullPath, lockedIdentity.ProvisionedTags, false, scanWorkspacePaths) {
 		return nil
 	}
 
@@ -766,7 +767,7 @@ func retireDetachedClone(
 		return restoreMovedCheckout(root, name, retireName, retireCheckoutRel)
 	}
 	if !checkoutRepositoryMatches(ctx, canonicalRoot, retireCheckoutPath, lockedIdentity.Repository) ||
-		!checkoutSafeToRetire(ctx, canonicalRoot, retireCheckoutPath, lockedIdentity.ProvisionedTags, scanWorkspacePaths) ||
+		!checkoutSafeToRetire(ctx, canonicalRoot, retireCheckoutPath, lockedIdentity.ProvisionedTags, false, scanWorkspacePaths) ||
 		!verifyMovedCheckoutIdentity(root, retireCheckoutRel, fullPath, afterDirInfo, afterGitInfo, lockedIdentity) {
 		return restoreMovedCheckout(root, name, retireName, retireCheckoutRel)
 	}
@@ -940,7 +941,7 @@ func checkoutGitHubRepositoryFromRemoteURL(remote string) (string, bool) {
 	return "", false
 }
 
-func checkoutSafeToRetire(ctx context.Context, ceiling, fullPath string, provisionedTags map[string]string, scanWorkspacePaths workspaceProcessScanner) bool {
+func checkoutSafeToRetire(ctx context.Context, ceiling, fullPath string, provisionedTags map[string]string, allowUnrecordedOriginTags bool, scanWorkspacePaths workspaceProcessScanner) bool {
 	gitDir := filepath.Join(fullPath, ".git")
 	if !hasOnlyMainWorktree(ctx, ceiling, fullPath) {
 		return false
@@ -954,7 +955,7 @@ func checkoutSafeToRetire(ctx context.Context, ceiling, fullPath string, provisi
 	if !workingTreeSafeToRetire(ctx, ceiling, fullPath) {
 		return false
 	}
-	if !gitDirRefsSafeToRetire(ctx, ceiling, gitDir, provisionedTags) {
+	if !gitDirRefsSafeToRetire(ctx, ceiling, gitDir, provisionedTags, allowUnrecordedOriginTags) {
 		return false
 	}
 	if !submodulesSafeToRetire(ctx, ceiling, fullPath, gitDir) {
@@ -967,7 +968,7 @@ func checkoutSafeToRetire(ctx context.Context, ceiling, fullPath string, provisi
 	return true
 }
 
-func gitDirRefsSafeToRetire(ctx context.Context, ceiling, gitDir string, provisionedTags map[string]string) bool {
+func gitDirRefsSafeToRetire(ctx context.Context, ceiling, gitDir string, provisionedTags map[string]string, allowUnrecordedOriginTags bool) bool {
 	if hasWorktreeEntries(filepath.Join(gitDir, "worktrees")) {
 		return false
 	}
@@ -977,28 +978,41 @@ func gitDirRefsSafeToRetire(ctx context.Context, ceiling, gitDir string, provisi
 	if _, err := runCheckoutRetentionGit(ctx, ceiling, gitDir, "--git-dir="+gitDir, "rev-parse", "--verify", "--quiet", "refs/stash"); err == nil {
 		return false
 	}
-	refs, err := runCheckoutRetentionGit(ctx, ceiling, gitDir, "--git-dir="+gitDir, "for-each-ref", "--format=%(objecttype) %(objectname) %(refname)")
+	allowedLocalBranch := ""
+	if originHead, err := runCheckoutRetentionGit(ctx, ceiling, gitDir, "--git-dir="+gitDir, "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"); err == nil {
+		originHead = strings.TrimSpace(originHead)
+		if branch, ok := strings.CutPrefix(originHead, "refs/remotes/origin/"); ok && branch != "" {
+			allowedLocalBranch = "refs/heads/" + branch
+		}
+	}
+	refs, err := runCheckoutRetentionGit(ctx, ceiling, gitDir, "--git-dir="+gitDir, "for-each-ref", "--format=%(objecttype)%09%(objectname)%09%(*objecttype)%09%(refname)")
 	if err != nil {
 		return false
 	}
 	hasRemote := false
 	for _, line := range strings.Split(refs, "\n") {
-		line = strings.TrimSpace(line)
+		line = strings.TrimRight(line, "\r\n")
 		if line == "" {
 			continue
 		}
-		objectType, rest, ok := strings.Cut(line, " ")
-		if !ok {
+		fields := strings.Split(line, "\t")
+		if len(fields) != 4 {
 			return false
 		}
-		objectName, refName, ok := strings.Cut(rest, " ")
-		if !ok || objectName == "" || refName == "" {
+		objectType, objectName, peeledType, refName := fields[0], fields[1], fields[2], fields[3]
+		if objectType == "" || objectName == "" || refName == "" {
 			return false
 		}
 		if refName == "refs/stash" || strings.HasPrefix(refName, "refs/heads/detent/") {
 			return false
 		}
 		if strings.HasPrefix(refName, "refs/tags/") {
+			if allowUnrecordedOriginTags {
+				if objectType != "commit" && (objectType != "tag" || peeledType != "commit") {
+					return false
+				}
+				continue
+			}
 			expectedOID, ok := provisionedTags[refName]
 			if !ok || expectedOID == "" || expectedOID != objectName {
 				return false
@@ -1010,12 +1024,28 @@ func gitDirRefsSafeToRetire(ctx context.Context, ceiling, gitDir string, provisi
 		}
 		if strings.HasPrefix(refName, "refs/remotes/") {
 			hasRemote = true
+			continue
 		}
+		if strings.HasPrefix(refName, "refs/heads/") {
+			if allowedLocalBranch == "" || refName != allowedLocalBranch {
+				return false
+			}
+			continue
+		}
+		return false
 	}
 	if !hasRemote {
 		return false
 	}
-	unpushed, err := runCheckoutRetentionGit(ctx, ceiling, gitDir, "--git-dir="+gitDir, "rev-list", "--count", "HEAD", "--exclude=refs/tags/*", "--all", "--reflog", "--not", "--remotes")
+	revListArgs := []string{"--git-dir=" + gitDir, "rev-list", "--count"}
+	if _, err := runCheckoutRetentionGit(ctx, ceiling, gitDir, "--git-dir="+gitDir, "rev-parse", "--verify", "--quiet", "HEAD"); err == nil {
+		revListArgs = append(revListArgs, "HEAD")
+	}
+	if !allowUnrecordedOriginTags {
+		revListArgs = append(revListArgs, "--exclude=refs/tags/*")
+	}
+	revListArgs = append(revListArgs, "--all", "--reflog", "--not", "--remotes")
+	unpushed, err := runCheckoutRetentionGit(ctx, ceiling, gitDir, revListArgs...)
 	if err != nil || strings.TrimSpace(unpushed) != "0" {
 		return false
 	}
@@ -1073,7 +1103,7 @@ func submodulesSafeToRetire(ctx context.Context, ceiling, fullPath, gitDir strin
 			continue
 		}
 		checkedGitDirs[subGitDir] = struct{}{}
-		if !gitDirRefsSafeToRetire(ctx, ceiling, subGitDir, nil) {
+		if !gitDirRefsSafeToRetire(ctx, ceiling, subGitDir, nil, false) {
 			return false
 		}
 	}
@@ -1101,7 +1131,7 @@ func checkModulesDirSafeToRetire(ctx context.Context, ceiling, modulesDir string
 			if _, seen := checkedGitDirs[canon]; !seen {
 				checkedGitDirs[canon] = struct{}{}
 				if !gitDirIndexSafeToRetire(ctx, ceiling, candidate, candidate) ||
-					!gitDirRefsSafeToRetire(ctx, ceiling, candidate, nil) {
+					!gitDirRefsSafeToRetire(ctx, ceiling, candidate, nil, false) {
 					return false
 				}
 			}
@@ -1279,11 +1309,12 @@ func stagingPayloadSafeToRemove(
 	checkoutRoot *os.Root,
 	expectedRepo string,
 	provisionedTags map[string]string,
+	allowUnrecordedOriginTags bool,
 	isRetire bool,
 	scanWorkspacePaths workspaceProcessScanner,
 ) bool {
 	if checkoutRepositoryMatches(ctx, canonicalRoot, checkoutSubdir, expectedRepo) &&
-		checkoutSafeToRetire(ctx, canonicalRoot, checkoutSubdir, provisionedTags, scanWorkspacePaths) {
+		checkoutSafeToRetire(ctx, canonicalRoot, checkoutSubdir, provisionedTags, allowUnrecordedOriginTags, scanWorkspacePaths) {
 		return true
 	}
 	if isRetire {
@@ -1306,7 +1337,7 @@ func stagingPayloadSafeToRemove(
 	}
 	if isCheckoutGitDir(gitDir) && !gitDirHasNoCommits(ctx, canonicalRoot, gitDir) {
 		if !checkoutRepositoryMatches(ctx, canonicalRoot, checkoutSubdir, expectedRepo) ||
-			!gitDirRefsSafeToRetire(ctx, canonicalRoot, gitDir, provisionedTags) {
+			!gitDirRefsSafeToRetire(ctx, canonicalRoot, gitDir, provisionedTags, allowUnrecordedOriginTags) {
 			return false
 		}
 	}
