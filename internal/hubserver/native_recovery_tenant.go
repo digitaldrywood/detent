@@ -107,7 +107,6 @@ func (s *Service) readNativeRecoveryFactsTenant(ctx context.Context, scope hubsc
 	var attemptPage leasestore.AttemptPage
 	var progressAttempts []leasestore.Attempt
 	var checkpointCandidates []checkpointAttemptCandidate
-	var nextSourceCursor leasestore.AttemptCursor
 	var landingReceipt eventstore.LandingReceipt
 	var latestAttemptID string
 	var events []eventstore.Event
@@ -267,20 +266,26 @@ func (s *Service) readNativeRecoveryFactsTenant(ctx context.Context, scope hubsc
 		if err != nil {
 			return err
 		}
-		sourcePage, err := checkpointReader.SourceCheckpointAttemptPage(ctx, row.ID, leasestore.AttemptCursor{}, corestore.MaxPageSize)
-		if err != nil {
-			return err
-		}
-		nextSourceCursor = sourcePage.Next
-		orderedAttempts := make([]leasestore.Attempt, 0, len(latestPage.Items)+len(sourcePage.Items))
-		if len(latestPage.Items) > 0 {
-			orderedAttempts = append(orderedAttempts, latestPage.Items[0])
-		}
-		for _, attempt := range sourcePage.Items {
-			if len(orderedAttempts) > 0 && orderedAttempts[0].ID == attempt.ID {
-				continue
+		orderedAttempts := latestPage.Items
+		var cursor leasestore.AttemptCursor
+	sourcePages:
+		for range 2 {
+			page, err := checkpointReader.SourceCheckpointAttemptPage(ctx, row.ID, cursor, corestore.MaxPageSize)
+			if err != nil {
+				return err
 			}
-			orderedAttempts = append(orderedAttempts, attempt)
+			for _, attempt := range page.Items {
+				if len(orderedAttempts) == 0 || orderedAttempts[0].ID != attempt.ID {
+					orderedAttempts = append(orderedAttempts, attempt)
+				}
+				if attempt.CheckpointPreservesSource != nil {
+					break sourcePages
+				}
+			}
+			cursor = page.Next
+			if cursor == (leasestore.AttemptCursor{}) {
+				break
+			}
 		}
 		for start := 0; start < len(orderedAttempts); start += corestore.MaxPageSize {
 			batch := orderedAttempts[start:min(start+corestore.MaxPageSize, len(orderedAttempts))]
@@ -301,10 +306,7 @@ func (s *Service) readNativeRecoveryFactsTenant(ctx context.Context, scope hubsc
 			}
 			for _, attempt := range batch {
 				event, ok := eventsByAttempt[attempt.ID]
-				if !ok {
-					continue
-				}
-				if event.OrganizationID != scope.Organization || event.ProjectID != scope.Project || event.WorkItemID != row.NativeID || event.AttemptID != attempt.ID || event.Type != "run.checkpointed" {
+				if ok && (event.OrganizationID != scope.Organization || event.ProjectID != scope.Project || event.WorkItemID != row.NativeID || event.AttemptID != attempt.ID || event.Type != "run.checkpointed") {
 					return corestore.ErrNotFound
 				}
 				checkpointCandidates = append(checkpointCandidates, checkpointAttemptCandidate{attempt: attempt, event: event})
@@ -492,8 +494,7 @@ func (s *Service) readNativeRecoveryFactsTenant(ctx context.Context, scope hubsc
 	}
 	result.Read.DetailPath = "/api/v2/organizations/" + url.PathEscape(string(scope.Organization)) + "/projects/" + url.PathEscape(string(scope.Project)) + "/work-items/" + url.PathEscape(item) + "?view=recovery&limit=1"
 	var sourceAttemptID, changeAttemptID, landingAttemptID, checkpointAttemptID string
-	var hydrated = make(map[string]tracker.NativeAttempt, len(snapshots))
-	checkpointsByAttempt := make(map[string]tracker.NativeCheckpoint, 2)
+	checkpointsByAttempt := make(map[string]*tracker.NativeCheckpoint, 2)
 	var landingValue *tracker.NativeLandingReceipt
 	if landingReceipt.AttemptID != "" {
 		landingAttemptID = landingReceipt.AttemptID
@@ -506,85 +507,17 @@ func (s *Service) readNativeRecoveryFactsTenant(ctx context.Context, scope hubsc
 	if len(checkpointCandidates) > 0 {
 		checkpointAttemptID = checkpointCandidates[0].attempt.ID
 	}
-	inspectCandidates := func(candidates []checkpointAttemptCandidate) error {
-		for _, candidate := range candidates {
-			value, err := eventstore.NewContent(s.RunDetailStore()).Event(ctx, candidate.event)
-			if err != nil {
-				if hubrecords.IsPermanentArtifactCorruption(err) {
-					continue
-				}
-				return fmt.Errorf("read recovery checkpoint event: %w", err)
-			}
-			if value.Data.Run == nil {
-				return artifact.ErrIntegrity
-			}
-			if value.Data.Run.AttemptID != candidate.attempt.ID || value.Data.Run.RunID != candidate.attempt.RunID || value.Data.Run.Sequence < 1 || value.Data.Run.Sequence > candidate.attempt.Sequence || value.Data.Run.FencingToken != tracker.FencingToken(candidate.attempt.FencingToken) {
-				return artifact.ErrIntegrity
-			}
-			if value.Data.Run.Handoff == nil {
-				return artifact.ErrIntegrity
-			}
-			if candidate.attempt.ID == checkpointAttemptID {
-				checkpointsByAttempt[candidate.attempt.ID] = *value.Data.Run.Handoff
-			}
-			if sourceAttemptID == "" && value.Data.Run.Handoff.PreservesSource() {
-				sourceAttemptID = candidate.attempt.ID
-				checkpointsByAttempt[candidate.attempt.ID] = *value.Data.Run.Handoff
-				break
-			}
-		}
-		return nil
-	}
-	if err := inspectCandidates(checkpointCandidates); err != nil {
-		return result, err
-	}
-	for sourceAttemptID == "" && nextSourceCursor != (leasestore.AttemptCursor{}) {
-		var extra []checkpointAttemptCandidate
-		err = s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
-			checkpointReader, ok := r.(leasestore.CheckpointAttemptReader)
-			if !ok {
-				return corestore.ErrInvalidPage
-			}
-			page, err := checkpointReader.SourceCheckpointAttemptPage(ctx, row.ID, nextSourceCursor, corestore.MaxPageSize)
-			if err != nil {
-				return err
-			}
-			nextSourceCursor = page.Next
-			if len(page.Items) == 0 {
-				return nil
-			}
-			attemptIDs := make([]string, 0, len(page.Items))
-			for _, attempt := range page.Items {
-				if attempt.IssueID != row.ID || attempt.CheckpointObjectKey == nil {
-					return corestore.ErrNotFound
-				}
-				attemptIDs = append(attemptIDs, attempt.ID)
-			}
-			events, err := r.LatestCheckpointEvents(ctx, scope.Project, row.NativeID, attemptIDs)
-			if err != nil {
-				return err
-			}
-			eventsByAttempt := make(map[string]eventstore.Event, len(events))
-			for _, event := range events {
-				eventsByAttempt[event.AttemptID] = event
-			}
-			for _, attempt := range page.Items {
-				event, ok := eventsByAttempt[attempt.ID]
-				if !ok {
-					continue
-				}
-				if event.OrganizationID != scope.Organization || event.ProjectID != scope.Project || event.WorkItemID != row.NativeID || event.AttemptID != attempt.ID || event.Type != "run.checkpointed" {
-					return corestore.ErrNotFound
-				}
-				extra = append(extra, checkpointAttemptCandidate{attempt: attempt, event: event})
-			}
-			return nil
-		})
+	for _, candidate := range checkpointCandidates {
+		checkpoint, err := s.recoveryCheckpoint(ctx, scope, candidate)
 		if err != nil {
-			return result, fmt.Errorf("read PostgreSQL recovery checkpoints: %w", hubapi.ProjectRecordError(err))
+			return result, fmt.Errorf("read recovery checkpoint: %w", err)
 		}
-		if err := inspectCandidates(extra); err != nil {
-			return result, err
+		if candidate.attempt.ID == checkpointAttemptID || checkpoint.PreservesSource() {
+			checkpointsByAttempt[candidate.attempt.ID] = checkpoint
+		}
+		if checkpoint.PreservesSource() {
+			sourceAttemptID = candidate.attempt.ID
+			break
 		}
 	}
 	if result.ChangeDetail != nil && len(result.ChangeDetail.Versions) == 1 {
@@ -637,48 +570,35 @@ func (s *Service) readNativeRecoveryFactsTenant(ctx context.Context, scope hubsc
 		}
 		snapshots = append(snapshots, snapshot)
 	}
+	sort.Slice(snapshots, func(i, j int) bool { return snapshots[i].Attempt.FencingToken < snapshots[j].Attempt.FencingToken })
 	for _, snapshot := range snapshots {
-		if _, ok := selected[snapshot.Attempt.ID]; !ok {
+		id := snapshot.Attempt.ID
+		if _, ok := selected[id]; !ok {
 			continue
 		}
-		if _, ok := checkpointsByAttempt[snapshot.Attempt.ID]; ok {
+		optional := id != changeAttemptID && id != landingAttemptID && !snapshot.LeaseObservation.Unexpired
+		checkpoint, inspected := checkpointsByAttempt[id]
+		if inspected {
 			snapshot.Attempt.CheckpointObjectKey = nil
-			snapshot.CheckpointPayload = nil
 		}
-		attempt, err := s.hydrateNativeAttemptTenant(ctx, snapshot, s.config.Clock())
-		if err != nil && snapshot.Attempt.CheckpointObjectKey != nil && hubrecords.IsPermanentArtifactCorruption(err) {
-			snapshot.Attempt.CheckpointObjectKey = nil
-			snapshot.CheckpointPayload = nil
-			attempt, err = s.hydrateNativeAttemptTenant(ctx, snapshot, s.config.Clock())
-		}
+		attempt, found, err := s.hydrateRecoveryAttempt(ctx, snapshot, checkpoint, optional)
 		if err != nil {
 			return result, fmt.Errorf("hydrate selected recovery attempt: %w", err)
 		}
-		attempt.Runtime = attempt.Runtime.WithoutActivitySpans()
-		if checkpoint, ok := checkpointsByAttempt[snapshot.Attempt.ID]; ok {
-			attempt.Checkpoint = &checkpoint
+		if !found {
+			if result.SourceAttemptID == id {
+				result.SourceAttemptID = changeAttemptID
+			}
+			continue
 		}
-		if snapshot.Attempt.ID == landingAttemptID && landingValue != nil {
+		attempt.Runtime = attempt.Runtime.WithoutActivitySpans()
+		if id == landingAttemptID && landingValue != nil {
 			if attempt.Runtime == nil {
 				attempt.Runtime = &tracker.NativeRuntimeObservation{}
 			}
 			attempt.Runtime.Landing = landingValue
 		}
-		hydrated[snapshot.Attempt.ID] = attempt
-	}
-	ordered := make([]leasestore.Attempt, 0, len(selected))
-	for _, snapshot := range snapshots {
-		if _, ok := selected[snapshot.Attempt.ID]; ok {
-			ordered = append(ordered, snapshot.Attempt)
-		}
-	}
-	sort.Slice(ordered, func(i, j int) bool { return ordered[i].FencingToken < ordered[j].FencingToken })
-	for _, attempt := range ordered {
-		value, ok := hydrated[attempt.ID]
-		if !ok {
-			return result, corestore.ErrNotFound
-		}
-		result.Attempts = append(result.Attempts, value)
+		result.Attempts = append(result.Attempts, attempt)
 	}
 	if attemptPage.Next != (leasestore.AttemptCursor{}) || len(result.Attempts) < len(attemptPage.Items) {
 		result.Read.Omitted = append(result.Read.Omitted, "attempts")
@@ -704,6 +624,66 @@ func (s *Service) readNativeRecoveryFactsTenant(ctx context.Context, scope hubsc
 		result.Read.Omitted = append(result.Read.Omitted, "change_detail.reviews", "change_detail.checks", "change_detail.discussion")
 	}
 	return result, nil
+}
+
+func (s *Service) recoveryCheckpoint(ctx context.Context, scope hubscope.NativeScope, candidate checkpointAttemptCandidate) (*tracker.NativeCheckpoint, error) {
+	attempt, event := candidate.attempt, candidate.event
+	if event.ID != "" {
+		value, err := eventstore.NewContent(s.RunDetailStore()).Event(ctx, event)
+		if err != nil && !hubrecords.IsPermanentArtifactCorruption(err) {
+			return nil, err
+		}
+		if run := value.Data.Run; err == nil && run != nil {
+			if run.AttemptID != attempt.ID || run.RunID != attempt.RunID || run.Sequence < 1 || run.Sequence > attempt.Sequence || run.FencingToken != tracker.FencingToken(attempt.FencingToken) {
+				return nil, artifact.ErrIntegrity
+			}
+			if run.Handoff != nil {
+				return run.Handoff, nil
+			}
+		}
+	}
+	snapshot := hubrecords.TenantAttemptSnapshot{Attempt: attempt, Event: event}
+	snapshot.Event.ProjectID = scope.Project
+	err := s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
+		return hubrecords.ReadTenantAttemptCheckpointPayload(ctx, r, &snapshot)
+	})
+	if err != nil {
+		return nil, err
+	}
+	checkpoint, err := s.readNativeAttemptCheckpointTenant(ctx, snapshot)
+	effect := tracker.NativeCheckpoint{ExternalEffect: event.PushExternalEffect, EffectState: event.PushEffectState}
+	if hubrecords.IsPermanentArtifactCorruption(err) && !effect.UncertainForgeEffect() {
+		err = nil
+	}
+	return checkpoint, err
+}
+
+func (s *Service) hydrateRecoveryAttempt(ctx context.Context, snapshot hubrecords.TenantAttemptSnapshot, checkpoint *tracker.NativeCheckpoint, optional bool) (tracker.NativeAttempt, bool, error) {
+	if s.RunDetailStore() == nil {
+		return tracker.NativeAttempt{}, false, hubapi.NativeRunEventStorageUnavailable()
+	}
+	if checkpoint == nil {
+		var err error
+		checkpoint, err = s.readNativeAttemptCheckpointTenant(ctx, snapshot)
+		if err != nil && !hubrecords.IsPermanentArtifactCorruption(err) {
+			return tracker.NativeAttempt{}, false, err
+		}
+	}
+	run, err := s.readNativeAttemptRunTenant(ctx, snapshot)
+	if hubrecords.IsPermanentArtifactCorruption(err) && (snapshot.Payload != nil || snapshot.RecoverPayload) {
+		snapshot.Payload = nil
+		snapshot.RecoverPayload = false
+		run, err = s.readNativeAttemptRunTenant(ctx, snapshot)
+	}
+	if err != nil {
+		effect := tracker.NativeCheckpoint{ExternalEffect: snapshot.Event.PushExternalEffect, EffectState: snapshot.Event.PushEffectState}
+		if optional && errors.Is(err, artifact.ErrMissing) && hubrecords.IsPermanentArtifactCorruption(err) && !checkpoint.UncertainForgeEffect() && !effect.UncertainForgeEffect() {
+			return tracker.NativeAttempt{}, false, nil
+		}
+		return tracker.NativeAttempt{}, false, err
+	}
+	attempt, err := s.runnerAttemptDeps().ProjectNativeAttempt(ctx, snapshot, run, checkpoint, s.config.Clock())
+	return attempt, err == nil, err
 }
 
 func (s *Service) readNativeRecoveryPageTenant(ctx context.Context, scope hubscope.NativeScope, item, path string, params url.Values) (tracker.NativeRecovery, error) {

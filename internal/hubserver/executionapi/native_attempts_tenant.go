@@ -305,12 +305,6 @@ func (d AttemptDeps) HydrateNativeAttemptTenant(ctx context.Context, snapshot hu
 	if err != nil {
 		return tracker.NativeAttempt{}, err
 	}
-	attempt := snapshot.Attempt
-	lease := snapshot.Lease
-	observation := snapshot.LeaseObservation
-	if !observation.At.IsZero() {
-		now = observation.At
-	}
 	checkpoint, err := d.ReadNativeAttemptCheckpointTenant(ctx, snapshot)
 	if err != nil {
 		if hubcontent.ExplanationRead(ctx) && hubrecords.IsPermanentArtifactCorruption(err) {
@@ -318,6 +312,16 @@ func (d AttemptDeps) HydrateNativeAttemptTenant(ctx context.Context, snapshot hu
 		} else {
 			return tracker.NativeAttempt{}, err
 		}
+	}
+	return d.ProjectNativeAttempt(ctx, snapshot, run, checkpoint, now)
+}
+
+func (d AttemptDeps) ProjectNativeAttempt(ctx context.Context, snapshot hubrecords.TenantAttemptSnapshot, run tracker.NativeRunData, checkpoint *tracker.NativeCheckpoint, now time.Time) (tracker.NativeAttempt, error) {
+	attempt := snapshot.Attempt
+	lease := snapshot.Lease
+	observation := snapshot.LeaseObservation
+	if !observation.At.IsZero() {
+		now = observation.At
 	}
 	if err := hubrecords.NativeAttemptRunMismatch(snapshot, run); err != nil {
 		return tracker.NativeAttempt{}, fmt.Errorf("hydrate attempt identity: %w", err)
