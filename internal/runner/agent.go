@@ -1524,6 +1524,14 @@ func verifyAgentResume(ctx context.Context, backend AgentBackend, process AgentP
 	return verifier.VerifyResume(ctx, process, resume)
 }
 
+func (r *Runner) verifyAgentResume(ctx context.Context, backend AgentBackend, selection agentselect.RouteSelection, backendConfig config.AgentBackend, process AgentProcessRequest, resume AgentResume) error {
+	err := verifyAgentResume(ctx, backend, process, resume)
+	if err == nil {
+		return nil
+	}
+	return classifyAgentCapacityError(backend, selection, backendConfig, agentidentity.Identity{}, err, nil, r.now())
+}
+
 func resumeVerifyFatalError(err error) bool {
 	if err == nil {
 		return false
@@ -1531,7 +1539,8 @@ func resumeVerifyFatalError(err error) bool {
 	var ownershipErr *providerLaunchOwnershipError
 	return errors.Is(err, ErrExecutionAuthorityUnavailable) ||
 		errors.Is(err, ErrWorkerProcessReap) ||
-		errors.As(err, &ownershipErr)
+		errors.As(err, &ownershipErr) ||
+		isClassifiedStartupFailure(err)
 }
 
 // buildRunPrompt renders the turn prompt for the run mode and appends the
@@ -2994,7 +3003,7 @@ func (s *runnerRun) finishNativeExecutionSetup(ctx context.Context) error {
 		s.executionIdentity = agentselect.NativeAttemptIdentity(ctx, s.req.Execution, s.role, s.selection.BackendID, &s.turnRequest.Model, &s.turnRequest.ReasoningEffort)
 	}
 	if !s.planPending && s.reviewRecovery == nil && s.turnRecovery == nil {
-		s.resumeState, err = s.r.nativeResume(ctx, &s.req, s.backend, s.processRequest, s.recoveryState, s.resumeState, s.executionIdentity, s.preStartBinding, s.runWorkspace, s.info, s.workspaceIssue)
+		s.resumeState, err = s.r.nativeResume(ctx, &s.req, s.backend, s.selection, s.backendConfig, s.processRequest, s.recoveryState, s.resumeState, s.executionIdentity, s.preStartBinding, s.runWorkspace, s.info, s.workspaceIssue)
 		if err != nil {
 			return err
 		}
@@ -3226,7 +3235,7 @@ func (s *runnerRun) tryRestoredSourceFinalization(ctx context.Context) (RunResul
 	}
 	if repair.incomplete != nil {
 		if s.turnRecovery != nil && s.preStartBinding {
-			s.resumeState, err = s.r.resumeRestoredTurnCorrection(ctx, &s.req, s.turnRecovery.AttemptID, s.agentRuntime, s.backend, s.processRequest, s.executionIdentity, s.recoveryState, s.runWorkspace, s.info, s.workspaceIssue)
+			s.resumeState, err = s.r.resumeRestoredTurnCorrection(ctx, &s.req, s.turnRecovery.AttemptID, s.agentRuntime, s.backend, s.selection, s.backendConfig, s.processRequest, s.executionIdentity, s.recoveryState, s.runWorkspace, s.info, s.workspaceIssue)
 			if err != nil {
 				return result, true, errors.Join(repair, err)
 			}
@@ -3428,7 +3437,7 @@ func (s *runnerRun) buildPromptAndVerifyOrphan(ctx context.Context) error {
 	if !agentResumeStateMatches(s.resumeState, s.sessionModel, s.selection.BackendID, s.backendConfig.Kind, s.role) {
 		verifyErr = errors.New("orphaned session runtime identity no longer matches selected backend, model, and role")
 	} else {
-		verifyErr = verifyAgentResume(ctx, s.backend, s.processRequest, agentResumeFromState(s.resumeState))
+		verifyErr = s.r.verifyAgentResume(ctx, s.backend, s.selection, s.backendConfig, s.processRequest, agentResumeFromState(s.resumeState))
 		if resumeVerifyFatalError(verifyErr) {
 			return verifyErr
 		}
@@ -3961,7 +3970,7 @@ func (s *runnerRun) prepareAndHandleSourceRepair(ctx context.Context, sessionCtx
 			}
 			if incompleteKey == s.lastIncompleteKey {
 				incompleteStale = true
-			} else if resumeErr := verifyAgentResume(ctx, s.backend, s.processRequest, resume); (errors.Is(resumeErr, ErrAgentResumeUnsupported) || errors.Is(resumeErr, ErrAgentResumeUnavailable)) && !resumeVerifyFatalError(resumeErr) && ctx.Err() == nil {
+			} else if resumeErr := s.r.verifyAgentResume(ctx, s.backend, s.selection, s.backendConfig, s.processRequest, resume); (errors.Is(resumeErr, ErrAgentResumeUnsupported) || errors.Is(resumeErr, ErrAgentResumeUnavailable)) && !resumeVerifyFatalError(resumeErr) && ctx.Err() == nil {
 				s.lastIncompleteKey = incompleteKey
 				resume = AgentResume{}
 				fallbackErr = resumeErr
@@ -3974,7 +3983,7 @@ func (s *runnerRun) prepareAndHandleSourceRepair(ctx context.Context, sessionCtx
 				}
 			}
 		} else if err == nil && !agentResumeEmpty(resume) {
-			if verifyErr := verifyAgentResume(ctx, s.backend, s.processRequest, resume); verifyErr != nil {
+			if verifyErr := s.r.verifyAgentResume(ctx, s.backend, s.selection, s.backendConfig, s.processRequest, resume); verifyErr != nil {
 				if resumeVerifyFatalError(verifyErr) {
 					err = verifyErr
 				} else if ctx.Err() != nil {
@@ -4079,7 +4088,7 @@ func (s *runnerRun) handleInSessionReview(ctx context.Context, sessionCtx contex
 			expected := tracker.NativeChangeReference{ChangeID: change.ChangeID, VersionID: change.VersionID, HeadSHA: change.HeadSHA}
 			var fallbackErr error
 			if !agentResumeEmpty(resume) {
-				if verifyErr := verifyAgentResume(sessionCtx, s.backend, s.processRequest, resume); verifyErr != nil {
+				if verifyErr := s.r.verifyAgentResume(sessionCtx, s.backend, s.selection, s.backendConfig, s.processRequest, resume); verifyErr != nil {
 					if resumeVerifyFatalError(verifyErr) {
 						turnErr = verifyErr
 					} else if sessionCtx.Err() != nil {

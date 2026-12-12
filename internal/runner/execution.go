@@ -1336,7 +1336,7 @@ func (r *Runner) nativeSessionResumeState(ctx context.Context, req RunRequest, r
 	return state, err
 }
 
-func (r *Runner) resumeRestoredTurnCorrection(ctx context.Context, req *RunRequest, attemptID string, runtime agentRuntime, backend AgentBackend, process AgentProcessRequest, identity tracker.NativeExecutionIdentity, restored *workspace.RecoveryState, source workspace.Backend, info workspace.Info, issue workspace.Issue) (store.AgentResumeState, error) {
+func (r *Runner) resumeRestoredTurnCorrection(ctx context.Context, req *RunRequest, attemptID string, runtime agentRuntime, backend AgentBackend, selection agentselect.RouteSelection, backendConfig config.AgentBackend, process AgentProcessRequest, identity tracker.NativeExecutionIdentity, restored *workspace.RecoveryState, source workspace.Backend, info workspace.Info, issue workspace.Issue) (store.AgentResumeState, error) {
 	recovery := req.Execution.Recovery()
 	previous := recovery.SourceAttempt()
 	if req.operatorFreshRetry() || previous == nil || previous.AttemptID != attemptID || previous.Checkpoint == nil || previous.Checkpoint.Resume != "resume_session" {
@@ -1355,7 +1355,7 @@ func (r *Runner) resumeRestoredTurnCorrection(ctx context.Context, req *RunReque
 	}
 	verifiedCheckout := issue
 	verifiedCheckout.Source = nil
-	return r.nativeResume(ctx, req, backend, process, restored, state, identity, true, source, info, verifiedCheckout)
+	return r.nativeResume(ctx, req, backend, selection, backendConfig, process, restored, state, identity, true, source, info, verifiedCheckout)
 }
 
 func (r *Runner) lookupNativeResumeState(ctx context.Context, req RunRequest, runtime agentRuntime, previous *tracker.NativeAttempt) (store.AgentResumeState, error) {
@@ -1507,7 +1507,7 @@ func nativeRecoveryAction(recovery tracker.NativeRecovery, local *workspace.Reco
 	return "fresh_checkout", "session_restart_required"
 }
 
-func (r *Runner) nativeResume(ctx context.Context, req *RunRequest, backend AgentBackend, process AgentProcessRequest, local *workspace.RecoveryState, state store.AgentResumeState, identity tracker.NativeExecutionIdentity, resumeIdentityComplete bool, source workspace.Backend, info workspace.Info, issue workspace.Issue) (store.AgentResumeState, error) {
+func (r *Runner) nativeResume(ctx context.Context, req *RunRequest, backend AgentBackend, selection agentselect.RouteSelection, backendConfig config.AgentBackend, process AgentProcessRequest, local *workspace.RecoveryState, state store.AgentResumeState, identity tracker.NativeExecutionIdentity, resumeIdentityComplete bool, source workspace.Backend, info workspace.Info, issue workspace.Issue) (store.AgentResumeState, error) {
 	if req.Execution == nil {
 		return state, nil
 	}
@@ -1532,7 +1532,7 @@ func (r *Runner) nativeResume(ctx context.Context, req *RunRequest, backend Agen
 		if action != "resume_session" {
 			return action, reason, nil
 		}
-		verifyErr := verifyAgentResume(ctx, backend, process, agentResumeFromState(state))
+		verifyErr := r.verifyAgentResume(ctx, backend, selection, backendConfig, process, agentResumeFromState(state))
 		if resumeVerifyFatalError(verifyErr) {
 			return "", "", verifyErr
 		}
