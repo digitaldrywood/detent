@@ -993,6 +993,43 @@ func TestWithProviderUsageFileModeSignOutAndAccountSwitch(t *testing.T) {
 		if wrapperObs.RateLimits != nil {
 			t.Fatalf("wrapper observation inherited default profile RateLimits = %+v, want nil", wrapperObs.RateLimits)
 		}
+
+		overrideCmd := fmt.Sprintf("env CLAUDE_CONFIG_DIR=%q CLAUDE_CONFIG_DIR=%q %q", claudeDir, designDir, scriptPath)
+		overrideBackend, err := buildClaudeAgentBackendWithOptions(overrideCmd, workflowconfig.ClaudeCodeOptions{}, overrides)
+		if err != nil {
+			t.Fatalf("buildClaudeAgentBackendWithOptions(override) error = %v", err)
+		}
+		overrideObs, err := overrideBackend.(runner.AgentCapacityReader).ReadCapacity(t.Context())
+		if err != nil {
+			t.Fatalf("override ReadCapacity() error = %v", err)
+		}
+		if overrideObs.AccountLabel != "design@example.com" || overrideObs.AccountState != "signed_in" {
+			t.Fatalf("override observation = (%q, %q), want (design@example.com, signed_in)", overrideObs.AccountLabel, overrideObs.AccountState)
+		}
+		if overrideObs.RateLimits == nil || overrideObs.RateLimits.Primary == nil || overrideObs.RateLimits.Secondary == nil ||
+			overrideObs.RateLimits.Primary.PercentUsed == nil || overrideObs.RateLimits.Secondary.PercentUsed == nil {
+			t.Fatalf("override observation RateLimits = %+v, want primary and secondary windows from effective profile", overrideObs.RateLimits)
+		}
+		if *overrideObs.RateLimits.Primary.PercentUsed != 75 || *overrideObs.RateLimits.Secondary.PercentUsed != 88 {
+			t.Fatalf("override observation usage = (%.0f, %.0f), want (75, 88) from effective profile B",
+				*overrideObs.RateLimits.Primary.PercentUsed, *overrideObs.RateLimits.Secondary.PercentUsed)
+		}
+
+		subshellCmd := fmt.Sprintf("CLAUDE_CONFIG_DIR=%q sh -c 'CLAUDE_CONFIG_DIR=%s %s'", claudeDir, designDir, scriptPath)
+		subshellBackend, err := buildClaudeAgentBackendWithOptions(subshellCmd, workflowconfig.ClaudeCodeOptions{}, overrides)
+		if err != nil {
+			t.Fatalf("buildClaudeAgentBackendWithOptions(subshell) error = %v", err)
+		}
+		subshellObs, err := subshellBackend.(runner.AgentCapacityReader).ReadCapacity(t.Context())
+		if err != nil {
+			t.Fatalf("subshell ReadCapacity() error = %v", err)
+		}
+		if subshellObs.AccountLabel != "design@example.com" || subshellObs.AccountState != "signed_in" {
+			t.Fatalf("subshell observation = (%q, %q), want (design@example.com, signed_in)", subshellObs.AccountLabel, subshellObs.AccountState)
+		}
+		if subshellObs.RateLimits != nil {
+			t.Fatalf("subshell observation RateLimits = %+v, want nil when effective profile cannot be determined", subshellObs.RateLimits)
+		}
 	})
 }
 

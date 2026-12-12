@@ -936,6 +936,7 @@ describe("shared host capacity", () => {
     const firstRowItems = within(rows[0]!).getAllByTestId("provider-capacity-item");
     expect(firstRowItems).toHaveLength(2);
     expect(firstRowItems[0]!.getAttribute("aria-label")).toBe("claude · Subscription · owner@example.com · Alias: claude-alt");
+    expect(within(firstRowItems[0]!).getByText("owner@example.com")).toBeTruthy();
     expect(within(firstRowItems[0]!).getByText("5h")).toBeTruthy();
     expect(within(firstRowItems[0]!).getByText("20%")).toBeTruthy();
     expect(within(firstRowItems[0]!).getByText("Wk")).toBeTruthy();
@@ -943,6 +944,7 @@ describe("shared host capacity", () => {
     expect(within(firstRowItems[0]!).getAllByRole("meter").map((m) => m.getAttribute("data-usage-tone"))).toEqual(["green", "green"]);
 
     expect(firstRowItems[1]!.getAttribute("aria-label")).toBe("codex · Subscription · builder@example.com");
+    expect(within(firstRowItems[1]!).getByText("builder@example.com")).toBeTruthy();
     expect(within(firstRowItems[1]!).getByRole("meter").getAttribute("data-usage-tone")).toBe("yellow");
 
     const secondRowCells = within(rows[1]!).getAllByRole("cell");
@@ -952,9 +954,8 @@ describe("shared host capacity", () => {
     expect(within(secondRowItems[0]!).getByRole("meter").getAttribute("data-usage-tone")).toBe("red");
 
     fireEvent.focus(firstRowItems[0]!);
-    const popup = await screen.findByText("owner@example.com");
-    expect(popup).toBeTruthy();
-    expect(screen.getByText("Alias: claude-alt")).toBeTruthy();
+    expect(await screen.findByText("Alias: claude-alt")).toBeTruthy();
+    expect(document.querySelector('[data-slot="tooltip-popup"]')?.textContent).toContain("Account: owner@example.com");
     expect(screen.getByText(/20% used/)).toBeTruthy();
     expect(screen.getByText(/35% used/)).toBeTruthy();
   });

@@ -509,8 +509,10 @@ it("deduplicates aliased providers into dynamic columns, exposes account_label o
   const items = within(rows[0]!).getAllByTestId("provider-capacity-item");
   expect(items).toHaveLength(1);
   expect(items[0]!.getAttribute("aria-label")).toBe("claude · Subscription · operator@example.com · Alias: claude-alt");
+  expect(within(items[0]!).getByText("operator@example.com")).toBeTruthy();
   fireEvent.focus(items[0]!);
-  expect(await screen.findByText("operator@example.com")).toBeTruthy();
+  expect(await screen.findByText("Alias: claude-alt")).toBeTruthy();
+  expect(document.querySelector('[data-slot="tooltip-popup"]')?.textContent).toContain("Account: operator@example.com");
   expect(within(rows[1]!).getByRole("img", { name: "Asleep" })).toBeTruthy();
   expect(within(rows[1]!).queryByRole("img", { name: "Offline" })).toBeNull();
   expect(within(rows[1]!).getByText("CI checks only")).toBeTruthy();

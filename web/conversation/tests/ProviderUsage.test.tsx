@@ -253,40 +253,55 @@ describe("windowElapsedPercent and ProviderCapacityCell pace/reset display", () 
     const trigger = screen.getByRole("button", {
       name: "claude · Subscription · operator@example.com · Alias: claude-alt",
     });
-    expect(screen.queryByText("operator@example.com")).toBeNull();
+    expect(trigger.querySelector("[data-provider-account]")?.textContent).toBe("operator@example.com");
+    expect(trigger.querySelector('[data-usage-window="weekly"]')).toBeTruthy();
+    expect(document.querySelector('[data-slot="popover-popup"]')).toBeNull();
 
     fireEvent.click(trigger);
-    expect(await screen.findByText("operator@example.com")).toBeTruthy();
-    expect(screen.getByText(/Alias: claude-alt/)).toBeTruthy();
+    expect(await screen.findByText(/Alias: claude-alt/)).toBeTruthy();
     expect(screen.getByText(/Resets in 4d/)).toBeTruthy();
-    expect(document.querySelector('[data-slot="popover-popup"]')).toBeTruthy();
+    expect(document.querySelector('[data-slot="popover-popup"]')?.textContent).toContain("Account: operator@example.com");
     expect(document.querySelector('[data-slot="tooltip-popup"]')).toBeNull();
 
     fireEvent.click(trigger);
     await waitFor(() => {
-      expect(screen.queryByText("operator@example.com")).toBeNull();
+      expect(document.querySelector('[data-slot="popover-popup"]')).toBeNull();
     });
+    expect(trigger.querySelector("[data-provider-account]")?.textContent).toBe("operator@example.com");
   });
 
   it.each([
-    { accountState: "signed_out" as const, wantText: "Not signed in", inlineVisible: true },
-    { accountState: "unknown" as const, wantText: "Account unknown", inlineVisible: false },
-  ])("renders $accountState account state in the existing provider detail", async ({ accountState, wantText, inlineVisible }) => {
+    { accountState: "signed_out" as const, windows: [], wantText: "Not signed in" },
+    { accountState: "unknown" as const, windows: [], wantText: "Account unknown" },
+    {
+      accountState: "unknown" as const,
+      windows: [
+        {
+          kind: "five_hour",
+          percent_used: 34,
+          observed_at: "2026-12-04T20:59:30Z",
+          reset_at: new Date(now + 2 * 60 * 60 * 1000).toISOString(),
+        },
+      ],
+      wantText: "Account unknown",
+    },
+  ])("renders $accountState account state inline and in the provider detail", async ({ accountState, windows, wantText }) => {
     const capacity = makeCapacity(undefined, {
       backend: "claude-design",
-      billing: "unknown",
+      billing: windows.length > 0 ? "subscription" : "unknown",
       account_label: undefined,
       account_state: accountState,
-      usage_windows: [],
+      usage_windows: windows,
     });
     render(
       <ProviderCapacityCell runnerName="Example host" capacity={capacity} aliases={[]} now={now} />,
     );
     const trigger = screen.getByRole("button", {
-      name: `claude-design · Billing unknown · ${wantText}`,
+      name: `claude-design · ${windows.length > 0 ? "Subscription" : "Billing unknown"} · ${wantText}`,
     });
-    if (inlineVisible) {
-      expect(screen.getByText(wantText)).toBeTruthy();
+    expect(trigger.querySelector("[data-provider-account]")?.textContent).toContain(wantText);
+    if (windows.length > 0) {
+      expect(trigger.querySelector('[data-usage-window="five_hour"]')).toBeTruthy();
     }
     fireEvent.click(trigger);
     expect((await screen.findAllByText(wantText)).length).toBeGreaterThanOrEqual(1);

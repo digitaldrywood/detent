@@ -8,7 +8,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"sort"
 	"strings"
@@ -725,40 +724,110 @@ func buildAgentBackendWithIsolation(backend workflowconfig.AgentBackend, policie
 	}
 }
 
-var claudeConfigDirAssignmentPattern = regexp.MustCompile(`(?:^|[[:space:];])CLAUDE_CONFIG_DIR=(?:"([^"]*)"|'([^']*)'|([^[:space:];|&]+))`)
+type shellWord struct {
+	text         string
+	leadingTilde bool
+}
 
-func claudeConfigDirFromCommand(command string, lookupEnv func(string) (string, bool), userHomeDir func() (string, error)) string {
-	match := claudeConfigDirAssignmentPattern.FindStringSubmatch(command)
-	if len(match) == 0 {
-		return ""
+func parseClaudeCommandProfile(command string, lookupEnv func(string) (string, bool), userHomeDir func() (string, error)) (string, bool) {
+	if strings.ContainsAny(command, ";|&`\n\r") || strings.Contains(command, "$(") {
+		return "", true
 	}
-	var dir string
-	singleQuoted := false
-	switch {
-	case strings.TrimSpace(match[1]) != "":
-		dir = strings.TrimSpace(match[1])
-	case strings.TrimSpace(match[2]) != "":
-		dir = strings.TrimSpace(match[2])
-		singleQuoted = true
-	case strings.TrimSpace(match[3]) != "":
-		dir = strings.TrimSpace(match[3])
-	default:
-		return ""
+	if lookupEnv == nil {
+		lookupEnv = os.LookupEnv
 	}
-	if !singleQuoted {
-		if lookupEnv == nil {
-			lookupEnv = os.LookupEnv
+	words, ok := splitSimpleShellWordsWithEnv(command, lookupEnv)
+	if !ok || len(words) == 0 {
+		return "", true
+	}
+	var (
+		hasExplicitDir bool
+		effectiveDir   string
+		expandTilde    bool
+		clearedEnv     bool
+	)
+	recordAssignment := func(word shellWord) {
+		name, value, found := strings.Cut(word.text, "=")
+		if !found || name != "CLAUDE_CONFIG_DIR" {
+			return
 		}
-		dir = os.Expand(dir, func(name string) string {
-			value, _ := lookupEnv(name)
-			return value
-		})
+		hasExplicitDir = true
+		effectiveDir = value
+		expandTilde = word.leadingTilde
 	}
-	dir = strings.TrimSpace(dir)
+	i := 0
+	for i < len(words) && isShellEnvAssignment(words[i].text) {
+		recordAssignment(words[i])
+		i++
+	}
+	for i < len(words) && isEnvCommand(words[i].text) {
+		i++
+		for i < len(words) {
+			tok := words[i].text
+			if tok == "--" {
+				i++
+				break
+			}
+			if tok == "-i" || tok == "-" {
+				clearedEnv = true
+				hasExplicitDir = false
+				effectiveDir = ""
+				expandTilde = false
+				i++
+				continue
+			}
+			if tok == "-u" {
+				if i+1 >= len(words) {
+					return "", true
+				}
+				if words[i+1].text == "CLAUDE_CONFIG_DIR" {
+					clearedEnv = true
+					hasExplicitDir = false
+					effectiveDir = ""
+					expandTilde = false
+				}
+				i += 2
+				continue
+			}
+			if strings.HasPrefix(tok, "-u") && len(tok) > 2 {
+				if strings.TrimPrefix(tok, "-u") == "CLAUDE_CONFIG_DIR" {
+					clearedEnv = true
+					hasExplicitDir = false
+					effectiveDir = ""
+					expandTilde = false
+				}
+				i++
+				continue
+			}
+			if strings.HasPrefix(tok, "-") {
+				return "", true
+			}
+			if isShellEnvAssignment(tok) {
+				recordAssignment(words[i])
+				i++
+				continue
+			}
+			break
+		}
+	}
+	if i >= len(words) {
+		return "", true
+	}
+	executable := words[i].text
+	if isShellExecutable(executable) {
+		return "", true
+	}
+	if !hasExplicitDir {
+		if clearedEnv || !isDefaultClaudeExecutable(executable) {
+			return "", true
+		}
+		return "", false
+	}
+	dir := strings.TrimSpace(effectiveDir)
 	if dir == "" {
-		return ""
+		return "", true
 	}
-	if dir == "~" || strings.HasPrefix(dir, "~/") {
+	if expandTilde && (dir == "~" || strings.HasPrefix(dir, "~/")) {
 		if userHomeDir == nil {
 			userHomeDir = os.UserHomeDir
 		}
@@ -768,42 +837,28 @@ func claudeConfigDirFromCommand(command string, lookupEnv func(string) (string, 
 		}
 	}
 	if abs, err := filepath.Abs(dir); err == nil {
-		return filepath.Clean(abs)
+		return filepath.Clean(abs), false
 	}
-	return filepath.Clean(dir)
+	return filepath.Clean(dir), false
 }
 
-func isDefaultClaudeCommand(command string) bool {
-	if strings.ContainsAny(command, ";|&`") || strings.Contains(command, "$(") {
-		return false
-	}
-	words, ok := splitSimpleShellWords(command)
-	if !ok || len(words) == 0 {
-		return false
-	}
-	i := 0
-	for i < len(words) && isShellEnvAssignment(words[i]) {
-		i++
-	}
-	if i < len(words) && (words[i] == "env" || filepath.Base(words[i]) == "env") {
-		i++
-		for i < len(words) {
-			if words[i] == "--" {
-				i++
-				break
-			}
-			if strings.HasPrefix(words[i], "-") || isShellEnvAssignment(words[i]) {
-				i++
-				continue
-			}
-			break
-		}
-	}
-	if i >= len(words) {
-		return false
-	}
-	base := strings.ToLower(filepath.Base(words[i]))
+func isEnvCommand(word string) bool {
+	base := strings.ToLower(filepath.Base(word))
+	return base == "env" || base == "env.exe"
+}
+
+func isDefaultClaudeExecutable(word string) bool {
+	base := strings.ToLower(filepath.Base(word))
 	return base == "claude" || base == "claude.exe"
+}
+
+func isShellExecutable(word string) bool {
+	switch strings.ToLower(filepath.Base(word)) {
+	case "sh", "bash", "zsh", "dash", "ksh", "fish", "cmd", "cmd.exe", "powershell", "pwsh":
+		return true
+	default:
+		return false
+	}
 }
 
 func isShellEnvAssignment(word string) bool {
@@ -826,11 +881,23 @@ func isShellEnvAssignment(word string) bool {
 	return true
 }
 
-func splitSimpleShellWords(command string) ([]string, bool) {
-	var words []string
+func splitSimpleShellWordsWithEnv(command string, lookupEnv func(string) (string, bool)) ([]shellWord, bool) {
+	var words []shellWord
 	var current strings.Builder
 	inToken := false
+	leadingTilde := false
+	afterEquals := false
 	var quote byte
+	flush := func() {
+		if !inToken {
+			return
+		}
+		words = append(words, shellWord{text: current.String(), leadingTilde: leadingTilde})
+		current.Reset()
+		inToken = false
+		leadingTilde = false
+		afterEquals = false
+	}
 	for i := 0; i < len(command); i++ {
 		ch := command[i]
 		if quote != 0 {
@@ -843,6 +910,15 @@ func splitSimpleShellWords(command string) ([]string, bool) {
 				current.WriteByte(command[i])
 				continue
 			}
+			if quote == '"' && ch == '$' {
+				expanded, next, ok := expandShellVar(command, i, lookupEnv)
+				if !ok {
+					return nil, false
+				}
+				current.WriteString(expanded)
+				i = next
+				continue
+			}
 			current.WriteByte(ch)
 			continue
 		}
@@ -850,6 +926,7 @@ func splitSimpleShellWords(command string) ([]string, bool) {
 		case '\'', '"':
 			quote = ch
 			inToken = true
+			afterEquals = false
 		case '\\':
 			if i+1 >= len(command) {
 				return nil, false
@@ -857,13 +934,29 @@ func splitSimpleShellWords(command string) ([]string, bool) {
 			i++
 			current.WriteByte(command[i])
 			inToken = true
-		case ' ', '\t', '\n', '\r':
-			if inToken {
-				words = append(words, current.String())
-				current.Reset()
-				inToken = false
+			afterEquals = false
+		case '$':
+			expanded, next, ok := expandShellVar(command, i, lookupEnv)
+			if !ok {
+				return nil, false
 			}
+			current.WriteString(expanded)
+			i = next
+			inToken = true
+			afterEquals = false
+		case ' ', '\t', '\n', '\r':
+			flush()
 		default:
+			if afterEquals && ch == '~' {
+				leadingTilde = true
+			}
+			if !inToken && ch == '~' {
+				leadingTilde = true
+			}
+			afterEquals = false
+			if ch == '=' && isShellEnvAssignment(current.String()+"=") {
+				afterEquals = true
+			}
 			current.WriteByte(ch)
 			inToken = true
 		}
@@ -871,10 +964,60 @@ func splitSimpleShellWords(command string) ([]string, bool) {
 	if quote != 0 {
 		return nil, false
 	}
-	if inToken {
-		words = append(words, current.String())
-	}
+	flush()
 	return words, true
+}
+
+func expandShellVar(command string, start int, lookupEnv func(string) (string, bool)) (string, int, bool) {
+	if start+1 >= len(command) {
+		return "$", start, true
+	}
+	next := command[start+1]
+	if next == '{' {
+		end := strings.IndexByte(command[start+2:], '}')
+		if end < 0 {
+			return "", start, false
+		}
+		name := command[start+2 : start+2+end]
+		if !isShellVarName(name) {
+			return "", start, false
+		}
+		value, _ := lookupEnv(name)
+		return value, start + 2 + end, true
+	}
+	if (next < 'A' || next > 'Z') && (next < 'a' || next > 'z') && next != '_' {
+		return "$", start, true
+	}
+	end := start + 2
+	for end < len(command) {
+		c := command[end]
+		if (c < 'A' || c > 'Z') && (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '_' {
+			break
+		}
+		end++
+	}
+	name := command[start+1 : end]
+	value, _ := lookupEnv(name)
+	return value, end - 1, true
+}
+
+func isShellVarName(name string) bool {
+	if name == "" {
+		return false
+	}
+	for i := range len(name) {
+		c := name[i]
+		if i == 0 {
+			if (c < 'A' || c > 'Z') && (c < 'a' || c > 'z') && c != '_' {
+				return false
+			}
+			continue
+		}
+		if (c < 'A' || c > 'Z') && (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '_' {
+			return false
+		}
+	}
+	return true
 }
 
 func buildClaudeAgentBackend(command string, cfg workflowconfig.ClaudeCodeOptions, policies ...func() (isolation.Policy, error)) (runnerpkg.AgentBackend, error) {
@@ -886,7 +1029,7 @@ func buildClaudeAgentBackendWithOptions(command string, cfg workflowconfig.Claud
 	if command == "" {
 		return nil, errors.New("claude command is required")
 	}
-	configDir := claudeConfigDirFromCommand(command, os.LookupEnv, os.UserHomeDir)
+	configDir, disableDefaultConfigDir := parseClaudeCommandProfile(command, os.LookupEnv, os.UserHomeDir)
 	capacityAccount := configDir
 	if capacityAccount == "" {
 		capacityAccount = command
@@ -906,7 +1049,7 @@ func buildClaudeAgentBackendWithOptions(command string, cfg workflowconfig.Claud
 		TurnTimeout:             durationFromMillis(cfg.TurnTimeoutMS),
 		StallTimeout:            durationFromMillis(cfg.StallTimeoutMS),
 		ConfigDir:               configDir,
-		DisableDefaultConfigDir: configDir == "" && !isDefaultClaudeCommand(command),
+		DisableDefaultConfigDir: disableDefaultConfigDir,
 		CapacityAccount:         capacityAccount,
 		UsageURL:                overrides.UsageURL,
 		HTTPClient:              overrides.HTTPClient,
