@@ -2779,6 +2779,73 @@ func TestEnrolledRunnerServiceLogRetention(t *testing.T) {
 			assertServiceLogText(t, upgradeErrPath, "NFO-next")
 			assertUnmarkedBackupsPreserved("after 8-byte post-publish interrupted compact recovery")
 
+			secondTruncateStderr := openServiceLogFixture(t, upgradeErrPath)
+			if _, err := secondTruncateStderr.WriteString("prefix-INFO:old"); err != nil {
+				t.Fatal(err)
+			}
+			var secondTruncateSnapshotName string
+			secondTruncateInterruptErr := errors.New("simulated stop after second compact truncate")
+			secondTruncateLog := &serviceLog{
+				path:   upgradeErrPath,
+				stream: secondTruncateStderr,
+				onCompactAfterTruncate: func(string) error {
+					_, err := secondTruncateStderr.WriteString("INFO")
+					return err
+				},
+				onCompactAfterPublish: func(string) error {
+					_, err := secondTruncateStderr.WriteString("!")
+					return err
+				},
+				onCompactAfterSecondTruncate: func(snapshotName string) error {
+					secondTruncateSnapshotName = snapshotName
+					return secondTruncateInterruptErr
+				},
+			}
+			if err := secondTruncateLog.retain(logRotation{MaxSizeBytes: 8, MaxBackups: upgradeMaxBackups}); !errors.Is(err, secondTruncateInterruptErr) {
+				t.Fatalf("second-truncate interrupted compact retain() error = %v, want %v", err, secondTruncateInterruptErr)
+			}
+			if err := errors.Join(secondTruncateLog.close(), secondTruncateStderr.Close()); err != nil {
+				t.Fatal(err)
+			}
+			if secondTruncateSnapshotName == "" {
+				t.Fatal("expected published compact snapshot before second-truncate interruption")
+			}
+			assertServiceLogText(t, upgradeErrPath, "")
+			if _, err := os.Lstat(compactMarkerPath); err != nil {
+				t.Fatalf("compact marker missing after second-truncate interruption: %v", err)
+			}
+			secondTruncateSnapshotPath := filepath.Join(upgradeLogDir, secondTruncateSnapshotName)
+			if _, err := os.Lstat(secondTruncateSnapshotPath); err != nil {
+				t.Fatalf("published compact snapshot missing after second-truncate interruption: %v", err)
+			}
+			secondTruncateRecoverStderr := openServiceLogFixture(t, upgradeErrPath)
+			secondTruncateRecoverLog := &serviceLog{
+				path:   upgradeErrPath,
+				stream: secondTruncateRecoverStderr,
+			}
+			if err := secondTruncateRecoverLog.retain(logRotation{MaxSizeBytes: 8, MaxBackups: upgradeMaxBackups}); err != nil {
+				t.Fatalf("second-truncate interrupted compact recovery retain() error = %v", err)
+			}
+			assertServiceLogText(t, upgradeErrPath, "oldINFO!")
+			if _, err := os.Lstat(compactMarkerPath); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("compact marker lstat after second-truncate recovery = %v, want os.ErrNotExist", err)
+			}
+			if _, err := os.Lstat(secondTruncateSnapshotPath); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("published compact snapshot lstat after second-truncate recovery = %v, want os.ErrNotExist", err)
+			}
+			if _, err := secondTruncateRecoverStderr.WriteString("-next"); err != nil {
+				t.Fatal(err)
+			}
+			assertServiceLogText(t, upgradeErrPath, "oldINFO!-next")
+			if err := secondTruncateRecoverLog.retain(logRotation{MaxSizeBytes: 8, MaxBackups: upgradeMaxBackups}); err != nil {
+				t.Fatalf("second-truncate recovery follow-up retain() error = %v", err)
+			}
+			if err := errors.Join(secondTruncateRecoverLog.close(), secondTruncateRecoverStderr.Close()); err != nil {
+				t.Fatal(err)
+			}
+			assertServiceLogText(t, upgradeErrPath, "FO!-next")
+			assertUnmarkedBackupsPreserved("after 8-byte second-truncate interrupted compact recovery")
+
 			preRotRoot := t.TempDir()
 			preRotConfigPath := filepath.Join(preRotRoot, "global.yaml")
 			preRotMaxSize := 32
