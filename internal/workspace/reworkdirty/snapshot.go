@@ -1466,13 +1466,18 @@ func replayUnmergedMatchingBase(ctx context.Context, path, origTree, unmergedTre
 		if err != nil {
 			return nil, err
 		}
-		merged, conflicted, err := mergeFileThreeWay(ctx, path, ours, baseBytes, theirs)
+		merged, conflicted, binary, err := mergeFileThreeWay(ctx, path, ours, baseBytes, theirs)
 		if err != nil {
 			return nil, err
 		}
 		writeMode := effectiveWorktreeMode(fullPath, entry.mode, entry.mode)
 		if err := writeWorktreeBlob(fullPath, writeMode, merged); err != nil {
 			return nil, err
+		}
+		if binary {
+			if err := markPathUnmerged(ctx, path, entry.path, stages[1].mode, stages[1].oid, stages[2].mode, stages[2].oid, entry.mode, entry.oid); err != nil {
+				return nil, err
+			}
 		}
 		if conflicted {
 			conflicts = append(conflicts, entry.path)
@@ -1619,7 +1624,7 @@ func replayUnmergedEntryOntoCleanWorktree(
 			return nil, nil
 		}
 	}
-	merged, conflicted, err := mergeFileThreeWay(ctx, path, ours, baseBytes, theirs)
+	merged, conflicted, _, err := mergeFileThreeWay(ctx, path, ours, baseBytes, theirs)
 	if err != nil {
 		return nil, err
 	}
@@ -1854,13 +1859,18 @@ func applyTreeDiffOntoWorktree(ctx context.Context, path, fromTree, toTree strin
 			if err != nil {
 				return nil, err
 			}
-			merged, conflicted, err := mergeFileThreeWay(ctx, path, ours, baseBytes, theirs)
+			merged, conflicted, binary, err := mergeFileThreeWay(ctx, path, ours, baseBytes, theirs)
 			if err != nil {
 				return nil, err
 			}
 			writeMode := effectiveWorktreeMode(fullPath, oldMode, newMode)
 			if err := writeWorktreeBlob(fullPath, writeMode, merged); err != nil {
 				return nil, err
+			}
+			if binary {
+				if err := markPathUnmerged(ctx, path, relPath, stages[1].mode, stages[1].oid, stages[2].mode, stages[2].oid, newMode, newOID); err != nil {
+					return nil, err
+				}
 			}
 			if conflicted {
 				conflicts = append(conflicts, relPath)
@@ -1950,7 +1960,7 @@ func applyTreeDiffOntoWorktree(ctx context.Context, path, fromTree, toTree strin
 				}
 				continue
 			}
-			merged, conflicted, err := mergeFileThreeWay(ctx, path, ours, nil, theirs)
+			merged, conflicted, binary, err := mergeFileThreeWay(ctx, path, ours, nil, theirs)
 			if err != nil {
 				return nil, err
 			}
@@ -1958,7 +1968,7 @@ func applyTreeDiffOntoWorktree(ctx context.Context, path, fromTree, toTree strin
 				return nil, err
 			}
 			if conflicted {
-				if markUnmergedOnConflict {
+				if markUnmergedOnConflict || binary {
 					stages, sErr := readIndexStageEntries(ctx, path, relPath)
 					if sErr != nil {
 						return nil, sErr
@@ -2045,7 +2055,7 @@ func applyTreeDiffOntoWorktree(ctx context.Context, path, fromTree, toTree strin
 				}
 				continue
 			}
-			merged, conflicted, err := mergeFileThreeWay(ctx, path, ours, baseBytes, theirs)
+			merged, conflicted, binary, err := mergeFileThreeWay(ctx, path, ours, baseBytes, theirs)
 			if err != nil {
 				return nil, err
 			}
@@ -2054,7 +2064,7 @@ func applyTreeDiffOntoWorktree(ctx context.Context, path, fromTree, toTree strin
 				return nil, err
 			}
 			if conflicted {
-				if markUnmergedOnConflict {
+				if markUnmergedOnConflict || binary {
 					stages, sErr := readIndexStageEntries(ctx, path, relPath)
 					if sErr != nil {
 						return nil, sErr
@@ -2183,10 +2193,26 @@ func writeWorktreeSymlink(fullPath, target string) error {
 	return os.Symlink(target, fullPath)
 }
 
-func mergeFileThreeWay(ctx context.Context, path string, ours, base, theirs []byte) (merged []byte, conflicted bool, err error) {
+func isBinaryBlob(data []byte) bool {
+	return bytes.IndexByte(data, 0) >= 0
+}
+
+func mergeFileThreeWay(ctx context.Context, path string, ours, base, theirs []byte) (merged []byte, conflicted, binary bool, err error) {
+	if bytes.Equal(ours, theirs) {
+		return ours, false, false, nil
+	}
+	if base != nil && bytes.Equal(ours, base) {
+		return theirs, false, false, nil
+	}
+	if base != nil && bytes.Equal(theirs, base) {
+		return ours, false, false, nil
+	}
+	if isBinaryBlob(ours) || isBinaryBlob(base) || isBinaryBlob(theirs) {
+		return ours, true, true, nil
+	}
 	tmpDir, err := os.MkdirTemp("", "detent-rework-merge-*")
 	if err != nil {
-		return nil, false, err
+		return nil, false, false, err
 	}
 	defer func() {
 		if removeErr := os.RemoveAll(tmpDir); removeErr != nil {
@@ -2197,25 +2223,28 @@ func mergeFileThreeWay(ctx context.Context, path string, ours, base, theirs []by
 	basePath := filepath.Join(tmpDir, "base")
 	theirsPath := filepath.Join(tmpDir, "theirs")
 	if err := os.WriteFile(oursPath, ours, 0o600); err != nil {
-		return nil, false, err
+		return nil, false, false, err
 	}
 	if err := os.WriteFile(basePath, base, 0o600); err != nil {
-		return nil, false, err
+		return nil, false, false, err
 	}
 	if err := os.WriteFile(theirsPath, theirs, 0o600); err != nil {
-		return nil, false, err
+		return nil, false, false, err
 	}
 	_, mergeErr := gitexec.Run(ctx, path, "merge-file", "-L", "HEAD", "-L", "base", "-L", "saved work", oursPath, basePath, theirsPath)
 	if mergeErr != nil {
 		var commandErr *gitexec.CommandError
+		if errors.As(mergeErr, &commandErr) && commandErr.ExitCode == 255 && strings.Contains(commandErr.Output, "Cannot merge binary files") {
+			return ours, true, true, nil
+		}
 		if !errors.As(mergeErr, &commandErr) || commandErr.ExitCode <= 0 || commandErr.ExitCode >= 128 {
-			return nil, false, mergeErr
+			return nil, false, false, mergeErr
 		}
 		conflicted = true
 	}
 	merged, readErr := os.ReadFile(oursPath)
 	if readErr != nil {
-		return nil, false, readErr
+		return nil, false, false, readErr
 	}
-	return merged, conflicted, nil
+	return merged, conflicted, false, nil
 }

@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -1490,6 +1491,7 @@ func TestCurrentBaseReworkCheckpointAndPhaseRecovery(t *testing.T) {
 			untrackedTargetCollision                 bool
 			untrackedTargetSymlink                   bool
 			untrackedTargetPathspec                  bool
+			dirtyBinaryConflict                      bool
 			advanceAfterPausedRebase                 bool
 			advanceAfterPausedUnstaged               bool
 			advanceAfterPausedUnstagedMatchHead      bool
@@ -1604,6 +1606,15 @@ func TestCurrentBaseReworkCheckpointAndPhaseRecovery(t *testing.T) {
 				wantAgentCalls:           1,
 				wantNextPhase:            "implement",
 				wantOnNewBase:            true,
+			},
+			{
+				name:                "current-base rework with retained unrelated staged edit and conflicting unstaged binary edit preserves both blobs on current base",
+				retainedLease:       true,
+				currentBaseWork:     true,
+				dirtyBinaryConflict: true,
+				wantAgentCalls:      1,
+				wantNextPhase:       "implement",
+				wantOnNewBase:       true,
 			},
 			{
 				name:                  "current-base rework with retained conflicting checkpoint and pending edit starts paused rebase on current base and preserves edit",
@@ -1890,6 +1901,19 @@ func TestCurrentBaseReworkCheckpointAndPhaseRecovery(t *testing.T) {
 					runRunnerGit(t, source, "commit", "-m", "track deleted-on-target.txt on old base")
 					runRunnerGit(t, source, "push", "origin", "main")
 				}
+				baseBinary := []byte{0x00, 0x01, 'b', 'a', 's', 'e', 0x00, 0xff}
+				localBinary := []byte{0x00, 0x02, 'l', 'o', 'c', 'a', 'l', 0x00, 0xfe}
+				targetBinary := []byte{0x00, 0x03, 't', 'a', 'r', 'g', 'e', 't', 0x00, 0xfd}
+				var baseBinaryOID, localBinaryOID, targetBinaryOID string
+				if tc.dirtyBinaryConflict {
+					if err := os.WriteFile(filepath.Join(source, "asset.bin"), baseBinary, 0o644); err != nil {
+						t.Fatal(err)
+					}
+					runRunnerGit(t, source, "add", "asset.bin")
+					runRunnerGit(t, source, "commit", "-m", "track asset.bin on old base")
+					runRunnerGit(t, source, "push", "origin", "main")
+					baseBinaryOID = strings.TrimSpace(runRunnerGit(t, source, "rev-parse", "HEAD:asset.bin"))
+				}
 				backend := newReworkWorkspace(t, source, filepath.Join(t.TempDir(), "workspaces"))
 
 				priorScope := workspace.AttemptWorkspace{Organization: "org_example", Project: "prj_example", Attempt: "attempt_11111111111111111111111111111111"}
@@ -1951,6 +1975,14 @@ func TestCurrentBaseReworkCheckpointAndPhaseRecovery(t *testing.T) {
 				if tc.dirtyPendingEdit {
 					writeLocalProgressFile(t, seedInfo.Path, "README.md", "pending local edit\n")
 				}
+				if tc.dirtyBinaryConflict {
+					writeLocalProgressFile(t, seedInfo.Path, "staged-pending.txt", "pending staged edit\n")
+					runRunnerGit(t, seedInfo.Path, "add", "staged-pending.txt")
+					if err := os.WriteFile(filepath.Join(seedInfo.Path, "asset.bin"), localBinary, 0o644); err != nil {
+						t.Fatal(err)
+					}
+					localBinaryOID = strings.TrimSpace(runRunnerGit(t, seedInfo.Path, "hash-object", "asset.bin"))
+				}
 				if tc.dirtyFileReplacedByDir {
 					if err := os.Remove(filepath.Join(seedInfo.Path, "README.md")); err != nil {
 						t.Fatal(err)
@@ -1991,6 +2023,14 @@ func TestCurrentBaseReworkCheckpointAndPhaseRecovery(t *testing.T) {
 					writeLocalProgressFile(t, source, "README.md", "upstream conflicting readme\n")
 					runRunnerGit(t, source, "add", "README.md")
 					runRunnerGit(t, source, "commit", "-m", "upstream conflicting readme")
+				}
+				if tc.dirtyBinaryConflict {
+					if err := os.WriteFile(filepath.Join(source, "asset.bin"), targetBinary, 0o644); err != nil {
+						t.Fatal(err)
+					}
+					runRunnerGit(t, source, "add", "asset.bin")
+					runRunnerGit(t, source, "commit", "-m", "upstream conflicting binary asset")
+					targetBinaryOID = strings.TrimSpace(runRunnerGit(t, source, "rev-parse", "HEAD:asset.bin"))
 				}
 				if tc.untrackedTargetCollision {
 					if tc.untrackedTargetSymlink {
@@ -2467,6 +2507,31 @@ func TestCurrentBaseReworkCheckpointAndPhaseRecovery(t *testing.T) {
 							t.Fatalf("pending uncommitted edit lost during current-base preparation: %q", got)
 						}
 						runRunnerGit(t, baseAgent.request.Workspace, "add", "README.md")
+					}
+					if tc.dirtyBinaryConflict {
+						if agentObservedBase != newBase {
+							t.Fatalf("binary conflict rework started off current base: merge-base=%s want %s (HEAD=%s)", agentObservedBase, newBase, agentObservedHead)
+						}
+						if got := runRunnerGit(t, baseAgent.request.Workspace, "show", ":staged-pending.txt"); got != "pending staged edit\n" {
+							t.Fatalf("binary conflict rework lost unrelated staged edit: %q", got)
+						}
+						stages := runRunnerGit(t, baseAgent.request.Workspace, "ls-files", "--stage", "--", "asset.bin")
+						if !strings.Contains(stages, "100644 "+baseBinaryOID+" 1\tasset.bin") ||
+							!strings.Contains(stages, "100644 "+targetBinaryOID+" 2\tasset.bin") ||
+							!strings.Contains(stages, "100644 "+localBinaryOID+" 3\tasset.bin") {
+							t.Fatalf("binary conflict rework stages = %q, want base=%s target=%s local=%s", stages, baseBinaryOID, targetBinaryOID, localBinaryOID)
+						}
+						wtBytes, readErr := os.ReadFile(filepath.Join(baseAgent.request.Workspace, "asset.bin"))
+						if readErr != nil {
+							t.Fatalf("read conflicted binary worktree file: %v", readErr)
+						}
+						if !bytes.Equal(wtBytes, targetBinary) {
+							t.Fatalf("binary conflict rework worktree bytes = %x, want target %x", wtBytes, targetBinary)
+						}
+						if !strings.Contains(baseAgent.request.Prompt, "asset.bin") || !strings.Contains(baseAgent.request.Prompt, "Target base SHA: "+newBase) {
+							t.Fatalf("binary conflict rework prompt missing conflict details: %q", baseAgent.request.Prompt)
+						}
+						runRunnerGit(t, baseAgent.request.Workspace, "add", "asset.bin")
 					}
 					if tc.dirtyFileReplacedByDir {
 						if agentObservedBase != newBase {
