@@ -25,6 +25,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/cloudentry/socket"
 	"github.com/digitaldrywood/detent/internal/entryauthority"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
+	"github.com/digitaldrywood/detent/internal/hubserver/requestmetrics"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
@@ -296,6 +297,15 @@ func (s *Service) proxy(c echo.Context) error {
 		return c.JSON(http.StatusNotFound, map[string]string{"code": "not_found", "message": "Resource was not found"})
 	}
 	limit := hubapi.SharedEntryRequestBodyLimit(request.Method, request.URL.Path)
+	if hubapi.LargeBodyRequest(request.Method, request.URL.Path, request.ContentLength) {
+		release, ok := s.largeBodies.Acquire(requestmetrics.LargeBodyCallerFromRequest(request))
+		if !ok {
+			return c.JSON(http.StatusServiceUnavailable, map[string]string{"code": "large_body_busy", "message": "Large request body admission is busy; retry the request"})
+		}
+		defer release()
+	} else if limit > cloudassert.MaxBodyBytes {
+		limit = cloudassert.MaxBodyBytes
+	}
 	body, err := io.ReadAll(io.LimitReader(request.Body, limit+1))
 	if err != nil {
 		return c.JSON(http.StatusBadRequest, map[string]string{"code": "invalid_request", "message": "Request body could not be read"})

@@ -35,6 +35,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/connector/github"
 	"github.com/digitaldrywood/detent/internal/hubsecrets"
 	"github.com/digitaldrywood/detent/internal/hubserver/hostedplans"
+	"github.com/digitaldrywood/detent/internal/hubserver/requestmetrics"
 	"github.com/digitaldrywood/detent/internal/mcp"
 	"github.com/digitaldrywood/detent/internal/operatoradmin"
 	"github.com/digitaldrywood/detent/internal/staticasset"
@@ -142,6 +143,7 @@ type Service struct {
 	refreshes         keylock.Mutex
 	attachments       attachment.Storage
 	attachmentLocks   attachmentLocks
+	largeBodies       requestmetrics.LargeBodyAdmission
 	attachmentSweepAt time.Time
 	diffSweepCursor   string
 	githubWebhooks    *webhooks.Service

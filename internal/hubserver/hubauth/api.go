@@ -67,8 +67,15 @@ func (s *Authenticator) RequireAPI(options APIOptions, allowed ...TokenScope) ec
 			for _, scope := range allowed {
 				if credential.Scope == scope || credential.Scope == Admin {
 					s.deps.StoreCredential(c, credential)
-					if err := options.AdmitRunner(c, credential); err != nil || c.Response().Committed {
+					release, err := options.AdmitRunner(c, credential)
+					if err != nil || c.Response().Committed {
+						if release != nil {
+							release()
+						}
 						return err
+					}
+					if release != nil {
+						defer release()
 					}
 					return next(c)
 				}

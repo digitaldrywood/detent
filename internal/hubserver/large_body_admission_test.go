@@ -1,0 +1,375 @@
+package hubserver
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/digitaldrywood/detent/internal/cloudassert"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
+	"github.com/digitaldrywood/detent/internal/tracker"
+)
+
+type spyReadCloser struct {
+	io.ReadCloser
+	readBytes  *atomic.Int64
+	started    chan struct{}
+	startOnce  sync.Once
+	blockAfter int64
+	release    <-chan struct{}
+}
+
+func (r *spyReadCloser) Read(p []byte) (int, error) {
+	if r.blockAfter >= 0 && r.readBytes.Load() >= r.blockAfter && r.release != nil {
+		<-r.release
+		return 0, io.ErrUnexpectedEOF
+	}
+	if r.blockAfter > 0 && int64(len(p)) > r.blockAfter {
+		p = p[:r.blockAfter]
+	}
+	n, err := r.ReadCloser.Read(p)
+	if n > 0 {
+		r.readBytes.Add(int64(n))
+		r.startOnce.Do(func() {
+			if r.started != nil {
+				close(r.started)
+			}
+		})
+	}
+	return n, err
+}
+
+func newTestHTTPClient(t *testing.T) *http.Client {
+	t.Helper()
+	transport := &http.Transport{}
+	t.Cleanup(transport.CloseIdleConnections)
+	return &http.Client{Transport: transport}
+}
+
+func TestLargeBodyWorkerAdmissionBoundsConcurrentRequests(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 11, 2, 12, 0, 0, 0, time.UTC)
+
+	for _, route := range []string{"versions", "landing"} {
+		t.Run(route, func(t *testing.T) {
+			t.Parallel()
+			f := newChangeFixture(t, newClockedPostgresNativeService(t, Config{Clock: func() time.Time { return now }}))
+			worker1 := f.worker(t, "worker-1")
+			worker2 := f.worker(t, "worker-2")
+
+			var requestPath string
+			var validBody []byte
+			if route == "versions" {
+				requestPath = f.path + "/versions"
+				lease := claimNativeAttempt(t, f.nativeFixture, worker2, "worker2-machine", "worker2-session", f.issue.WorkItemID, hubTestPolicy().ID)
+				start := nativeStartedEvent(lease)
+				start.Data.Identity.Role, start.Data.MachineID = "code", lease.MachineID
+				itemPath := f.base + "/work-items/" + string(f.issue.WorkItemID)
+				requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, itemPath+"/events", worker2, start), http.StatusOK)
+				input := changeTestInput()
+				input.PolicyID, input.RunID, input.AttemptID = hubTestPolicy().ID, start.Data.RunID, start.Data.AttemptID
+				bundle := changeTestSource(t, &input)
+				diff := tracker.AttemptDiffRequest{
+					Producer:   tracker.DiffProducer{Kind: tracker.DiffSourceAttempt, ID: start.Data.AttemptID, LeaseID: lease.ID, FencingToken: lease.FencingToken},
+					Generation: tracker.DiffGeneration{Source: tracker.DiffSourceAttempt, Seq: 1},
+					BaseSHA:    input.BaseSHA,
+					HeadSHA:    input.HeadSHA,
+				}
+				requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/attempts/"+start.Data.AttemptID+"/diff", worker2, diff), http.StatusAccepted)
+				raw, err := json.Marshal(tracker.PublishChangeVersion{
+					Mutation:           tracker.Mutation{IdempotencyKey: "worker2-publish", LeaseID: lease.ID, FencingToken: lease.FencingToken},
+					ChangeVersionInput: input,
+					SourceBundle:       bundle,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				validBody = raw
+			} else {
+				lease := claimNativeAttempt(t, f.nativeFixture, worker2, "worker2-landing-machine", "worker2-landing-session", f.issue.WorkItemID, hubTestPolicy().ID)
+				start := nativeStartedEvent(lease)
+				start.Data.Identity.Role, start.Data.MachineID = "code", lease.MachineID
+				itemPath := f.base + "/work-items/" + string(f.issue.WorkItemID)
+				requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, itemPath+"/events", worker2, start), http.StatusOK)
+				input := changeTestInput()
+				input.PolicyID, input.RunID, input.AttemptID = hubTestPolicy().ID, start.Data.RunID, start.Data.AttemptID
+				bundle := changeTestSource(t, &input)
+				diff := tracker.AttemptDiffRequest{
+					Producer:   tracker.DiffProducer{Kind: tracker.DiffSourceAttempt, ID: start.Data.AttemptID, LeaseID: lease.ID, FencingToken: lease.FencingToken},
+					Generation: tracker.DiffGeneration{Source: tracker.DiffSourceAttempt, Seq: 1},
+					BaseSHA:    input.BaseSHA,
+					HeadSHA:    input.HeadSHA,
+				}
+				requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/attempts/"+start.Data.AttemptID+"/diff", worker2, diff), http.StatusAccepted)
+				pubResp := performHubAPIRequest(t, f.service, http.MethodPost, f.path+"/versions", worker2, tracker.PublishChangeVersion{
+					Mutation:           tracker.Mutation{IdempotencyKey: "v1-for-landing", LeaseID: lease.ID, FencingToken: lease.FencingToken},
+					ChangeVersionInput: input,
+					SourceBundle:       bundle,
+				})
+				requireNativeStatus(t, pubResp, http.StatusOK)
+				var version tracker.ChangeVersion
+				decodeHubResponse(t, pubResp, &version)
+				requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.path+"/versions/"+version.ID+"/reviews", f.token, tracker.ReviewChange{
+					Mutation: tracker.Mutation{IdempotencyKey: "approve-for-landing"},
+					Decision: "approved",
+				}), http.StatusOK)
+				requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.path+"/versions/"+version.ID+"/checks", f.token, changeTestResult(version)), http.StatusOK)
+				requestPath = f.path + "/versions/" + version.ID + "/landing"
+				raw, err := json.Marshal(tracker.LandChangeVersion{
+					Mutation: tracker.Mutation{IdempotencyKey: "worker2-landing", LeaseID: lease.ID, FencingToken: lease.FencingToken},
+					MergeSHA: strings.Repeat("e", 40),
+					BaseRef:  "main",
+					Method:   "squash",
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				validBody = raw
+			}
+
+			var firstBytes, secondBytes atomic.Int64
+			firstStarted := make(chan struct{})
+			releaseFirst := make(chan struct{})
+			var releaseOnce sync.Once
+			unblockFirst := func() { releaseOnce.Do(func() { close(releaseFirst) }) }
+			t.Cleanup(unblockFirst)
+
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.Header.Get("X-Test-Request") {
+				case "first":
+					r.Body = &spyReadCloser{
+						ReadCloser: r.Body,
+						readBytes:  &firstBytes,
+						started:    firstStarted,
+						blockAfter: 20,
+						release:    releaseFirst,
+					}
+				case "second":
+					r.Body = &spyReadCloser{
+						ReadCloser: r.Body,
+						readBytes:  &secondBytes,
+						blockAfter: -1,
+					}
+				}
+				f.service.Handler().ServeHTTP(w, r)
+			}))
+			t.Cleanup(server.Close)
+
+			client := newTestHTTPClient(t)
+			firstCtx, cancelFirst := context.WithCancel(t.Context())
+			t.Cleanup(cancelFirst)
+
+			firstDone := make(chan struct{})
+			go func() {
+				defer close(firstDone)
+				stalledPayload := append([]byte(`{"idempotency_key":"`), bytes.Repeat([]byte("a"), 1<<16)...)
+				req, err := http.NewRequestWithContext(firstCtx, http.MethodPost, server.URL+requestPath, bytes.NewReader(stalledPayload))
+				if err != nil {
+					return
+				}
+				req.Header.Set("Authorization", "Bearer "+worker1)
+				req.Header.Set("Content-Type", "application/json")
+				req.Header.Set("X-Test-Request", "first")
+				resp, err := client.Do(req)
+				if err == nil {
+					_ = resp.Body.Close()
+				}
+			}()
+			t.Cleanup(func() {
+				cancelFirst()
+				unblockFirst()
+				<-firstDone
+			})
+
+			<-firstStarted
+
+			secondReq, err := http.NewRequestWithContext(t.Context(), http.MethodPost, server.URL+requestPath, bytes.NewReader(bytes.Repeat([]byte("b"), 1<<16)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			secondReq.Header.Set("Authorization", "Bearer "+worker1)
+			secondReq.Header.Set("Content-Type", "application/json")
+			secondReq.Header.Set("X-Test-Request", "second")
+			secondResp, err := client.Do(secondReq)
+			if err != nil {
+				t.Fatalf("second request from worker1 failed: %v", err)
+			}
+			secondPayload, _ := io.ReadAll(secondResp.Body)
+			_ = secondResp.Body.Close()
+			if secondResp.StatusCode != http.StatusServiceUnavailable {
+				t.Fatalf("second request from worker1 status=%d want=%d body=%s", secondResp.StatusCode, http.StatusServiceUnavailable, secondPayload)
+			}
+			var apiErr hubapi.APIErrorResponse
+			if err := json.Unmarshal(secondPayload, &apiErr); err != nil || apiErr.Code != "large_body_busy" {
+				t.Fatalf("second request error=%q err=%v want code large_body_busy", secondPayload, err)
+			}
+			if got := secondBytes.Load(); got != 0 {
+				t.Fatalf("refused request buffered %d bytes on server, want 0", got)
+			}
+
+			worker2Req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, server.URL+requestPath, bytes.NewReader(validBody))
+			if err != nil {
+				t.Fatal(err)
+			}
+			worker2Req.Header.Set("Authorization", "Bearer "+worker2)
+			worker2Req.Header.Set("Content-Type", "application/json")
+			worker2Resp, err := client.Do(worker2Req)
+			if err != nil {
+				t.Fatalf("worker2 request failed: %v", err)
+			}
+			worker2Payload, _ := io.ReadAll(worker2Resp.Body)
+			_ = worker2Resp.Body.Close()
+			if worker2Resp.StatusCode != http.StatusOK {
+				t.Fatalf("worker2 request status=%d want=%d body=%s", worker2Resp.StatusCode, http.StatusOK, worker2Payload)
+			}
+
+			cancelFirst()
+			unblockFirst()
+			<-firstDone
+
+			afterReq, err := http.NewRequestWithContext(t.Context(), http.MethodPost, server.URL+requestPath, strings.NewReader(`{}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			afterReq.Header.Set("Authorization", "Bearer "+worker1)
+			afterReq.Header.Set("Content-Type", "application/json")
+			afterResp, err := client.Do(afterReq)
+			if err != nil {
+				t.Fatalf("worker1 follow-up failed: %v", err)
+			}
+			_ = afterResp.Body.Close()
+			if afterResp.StatusCode == http.StatusServiceUnavailable {
+				t.Fatalf("worker1 slot was not released after stalled request ended")
+			}
+		})
+	}
+}
+
+func TestLargeBodyAdmissionServiceCapAndHostedSharedEntry(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 11, 2, 12, 0, 0, 0, time.UTC)
+	f := newHostedSharedFixture(t, func(cfg *Config) { cfg.Clock = func() time.Time { return now } })
+	path := f.base + "/work-items/wi_example/changes/chg_example/versions"
+
+	signMachine := func(t *testing.T, body []byte) string {
+		t.Helper()
+		id, err := cloudassert.NewID()
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertion, err := cloudassert.Sign(f.key, cloudassert.Claims{
+			Issuer:     "entry",
+			Audience:   "org_security",
+			Generation: 1,
+			Kind:       cloudassert.KindMachine,
+			Method:     http.MethodPost,
+			Path:       path,
+			BodyDigest: cloudassert.BodyDigest(body),
+			IssuedAt:   now,
+			ExpiresAt:  now.Add(15 * time.Second),
+			ID:         id,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return assertion
+	}
+
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(unblock)
+
+	started := make([]chan struct{}, 4)
+	for i := range started {
+		started[i] = make(chan struct{})
+	}
+	var overflowBytes atomic.Int64
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch slot := r.Header.Get("X-Test-Slot"); slot {
+		case "0", "1", "2", "3":
+			idx := int(slot[0] - '0')
+			var counter atomic.Int64
+			r.Body = &spyReadCloser{
+				ReadCloser: r.Body,
+				readBytes:  &counter,
+				started:    started[idx],
+				blockAfter: 1,
+				release:    release,
+			}
+		case "overflow":
+			r.Body = &spyReadCloser{
+				ReadCloser: r.Body,
+				readBytes:  &overflowBytes,
+				blockAfter: -1,
+			}
+		}
+		f.service.Handler().ServeHTTP(w, r)
+	}))
+	t.Cleanup(server.Close)
+
+	client := newTestHTTPClient(t)
+	stallCtx, cancelStalls := context.WithCancel(t.Context())
+	t.Cleanup(cancelStalls)
+	done := make(chan struct{}, 4)
+	payload := bytes.Repeat([]byte("z"), 1<<16)
+
+	for i := range 4 {
+		go func(idx int) {
+			defer func() { done <- struct{}{} }()
+			req, err := http.NewRequestWithContext(stallCtx, http.MethodPost, server.URL+path, bytes.NewReader(payload))
+			if err != nil {
+				return
+			}
+			req.Header.Set("Authorization", "Bearer worker-token-"+string(rune('a'+idx)))
+			req.Header.Set(cloudassert.Header, signMachine(t, payload))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("X-Test-Slot", string(rune('0'+idx)))
+			resp, err := client.Do(req)
+			if err == nil {
+				_ = resp.Body.Close()
+			}
+		}(i)
+	}
+	t.Cleanup(func() {
+		cancelStalls()
+		unblock()
+		for range 4 {
+			<-done
+		}
+	})
+
+	for i := range 4 {
+		<-started[i]
+	}
+
+	overflowReq, err := http.NewRequestWithContext(t.Context(), http.MethodPost, server.URL+path, bytes.NewReader(payload))
+	if err != nil {
+		t.Fatal(err)
+	}
+	overflowReq.Header.Set("Authorization", "Bearer worker-token-fifth")
+	overflowReq.Header.Set(cloudassert.Header, signMachine(t, payload))
+	overflowReq.Header.Set("Content-Type", "application/json")
+	overflowReq.Header.Set("X-Test-Slot", "overflow")
+	overflowResp, err := client.Do(overflowReq)
+	if err != nil {
+		t.Fatalf("overflow request failed: %v", err)
+	}
+	overflowBody, _ := io.ReadAll(overflowResp.Body)
+	_ = overflowResp.Body.Close()
+	if overflowResp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("fifth concurrent request status=%d want=%d body=%s", overflowResp.StatusCode, http.StatusServiceUnavailable, overflowBody)
+	}
+	if got := overflowBytes.Load(); got != 0 {
+		t.Fatalf("shared-entry overflow request buffered %d bytes on server, want 0", got)
+	}
+}

@@ -186,7 +186,7 @@ func (s *Service) hubauthAPIOptions() hubauth.APIOptions {
 			return s.hostedChangeCheckPrincipal(c, hubscope.NativeCredential(v))
 		},
 		ConfigurationRank: configurationRankRequest, CompatibilityResource: s.requireCompatibilityResource,
-		AdmitRunner: func(c echo.Context, v hubauth.Credential) error {
+		AdmitRunner: func(c echo.Context, v hubauth.Credential) (func(), error) {
 			return s.admitRunnerRequest(c, hubscope.NativeCredential(v))
 		},
 	}

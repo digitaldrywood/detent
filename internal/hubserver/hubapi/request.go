@@ -39,7 +39,11 @@ func DecodeAPIJSON(c echo.Context, target any) error {
 		return errors.New("request is required")
 	}
 	request := c.Request()
-	request.Body = http.MaxBytesReader(c.Response(), request.Body, APIRequestBodyLimit(c))
+	limit := APIRequestBodyLimit(c)
+	if limit > cloudassert.MaxBodyBytes && !LargeBodyRequest(request.Method, c.Path(), request.ContentLength) {
+		limit = cloudassert.MaxBodyBytes
+	}
+	request.Body = http.MaxBytesReader(c.Response(), request.Body, limit)
 	decoder := json.NewDecoder(request.Body)
 	credential, ok := c.Get("hub_api_credential").(APICredential)
 	if !ok || credential.Scope != APIScopeWorker || !strings.HasSuffix(c.Path(), "/heartbeat") {
@@ -104,6 +108,28 @@ func SharedEntryRequestBodyLimit(method, path string) int64 {
 		return MaxAttemptDiffRequestBytes
 	}
 	return cloudassert.MaxBodyBytes
+}
+
+func LargeBodyRequest(method, path string, contentLength int64) bool {
+	if method != http.MethodPost {
+		return false
+	}
+	limit := SharedEntryRequestBodyLimit(method, path)
+	if limit == MaxChangeVersionRequestBytes {
+		return true
+	}
+	if limit <= cloudassert.MaxBodyBytes {
+		switch path {
+		case NativeBase + "/work-items/:item/source-intake", NativeBase + "/onboarding/issue-intake/result":
+			limit = 64 << 20
+		case NativeBase + "/workspaces/:workspace/worker/action-runs":
+			limit = MaxActionRunReportBytes
+		}
+	}
+	if limit <= cloudassert.MaxBodyBytes {
+		return false
+	}
+	return contentLength < 0 || contentLength > cloudassert.MaxBodyBytes
 }
 
 const (

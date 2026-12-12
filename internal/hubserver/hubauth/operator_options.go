@@ -124,5 +124,5 @@ type APIOptions struct {
 	ChangePrincipal       func(echo.Context, Credential) bool
 	ConfigurationRank     func(echo.Context) bool
 	CompatibilityResource func(echo.Context) error
-	AdmitRunner           func(echo.Context, Credential) error
+	AdmitRunner           func(echo.Context, Credential) (func(), error)
 }

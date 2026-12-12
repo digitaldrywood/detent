@@ -17,6 +17,7 @@ import (
 )
 
 type tenantRequestMetrics = requestmetrics.Service
+type largeBodyAdmission = requestmetrics.LargeBodyAdmission
 type requestMetricKey = requestmetrics.Key
 type requestLatency = requestmetrics.Latency
 type requestMetricsReport = requestmetrics.Report
@@ -42,8 +43,14 @@ func (d *database) openRequestMetrics(ctx context.Context, org tracker.Organizat
 	}
 	return requestmetrics.New(requestmetrics.Deps{Repository: d.postgres, Organization: org})
 }
+func (s *Service) largeBodyAdmission() *requestmetrics.LargeBodyAdmission {
+	if s.requestMetrics != nil {
+		return &s.requestMetrics.LargeBodies
+	}
+	return &s.largeBodies
+}
 func (s *Service) requestMetricsHTTP() *requestmetrics.HTTP {
-	return requestmetrics.NewHTTP(requestmetrics.HTTPDeps{Collector: s.requestMetrics, Repository: s.config.TenantRepository, Now: s.config.Clock, Logger: s.config.Logger, Echo: s.echo, Error: func(c echo.Context, err error) error { return s.NativeAPIError(c, err) }, Refuse: func(c echo.Context, status int, code, reason string, body any) error {
+	return requestmetrics.NewHTTP(requestmetrics.HTTPDeps{Collector: s.requestMetrics, LargeBodies: s.largeBodyAdmission(), Repository: s.config.TenantRepository, Now: s.config.Clock, Logger: s.config.Logger, Echo: s.echo, Error: func(c echo.Context, err error) error { return s.NativeAPIError(c, err) }, Refuse: func(c echo.Context, status int, code, reason string, body any) error {
 		return s.RefusedAPIError(c, status, code, reason, body)
 	}, JSONError: s.hostedJSONError, Credential: func(c echo.Context) hubauth.Credential {
 		if cred, ok := c.Get("hub_api_credential").(hubapi.APICredential); ok {
@@ -55,7 +62,7 @@ func (s *Service) requestMetricsHTTP() *requestmetrics.HTTP {
 		return hubscope.AuthCredential(c), err
 	}, ExplanationRead: hubcontent.ExplanationRead, BillingOwner: s.database.metricsBillingOwner, BindingError: ErrHostedDatabaseBinding})
 }
-func (s *Service) admitRunnerRequest(c echo.Context, cred hubapi.APICredential) error {
+func (s *Service) admitRunnerRequest(c echo.Context, cred hubapi.APICredential) (func(), error) {
 	return s.requestMetricsHTTP().AdmitRunnerRequest(c, hubscope.AuthCredential(cred))
 }
 func (s *Service) measureRequests(next echo.HandlerFunc) echo.HandlerFunc {

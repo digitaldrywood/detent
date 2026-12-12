@@ -13,6 +13,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/apikey"
 	"github.com/digitaldrywood/detent/internal/auth"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubauth"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/operatortool"
@@ -20,6 +21,7 @@ import (
 
 type HTTPDeps struct {
 	Collector       *Service
+	LargeBodies     *LargeBodyAdmission
 	Repository      tenantstore.Repository
 	Now             func() time.Time
 	Logger          *slog.Logger
@@ -42,54 +44,70 @@ type apiErrorResponse struct {
 	Message string `json:"message"`
 }
 
-func (s *HTTP) AdmitRunnerRequest(c echo.Context, credential hubauth.Credential) error {
-	ctx := c.Request().Context()
-	m := s.deps.Collector
-	if m == nil || credential.Runner.RunnerID == "" {
-		return nil
+func (s *HTTP) largeBodyAdmission() *LargeBodyAdmission {
+	if s.deps.LargeBodies != nil {
+		return s.deps.LargeBodies
 	}
-	c.SetRequest(c.Request().WithContext(context.WithValue(c.Request().Context(), RunnerBudgetContext{}, true)))
-	if RunnerExempt(c.Request().Method, c.Path()) {
-		return nil
-	}
-	var capacity int
-
-	if s.deps.Repository == nil || m.Organization == "" {
-		return s.deps.Error(c, s.deps.BindingError)
-	}
-	if credential.RequestCapacity != nil {
-		capacity = *credential.RequestCapacity
-	} else {
-		var runnerCapacity int64
-		err := s.deps.Repository.ReadTenant(ctx, m.Organization, corestore.Serving, func(reader tenantstore.Reader) error {
-			identity, err := reader.RunnerIdentity(ctx, credential.Runner.RunnerID)
-			if err != nil {
-				return err
-			}
-			machine, err := reader.Machine(ctx, string(identity.MachineID))
-			if err != nil {
-				return err
-			}
-			runnerCapacity = min(identity.CapacityLimit, machine.Capacity)
-			return nil
-		})
-		if err != nil {
-			return s.deps.Error(c, err)
-		}
-		capacity = int(runnerCapacity)
-
-	}
-
-	projects := make([]string, 0, len(credential.Runner.ProjectIDs))
-	for _, id := range credential.Runner.ProjectIDs {
-		projects = append(projects, string(id))
-	}
-	now := s.deps.Now().UTC()
-	if retry := m.Admit(now, credential.Runner.RunnerID, c.Request().Method+" "+c.Path(), capacity, projects); retry > 0 {
-		c.Response().Header().Set("Retry-After", strconv.Itoa(retry))
-		return s.deps.Refuse(c, http.StatusTooManyRequests, "runner_request_budget", "Runner request budget exceeded; retry after the current minute", apiErrorResponse{Code: "runner_request_budget", Message: "Runner request budget exceeded; retry after the current minute"})
+	if s.deps.Collector != nil {
+		return &s.deps.Collector.LargeBodies
 	}
 	return nil
+}
+
+func (s *HTTP) AdmitRunnerRequest(c echo.Context, credential hubauth.Credential) (func(), error) {
+	ctx := c.Request().Context()
+	m := s.deps.Collector
+	if m != nil && credential.Runner.RunnerID != "" {
+		c.SetRequest(c.Request().WithContext(context.WithValue(c.Request().Context(), RunnerBudgetContext{}, true)))
+		if !RunnerExempt(c.Request().Method, c.Path()) {
+			var capacity int
+			if s.deps.Repository == nil || m.Organization == "" {
+				return nil, s.deps.Error(c, s.deps.BindingError)
+			}
+			if credential.RequestCapacity != nil {
+				capacity = *credential.RequestCapacity
+			} else {
+				var runnerCapacity int64
+				err := s.deps.Repository.ReadTenant(ctx, m.Organization, corestore.Serving, func(reader tenantstore.Reader) error {
+					identity, err := reader.RunnerIdentity(ctx, credential.Runner.RunnerID)
+					if err != nil {
+						return err
+					}
+					machine, err := reader.Machine(ctx, string(identity.MachineID))
+					if err != nil {
+						return err
+					}
+					runnerCapacity = min(identity.CapacityLimit, machine.Capacity)
+					return nil
+				})
+				if err != nil {
+					return nil, s.deps.Error(c, err)
+				}
+				capacity = int(runnerCapacity)
+			}
+			projects := make([]string, 0, len(credential.Runner.ProjectIDs))
+			for _, id := range credential.Runner.ProjectIDs {
+				projects = append(projects, string(id))
+			}
+			now := s.deps.Now().UTC()
+			if retry := m.Admit(now, credential.Runner.RunnerID, c.Request().Method+" "+c.Path(), capacity, projects); retry > 0 {
+				c.Response().Header().Set("Retry-After", strconv.Itoa(retry))
+				return nil, s.deps.Refuse(c, http.StatusTooManyRequests, "runner_request_budget", "Runner request budget exceeded; retry after the current minute", apiErrorResponse{Code: "runner_request_budget", Message: "Runner request budget exceeded; retry after the current minute"})
+			}
+		}
+	}
+	if !LargeBodyAdmitted(c) && hubapi.LargeBodyRequest(c.Request().Method, c.Path(), c.Request().ContentLength) {
+		if admission := s.largeBodyAdmission(); admission != nil {
+			kind, caller := Caller(credential)
+			release, ok := admission.Acquire(kind + ":" + caller)
+			if !ok {
+				return nil, s.deps.Refuse(c, http.StatusServiceUnavailable, "large_body_busy", "Large request body admission is busy; retry the request", apiErrorResponse{Code: "large_body_busy", Message: "Large request body admission is busy; retry the request"})
+			}
+			MarkLargeBodyAdmitted(c)
+			return release, nil
+		}
+	}
+	return nil, nil
 }
 
 func (s *HTTP) Measure(next echo.HandlerFunc) echo.HandlerFunc {

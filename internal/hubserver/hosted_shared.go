@@ -22,6 +22,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/hostedplans"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
+	"github.com/digitaldrywood/detent/internal/hubserver/requestmetrics"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/operatortool"
 	"github.com/digitaldrywood/detent/internal/readableurl"
@@ -68,7 +69,20 @@ func (s *Service) hostedSharedEntry(next echo.HandlerFunc) echo.HandlerFunc {
 		if !cloudassert.CanonicalPath(request.URL) {
 			return s.NativeAPIError(c, hubapi.NativeNotFound())
 		}
+		if request.Header.Get(cloudassert.Header) == "" {
+			return c.JSON(http.StatusUnauthorized, hubapi.APIErrorResponse{Code: "entry_assertion_required", Message: "Requests must arrive through the authenticated shared entry"})
+		}
 		limit := hubapi.SharedEntryRequestBodyLimit(request.Method, request.URL.Path)
+		if hubapi.LargeBodyRequest(request.Method, request.URL.Path, request.ContentLength) {
+			release, ok := s.largeBodyAdmission().Acquire(requestmetrics.LargeBodyCallerFromRequest(request))
+			if !ok {
+				return s.RefusedAPIError(c, http.StatusServiceUnavailable, "large_body_busy", "Large request body admission is busy; retry the request", hubapi.APIErrorResponse{Code: "large_body_busy", Message: "Large request body admission is busy; retry the request"})
+			}
+			defer release()
+			requestmetrics.MarkLargeBodyAdmitted(c)
+		} else if limit > cloudassert.MaxBodyBytes {
+			limit = cloudassert.MaxBodyBytes
+		}
 		body, err := io.ReadAll(io.LimitReader(request.Body, limit+1))
 		if err != nil {
 			return s.RefusedAPIError(c, http.StatusBadRequest, "invalid_request", "Request body could not be read", hubapi.APIErrorResponse{Code: "invalid_request", Message: "Request body could not be read"})
