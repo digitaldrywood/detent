@@ -648,6 +648,7 @@ func TestPrepareReworkRequireCurrentBase(t *testing.T) {
 		advanceAfterPausedUnstaged               bool
 		advanceAfterPausedUnstagedMatchHead      bool
 		advanceAfterPausedDeleted                bool
+		advanceAfterPausedCleanRebase            bool
 		advanceAfterPausedUntrackedAtDeletedPath bool
 		advanceAfterUnmergedWithStagedAdd        bool
 		conflict                                 bool
@@ -872,6 +873,28 @@ func TestPrepareReworkRequireCurrentBase(t *testing.T) {
 			wantStatus:                          MergePrepareStatusConflict,
 		},
 		{
+			name:                                "paused rebase on stale target A with unstaged resolution matching paused HEAD preserves exact bytes when advanced target B rebases cleanly",
+			requireCurrentBase:                  true,
+			advanceBase:                         true,
+			itemCommit:                          true,
+			advanceAfterPausedRebase:            true,
+			advanceAfterPausedUnstagedMatchHead: true,
+			advanceAfterPausedCleanRebase:       true,
+			wantRebased:                         true,
+			wantStatus:                          MergePrepareStatusDirty,
+		},
+		{
+			name:                          "paused rebase on stale target A with deleted conflicted file absent on paused HEAD preserves deletion when advanced target B rebases cleanly",
+			requireCurrentBase:            true,
+			advanceBase:                   true,
+			itemCommit:                    true,
+			advanceAfterPausedRebase:      true,
+			advanceAfterPausedDeleted:     true,
+			advanceAfterPausedCleanRebase: true,
+			wantRebased:                   true,
+			wantStatus:                    MergePrepareStatusDirty,
+		},
+		{
 			name:                      "paused rebase on stale target A with deleted conflicted file preserves deletion and unresolved stages against advanced target B",
 			requireCurrentBase:        true,
 			advanceBase:               true,
@@ -1008,6 +1031,14 @@ func TestPrepareReworkRequireCurrentBase(t *testing.T) {
 				writeCheckpointFile(t, f.source, "deleted-on-target.txt", "original tracked bytes\n")
 				runGit(t, f.source, "add", "deleted-on-target.txt")
 				runGit(t, f.source, "commit", "-m", "track deleted-on-target.txt on old base")
+				runGit(t, f.source, "push", "origin", "main")
+				runGit(t, f.info.Path, "fetch", "origin", "main")
+				runGit(t, f.info.Path, "reset", "--hard", "origin/main")
+			}
+			if tc.advanceAfterPausedCleanRebase && tc.advanceAfterPausedDeleted {
+				writeCheckpointFile(t, f.source, "feature.txt", "original feature\n")
+				runGit(t, f.source, "add", "feature.txt")
+				runGit(t, f.source, "commit", "-m", "track feature.txt on old base")
 				runGit(t, f.source, "push", "origin", "main")
 				runGit(t, f.info.Path, "fetch", "origin", "main")
 				runGit(t, f.info.Path, "reset", "--hard", "origin/main")
@@ -1172,12 +1203,16 @@ func TestPrepareReworkRequireCurrentBase(t *testing.T) {
 					writeCheckpointFile(t, f.source, "feature.txt", "upstream conflict\n")
 					runGit(t, f.source, "add", filepath.Join("dest", "child.txt"), filepath.Join("dest", "second.txt"), "outer", "feature.txt")
 					runGit(t, f.source, "commit", "-m", "upstream replaces outer directory with symlink and conflicts feature.txt")
-				} else if tc.conflict && !tc.dirtyFileReplacedByDir {
+				} else if (tc.conflict || tc.advanceAfterPausedCleanRebase) && !tc.dirtyFileReplacedByDir {
 					if tc.advanceAfterPausedUntrackedAtDeletedPath {
 						runGit(t, f.source, "rm", "deleted-on-target.txt")
 					}
-					writeCheckpointFile(t, f.source, "feature.txt", "upstream conflict\n")
-					runGit(t, f.source, "add", "feature.txt")
+					if tc.advanceAfterPausedCleanRebase && tc.advanceAfterPausedDeleted {
+						runGit(t, f.source, "rm", "feature.txt")
+					} else {
+						writeCheckpointFile(t, f.source, "feature.txt", "upstream conflict\n")
+						runGit(t, f.source, "add", "feature.txt")
+					}
 					runGit(t, f.source, "commit", "-m", "upstream conflict")
 				} else {
 					writeCheckpointFile(t, f.source, "gate-update.txt", "new gate script\n")
@@ -1306,7 +1341,13 @@ func TestPrepareReworkRequireCurrentBase(t *testing.T) {
 					runGit(t, f.info.Path, "add", "feature.txt")
 				}
 				writeCheckpointFile(t, f.source, "target-b.txt", "target b content\n")
-				if tc.advanceAfterPausedUnstagedMatchHead {
+				if tc.advanceAfterPausedCleanRebase && tc.advanceAfterPausedDeleted {
+					writeCheckpointFile(t, f.source, "feature.txt", "original feature\n")
+					runGit(t, f.source, "add", "feature.txt", "target-b.txt")
+				} else if tc.advanceAfterPausedCleanRebase {
+					runGit(t, f.source, "rm", "feature.txt")
+					runGit(t, f.source, "add", "target-b.txt")
+				} else if tc.advanceAfterPausedUnstagedMatchHead {
 					runGit(t, f.source, "add", "target-b.txt")
 				} else {
 					writeCheckpointFile(t, f.source, "feature.txt", "upstream conflict v2\n")
@@ -1721,7 +1762,24 @@ func TestPrepareReworkRequireCurrentBase(t *testing.T) {
 				if _, ancErr := runGitAt(t.Context(), f.info.Path, "merge-base", "--is-ancestor", currentBase, headAfter); ancErr != nil {
 					t.Fatalf("rebased HEAD %s does not descend from current base %s: %v", headAfter, currentBase, ancErr)
 				}
-				if got := readFile(t, filepath.Join(f.info.Path, "feature.txt")); got != "item work\n" {
+				if tc.advanceAfterPausedCleanRebase {
+					if active, pErr := rebaseInProgress(t.Context(), f.info.Path); pErr != nil || active {
+						t.Fatalf("clean rebase after paused rebase left rebaseInProgress=(%t, %v), want false", active, pErr)
+					}
+					if got := readFile(t, filepath.Join(f.info.Path, "target-b.txt")); got != "target b content\n" {
+						t.Fatalf("clean rebase after paused rebase missing target B content: %q", got)
+					}
+					if got := runGit(t, f.info.Path, "show", "HEAD:feature.txt"); got != "item work\n" {
+						t.Fatalf("clean rebase after paused rebase HEAD:feature.txt = %q, want %q", got, "item work\n")
+					}
+					if tc.advanceAfterPausedDeleted {
+						if _, statErr := os.Stat(filepath.Join(f.info.Path, "feature.txt")); !os.IsNotExist(statErr) {
+							t.Fatalf("clean rebase after paused rebase restored deleted feature.txt, stat err = %v", statErr)
+						}
+					} else if got := readFile(t, filepath.Join(f.info.Path, "feature.txt")); got != "upstream conflict\n" {
+						t.Fatalf("clean rebase after paused rebase lost saved unstaged resolution matching paused HEAD: got %q, want %q", got, "upstream conflict\n")
+					}
+				} else if got := readFile(t, filepath.Join(f.info.Path, "feature.txt")); got != "item work\n" {
 					t.Fatalf("rebased worktree lost item work: %q", got)
 				}
 				if tc.mergeCommitOnlyFile {
@@ -1732,8 +1790,10 @@ func TestPrepareReworkRequireCurrentBase(t *testing.T) {
 						t.Fatalf("rebased merge checkpoint lost merge-only file: %q", got)
 					}
 				}
-				if got := readFile(t, filepath.Join(f.info.Path, "gate-update.txt")); got != "new gate script\n" {
-					t.Fatalf("rebased worktree missing current base update: %q", got)
+				if !tc.advanceAfterPausedCleanRebase {
+					if got := readFile(t, filepath.Join(f.info.Path, "gate-update.txt")); got != "new gate script\n" {
+						t.Fatalf("rebased worktree missing current base update: %q", got)
+					}
 				}
 				if tc.dirtyStaged {
 					if got := runGit(t, f.info.Path, "show", ":staged-pending.txt"); got != "pending staged edit\n" {

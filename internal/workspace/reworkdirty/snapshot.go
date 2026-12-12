@@ -1211,7 +1211,23 @@ func mergeConflictPaths(groups ...[]string) []string {
 }
 
 func Replay(ctx context.Context, path, _ string, snap Snapshot) ([]string, bool, error) {
-	finishConflict := func(conflicts []string) ([]string, bool, error) {
+	finishReplay := func(conflicts []string) ([]string, bool, error) {
+		if snap.unmergedTree != "" {
+			unmergedConflicts, err := replayUnmergedMatchingBase(ctx, path, snap.origTree, snap.unmergedTree, snap.fromPausedRebase())
+			if err != nil {
+				restoreErr := Restore(ctx, path, snap)
+				return nil, false, errors.Join(err, restoreErr)
+			}
+			conflicts = mergeConflictPaths(conflicts, unmergedConflicts)
+		}
+		if snap.unmergedDeletedTree != "" {
+			unmergedDelConflicts, err := replayUnmergedDeletedMatchingBase(ctx, path, snap.origTree, snap.unmergedDeletedTree)
+			if err != nil {
+				restoreErr := Restore(ctx, path, snap)
+				return nil, false, errors.Join(err, restoreErr)
+			}
+			conflicts = mergeConflictPaths(conflicts, unmergedDelConflicts)
+		}
 		if err := restoreDeletedShadowTree(ctx, path, snap.shadowsTree); err != nil {
 			restoreErr := Restore(ctx, path, snap)
 			return nil, false, errors.Join(err, restoreErr)
@@ -1226,7 +1242,11 @@ func Replay(ctx context.Context, path, _ string, snap Snapshot) ([]string, bool,
 				return nil, false, err
 			}
 		}
-		return mergeConflictPaths(conflicts, untrackedConflicts), true, nil
+		merged := mergeConflictPaths(conflicts, untrackedConflicts)
+		if len(merged) != 0 {
+			return merged, true, nil
+		}
+		return nil, false, nil
 	}
 	if snap.stagedCommit != "" {
 		if _, err := gitexec.Run(ctx, path, "-c", "core.hooksPath="+os.DevNull, "-c", "user.name=Detent", "-c", "user.email=detent@local", "-c", "commit.gpgsign=false", "cherry-pick", "--no-commit", snap.stagedCommit); err != nil {
@@ -1240,14 +1260,14 @@ func Replay(ctx context.Context, path, _ string, snap Snapshot) ([]string, bool,
 				return nil, false, errors.Join(err, restoreErr)
 			}
 			if snap.unstagedCommit == "" {
-				return finishConflict(conflicts)
+				return finishReplay(conflicts)
 			}
 			unstagedConflicts, applyErr := applyTreeDiffOntoWorktree(ctx, path, snap.stagedTree, snap.unstagedTree, false, false, true)
 			if applyErr != nil {
 				restoreErr := Restore(ctx, path, snap)
 				return nil, false, errors.Join(applyErr, restoreErr)
 			}
-			return finishConflict(mergeConflictPaths(conflicts, unstagedConflicts))
+			return finishReplay(mergeConflictPaths(conflicts, unstagedConflicts))
 		}
 	}
 	if snap.unstagedCommit != "" {
@@ -1258,7 +1278,7 @@ func Replay(ctx context.Context, path, _ string, snap Snapshot) ([]string, bool,
 				return nil, false, errors.Join(applyErr, restoreErr)
 			}
 			if len(unstagedConflicts) != 0 {
-				return finishConflict(unstagedConflicts)
+				return finishReplay(unstagedConflicts)
 			}
 		} else {
 			indexTreeOut, err := gitexec.Run(ctx, path, "write-tree")
@@ -1274,7 +1294,7 @@ func Replay(ctx context.Context, path, _ string, snap Snapshot) ([]string, bool,
 					return nil, false, errors.Join(err, cErr, restoreErr)
 				}
 				if len(conflicts) != 0 {
-					return finishConflict(conflicts)
+					return finishReplay(conflicts)
 				}
 				restoreErr := Restore(ctx, path, snap)
 				return nil, false, errors.Join(err, restoreErr)
@@ -1285,24 +1305,7 @@ func Replay(ctx context.Context, path, _ string, snap Snapshot) ([]string, bool,
 			}
 		}
 	}
-	if err := restoreDeletedShadowTree(ctx, path, snap.shadowsTree); err != nil {
-		restoreErr := Restore(ctx, path, snap)
-		return nil, false, errors.Join(err, restoreErr)
-	}
-	untrackedConflicts, err := replayUntrackedTree(ctx, path, snap.untrackedTree)
-	if err != nil {
-		restoreErr := Restore(ctx, path, snap)
-		return nil, false, errors.Join(err, restoreErr)
-	}
-	if snap.persisted {
-		if err := ClearPending(ctx, path); err != nil {
-			return nil, false, err
-		}
-	}
-	if len(untrackedConflicts) != 0 {
-		return untrackedConflicts, true, nil
-	}
-	return nil, false, nil
+	return finishReplay(nil)
 }
 
 func ReplayOntoPausedRebase(ctx context.Context, path string, snap Snapshot) ([]string, error) {
@@ -1331,14 +1334,14 @@ func ReplayOntoPausedRebase(ctx context.Context, path string, snap Snapshot) ([]
 		addConflicts(conflicts)
 	}
 	if snap.unmergedTree != "" {
-		conflicts, err := replayUnmergedMatchingBase(ctx, path, snap.unmergedTree, snap.fromPausedRebase())
+		conflicts, err := replayUnmergedMatchingBase(ctx, path, snap.origTree, snap.unmergedTree, snap.fromPausedRebase())
 		if err != nil {
 			return nil, err
 		}
 		addConflicts(conflicts)
 	}
 	if snap.unmergedDeletedTree != "" {
-		conflicts, err := replayUnmergedDeletedMatchingBase(ctx, path, snap.unmergedDeletedTree)
+		conflicts, err := replayUnmergedDeletedMatchingBase(ctx, path, snap.origTree, snap.unmergedDeletedTree)
 		if err != nil {
 			return nil, err
 		}
@@ -1373,27 +1376,64 @@ func ReplayOntoPausedRebase(ctx context.Context, path string, snap Snapshot) ([]
 	return conflicts, nil
 }
 
-func replayUnmergedMatchingBase(ctx context.Context, path, unmergedTree string, fromPausedRebase bool) ([]string, error) {
+func replayUnmergedMatchingBase(ctx context.Context, path, origTree, unmergedTree string, fromPausedRebase bool) ([]string, error) {
 	entries, err := listTreeEntries(ctx, path, unmergedTree)
 	if err != nil || len(entries) == 0 {
 		return nil, err
 	}
 	unmerged, err := conflictPaths(ctx, path)
-	if err != nil || len(unmerged) == 0 {
+	if err != nil {
 		return nil, err
 	}
 	unmergedSet := make(map[string]struct{}, len(unmerged))
 	for _, p := range unmerged {
 		unmergedSet[p] = struct{}{}
 	}
-	var conflicts []string
+	var cleanPaths []string
 	for _, entry := range entries {
 		if _, isUnmerged := unmergedSet[entry.path]; !isUnmerged {
-			continue
+			cleanPaths = append(cleanPaths, entry.path)
 		}
+	}
+	var origByPath map[string]treeEntry
+	var indexEntries map[string][]indexStageEntry
+	var indexDirEntries map[string][]string
+	if len(cleanPaths) != 0 {
+		if origTree != "" {
+			origByPath, err = listTreeEntriesForPaths(ctx, path, origTree, cleanPaths)
+			if err != nil {
+				return nil, err
+			}
+		}
+		indexEntries, indexDirEntries, err = readAllIndexStages(ctx, path)
+		if err != nil {
+			return nil, err
+		}
+	}
+	markStage2 := func(rel string) error {
+		stages := indexEntries[rel]
+		if len(stages) != 1 || stages[0].stage != 0 {
+			return nil
+		}
+		if err := markPathUnmerged(ctx, path, rel, "", "", stages[0].mode, stages[0].oid, "", ""); err != nil {
+			return err
+		}
+		indexEntries[rel] = []indexStageEntry{{mode: stages[0].mode, oid: stages[0].oid, stage: 2}}
+		return nil
+	}
+	var conflicts []string
+	for _, entry := range entries {
 		fullPath, err := safeWorktreePath(path, entry.path)
 		if err != nil {
 			return nil, err
+		}
+		if _, isUnmerged := unmergedSet[entry.path]; !isUnmerged {
+			entryConflicts, err := replayUnmergedEntryOntoCleanWorktree(ctx, path, fullPath, entry, origByPath, indexEntries, indexDirEntries, markStage2)
+			if err != nil {
+				return nil, err
+			}
+			conflicts = append(conflicts, entryConflicts...)
+			continue
 		}
 		if entry.mode == "120000" {
 			theirs, err := readGitBlob(ctx, path, entry.oid)
@@ -1441,32 +1481,218 @@ func replayUnmergedMatchingBase(ctx context.Context, path, unmergedTree string, 
 	return conflicts, nil
 }
 
-func replayUnmergedDeletedMatchingBase(ctx context.Context, path, deletedTree string) ([]string, error) {
+func replayUnmergedEntryOntoCleanWorktree(
+	ctx context.Context,
+	path, fullPath string,
+	entry treeEntry,
+	origByPath map[string]treeEntry,
+	indexEntries map[string][]indexStageEntry,
+	indexDirEntries map[string][]string,
+	markStage2 func(string) error,
+) ([]string, error) {
+	origEntry, hasOrig := origByPath[entry.path]
+	theirs, err := readGitBlob(ctx, path, entry.oid)
+	if err != nil {
+		return nil, err
+	}
+	ancestorCollided, err := findAncestorCollision(path, entry.path, indexEntries)
+	if err != nil {
+		return nil, err
+	}
+	if ancestorCollided != "" {
+		if err := markStage2(ancestorCollided); err != nil {
+			return nil, err
+		}
+		if err := clearNonDirAncestors(path, entry.path); err != nil {
+			return nil, err
+		}
+		if entry.mode == "120000" {
+			if err := writeWorktreeSymlink(fullPath, string(theirs)); err != nil {
+				return nil, err
+			}
+		} else if err := writeWorktreeBlob(fullPath, entry.mode, theirs); err != nil {
+			return nil, err
+		}
+		if err := markPathUnmerged(ctx, path, entry.path, origEntry.mode, origEntry.oid, "", "", entry.mode, entry.oid); err != nil {
+			return nil, err
+		}
+		return []string{ancestorCollided, entry.path}, nil
+	}
+	if children := indexDirEntries[entry.path]; len(children) != 0 {
+		for _, child := range children {
+			if err := markStage2(child); err != nil {
+				return nil, err
+			}
+		}
+		if err := os.RemoveAll(fullPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
+		if entry.mode == "120000" {
+			if err := writeWorktreeSymlink(fullPath, string(theirs)); err != nil {
+				return nil, err
+			}
+		} else if err := writeWorktreeBlob(fullPath, entry.mode, theirs); err != nil {
+			return nil, err
+		}
+		if err := markPathUnmerged(ctx, path, entry.path, origEntry.mode, origEntry.oid, "", "", entry.mode, entry.oid); err != nil {
+			return nil, err
+		}
+		return []string{entry.path}, nil
+	}
+	stages, err := readIndexStageEntries(ctx, path, entry.path)
+	if err != nil {
+		return nil, err
+	}
+	if entry.mode == "120000" {
+		if fi, statErr := os.Lstat(fullPath); statErr == nil && fi.Mode()&os.ModeSymlink != 0 {
+			if target, linkErr := os.Readlink(fullPath); linkErr == nil && target == string(theirs) {
+				return nil, nil
+			}
+		}
+		if (!hasOrig && stages[0].oid == "") || (hasOrig && stages[0].mode == origEntry.mode && stages[0].oid == origEntry.oid) {
+			if err := writeWorktreeSymlink(fullPath, string(theirs)); err != nil {
+				return nil, err
+			}
+			return nil, nil
+		}
+		if err := markPathUnmerged(ctx, path, entry.path, origEntry.mode, origEntry.oid, stages[0].mode, stages[0].oid, entry.mode, entry.oid); err != nil {
+			return nil, err
+		}
+		if err := writeWorktreeSymlink(fullPath, string(theirs)); err != nil {
+			return nil, err
+		}
+		return []string{entry.path}, nil
+	}
+	if fi, statErr := os.Lstat(fullPath); statErr == nil && fi.Mode()&os.ModeSymlink != 0 {
+		if hasOrig && stages[0].mode == origEntry.mode && stages[0].oid == origEntry.oid {
+			if err := writeWorktreeBlob(fullPath, entry.mode, theirs); err != nil {
+				return nil, err
+			}
+			return nil, nil
+		}
+		if err := markPathUnmerged(ctx, path, entry.path, origEntry.mode, origEntry.oid, stages[0].mode, stages[0].oid, entry.mode, entry.oid); err != nil {
+			return nil, err
+		}
+		if err := writeWorktreeBlob(fullPath, entry.mode, theirs); err != nil {
+			return nil, err
+		}
+		return []string{entry.path}, nil
+	}
+	ours, readErr := os.ReadFile(fullPath)
+	if errors.Is(readErr, os.ErrNotExist) {
+		if !hasOrig {
+			if err := writeWorktreeBlob(fullPath, entry.mode, theirs); err != nil {
+				return nil, err
+			}
+			return nil, nil
+		}
+		if err := markPathUnmerged(ctx, path, entry.path, origEntry.mode, origEntry.oid, "", "", entry.mode, entry.oid); err != nil {
+			return nil, err
+		}
+		if err := writeWorktreeBlob(fullPath, entry.mode, theirs); err != nil {
+			return nil, err
+		}
+		return []string{entry.path}, nil
+	}
+	if readErr != nil {
+		return nil, readErr
+	}
+	if bytes.Equal(ours, theirs) {
+		if entry.mode != stages[0].mode && hasOrig && stages[0].mode == origEntry.mode && stages[0].oid == origEntry.oid {
+			if err := writeWorktreeBlob(fullPath, entry.mode, theirs); err != nil {
+				return nil, err
+			}
+		}
+		return nil, nil
+	}
+	var baseBytes []byte
+	if hasOrig && origEntry.mode != "120000" {
+		baseBytes, err = readGitBlob(ctx, path, origEntry.oid)
+		if err != nil {
+			return nil, err
+		}
+		if bytes.Equal(ours, baseBytes) {
+			writeMode := effectiveWorktreeMode(fullPath, origEntry.mode, entry.mode)
+			if err := writeWorktreeBlob(fullPath, writeMode, theirs); err != nil {
+				return nil, err
+			}
+			return nil, nil
+		}
+	}
+	merged, conflicted, err := mergeFileThreeWay(ctx, path, ours, baseBytes, theirs)
+	if err != nil {
+		return nil, err
+	}
+	writeMode := entry.mode
+	if hasOrig {
+		writeMode = effectiveWorktreeMode(fullPath, origEntry.mode, entry.mode)
+	}
+	if err := writeWorktreeBlob(fullPath, writeMode, merged); err != nil {
+		return nil, err
+	}
+	if conflicted {
+		if err := markPathUnmerged(ctx, path, entry.path, origEntry.mode, origEntry.oid, stages[0].mode, stages[0].oid, entry.mode, entry.oid); err != nil {
+			return nil, err
+		}
+		return []string{entry.path}, nil
+	}
+	return nil, nil
+}
+
+func replayUnmergedDeletedMatchingBase(ctx context.Context, path, origTree, deletedTree string) ([]string, error) {
 	entries, err := listTreeEntries(ctx, path, deletedTree)
 	if err != nil || len(entries) == 0 {
 		return nil, err
 	}
 	unmerged, err := conflictPaths(ctx, path)
-	if err != nil || len(unmerged) == 0 {
+	if err != nil {
 		return nil, err
 	}
 	unmergedSet := make(map[string]struct{}, len(unmerged))
 	for _, p := range unmerged {
 		unmergedSet[p] = struct{}{}
 	}
-	var conflicts []string
+	var cleanPaths []string
 	for _, entry := range entries {
 		if _, isUnmerged := unmergedSet[entry.path]; !isUnmerged {
-			continue
+			cleanPaths = append(cleanPaths, entry.path)
 		}
+	}
+	var origByPath map[string]treeEntry
+	if len(cleanPaths) != 0 && origTree != "" {
+		origByPath, err = listTreeEntriesForPaths(ctx, path, origTree, cleanPaths)
+		if err != nil {
+			return nil, err
+		}
+	}
+	var conflicts []string
+	for _, entry := range entries {
 		fullPath, err := safeWorktreePath(path, entry.path)
 		if err != nil {
 			return nil, err
 		}
+		if _, isUnmerged := unmergedSet[entry.path]; isUnmerged {
+			if removeErr := os.Remove(fullPath); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+				return nil, removeErr
+			}
+			conflicts = append(conflicts, entry.path)
+			continue
+		}
+		stages, err := readIndexStageEntries(ctx, path, entry.path)
+		if err != nil {
+			return nil, err
+		}
+		origEntry, hasOrig := origByPath[entry.path]
+		if stages[0].oid != "" && (!hasOrig || stages[0].oid != origEntry.oid) {
+			if err := markPathUnmerged(ctx, path, entry.path, origEntry.mode, origEntry.oid, stages[0].mode, stages[0].oid, "", ""); err != nil {
+				return nil, err
+			}
+			conflicts = append(conflicts, entry.path)
+			continue
+		}
 		if removeErr := os.Remove(fullPath); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
 			return nil, removeErr
 		}
-		conflicts = append(conflicts, entry.path)
 	}
 	return conflicts, nil
 }

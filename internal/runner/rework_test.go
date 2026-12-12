@@ -1494,6 +1494,7 @@ func TestCurrentBaseReworkCheckpointAndPhaseRecovery(t *testing.T) {
 			advanceAfterPausedUnstaged               bool
 			advanceAfterPausedUnstagedMatchHead      bool
 			advanceAfterPausedDeleted                bool
+			advanceAfterPausedCleanRebase            bool
 			advanceAfterPausedUntrackedAtDeletedPath bool
 			advanceAfterUnmergedStagedAdd            bool
 			interruptAfterResolvedRebase             bool
@@ -1645,6 +1646,19 @@ func TestCurrentBaseReworkCheckpointAndPhaseRecovery(t *testing.T) {
 				interruptAfterRebase:                true,
 				advanceAfterPausedRebase:            true,
 				advanceAfterPausedUnstagedMatchHead: true,
+				wantAgentCalls:                      2,
+				wantNextPhase:                       "implement",
+				wantOnNewBase:                       true,
+			},
+			{
+				name:                                "current-base rework with retained paused rebase and unstaged resolution matching paused HEAD preserves exact bytes when advanced target rebases cleanly",
+				retainedLease:                       true,
+				currentBaseWork:                     true,
+				targetPatchIDMismatch:               true,
+				interruptAfterRebase:                true,
+				advanceAfterPausedRebase:            true,
+				advanceAfterPausedUnstagedMatchHead: true,
+				advanceAfterPausedCleanRebase:       true,
 				wantAgentCalls:                      2,
 				wantNextPhase:                       "implement",
 				wantOnNewBase:                       true,
@@ -2270,6 +2284,29 @@ func TestCurrentBaseReworkCheckpointAndPhaseRecovery(t *testing.T) {
 							runRunnerGit(t, baseAgent.request.Workspace, "-c", "commit.gpgsign=false", "-c", "core.editor=true", "rebase", "--continue")
 							return
 						}
+						if tc.advanceAfterPausedCleanRebase {
+							rebaseMergeDir := strings.TrimSpace(runRunnerGit(t, baseAgent.request.Workspace, "rev-parse", "--git-path", "rebase-merge"))
+							if !filepath.IsAbs(rebaseMergeDir) {
+								rebaseMergeDir = filepath.Join(baseAgent.request.Workspace, rebaseMergeDir)
+							}
+							if _, statErr := os.Stat(rebaseMergeDir); !os.IsNotExist(statErr) {
+								t.Fatalf("clean rebase after paused rebase still has rebase-merge dir at agent entry, stat err = %v", statErr)
+							}
+							if targetB := gitfixture.ReadFile(t, filepath.Join(baseAgent.request.Workspace, "target-b.txt")); targetB != "target b content\n" {
+								t.Fatalf("clean rebase after paused rebase missing advanced target B file: %q", targetB)
+							}
+							if headContent := runRunnerGit(t, baseAgent.request.Workspace, "show", "HEAD:phase-work.txt"); headContent != phaseContent {
+								t.Fatalf("clean rebase after paused rebase HEAD:phase-work.txt = %q, want %q", headContent, phaseContent)
+							}
+							if got := gitfixture.ReadFile(t, filepath.Join(baseAgent.request.Workspace, "phase-work.txt")); got != "return \"twowords\"\n" {
+								t.Fatalf("clean rebase after paused rebase lost unstaged resolution matching paused HEAD at agent entry: got %q, want %q", got, "return \"twowords\"\n")
+							}
+							if stages := strings.TrimSpace(runRunnerGit(t, baseAgent.request.Workspace, "ls-files", "--unmerged", "--", "phase-work.txt")); stages != "" {
+								t.Fatalf("clean rebase after paused rebase left unexpected unmerged stages for phase-work.txt: %q", stages)
+							}
+							runRunnerGit(t, baseAgent.request.Workspace, "add", "phase-work.txt")
+							return
+						}
 						var got string
 						if tc.advanceAfterPausedDeleted {
 							if _, statErr := os.Stat(filepath.Join(baseAgent.request.Workspace, "phase-work.txt")); !os.IsNotExist(statErr) {
@@ -2626,7 +2663,10 @@ func TestCurrentBaseReworkCheckpointAndPhaseRecovery(t *testing.T) {
 					}
 					if tc.advanceAfterPausedRebase {
 						writeLocalProgressFile(t, source, "target-b.txt", "target b content\n")
-						if tc.advanceAfterPausedUnstagedMatchHead {
+						if tc.advanceAfterPausedCleanRebase {
+							runRunnerGit(t, source, "rm", "phase-work.txt")
+							runRunnerGit(t, source, "add", "target-b.txt")
+						} else if tc.advanceAfterPausedUnstagedMatchHead {
 							runRunnerGit(t, source, "add", "target-b.txt")
 						} else {
 							writeLocalProgressFile(t, source, "phase-work.txt", "return \"twowordsv2\"\n")
@@ -2715,6 +2755,8 @@ func TestCurrentBaseReworkCheckpointAndPhaseRecovery(t *testing.T) {
 							}
 						} else if tc.dirtyConflictedSymlink {
 							wantPhaseContent = "saved-symlink-target.txt"
+						} else if tc.advanceAfterPausedCleanRebase {
+							wantPhaseContent = "return \"twowords\"\n"
 						}
 						if got := runRunnerGit(t, finalInfo.Path, "show", finalHead+":phase-work.txt"); got != wantPhaseContent {
 							t.Fatalf("final head %s lost checkpoint literal: got %q, want %q", finalHead, got, wantPhaseContent)
