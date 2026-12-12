@@ -1,0 +1,258 @@
+package remoterunner
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/digitaldrywood/detent/internal/hubclient/api"
+	"github.com/digitaldrywood/detent/internal/hubclient/dispatch"
+	"github.com/digitaldrywood/detent/internal/isolation"
+	"github.com/digitaldrywood/detent/internal/orchestrator"
+	"github.com/digitaldrywood/detent/internal/runnerauth"
+	"github.com/digitaldrywood/detent/internal/tracker"
+)
+
+type scriptedHeartbeater struct {
+	interval time.Duration
+	results  []error
+	calls    int
+	cancel   context.CancelFunc
+}
+
+func (s *scriptedHeartbeater) HeartbeatInterval() time.Duration { return s.interval }
+
+func (s *scriptedHeartbeater) Heartbeat(context.Context) error {
+	idx := s.calls
+	s.calls++
+	if idx >= len(s.results) {
+		s.cancel()
+		return nil
+	}
+	err := s.results[idx]
+	if idx == len(s.results)-1 {
+		s.cancel()
+	}
+	return err
+}
+
+func TestRunHeartbeatsBacksOffWithJitterAndRecovers(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	probeTimeout := errors.Join(orchestrator.ErrSchedulingUnavailable, context.DeadlineExceeded)
+	source := &scriptedHeartbeater{
+		interval: 30 * time.Second,
+		results: []error{
+			probeTimeout,
+			probeTimeout,
+			probeTimeout,
+			probeTimeout,
+			probeTimeout,
+			probeTimeout,
+			nil,
+			nil,
+		},
+		cancel: cancel,
+	}
+
+	var delays []time.Duration
+	var jitterCalls int
+	jitter := func(maxOffset time.Duration) time.Duration {
+		jitterCalls++
+		if jitterCalls%2 == 0 {
+			return maxOffset
+		}
+		return time.Second
+	}
+	wait := func(ctx context.Context, d time.Duration) bool {
+		if ctx.Err() != nil {
+			return false
+		}
+		delays = append(delays, d)
+		return true
+	}
+
+	runHeartbeats(ctx, source, nil, jitter, wait, slog.New(slog.NewTextHandler(io.Discard, nil)))
+
+	want := []time.Duration{
+		29 * time.Second,
+		30*time.Second - 30*time.Second/8,
+		59 * time.Second,
+		120*time.Second - 120*time.Second/8,
+		239 * time.Second,
+		300*time.Second - 300*time.Second/8,
+		299 * time.Second,
+		30*time.Second - 30*time.Second/10,
+	}
+	if !slices.Equal(delays, want) {
+		t.Fatalf("delays = %v, want %v", delays, want)
+	}
+	if jitterCalls != len(want) {
+		t.Fatalf("jitter sampled %d times, want %d", jitterCalls, len(want))
+	}
+}
+
+type heartbeatRoundTrip func(*http.Request) (*http.Response, error)
+
+func (f heartbeatRoundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestRunHeartbeatsRecoversIsolationProbeTimeoutWithBackoff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "private", "identity.json")
+		file, err := runnerauth.Initialize(path, "https://hub.test")
+		if err != nil {
+			t.Fatal(err)
+		}
+		file.Identity.OrganizationID = "org_test"
+		file.Identity.ProjectIDs = []tracker.ProjectID{"prj_test"}
+		file.Identity.ExpiresAt = time.Now().Add(runnerauth.CredentialTTL)
+		if err := runnerauth.Save(path, file); err != nil {
+			t.Fatal(err)
+		}
+
+		type heartbeatBody struct {
+			BackendIsolation isolation.Report     `json:"backend_isolation"`
+			Problems         []runnerauth.Problem `json:"problems"`
+		}
+		type nativeCapabilities struct {
+			Version        string   `json:"version"`
+			ProtocolMajors []int    `json:"protocol_majors"`
+			EventSchemas   []int    `json:"event_schema_versions"`
+			Features       []string `json:"features"`
+		}
+
+		var mu sync.Mutex
+		var published []heartbeatBody
+		recoveredCh := make(chan struct{})
+		var recoveredOnce sync.Once
+		transport := heartbeatRoundTrip(func(r *http.Request) (*http.Response, error) {
+			w := httptest.NewRecorder()
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case strings.HasSuffix(r.URL.Path, "/capabilities"):
+				_ = json.NewEncoder(w).Encode(nativeCapabilities{
+					Version:        "test",
+					ProtocolMajors: []int{2},
+					EventSchemas:   []int{1},
+					Features:       []string{"native_issues", "scoped_collaboration", "repository_policy"},
+				})
+			case strings.HasSuffix(r.URL.Path, "/projects/prj_test"):
+				_ = json.NewEncoder(w).Encode(tracker.NativeProject{ID: "prj_test", Profile: "native"})
+			case strings.HasSuffix(r.URL.Path, "/heartbeat"):
+				var body heartbeatBody
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+					t.Errorf("decode heartbeat body: %v", err)
+				}
+				mu.Lock()
+				published = append(published, body)
+				mu.Unlock()
+				if body.BackendIsolation.Supports(isolation.NativeTrusted) {
+					recoveredOnce.Do(func() { close(recoveredCh) })
+				}
+				_ = json.NewEncoder(w).Encode(runnerauth.RoutingSnapshot{
+					RunnerID: file.Identity.RunnerID,
+					Revision: 1,
+					Routing:  runnerauth.Routing{DisplayName: "Runner", State: "active", CapacityLimit: 1, IsolationTier: isolation.NativeTrusted}.Normalized(),
+				})
+			case strings.HasSuffix(r.URL.Path, "/claims"):
+				_ = json.NewEncoder(w).Encode(tracker.Page[tracker.NativeLease]{})
+			default:
+				t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+			}
+			return w.Result(), nil
+		})
+
+		client, err := api.New(api.Config{
+			Now:          time.Now,
+			URL:          file.HubURL,
+			IdentityFile: path,
+			HTTPClient:   &http.Client{Transport: transport},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		var probeStarts []time.Time
+		scheduler, err := dispatch.NewScheduler(client, dispatch.SchedulerConfig{
+			OrganizationID:    "org_test",
+			NativeProjects:    map[string]tracker.ProjectID{"native": "prj_test"},
+			Machine:           dispatch.Machine{ID: file.Identity.MachineID, Hostname: "host", DisplayName: "host", Capacity: 1, Version: "test"},
+			HeartbeatInterval: 30 * time.Second,
+			LeaseTTL:          time.Minute,
+			Now:               time.Now,
+			IsolationReport: func(probeCtx context.Context) (isolation.Report, []runnerauth.Problem) {
+				probeStarts = append(probeStarts, time.Now())
+				if len(probeStarts) <= 3 {
+					<-probeCtx.Done()
+					return isolation.Report{"example-project/codex": {}}, nil
+				}
+				timer := time.NewTimer(20 * time.Second)
+				defer timer.Stop()
+				select {
+				case <-probeCtx.Done():
+					return isolation.Report{"example-project/codex": {}}, nil
+				case <-timer.C:
+					return isolation.Report{"example-project/codex": {isolation.NativeTrusted}}, nil
+				}
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			runHeartbeats(ctx, scheduler, nil, func(time.Duration) time.Duration { return 0 }, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		}()
+
+		select {
+		case <-recoveredCh:
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+		cancel()
+		<-done
+
+		if len(probeStarts) != 4 || len(published) < 4 {
+			t.Fatalf("probeStarts=%d published=%d, want 4", len(probeStarts), len(published))
+		}
+		gap12 := probeStarts[1].Sub(probeStarts[0])
+		gap23 := probeStarts[2].Sub(probeStarts[1])
+		gap34 := probeStarts[3].Sub(probeStarts[2])
+		if gap12 != 90*time.Second || gap23 != 120*time.Second || gap34 != 180*time.Second {
+			t.Fatalf("probe retry gaps = (%s, %s, %s), want (1m30s, 2m0s, 3m0s)", gap12, gap23, gap34)
+		}
+		for i := range len(published) - 1 {
+			if published[i].BackendIsolation.Supports(isolation.NativeTrusted) || len(published[i].Problems) == 0 {
+				t.Fatalf("publish %d: incomplete probe advertised readiness: %+v", i+1, published[i])
+			}
+			if problems := api.IsolationProblems(published[i].BackendIsolation, isolation.NativeTrusted, nil); len(problems) == 0 {
+				t.Fatalf("publish %d: unverified tier remained eligible", i+1)
+			}
+		}
+		recovered := published[len(published)-1]
+		if !recovered.BackendIsolation.Supports(isolation.NativeTrusted) || len(recovered.Problems) != 0 {
+			t.Fatalf("attempt 4: slow probe did not restore readiness: %+v", recovered)
+		}
+		if problems := api.IsolationProblems(recovered.BackendIsolation, isolation.NativeTrusted, nil); len(problems) != 0 {
+			t.Fatalf("attempt 4: recovered runner still refuses its tier: %+v", problems)
+		}
+	})
+}
