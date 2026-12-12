@@ -2432,8 +2432,8 @@ func TestCompletedAttemptSurvivesHubOutage(t *testing.T) {
 					t.Fatal(err)
 				}
 				state, err := execution.ClaimState(ctx)
-				if err != nil || state.Override != -1 {
-					t.Fatalf("idle completion remained renewable: %+v %v", state, err)
+				if !errors.Is(err, orchestrator.ErrSchedulingClaimAwaitingDelivery) || state.Override != -1 {
+					t.Fatalf("expected deferred delivery without renewal: %+v %v", state, err)
 				}
 			}
 			retryStarted := time.Now()
