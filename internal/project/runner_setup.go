@@ -81,6 +81,7 @@ type runnerSetupOutput struct {
 	secretBlockIndent   int
 	lineIndent          int
 	lineFlowDepth       int
+	midLine             bool
 	truncated           bool
 }
 
@@ -197,8 +198,24 @@ func (b *runnerSetupOutput) consumeSecrets(buf []byte) []byte {
 				stop = "\r\n,}]"
 			}
 			if idx := bytes.IndexAny(buf, stop); idx >= 0 {
+				isFlow := b.secretPlainFlow
 				b.secretPlainScalar = false
 				b.secretPlainFlow = false
+				if !isFlow {
+					b.appendRing([]byte("\n"))
+					b.secretBlockActive = true
+					if buf[idx] == '\r' {
+						if idx+1 < len(buf) && buf[idx+1] == '\n' {
+							buf = buf[idx+2:]
+						} else {
+							b.secretBlockSkipLine = true
+							buf = buf[idx+1:]
+						}
+					} else {
+						buf = buf[idx+1:]
+					}
+					continue
+				}
 				buf = buf[idx:]
 				continue
 			}
@@ -247,7 +264,6 @@ func (b *runnerSetupOutput) consumeSecrets(buf []byte) []byte {
 					b.appendRing([]byte("\n"))
 					b.secretPlainFlow = false
 					b.secretBlockActive = true
-					b.secretBlockIndent = b.lineIndent
 					buf = rest[loc[1]:]
 				} else {
 					b.secretPlainScalar = true
@@ -373,6 +389,7 @@ func (b *runnerSetupOutput) consumeSecrets(buf []byte) []byte {
 			(quotedLoc == nil || pendingLoc[0] < quotedLoc[0]) {
 			b.appendRing(buf[:pendingLoc[0]])
 			b.secretPlainFlow = b.lineFlowDepth > 0
+			b.secretBlockIndent = b.lineIndent
 			b.appendRing([]byte("[redacted]"))
 			b.secretValuePending = true
 			buf = buf[pendingLoc[1]:]
@@ -510,17 +527,24 @@ func leadingIndent(buf []byte) int {
 }
 
 func (b *runnerSetupOutput) processLine(line []byte) {
-	b.lineIndent = leadingIndent(line)
+	if !b.midLine {
+		b.lineIndent = leadingIndent(line)
+	}
 	rem := b.consumeSecrets(line)
 	if !b.inPEM && b.secretQuote == 0 && !b.secretTail && b.secretArrayDepth == 0 && !b.secretValuePending && !b.secretPlainScalar && !b.secretBlockActive && !b.secretBlockSkipLine && len(rem) > 0 {
 		b.appendRing(rem)
 	}
 	if len(line) > 0 && line[len(line)-1] == '\n' {
 		b.lineFlowDepth = 0
+		b.midLine = false
 	}
 }
 
 func (b *runnerSetupOutput) flushOversizedPending() {
+	if !b.midLine {
+		b.lineIndent = leadingIndent(b.pending)
+		b.midLine = true
+	}
 	rem := b.consumeSecrets(b.pending)
 	if len(rem) <= runnerSetupOutputLimit {
 		b.pending = append(b.pending[:0], rem...)
@@ -591,6 +615,7 @@ func (b *runnerSetupOutput) String() string {
 		secretBlockIndent:   b.secretBlockIndent,
 		lineIndent:          b.lineIndent,
 		lineFlowDepth:       b.lineFlowDepth,
+		midLine:             b.midLine,
 		truncated:           b.truncated,
 	}
 	b.mu.Unlock()

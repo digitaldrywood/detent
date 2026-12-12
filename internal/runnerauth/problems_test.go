@@ -231,6 +231,24 @@ func TestProblemDetails(t *testing.T) {
 			forbidden: []string{"alpha", "bravo"},
 			required:  "MODULE_NOT_FOUND",
 		},
+		{
+			name:      "YAML folded multiline plain scalar password",
+			input:     "password: alpha\n  bravo\nError: MODULE_NOT_FOUND",
+			forbidden: []string{"alpha", "bravo"},
+			required:  "MODULE_NOT_FOUND",
+		},
+		{
+			name:      "YAML indented multiline plain scalar password",
+			input:     "password:\n  alpha\n  bravo\nError: MODULE_NOT_FOUND",
+			forbidden: []string{"alpha", "bravo"},
+			required:  "MODULE_NOT_FOUND",
+		},
+		{
+			name:      "YAML nested multiline plain scalar password preserves sibling",
+			input:     "auth:\n  password: alpha\n    bravo\n  error: MODULE_NOT_FOUND",
+			forbidden: []string{"alpha", "bravo"},
+			required:  "MODULE_NOT_FOUND",
+		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			p := SanitizeProblem(Problem{ErrorOutput: test.input, Check: test.input})

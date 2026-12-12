@@ -200,7 +200,7 @@ var problemSecrets = []*regexp.Regexp{
 }
 
 var problemOpaqueSecret = regexp.MustCompile(`[a-zA-Z0-9_./+=-]{32,}`)
-var problemYAMLSecretBlockStart = regexp.MustCompile(`(?i)^([ \t]*)(?:-[ \t]+)?["']?` + problemSecretKeyName + `["']?[ \t]*:[ \t]*[|>](?:[+-][1-9]?|[1-9][+-]?)?[ \t]*(?:#[^\r\n]*)?\r?$`)
+var problemYAMLSecretBlockStart = regexp.MustCompile(`(?i)^([ \t]*)(?:-[ \t]+)?["']?` + problemSecretKeyName + `["']?[ \t]*:(?:[ \t]*(?:#[^\r\n]*)?|[ \t]*[^\s"'{\[\\][^\r\n]*)\r?$`)
 
 func SanitizeProblem(p Problem) Problem {
 	p.Subject = boundedProblemText(p.Subject, false)
@@ -213,7 +213,7 @@ func SanitizeProblem(p Problem) Problem {
 }
 
 func redactYAMLSecretBlocks(value string) string {
-	if !strings.ContainsAny(value, "|>") {
+	if !strings.Contains(value, ":") {
 		return value
 	}
 	lines := strings.Split(value, "\n")

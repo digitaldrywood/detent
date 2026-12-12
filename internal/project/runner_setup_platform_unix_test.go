@@ -1729,6 +1729,31 @@ func TestRunnerSetupRetainsBoundedRedactedDiagnostics(t *testing.T) {
 				payload:   "{token: alpha, password: bravo, error: Error: MODULE_NOT_FOUND}\n",
 				forbidden: []string{"alpha", "bravo"},
 			},
+			{
+				name:      "indented continuation after same line value",
+				payload:   "password: alpha\n  bravo\nError: MODULE_NOT_FOUND\n",
+				forbidden: []string{"alpha", "bravo"},
+			},
+			{
+				name:      "indented continuation with blank line",
+				payload:   "password: alpha\n\n  bravo\nError: MODULE_NOT_FOUND\n",
+				forbidden: []string{"alpha", "bravo"},
+			},
+			{
+				name:      "indented continuation after next line value",
+				payload:   "password:\n  alpha\n  bravo\nError: MODULE_NOT_FOUND\n",
+				forbidden: []string{"alpha", "bravo"},
+			},
+			{
+				name:      "indented continuation after oversized first line",
+				payload:   "    context: ok\npassword: " + strings.Repeat("a", runnerSetupOutputLimit+100) + "\n  bravo\nError: MODULE_NOT_FOUND\n",
+				forbidden: []string{"bravo"},
+			},
+			{
+				name:      "nested mapping indented continuation preserves sibling",
+				payload:   "auth:\n  password: alpha\n    bravo\n  error: Error: MODULE_NOT_FOUND\n",
+				forbidden: []string{"alpha", "bravo"},
+			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				root := t.TempDir()
