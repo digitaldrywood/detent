@@ -266,25 +266,14 @@ func (s *Service) readNativeRecoveryFactsTenant(ctx context.Context, scope hubsc
 		if err != nil {
 			return err
 		}
+		sources, err := checkpointReader.RecoverySourceAttempts(ctx, row.ID)
+		if err != nil {
+			return err
+		}
 		orderedAttempts := latestPage.Items
-		var cursor leasestore.AttemptCursor
-	sourcePages:
-		for range 2 {
-			page, err := checkpointReader.SourceCheckpointAttemptPage(ctx, row.ID, cursor, corestore.MaxPageSize)
-			if err != nil {
-				return err
-			}
-			for _, attempt := range page.Items {
-				if len(orderedAttempts) == 0 || orderedAttempts[0].ID != attempt.ID {
-					orderedAttempts = append(orderedAttempts, attempt)
-				}
-				if attempt.CheckpointPreservesSource != nil {
-					break sourcePages
-				}
-			}
-			cursor = page.Next
-			if cursor == (leasestore.AttemptCursor{}) {
-				break
+		for _, attempt := range sources {
+			if len(orderedAttempts) == 0 || orderedAttempts[0].ID != attempt.ID {
+				orderedAttempts = append(orderedAttempts, attempt)
 			}
 		}
 		for start := 0; start < len(orderedAttempts); start += corestore.MaxPageSize {
@@ -508,7 +497,7 @@ func (s *Service) readNativeRecoveryFactsTenant(ctx context.Context, scope hubsc
 		checkpointAttemptID = checkpointCandidates[0].attempt.ID
 	}
 	for _, candidate := range checkpointCandidates {
-		checkpoint, err := s.recoveryCheckpoint(ctx, scope, candidate)
+		checkpoint, err := s.recoveryCheckpoint(ctx, scope, row, candidate)
 		if err != nil {
 			return result, fmt.Errorf("read recovery checkpoint: %w", err)
 		}
@@ -626,7 +615,7 @@ func (s *Service) readNativeRecoveryFactsTenant(ctx context.Context, scope hubsc
 	return result, nil
 }
 
-func (s *Service) recoveryCheckpoint(ctx context.Context, scope hubscope.NativeScope, candidate checkpointAttemptCandidate) (*tracker.NativeCheckpoint, error) {
+func (s *Service) recoveryCheckpoint(ctx context.Context, scope hubscope.NativeScope, item corestore.WorkItem, candidate checkpointAttemptCandidate) (*tracker.NativeCheckpoint, error) {
 	attempt, event := candidate.attempt, candidate.event
 	if event.ID != "" {
 		value, err := eventstore.NewContent(s.RunDetailStore()).Event(ctx, event)
@@ -651,11 +640,32 @@ func (s *Service) recoveryCheckpoint(ctx context.Context, scope hubscope.NativeS
 		return nil, err
 	}
 	checkpoint, err := s.readNativeAttemptCheckpointTenant(ctx, snapshot)
-	effect := tracker.NativeCheckpoint{ExternalEffect: event.PushExternalEffect, EffectState: event.PushEffectState}
-	if hubrecords.IsPermanentArtifactCorruption(err) && !effect.UncertainForgeEffect() {
-		err = nil
+	if !hubrecords.IsPermanentArtifactCorruption(err) {
+		return checkpoint, err
 	}
-	return checkpoint, err
+	effect := tracker.NativeCheckpoint{ExternalEffect: event.PushExternalEffect, EffectState: event.PushEffectState}
+	stored, readErr := s.readNativeRecoveryAttemptSnapshot(ctx, scope, string(item.NativeID), item.ID, attempt.ID)
+	if readErr != nil {
+		var missing *hubapi.NativeError
+		if !effect.UncertainForgeEffect() && errors.As(readErr, &missing) && missing.Status == http.StatusNotFound {
+			return checkpoint, nil
+		}
+		return nil, readErr
+	}
+	run, readErr := s.readNativeAttemptRunTenant(ctx, stored)
+	if readErr != nil && !hubrecords.IsPermanentArtifactCorruption(readErr) {
+		return nil, readErr
+	}
+	if readErr == nil && run.Handoff.UncertainForgeEffect() {
+		if mismatch := hubrecords.NativeAttemptRunMismatch(stored, run); mismatch != nil {
+			return nil, mismatch
+		}
+		return run.Handoff, nil
+	}
+	if effect.UncertainForgeEffect() {
+		return nil, err
+	}
+	return checkpoint, nil
 }
 
 func (s *Service) hydrateRecoveryAttempt(ctx context.Context, snapshot hubrecords.TenantAttemptSnapshot, checkpoint *tracker.NativeCheckpoint, optional bool) (tracker.NativeAttempt, bool, error) {

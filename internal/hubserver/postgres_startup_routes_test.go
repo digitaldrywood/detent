@@ -1324,8 +1324,8 @@ func (r postgresSourceRecoveryReader) RunnerRecoveryEligibility(ctx context.Cont
 	}).RunnerRecoveryEligibility(ctx, project, item)
 }
 
-func (r postgresSourceRecoveryReader) SourceCheckpointAttemptPage(ctx context.Context, issue int64, cursor leasestore.AttemptCursor, limit int) (leasestore.AttemptPage, error) {
-	return r.Reader.(leasestore.CheckpointAttemptReader).SourceCheckpointAttemptPage(ctx, issue, cursor, limit)
+func (r postgresSourceRecoveryReader) RecoverySourceAttempts(ctx context.Context, issue int64) ([]leasestore.Attempt, error) {
+	return r.Reader.(leasestore.CheckpointAttemptReader).RecoverySourceAttempts(ctx, issue)
 }
 
 func (r postgresSourceRecoveryReader) CheckpointAttemptPage(ctx context.Context, issue int64, cursor leasestore.AttemptCursor, limit int) (leasestore.AttemptPage, error) {
@@ -1405,8 +1405,8 @@ func (r postgresProgressReceiptReader) Receipt(ctx context.Context, actor, opera
 	return r.Reader.Receipt(ctx, actor, operation, key)
 }
 
-func (r postgresProgressReceiptReader) SourceCheckpointAttemptPage(ctx context.Context, issue int64, cursor leasestore.AttemptCursor, limit int) (leasestore.AttemptPage, error) {
-	return r.Reader.(leasestore.CheckpointAttemptReader).SourceCheckpointAttemptPage(ctx, issue, cursor, limit)
+func (r postgresProgressReceiptReader) RecoverySourceAttempts(ctx context.Context, issue int64) ([]leasestore.Attempt, error) {
+	return r.Reader.(leasestore.CheckpointAttemptReader).RecoverySourceAttempts(ctx, issue)
 }
 
 func (r postgresProgressReceiptReader) CheckpointAttemptPage(ctx context.Context, issue int64, cursor leasestore.AttemptCursor, limit int) (leasestore.AttemptPage, error) {

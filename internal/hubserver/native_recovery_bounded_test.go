@@ -42,11 +42,13 @@ func TestNativeRecoveryBoundedNonSourceCheckpoints(t *testing.T) {
 		{name: "missing run and checkpoint history allows fresh start", prependSource: true, missingRun: true, corruptSource: true, skipCleanAfter: true},
 		{name: "checkpoint event without handoff allows fresh start", prependSource: true, noHandoff: true},
 		{name: "temporary storage outage retries", prependSource: true, outage: true, skipCleanAfter: true, wantError: http.StatusServiceUnavailable},
+		{name: "surviving run preserves pending push without event handoff", prependSource: true, pendingPush: true, noHandoff: true, skipCleanAfter: true, wantSourceID: "attempt_source_0000"},
+		{name: "pending push beyond optional history is recovered", prependSource: true, pendingPush: true, nullCleanFlags: true, beyondBudget: true, wantSourceID: "attempt_source_0000"},
 		{name: "lost pending push requires reconciliation", prependSource: true, pendingPush: true, missingRun: true, corruptSource: true, skipCleanAfter: true, wantError: http.StatusServiceUnavailable},
 		{name: "wrong fence cannot supply a missing run", prependSource: true, missingRun: true, wrongFence: true, skipCleanAfter: true, wantError: http.StatusInternalServerError},
 		{name: "older source checkpoint behind 205 non-source checkpoints", prependSource: true, wantSourceID: "attempt_source_0000"},
 		{name: "older source checkpoint behind 205 legacy null non-source checkpoints", prependSource: true, nullCleanFlags: true, wantSourceID: "attempt_source_0000"},
-		{name: "optional legacy history stops after two pages", prependSource: true, nullCleanFlags: true, beyondBudget: true},
+		{name: "known source beyond optional history is recovered", prependSource: true, nullCleanFlags: true, beyondBudget: true, wantSourceID: "attempt_source_0000"},
 		{name: "missing source checkpoint blob is skipped and recovery succeeds", prependSource: true, corruptSource: true, wantSourceID: ""},
 		{name: "missing latest source checkpoint degrades during hydration", prependSource: true, corruptSource: true, skipCleanAfter: true, wantSourceID: ""},
 	}
@@ -54,8 +56,11 @@ func TestNativeRecoveryBoundedNonSourceCheckpoints(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			details := &memoryRunDetails{}
-			var unavailable string
+			var unavailable, olderCleanEvent string
 			store := collaborationReadProbe{DetailStore: details, beforeRead: func(_ context.Context, ref attachment.ArchiveReference) error {
+				if ref.Key == olderCleanEvent {
+					return fmt.Errorf("read optional checkpoint beyond the recovery budget")
+				}
 				if ref.Key == unavailable {
 					return artifact.ErrStorage
 				}
@@ -220,13 +225,16 @@ func TestNativeRecoveryBoundedNonSourceCheckpoints(t *testing.T) {
 					total = 2*corestore.MaxPageSize + 1
 				}
 				for i := 1; i <= total; i++ {
-					recordCheckpoint(
+					eventKey, _, _ := recordCheckpoint(
 						fmt.Sprintf("attempt_bounded_%04d", i),
 						fmt.Sprintf("lease_bounded_%04d", i),
 						fmt.Sprintf("evt_bounded_%04d", i),
 						now.Add(time.Duration(i+1)*time.Second),
 						cleanCP,
 					)
+					if i == 1 && tc.beyondBudget {
+						olderCleanEvent = eventKey
+					}
 				}
 				if tc.nullCleanFlags {
 					if _, err := admin.ExecContext(t.Context(), `UPDATE native_attempts SET checkpoint_preserves_source=NULL WHERE organization_id=$1 AND issue_id=$2 AND id LIKE 'attempt_bounded_%'`, f.project.OrganizationID, issueRowID); err != nil {
@@ -235,6 +243,11 @@ func TestNativeRecoveryBoundedNonSourceCheckpoints(t *testing.T) {
 				}
 			}
 
+			if tc.pendingPush && tc.beyondBudget {
+				if _, err := admin.ExecContext(t.Context(), "UPDATE native_attempts SET checkpoint_preserves_source=NULL WHERE organization_id=$1 AND issue_id=$2 AND id='attempt_source_0000'", f.project.OrganizationID, issueRowID); err != nil {
+					t.Fatal(err)
+				}
+			}
 			url := path + "?view=recovery"
 			if tc.missingRun || tc.noHandoff || tc.outage || tc.newerEffect != "" {
 				url += "&projection=bounded"
@@ -255,6 +268,9 @@ func TestNativeRecoveryBoundedNonSourceCheckpoints(t *testing.T) {
 			}
 			if tc.wantSourceID != "" && (recovery.SourceAttempt() == nil || !recovery.SourceAttempt().Checkpoint.PreservesSource()) {
 				t.Fatal("lost the usable checkpoint")
+			}
+			if tc.pendingPush && !recovery.SourceAttempt().Checkpoint.UncertainForgeEffect() {
+				t.Fatal("lost pending push during recovery")
 			}
 			if tc.newerEffect != "" {
 				checkpoint := recovery.SourceAttempt().Checkpoint
