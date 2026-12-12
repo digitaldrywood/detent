@@ -5,10 +5,11 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"testing"
 )
 
 func isolatedPostgresBinaries(scratch string) error {
-	if os.Getenv("DETENT_TEST_POSTGRES") != "binary" {
+	if testing.Short() || os.Getenv("DETENT_TEST_POSTGRES") != "binary" {
 		return nil
 	}
 	dir := filepath.Join(scratch, "bin")
