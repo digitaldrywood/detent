@@ -1824,7 +1824,7 @@ func (l *LocalGit) trackedInCheckoutScratchChildren(ctx context.Context, sourceC
 		return nil, fmt.Errorf("inspect worktree index for scratch check: %w", err)
 	}
 	if !indexInfo.Mode().IsRegular() {
-		return nil, fmt.Errorf("worktree index for scratch check is not a regular file")
+		return nil, errors.New("worktree index for scratch check is not a regular file")
 	}
 	indexPath := filepath.Join(filepath.Clean(record.WorktreeGitDir), "index")
 	indexOut, err := gitexec.WithEnv(ctx, l.sourceRoot, []string{"GIT_INDEX_FILE=" + indexPath}, "ls-files", "-z", "--", workerScratchRelativePath)
@@ -1884,7 +1884,7 @@ func (l *LocalGit) trackedInCheckoutScratchChildren(ctx context.Context, sourceC
 		addCommit(branchRef)
 	}
 	if len(commits) == 0 {
-		return nil, fmt.Errorf("resolve worktree commit for scratch check: no valid HEAD, reflog, or branch commit")
+		return nil, errors.New("resolve worktree commit for scratch check: no valid HEAD, reflog, or branch commit")
 	}
 	for _, sha := range commits {
 		treeOut, treeErr := l.runGit(ctx, "ls-tree", "-r", "--name-only", "-z", sha, "--", workerScratchRelativePath)
