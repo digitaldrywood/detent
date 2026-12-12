@@ -500,14 +500,19 @@ func reconcileInterruptedStaging(
 				if !gitInfo.IsDir() || gitInfo.Mode()&os.ModeSymlink != 0 {
 					return nil
 				}
-				if stagingIdentity.PayloadIdentity == "" {
+				markerRel := filepath.Join(".git", CheckoutIdentityFile)
+				_, markerErr := checkoutRoot.Lstat(markerRel)
+				if stagingIdentity.PayloadIdentity == "" || markerErr == nil {
 					id, valid := readVerifiedCheckoutIdentityInRoot(checkoutRoot, canonicalCheckoutRetentionPath(stagingIdentity.Workdir))
 					if !valid || id.ProjectID != stagingIdentity.ProjectID || id.Repository != stagingIdentity.Repository {
 						return nil
 					}
+					if stagingIdentity.PayloadIdentity != "" && id.PayloadIdentity != stagingIdentity.PayloadIdentity {
+						return nil
+					}
 					movedIdentity = id
-				} else if id, valid := readVerifiedCheckoutIdentityInRoot(checkoutRoot, canonicalCheckoutRetentionPath(stagingIdentity.Workdir)); valid && id.ProjectID == stagingIdentity.ProjectID && id.Repository == stagingIdentity.Repository {
-					movedIdentity = id
+				} else if !errors.Is(markerErr, fs.ErrNotExist) {
+					return nil
 				}
 				beforeCheckoutGitInfo = gitInfo
 				checkoutHasGit = true
@@ -570,9 +575,13 @@ func reconcileInterruptedStaging(
 				if gitStatErr != nil || !afterCheckoutGitInfo.IsDir() || afterCheckoutGitInfo.Mode()&os.ModeSymlink != 0 || !os.SameFile(beforeCheckoutGitInfo, afterCheckoutGitInfo) {
 					return false
 				}
-				if isRetire {
+				if isRetire || movedIdentity.Schema != 0 {
 					lockedMovedIdentity, valid := readVerifiedCheckoutIdentityInRoot(checkoutRoot, canonicalCheckoutRetentionPath(stagingIdentity.Workdir))
-					if !valid || lockedMovedIdentity.ProjectID != movedIdentity.ProjectID || lockedMovedIdentity.Repository != movedIdentity.Repository || !lockedMovedIdentity.CreatedAt.Equal(movedIdentity.CreatedAt) || !maps.Equal(lockedMovedIdentity.ProvisionedTags, movedIdentity.ProvisionedTags) {
+					if !valid || lockedMovedIdentity.ProjectID != movedIdentity.ProjectID || lockedMovedIdentity.Repository != movedIdentity.Repository || lockedMovedIdentity.PayloadIdentity != movedIdentity.PayloadIdentity || !lockedMovedIdentity.CreatedAt.Equal(movedIdentity.CreatedAt) || !maps.Equal(lockedMovedIdentity.ProvisionedTags, movedIdentity.ProvisionedTags) {
+						return false
+					}
+				} else {
+					if _, markerErr := checkoutRoot.Lstat(filepath.Join(".git", CheckoutIdentityFile)); !errors.Is(markerErr, fs.ErrNotExist) {
 						return false
 					}
 				}
@@ -990,6 +999,7 @@ func gitDirRefsSafeToRetire(ctx context.Context, ceiling, gitDir string, provisi
 		return false
 	}
 	hasRemote := false
+	hasTags := false
 	for _, line := range strings.Split(refs, "\n") {
 		line = strings.TrimRight(line, "\r\n")
 		if line == "" {
@@ -1007,6 +1017,7 @@ func gitDirRefsSafeToRetire(ctx context.Context, ceiling, gitDir string, provisi
 			return false
 		}
 		if strings.HasPrefix(refName, "refs/tags/") {
+			hasTags = true
 			if allowUnrecordedOriginTags {
 				if objectType != "commit" && (objectType != "tag" || peeledType != "commit") {
 					return false
@@ -1037,6 +1048,9 @@ func gitDirRefsSafeToRetire(ctx context.Context, ceiling, gitDir string, provisi
 	if !hasRemote {
 		return false
 	}
+	if allowUnrecordedOriginTags && hasTags && !unrecordedOriginTagsSafe(gitDir, allowedLocalBranch) {
+		return false
+	}
 	revListArgs := []string{"--git-dir=" + gitDir, "rev-list", "--count"}
 	if _, err := runCheckoutRetentionGit(ctx, ceiling, gitDir, "--git-dir="+gitDir, "rev-parse", "--verify", "--quiet", "HEAD"); err == nil {
 		revListArgs = append(revListArgs, "HEAD")
@@ -1050,6 +1064,46 @@ func gitDirRefsSafeToRetire(ctx context.Context, ceiling, gitDir string, provisi
 		return false
 	}
 	return true
+}
+
+func unrecordedOriginTagsSafe(gitDir, allowedLocalBranch string) bool {
+	if _, err := os.Lstat(filepath.Join(gitDir, "reftable")); !errors.Is(err, fs.ErrNotExist) {
+		return false
+	}
+	packedInfo, err := os.Lstat(filepath.Join(gitDir, "packed-refs"))
+	if err != nil || !packedInfo.Mode().IsRegular() {
+		return false
+	}
+	if allowedLocalBranch != "" {
+		branchInfo, branchErr := os.Lstat(filepath.Join(gitDir, filepath.FromSlash(allowedLocalBranch)))
+		if branchErr != nil || !branchInfo.Mode().IsRegular() {
+			return false
+		}
+	}
+	return !hasLooseTagRefs(filepath.Join(gitDir, "refs", "tags"))
+}
+
+func hasLooseTagRefs(tagsDir string) bool {
+	entries, err := os.ReadDir(tagsDir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false
+	}
+	if err != nil {
+		return true
+	}
+	for _, entry := range entries {
+		if entry.Type()&os.ModeSymlink != 0 {
+			return true
+		}
+		if entry.IsDir() {
+			if hasLooseTagRefs(filepath.Join(tagsDir, entry.Name())) {
+				return true
+			}
+			continue
+		}
+		return true
+	}
+	return false
 }
 
 func submodulesSafeToRetire(ctx context.Context, ceiling, fullPath, gitDir string) bool {

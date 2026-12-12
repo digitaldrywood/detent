@@ -563,6 +563,52 @@ func TestRunnerCheckoutRetentionPreservationGuards(t *testing.T) {
 			},
 		},
 		{
+			name: "interrupted staging with contradicting inner identity",
+			setup: func(t *testing.T, _, origin, workspaceRoot, clonePath string) (map[string]struct{}, workspace.ProcessSource, func()) {
+				staging := createInterruptedStagingFixture(t, workspaceRoot, "inner-mismatch", clonePath, "prj_target", repo, origin, cloneURL)
+				checkoutDir := filepath.Join(staging, "checkout")
+				if err := workspace.WriteCheckoutIdentity(t.Context(), checkoutDir, clonePath, "prj_other", repo); err != nil {
+					t.Fatalf("WriteCheckoutIdentity() error = %v", err)
+				}
+				return map[string]struct{}{"prj_target": {}}, nil, nil
+			},
+			verifySurvived: func(t *testing.T, base, _ string) {
+				if _, err := os.Stat(filepath.Join(base, "workspaces", workspace.CheckoutStagingPrefix+"inner-mismatch", "checkout", ".git", workspace.CheckoutIdentityFile)); err != nil {
+					t.Fatalf("interrupted staging with contradicting inner identity was not preserved: %v", err)
+				}
+			},
+		},
+		{
+			name: "interrupted staging with local lightweight tag on origin commit",
+			setup: func(t *testing.T, _, origin, workspaceRoot, clonePath string) (map[string]struct{}, workspace.ProcessSource, func()) {
+				staging := createInterruptedStagingFixture(t, workspaceRoot, "local-lw-tag", clonePath, "prj_target", repo, origin, cloneURL)
+				checkoutDir := filepath.Join(staging, "checkout")
+				runDoctorWorkflowSourceGit(t, checkoutDir, "tag", "local-staging-lw", "HEAD")
+				return map[string]struct{}{"prj_target": {}}, nil, nil
+			},
+			verifySurvived: func(t *testing.T, base, _ string) {
+				checkoutDir := filepath.Join(base, "workspaces", workspace.CheckoutStagingPrefix+"local-lw-tag", "checkout")
+				if got := strings.TrimSpace(runDoctorWorkflowSourceGit(t, checkoutDir, "rev-parse", "--verify", "refs/tags/local-staging-lw")); got == "" {
+					t.Fatal("local lightweight tag in interrupted staging did not survive")
+				}
+			},
+		},
+		{
+			name: "interrupted staging with local annotated tag on origin commit",
+			setup: func(t *testing.T, _, origin, workspaceRoot, clonePath string) (map[string]struct{}, workspace.ProcessSource, func()) {
+				staging := createInterruptedStagingFixture(t, workspaceRoot, "local-ann-tag", clonePath, "prj_target", repo, origin, cloneURL)
+				checkoutDir := filepath.Join(staging, "checkout")
+				runDoctorWorkflowSourceGit(t, checkoutDir, "-c", "user.name=Detent Test", "-c", "user.email=test@example.com", "-c", "tag.gpgsign=false", "tag", "-a", "local-staging-ann", "-m", "keep local staging note", "HEAD")
+				return map[string]struct{}{"prj_target": {}}, nil, nil
+			},
+			verifySurvived: func(t *testing.T, base, _ string) {
+				checkoutDir := filepath.Join(base, "workspaces", workspace.CheckoutStagingPrefix+"local-ann-tag", "checkout")
+				if got := strings.TrimSpace(runDoctorWorkflowSourceGit(t, checkoutDir, "rev-parse", "--verify", "refs/tags/local-staging-ann")); got == "" {
+					t.Fatal("local annotated tag in interrupted staging did not survive")
+				}
+			},
+		},
+		{
 			name: "operator replaces checkout during process scan",
 			setup: func(t *testing.T, base, origin, _, clonePath string) (map[string]struct{}, workspace.ProcessSource, func()) {
 				borrowed := filepath.Join(base, "borrowed-during-scan")
