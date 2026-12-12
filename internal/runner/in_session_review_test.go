@@ -3,6 +3,7 @@ package runner
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -12,6 +13,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/digitaldrywood/detent/internal/backendcapacity"
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/runner/remotecheck"
 	"github.com/digitaldrywood/detent/internal/tracker"
@@ -477,5 +479,149 @@ func TestRemoteCheckPollHeartbeat(t *testing.T) {
 	onPoll(ctx, tracker.RemoteCheckJob{Status: tracker.RemoteCheckJobStatusRunning})
 	if ctx.Err() == nil {
 		t.Fatal("expected context cancellation on ErrExecutionAuthorityUnavailable")
+	}
+}
+
+type requestReviewCallerBackend struct {
+	toolErr      error
+	toolResult   AgentToolResult
+	swallowError bool
+}
+
+func (b *requestReviewCallerBackend) RunTurn(_ context.Context, _ AgentTurnRequest, _ AgentUpdateHandler) (AgentTurnResult, error) {
+	return AgentTurnResult{}, nil
+}
+
+func (b *requestReviewCallerBackend) RunTurnWithTools(ctx context.Context, _ AgentTurnRequest, _ []AgentTool, handle AgentToolHandler, _ AgentUpdateHandler) (AgentTurnResult, error) {
+	b.toolResult, b.toolErr = handle(ctx, AgentToolCall{
+		Name:      requestReviewToolName,
+		Arguments: json.RawMessage(`{"summary":"check changes"}`),
+	})
+	if b.swallowError {
+		if ctx.Err() != nil {
+			return AgentTurnResult{}, ctx.Err()
+		}
+		return AgentTurnResult{}, nil
+	}
+	return AgentTurnResult{}, b.toolErr
+}
+
+type stalledReviewBackend struct {
+	listModelsErr error
+	runTurnErr    error
+	runTurnCalls  int
+}
+
+func (b *stalledReviewBackend) ListModels(_ context.Context, _ AgentProcessRequest) ([]AgentModel, error) {
+	if b.listModelsErr != nil {
+		return nil, b.listModelsErr
+	}
+	return []AgentModel{{ID: "gpt-6-astra", Model: "gpt-6-astra", Default: true, SupportedReasoningEfforts: []string{"low", "medium", "high"}}}, nil
+}
+
+func (b *stalledReviewBackend) RunTurn(_ context.Context, _ AgentTurnRequest, _ AgentUpdateHandler) (AgentTurnResult, error) {
+	b.runTurnCalls++
+	return AgentTurnResult{}, b.runTurnErr
+}
+
+func TestInSessionRequestReviewPreservesClassifiedStartupFailure(t *testing.T) {
+	t.Parallel()
+	startupErr := backendcapacity.NewError(
+		backendcapacity.Scope{},
+		backendcapacity.Details{Type: backendcapacity.ErrorTypeTransientOverload, Kind: backendcapacity.StartupTimeoutKind},
+		errors.Join(errors.New("codex initialize"), context.DeadlineExceeded),
+	)
+	for _, tc := range []struct {
+		name          string
+		listModelsErr error
+		runTurnErr    error
+		wantRunTurns  int
+	}{
+		{
+			name:         "review turn initialize stall routes to instance owner",
+			runTurnErr:   startupErr,
+			wantRunTurns: 1,
+		},
+		{
+			name:          "review model resolution initialize stall routes to instance owner",
+			listModelsErr: startupErr,
+			wantRunTurns:  0,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			repo := t.TempDir()
+			for _, args := range [][]string{
+				{"init"},
+				{"config", "user.name", "Test"},
+				{"config", "user.email", "test@example.com"},
+			} {
+				cmd := exec.CommandContext(t.Context(), "git", args...)
+				cmd.Dir = repo
+				if out, err := cmd.CombinedOutput(); err != nil {
+					t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+				}
+			}
+			if err := os.WriteFile(filepath.Join(repo, "hello.txt"), []byte("v1\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			for _, args := range [][]string{{"add", "hello.txt"}, {"commit", "-m", "init"}} {
+				cmd := exec.CommandContext(t.Context(), "git", args...)
+				cmd.Dir = repo
+				if out, err := cmd.CombinedOutput(); err != nil {
+					t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+				}
+			}
+
+			cfg := config.Default()
+			cfg.Agents.Backends = []config.AgentBackend{
+				{ID: "primary", Kind: config.AgentBackendAntigravity},
+				{ID: "review-codex", Kind: config.AgentBackendCodex},
+			}
+			cfg.Agents.Routes = []config.AgentRoute{
+				{Name: "default", Role: RoleCode, Backend: "primary", Default: true},
+				{Name: "review", Role: RoleReview, Backend: "review-codex"},
+			}
+			cfg.Agents.ModelSelection = config.ResolveModelSelection(config.ModelSelection{
+				Preset: new("sol_first"),
+				Stages: map[string]config.ModelSelectionStage{
+					RoleReview: {Backend: new(config.AgentBackendCodex), Model: new("gpt-6-astra")},
+				},
+			}, config.ModelSelection{})
+
+			primary := &requestReviewCallerBackend{swallowError: true}
+			reviewer := &stalledReviewBackend{listModelsErr: tc.listModelsErr, runTurnErr: tc.runTurnErr}
+			ws := &fakeWorkspaceBackend{info: workspace.Info{Path: repo}}
+			r, err := NewRunner(Dependencies{
+				Workflow:  config.Workflow{Config: cfg, Prompt: "Complete the issue"},
+				Workspace: ws,
+				AgentBackends: map[string]AgentBackend{
+					"primary":      primary,
+					"review-codex": reviewer,
+				},
+			})
+			if err != nil {
+				t.Fatalf("NewRunner() error = %v", err)
+			}
+
+			execution := &deadlineRoundExecution{}
+			_, runErr := r.Run(t.Context(), RunRequest{
+				Execution: execution,
+				Mode:      RunModeImplement,
+				Issue:     connector.Issue{ID: "wi_review_stall", Identifier: "example#1", Title: "Review stall", State: "Rework"},
+			})
+			if !isClassifiedStartupFailure(primary.toolErr) {
+				t.Fatalf("request_review tool error = %v (result=%+v), want classified startup failure", primary.toolErr, primary.toolResult)
+			}
+			capacityErr, classified := backendcapacity.As(runErr)
+			decision, ok := FailureDecision(runErr)
+			terminal := nativeTerminalFailure(runErr, time.Now(), false)
+			if !classified || capacityErr.Details.Type != backendcapacity.ErrorTypeTransientOverload || capacityErr.Details.Kind != backendcapacity.StartupTimeoutKind ||
+				!ok || decision.Outcome != "instance" || terminal == nil || terminal.ErrorClass != "backend_startup" ||
+				len(execution.verdicts) != 0 || reviewer.runTurnCalls != tc.wantRunTurns {
+				t.Fatalf("runErr=%v classified=%v capacity=%+v decision=%+v terminal=%+v verdicts=%+v runTurns=%d",
+					runErr, classified, capacityErr, decision, terminal, execution.verdicts, reviewer.runTurnCalls)
+			}
+		})
 	}
 }

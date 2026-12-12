@@ -2,8 +2,11 @@ package dispatch
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os/exec"
 	"path/filepath"
 	"reflect"
@@ -16,8 +19,10 @@ import (
 	globalconfig "github.com/digitaldrywood/detent/internal/config/global"
 	"github.com/digitaldrywood/detent/internal/hubclient/api"
 	"github.com/digitaldrywood/detent/internal/isolation"
+	"github.com/digitaldrywood/detent/internal/orchestrator"
 	"github.com/digitaldrywood/detent/internal/project"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
+	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
 func TestIsolationProbeCancellation(t *testing.T) {
@@ -140,14 +145,19 @@ func TestIsolationProbeCancellation(t *testing.T) {
 					return report, problems
 				}}
 				if cached {
-					scheduler.probeIsolation(parent)
+					if _, _, err := scheduler.probeIsolation(parent); err != nil {
+						t.Fatalf("initial cached probe error = %v", err)
+					}
 					now = now.Add(time.Minute)
 				}
-				report, problems := scheduler.probeIsolation(parent)
+				report, problems, probeErr := scheduler.probeIsolation(parent)
 				if holds != calls || releases != holds {
 					t.Fatalf("probe hold leaked: calls=%d holds=%d releases=%d", calls, holds, releases)
 				}
 				if test.complete {
+					if probeErr != nil {
+						t.Fatalf("completed probe returned error: %v", probeErr)
+					}
 					if !report.Supports(isolation.NativeTrusted) || report.Supports(isolation.Sandbox) || len(problems) != 0 {
 						t.Fatalf("native result unavailable or manufactured sandbox: report=%+v problems=%+v", report, problems)
 					}
@@ -155,6 +165,9 @@ func TestIsolationProbeCancellation(t *testing.T) {
 						t.Fatalf("completed native result was not refreshed: %+v at %v", scheduler.lastIsolation, scheduler.lastIsolationAt)
 					}
 					return
+				}
+				if probeErr == nil {
+					t.Fatal("incomplete probe returned nil error")
 				}
 				if report.Supports(isolation.NativeTrusted) != (cached && test.completedPeer != "backend_missing") {
 					t.Fatalf("probe changed readiness contrary to completed checks: %+v", report)
@@ -201,7 +214,7 @@ func TestIsolationProbeCancellation(t *testing.T) {
 				if test.completedPeer != "" {
 					followup = true
 					now = now.Add(time.Minute)
-					report, _ := scheduler.probeIsolation(t.Context())
+					report, _, _ := scheduler.probeIsolation(t.Context())
 					if !reflect.DeepEqual(report, wantReport) {
 						t.Fatalf("later incomplete checks restored revoked capabilities: %+v, want %+v", report, wantReport)
 					}
@@ -218,34 +231,105 @@ func TestIsolationProbeCancellation(t *testing.T) {
 
 func TestIsolationProbeRecoversAfterTimeouts(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "private", "identity.json")
+		file, err := runnerauth.Initialize(path, "https://hub.test")
+		if err != nil {
+			t.Fatal(err)
+		}
+		file.Identity.OrganizationID = "org_test"
+		file.Identity.ProjectIDs = []tracker.ProjectID{"prj_test"}
+		file.Identity.ExpiresAt = time.Now().Add(24 * time.Hour)
+		if err := runnerauth.Save(path, file); err != nil {
+			t.Fatal(err)
+		}
+
+		type heartbeatBody struct {
+			BackendIsolation isolation.Report     `json:"backend_isolation"`
+			Problems         []runnerauth.Problem `json:"problems"`
+		}
+		var published []heartbeatBody
+		transport := executionRoundTrip(func(r *http.Request) (*http.Response, error) {
+			w := httptest.NewRecorder()
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case strings.HasSuffix(r.URL.Path, "/capabilities"):
+				_ = json.NewEncoder(w).Encode(nativeCapabilities{Version: "test", ProtocolMajors: []int{2}, EventSchemas: []int{1}, Features: []string{"native_issues", "scoped_collaboration", "repository_policy"}})
+			case strings.HasSuffix(r.URL.Path, "/projects/prj_test"):
+				_ = json.NewEncoder(w).Encode(tracker.NativeProject{ID: "prj_test", Profile: "native"})
+			case strings.HasSuffix(r.URL.Path, "/heartbeat"):
+				var body heartbeatBody
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+					t.Errorf("decode heartbeat body: %v", err)
+				}
+				published = append(published, body)
+				_ = json.NewEncoder(w).Encode(runnerauth.RoutingSnapshot{RunnerID: file.Identity.RunnerID, Revision: 1, Routing: runnerauth.Routing{DisplayName: "Runner", State: "active", CapacityLimit: 1, IsolationTier: isolation.NativeTrusted}.Normalized()})
+			case strings.HasSuffix(r.URL.Path, "/claims"):
+				_ = json.NewEncoder(w).Encode(tracker.Page[tracker.NativeLease]{})
+			default:
+				t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+			}
+			return w.Result(), nil
+		})
+		client, err := newTestClient(t, Config{Now: time.Now, URL: file.HubURL, IdentityFile: path, HTTPClient: &http.Client{Transport: transport}})
+		if err != nil {
+			t.Fatal(err)
+		}
 		calls := 0
-		scheduler := &Scheduler{now: time.Now, leaseTTL: time.Minute, isolationReport: func(ctx context.Context) (isolation.Report, []runnerauth.Problem) {
-			calls++
-			if calls <= 3 {
-				<-ctx.Done()
-				return isolation.Report{"example-project/codex": {}}, nil
-			}
-			timer := time.NewTimer(20 * time.Second)
-			defer timer.Stop()
-			select {
-			case <-ctx.Done():
-				return isolation.Report{"example-project/codex": {}}, nil
-			case <-timer.C:
-				return isolation.Report{"example-project/codex": {isolation.NativeTrusted}}, nil
-			}
-		}}
+		scheduler, err := newTestScheduler(client, SchedulerConfig{
+			OrganizationID:    "org_test",
+			NativeProjects:    map[string]tracker.ProjectID{"native": "prj_test"},
+			Machine:           Machine{ID: file.Identity.MachineID, Hostname: "host", Capacity: 1, Version: "test"},
+			HeartbeatInterval: 30 * time.Second,
+			LeaseTTL:          time.Minute,
+			Now:               time.Now,
+			IsolationReport: func(ctx context.Context) (isolation.Report, []runnerauth.Problem) {
+				calls++
+				if calls <= 3 {
+					<-ctx.Done()
+					return isolation.Report{"example-project/codex": {}}, nil
+				}
+				timer := time.NewTimer(20 * time.Second)
+				defer timer.Stop()
+				select {
+				case <-ctx.Done():
+					return isolation.Report{"example-project/codex": {}}, nil
+				case <-timer.C:
+					return isolation.Report{"example-project/codex": {isolation.NativeTrusted}}, nil
+				}
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
 		for attempt := 1; attempt <= 4; attempt++ {
-			report, problems := scheduler.probeIsolation(t.Context())
+			before := len(published)
+			hbErr := scheduler.Heartbeat(t.Context())
+			if len(published) <= before {
+				t.Fatalf("attempt %d: expected heartbeat publication, got %d total", attempt, len(published))
+			}
+			latest := published[len(published)-1]
 			if attempt < 4 {
-				if report.Supports(isolation.NativeTrusted) || len(problems) == 0 {
-					t.Fatalf("incomplete probe advertised readiness: %+v %+v", report, problems)
+				if !errors.Is(hbErr, orchestrator.ErrSchedulingUnavailable) || !errors.Is(hbErr, context.DeadlineExceeded) {
+					t.Fatalf("attempt %d: Heartbeat() error = %v, want ErrSchedulingUnavailable + DeadlineExceeded", attempt, hbErr)
+				}
+				if !scheduler.nativeHeartbeats["prj_test"].IsZero() {
+					t.Fatalf("attempt %d: failed probe recorded heartbeat success at %v", attempt, scheduler.nativeHeartbeats["prj_test"])
+				}
+				if latest.BackendIsolation.Supports(isolation.NativeTrusted) || len(latest.Problems) == 0 {
+					t.Fatalf("attempt %d: incomplete probe advertised readiness: %+v", attempt, latest)
 				}
 				continue
 			}
-			if !report.Supports(isolation.NativeTrusted) || len(problems) != 0 {
-				t.Fatalf("slow probe did not restore readiness: %+v %+v", report, problems)
+			if hbErr != nil {
+				t.Fatalf("attempt %d: recovered Heartbeat() error = %v", attempt, hbErr)
 			}
-			if problems := api.IsolationProblems(report, isolation.NativeTrusted, nil); len(problems) != 0 {
+			if scheduler.nativeHeartbeats["prj_test"].IsZero() {
+				t.Fatalf("attempt %d: recovered heartbeat did not record success", attempt)
+			}
+			if !latest.BackendIsolation.Supports(isolation.NativeTrusted) || len(latest.Problems) != 0 {
+				t.Fatalf("slow probe did not restore readiness: %+v", latest)
+			}
+			if problems := api.IsolationProblems(latest.BackendIsolation, isolation.NativeTrusted, nil); len(problems) != 0 {
 				t.Fatalf("recovered runner still refuses its tier: %+v", problems)
 			}
 		}
@@ -269,9 +353,9 @@ func TestIsolationProbeSlowHostDerivesFromCallerOrLeaseContext(t *testing.T) {
 					}
 				},
 			}
-			report, problems := scheduler.probeIsolation(t.Context())
-			if !report.Supports(isolation.NativeTrusted) || len(problems) != 0 {
-				t.Fatalf("slow probe under lease TTL failed: report=%+v problems=%+v", report, problems)
+			report, problems, err := scheduler.probeIsolation(t.Context())
+			if err != nil || !report.Supports(isolation.NativeTrusted) || len(problems) != 0 {
+				t.Fatalf("slow probe under lease TTL failed: report=%+v problems=%+v err=%v", report, problems, err)
 			}
 		})
 	})
@@ -293,9 +377,9 @@ func TestIsolationProbeSlowHostDerivesFromCallerOrLeaseContext(t *testing.T) {
 			}
 			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 			defer cancel()
-			report, problems := scheduler.probeIsolation(ctx)
-			if !report.Supports(isolation.NativeTrusted) || len(problems) != 0 {
-				t.Fatalf("slow probe under caller deadline failed: report=%+v problems=%+v", report, problems)
+			report, problems, err := scheduler.probeIsolation(ctx)
+			if err != nil || !report.Supports(isolation.NativeTrusted) || len(problems) != 0 {
+				t.Fatalf("slow probe under caller deadline failed: report=%+v problems=%+v err=%v", report, problems, err)
 			}
 		})
 	})

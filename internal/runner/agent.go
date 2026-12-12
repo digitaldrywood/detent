@@ -1152,6 +1152,19 @@ func (r *Runner) runAgentTurn(
 			r.logger.Warn("turn observation deferred", "issue_id", runRequest.Issue.ID, "error", err)
 		})
 	}
+	turnCtx, cancelTurn := context.WithCancelCause(turnCtx)
+	defer cancelTurn(nil)
+	toolHandler := runRequest.AgentToolHandler
+	if toolHandler != nil {
+		baseHandler := toolHandler
+		toolHandler = func(toolCtx context.Context, call AgentToolCall) (AgentToolResult, error) {
+			res, err := baseHandler(toolCtx, call)
+			if isClassifiedStartupFailure(err) {
+				cancelTurn(err)
+			}
+			return res, err
+		}
+	}
 	var liveDiff atomic.Pointer[liveDiffSnapshot]
 	if observe != nil && runRequest.OnUsageUpdate != nil {
 		var diffProgress agentRunProgress
@@ -1186,7 +1199,7 @@ func (r *Runner) runAgentTurn(
 			return nil
 		}
 	}
-	turnResult, cleanupScratch, turnErr := runAgentBackendTurnWithToolsUsingLimitPreservingScratch(turnCtx, backend, turnRequest, runRequest.AgentTools, runRequest.AgentToolHandler, wrapConversationUpdates(conversation, func(updateCtx context.Context, update AgentUpdate) error {
+	turnResult, cleanupScratch, turnErr := runAgentBackendTurnWithToolsUsingLimitPreservingScratch(turnCtx, backend, turnRequest, runRequest.AgentTools, toolHandler, wrapConversationUpdates(conversation, func(updateCtx context.Context, update AgentUpdate) error {
 		eventAt := r.now()
 		r.providerUsage.ObserveUpdate(initialIdentity.BackendID, update)
 		head, headObservedAt := progress.diffStats.HeadSHA, progress.diffStatsHeadObservedAt
@@ -1272,6 +1285,15 @@ func (r *Runner) runAgentTurn(
 		}
 		return nil
 	}), r.turnLimit)
+	if cause := context.Cause(turnCtx); isClassifiedStartupFailure(cause) {
+		if turnErr == nil || !isClassifiedStartupFailure(turnErr) {
+			if errors.Is(turnErr, context.Canceled) {
+				turnErr = cause
+			} else {
+				turnErr = errors.Join(cause, turnErr)
+			}
+		}
+	}
 	if finishObservations != nil {
 		turnErr = errors.Join(turnErr, finishObservations())
 	}

@@ -102,6 +102,9 @@ func (r *Runner) handleRequestReview(ctx context.Context, req *RunRequest, call 
 	baseModel := agentselect.EffectiveModel("", selection.Model, agentselect.DefaultModelForSelection(runtime.router, RoleReview, selection))
 	agentSel := agentselect.Resolve(ctx, agentselect.ResolveRequest[AgentProcessRequest]{SelectionRequest: agentselect.SelectionRequest{Issue: req.Issue}, Process: processReq, BaseModel: baseModel, Role: RoleReview, Config: workflow.Config, BackendConfig: backendCfg, Backend: backend})
 	if agentSel.Err != nil {
+		if isClassifiedStartupFailure(agentSel.Err) {
+			return AgentToolResult{}, agentSel.Err
+		}
 		return AgentToolResult{Content: fmt.Sprintf("resolve review model: %v", agentSel.Err), Success: false}, nil
 	}
 	model := agentselect.EffectiveModel("", agentSel.Model, baseModel)
@@ -150,6 +153,9 @@ func (r *Runner) handleRequestReview(ctx context.Context, req *RunRequest, call 
 		MaxDuration:     reviewTimeout,
 	}, req.Execution, backendCfg.Kind, requestReviewMaxDiffBytes, nil)
 	if err != nil {
+		if isClassifiedStartupFailure(err) {
+			return AgentToolResult{}, err
+		}
 		return AgentToolResult{Content: fmt.Sprintf("review turn failed (%s/%s): %v", backendCfg.Kind, model, err), Success: false}, nil
 	}
 	encoded, err := json.Marshal(requestReviewResponse{

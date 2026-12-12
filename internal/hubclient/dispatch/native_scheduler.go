@@ -191,10 +191,15 @@ func (s *Scheduler) heartbeatNativeMachine(ctx context.Context, source *NativeCo
 	if s.problems != nil {
 		problems = s.problems()
 	}
+	var reportErr error
 	if s.isolationReport != nil {
 		var isolationProblems []runnerauth.Problem
-		report, isolationProblems = s.probeIsolation(ctx)
+		var isolationErr error
+		report, isolationProblems, isolationErr = s.probeIsolation(ctx)
 		problems = append(problems, isolationProblems...)
+		if isolationErr != nil {
+			reportErr = errors.Join(orchestrator.ErrSchedulingUnavailable, isolationErr)
+		}
 	}
 	if last.IsZero() {
 		var required []string
@@ -206,7 +211,6 @@ func (s *Scheduler) heartbeatNativeMachine(ctx context.Context, source *NativeCo
 		}
 	}
 	var reports []providercapacity.Report
-	var reportErr error
 	if s.providerReports != nil {
 		var err error
 		reports, err = s.providerReports()
@@ -214,7 +218,7 @@ func (s *Scheduler) heartbeatNativeMachine(ctx context.Context, source *NativeCo
 		if errors.As(err, &partial) && len(reports) > 0 {
 			if validateErr := providercapacity.Validate(reports); validateErr != nil {
 				reports = nil
-				reportErr = errors.Join(orchestrator.ErrSchedulingUnavailable, validateErr)
+				reportErr = errors.Join(reportErr, orchestrator.ErrSchedulingUnavailable, validateErr)
 				problems = append(problems, providerCapacityProblem("provider_capacity", validateErr.Error(), s.now().UTC()))
 			} else {
 				for _, failure := range partial.Failures {
@@ -231,7 +235,7 @@ func (s *Scheduler) heartbeatNativeMachine(ctx context.Context, source *NativeCo
 			}
 			if err != nil {
 				reports = nil
-				reportErr = errors.Join(orchestrator.ErrSchedulingUnavailable, err)
+				reportErr = errors.Join(reportErr, orchestrator.ErrSchedulingUnavailable, err)
 				problems = append(problems, providerCapacityProblem("provider_capacity", err.Error(), s.now().UTC()))
 			}
 		}
@@ -400,7 +404,7 @@ func providerCapacityProblem(subject, output string, reportedAt time.Time) runne
 	return runnerauth.SanitizeProblem(problem)
 }
 
-func (s *Scheduler) probeIsolation(ctx context.Context) (isolation.Report, []runnerauth.Problem) {
+func (s *Scheduler) probeIsolation(ctx context.Context) (isolation.Report, []runnerauth.Problem, error) {
 	probeCtx := ctx
 	if _, hasDeadline := ctx.Deadline(); !hasDeadline && s.leaseTTL > 0 {
 		var cancel context.CancelFunc
@@ -447,11 +451,17 @@ func (s *Scheduler) probeIsolation(ctx context.Context) (isolation.Report, []run
 			problem.Message += " No completed runner isolation probe is cached; reported capabilities contain only completed backend checks."
 		}
 		problems = append(problems, problem)
-	} else {
-		s.lastIsolation = report
-		s.lastIsolationAt = s.now().UTC()
+		if probeErr != nil {
+			return report, problems, fmt.Errorf("runner isolation probe: %w", probeErr)
+		}
+		if problem.ErrorOutput != "" {
+			return report, problems, fmt.Errorf("runner isolation probe incomplete: %s", problem.ErrorOutput)
+		}
+		return report, problems, errors.New("runner isolation probe incomplete")
 	}
-	return report, problems
+	s.lastIsolation = report
+	s.lastIsolationAt = s.now().UTC()
+	return report, problems, nil
 }
 
 func reuseIncompleteIsolation(current, cached isolation.Report, problems []runnerauth.Problem, interrupted bool) isolation.Report {
