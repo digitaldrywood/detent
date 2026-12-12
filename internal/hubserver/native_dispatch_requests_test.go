@@ -388,7 +388,7 @@ func TestClaimCandidatesRequireUnansweredWorkItem(t *testing.T) {
 		{name: "legacy in progress retained source remains eligible", finalMessage: strings.Replace(completeReport, "status: complete", "status: in_progress", 1), legacy: true, retainedSource: true, wantCandidate: true},
 		{name: "legacy complete with missing head remains eligible", finalMessage: completeReport, legacy: true, retainedSource: true, checkpointEdit: func(c *tracker.NativeCheckpoint) { c.HeadSHA = "" }, wantCandidate: true},
 		{name: "legacy complete with missing digest remains eligible", finalMessage: completeReport, legacy: true, retainedSource: true, checkpointEdit: func(c *tracker.NativeCheckpoint) { c.WorkspaceDigest = "" }, wantCandidate: true},
-		{name: "legacy complete with unavailable source remains eligible", finalMessage: completeReport, legacy: true, retainedSource: true, checkpointEdit: func(c *tracker.NativeCheckpoint) { c.Availability = "missing" }, wantCandidate: true, claimUnavailable: true},
+		{name: "legacy complete with unavailable source remains eligible", finalMessage: completeReport, legacy: true, retainedSource: true, checkpointEdit: func(c *tracker.NativeCheckpoint) { c.Availability = "missing" }, wantCandidate: true},
 		{name: "legacy complete requiring manual recovery remains eligible", finalMessage: completeReport, legacy: true, retainedSource: true, checkpointEdit: func(c *tracker.NativeCheckpoint) { c.Resume = "manual_recovery" }, wantCandidate: true},
 		{name: "pending publication is reconciled by any runner", finalMessage: completeReport, legacy: true, retainedSource: true, wantCandidate: true, checkpointEdit: func(c *tracker.NativeCheckpoint) {
 			c.ExternalEffect, c.EffectState, c.EffectID = "git_push", "pending", hubapi.NewID("effect")
