@@ -1730,6 +1730,12 @@ func TestOwnershipAttentionEscalatesOnce(t *testing.T) {
 	if escalations != 2 {
 		t.Fatalf("ownership escalations across two incidents = %d, want 2; events = %#v", escalations, state.RecentEvents)
 	}
+	delete(state.Blocked, issue.ID)
+	issue.Assignees = []string{"operator"}
+	plan = newDispatchPlanner(cfg).plan(&state, []connector.Issue{issue}, secondIncidentStart.Add(time.Hour), dispatchPlanHooks{})
+	if len(plan.Dispatches) != 1 {
+		t.Fatal("a stale escalation suppressed reassigned work")
+	}
 }
 
 func TestAuthorizationFilterHintUsesTopLevelSelectorFields(t *testing.T) {
