@@ -3584,6 +3584,11 @@ func TestEnrolledRunnerServiceLogRetention(t *testing.T) {
 				t.Fatalf("expected new owned active file at %s after preserving unmarked replacement: err=%v", stoppedErrPath, err)
 			}
 			assertServiceLogText(t, stoppedErrPath, "")
+			if _, err := stoppedStderrUnmarked.WriteString("-still-open"); err != nil {
+				t.Fatal(err)
+			}
+			assertServiceLogText(t, preservedUnmarkedPath, unmarkedForeignBody+"-still-open")
+			assertServiceLogText(t, stoppedErrPath, "")
 			if _, err := os.Lstat(stoppedActiveMarkerPath); err != nil {
 				t.Fatalf("expected active marker for newly created stream after preserving unmarked replacement: %v", err)
 			}
@@ -3626,7 +3631,7 @@ func TestEnrolledRunnerServiceLogRetention(t *testing.T) {
 			if err != nil || !os.SameFile(unmarkedForeignInfo, preservedAfterRestartInfo) {
 				t.Fatalf("preserved unmarked replacement inode changed after restart rotation: err=%v", err)
 			}
-			assertServiceLogText(t, preservedUnmarkedPath, unmarkedForeignBody)
+			assertServiceLogText(t, preservedUnmarkedPath, unmarkedForeignBody+"-still-open")
 			sCancel3()
 			if err := <-sDone3; !errors.Is(err, context.Canceled) {
 				t.Fatalf("stopped run 3 exit = %v, want context.Canceled", err)
