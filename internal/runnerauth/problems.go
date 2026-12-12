@@ -147,6 +147,7 @@ func sameProblem(a, b Problem) bool {
 
 const (
 	problemSecretKeyName           = `(?:[a-z0-9_]*(?:token|secret|password|passphrase|passwd|private[_-]?key|api[_-]?key|credential)[a-z0-9_]*|[a-z0-9_]*_auth|(?:proxy[_-])?authorization|(?:set[_-])?cookie)`
+	problemAuthScalarKeyName       = `\bauth\b`
 	problemSecretHeaderField       = `(?:name|key|header)`
 	problemSecretHeaderName        = `(?:(?:proxy[_-])?authorization|(?:set[_-])?cookie|[a-z0-9_-]*(?:token|secret|password|passphrase|passwd|private[_-]?key|api[_-]?key|credential)[a-z0-9_-]*)`
 	problemSecretHeaderValue       = `(?:"` + problemSecretHeaderName + `"|'` + problemSecretHeaderName + `'|` + problemSecretHeaderName + `\b)`
@@ -181,6 +182,11 @@ var problemSecrets = []*regexp.Regexp{
 	regexp.MustCompile(`(?i)"` + problemSecretKeyName + `=(?:(?:\\[\s\S]|[^"\\])*"|(?:\\[^\r\n]|[^"\\\r\n])*)` + problemSecretShellTail),
 	regexp.MustCompile(`(?i)["']?` + problemSecretKeyName + `["']?\s*=\s*` + problemSecretShellValue),
 	regexp.MustCompile(`(?i)["']?` + problemSecretKeyName + `["']?` + problemSecretColonSep + problemSecretStructuredValue),
+	regexp.MustCompile(`(?i)["']?` + problemAuthScalarKeyName + `["']?` + problemSecretColonSep + `(?:` + problemSecretStructuredArray + `|` + problemSecretDoubleQuoted + `|` + problemSecretSingleQuoted + `)`),
+	regexp.MustCompile(`(?i)["']?` + problemAuthScalarKeyName + `["']?[ \t]*:[ \t]*[^\s"'#{\[\r\n,}\]][^\r\n,}\]]*`),
+	regexp.MustCompile(`(?i)'` + problemAuthScalarKeyName + `=(?:[^']*'|[^'\r\n]*)` + problemSecretShellTail),
+	regexp.MustCompile(`(?i)"` + problemAuthScalarKeyName + `=(?:(?:\\[\s\S]|[^"\\])*"|(?:\\[^\r\n]|[^"\\\r\n])*)` + problemSecretShellTail),
+	regexp.MustCompile(`(?i)["']?` + problemAuthScalarKeyName + `["']?\s*=\s*` + problemSecretShellValue),
 	regexp.MustCompile(`(?i)--` + problemSecretFlagName + `\s+` + problemSecretShellValue),
 	regexp.MustCompile(`(?i)'(?:--(?:proxy-)?user=|-[uU][ \t]*)[^'\r\n:]*:(?:[^']*'|[^'\r\n]*)` + problemSecretShellTail),
 	regexp.MustCompile(`(?i)"(?:--(?:proxy-)?user=|-[uU][ \t]*)(?:\\[^\r\n]|[^"\\\r\n:])*:(?:(?:\\[\s\S]|[^"\\])*"|(?:\\[^\r\n]|[^"\\\r\n])*)` + problemSecretShellTail),
@@ -200,7 +206,7 @@ var problemSecrets = []*regexp.Regexp{
 }
 
 var problemOpaqueSecret = regexp.MustCompile(`[a-zA-Z0-9_./+=-]{32,}`)
-var problemYAMLSecretBlockStart = regexp.MustCompile(`(?i)^([ \t]*)(?:-[ \t]+)?["']?` + problemSecretKeyName + `["']?[ \t]*:(?:[ \t]*(?:#[^\r\n]*)?|[ \t]*[^\s"'{\[\\][^\r\n]*)\r?$`)
+var problemYAMLSecretBlockStart = regexp.MustCompile(`(?i)^([ \t]*)(?:-[ \t]+)?(?:["']?` + problemSecretKeyName + `["']?[ \t]*:(?:[ \t]*(?:#[^\r\n]*)?|[ \t]*[^\s"'{\[\\][^\r\n]*)|["']?` + problemAuthScalarKeyName + `["']?[ \t]*:[ \t]*[^\s"'#{\[\\][^\r\n]*)\r?$`)
 var problemStructuredSecretObjectStart = regexp.MustCompile(`(?i)["']?` + problemSecretKeyName + `["']?` + problemSecretColonSep + `\{`)
 
 func SanitizeProblem(p Problem) Problem {

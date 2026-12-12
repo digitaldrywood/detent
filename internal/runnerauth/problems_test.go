@@ -273,6 +273,18 @@ func TestProblemDetails(t *testing.T) {
 			forbidden: []string{"example", "second", "phrase"},
 			required:  "MODULE_NOT_FOUND",
 		},
+		{
+			name:      "Docker config auths credential",
+			input:     `{"auths":{"registry.example.com":{"auth":"dXNlcjpwdw=="}}}` + "\nError: MODULE_NOT_FOUND",
+			forbidden: []string{"dXNlcjpwdw=="},
+			required:  "MODULE_NOT_FOUND",
+		},
+		{
+			name:      "YAML auth scalar credential preserves sibling mapping",
+			input:     "auths:\n  registry.example.com:\n    auth: dXNlcjpwdw==\nauth:\n  user: yml-user-kept\nError: MODULE_NOT_FOUND",
+			forbidden: []string{"dXNlcjpwdw=="},
+			required:  "yml-user-kept",
+		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			p := SanitizeProblem(Problem{ErrorOutput: test.input, Check: test.input})

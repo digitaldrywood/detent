@@ -33,6 +33,7 @@ const (
 	runnerSetupMaxSymlinkHops    = 40
 	runnerSetupMaxSubmoduleDepth = 8
 	runnerSetupSecretKeyName     = `(?:[a-z0-9_]*(?:token|secret|password|passphrase|passwd|private[_-]?key|api[_-]?key|credential)[a-z0-9_]*|[a-z0-9_]*_auth|(?:proxy[_-])?authorization|(?:set[_-])?cookie)`
+	runnerSetupAuthScalarKeyName = `\bauth\b`
 	runnerSetupSecretHeaderName  = `(?:(?:proxy[_-])?authorization|(?:set[_-])?cookie|[a-z0-9_-]*(?:token|secret|password|passphrase|passwd|private[_-]?key|api[_-]?key|credential)[a-z0-9_-]*)`
 )
 
@@ -48,9 +49,10 @@ var (
 	runnerSetupURLCredentials          = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)[^\s/?#"]+@`)
 	runnerSetupPEMBegin                = regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY[A-Z0-9 ]*-----`)
 	runnerSetupPEMEnd                  = regexp.MustCompile(`-----END [A-Z0-9 ]*PRIVATE KEY[A-Z0-9 ]*-----`)
-	runnerSetupQuotedSecretStart       = regexp.MustCompile(`(?i)(?:'` + runnerSetupSecretKeyName + `=|"` + runnerSetupSecretKeyName + `=|["']?` + runnerSetupSecretKeyName + `["']?\s*[:=]\s*['"]|["']?` + runnerSetupSecretKeyName + `["']?\s*:\s*\[|--(?:[a-z_-]*(?:token|secret|password|passphrase|passwd|private[_-]?key|api[_-]?key|credential)[a-z_-]*|[a-z_-]*_auth)\s+['"]|\B--(?:proxy-)?user(?:=|[ \t]+)['"]|\B-[uU][ \t]*(?:'[^'\r\n:]*:|"[^"\r\n:]*:)|\B--cookie(?:=|[ \t]+)['"]|(?-i:\B-b[ \t]*(?:'[^'\r\n=]*=|"[^"\r\n=]*=))|\b(?:machine[ \t]+\S+|default)(?:[ \t]+(?:login|account)[ \t]+\S+)*[ \t]+password[ \t]+['"]|(?m:^[ \t]*(?:(?:login|account)[ \t]+\S+[ \t]+)*password[ \t]+['"]))`)
+	runnerSetupQuotedSecretStart       = regexp.MustCompile(`(?i)(?:'(?:` + runnerSetupSecretKeyName + `|` + runnerSetupAuthScalarKeyName + `)=|"(?:` + runnerSetupSecretKeyName + `|` + runnerSetupAuthScalarKeyName + `)=|["']?(?:` + runnerSetupSecretKeyName + `|` + runnerSetupAuthScalarKeyName + `)["']?\s*[:=]\s*['"]|["']?(?:` + runnerSetupSecretKeyName + `|` + runnerSetupAuthScalarKeyName + `)["']?\s*:\s*\[|--(?:[a-z_-]*(?:token|secret|password|passphrase|passwd|private[_-]?key|api[_-]?key|credential)[a-z_-]*|[a-z_-]*_auth)\s+['"]|\B--(?:proxy-)?user(?:=|[ \t]+)['"]|\B-[uU][ \t]*(?:'[^'\r\n:]*:|"[^"\r\n:]*:)|\B--cookie(?:=|[ \t]+)['"]|(?-i:\B-b[ \t]*(?:'[^'\r\n=]*=|"[^"\r\n=]*=))|\b(?:machine[ \t]+\S+|default)(?:[ \t]+(?:login|account)[ \t]+\S+)*[ \t]+password[ \t]+['"]|(?m:^[ \t]*(?:(?:login|account)[ \t]+\S+[ \t]+)*password[ \t]+['"]))`)
 	runnerSetupStructuredSecretPending = regexp.MustCompile(`(?i)["']?` + runnerSetupSecretKeyName + `["']?[ \t]*:`)
-	runnerSetupYAMLSecretBlockStart    = regexp.MustCompile(`(?i)^([ \t]*)(?:-[ \t]+)?["']?` + runnerSetupSecretKeyName + `["']?[ \t]*:[ \t]*[|>](?:[+-][1-9]?|[1-9][+-]?)?[ \t]*(?:#[^\r\n]*)?\r?\n`)
+	runnerSetupAuthPlainSecret         = regexp.MustCompile(`(?i)["']?` + runnerSetupAuthScalarKeyName + `["']?[ \t]*:[ \t]*[^\s"'#{\[\r\n]`)
+	runnerSetupYAMLSecretBlockStart    = regexp.MustCompile(`(?i)^([ \t]*)(?:-[ \t]+)?["']?(?:` + runnerSetupSecretKeyName + `|` + runnerSetupAuthScalarKeyName + `)["']?[ \t]*:[ \t]*[|>](?:[+-][1-9]?|[1-9][+-]?)?[ \t]*(?:#[^\r\n]*)?\r?\n`)
 	runnerSetupYAMLBlockIndicator      = regexp.MustCompile(`^[|>](?:[+-][1-9]?|[1-9][+-]?)?[ \t]*(?:#[^\r\n]*)?\r?\n`)
 	runnerSetupHeaderNameStart         = regexp.MustCompile(`(?i)["']?(?:name|key|header)["']?\s*[:=]\s*(?:"` + runnerSetupSecretHeaderName + `"|'` + runnerSetupSecretHeaderName + `'|` + runnerSetupSecretHeaderName + `\b)`)
 	runnerSetupTupleHeaderNameStart    = regexp.MustCompile(`(?i)^(?:"` + runnerSetupSecretHeaderName + `"|'` + runnerSetupSecretHeaderName + `')`)
@@ -372,15 +374,17 @@ func (b *runnerSetupOutput) consumeSecrets(buf []byte) []byte {
 		quotedLoc := runnerSetupQuotedSecretStart.FindIndex(buf)
 		headerNameLoc := runnerSetupHeaderNameStart.FindIndex(buf)
 		pendingLoc := runnerSetupStructuredSecretPending.FindIndex(buf)
+		authPlainLoc := runnerSetupAuthPlainSecret.FindIndex(buf)
 		tupleOpenIdx := bytes.IndexByte(buf, '[')
-		if pemLoc == nil && quotedLoc == nil && headerNameLoc == nil && pendingLoc == nil && tupleOpenIdx < 0 {
+		if pemLoc == nil && quotedLoc == nil && headerNameLoc == nil && pendingLoc == nil && authPlainLoc == nil && tupleOpenIdx < 0 {
 			return buf
 		}
 		if tupleOpenIdx >= 0 &&
 			(pemLoc == nil || tupleOpenIdx < pemLoc[0]) &&
 			(quotedLoc == nil || tupleOpenIdx < quotedLoc[0]) &&
 			(headerNameLoc == nil || tupleOpenIdx < headerNameLoc[0]) &&
-			(pendingLoc == nil || tupleOpenIdx < pendingLoc[0]) {
+			(pendingLoc == nil || tupleOpenIdx < pendingLoc[0]) &&
+			(authPlainLoc == nil || tupleOpenIdx < authPlainLoc[0]) {
 			b.appendRing(buf[:tupleOpenIdx+1])
 			b.secretTupleState = runnerSetupTupleOpen
 			buf = buf[tupleOpenIdx+1:]
@@ -389,7 +393,8 @@ func (b *runnerSetupOutput) consumeSecrets(buf []byte) []byte {
 		if headerNameLoc != nil &&
 			(pemLoc == nil || headerNameLoc[0] < pemLoc[0]) &&
 			(quotedLoc == nil || headerNameLoc[0] < quotedLoc[0]) &&
-			(pendingLoc == nil || headerNameLoc[0] < pendingLoc[0]) {
+			(pendingLoc == nil || headerNameLoc[0] < pendingLoc[0]) &&
+			(authPlainLoc == nil || headerNameLoc[0] < authPlainLoc[0]) {
 			b.appendRing(buf[:headerNameLoc[1]])
 			b.secretHeaderRecord = true
 			buf = buf[headerNameLoc[1]:]
@@ -397,13 +402,25 @@ func (b *runnerSetupOutput) consumeSecrets(buf []byte) []byte {
 		}
 		if pendingLoc != nil &&
 			(pemLoc == nil || pendingLoc[0] < pemLoc[0]) &&
-			(quotedLoc == nil || pendingLoc[0] < quotedLoc[0]) {
+			(quotedLoc == nil || pendingLoc[0] < quotedLoc[0]) &&
+			(authPlainLoc == nil || pendingLoc[0] <= authPlainLoc[0]) {
 			b.appendRing(buf[:pendingLoc[0]])
 			b.secretPlainFlow = b.lineFlowDepth > 0
 			b.secretBlockIndent = b.lineIndent
 			b.appendRing([]byte("[redacted]"))
 			b.secretValuePending = true
 			buf = buf[pendingLoc[1]:]
+			continue
+		}
+		if authPlainLoc != nil &&
+			(pemLoc == nil || authPlainLoc[0] < pemLoc[0]) &&
+			(quotedLoc == nil || authPlainLoc[0] < quotedLoc[0]) {
+			b.appendRing(buf[:authPlainLoc[0]])
+			b.secretPlainFlow = b.lineFlowDepth > 0
+			b.secretBlockIndent = b.lineIndent
+			b.appendRing([]byte("[redacted]"))
+			b.secretPlainScalar = true
+			buf = buf[authPlainLoc[1]:]
 			continue
 		}
 		if pemLoc != nil && (quotedLoc == nil || pemLoc[0] <= quotedLoc[0]) {
@@ -1582,17 +1599,20 @@ func runnerSetupLocalSourceDir(ctx context.Context, cfg globalconfig.Project, wo
 		return expanded, nil
 	}
 	workdir := strings.TrimSpace(cfg.Workdir)
-	if workdir != "" && runnerSetupPathExists(filepath.Join(workdir, ".git")) {
-		return workdir, nil
-	}
+	var workflowDir string
 	if workflowPath, err := plainWorkflowPath(cfg.Workflow); err == nil {
-		workflowDir := filepath.Dir(workflowPath)
+		workflowDir = filepath.Dir(workflowPath)
 		if runnerSetupPathExists(filepath.Join(workflowDir, ".git")) {
 			return workflowDir, nil
 		}
 		if toplevel, err := runnerSetupGitToplevel(ctx, workflowDir); err == nil && toplevel != "" {
 			return toplevel, nil
 		}
+	}
+	if workdir != "" && runnerSetupPathExists(filepath.Join(workdir, ".git")) {
+		return workdir, nil
+	}
+	if workflowDir != "" {
 		if runnerSetupPathExists(filepath.Join(workflowDir, script)) {
 			return workflowDir, nil
 		}

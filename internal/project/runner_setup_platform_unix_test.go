@@ -256,6 +256,7 @@ func TestRunnerSetupSelectedCheckoutAndReuse(t *testing.T) {
 		{name: "legacy non-checkout workdir with source_root", mode: "legacy_source_root"},
 		{name: "legacy non-checkout workdir via workflow path", mode: "legacy_workflow_path"},
 		{name: "legacy non-checkout workdir via nested workflow path", mode: "legacy_nested_workflow_path"},
+		{name: "legacy dirty checkout workdir via workflow path", mode: "legacy_workflow_path_dirty_workdir"},
 		{name: "symlinked hook to non-executable sibling in workflow ref", mode: "symlink_hook_ref"},
 	}
 
@@ -285,6 +286,7 @@ func TestRunnerSetupSelectedCheckoutAndReuse(t *testing.T) {
 			var dirtyFile string
 			var dirtyContent string
 			var expectedHead string
+			expectedHeadRepo := repo
 
 			switch tc.mode {
 			case "workdir_workspaces_ref":
@@ -443,6 +445,30 @@ func TestRunnerSetupSelectedCheckoutAndReuse(t *testing.T) {
 					ID:       "project-legacy-nested-workflow-path",
 					Workdir:  workspacesDir,
 					Workflow: filepath.Join(repo, "config", "WORKFLOW.md"),
+				}
+
+			case "legacy_workflow_path_dirty_workdir":
+				dirtyWorkdir := initWorkflowSourceRepo(t)
+				writeFile(dirtyWorkdir, "package.json", `{"name":"example","version":"0.0.1"}`)
+				writeFile(dirtyWorkdir, "tools/scripts/runner-setup.ts", "#!/bin/sh\necho 'STALE_WORKDIR_HELPER' >&2\nexit 41\n")
+				writeFile(dirtyWorkdir, "tools/scripts/runner-setup.sh", "#!/bin/sh\necho 'STALE_WORKDIR_HOOK' >&2\nexit 42\n")
+				runWorkflowSourceGit(t, dirtyWorkdir, "add", "package.json", "tools/scripts/runner-setup.ts", "tools/scripts/runner-setup.sh")
+				runWorkflowSourceGit(t, dirtyWorkdir, "commit", "-m", "stale workdir checkout")
+				expectedHeadRepo = dirtyWorkdir
+				expectedHead = strings.TrimSpace(runWorkflowSourceGit(t, dirtyWorkdir, "rev-parse", "HEAD"))
+				dirtyFile = filepath.Join(dirtyWorkdir, "dirty.txt")
+				if err := os.WriteFile(dirtyFile, []byte("keep-me\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+
+				writeFile(repo, "WORKFLOW.md", "---\ntracker:\n  kind: hub_native\nhooks:\n  runner_setup: tools/scripts/runner-setup.sh\n  shell: sh\n---\nRun work.\n")
+				writeFile(repo, "package.json", `{"name":"example","version":"2.0.0"}`)
+				writeFile(repo, "tools/scripts/runner-setup.ts", helperScript)
+				writeFile(repo, "tools/scripts/runner-setup.sh", hookScript)
+				cfg = globalconfig.Project{
+					ID:       "project-legacy-workflow-dirty-workdir",
+					Workdir:  dirtyWorkdir,
+					Workflow: filepath.Join(repo, "WORKFLOW.md"),
 				}
 
 			case "symlink_hook_ref":
@@ -604,7 +630,7 @@ func TestRunnerSetupSelectedCheckoutAndReuse(t *testing.T) {
 			}
 
 			if expectedHead != "" {
-				actualHead := strings.TrimSpace(runWorkflowSourceGit(t, repo, "rev-parse", "HEAD"))
+				actualHead := strings.TrimSpace(runWorkflowSourceGit(t, expectedHeadRepo, "rev-parse", "HEAD"))
 				if actualHead != expectedHead {
 					t.Fatalf("stale checkout HEAD mutated: got %s, want %s", actualHead, expectedHead)
 				}
@@ -625,9 +651,11 @@ func TestRunnerSetupSelectedCheckoutAndReuse(t *testing.T) {
 						t.Fatalf("sparse checkout config changed: got %q, want true", sparse)
 					}
 				}
-				worktrees := runWorkflowSourceGit(t, repo, "worktree", "list", "--porcelain")
-				if count := strings.Count(worktrees, "detent-runner-setup-"); count != 1 {
-					t.Fatalf("expected exactly 1 managed setup worktree, got %d:\n%s", count, worktrees)
+				if cfg.WorkflowRef != "" {
+					worktrees := runWorkflowSourceGit(t, repo, "worktree", "list", "--porcelain")
+					if count := strings.Count(worktrees, "detent-runner-setup-"); count != 1 {
+						t.Fatalf("expected exactly 1 managed setup worktree, got %d:\n%s", count, worktrees)
+					}
 				}
 			}
 		})
@@ -1778,6 +1806,16 @@ func TestRunnerSetupRetainsBoundedRedactedDiagnostics(t *testing.T) {
 				name:      "passphrase spanning truncation boundary",
 				payload:   "passphrase: |\n" + strings.Repeat("  pad pad pad pad\n", 120) + "  example phrase\nError: MODULE_NOT_FOUND\n",
 				forbidden: []string{"example", "phrase"},
+			},
+			{
+				name:      "docker config auths credential",
+				payload:   `{"auths":{"registry.example.com":{"auth":"dXNlcjpwdw=="}}}` + "\nError: MODULE_NOT_FOUND\n",
+				forbidden: []string{"dXNlcjpwdw=="},
+			},
+			{
+				name:      "docker config auths credential spanning truncation boundary",
+				payload:   strings.Repeat("p", 200) + "\n{\"auths\":{\"registry.example.com\":{\"auth\":\"dXNlcjpwdw==\"}}}\n" + strings.Repeat("pad ", 320) + "\nError: MODULE_NOT_FOUND\n",
+				forbidden: []string{"dXNlcjpwdw=="},
 			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
