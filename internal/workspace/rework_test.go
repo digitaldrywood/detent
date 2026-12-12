@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/tracker"
+	"github.com/digitaldrywood/detent/internal/workspace/reworkdirty"
 )
 
 func TestResolveReworkTargetBasePreservesSSHTransport(t *testing.T) {
@@ -609,6 +610,1115 @@ func TestGitIndexChecksumDetectsChangeUnderSkipHash(t *testing.T) {
 	}
 	if sumA == sumB {
 		t.Fatalf("gitIndexChecksum() identical (%q) across different staged contents with index.skipHash=true", sumA)
+	}
+}
+
+func TestPrepareReworkRequireCurrentBase(t *testing.T) {
+	t.Parallel()
+	staleFenceErr := errors.New("stale fencing token")
+	interruptedErr := errors.New("interrupted rework preparation")
+	for _, tc := range []struct {
+		name                                     string
+		requireCurrentBase                       bool
+		advanceBase                              bool
+		itemCommit                               bool
+		mergeCommitOnlyFile                      bool
+		dirtyStaged                              bool
+		dirtyUnstaged                            bool
+		dirtyUnstagedTargetChmod                 bool
+		dirtySameFileStagedAndUnstaged           bool
+		dirtyStagedDeleteReplaced                bool
+		dirtyFileReplacedByDir                   bool
+		dirtyConflict                            bool
+		untrackedTargetCollision                 bool
+		untrackedTargetSymlink                   bool
+		untrackedNestedOuterSymlink              bool
+		dirtyConflictedSymlink                   bool
+		dirtyTrackedDirReplacedBySymlink         bool
+		patchIDEquivalentConflict                bool
+		resolveConflictAndVerify                 bool
+		resolveConflictKeepTarget                bool
+		skipConflictAndVerify                    bool
+		interruptAfterReset                      bool
+		interruptBeforeBranchUpdate              bool
+		interruptAfterRebase                     bool
+		advanceAfterPausedRebase                 bool
+		advanceAfterPausedUnstaged               bool
+		advanceAfterPausedUntrackedAtDeletedPath bool
+		advanceAfterUnmergedWithStagedAdd        bool
+		conflict                                 bool
+		staleFence                               bool
+		wantStatus                               MergePrepareStatus
+		wantRebased                              bool
+		wantFastForwarded                        bool
+	}{
+		{
+			name:               "checkpoint on current base stays unchanged",
+			requireCurrentBase: true,
+			itemCommit:         true,
+			wantStatus:         MergePrepareStatusClean,
+		},
+		{
+			name:               "stale base with item commit rebases onto current base",
+			requireCurrentBase: true,
+			advanceBase:        true,
+			itemCommit:         true,
+			wantStatus:         MergePrepareStatusClean,
+			wantRebased:        true,
+		},
+		{
+			name:                "stale base with merge checkpoint preserves merge-only file on current base",
+			requireCurrentBase:  true,
+			advanceBase:         true,
+			itemCommit:          true,
+			mergeCommitOnlyFile: true,
+			wantStatus:          MergePrepareStatusClean,
+			wantRebased:         true,
+		},
+		{
+			name:                        "stale base with merge checkpoint interrupted at branch update preserves retained phase verification and merge-only file",
+			requireCurrentBase:          true,
+			advanceBase:                 true,
+			itemCommit:                  true,
+			mergeCommitOnlyFile:         true,
+			interruptBeforeBranchUpdate: true,
+			wantStatus:                  MergePrepareStatusClean,
+			wantRebased:                 true,
+		},
+		{
+			name:                "stale base with conflicting merge checkpoint leaves paused rebase on current base and preserves merge-only file",
+			requireCurrentBase:  true,
+			advanceBase:         true,
+			itemCommit:          true,
+			mergeCommitOnlyFile: true,
+			conflict:            true,
+			wantStatus:          MergePrepareStatusConflict,
+		},
+		{
+			name:                     "stale base with merge checkpoint and untracked path newly tracked by target preserves local bytes",
+			requireCurrentBase:       true,
+			advanceBase:              true,
+			itemCommit:               true,
+			mergeCommitOnlyFile:      true,
+			untrackedTargetCollision: true,
+			conflict:                 true,
+			wantStatus:               MergePrepareStatusConflict,
+		},
+		{
+			name:                     "stale base with untracked regular file colliding with target symlink replaces symlink and preserves target destination",
+			requireCurrentBase:       true,
+			advanceBase:              true,
+			itemCommit:               true,
+			untrackedTargetCollision: true,
+			untrackedTargetSymlink:   true,
+			conflict:                 true,
+			wantStatus:               MergePrepareStatusConflict,
+		},
+		{
+			name:               "stale base without item commits fast-forwards to current base",
+			requireCurrentBase: true,
+			advanceBase:        true,
+			wantStatus:         MergePrepareStatusClean,
+			wantFastForwarded:  true,
+		},
+		{
+			name:               "stale base with nonconflicting uncommitted edit fast-forwards and preserves edit",
+			requireCurrentBase: true,
+			advanceBase:        true,
+			dirtyUnstaged:      true,
+			wantStatus:         MergePrepareStatusDirty,
+			wantFastForwarded:  true,
+		},
+		{
+			name:                     "stale base with unrelated staged edit and unstaged content edit preserves target executable mode",
+			requireCurrentBase:       true,
+			advanceBase:              true,
+			itemCommit:               true,
+			dirtyStaged:              true,
+			dirtyUnstaged:            true,
+			dirtyUnstagedTargetChmod: true,
+			wantStatus:               MergePrepareStatusDirty,
+			wantRebased:              true,
+		},
+		{
+			name:               "stale base with item commit and staged+unstaged edits rebases and preserves edits",
+			requireCurrentBase: true,
+			advanceBase:        true,
+			itemCommit:         true,
+			dirtyStaged:        true,
+			dirtyUnstaged:      true,
+			wantStatus:         MergePrepareStatusDirty,
+			wantRebased:        true,
+		},
+		{
+			name:                "interrupted after reset before replay recovers staged and unstaged edits under same lease",
+			requireCurrentBase:  true,
+			advanceBase:         true,
+			itemCommit:          true,
+			dirtyStaged:         true,
+			dirtyUnstaged:       true,
+			interruptAfterReset: true,
+			wantStatus:          MergePrepareStatusDirty,
+			wantRebased:         true,
+		},
+		{
+			name:                      "stale base with staged deletion and untracked replacement preserves both index deletion and working-tree bytes",
+			requireCurrentBase:        true,
+			advanceBase:               true,
+			itemCommit:                true,
+			dirtyStagedDeleteReplaced: true,
+			wantStatus:                MergePrepareStatusDirty,
+			wantRebased:               true,
+		},
+		{
+			name:                      "interrupted after rebase before replay recovers staged deletion and untracked replacement under same lease",
+			requireCurrentBase:        true,
+			advanceBase:               true,
+			itemCommit:                true,
+			dirtyStaged:               true,
+			dirtyStagedDeleteReplaced: true,
+			interruptAfterRebase:      true,
+			wantStatus:                MergePrepareStatusDirty,
+			wantRebased:               true,
+		},
+		{
+			name:                           "stale base with same-file staged and unstaged edits preserves both after rebase",
+			requireCurrentBase:             true,
+			advanceBase:                    true,
+			itemCommit:                     true,
+			dirtySameFileStagedAndUnstaged: true,
+			wantStatus:                     MergePrepareStatusDirty,
+			wantRebased:                    true,
+		},
+		{
+			name:               "stale base with conflicting uncommitted edit prepares conflict on current base",
+			requireCurrentBase: true,
+			advanceBase:        true,
+			dirtyConflict:      true,
+			conflict:           true,
+			wantStatus:         MergePrepareStatusConflict,
+		},
+		{
+			name:                           "stale base with conflicting same-file staged and unstaged edits preserves both",
+			requireCurrentBase:             true,
+			advanceBase:                    true,
+			itemCommit:                     true,
+			dirtySameFileStagedAndUnstaged: true,
+			dirtyConflict:                  true,
+			conflict:                       true,
+			wantStatus:                     MergePrepareStatusConflict,
+		},
+		{
+			name:               "stale base with item commit and conflicting uncommitted edit prepares conflict on current base",
+			requireCurrentBase: true,
+			advanceBase:        true,
+			itemCommit:         true,
+			dirtyStaged:        true,
+			dirtyConflict:      true,
+			conflict:           true,
+			wantStatus:         MergePrepareStatusConflict,
+		},
+		{
+			name:                              "unmerged index outside paused rebase preserves newly staged addition and rename across target advance",
+			requireCurrentBase:                true,
+			advanceBase:                       true,
+			itemCommit:                        true,
+			dirtyConflict:                     true,
+			advanceAfterUnmergedWithStagedAdd: true,
+			conflict:                          true,
+			wantStatus:                        MergePrepareStatusConflict,
+		},
+		{
+			name:                     "paused rebase on stale target A aborts and resumes conflict against advanced target B",
+			requireCurrentBase:       true,
+			advanceBase:              true,
+			itemCommit:               true,
+			advanceAfterPausedRebase: true,
+			conflict:                 true,
+			wantStatus:               MergePrepareStatusConflict,
+		},
+		{
+			name:                       "paused rebase on stale target A with unstaged partial resolution aborts and preserves resolution bytes against advanced target B",
+			requireCurrentBase:         true,
+			advanceBase:                true,
+			itemCommit:                 true,
+			advanceAfterPausedRebase:   true,
+			advanceAfterPausedUnstaged: true,
+			conflict:                   true,
+			wantStatus:                 MergePrepareStatusConflict,
+		},
+		{
+			name:                   "stale base with tracked file replaced by directory containing new file returns conflict and preserves new file",
+			requireCurrentBase:     true,
+			advanceBase:            true,
+			itemCommit:             true,
+			dirtyFileReplacedByDir: true,
+			conflict:               true,
+			wantStatus:             MergePrepareStatusConflict,
+		},
+		{
+			name:               "stale base with item commit, pending edits, and conflict leaves paused rebase on current base and preserves edits",
+			requireCurrentBase: true,
+			advanceBase:        true,
+			itemCommit:         true,
+			dirtyStaged:        true,
+			dirtyUnstaged:      true,
+			conflict:           true,
+			wantStatus:         MergePrepareStatusConflict,
+		},
+		{
+			name:                     "stale base with conflict leaves paused rebase on current base and reports conflict",
+			requireCurrentBase:       true,
+			advanceBase:              true,
+			itemCommit:               true,
+			conflict:                 true,
+			resolveConflictAndVerify: true,
+			wantStatus:               MergePrepareStatusConflict,
+		},
+		{
+			name:                      "stale base with conflict resolved keeping target version and clean edit passes retained phase verification",
+			requireCurrentBase:        true,
+			advanceBase:               true,
+			itemCommit:                true,
+			conflict:                  true,
+			resolveConflictKeepTarget: true,
+			wantStatus:                MergePrepareStatusConflict,
+		},
+		{
+			name:                        "untracked nested file under target outer symlink preserves local bytes and symlink destination",
+			requireCurrentBase:          true,
+			advanceBase:                 true,
+			itemCommit:                  true,
+			untrackedTargetCollision:    true,
+			untrackedNestedOuterSymlink: true,
+			conflict:                    true,
+			wantStatus:                  MergePrepareStatusConflict,
+		},
+		{
+			name:                   "stale base with dirty symlink edit on conflicted file preserves symlink target through conflict handoff",
+			requireCurrentBase:     true,
+			advanceBase:            true,
+			itemCommit:             true,
+			dirtyConflictedSymlink: true,
+			conflict:               true,
+			wantStatus:             MergePrepareStatusConflict,
+		},
+		{
+			name:                             "stale base with tracked child edits under directory replaced by target symlink during paused rebase preserves destination and edits",
+			requireCurrentBase:               true,
+			advanceBase:                      true,
+			itemCommit:                       true,
+			dirtyTrackedDirReplacedBySymlink: true,
+			conflict:                         true,
+			wantStatus:                       MergePrepareStatusConflict,
+		},
+		{
+			name:                                     "stale base paused rebase preserves untracked file at target-deleted path across target advance",
+			requireCurrentBase:                       true,
+			advanceBase:                              true,
+			itemCommit:                               true,
+			advanceAfterPausedRebase:                 true,
+			advanceAfterPausedUntrackedAtDeletedPath: true,
+			conflict:                                 true,
+			wantStatus:                               MergePrepareStatusConflict,
+		},
+		{
+			name:                  "stale base with skipped conflicting commit refuses retained phase verification",
+			requireCurrentBase:    true,
+			advanceBase:           true,
+			itemCommit:            true,
+			conflict:              true,
+			skipConflictAndVerify: true,
+			wantStatus:            MergePrepareStatusConflict,
+		},
+		{
+			name:                      "stale base with patch-ID equivalent commit and different content reports conflict and preserves checkpoint",
+			requireCurrentBase:        true,
+			advanceBase:               true,
+			itemCommit:                true,
+			patchIDEquivalentConflict: true,
+			conflict:                  true,
+			wantStatus:                MergePrepareStatusConflict,
+		},
+		{
+			name:               "stale base without current-base intent preserves existing head",
+			requireCurrentBase: false,
+			advanceBase:        true,
+			itemCommit:         true,
+			wantStatus:         MergePrepareStatusClean,
+		},
+		{
+			name:               "stale fence refuses before modifying checkout",
+			requireCurrentBase: true,
+			advanceBase:        true,
+			itemCommit:         true,
+			staleFence:         true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			f := newLandingFixture(t)
+			if tc.dirtyTrackedDirReplacedBySymlink {
+				if err := os.MkdirAll(filepath.Join(f.source, "outer"), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				writeCheckpointFile(t, f.source, filepath.Join("outer", "child.txt"), "base child content\n")
+				writeCheckpointFile(t, f.source, filepath.Join("outer", "second.txt"), "base second content\n")
+				runGit(t, f.source, "add", filepath.Join("outer", "child.txt"), filepath.Join("outer", "second.txt"))
+				runGit(t, f.source, "commit", "-m", "track outer directory on old base")
+				runGit(t, f.source, "push", "origin", "main")
+				runGit(t, f.info.Path, "fetch", "origin", "main")
+				runGit(t, f.info.Path, "reset", "--hard", "origin/main")
+			}
+			if tc.advanceAfterPausedUntrackedAtDeletedPath {
+				writeCheckpointFile(t, f.source, "deleted-on-target.txt", "original tracked bytes\n")
+				runGit(t, f.source, "add", "deleted-on-target.txt")
+				runGit(t, f.source, "commit", "-m", "track deleted-on-target.txt on old base")
+				runGit(t, f.source, "push", "origin", "main")
+				runGit(t, f.info.Path, "fetch", "origin", "main")
+				runGit(t, f.info.Path, "reset", "--hard", "origin/main")
+			}
+			oldBase := strings.TrimSpace(runGit(t, f.remote, "rev-parse", "refs/heads/main"))
+
+			if tc.itemCommit {
+				itemContent := "item work\n"
+				if tc.patchIDEquivalentConflict {
+					runGit(t, f.info.Path, "reset", "--hard", oldBase)
+					itemContent = "return \"two words\"\n"
+				}
+				if tc.skipConflictAndVerify {
+					writeCheckpointFile(t, f.info.Path, "kept.txt", "first non-conflicting commit\n")
+					runGit(t, f.info.Path, "add", "kept.txt")
+					runGit(t, f.info.Path, "commit", "-m", "non-conflicting item commit")
+				}
+				writeCheckpointFile(t, f.info.Path, "feature.txt", itemContent)
+				runGit(t, f.info.Path, "add", "feature.txt")
+				if tc.skipConflictAndVerify || tc.resolveConflictKeepTarget {
+					writeCheckpointFile(t, f.info.Path, "extra.txt", "separate file in conflicting commit\n")
+					runGit(t, f.info.Path, "add", "extra.txt")
+				}
+				runGit(t, f.info.Path, "commit", "-m", "item work")
+				if tc.mergeCommitOnlyFile {
+					itemBranch := strings.TrimSpace(runGit(t, f.info.Path, "rev-parse", "--abbrev-ref", "HEAD"))
+					runGit(t, f.info.Path, "checkout", "-b", "merge-side", oldBase)
+					writeCheckpointFile(t, f.info.Path, "side.txt", "side branch work\n")
+					runGit(t, f.info.Path, "add", "side.txt")
+					runGit(t, f.info.Path, "commit", "-m", "side work")
+					runGit(t, f.info.Path, "checkout", itemBranch)
+					runGit(t, f.info.Path, "merge", "--no-commit", "--no-ff", "merge-side")
+					writeCheckpointFile(t, f.info.Path, "merge-only.txt", "merge resolution file\n")
+					runGit(t, f.info.Path, "add", "merge-only.txt")
+					runGit(t, f.info.Path, "commit", "-m", "merge side with merge-only file")
+					runGit(t, f.info.Path, "branch", "-D", "merge-side")
+				}
+			} else {
+				runGit(t, f.info.Path, "reset", "--hard", oldBase)
+			}
+			headBefore := strings.TrimSpace(runGit(t, f.info.Path, "rev-parse", "HEAD"))
+			if tc.dirtyStaged {
+				writeCheckpointFile(t, f.info.Path, "staged-pending.txt", "pending staged edit\n")
+				runGit(t, f.info.Path, "add", "staged-pending.txt")
+			}
+			if tc.dirtyUnstaged {
+				writeCheckpointFile(t, f.info.Path, "README.md", "pending unstaged edit\n")
+			}
+			if tc.dirtyStagedDeleteReplaced {
+				runGit(t, f.info.Path, "rm", "--cached", "README.md")
+				writeCheckpointFile(t, f.info.Path, "README.md", "untracked replacement bytes\n")
+			}
+			if tc.dirtyFileReplacedByDir {
+				if err := os.Remove(filepath.Join(f.info.Path, "README.md")); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.MkdirAll(filepath.Join(f.info.Path, "README.md"), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				writeCheckpointFile(t, f.info.Path, filepath.Join("README.md", "new-work.txt"), "uncommitted directory file bytes\n")
+			}
+			if tc.dirtyConflict {
+				if tc.dirtySameFileStagedAndUnstaged {
+					writeCheckpointFile(t, f.info.Path, "README.md", "same-file staged edit\n")
+					runGit(t, f.info.Path, "add", "README.md")
+					writeCheckpointFile(t, f.info.Path, "README.md", "same-file unstaged edit\n")
+				} else {
+					writeCheckpointFile(t, f.info.Path, "README.md", "conflicting local edit\n")
+				}
+			} else if tc.dirtySameFileStagedAndUnstaged {
+				writeCheckpointFile(t, f.info.Path, "README.md", "same-file staged edit\n")
+				runGit(t, f.info.Path, "add", "README.md")
+				writeCheckpointFile(t, f.info.Path, "README.md", "same-file unstaged edit\n")
+			}
+			if tc.untrackedTargetCollision {
+				if tc.untrackedNestedOuterSymlink {
+					if err := os.MkdirAll(filepath.Join(f.info.Path, "outer", "inner"), 0o700); err != nil {
+						t.Fatal(err)
+					}
+					writeCheckpointFile(t, f.info.Path, filepath.Join("outer", "inner", "local.txt"), "local nested untracked bytes\n")
+				} else {
+					writeCheckpointFile(t, f.info.Path, "target-tracked.txt", "local untracked bytes\n")
+				}
+			}
+			if tc.dirtyConflictedSymlink {
+				if err := os.Remove(filepath.Join(f.info.Path, "feature.txt")); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink("saved-symlink-target.txt", filepath.Join(f.info.Path, "feature.txt")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.dirtyTrackedDirReplacedBySymlink {
+				writeCheckpointFile(t, f.info.Path, filepath.Join("outer", "child.txt"), "saved staged child edit\n")
+				runGit(t, f.info.Path, "add", filepath.Join("outer", "child.txt"))
+				writeCheckpointFile(t, f.info.Path, filepath.Join("outer", "second.txt"), "saved unstaged second edit\n")
+			}
+
+			currentBase := oldBase
+			if tc.advanceBase {
+				if tc.dirtyConflict {
+					writeCheckpointFile(t, f.source, "README.md", "upstream conflicting readme\n")
+					runGit(t, f.source, "add", "README.md")
+					runGit(t, f.source, "commit", "-m", "upstream conflict readme")
+				} else if tc.untrackedTargetCollision {
+					if tc.untrackedNestedOuterSymlink {
+						if err := os.MkdirAll(filepath.Join(f.source, "dest"), 0o700); err != nil {
+							t.Fatal(err)
+						}
+						writeCheckpointFile(t, f.source, filepath.Join("dest", "inner"), "symlink destination file original\n")
+						if err := os.Symlink("dest", filepath.Join(f.source, "outer")); err != nil {
+							t.Fatal(err)
+						}
+						runGit(t, f.source, "add", filepath.Join("dest", "inner"), "outer")
+						runGit(t, f.source, "commit", "-m", "upstream replaces outer directory with symlink")
+					} else if tc.untrackedTargetSymlink {
+						writeCheckpointFile(t, f.source, "symlink-dest.txt", "symlink target original\n")
+						if err := os.Symlink("symlink-dest.txt", filepath.Join(f.source, "target-tracked.txt")); err != nil {
+							t.Fatal(err)
+						}
+						runGit(t, f.source, "add", "symlink-dest.txt", "target-tracked.txt")
+						runGit(t, f.source, "commit", "-m", "upstream tracks symlink at local untracked path")
+					} else {
+						writeCheckpointFile(t, f.source, "target-tracked.txt", "upstream tracked bytes\n")
+						runGit(t, f.source, "add", "target-tracked.txt")
+						runGit(t, f.source, "commit", "-m", "upstream tracks local untracked path")
+					}
+				} else if tc.patchIDEquivalentConflict {
+					writeCheckpointFile(t, f.source, "feature.txt", "return \"twowords\"\n")
+					runGit(t, f.source, "add", "feature.txt")
+					runGit(t, f.source, "commit", "-m", "upstream patch-id equivalent literal")
+				} else if tc.dirtyUnstagedTargetChmod {
+					runGit(t, f.source, "update-index", "--chmod=+x", "README.md")
+					if err := os.Chmod(filepath.Join(f.source, "README.md"), 0o755); err != nil {
+						t.Fatal(err)
+					}
+					runGit(t, f.source, "commit", "-m", "make README.md executable on target")
+					writeCheckpointFile(t, f.source, "gate-update.txt", "new gate script\n")
+					runGit(t, f.source, "add", "gate-update.txt")
+					runGit(t, f.source, "commit", "-m", "advance target branch")
+				} else if tc.dirtyTrackedDirReplacedBySymlink {
+					runGit(t, f.source, "rm", "-r", "outer")
+					if err := os.MkdirAll(filepath.Join(f.source, "dest"), 0o700); err != nil {
+						t.Fatal(err)
+					}
+					writeCheckpointFile(t, f.source, filepath.Join("dest", "child.txt"), "symlink destination child original\n")
+					writeCheckpointFile(t, f.source, filepath.Join("dest", "second.txt"), "symlink destination second original\n")
+					if err := os.Symlink("dest", filepath.Join(f.source, "outer")); err != nil {
+						t.Fatal(err)
+					}
+					writeCheckpointFile(t, f.source, "feature.txt", "upstream conflict\n")
+					runGit(t, f.source, "add", filepath.Join("dest", "child.txt"), filepath.Join("dest", "second.txt"), "outer", "feature.txt")
+					runGit(t, f.source, "commit", "-m", "upstream replaces outer directory with symlink and conflicts feature.txt")
+				} else if tc.conflict && !tc.dirtyFileReplacedByDir {
+					if tc.advanceAfterPausedUntrackedAtDeletedPath {
+						runGit(t, f.source, "rm", "deleted-on-target.txt")
+					}
+					writeCheckpointFile(t, f.source, "feature.txt", "upstream conflict\n")
+					runGit(t, f.source, "add", "feature.txt")
+					runGit(t, f.source, "commit", "-m", "upstream conflict")
+				} else {
+					writeCheckpointFile(t, f.source, "gate-update.txt", "new gate script\n")
+					runGit(t, f.source, "add", "gate-update.txt")
+					runGit(t, f.source, "commit", "-m", "advance target branch")
+				}
+				runGit(t, f.source, "push", "origin", "main")
+				currentBase = strings.TrimSpace(runGit(t, f.remote, "rev-parse", "refs/heads/main"))
+				if tc.patchIDEquivalentConflict {
+					runGit(t, f.info.Path, "fetch", "origin", "main")
+					if cherry := strings.TrimSpace(runGit(t, f.info.Path, "cherry", currentBase, headBefore)); !strings.HasPrefix(cherry, "- ") {
+						t.Fatalf("expected matching patch ID in fixture, got git cherry = %q", cherry)
+					}
+				}
+			}
+
+			issue := f.issue
+			issue.NativeRework = true
+			issue.RequireCurrentBase = tc.requireCurrentBase
+			validate := func(ctx context.Context) error {
+				if tc.staleFence {
+					return staleFenceErr
+				}
+				return ctx.Err()
+			}
+
+			if tc.interruptAfterReset || tc.interruptBeforeBranchUpdate || tc.interruptAfterRebase {
+				if tc.interruptAfterReset {
+					f.backend.reworkAfterResetHook = func(context.Context) error {
+						f.backend.reworkAfterResetHook = nil
+						return interruptedErr
+					}
+				}
+				if tc.interruptBeforeBranchUpdate {
+					f.backend.reworkBeforeBranchUpdateHook = func(context.Context) error {
+						f.backend.reworkBeforeBranchUpdateHook = nil
+						return interruptedErr
+					}
+				}
+				if tc.interruptAfterRebase {
+					f.backend.reworkAfterRebaseHook = func(context.Context) error {
+						f.backend.reworkAfterRebaseHook = nil
+						return interruptedErr
+					}
+				}
+				_, firstErr := f.backend.PrepareRework(t.Context(), f.info, issue, MergePrepareOptions{TargetBranch: "main"}, validate)
+				if !errors.Is(firstErr, interruptedErr) {
+					t.Fatalf("first PrepareRework() err = %v, want %v", firstErr, interruptedErr)
+				}
+				if dirtyAfterInterrupt, dErr := reworkWorktreeDirty(t.Context(), f.info.Path); dErr != nil || dirtyAfterInterrupt {
+					t.Fatalf("expected clean worktree at post-reset interruption boundary: dirty=%t err=%v", dirtyAfterInterrupt, dErr)
+				}
+				if tc.interruptBeforeBranchUpdate {
+					headAtInterrupt := strings.TrimSpace(runGit(t, f.info.Path, "rev-parse", "HEAD"))
+					if headAtInterrupt != headBefore {
+						t.Fatalf("branch update moved HEAD before replacement commit update: got %s, want %s", headAtInterrupt, headBefore)
+					}
+					headBeforeTree := strings.TrimSpace(runGit(t, f.info.Path, "rev-parse", headBefore+"^{tree}"))
+					retainedIssue := issue
+					retainedIssue.RetainPhaseCheckout = true
+					retainedIssue.PhaseSource = &tracker.NativePhaseReceipt{
+						Branch:  f.info.Branch,
+						HeadSHA: headBefore,
+						TreeSHA: headBeforeTree,
+					}
+					if verifyErr := f.backend.VerifyItemPhaseCheckout(t.Context(), f.info, retainedIssue); verifyErr != nil {
+						t.Fatalf("VerifyItemPhaseCheckout() after branch-update interruption error = %v", verifyErr)
+					}
+					if got := readFile(t, filepath.Join(f.info.Path, "merge-only.txt")); got != "merge resolution file\n" {
+						t.Fatalf("branch-update interruption lost merge-only file: %q", got)
+					}
+				}
+			}
+
+			if tc.advanceAfterUnmergedWithStagedAdd {
+				firstResult, firstErr := f.backend.PrepareRework(t.Context(), f.info, issue, MergePrepareOptions{TargetBranch: "main"}, validate)
+				if firstErr != nil {
+					t.Fatalf("first PrepareRework() error = %v", firstErr)
+				}
+				if firstResult.Status != MergePrepareStatusConflict || firstResult.BaseSHA != currentBase {
+					t.Fatalf("first PrepareRework() = (%q, %s), want (conflict, %s)", firstResult.Status, firstResult.BaseSHA, currentBase)
+				}
+				if paused, pErr := rebaseInProgress(t.Context(), f.info.Path); pErr != nil || paused {
+					t.Fatalf("expected unmerged index outside paused rebase, got paused=(%t, %v)", paused, pErr)
+				}
+				if stages := strings.TrimSpace(runGit(t, f.info.Path, "ls-files", "--unmerged", "--", "README.md")); stages == "" {
+					t.Fatalf("expected README.md to be unmerged in index before staging addition")
+				}
+				writeCheckpointFile(t, f.info.Path, "staged-addition.txt", "newly staged addition\n")
+				runGit(t, f.info.Path, "add", "staged-addition.txt")
+				runGit(t, f.info.Path, "mv", "feature.txt", "renamed-feature.txt")
+				writeCheckpointFile(t, f.source, "README.md", "upstream conflict readme v2\n")
+				writeCheckpointFile(t, f.source, "target-b.txt", "target b content\n")
+				runGit(t, f.source, "add", "README.md", "target-b.txt")
+				runGit(t, f.source, "commit", "-m", "advance target branch to B")
+				runGit(t, f.source, "push", "origin", "main")
+				currentBase = strings.TrimSpace(runGit(t, f.remote, "rev-parse", "refs/heads/main"))
+			}
+
+			if tc.advanceAfterPausedRebase {
+				firstResult, firstErr := f.backend.PrepareRework(t.Context(), f.info, issue, MergePrepareOptions{TargetBranch: "main"}, validate)
+				if firstErr != nil {
+					t.Fatalf("first PrepareRework() error = %v", firstErr)
+				}
+				if firstResult.Status != MergePrepareStatusConflict || firstResult.BaseSHA != currentBase {
+					t.Fatalf("first PrepareRework() = (%q, %s), want (conflict, %s)", firstResult.Status, firstResult.BaseSHA, currentBase)
+				}
+				if tc.advanceAfterPausedUntrackedAtDeletedPath {
+					if _, statErr := os.Stat(filepath.Join(f.info.Path, "deleted-on-target.txt")); !os.IsNotExist(statErr) {
+						t.Fatalf("expected deleted-on-target.txt to be absent during paused rebase, stat err = %v", statErr)
+					}
+					writeCheckpointFile(t, f.info.Path, "deleted-on-target.txt", "worker pending bytes at deleted path\n")
+					if untracked := strings.TrimSpace(runGit(t, f.info.Path, "ls-files", "--others", "--exclude-standard", "--", "deleted-on-target.txt")); untracked != "deleted-on-target.txt" {
+						t.Fatalf("expected deleted-on-target.txt to be untracked during paused rebase, got %q", untracked)
+					}
+				} else if tc.advanceAfterPausedUnstaged {
+					writeCheckpointFile(t, f.info.Path, "feature.txt", "item work feature unstaged partial resolution\n")
+				} else {
+					writeCheckpointFile(t, f.info.Path, "feature.txt", "item work feature partial resolution\n")
+					runGit(t, f.info.Path, "add", "feature.txt")
+				}
+				writeCheckpointFile(t, f.source, "feature.txt", "upstream conflict v2\n")
+				writeCheckpointFile(t, f.source, "target-b.txt", "target b content\n")
+				runGit(t, f.source, "add", "feature.txt", "target-b.txt")
+				runGit(t, f.source, "commit", "-m", "advance target branch to B")
+				runGit(t, f.source, "push", "origin", "main")
+				currentBase = strings.TrimSpace(runGit(t, f.remote, "rev-parse", "refs/heads/main"))
+			}
+
+			result, err := f.backend.PrepareRework(t.Context(), f.info, issue, MergePrepareOptions{TargetBranch: "main"}, validate)
+			if tc.staleFence {
+				if !errors.Is(err, staleFenceErr) {
+					t.Fatalf("PrepareRework() err = %v, want %v", err, staleFenceErr)
+				}
+				if got := strings.TrimSpace(runGit(t, f.info.Path, "rev-parse", "HEAD")); got != headBefore {
+					t.Fatalf("stale fence mutated HEAD from %s to %s", headBefore, got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("PrepareRework() error = %v", err)
+			}
+			if result.Status != tc.wantStatus {
+				t.Fatalf("PrepareRework() status = %q, want %q (result=%+v)", result.Status, tc.wantStatus, result)
+			}
+			if result.BaseSHA != currentBase {
+				t.Fatalf("PrepareRework() base = %q, want %q", result.BaseSHA, currentBase)
+			}
+			if _, pendingErr := runGitAt(t.Context(), f.info.Path, "rev-parse", "--verify", "--quiet", worktreeReworkPendingRef+"^{commit}"); pendingErr == nil {
+				t.Fatalf("PrepareRework() left %s ref behind after completion", worktreeReworkPendingRef)
+			}
+
+			headAfter := strings.TrimSpace(runGit(t, f.info.Path, "rev-parse", "HEAD"))
+			if tc.conflict {
+				pausedRebaseConflict := tc.itemCommit && !tc.dirtyConflict && !tc.untrackedTargetCollision && !tc.dirtyFileReplacedByDir
+				paused, pErr := rebaseInProgress(t.Context(), f.info.Path)
+				if pErr != nil || paused != pausedRebaseConflict {
+					t.Fatalf("conflict rebaseInProgress = (%t, %v), want %t", paused, pErr, pausedRebaseConflict)
+				}
+				wantConflictPath := "feature.txt"
+				if tc.dirtyConflict || tc.dirtyFileReplacedByDir {
+					wantConflictPath = "README.md"
+				} else if tc.untrackedTargetCollision {
+					wantConflictPath = "target-tracked.txt"
+					if tc.untrackedNestedOuterSymlink {
+						wantConflictPath = "outer"
+					}
+				}
+				if len(result.ConflictPaths) == 0 || result.ConflictPaths[0] != wantConflictPath {
+					t.Fatalf("ConflictPaths = %v, want [%s]", result.ConflictPaths, wantConflictPath)
+				}
+				if pausedRebaseConflict {
+					if _, ancErr := runGitAt(t.Context(), f.info.Path, "merge-base", "--is-ancestor", currentBase, headAfter); ancErr != nil {
+						t.Fatalf("paused rebase conflict HEAD %s does not descend from current base %s: %v", headAfter, currentBase, ancErr)
+					}
+					if branchHead := strings.TrimSpace(runGit(t, f.info.Path, "rev-parse", "refs/heads/"+f.info.Branch)); branchHead != headBefore {
+						t.Fatalf("paused rebase conflict mutated branch ref from %s to %s", headBefore, branchHead)
+					}
+
+					if tc.advanceAfterPausedRebase {
+						if got := readFile(t, filepath.Join(f.info.Path, "target-b.txt")); got != "target b content\n" {
+							t.Fatalf("retried paused rebase missing target B content: %q", got)
+						}
+						if tc.advanceAfterPausedUntrackedAtDeletedPath {
+							if got := readFile(t, filepath.Join(f.info.Path, "deleted-on-target.txt")); got != "worker pending bytes at deleted path\n" {
+								t.Fatalf("retried paused rebase lost untracked pending bytes at target-deleted path: got %q, want %q", got, "worker pending bytes at deleted path\n")
+							}
+							if got := strings.TrimSpace(runGit(t, f.info.Path, "ls-tree", "HEAD", "--", "deleted-on-target.txt")); got != "" {
+								t.Fatalf("expected deleted-on-target.txt to remain untracked on target B, got ls-tree %q", got)
+							}
+							if got := runGit(t, f.info.Path, "show", "refs/heads/"+f.info.Branch+":deleted-on-target.txt"); got != "original tracked bytes\n" {
+								t.Fatalf("retried paused rebase mutated branch checkpoint deleted-on-target.txt: %q", got)
+							}
+						} else {
+							wantPartial := "item work feature partial resolution"
+							if tc.advanceAfterPausedUnstaged {
+								wantPartial = "item work feature unstaged partial resolution"
+							}
+							if got := readFile(t, filepath.Join(f.info.Path, "feature.txt")); !strings.Contains(got, "upstream conflict v2") || !strings.Contains(got, wantPartial) || !strings.Contains(got, "<<<<<<<") {
+								t.Fatalf("retried paused rebase conflict missing target B or partial resolution content: %q", got)
+							}
+						}
+						if got := runGit(t, f.info.Path, "show", "refs/heads/"+f.info.Branch+":feature.txt"); got != "item work\n" {
+							t.Fatalf("retried paused rebase lost branch checkpoint commit content: %q", got)
+						}
+					}
+					if tc.dirtyStaged {
+						if got := runGit(t, f.info.Path, "show", ":staged-pending.txt"); got != "pending staged edit\n" {
+							t.Fatalf("paused rebase conflict index lost staged edit: %q", got)
+						}
+						if got := readFile(t, filepath.Join(f.info.Path, "staged-pending.txt")); got != "pending staged edit\n" {
+							t.Fatalf("paused rebase conflict worktree lost staged edit bytes: %q", got)
+						}
+					}
+					if tc.dirtyUnstaged {
+						if got := readFile(t, filepath.Join(f.info.Path, "README.md")); got != "pending unstaged edit\n" {
+							t.Fatalf("paused rebase conflict worktree lost unstaged edit: %q", got)
+						}
+					}
+				} else {
+					if _, ancErr := runGitAt(t.Context(), f.info.Path, "merge-base", "--is-ancestor", currentBase, headAfter); ancErr != nil {
+						t.Fatalf("conflict HEAD %s does not descend from current base %s: %v", headAfter, currentBase, ancErr)
+					}
+					if result.HeadSHA != headAfter {
+						t.Fatalf("conflict result.HeadSHA = %s, want %s", result.HeadSHA, headAfter)
+					}
+					if tc.advanceAfterUnmergedWithStagedAdd {
+						if got := readFile(t, filepath.Join(f.info.Path, "target-b.txt")); got != "target b content\n" {
+							t.Fatalf("retried unmerged checkout missing target B content: %q", got)
+						}
+						if got := readFile(t, filepath.Join(f.info.Path, "staged-addition.txt")); got != "newly staged addition\n" {
+							t.Fatalf("retried unmerged checkout lost staged addition worktree content: %q", got)
+						}
+						if got := runGit(t, f.info.Path, "show", ":staged-addition.txt"); got != "newly staged addition\n" {
+							t.Fatalf("retried unmerged checkout lost staged addition index content: %q", got)
+						}
+						if got := strings.TrimSpace(runGit(t, f.info.Path, "diff", "--cached", "--name-only", "--", "staged-addition.txt")); got != "staged-addition.txt" {
+							t.Fatalf("retried unmerged checkout did not keep staged-addition.txt staged: %q", got)
+						}
+						if got := readFile(t, filepath.Join(f.info.Path, "renamed-feature.txt")); got != "item work\n" {
+							t.Fatalf("retried unmerged checkout lost staged rename destination worktree content: %q", got)
+						}
+						if got := runGit(t, f.info.Path, "show", ":renamed-feature.txt"); got != "item work\n" {
+							t.Fatalf("retried unmerged checkout lost staged rename destination index content: %q", got)
+						}
+						if _, statErr := os.Stat(filepath.Join(f.info.Path, "feature.txt")); !errors.Is(statErr, os.ErrNotExist) {
+							t.Fatalf("retried unmerged checkout kept staged rename source in worktree: stat err = %v", statErr)
+						}
+						if indexed := strings.TrimSpace(runGit(t, f.info.Path, "ls-files", "--", "feature.txt")); indexed != "" {
+							t.Fatalf("retried unmerged checkout kept staged rename source in index: %q", indexed)
+						}
+						if got := strings.TrimSpace(runGit(t, f.info.Path, "diff", "--cached", "--no-renames", "--name-status", "--", "feature.txt")); got != "D\tfeature.txt" {
+							t.Fatalf("retried unmerged checkout lost staged deletion half of rename: %q", got)
+						}
+					}
+				}
+				if tc.patchIDEquivalentConflict {
+					got := readFile(t, filepath.Join(f.info.Path, "feature.txt"))
+					if !strings.Contains(got, "return \"two words\"") || !strings.Contains(got, "<<<<<<<") {
+						t.Fatalf("patch-ID equivalent conflict lost checkpoint content or markers: %q", got)
+					}
+					if rebaseHeadContent := runGit(t, f.info.Path, "show", "REBASE_HEAD:feature.txt"); rebaseHeadContent != "return \"two words\"\n" {
+						t.Fatalf("REBASE_HEAD:feature.txt = %q, want checkpoint literal", rebaseHeadContent)
+					}
+				}
+				if tc.dirtyFileReplacedByDir {
+					if got := readFile(t, filepath.Join(f.info.Path, "gate-update.txt")); got != "new gate script\n" {
+						t.Fatalf("tracked file replaced by directory missing current base update: %q", got)
+					}
+					if got := readFile(t, filepath.Join(f.info.Path, "feature.txt")); got != "item work\n" {
+						t.Fatalf("tracked file replaced by directory lost checkpoint commit work: %q", got)
+					}
+					if got := readFile(t, filepath.Join(f.info.Path, "README.md", "new-work.txt")); got != "uncommitted directory file bytes\n" {
+						t.Fatalf("tracked file replaced by directory lost new file bytes: %q", got)
+					}
+				}
+				if tc.mergeCommitOnlyFile {
+					if got := readFile(t, filepath.Join(f.info.Path, "merge-only.txt")); got != "merge resolution file\n" {
+						t.Fatalf("merge conflict lost merge-only file: %q", got)
+					}
+					if got := readFile(t, filepath.Join(f.info.Path, "side.txt")); got != "side branch work\n" {
+						t.Fatalf("merge conflict lost side branch file: %q", got)
+					}
+					if pausedRebaseConflict {
+						if got := readFile(t, filepath.Join(f.info.Path, "feature.txt")); !strings.Contains(got, "<<<<<<<") {
+							t.Fatalf("merge conflict missing conflict markers: %q", got)
+						}
+					}
+				}
+				if tc.untrackedTargetCollision {
+					if tc.untrackedNestedOuterSymlink {
+						if got := runGit(t, f.info.Path, "show", "HEAD:outer"); got != "dest" {
+							t.Fatalf("nested outer symlink collision HEAD:outer = %q, want dest", got)
+						}
+						if got := readFile(t, filepath.Join(f.info.Path, "outer", "inner", "local.txt")); got != "local nested untracked bytes\n" {
+							t.Fatalf("nested outer symlink collision lost local bytes: %q", got)
+						}
+						if got := readFile(t, filepath.Join(f.info.Path, "dest", "inner")); got != "symlink destination file original\n" {
+							t.Fatalf("nested outer symlink collision damaged symlink destination file: %q", got)
+						}
+					} else if tc.untrackedTargetSymlink {
+						if got := runGit(t, f.info.Path, "show", "HEAD:target-tracked.txt"); got != "symlink-dest.txt" {
+							t.Fatalf("untracked target symlink collision HEAD:target-tracked.txt = %q, want symlink-dest.txt", got)
+						}
+						info, statErr := os.Lstat(filepath.Join(f.info.Path, "target-tracked.txt"))
+						if statErr != nil {
+							t.Fatalf("lstat target-tracked.txt: %v", statErr)
+						}
+						if !info.Mode().IsRegular() {
+							t.Fatalf("untracked target symlink collision mode = %v, want regular file", info.Mode())
+						}
+						if got := readFile(t, filepath.Join(f.info.Path, "symlink-dest.txt")); got != "symlink target original\n" {
+							t.Fatalf("untracked target symlink collision overwrote symlink destination: %q", got)
+						}
+						if got := readFile(t, filepath.Join(f.info.Path, "target-tracked.txt")); got != "local untracked bytes\n" {
+							t.Fatalf("untracked target collision overwrote local bytes: %q", got)
+						}
+					} else {
+						if got := runGit(t, f.info.Path, "show", "HEAD:target-tracked.txt"); got != "upstream tracked bytes\n" {
+							t.Fatalf("untracked target collision HEAD:target-tracked.txt = %q, want upstream tracked bytes", got)
+						}
+						if got := readFile(t, filepath.Join(f.info.Path, "target-tracked.txt")); got != "local untracked bytes\n" {
+							t.Fatalf("untracked target collision overwrote local bytes: %q", got)
+						}
+					}
+				}
+				if tc.dirtyConflict {
+					got := readFile(t, filepath.Join(f.info.Path, "README.md"))
+					wantLocal := "conflicting local edit"
+					if tc.dirtySameFileStagedAndUnstaged {
+						wantLocal = "same-file unstaged edit"
+						if staged := runGit(t, f.info.Path, "show", ":3:README.md"); staged != "same-file staged edit\n" {
+							t.Fatalf("dirty conflict index stage 3 lost staged bytes: %q", staged)
+						}
+					}
+					if !strings.Contains(got, "<<<<<<<") || !strings.Contains(got, "upstream conflicting readme") || !strings.Contains(got, wantLocal) {
+						t.Fatalf("dirty conflict missing target/local content or conflict markers: %q", got)
+					}
+					if tc.itemCommit && !tc.advanceAfterUnmergedWithStagedAdd {
+						if got := readFile(t, filepath.Join(f.info.Path, "feature.txt")); got != "item work\n" {
+							t.Fatalf("dirty conflict lost checkpoint commit work: %q", got)
+						}
+					}
+					if tc.dirtyStaged {
+						if got := readFile(t, filepath.Join(f.info.Path, "staged-pending.txt")); got != "pending staged edit\n" {
+							t.Fatalf("dirty conflict lost staged edit: %q", got)
+						}
+					}
+					_, finalizeErr := f.backend.FinalizeNativeWork(t.Context(), f.info, issue, validate)
+					var incomplete *SourceFinalizationIncomplete
+					if !errors.As(finalizeErr, &incomplete) || incomplete.Status != MergePrepareStatusConflict {
+						t.Fatalf("FinalizeNativeWork() on unresolved dirty conflict err = %v, want conflict incomplete", finalizeErr)
+					}
+					return
+				}
+				_, finalizeErr := f.backend.FinalizeNativeWork(t.Context(), f.info, issue, validate)
+				var incomplete *SourceFinalizationIncomplete
+				if !errors.As(finalizeErr, &incomplete) || incomplete.Status != MergePrepareStatusConflict {
+					t.Fatalf("FinalizeNativeWork() on stale required base err = %v, want conflict incomplete", finalizeErr)
+				}
+				if tc.skipConflictAndVerify {
+					for range 5 {
+						active, pErr := rebaseInProgress(t.Context(), f.info.Path)
+						if pErr != nil {
+							t.Fatalf("rebaseInProgress: %v", pErr)
+						}
+						if !active {
+							break
+						}
+						_, _ = runGitAt(t.Context(), f.info.Path, "-c", "commit.gpgsign=false", "rebase", "--skip")
+					}
+					if active, pErr := rebaseInProgress(t.Context(), f.info.Path); pErr != nil || active {
+						t.Fatalf("expected skipped conflicting rebase to finish, active=%t err=%v", active, pErr)
+					}
+					headAfterSkip := strings.TrimSpace(runGit(t, f.info.Path, "rev-parse", "HEAD"))
+					if headAfterSkip == currentBase {
+						t.Fatalf("expected kept.txt commit above current base %s, got HEAD == base", currentBase)
+					}
+					if _, statErr := os.Stat(filepath.Join(f.info.Path, "extra.txt")); !os.IsNotExist(statErr) {
+						t.Fatalf("expected skipped conflicting commit to drop extra.txt, stat err = %v", statErr)
+					}
+					headBeforeTree := strings.TrimSpace(runGit(t, f.info.Path, "rev-parse", headBefore+"^{tree}"))
+					retainedIssue := issue
+					retainedIssue.RetainPhaseCheckout = true
+					retainedIssue.PhaseSource = &tracker.NativePhaseReceipt{
+						Branch:  f.info.Branch,
+						HeadSHA: headBefore,
+						TreeSHA: headBeforeTree,
+					}
+					if verifyErr := f.backend.VerifyItemPhaseCheckout(t.Context(), f.info, retainedIssue); !errors.Is(verifyErr, ErrItemPhaseSource) {
+						t.Fatalf("VerifyItemPhaseCheckout() after skipped conflicting rebase error = %v, want ErrItemPhaseSource", verifyErr)
+					}
+				}
+				if tc.dirtyConflictedSymlink {
+					gotTarget, linkErr := os.Readlink(filepath.Join(f.info.Path, "feature.txt"))
+					if linkErr != nil {
+						t.Fatalf("readlink conflicted symlink edit: %v", linkErr)
+					}
+					if gotTarget != "saved-symlink-target.txt" {
+						t.Fatalf("conflicted symlink target = %q, want %q", gotTarget, "saved-symlink-target.txt")
+					}
+					if stages := strings.TrimSpace(runGit(t, f.info.Path, "ls-files", "--unmerged", "--", "feature.txt")); stages == "" {
+						t.Fatalf("expected feature.txt to remain unmerged in index after symlink conflict replay")
+					}
+					if _, pending, pErr := reworkdirty.LoadPending(t.Context(), f.info.Path); pErr != nil || pending {
+						t.Fatalf("expected pending snapshot ref to be cleared after replay: pending=%t err=%v", pending, pErr)
+					}
+				}
+				if tc.dirtyTrackedDirReplacedBySymlink {
+					if got := readFile(t, filepath.Join(f.info.Path, "dest", "child.txt")); got != "symlink destination child original\n" {
+						t.Fatalf("symlink destination dest/child.txt was modified: got %q", got)
+					}
+					if got := readFile(t, filepath.Join(f.info.Path, "dest", "second.txt")); got != "symlink destination second original\n" {
+						t.Fatalf("symlink destination dest/second.txt was modified: got %q", got)
+					}
+					if got := readFile(t, filepath.Join(f.info.Path, "outer", "child.txt")); got != "saved staged child edit\n" {
+						t.Fatalf("saved staged child edit lost: got %q", got)
+					}
+					if got := readFile(t, filepath.Join(f.info.Path, "outer", "second.txt")); got != "saved unstaged second edit\n" {
+						t.Fatalf("saved unstaged second edit lost: got %q", got)
+					}
+					if got := runGit(t, f.info.Path, "show", "HEAD:outer"); got != "dest" {
+						t.Fatalf("HEAD:outer = %q, want dest", got)
+					}
+					for _, p := range []string{"outer", "outer/child.txt", "outer/second.txt"} {
+						if stages := strings.TrimSpace(runGit(t, f.info.Path, "ls-files", "--unmerged", "--", p)); stages == "" {
+							t.Fatalf("expected %s to be unmerged in index after parent symlink collision", p)
+						}
+					}
+					if _, pending, pErr := reworkdirty.LoadPending(t.Context(), f.info.Path); pErr != nil || pending {
+						t.Fatalf("expected pending snapshot ref to be cleared after replay: pending=%t err=%v", pending, pErr)
+					}
+				}
+				if tc.resolveConflictKeepTarget {
+					for range 5 {
+						active, pErr := rebaseInProgress(t.Context(), f.info.Path)
+						if pErr != nil {
+							t.Fatalf("rebaseInProgress: %v", pErr)
+						}
+						if !active {
+							break
+						}
+						runGit(t, f.info.Path, "checkout", "--ours", "--", "feature.txt")
+						runGit(t, f.info.Path, "add", "feature.txt")
+						_, _ = runGitAt(t.Context(), f.info.Path, "-c", "commit.gpgsign=false", "-c", "core.editor=true", "rebase", "--continue")
+					}
+					if active, pErr := rebaseInProgress(t.Context(), f.info.Path); pErr != nil || active {
+						t.Fatalf("expected target-kept conflicting rebase to finish, active=%t err=%v", active, pErr)
+					}
+					if got := readFile(t, filepath.Join(f.info.Path, "feature.txt")); got != "upstream conflict\n" {
+						t.Fatalf("feature.txt = %q, want upstream conflict content", got)
+					}
+					if got := readFile(t, filepath.Join(f.info.Path, "extra.txt")); got != "separate file in conflicting commit\n" {
+						t.Fatalf("extra.txt = %q, want clean checkpoint file preserved", got)
+					}
+					headBeforeTree := strings.TrimSpace(runGit(t, f.info.Path, "rev-parse", headBefore+"^{tree}"))
+					retainedIssue := issue
+					retainedIssue.RetainPhaseCheckout = true
+					retainedIssue.PhaseSource = &tracker.NativePhaseReceipt{
+						Branch:  f.info.Branch,
+						HeadSHA: headBefore,
+						TreeSHA: headBeforeTree,
+					}
+					if verifyErr := f.backend.VerifyItemPhaseCheckout(t.Context(), f.info, retainedIssue); verifyErr != nil {
+						t.Fatalf("VerifyItemPhaseCheckout() after target-kept conflict resolution error = %v", verifyErr)
+					}
+				}
+				if tc.resolveConflictAndVerify {
+					for step := 0; step < 5; step++ {
+						active, pErr := rebaseInProgress(t.Context(), f.info.Path)
+						if pErr != nil {
+							t.Fatalf("rebaseInProgress: %v", pErr)
+						}
+						if !active {
+							break
+						}
+						writeCheckpointFile(t, f.info.Path, "feature.txt", fmt.Sprintf("resolved on current base step %d\n", step))
+						runGit(t, f.info.Path, "add", "feature.txt")
+						_, _ = runGitAt(t.Context(), f.info.Path, "-c", "commit.gpgsign=false", "-c", "core.editor=true", "rebase", "--continue")
+					}
+					if active, pErr := rebaseInProgress(t.Context(), f.info.Path); pErr != nil || active {
+						t.Fatalf("expected conflicting rebase to finish, active=%t err=%v", active, pErr)
+					}
+					headBeforeTree := strings.TrimSpace(runGit(t, f.info.Path, "rev-parse", headBefore+"^{tree}"))
+					retainedIssue := issue
+					retainedIssue.RetainPhaseCheckout = true
+					retainedIssue.PhaseSource = &tracker.NativePhaseReceipt{
+						Branch:  f.info.Branch,
+						HeadSHA: headBefore,
+						TreeSHA: headBeforeTree,
+					}
+					if verifyErr := f.backend.VerifyItemPhaseCheckout(t.Context(), f.info, retainedIssue); verifyErr != nil {
+						t.Fatalf("VerifyItemPhaseCheckout() after completed conflicting rebase error = %v", verifyErr)
+					}
+				}
+				return
+			}
+
+			if tc.wantRebased {
+				if headAfter == headBefore {
+					t.Fatalf("expected rebase to advance HEAD beyond %s", headBefore)
+				}
+				if _, ancErr := runGitAt(t.Context(), f.info.Path, "merge-base", "--is-ancestor", currentBase, headAfter); ancErr != nil {
+					t.Fatalf("rebased HEAD %s does not descend from current base %s: %v", headAfter, currentBase, ancErr)
+				}
+				if got := readFile(t, filepath.Join(f.info.Path, "feature.txt")); got != "item work\n" {
+					t.Fatalf("rebased worktree lost item work: %q", got)
+				}
+				if tc.mergeCommitOnlyFile {
+					if got := readFile(t, filepath.Join(f.info.Path, "side.txt")); got != "side branch work\n" {
+						t.Fatalf("rebased merge checkpoint lost side work: %q", got)
+					}
+					if got := readFile(t, filepath.Join(f.info.Path, "merge-only.txt")); got != "merge resolution file\n" {
+						t.Fatalf("rebased merge checkpoint lost merge-only file: %q", got)
+					}
+				}
+				if got := readFile(t, filepath.Join(f.info.Path, "gate-update.txt")); got != "new gate script\n" {
+					t.Fatalf("rebased worktree missing current base update: %q", got)
+				}
+				if tc.dirtyStaged {
+					if got := runGit(t, f.info.Path, "show", ":staged-pending.txt"); got != "pending staged edit\n" {
+						t.Fatalf("rebased index lost staged edit: %q", got)
+					}
+					if got := readFile(t, filepath.Join(f.info.Path, "staged-pending.txt")); got != "pending staged edit\n" {
+						t.Fatalf("rebased worktree lost staged edit bytes: %q", got)
+					}
+				}
+				if tc.dirtyUnstaged {
+					if got := readFile(t, filepath.Join(f.info.Path, "README.md")); got != "pending unstaged edit\n" {
+						t.Fatalf("rebased worktree lost unstaged edit: %q", got)
+					}
+				}
+				if tc.dirtySameFileStagedAndUnstaged {
+					if got := runGit(t, f.info.Path, "show", ":README.md"); got != "same-file staged edit\n" {
+						t.Fatalf("rebased index lost same-file staged edit: %q", got)
+					}
+					if got := readFile(t, filepath.Join(f.info.Path, "README.md")); got != "same-file unstaged edit\n" {
+						t.Fatalf("rebased worktree lost same-file unstaged edit: %q", got)
+					}
+				}
+				if tc.dirtyUnstagedTargetChmod {
+					if got := readFile(t, filepath.Join(f.info.Path, "README.md")); got != "pending unstaged edit\n" {
+						t.Fatalf("rebased worktree lost unstaged edit: %q", got)
+					}
+					stat, statErr := os.Lstat(filepath.Join(f.info.Path, "README.md"))
+					if statErr != nil {
+						t.Fatalf("stat README.md: %v", statErr)
+					}
+					if stat.Mode().Perm()&0o111 == 0 {
+						t.Fatalf("rebased worktree lost target executable mode on README.md: mode=%o", stat.Mode().Perm())
+					}
+				}
+				if tc.dirtyStagedDeleteReplaced {
+					if got := strings.TrimSpace(runGit(t, f.info.Path, "diff", "--cached", "--name-status", "--", "README.md")); got != "D\tREADME.md" {
+						t.Fatalf("rebased index lost staged deletion: %q", got)
+					}
+					if got := readFile(t, filepath.Join(f.info.Path, "README.md")); got != "untracked replacement bytes\n" {
+						t.Fatalf("rebased worktree lost replacement bytes: %q", got)
+					}
+					status := runGit(t, f.info.Path, "status", "--porcelain=v1", "--", "README.md")
+					if !strings.Contains(status, "D  README.md\n") || !strings.Contains(status, "?? README.md\n") {
+						t.Fatalf("rebased status = %q, want both staged deletion and untracked replacement", status)
+					}
+				}
+				return
+			}
+
+			if tc.wantFastForwarded {
+				if headAfter != currentBase {
+					t.Fatalf("fast-forwarded HEAD = %s, want %s", headAfter, currentBase)
+				}
+				if got := readFile(t, filepath.Join(f.info.Path, "gate-update.txt")); got != "new gate script\n" {
+					t.Fatalf("fast-forwarded worktree missing current base update: %q", got)
+				}
+				if tc.dirtyUnstaged {
+					if got := readFile(t, filepath.Join(f.info.Path, "README.md")); got != "pending unstaged edit\n" {
+						t.Fatalf("fast-forwarded worktree lost unstaged edit: %q", got)
+					}
+				}
+				return
+			}
+
+			if headAfter != headBefore {
+				t.Fatalf("unexpected HEAD change: got %s, want %s", headAfter, headBefore)
+			}
+		})
 	}
 }
 

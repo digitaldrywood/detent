@@ -1,12 +1,14 @@
 package phaserecovery
 
 import (
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/failureattribution"
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/tracker"
+	"github.com/digitaldrywood/detent/internal/workspace"
 )
 
 func TestMustImplementAndTurnResume(t *testing.T) {
@@ -313,6 +315,426 @@ func TestMustImplementPerPrincipalReviewsAndUndatedReceipt(t *testing.T) {
 			t.Parallel()
 			if got := MustImplement(tt.recovery, tt.since, false, false, false); got != tt.want {
 				t.Fatalf("MustImplement() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestCurrentBaseRework(t *testing.T) {
+	t.Parallel()
+	baseSHA := strings.Repeat("a", 40)
+	headSHA := strings.Repeat("b", 40)
+	diagnostic := "scripts/check-landing.py:12: base gate changed"
+	baseObs := &failureattribution.Observation{Command: "make check-landing", HeadSHA: baseSHA, ExitCode: 1, Output: diagnostic, Complete: true}
+
+	for _, tc := range []struct {
+		name               string
+		recovery           tracker.NativeRecovery
+		wantLandingRework  bool
+		wantCurrentBaseReq bool
+	}{
+		{
+			name: "ordinary retry without landing or base failure",
+			recovery: tracker.NativeRecovery{
+				Attempts: []tracker.NativeAttempt{{Status: "failed"}},
+			},
+		},
+		{
+			name: "landing conflict requires current base",
+			recovery: tracker.NativeRecovery{
+				Attempts: []tracker.NativeAttempt{{
+					Status: "succeeded",
+					NativeRunData: tracker.NativeRunData{
+						Runtime: &tracker.NativeRuntimeObservation{
+							Landing: &tracker.NativeLandingReceipt{RefusalKind: workspace.LandRefusalConflict},
+						},
+					},
+				}},
+			},
+			wantLandingRework:  true,
+			wantCurrentBaseReq: true,
+		},
+		{
+			name: "landing base_moved with base SHA requires current base",
+			recovery: tracker.NativeRecovery{
+				Attempts: []tracker.NativeAttempt{{
+					Status: "succeeded",
+					NativeRunData: tracker.NativeRunData{
+						Runtime: &tracker.NativeRuntimeObservation{
+							Landing: &tracker.NativeLandingReceipt{RefusalKind: workspace.LandRefusalBaseMoved, BaseSHA: baseSHA},
+						},
+					},
+				}},
+			},
+			wantLandingRework:  true,
+			wantCurrentBaseReq: true,
+		},
+		{
+			name: "landing base_moved without base SHA stays transient",
+			recovery: tracker.NativeRecovery{
+				Attempts: []tracker.NativeAttempt{{
+					Status: "succeeded",
+					NativeRunData: tracker.NativeRunData{
+						Runtime: &tracker.NativeRuntimeObservation{
+							Landing: &tracker.NativeLandingReceipt{RefusalKind: workspace.LandRefusalBaseMoved},
+						},
+					},
+				}},
+			},
+		},
+		{
+			name: "landing gate failure attributed to base requires current base",
+			recovery: tracker.NativeRecovery{
+				Attempts: []tracker.NativeAttempt{{
+					Status: "succeeded",
+					NativeRunData: tracker.NativeRunData{
+						Runtime: &tracker.NativeRuntimeObservation{
+							Landing: &tracker.NativeLandingReceipt{
+								GateFailed: true,
+								Gate: &gate.CommandResult{
+									Command:     "make check-landing",
+									HeadSHA:     headSHA,
+									ExitCode:    1,
+									Attribution: failureattribution.Independent,
+								},
+							},
+						},
+					},
+				}},
+			},
+			wantLandingRework:  true,
+			wantCurrentBaseReq: true,
+		},
+		{
+			name: "landing gate failure classified from base reproduction requires current base",
+			recovery: tracker.NativeRecovery{
+				Attempts: []tracker.NativeAttempt{{
+					Status: "succeeded",
+					NativeRunData: tracker.NativeRunData{
+						Runtime: &tracker.NativeRuntimeObservation{
+							Landing: &tracker.NativeLandingReceipt{
+								GateFailed: true,
+								Gate: &gate.CommandResult{
+									Command:          "make check-landing",
+									HeadSHA:          headSHA,
+									ExitCode:         1,
+									Output:           diagnostic,
+									FinishedAt:       time.Unix(200, 0),
+									BaseReproduction: baseObs,
+								},
+							},
+						},
+					},
+				}},
+			},
+			wantLandingRework:  true,
+			wantCurrentBaseReq: true,
+		},
+		{
+			name: "landing gate failure attributed to issue does not require current base",
+			recovery: tracker.NativeRecovery{
+				Attempts: []tracker.NativeAttempt{{
+					Status: "succeeded",
+					NativeRunData: tracker.NativeRunData{
+						Runtime: &tracker.NativeRuntimeObservation{
+							Landing: &tracker.NativeLandingReceipt{
+								GateFailed: true,
+								Gate: &gate.CommandResult{
+									Command:     "make check-landing",
+									HeadSHA:     headSHA,
+									ExitCode:    1,
+									Attribution: failureattribution.Change,
+								},
+							},
+						},
+					},
+				}},
+			},
+		},
+		{
+			name: "intervening failed attempt without newer source preserves landing refusal",
+			recovery: tracker.NativeRecovery{
+				Change: &tracker.NativeChangeReference{ChangeID: "change_1", VersionID: "version_1", HeadSHA: headSHA},
+				Attempts: []tracker.NativeAttempt{
+					{
+						Status: "succeeded",
+						NativeRunData: tracker.NativeRunData{
+							AttemptID: "attempt_landing_refusal",
+							Runtime: &tracker.NativeRuntimeObservation{
+								Landing: &tracker.NativeLandingReceipt{
+									ChangeID:   "change_1",
+									VersionID:  "version_1",
+									HeadSHA:    headSHA,
+									GateFailed: true,
+									Gate: &gate.CommandResult{
+										Command:     "make check-landing",
+										HeadSHA:     headSHA,
+										ExitCode:    1,
+										Attribution: failureattribution.Independent,
+									},
+								},
+							},
+						},
+					},
+					{
+						Status: "failed",
+						NativeRunData: tracker.NativeRunData{
+							AttemptID: "attempt_intervening_fail",
+						},
+					},
+				},
+			},
+			wantLandingRework:  true,
+			wantCurrentBaseReq: true,
+		},
+		{
+			name: "intervening attempt with newer pushed source head preserves current-base verification until target ancestry is checked",
+			recovery: tracker.NativeRecovery{
+				Change: &tracker.NativeChangeReference{ChangeID: "change_1", VersionID: "version_1", HeadSHA: headSHA},
+				Attempts: []tracker.NativeAttempt{
+					{
+						Status: "succeeded",
+						NativeRunData: tracker.NativeRunData{
+							AttemptID: "attempt_landing_refusal",
+							Runtime: &tracker.NativeRuntimeObservation{
+								Landing: &tracker.NativeLandingReceipt{
+									ChangeID:   "change_1",
+									VersionID:  "version_1",
+									HeadSHA:    headSHA,
+									GateFailed: true,
+									Gate: &gate.CommandResult{
+										Command:     "make check-landing",
+										HeadSHA:     headSHA,
+										ExitCode:    1,
+										Attribution: failureattribution.Independent,
+									},
+								},
+							},
+						},
+					},
+					{
+						Status: "interrupted",
+						NativeRunData: tracker.NativeRunData{
+							AttemptID: "attempt_rebased_implement",
+							Steps: []tracker.NativeStepReceipt{{
+								Step: "agent_turn",
+								Source: tracker.NativeCheckpoint{
+									HeadSHA: strings.Repeat("c", 40),
+								},
+							}},
+						},
+					},
+				},
+			},
+			wantLandingRework:  true,
+			wantCurrentBaseReq: true,
+		},
+		{
+			name: "finalization base_moved requires current base",
+			recovery: tracker.NativeRecovery{
+				Attempts: []tracker.NativeAttempt{{
+					Status: "succeeded",
+					NativeRunData: tracker.NativeRunData{
+						Finalization: &tracker.NativeFinalization{
+							VersionCode: workspace.LandRefusalBaseMoved,
+						},
+					},
+				}},
+			},
+			wantCurrentBaseReq: true,
+		},
+		{
+			name: "intervening failed attempt without newer source preserves finalization base_moved",
+			recovery: tracker.NativeRecovery{
+				Attempts: []tracker.NativeAttempt{
+					{
+						Status: "succeeded",
+						NativeRunData: tracker.NativeRunData{
+							AttemptID: "attempt_base_moved",
+							Finalization: &tracker.NativeFinalization{
+								HeadSHA:     headSHA,
+								VersionCode: workspace.LandRefusalBaseMoved,
+							},
+						},
+					},
+					{
+						Status: "failed",
+						NativeRunData: tracker.NativeRunData{
+							AttemptID: "attempt_intervening_fail",
+							Finalization: &tracker.NativeFinalization{
+								Settled:      true,
+								VersionError: "the run's final attempt diff is unavailable",
+							},
+						},
+					},
+				},
+			},
+			wantCurrentBaseReq: true,
+		},
+		{
+			name: "intervening failed attempt on same source head preserves finalization base_moved",
+			recovery: tracker.NativeRecovery{
+				Attempts: []tracker.NativeAttempt{
+					{
+						Status: "succeeded",
+						NativeRunData: tracker.NativeRunData{
+							AttemptID: "attempt_base_moved",
+							Finalization: &tracker.NativeFinalization{
+								HeadSHA:     headSHA,
+								VersionCode: workspace.LandRefusalBaseMoved,
+							},
+						},
+					},
+					{
+						Status:     "failed",
+						Checkpoint: &tracker.NativeCheckpoint{HeadSHA: headSHA},
+						NativeRunData: tracker.NativeRunData{
+							AttemptID: "attempt_same_head_fail",
+						},
+					},
+				},
+			},
+			wantCurrentBaseReq: true,
+		},
+		{
+			name: "intervening failed attempt with distinct checkpoint commit on same source head preserves finalization base_moved",
+			recovery: tracker.NativeRecovery{
+				Attempts: []tracker.NativeAttempt{
+					{
+						Status: "succeeded",
+						NativeRunData: tracker.NativeRunData{
+							AttemptID: "attempt_base_moved",
+							Finalization: &tracker.NativeFinalization{
+								HeadSHA:     headSHA,
+								VersionCode: workspace.LandRefusalBaseMoved,
+							},
+						},
+					},
+					{
+						Status: "failed",
+						Checkpoint: &tracker.NativeCheckpoint{
+							Storage:   "git_ref",
+							Ref:       tracker.CheckpointRefPrefix + "work",
+							HeadSHA:   headSHA,
+							CommitSHA: strings.Repeat("d", 40),
+							BaseSHA:   strings.Repeat("a", 40),
+							TreeSHA:   strings.Repeat("e", 40),
+						},
+						NativeRunData: tracker.NativeRunData{
+							AttemptID: "attempt_same_head_checkpoint_fail",
+							Steps: []tracker.NativeStepReceipt{{
+								Step: "agent_turn",
+								Source: tracker.NativeCheckpoint{
+									HeadSHA:   headSHA,
+									CommitSHA: strings.Repeat("d", 40),
+								},
+							}},
+						},
+					},
+				},
+			},
+			wantCurrentBaseReq: true,
+		},
+		{
+			name: "intervening failed attempt with newer source head preserves finalization base_moved",
+			recovery: tracker.NativeRecovery{
+				Attempts: []tracker.NativeAttempt{
+					{
+						Status: "succeeded",
+						NativeRunData: tracker.NativeRunData{
+							AttemptID: "attempt_base_moved",
+							Finalization: &tracker.NativeFinalization{
+								HeadSHA:     headSHA,
+								VersionCode: workspace.LandRefusalBaseMoved,
+							},
+						},
+					},
+					{
+						Status:     "failed",
+						Checkpoint: &tracker.NativeCheckpoint{HeadSHA: strings.Repeat("c", 40)},
+						NativeRunData: tracker.NativeRunData{
+							AttemptID: "attempt_newer_head_fail",
+						},
+					},
+				},
+			},
+			wantCurrentBaseReq: true,
+		},
+		{
+			name: "intervening authoritative outcome supersedes finalization base_moved",
+			recovery: tracker.NativeRecovery{
+				Attempts: []tracker.NativeAttempt{
+					{
+						Status: "succeeded",
+						NativeRunData: tracker.NativeRunData{
+							AttemptID: "attempt_base_moved",
+							Finalization: &tracker.NativeFinalization{
+								HeadSHA:     headSHA,
+								VersionCode: workspace.LandRefusalBaseMoved,
+							},
+						},
+					},
+					{
+						Status: "succeeded",
+						NativeRunData: tracker.NativeRunData{
+							AttemptID: "attempt_succeeded",
+						},
+					},
+					{
+						Status: "failed",
+						NativeRunData: tracker.NativeRunData{
+							AttemptID: "attempt_later_fail",
+						},
+					},
+				},
+			},
+		},
+		{
+			name: "validation gate failure attributed to base without repair dependencies requires current base",
+			recovery: tracker.NativeRecovery{
+				Attempts: []tracker.NativeAttempt{{
+					Status: "failed",
+					NativeRunData: tracker.NativeRunData{
+						Runtime: &tracker.NativeRuntimeObservation{
+							Validation: &gate.CommandResult{
+								Command:     "make check-landing",
+								HeadSHA:     headSHA,
+								ExitCode:    1,
+								Attribution: failureattribution.Independent,
+							},
+						},
+					},
+				}},
+			},
+			wantCurrentBaseReq: true,
+		},
+		{
+			name: "validation gate failure with repair dependencies preserves independent gate resume",
+			recovery: tracker.NativeRecovery{
+				Attempts: []tracker.NativeAttempt{{
+					Status: "failed",
+					NativeRunData: tracker.NativeRunData{
+						Runtime: &tracker.NativeRuntimeObservation{
+							RepairDependencies: []tracker.NativeWorkItemID{"wi_repair"},
+							Validation: &gate.CommandResult{
+								Command:     "make check-landing",
+								HeadSHA:     headSHA,
+								ExitCode:    1,
+								Attribution: failureattribution.Independent,
+							},
+						},
+					},
+				}},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := LandingNeedsRework(tc.recovery); got != tc.wantLandingRework {
+				t.Fatalf("LandingNeedsRework() = %t, want %t", got, tc.wantLandingRework)
+			}
+			if got := CurrentBaseRework(tc.recovery); got != tc.wantCurrentBaseReq {
+				t.Fatalf("CurrentBaseRework() = %t, want %t", got, tc.wantCurrentBaseReq)
 			}
 		})
 	}

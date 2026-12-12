@@ -2332,10 +2332,11 @@ func (s *runnerRun) prepareRecoveryAndPolicy(ctx context.Context) (RunResult, bo
 			return RunResult{}, false, err
 		}
 		continuation := s.req.phaseContinuation
+		currentBaseRework := s.req.NativeLandingRework != nil || phaserecovery.CurrentBaseRework(recovery)
 		if s.req.NativeLandingRework == nil {
 			s.phaseSource = continuation.LastPushed
 		}
-		resumePhase := s.phaseSource != nil && continuation.NextPhase != RunModeImplement && continuation.NextPhase != RunModePlan
+		resumePhase := s.phaseSource != nil && continuation.NextPhase != RunModeImplement && continuation.NextPhase != RunModePlan && (!currentBaseRework || s.req.NativeLandingRework == nil && phaserecovery.PhaseAfterCurrentBaseRefusal(recovery, *s.phaseSource))
 		if resumePhase && !s.req.operatorFreshRetry() && !tracker.IsPlanPhase(s.phaseSource.Phase) {
 			s.turnRecovery = nativePhaseTurnResumeAttempt(recovery, *s.phaseSource)
 		}
@@ -2421,7 +2422,8 @@ func (s *runnerRun) prepareWorkspaceIssue(ctx context.Context) error {
 		}
 	}
 	s.workspaceIssue.FreshCheckout = false
-	s.landingRework = s.req.Execution != nil && s.mode == RunModeImplement && (s.req.NativeLandingRework != nil || phaserecovery.LandingNeedsRework(s.req.Execution.Recovery()))
+	s.landingRework = s.req.Execution != nil && s.mode == RunModeImplement && (s.req.NativeLandingRework != nil || phaserecovery.CurrentBaseRework(s.req.Execution.Recovery()))
+	s.workspaceIssue.RequireCurrentBase = s.landingRework
 	s.workspaceIssue.NativeRework = s.req.Execution != nil && s.mode == RunModeImplement && (s.req.executionRole() == RoleRework || s.landingRework || s.repairResume)
 	s.retainedLanding = s.nativeLanding && s.req.RetainItemWorkspace
 	s.workspaceIssue.RetainedLanding = s.retainedLanding
