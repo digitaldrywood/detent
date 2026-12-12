@@ -110,7 +110,6 @@ func (s *Service) tenantHealth(ctx context.Context, organizations []Organization
 
 func (s *Service) health(c echo.Context) error {
 	ctx := context.WithValue(c.Request().Context(), entryHealthReadKey{}, true)
-	organizations, err := s.registry.List(ctx)
 	status, code := "unavailable", http.StatusServiceUnavailable
 	var migration hubserver.MigrationHealth
 	var registrySchema, authSchema, platformSchema int64
@@ -118,47 +117,78 @@ func (s *Service) health(c echo.Context) error {
 	registryApplicable, authApplicable := s.config.Storage.Backend != "postgres", s.config.Storage.Backend != "postgres"
 	platformApplicable := s.config.Storage.Backend == "postgres"
 	hubApplicable := false
-	readyOrganizations := 0
 	var factsComplete bool
-	if err == nil && s.auth.store.db.PingContext(ctx) == nil {
-		factsComplete = true
-		for _, organization := range organizations {
-			switch organization.State {
-			case "ready":
-				hubApplicable = true
-				readyOrganizations++
-			case "requested", "allocating":
-				hubApplicable = true
+	var dbHealthy bool
+	var err error
+	if s.sharedHub != nil {
+		var readyOrganizations, pendingOrganizations int
+		readyOrganizations, pendingOrganizations, err = s.registry.HealthAggregate(ctx)
+		dbHealthy = err == nil && s.auth.store.db.PingContext(ctx) == nil
+		if dbHealthy {
+			hubApplicable = readyOrganizations > 0 || pendingOrganizations > 0
+			factsComplete = pendingOrganizations == 0
+			sharedHealth, healthErr := s.sharedHub.runtime.Health(ctx)
+			if healthErr != nil {
 				factsComplete = false
-			case "failed", "disabled", "deleting", "deleted":
-			default:
-				hubApplicable = true
-				factsComplete = false
+			} else {
+				if hubApplicable {
+					migration = sharedHealth
+					factsComplete = factsComplete && sharedHealth.SchemaFactsComplete && sharedHealth.SchemaVersion > 0 && sharedHealth.SchemaFingerprint != "" && !sharedHealth.MigrationsRunning
+				}
+				status, code = "ok", http.StatusOK
 			}
+		} else {
+			factsComplete = false
 		}
-		rows := s.tenantHealth(ctx, organizations)
-		running := 0
-		var hubFingerprint string
-		for _, row := range rows {
-			if row.Running {
-				running++
-			}
-			migration.SchemaVersion = max(migration.SchemaVersion, row.migration.SchemaVersion)
-			migration.MigrationsRunning = migration.MigrationsRunning || row.migration.MigrationsRunning
-			factsComplete = factsComplete && row.schemaKnown
-			if row.schemaKnown {
-				if hubFingerprint == "" {
-					hubFingerprint = row.schemaSet
-				} else if hubFingerprint != row.schemaSet {
+	} else {
+		var organizations []Organization
+		organizations, err = s.registry.List(ctx)
+		readyOrganizations := 0
+		dbHealthy = err == nil && s.auth.store.db.PingContext(ctx) == nil
+		if dbHealthy {
+			factsComplete = true
+			for _, organization := range organizations {
+				switch organization.State {
+				case "ready":
+					hubApplicable = true
+					readyOrganizations++
+				case "requested", "allocating":
+					hubApplicable = true
+					factsComplete = false
+				case "failed", "disabled", "deleting", "deleted":
+				default:
+					hubApplicable = true
 					factsComplete = false
 				}
 			}
+			rows := s.tenantHealth(ctx, organizations)
+			running := 0
+			var hubFingerprint string
+			for _, row := range rows {
+				if row.Running {
+					running++
+				}
+				migration.SchemaVersion = max(migration.SchemaVersion, row.migration.SchemaVersion)
+				migration.MigrationsRunning = migration.MigrationsRunning || row.migration.MigrationsRunning
+				factsComplete = factsComplete && row.schemaKnown
+				if row.schemaKnown {
+					if hubFingerprint == "" {
+						hubFingerprint = row.schemaSet
+					} else if hubFingerprint != row.schemaSet {
+						factsComplete = false
+					}
+				}
+			}
+			migration.SchemaFingerprint = hubFingerprint
+			factsComplete = factsComplete && len(rows) == readyOrganizations
+			if running == len(rows) {
+				status, code = "ok", http.StatusOK
+			}
+		} else {
+			factsComplete = false
 		}
-		migration.SchemaFingerprint = hubFingerprint
-		factsComplete = factsComplete && len(rows) == readyOrganizations
-		if running == len(rows) {
-			status, code = "ok", http.StatusOK
-		}
+	}
+	if dbHealthy {
 		if registryApplicable {
 			registrySchema, err = s.registry.store.schemaVersion(ctx)
 			if err == nil {
@@ -180,8 +210,6 @@ func (s *Service) health(c echo.Context) error {
 			status, code = "unavailable", http.StatusServiceUnavailable
 			factsComplete = false
 		}
-	} else {
-		factsComplete = false
 	}
 	return c.JSON(code, struct {
 		hubserver.MigrationHealth

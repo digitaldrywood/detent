@@ -13,7 +13,6 @@ import (
 	"mime"
 	"net/http"
 	"os"
-	"slices"
 	"strings"
 	"time"
 
@@ -567,52 +566,82 @@ const supersededDiffFleetBudget = 500
 const supersededDiffOrgLimit = 50
 const supersededDiffMaxOrgsPerTick = 50
 
+const (
+	attachmentSweepDefaultMaxOrgs   = 16
+	attachmentSweepDefaultWorkLimit = 100
+)
+
+func (s *Service) attachmentSweepBudgets() (maxOrgs, workBudget int) {
+	maxOrgs = s.config.attachmentSweepMaxOrgs
+	if maxOrgs <= 0 {
+		maxOrgs = attachmentSweepDefaultMaxOrgs
+	}
+	workBudget = s.config.attachmentSweepWorkBudget
+	if workBudget <= 0 {
+		workBudget = attachmentSweepDefaultWorkLimit
+	}
+	return maxOrgs, workBudget
+}
+
 func (s *Service) sweepAttachments(ctx context.Context) {
-	if (s.attachments == nil && s.config.ArchiveCredentials == nil) || s.config.Now().Before(s.attachmentSweepAt) {
+	if s.attachments == nil && s.config.ArchiveCredentials == nil {
 		return
 	}
-	s.attachmentSweepAt = s.config.Now().Add(time.Hour)
-	organizations, err := s.registry.List(ctx)
+	if s.attachmentSweepCursor == "" && s.config.Now().Before(s.attachmentSweepAt) {
+		return
+	}
+	maxOrgs, workBudget := s.attachmentSweepBudgets()
+	s.pruneSupersededDiffs(ctx, maxOrgs)
+	page, err := s.registry.ReadyOrganizationsPage(ctx, s.attachmentSweepCursor, maxOrgs+1)
 	if err != nil {
 		s.config.Logger.Warn("attachment retention registry unavailable")
 		return
 	}
-	s.pruneSupersededDiffs(ctx, organizations)
-	for _, organization := range organizations {
-		if organization.State != "ready" {
-			continue
+	hasMore := len(page) > maxOrgs
+	if hasMore {
+		page = page[:maxOrgs]
+	}
+	remaining := workBudget
+	completedAll := true
+	for _, organization := range page {
+		if ctx.Err() != nil || remaining <= 0 {
+			completedAll = false
+			break
 		}
-		if err := s.sweepOrganizationAttachments(ctx, organization); err != nil {
+		used, err := s.sweepOrganizationAttachmentsBudgeted(ctx, organization, remaining)
+		if err != nil {
 			s.config.Logger.Warn("attachment retention failed", "organization", organization.ID)
 		}
+		remaining -= max(1, used)
+		s.attachmentSweepCursor = organization.ID
+	}
+	if completedAll && !hasMore {
+		s.attachmentSweepCursor = ""
+		s.attachmentSweepAt = s.config.Now().Add(time.Hour)
 	}
 }
 
-func (s *Service) pruneSupersededDiffs(ctx context.Context, organizations []Organization) {
-	if len(organizations) == 0 {
+func (s *Service) pruneSupersededDiffs(ctx context.Context, maxOrgs int) {
+	limitOrgs := min(supersededDiffMaxOrgsPerTick, maxOrgs)
+	if limitOrgs <= 0 {
+		limitOrgs = supersededDiffMaxOrgsPerTick
+	}
+	page, err := s.registry.ReadyOrganizationsPage(ctx, s.diffSweepCursor, limitOrgs+1)
+	if err != nil {
 		return
 	}
-	start := 0
-	if s.diffSweepCursor != "" {
-		idx, found := slices.BinarySearchFunc(organizations, s.diffSweepCursor, func(o Organization, target string) int {
-			return strings.Compare(o.ID, target)
-		})
-		if found {
-			idx++
-		}
-		if idx < len(organizations) {
-			start = idx
-		}
+	hasMore := len(page) > limitOrgs
+	if hasMore {
+		page = page[:limitOrgs]
 	}
 	remaining := supersededDiffFleetBudget
-	visited := 0
-	for offset := 0; offset < len(organizations) && remaining > 0 && visited < supersededDiffMaxOrgsPerTick; offset++ {
-		organization := organizations[(start+offset)%len(organizations)]
-		s.diffSweepCursor = organization.ID
-		visited++
-		if organization.State != "ready" {
-			continue
+	completedAll := true
+	for _, organization := range page {
+		if ctx.Err() != nil || remaining <= 0 {
+			completedAll = false
+			break
 		}
+		s.diffSweepCursor = organization.ID
 		limit := min(supersededDiffOrgLimit, remaining)
 		pruned, err := s.pruneOrganizationSupersededDiffs(ctx, organization, limit)
 		if err != nil {
@@ -620,7 +649,10 @@ func (s *Service) pruneSupersededDiffs(ctx context.Context, organizations []Orga
 			remaining -= limit
 			continue
 		}
-		remaining -= pruned
+		remaining -= max(1, pruned)
+	}
+	if completedAll && !hasMore {
+		s.diffSweepCursor = ""
 	}
 }
 
@@ -642,37 +674,52 @@ func (s *Service) pruneOrganizationSupersededDiffs(ctx context.Context, organiza
 }
 
 func (s *Service) sweepOrganizationAttachments(ctx context.Context, organization Organization) error {
+	_, workBudget := s.attachmentSweepBudgets()
+	_, err := s.sweepOrganizationAttachmentsBudgeted(ctx, organization, workBudget)
+	return err
+}
+
+func (s *Service) sweepOrganizationAttachmentsBudgeted(ctx context.Context, organization Organization, workBudget int) (int, error) {
 	status, raw, err := s.serviceCall(ctx, organization, "/internal/v1/attachments/expired", attachment.DeletionScan{Archives: true}, nil)
+	used := 1
 	if err != nil {
-		return err
+		return used, err
 	}
 	if status != http.StatusOK {
-		return errors.New("attachment retention metadata unavailable")
+		return used, errors.New("attachment retention metadata unavailable")
 	}
 	var records []attachment.AttachmentDeletionReceipt
 	if err := json.Unmarshal(raw, &records); err != nil {
-		return err
+		return used, err
 	}
 	var deletionErr error
 	for _, record := range records {
+		if used >= workBudget {
+			break
+		}
 		unlock := s.attachmentLocks.lock(organization.ID, true)
 		err := s.removeAttachment(ctx, organization, record, "entry")
 		unlock()
+		used++
 		deletionErr = errors.Join(deletionErr, err)
 	}
-	if s.attachments == nil {
-		return deletionErr
+	if s.attachments == nil || used >= workBudget {
+		return used, deletionErr
 	}
 	for _, objects := range []struct{ prefix, endpoint string }{
 		{"attachments/", "/internal/v1/attachments/exists"},
 		{"attempt-diffs/", "/internal/v1/diff-bodies/exists"},
 		{"blobs/sha256/", "/internal/v1/attachments/exists"},
 	} {
-		if err := s.sweepAttachmentOrphans(ctx, organization, objects.prefix, objects.endpoint); err != nil {
-			return errors.Join(deletionErr, err)
+		if used >= workBudget {
+			break
 		}
+		if err := s.sweepAttachmentOrphans(ctx, organization, objects.prefix, objects.endpoint); err != nil {
+			return used, errors.Join(deletionErr, err)
+		}
+		used++
 	}
-	return deletionErr
+	return used, deletionErr
 }
 
 func (s *Service) sweepAttachmentOrphans(ctx context.Context, organization Organization, namespace, endpoint string) error {

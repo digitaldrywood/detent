@@ -86,10 +86,13 @@ type Config struct {
 	AttachmentTransport http.RoundTripper
 	platformEmailSender auth.EmailSender
 
-	tenantStartTimeout  time.Duration
-	tenantRequestBudget time.Duration
-	platformDeadline    time.Duration
-	reloadSignals       <-chan os.Signal
+	tenantStartTimeout           time.Duration
+	tenantRequestBudget          time.Duration
+	platformDeadline             time.Duration
+	reloadSignals                <-chan os.Signal
+	attachmentSweepMaxOrgs       int
+	attachmentSweepWorkBudget    int
+	githubRouteDiscoveryPageSize int
 }
 
 func ValidateConfig(c Config) error { return c.validate() }
@@ -128,38 +131,41 @@ func (c Config) validate() error {
 }
 
 type Service struct {
-	notifications     *platformNotifications
-	runtime           atomic.Pointer[entryRuntime]
-	allowlist         atomic.Pointer[signupAllowlist]
-	reloadMu          sync.Mutex
-	keyMCP            *mcp.HTTPHandler
-	administration    *operatoradmin.Executor
-	config            Config
-	sharedHub         *sharedHub
-	registry          *Registry
-	auth              *authStore
-	echo              *echo.Echo
-	secure            bool
-	transports        sync.Map
-	mutationMu        sync.Mutex
-	verified          sessionVerifications
-	refreshes         keylock.Mutex
-	attachments       attachment.Storage
-	attachmentLocks   attachmentLocks
-	attachmentSweepAt time.Time
-	diffSweepCursor   string
-	githubWebhooks    *webhooks.Service
+	notifications         *platformNotifications
+	runtime               atomic.Pointer[entryRuntime]
+	allowlist             atomic.Pointer[signupAllowlist]
+	reloadMu              sync.Mutex
+	keyMCP                *mcp.HTTPHandler
+	administration        *operatoradmin.Executor
+	config                Config
+	sharedHub             *sharedHub
+	registry              *Registry
+	auth                  *authStore
+	echo                  *echo.Echo
+	secure                bool
+	transports            sync.Map
+	mutationMu            sync.Mutex
+	verified              sessionVerifications
+	refreshes             keylock.Mutex
+	attachments           attachment.Storage
+	attachmentLocks       attachmentLocks
+	attachmentSweepAt     time.Time
+	attachmentSweepCursor string
+	diffSweepCursor       string
+	githubWebhooks        *webhooks.Service
 
-	stopAuthReseal    context.CancelFunc
-	authResealDone    chan struct{}
-	stopOAuthBackfill context.CancelFunc
-	oauthBackfillDone chan struct{}
-	stopAllocator     context.CancelFunc
-	allocatorDone     chan struct{}
-	wake              chan struct{}
-	stopBilling       context.CancelFunc
-	billingDone       chan struct{}
-	closePlatformMCP  func() error
+	stopWebhookDiscovery context.CancelFunc
+	webhookDiscoveryDone chan struct{}
+	stopAuthReseal       context.CancelFunc
+	authResealDone       chan struct{}
+	stopOAuthBackfill    context.CancelFunc
+	oauthBackfillDone    chan struct{}
+	stopAllocator        context.CancelFunc
+	allocatorDone        chan struct{}
+	wake                 chan struct{}
+	stopBilling          context.CancelFunc
+	billingDone          chan struct{}
+	closePlatformMCP     func() error
 }
 
 func Open(ctx context.Context, cfg Config) (result *Service, resultErr error) {
@@ -258,7 +264,7 @@ func Open(ctx context.Context, cfg Config) (result *Service, resultErr error) {
 	service.routes()
 	service.registerPlatformCredits(ctx)
 	service.startAllocator(ctx)
-	if err := service.initializeGitHubRoutes(ctx); err != nil {
+	if err := service.startGitHubRouteDiscovery(ctx); err != nil {
 		return nil, errors.Join(err, service.CloseContext(ctx))
 	}
 	service.startBillingWorker(ctx)
@@ -302,6 +308,10 @@ func (s *Service) CloseContext(ctx context.Context) error {
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 		keyErr = s.keyMCP.Shutdown(ctx)
 		cancel()
+	}
+	if s.stopWebhookDiscovery != nil {
+		s.stopWebhookDiscovery()
+		<-s.webhookDiscoveryDone
 	}
 	if s.stopAuthReseal != nil {
 		s.stopAuthReseal()

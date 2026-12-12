@@ -12,6 +12,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -719,6 +720,380 @@ func TestSharedHubGitHubAppBackendsAdvanceQueuedIntake(t *testing.T) {
 	}
 	if calls := graphqlCalls.Load(); calls < 1 {
 		t.Fatalf("GitHub GraphQL discovery calls = %d, want >= 1", calls)
+	}
+}
+
+func TestSharedHubServesExistingOrganizationsWithoutAllocation(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping Postgres shared Hub without allocation test in -short mode")
+	}
+
+	admin := clihangHubTemplate.Database(t)
+	var dbName, address, directory string
+	var port uint16
+	if err := admin.QueryRowContext(t.Context(), `SELECT current_database(), current_setting('port')::integer,
+		COALESCE(host(inet_server_addr()), current_setting('unix_socket_directories')), current_setting('data_directory')`).Scan(
+		&dbName, &port, &address, &directory); err != nil {
+		t.Fatal(err)
+	}
+	host := address
+	if address == "." {
+		host = directory
+	}
+
+	makeRole := func(prefix, roleGroup string) pgtransport.Connection {
+		t.Helper()
+		conn := pgtransport.Connection{
+			Host:     host,
+			Port:     port,
+			Database: dbName,
+			User:     prefix + strings.ReplaceAll(uuid.NewString(), "-", ""),
+			Password: uuid.NewString(),
+			SSLMode:  "disable",
+		}
+		role := pgx.Identifier{conn.User}.Sanitize()
+		if _, err := admin.ExecContext(t.Context(), "CREATE ROLE "+role+" LOGIN PASSWORD "+pgtransport.QuoteLiteral(conn.Password)+" IN ROLE "+roleGroup); err != nil {
+			t.Fatalf("create role %s: %v", roleGroup, err)
+		}
+		return conn
+	}
+
+	platformConn := makeRole("shared_plat_", "detent_platform_v2")
+	runtimeConn := makeRole("shared_rt_", "detent_runtime_v2")
+	if _, err := admin.ExecContext(t.Context(), "ALTER DATABASE "+pgx.Identifier{dbName}.Sanitize()+" CONNECTION LIMIT 12"); err != nil {
+		t.Fatal(err)
+	}
+	platformPoolCfg, err := platformConn.PoolConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertionKey := base64.StdEncoding.EncodeToString(priv.Seed())
+	secretKey := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x42}, 32))
+
+	stateDir := t.TempDir()
+	configPath := filepath.Join(stateDir, "cloud.yaml")
+	cloudYAML := fmt.Sprintf(`storage:
+  backend: postgres
+  postgres_dsn_env: PLATFORM_POSTGRES_DSN
+  max_connections: 3
+  serving_connections: 1
+  background_connections: 1
+tenant_postgres:
+  host: %s
+  port: %d
+  database: %s
+  user: %s
+  password_env: TENANT_DATABASE_PASSWORD
+  sslmode: disable
+  max_connections: 3
+  serving_connections: 1
+  background_connections: 1
+public_url: https://hub.example.test
+listen: 127.0.0.1:8017
+state_directory: %s
+platform:
+  bootstrap_admin_email: operator@example.test
+assertion:
+  issuer: detent-cloud
+workos:
+  client_id: client_example
+attachments:
+  endpoint: https://storage.example.test
+  bucket: example-bucket
+  region: us-east-1
+`, host, port, dbName, runtimeConn.User, stateDir)
+	if err := os.WriteFile(configPath, []byte(cloudYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	env := map[string]string{
+		"PLATFORM_POSTGRES_DSN":                platformPoolCfg.ConnString(),
+		"TENANT_DATABASE_PASSWORD":             runtimeConn.Password,
+		"WORKOS_API_KEY":                       "sk_test",
+		"DETENT_CLOUD_ASSERTION_KEY":           assertionKey,
+		"DETENT_HUB_SECRET_KEYS":               fmt.Sprintf(`{"1":%q}`, secretKey),
+		"DETENT_HUB_SECRET_KEY_VERSION":        "1",
+		"DETENT_ATTACHMENTS_ACCESS_KEY_ID":     "access_example",
+		"DETENT_ATTACHMENTS_SECRET_ACCESS_KEY": "secret_example",
+	}
+	lookupEnv := func(name string) string { return env[name] }
+
+	cfg, err := readCloudConfig(configPath, lookupEnv)
+	if err != nil {
+		t.Fatalf("readCloudConfig without allocation: %v", err)
+	}
+	if cfg.Allocation != nil {
+		t.Fatalf("expected Allocation to be nil when omitted, got %+v", cfg.Allocation)
+	}
+	if cfg.SharedHub == nil {
+		t.Fatal("expected SharedHub to be configured when tenant_postgres is set and allocation is omitted")
+	}
+	attachmentTransport := newCLIMemoryAttachmentTransport()
+	cfg.AttachmentTransport = attachmentTransport
+	seedStorage, err := attachment.NewStorage(t.Context(), *cfg.Attachments, attachmentTransport)
+	if err != nil {
+		t.Fatalf("seed attachment.NewStorage: %v", err)
+	}
+	seedArchives, ok := seedStorage.(attachment.ArchiveStorage)
+	if !ok {
+		t.Fatal("seed attachment storage does not implement ArchiveStorage")
+	}
+	seedDetails := cliArchiveDetailStore{storage: seedArchives}
+
+	now := time.Now().UTC().Truncate(time.Second)
+	type orgFixture struct {
+		id          string
+		slug        string
+		providerID  string
+		name        string
+		projectID   string
+		projectName string
+		token       string
+	}
+	orgs := []orgFixture{
+		{id: "org_alpha", slug: "alpha", providerID: "porg_alpha", name: "Alpha", projectID: "prj_alpha", projectName: "alpha-project"},
+		{id: "org_beta", slug: "beta", providerID: "porg_beta", name: "Beta", projectID: "prj_beta", projectName: "beta-project"},
+	}
+
+	rt, err := hubserver.OpenHostedRuntime(t.Context(), cfg.SharedHub.Postgres)
+	if err != nil {
+		t.Fatalf("OpenHostedRuntime for seeding: %v", err)
+	}
+	for i := range orgs {
+		org := &orgs[i]
+		// Pre-seed existing ready organizations with legacy Unix socket endpoints (no listeners exist).
+		if _, err := admin.ExecContext(t.Context(),
+			`INSERT INTO platform.organizations(id,slug,provider_id,name,state,endpoint,generation,managed,created_at,updated_at) VALUES($1,$2,$3,$4,'ready',$5,1,true,$6,$6)`,
+			org.id, org.slug, org.providerID, org.name, "unix:/nonexistent/no-listener-"+org.id+".sock", now,
+		); err != nil {
+			t.Fatalf("seed organization %s: %v", org.id, err)
+		}
+		spec := cloudentry.TenantSpec{
+			Organization: cloudentry.Organization{
+				ID: org.id, Slug: org.slug, ProviderID: org.providerID, Name: org.name, State: "ready", Generation: 1,
+			},
+			PublicURL:       cfg.PublicURL,
+			Issuer:          cfg.Issuer,
+			PublicKey:       cloudassert.PublicKeyOf(cfg.SigningKey),
+			ArchiveContents: attachment.ArchiveContents{Storage: seedArchives},
+			RunDetails:      seedDetails,
+		}
+		raw, err := cfg.SharedHub.Configure(spec)
+		if err != nil {
+			t.Fatalf("configure %s: %v", org.id, err)
+		}
+		hubCfg, err := cfg.SharedHub.TenantConfig(raw, spec)
+		if err != nil {
+			t.Fatalf("tenant config %s: %v", org.id, err)
+		}
+		if err := rt.ProvisionTenant(t.Context(), tracker.OrganizationID(org.id), org.name, org.slug, hubCfg); err != nil {
+			t.Fatalf("provision %s: %v", org.id, err)
+		}
+		principalID := "tok_owner_" + org.slug
+		userID := "usr_owner_" + org.slug
+		if _, err := admin.ExecContext(t.Context(),
+			`INSERT INTO public.api_tokens(organization_id,id,name,token_hash,token_fingerprint,scope,native_only,operator_project_access,hosted_user_id,hosted_membership_id,key_kind,created_at,updated_at) VALUES($1,$2,'Owner',$3,'','admin',false,'all','','','service',$4,$4)`,
+			org.id, principalID, apikey.HashToken("owner-token-"+org.slug), now,
+		); err != nil {
+			t.Fatalf("seed api_token %s: %v", org.id, err)
+		}
+		if _, err := admin.ExecContext(t.Context(),
+			`INSERT INTO public.hosted_members(organization_id,user_id,email,membership_id,role,active,principal_id,notify_issues,created_at,updated_at) VALUES($1,$2,$3,$4,'owner',true,$5,true,$6,$6)`,
+			org.id, userID, org.slug+"@example.test", "om_"+org.slug, principalID, now,
+		); err != nil {
+			t.Fatalf("seed hosted_member %s: %v", org.id, err)
+		}
+		tenantSvc, err := rt.OpenTenant(t.Context(), tracker.OrganizationID(org.id), hubCfg)
+		if err != nil {
+			t.Fatalf("OpenTenant %s: %v", org.id, err)
+		}
+		rawBody, err := json.Marshal(map[string]any{
+			"name":          "create_hosted_project",
+			"connection_id": "conn_" + org.slug,
+			"arguments": map[string]any{
+				"request_id": "create-proj-" + org.slug,
+				"input": map[string]any{
+					"name":         org.projectName,
+					"grant_access": true,
+				},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		claimID, err := cloudassert.NewID()
+		if err != nil {
+			t.Fatal(err)
+		}
+		issued := time.Now().UTC()
+		assertion, err := cloudassert.Sign(priv, cloudassert.Claims{
+			Issuer:               cfg.Issuer,
+			Audience:             org.id,
+			ProviderOrganization: org.providerID,
+			Subject:              userID,
+			Role:                 "owner",
+			Generation:           1,
+			Kind:                 cloudassert.KindKey,
+			Method:               http.MethodPost,
+			Path:                 "/internal/v1/keys/call",
+			BodyDigest:           cloudassert.BodyDigest(rawBody),
+			IssuedAt:             issued,
+			ExpiresAt:            issued.Add(30 * time.Second),
+			ID:                   claimID,
+			Key: &apikey.KeyAuthority{
+				ID:                "key_owner_" + org.slug,
+				CredentialBinding: strings.Repeat("b", 64),
+				Kind:              "personal",
+				Permission:        apikey.ScopeAdmin,
+				ProjectContext:    apikey.ProjectContext{Access: "all"},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		seedReq := httptest.NewRequest(http.MethodPost, "/internal/v1/keys/call", bytes.NewReader(rawBody))
+		seedReq.Header.Set("Content-Type", "application/json")
+		seedReq.Header.Set(cloudassert.Header, assertion)
+		seedRec := httptest.NewRecorder()
+		tenantSvc.Handler().ServeHTTP(seedRec, seedReq)
+		_ = tenantSvc.Close()
+		if seedRec.Code != http.StatusOK {
+			t.Fatalf("seed project for %s = %d body=%s", org.id, seedRec.Code, seedRec.Body.String())
+		}
+		if err := admin.QueryRowContext(t.Context(), `SELECT id FROM public.projects WHERE organization_id=$1 ORDER BY created_at DESC LIMIT 1`, org.id).Scan(&org.projectID); err != nil {
+			t.Fatalf("lookup seeded project %s: %v", org.id, err)
+		}
+		token, err := apikey.GenerateToken()
+		if err != nil {
+			t.Fatal(err)
+		}
+		org.token = token
+		keyID := "key_" + org.slug
+		if _, err := admin.ExecContext(t.Context(),
+			`INSERT INTO platform.access_keys(id,token_hash,name,kind,owner_subject,owner_email,permission,access_context,service_organization_id,created_at) VALUES($1,$2,$3,'service',$4,$5,'write','selected',$6,$7)`,
+			keyID, apikey.HashToken(token), org.name+" Service", "svc_"+org.slug, org.slug+"@example.test", org.id, now,
+		); err != nil {
+			t.Fatalf("insert service key %s: %v", org.id, err)
+		}
+		if _, err := admin.ExecContext(t.Context(),
+			`INSERT INTO platform.access_key_organizations(organization_id,key_id,project_access,selected) VALUES($1,$2,'all',true)`,
+			org.id, keyID,
+		); err != nil {
+			t.Fatalf("insert service key org %s: %v", org.id, err)
+		}
+	}
+	if err := rt.Close(); err != nil {
+		t.Fatalf("close seeding HostedRuntime: %v", err)
+	}
+
+	service, err := cloudentry.Open(t.Context(), cfg)
+	if err != nil {
+		t.Fatalf("cloudentry.Open without allocation: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := service.Close(); err != nil {
+			t.Errorf("close cloudentry service: %v", err)
+		}
+	})
+
+	for _, org := range orgs {
+		req := httptest.NewRequest(http.MethodGet, "https://hub.example.test/api/v2/organizations/"+org.id+"/projects/"+org.projectID, nil)
+		req.Header.Set("Authorization", "Bearer "+org.token)
+		req.Header.Set("Accept", "application/json")
+		rec := httptest.NewRecorder()
+		service.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET project for %s without allocation = %d body=%s", org.id, rec.Code, rec.Body.String())
+		}
+		var project struct {
+			ID   string `json:"project_id"`
+			Name string `json:"name"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &project); err != nil {
+			t.Fatalf("decode project for %s: %v (%s)", org.id, err, rec.Body.String())
+		}
+		if project.ID != org.projectID || project.Name != org.projectName {
+			t.Fatalf("project for %s = %+v, want {ID:%s Name:%s}", org.id, project, org.projectID, org.projectName)
+		}
+	}
+
+	// Cross-organization request with alpha's key against beta's project is refused.
+	crossReq := httptest.NewRequest(http.MethodGet, "https://hub.example.test/api/v2/organizations/org_beta/projects/"+orgs[1].projectID, nil)
+	crossReq.Header.Set("Authorization", "Bearer "+orgs[0].token)
+	crossReq.Header.Set("Accept", "application/json")
+	crossRec := httptest.NewRecorder()
+	service.Handler().ServeHTTP(crossRec, crossReq)
+	if crossRec.Code != http.StatusForbidden && crossRec.Code != http.StatusUnauthorized {
+		t.Fatalf("cross-organization GET = %d body=%s, want 401 or 403", crossRec.Code, crossRec.Body.String())
+	}
+}
+
+type cliArchiveDetailStore struct {
+	storage attachment.ArchiveStorage
+}
+
+func (s cliArchiveDetailStore) StoreDetail(ctx context.Context, organization string, content []byte) (attachment.ArchiveReference, error) {
+	ref, compressed, err := attachment.PrepareArchive(organization, 1, bytes.NewReader(content))
+	if err != nil {
+		return ref, err
+	}
+	if err := s.storage.PutArchive(ctx, ref, compressed); err != nil {
+		return ref, err
+	}
+	if err := attachment.StoreArchive(ctx, s.storage, organization, ref, compressed); err != nil {
+		return ref, err
+	}
+	return ref, nil
+}
+
+func (s cliArchiveDetailStore) ReadDetail(ctx context.Context, organization string, ref attachment.ArchiveReference) ([]byte, error) {
+	return attachment.ReadArchive(ctx, s.storage, organization, ref)
+}
+
+type cliMemoryAttachmentTransport struct {
+	mu      sync.Mutex
+	objects map[string][]byte
+}
+
+func newCLIMemoryAttachmentTransport() *cliMemoryAttachmentTransport {
+	return &cliMemoryAttachmentTransport{objects: make(map[string][]byte)}
+}
+
+func (t *cliMemoryAttachmentTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.Header.Get("Authorization") == "" {
+		return &http.Response{StatusCode: http.StatusForbidden, Header: make(http.Header), Body: http.NoBody, Request: r}, nil
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	key := r.URL.Path
+	switch r.Method {
+	case http.MethodPut:
+		var body []byte
+		if r.Body != nil {
+			var err error
+			body, err = io.ReadAll(r.Body)
+			if err != nil {
+				return nil, err
+			}
+		}
+		t.objects[key] = body
+		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: http.NoBody, Request: r}, nil
+	case http.MethodGet:
+		data, ok := t.objects[key]
+		if !ok {
+			return &http.Response{StatusCode: http.StatusNotFound, Header: make(http.Header), Body: http.NoBody, Request: r}, nil
+		}
+		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(bytes.NewReader(data)), ContentLength: int64(len(data)), Request: r}, nil
+	case http.MethodDelete:
+		delete(t.objects, key)
+		return &http.Response{StatusCode: http.StatusNoContent, Header: make(http.Header), Body: http.NoBody, Request: r}, nil
+	default:
+		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: http.NoBody, Request: r}, nil
 	}
 }
 

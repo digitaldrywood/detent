@@ -3,14 +3,21 @@ package cloudentry
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
+	"net/http/httptest"
 	"runtime"
+	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -521,5 +528,426 @@ func TestSharedHubSchedulerPagesWhileServingSlotsOccupied(t *testing.T) {
 	}
 	if len(tenants) != 2 || tenants[0].Organization != "org_page_a" || tenants[1].Organization != "org_page_b" {
 		t.Fatalf("sharedHub.Page = %+v, want [org_page_a, org_page_b]", tenants)
+	}
+}
+
+func TestSharedHubAttachmentSweepBoundedWithCursor(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping Postgres attachment sweep budget test in -short mode")
+	}
+
+	var mu sync.Mutex
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	getNow := func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		mu.Lock()
+		now = now.Add(d)
+		mu.Unlock()
+	}
+
+	var visited []string
+	var logs lockedBuffer
+	cfg := secretEntryConfig(t, &logs)
+	cfg.Provider = newFakeProvider()
+	cfg.Now = getNow
+	cfg.attachmentSweepMaxOrgs = 2
+	cfg.attachmentSweepWorkBudget = 10
+	cfg.Transport = func(organization Organization) (http.RoundTripper, error) {
+		return handlerTransport{http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/internal/v1/attachments/expired":
+				mu.Lock()
+				visited = append(visited, organization.ID)
+				mu.Unlock()
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`[]`))
+			case "/internal/v1/diff-bodies/prune":
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"pruned":0}`))
+			default:
+				w.WriteHeader(http.StatusOK)
+			}
+		})}, nil
+	}
+	entryPostgresConfig(t)(&cfg)
+
+	service, err := Open(t.Context(), cfg)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := service.Close(); err != nil {
+			t.Errorf("close: %v", err)
+		}
+	})
+	// Stop the background allocator goroutine so this test drives sweepAttachments deterministically.
+	if err := service.closeAllocator(); err != nil {
+		t.Fatalf("closeAllocator: %v", err)
+	}
+	// Reset sweep state and register 5 ready organizations.
+	service.attachmentSweepCursor = ""
+	service.diffSweepCursor = ""
+	service.attachmentSweepAt = getNow().Add(time.Hour)
+
+	orgIDs := []string{"org_sweep_01", "org_sweep_02", "org_sweep_03", "org_sweep_04", "org_sweep_05"}
+	for _, id := range orgIDs {
+		if _, err := service.Registry().Register(t.Context(), Organization{
+			ID: id, Slug: id, ProviderID: "p" + id, Name: id, State: "ready", Endpoint: testSocketEndpoint(id + ".sock"), Generation: 1,
+		}); err != nil {
+			t.Fatalf("register %s: %v", id, err)
+		}
+	}
+
+	// Advance past the hourly sweep deadline.
+	advance(2 * time.Hour)
+	takeVisited := func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		out := append([]string(nil), visited...)
+		visited = nil
+		return out
+	}
+
+	// Pass 1: bounded to 2 organizations.
+	service.sweepAttachments(t.Context())
+	if got := takeVisited(); !slices.Equal(got, []string{"org_sweep_01", "org_sweep_02"}) {
+		t.Fatalf("pass 1 visited = %v, want [org_sweep_01 org_sweep_02]", got)
+	}
+	if service.attachmentSweepCursor != "org_sweep_02" {
+		t.Fatalf("pass 1 cursor = %q, want org_sweep_02", service.attachmentSweepCursor)
+	}
+
+	// Pass 2: continues from cursor without waiting another hour.
+	service.sweepAttachments(t.Context())
+	if got := takeVisited(); !slices.Equal(got, []string{"org_sweep_03", "org_sweep_04"}) {
+		t.Fatalf("pass 2 visited = %v, want [org_sweep_03 org_sweep_04]", got)
+	}
+	if service.attachmentSweepCursor != "org_sweep_04" {
+		t.Fatalf("pass 2 cursor = %q, want org_sweep_04", service.attachmentSweepCursor)
+	}
+
+	// Pass 3: reaches the remaining organization and resets cursor for the next hour.
+	service.sweepAttachments(t.Context())
+	if got := takeVisited(); !slices.Equal(got, []string{"org_sweep_05"}) {
+		t.Fatalf("pass 3 visited = %v, want [org_sweep_05]", got)
+	}
+	if service.attachmentSweepCursor != "" {
+		t.Fatalf("pass 3 cursor = %q, want empty", service.attachmentSweepCursor)
+	}
+
+	// Pass 4 (same clock): nothing runs until the next hourly window.
+	service.sweepAttachments(t.Context())
+	if got := takeVisited(); len(got) != 0 {
+		t.Fatalf("pass 4 before next hour visited = %v, want none", got)
+	}
+
+	// Verify work budget also bounds a single pass when maxOrgs is larger.
+	service.config.attachmentSweepMaxOrgs = 5
+	service.config.attachmentSweepWorkBudget = 2
+	advance(2 * time.Hour)
+	service.sweepAttachments(t.Context())
+	if got := takeVisited(); len(got) > 2 || len(got) == 0 {
+		t.Fatalf("work-budgeted pass visited = %v, want 1..2 organizations", got)
+	}
+	if service.attachmentSweepCursor == "" {
+		t.Fatal("expected continuation cursor after work-budgeted pass")
+	}
+}
+
+func TestSharedHubGitHubRouteDiscoveryDoesNotBlockServing(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping Postgres webhook route discovery test in -short mode")
+	}
+
+	admin := requiredSharedPostgresDatabase(t)
+	platformConn := createPostgresRoleConnection(t, admin, postgres.PlatformRoleName)
+	platformPoolCfg, err := platformConn.PoolConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	for _, id := range []string{"org_wh_1", "org_wh_2", "org_wh_3"} {
+		if _, err := admin.ExecContext(t.Context(),
+			`INSERT INTO platform.organizations(id,slug,provider_id,name,state,endpoint,generation,managed,created_at,updated_at) VALUES($1,$1,$2,$1,'ready',$3,1,false,$4,$4)`,
+			id, "p"+id, testSocketEndpoint(id+".sock"), now,
+		); err != nil {
+			t.Fatalf("seed %s: %v", id, err)
+		}
+	}
+
+	blocked := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
+
+	var refreshed sync.Map
+	var deliveredTo atomic.Value
+	secret := []byte("example-webhook-secret")
+	objects := newSpacesFixture(t, false)
+	attachments := objects.Config()
+	attachments.Endpoint = "https://storage.example.test"
+
+	var logs lockedBuffer
+	cfg := secretEntryConfig(t, &logs)
+	cfg.Provider = newFakeProvider()
+	cfg.Now = time.Now
+	cfg.Storage = StorageConfig{
+		Backend:     "postgres",
+		PostgresDSN: platformPoolCfg.ConnString(),
+		Pool:        platformstore.PoolConfig{MaxConnections: 4, ServingConnections: 2, BackgroundConnections: 1},
+	}
+	cfg.Attachments, cfg.AttachmentTransport = &attachments, objects.Transport
+	cfg.GitHubWebhookSecret = secret
+	cfg.githubRouteDiscoveryPageSize = 1
+	cfg.Transport = func(organization Organization) (http.RoundTripper, error) {
+		return handlerTransport{http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/internal/v1/github/repositories":
+				if organization.ID == "org_wh_2" {
+					close(blocked)
+					select {
+					case <-release:
+					case <-r.Context().Done():
+						w.WriteHeader(http.StatusServiceUnavailable)
+						return
+					}
+				}
+				refreshed.Store(organization.ID, true)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = fmt.Fprintf(w, `["example-org/%s"]`, organization.ID)
+			case "/internal/v1/github/webhook":
+				deliveredTo.Store(organization.ID)
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusAccepted)
+				_, _ = w.Write([]byte(`{"duplicate":false}`))
+			default:
+				w.WriteHeader(http.StatusOK)
+			}
+		})}, nil
+	}
+
+	// Open must return immediately without blocking on org_wh_2's slow route refresh.
+	service, err := Open(t.Context(), cfg)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() {
+		releaseOnce.Do(func() { close(release) })
+		if err := service.Close(); err != nil {
+			t.Errorf("close: %v", err)
+		}
+	})
+
+	// Wait until background discovery is actively blocked on org_wh_2.
+	select {
+	case <-blocked:
+	case <-t.Context().Done():
+		t.Fatal("background discovery did not reach org_wh_2")
+	}
+
+	// While org_wh_2 is blocked and org_wh_3 awaits route refresh, the entry still serves requests.
+	if _, ok := refreshed.Load("org_wh_3"); ok {
+		t.Fatal("org_wh_3 should still await route refresh while org_wh_2 is blocked")
+	}
+	loginRec := httptest.NewRecorder()
+	service.Handler().ServeHTTP(loginRec, httptest.NewRequest(http.MethodGet, "https://hub.example.test/login", nil))
+	if loginRec.Code != http.StatusOK && loginRec.Code != http.StatusSeeOther {
+		t.Fatalf("GET /login while discovery pending = %d, want 200 or 303", loginRec.Code)
+	}
+
+	// A webhook arriving before discovery finishes returns 503 so GitHub retries safely.
+	sendWebhook := func(repo string) *httptest.ResponseRecorder {
+		t.Helper()
+		payload := fmt.Sprintf(`{"repository":{"full_name":%q}}`, repo)
+		mac := hmac.New(sha256.New, secret)
+		_, _ = mac.Write([]byte(payload))
+		req := httptest.NewRequest(http.MethodPost, "https://hub.example.test/api/v1/webhooks/github", strings.NewReader(payload))
+		req.Header.Set("X-Hub-Signature-256", "sha256="+hex.EncodeToString(mac.Sum(nil)))
+		req.Header.Set("X-GitHub-Delivery", "delivery-1")
+		req.Header.Set("X-GitHub-Event", "issues")
+		rec := httptest.NewRecorder()
+		service.Handler().ServeHTTP(rec, req)
+		return rec
+	}
+	if rec := sendWebhook("example-org/org_wh_3"); rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("webhook while discovery pending = %d, want 503", rec.Code)
+	}
+
+	// Unblock org_wh_2 and wait for bounded discovery to complete.
+	releaseOnce.Do(func() { close(release) })
+	select {
+	case <-service.webhookDiscoveryDone:
+	case <-t.Context().Done():
+		t.Fatal("background discovery did not finish after release")
+	}
+
+	// Now org_wh_3 is routed and accepts webhooks.
+	if rec := sendWebhook("example-org/org_wh_3"); rec.Code != http.StatusAccepted {
+		t.Fatalf("webhook after discovery = %d body=%s, want 202", rec.Code, rec.Body.String())
+	}
+	if got, _ := deliveredTo.Load().(string); got != "org_wh_3" {
+		t.Fatalf("webhook delivered to %q, want org_wh_3", got)
+	}
+}
+
+func TestSharedHubHealthUsesBoundedAggregates(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping Postgres shared Hub health aggregate test in -short mode")
+	}
+
+	admin := requiredSharedPostgresDatabase(t)
+	platformConn := createPostgresRoleConnection(t, admin, postgres.PlatformRoleName)
+	runtimeConn := createPostgresRoleConnection(t, admin, postgres.RuntimeRoleName)
+	platformPoolCfg, err := platformConn.PoolConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	objects := newSpacesFixture(t, false)
+	keys := sharedHubTestKeyring(t)
+	provider := newFakeProvider()
+	var logs lockedBuffer
+	cfg := secretEntryConfig(t, &logs)
+	cfg.Provider = provider
+	cfg.Now = time.Now
+	cfg.Storage = StorageConfig{
+		Backend:     "postgres",
+		PostgresDSN: platformPoolCfg.ConnString(),
+		Pool:        platformstore.PoolConfig{MaxConnections: 4, ServingConnections: 2, BackgroundConnections: 1},
+	}
+	attachments := objects.Config()
+	attachments.Endpoint = "https://storage.example.test"
+	cfg.Attachments, cfg.AttachmentTransport = &attachments, objects.Transport
+	pubKey := cfg.SigningKey.Public().(ed25519.PublicKey)
+	cfg.SharedHub = &SharedHubConfig{
+		runMaintenance: func(_ *hubmaintenance.Scheduler, ctx context.Context, _ func(error)) error {
+			<-ctx.Done()
+			return ctx.Err()
+		},
+		Postgres: postgres.Config{
+			Connection: runtimeConn,
+			Pool:       postgres.PoolConfig{MaxConnections: 4, ServingConnections: 2, BackgroundConnections: 1},
+		},
+		Configure: func(spec TenantSpec) ([]byte, error) { return []byte(spec.Organization.ID), nil },
+		TenantConfig: func(_ []byte, spec TenantSpec) (hubserver.Config, error) {
+			return hubserver.Config{
+				Hosted: &hostedplans.HostedConfig{
+					OrganizationID:       spec.Organization.ID,
+					WorkOSOrganizationID: spec.Organization.ProviderID,
+					PublicURL:            spec.PublicURL,
+					Provider:             provider,
+					Plans:                sharedHubTestPlans(),
+					SharedEntry: &hostedplans.HostedSharedEntry{
+						Issuer:     spec.Issuer,
+						PublicKeys: []ed25519.PublicKey{pubKey},
+						Generation: spec.Organization.Generation,
+						ResolveKey: spec.ResolveKey,
+					},
+				},
+				SecretKeys:    keys,
+				Logger:        slog.New(slog.NewTextHandler(io.Discard, nil)),
+				Content:       spec.Content,
+				RunDetails:    spec.RunDetails,
+				Icons:         spec.Icons,
+				ArchiveReader: spec.ReadArchive,
+			}, nil
+		},
+	}
+	service, err := Open(t.Context(), cfg)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := service.Close(); err != nil {
+			t.Errorf("close: %v", err)
+		}
+	})
+
+	var tenantHealthCalls atomic.Int64
+	baseTransport := service.config.Transport
+	service.config.Transport = func(org Organization) (http.RoundTripper, error) {
+		rt, err := baseTransport(org)
+		if err != nil {
+			return nil, err
+		}
+		return runtimeTransport(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Path == "/internal/v1/health" {
+				tenantHealthCalls.Add(1)
+			}
+			return rt.RoundTrip(r)
+		}), nil
+	}
+
+	probe := func() (int, struct {
+		Status              string `json:"status"`
+		SchemaVersion       int64  `json:"schema_version"`
+		SchemaFingerprint   string `json:"schema_fingerprint"`
+		HubSchemaApplicable bool   `json:"hub_schema_applicable"`
+		SchemaFactsComplete bool   `json:"schema_facts_complete"`
+	}) {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		service.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://hub.example.test/health", nil))
+		var body struct {
+			Status              string `json:"status"`
+			SchemaVersion       int64  `json:"schema_version"`
+			SchemaFingerprint   string `json:"schema_fingerprint"`
+			HubSchemaApplicable bool   `json:"hub_schema_applicable"`
+			SchemaFactsComplete bool   `json:"schema_facts_complete"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+			t.Fatalf("decode /health: %v (%s)", err, rec.Body.String())
+		}
+		return rec.Code, body
+	}
+
+	for i := 1; i <= 2; i++ {
+		id := fmt.Sprintf("org_health_%02d", i)
+		if _, err := service.Registry().Register(t.Context(), Organization{
+			ID: id, Slug: id, ProviderID: "p" + id, Name: id, State: "ready", Endpoint: testSocketEndpoint(id + ".sock"), Generation: 1,
+		}); err != nil {
+			t.Fatalf("register %s: %v", id, err)
+		}
+	}
+	code, body := probe()
+	if code != http.StatusOK || body.Status != "ok" || !body.HubSchemaApplicable || !body.SchemaFactsComplete || body.SchemaVersion == 0 || body.SchemaFingerprint == "" {
+		t.Fatalf("health with 2 orgs = %d %+v", code, body)
+	}
+	if calls := tenantHealthCalls.Load(); calls != 0 {
+		t.Fatalf("per-tenant health calls with 2 orgs = %d, want 0", calls)
+	}
+
+	// Grow the fleet to 22 ready organizations and verify /health still makes 0 per-tenant calls.
+	for i := 3; i <= 22; i++ {
+		id := fmt.Sprintf("org_health_%02d", i)
+		if _, err := service.Registry().Register(t.Context(), Organization{
+			ID: id, Slug: id, ProviderID: "p" + id, Name: id, State: "ready", Endpoint: testSocketEndpoint(id + ".sock"), Generation: 1,
+		}); err != nil {
+			t.Fatalf("register %s: %v", id, err)
+		}
+	}
+	code, body = probe()
+	if code != http.StatusOK || body.Status != "ok" || !body.HubSchemaApplicable || !body.SchemaFactsComplete {
+		t.Fatalf("health with 22 orgs = %d %+v", code, body)
+	}
+	if calls := tenantHealthCalls.Load(); calls != 0 {
+		t.Fatalf("per-tenant health calls with 22 orgs = %d, want 0", calls)
+	}
+
+	// A pending allocating organization keeps schema_facts_complete false without per-tenant calls.
+	if _, err := admin.ExecContext(t.Context(),
+		`INSERT INTO platform.organizations(id,slug,provider_id,name,state,endpoint,generation,managed,created_at,updated_at) VALUES('org_health_pending','org_health_pending','p_pending','Pending','allocating','unix:/unused/pending.sock',1,true,now(),now())`,
+	); err != nil {
+		t.Fatalf("insert pending org: %v", err)
+	}
+	code, body = probe()
+	if code != http.StatusOK || !body.HubSchemaApplicable || body.SchemaFactsComplete {
+		t.Fatalf("health with pending org = %d %+v, want 200 with schema_facts_complete=false", code, body)
+	}
+	if calls := tenantHealthCalls.Load(); calls != 0 {
+		t.Fatalf("per-tenant health calls with pending org = %d, want 0", calls)
 	}
 }

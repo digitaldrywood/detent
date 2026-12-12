@@ -173,12 +173,16 @@ func tenantConfiguration(config cloudFileConfig) func(cloudentry.TenantSpec) ([]
 		}
 		tenant := hostedFileConfig{
 			OrganizationID: spec.Organization.ID, WorkOSOrganizationID: spec.Organization.ProviderID, PublicURL: spec.PublicURL,
-			Plans: config.Allocation.Entitlements, Billing: config.Allocation.Billing,
-			Conversation:             &hostedConversationFileConfig{Enabled: true},
-			Workspaces:               preserved.Workspaces,
-			EntitlementAdministrator: config.Allocation.EntitlementAdministrator, EntitlementAdminTokenEnv: config.Allocation.EntitlementAdminTokenEnv,
-			SharedEntry: &hostedSharedEntryFileConfig{Issuer: spec.Issuer, PublicKeys: []string{spec.PublicKey}, AllocationGeneration: spec.Organization.Generation},
-			Postgres:    config.TenantPostgres,
+			Conversation: &hostedConversationFileConfig{Enabled: true},
+			Workspaces:   preserved.Workspaces,
+			SharedEntry:  &hostedSharedEntryFileConfig{Issuer: spec.Issuer, PublicKeys: []string{spec.PublicKey}, AllocationGeneration: spec.Organization.Generation},
+			Postgres:     config.TenantPostgres,
+		}
+		if config.Allocation != nil {
+			tenant.Plans = config.Allocation.Entitlements
+			tenant.Billing = config.Allocation.Billing
+			tenant.EntitlementAdministrator = config.Allocation.EntitlementAdministrator
+			tenant.EntitlementAdminTokenEnv = config.Allocation.EntitlementAdminTokenEnv
 		}
 		if spec.Organization.CheckoutPrice != "" {
 			tenant.Plans = hostedplans.CheckoutHostedPlans(tenant.Plans)
@@ -374,13 +378,6 @@ func readCloudConfig(path string, lookupEnv func(string) string) (cloudentry.Con
 			RetryLimit: allocation.RetryLimit, MinFreeDiskBytes: allocation.MinFreeDiskBytes, MinAvailableMemoryBytes: allocation.MinAvailableMemoryBytes,
 			AllowedEmails: allocation.AllowedEmails, AllowedDomains: allocation.AllowedDomains,
 		}
-		if tenantPG != nil {
-			result.SharedHub = &cloudentry.SharedHubConfig{
-				Postgres:     *tenantPG,
-				Configure:    tenantConfiguration(config),
-				TenantConfig: sharedHubTenantConfigWithGitHubApp(lookupEnv, result.GitHubApp),
-			}
-		}
 		if name := allocation.EntitlementAdminTokenEnv; name != "" {
 			result.Allocation.EntitlementAdminToken = []byte(lookupEnv(name))
 		}
@@ -397,6 +394,18 @@ func readCloudConfig(path string, lookupEnv func(string) string) (cloudentry.Con
 		}
 		if err := validateTenantConfiguration(config, key, lookupEnv); err != nil {
 			return cloudentry.Config{}, err
+		}
+	}
+	if tenantPG != nil {
+		result.SharedHub = &cloudentry.SharedHubConfig{
+			Postgres:     *tenantPG,
+			Configure:    tenantConfiguration(config),
+			TenantConfig: sharedHubTenantConfigWithGitHubApp(lookupEnv, result.GitHubApp),
+		}
+		if config.Allocation == nil {
+			if err := validateTenantConfiguration(config, key, lookupEnv); err != nil {
+				return cloudentry.Config{}, err
+			}
 		}
 	}
 	if billingConfig := config.Billing; billingConfig != nil {
