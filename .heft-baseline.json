@@ -23,7 +23,7 @@
     },
     "github.com/digitaldrywood/detent/internal/orchestrator": {
       "files": 97,
-      "loc": 40004,
+      "loc": 39953,
       "test-files": 144,
       "test-funcs": 961
     },
