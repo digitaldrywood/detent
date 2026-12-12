@@ -1491,6 +1491,7 @@ func TestCurrentBaseReworkCheckpointAndPhaseRecovery(t *testing.T) {
 			untrackedTargetSymlink                   bool
 			advanceAfterPausedRebase                 bool
 			advanceAfterPausedUnstaged               bool
+			advanceAfterPausedUnstagedMatchHead      bool
 			advanceAfterPausedDeleted                bool
 			advanceAfterPausedUntrackedAtDeletedPath bool
 			advanceAfterUnmergedStagedAdd            bool
@@ -1624,6 +1625,18 @@ func TestCurrentBaseReworkCheckpointAndPhaseRecovery(t *testing.T) {
 				wantAgentCalls:             2,
 				wantNextPhase:              "implement",
 				wantOnNewBase:              true,
+			},
+			{
+				name:                                "current-base rework with retained paused rebase and unstaged resolution matching paused HEAD preserves exact bytes and unresolved stages against advanced target",
+				retainedLease:                       true,
+				currentBaseWork:                     true,
+				targetPatchIDMismatch:               true,
+				interruptAfterRebase:                true,
+				advanceAfterPausedRebase:            true,
+				advanceAfterPausedUnstagedMatchHead: true,
+				wantAgentCalls:                      2,
+				wantNextPhase:                       "implement",
+				wantOnNewBase:                       true,
 			},
 			{
 				name:                      "current-base rework with retained paused rebase and deleted conflicted file preserves deletion and unresolved stages against advanced target",
@@ -2242,6 +2255,15 @@ func TestCurrentBaseReworkCheckpointAndPhaseRecovery(t *testing.T) {
 							if len(stages) < 2 || stages[0] == "" {
 								t.Fatalf("retried paused rebase lost unresolved index stages for deleted phase-work.txt at agent entry: %v", stages)
 							}
+						} else if tc.advanceAfterPausedUnstagedMatchHead {
+							got = gitfixture.ReadFile(t, filepath.Join(baseAgent.request.Workspace, "phase-work.txt"))
+							if got != "return \"twowords\"\n" {
+								t.Fatalf("retried paused rebase lost unstaged resolution matching paused HEAD at agent entry: got %q, want %q", got, "return \"twowords\"\n")
+							}
+							stages := strings.Split(strings.TrimSpace(runRunnerGit(t, baseAgent.request.Workspace, "ls-files", "--unmerged", "--", "phase-work.txt")), "\n")
+							if len(stages) < 2 || stages[0] == "" {
+								t.Fatalf("retried paused rebase lost unresolved index stages for phase-work.txt at agent entry: %v", stages)
+							}
 						} else {
 							got = gitfixture.ReadFile(t, filepath.Join(baseAgent.request.Workspace, "phase-work.txt"))
 							if !strings.Contains(got, strings.TrimSpace(phaseContent)) || !strings.Contains(got, "<<<<<<<") {
@@ -2263,7 +2285,7 @@ func TestCurrentBaseReworkCheckpointAndPhaseRecovery(t *testing.T) {
 							if targetB := gitfixture.ReadFile(t, filepath.Join(baseAgent.request.Workspace, "target-b.txt")); targetB != "target b content\n" {
 								t.Fatalf("retried paused rebase missing advanced target B file: %q", targetB)
 							}
-							if !tc.advanceAfterPausedDeleted {
+							if !tc.advanceAfterPausedDeleted && !tc.advanceAfterPausedUnstagedMatchHead {
 								if !strings.Contains(got, "return \"twowordsv2\"") {
 									t.Fatalf("retried paused rebase conflict missing target B content: %q", got)
 								}
@@ -2472,6 +2494,10 @@ func TestCurrentBaseReworkCheckpointAndPhaseRecovery(t *testing.T) {
 								}
 								return
 							}
+							if tc.advanceAfterPausedUnstagedMatchHead {
+								writeLocalProgressFile(t, req.Workspace, "phase-work.txt", "return \"twowords\"\n")
+								return
+							}
 							if tc.advanceAfterPausedUnstaged {
 								writeLocalProgressFile(t, req.Workspace, "phase-work.txt", "return \"two words\" // unstaged partial resolution\n")
 								return
@@ -2553,8 +2579,12 @@ func TestCurrentBaseReworkCheckpointAndPhaseRecovery(t *testing.T) {
 					}
 					if tc.advanceAfterPausedRebase {
 						writeLocalProgressFile(t, source, "target-b.txt", "target b content\n")
-						writeLocalProgressFile(t, source, "phase-work.txt", "return \"twowordsv2\"\n")
-						runRunnerGit(t, source, "add", "target-b.txt", "phase-work.txt")
+						if tc.advanceAfterPausedUnstagedMatchHead {
+							runRunnerGit(t, source, "add", "target-b.txt")
+						} else {
+							writeLocalProgressFile(t, source, "phase-work.txt", "return \"twowordsv2\"\n")
+							runRunnerGit(t, source, "add", "target-b.txt", "phase-work.txt")
+						}
 						runRunnerGit(t, source, "commit", "-m", "advance target branch to B")
 						runRunnerGit(t, source, "push", "origin", "main")
 						newBase = strings.TrimSpace(runRunnerGit(t, remote, "rev-parse", "refs/heads/main"))

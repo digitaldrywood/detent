@@ -644,6 +644,7 @@ func TestPrepareReworkRequireCurrentBase(t *testing.T) {
 		interruptAfterRebase                     bool
 		advanceAfterPausedRebase                 bool
 		advanceAfterPausedUnstaged               bool
+		advanceAfterPausedUnstagedMatchHead      bool
 		advanceAfterPausedDeleted                bool
 		advanceAfterPausedUntrackedAtDeletedPath bool
 		advanceAfterUnmergedWithStagedAdd        bool
@@ -847,6 +848,16 @@ func TestPrepareReworkRequireCurrentBase(t *testing.T) {
 			advanceAfterPausedUnstaged: true,
 			conflict:                   true,
 			wantStatus:                 MergePrepareStatusConflict,
+		},
+		{
+			name:                                "paused rebase on stale target A with unstaged resolution matching paused HEAD preserves exact bytes and unresolved stages against advanced target B",
+			requireCurrentBase:                  true,
+			advanceBase:                         true,
+			itemCommit:                          true,
+			advanceAfterPausedRebase:            true,
+			advanceAfterPausedUnstagedMatchHead: true,
+			conflict:                            true,
+			wantStatus:                          MergePrepareStatusConflict,
 		},
 		{
 			name:                      "paused rebase on stale target A with deleted conflicted file preserves deletion and unresolved stages against advanced target B",
@@ -1263,15 +1274,21 @@ func TestPrepareReworkRequireCurrentBase(t *testing.T) {
 					if rmErr := os.Remove(filepath.Join(f.info.Path, "feature.txt")); rmErr != nil {
 						t.Fatalf("remove conflicted feature.txt during paused rebase: %v", rmErr)
 					}
+				} else if tc.advanceAfterPausedUnstagedMatchHead {
+					writeCheckpointFile(t, f.info.Path, "feature.txt", "upstream conflict\n")
 				} else if tc.advanceAfterPausedUnstaged {
 					writeCheckpointFile(t, f.info.Path, "feature.txt", "item work feature unstaged partial resolution\n")
 				} else {
 					writeCheckpointFile(t, f.info.Path, "feature.txt", "item work feature partial resolution\n")
 					runGit(t, f.info.Path, "add", "feature.txt")
 				}
-				writeCheckpointFile(t, f.source, "feature.txt", "upstream conflict v2\n")
 				writeCheckpointFile(t, f.source, "target-b.txt", "target b content\n")
-				runGit(t, f.source, "add", "feature.txt", "target-b.txt")
+				if tc.advanceAfterPausedUnstagedMatchHead {
+					runGit(t, f.source, "add", "target-b.txt")
+				} else {
+					writeCheckpointFile(t, f.source, "feature.txt", "upstream conflict v2\n")
+					runGit(t, f.source, "add", "feature.txt", "target-b.txt")
+				}
 				runGit(t, f.source, "commit", "-m", "advance target branch to B")
 				runGit(t, f.source, "push", "origin", "main")
 				currentBase = strings.TrimSpace(runGit(t, f.remote, "rev-parse", "refs/heads/main"))
@@ -1340,6 +1357,14 @@ func TestPrepareReworkRequireCurrentBase(t *testing.T) {
 							}
 							if got := runGit(t, f.info.Path, "show", "refs/heads/"+f.info.Branch+":deleted-on-target.txt"); got != "original tracked bytes\n" {
 								t.Fatalf("retried paused rebase mutated branch checkpoint deleted-on-target.txt: %q", got)
+							}
+						} else if tc.advanceAfterPausedUnstagedMatchHead {
+							if got := readFile(t, filepath.Join(f.info.Path, "feature.txt")); got != "upstream conflict\n" {
+								t.Fatalf("retried paused rebase lost unstaged resolution matching paused HEAD: got %q, want %q", got, "upstream conflict\n")
+							}
+							stages := strings.Split(strings.TrimSpace(runGit(t, f.info.Path, "ls-files", "--unmerged", "--", "feature.txt")), "\n")
+							if len(stages) < 2 || stages[0] == "" {
+								t.Fatalf("retried paused rebase lost unresolved index stages for feature.txt: %v", stages)
 							}
 						} else if tc.advanceAfterPausedDeleted {
 							if _, statErr := os.Stat(filepath.Join(f.info.Path, "feature.txt")); !os.IsNotExist(statErr) {

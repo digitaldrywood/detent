@@ -19,23 +19,27 @@ const PendingRef = "refs/worktree/detent-rework-pending"
 var ErrDirtyWorktree = errors.New("dirty worktree cannot preserve staged deletion shadow")
 
 type Snapshot struct {
-	origHead        string
-	origTree        string
-	baseHead        string
-	baseTree        string
-	stagedTree      string
-	stagedCommit    string
-	unstagedTree    string
-	unstagedCommit  string
-	shadowsTree     string
-	shadowsCommit   string
-	untrackedTree   string
-	untrackedCommit string
-	persisted       bool
+	origHead              string
+	origTree              string
+	baseHead              string
+	baseTree              string
+	stagedTree            string
+	stagedCommit          string
+	unstagedTree          string
+	unstagedCommit        string
+	unmergedTree          string
+	unmergedCommit        string
+	unmergedDeletedTree   string
+	unmergedDeletedCommit string
+	shadowsTree           string
+	shadowsCommit         string
+	untrackedTree         string
+	untrackedCommit       string
+	persisted             bool
 }
 
 func (s Snapshot) HasTracked() bool {
-	return s.stagedCommit != "" || s.unstagedCommit != ""
+	return s.stagedCommit != "" || s.unstagedCommit != "" || s.unmergedCommit != "" || s.unmergedDeletedCommit != ""
 }
 
 func (s Snapshot) HasPending() bool {
@@ -380,13 +384,67 @@ func captureUnmergedWithBase(ctx context.Context, path, origHead, baseHead strin
 		if err != nil {
 			return Snapshot{}, err
 		}
-		if unstagedTree := strings.TrimSpace(treeOut); unstagedTree != indexTree {
+		unstagedTree := strings.TrimSpace(treeOut)
+		if unstagedTree != indexTree {
 			snap.unstagedTree = unstagedTree
 			commitOut, err := gitexec.Run(ctx, path, "-c", "user.name=Detent", "-c", "user.email=detent@local", "-c", "commit.gpgsign=false", "commit-tree", snap.unstagedTree, "-p", parent, "-m", "detent temporary unstaged work")
 			if err != nil {
 				return Snapshot{}, err
 			}
 			snap.unstagedCommit = strings.TrimSpace(commitOut)
+		}
+		if len(unmergedExisting) != 0 || len(unmergedDeleted) != 0 {
+			indexByPath, err := listTreeEntriesForPaths(ctx, path, indexTree, unmerged)
+			if err != nil {
+				return Snapshot{}, err
+			}
+			if len(unmergedExisting) != 0 {
+				worktreeByPath, err := listTreeEntriesForPaths(ctx, path, unstagedTree, unmergedExisting)
+				if err != nil {
+					return Snapshot{}, err
+				}
+				var matchingBase []treeEntry
+				for _, rel := range unmergedExisting {
+					wtEntry, wtOK := worktreeByPath[rel]
+					idxEntry, idxOK := indexByPath[rel]
+					if wtOK && idxOK && wtEntry.mode == idxEntry.mode && wtEntry.oid == idxEntry.oid {
+						matchingBase = append(matchingBase, wtEntry)
+					}
+				}
+				if len(matchingBase) != 0 {
+					uTree, uCommit, err := commitEntriesTree(ctx, path, matchingBase, "detent temporary unmerged work")
+					if err != nil {
+						return Snapshot{}, err
+					}
+					snap.unmergedTree = uTree
+					snap.unmergedCommit = uCommit
+				}
+			}
+			if len(unmergedDeleted) != 0 {
+				var deletedAbsent []string
+				for _, rel := range unmergedDeleted {
+					if _, idxOK := indexByPath[rel]; !idxOK {
+						deletedAbsent = append(deletedAbsent, rel)
+					}
+				}
+				if len(deletedAbsent) != 0 {
+					emptyOIDOut, err := gitexec.WithInput(ctx, path, nil, true, "", "hash-object", "-w", "--stdin")
+					if err != nil {
+						return Snapshot{}, err
+					}
+					emptyOID := strings.TrimSpace(emptyOIDOut)
+					entries := make([]treeEntry, 0, len(deletedAbsent))
+					for _, rel := range deletedAbsent {
+						entries = append(entries, treeEntry{mode: "100644", oid: emptyOID, path: rel})
+					}
+					dTree, dCommit, err := commitEntriesTree(ctx, path, entries, "detent temporary unmerged deleted work")
+					if err != nil {
+						return Snapshot{}, err
+					}
+					snap.unmergedDeletedTree = dTree
+					snap.unmergedDeletedCommit = dCommit
+				}
+			}
 		}
 	}
 	return snap, nil
@@ -408,6 +466,14 @@ func PersistPending(ctx context.Context, path string, snap *Snapshot) error {
 	if snap.unstagedCommit != "" {
 		msg.WriteString("unstaged_commit " + snap.unstagedCommit + "\n")
 		args = append(args, "-p", snap.unstagedCommit)
+	}
+	if snap.unmergedCommit != "" {
+		msg.WriteString("unmerged_commit " + snap.unmergedCommit + "\n")
+		args = append(args, "-p", snap.unmergedCommit)
+	}
+	if snap.unmergedDeletedCommit != "" {
+		msg.WriteString("unmerged_deleted_commit " + snap.unmergedDeletedCommit + "\n")
+		args = append(args, "-p", snap.unmergedDeletedCommit)
 	}
 	if snap.shadowsCommit != "" {
 		msg.WriteString("shadows_commit " + snap.shadowsCommit + "\n")
@@ -471,6 +537,10 @@ func LoadPending(ctx context.Context, path string) (Snapshot, bool, error) {
 			snap.stagedCommit = fields[1]
 		case "unstaged_commit":
 			snap.unstagedCommit = fields[1]
+		case "unmerged_commit":
+			snap.unmergedCommit = fields[1]
+		case "unmerged_deleted_commit":
+			snap.unmergedDeletedCommit = fields[1]
 		case "shadows_commit":
 			snap.shadowsCommit = fields[1]
 		case "untracked_commit":
@@ -502,6 +572,12 @@ func LoadPending(ctx context.Context, path string) (Snapshot, bool, error) {
 		return Snapshot{}, false, err
 	}
 	if snap.unstagedTree, err = resolveTree(snap.unstagedCommit); err != nil {
+		return Snapshot{}, false, err
+	}
+	if snap.unmergedTree, err = resolveTree(snap.unmergedCommit); err != nil {
+		return Snapshot{}, false, err
+	}
+	if snap.unmergedDeletedTree, err = resolveTree(snap.unmergedDeletedCommit); err != nil {
 		return Snapshot{}, false, err
 	}
 	if snap.shadowsTree, err = resolveTree(snap.shadowsCommit); err != nil {
@@ -714,6 +790,73 @@ type treeEntry struct {
 	mode string
 	oid  string
 	path string
+}
+
+func listTreeEntriesForPaths(ctx context.Context, path, tree string, paths []string) (map[string]treeEntry, error) {
+	if tree == "" || len(paths) == 0 {
+		return nil, nil
+	}
+	args := make([]string, 0, 4+len(paths))
+	args = append(args, "ls-tree", "-r", "-z", tree, "--")
+	args = append(args, paths...)
+	out, err := gitexec.Run(ctx, path, args...)
+	if err != nil || out == "" {
+		return nil, err
+	}
+	entries := make(map[string]treeEntry, len(paths))
+	for rec := range strings.SplitSeq(strings.TrimSuffix(out, "\x00"), "\x00") {
+		if rec == "" {
+			continue
+		}
+		meta, rel, ok := strings.Cut(rec, "\t")
+		if !ok || rel == "" {
+			continue
+		}
+		fields := strings.Fields(meta)
+		if len(fields) != 3 {
+			continue
+		}
+		entries[rel] = treeEntry{mode: fields[0], oid: fields[2], path: rel}
+	}
+	return entries, nil
+}
+
+func commitEntriesTree(ctx context.Context, path string, entries []treeEntry, message string) (tree, commit string, retErr error) {
+	tmpIndexFile, err := os.CreateTemp("", "detent-rework-unmerged-index-*")
+	if err != nil {
+		return "", "", err
+	}
+	tmpIndexPath := tmpIndexFile.Name()
+	defer func() {
+		if removeErr := os.Remove(tmpIndexPath); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+			retErr = errors.Join(retErr, removeErr)
+			tree, commit = "", ""
+		}
+	}()
+	if err := tmpIndexFile.Close(); err != nil {
+		return "", "", err
+	}
+	if err := os.Remove(tmpIndexPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return "", "", err
+	}
+	var indexInfo strings.Builder
+	for _, entry := range entries {
+		indexInfo.WriteString(entry.mode + " " + entry.oid + " 0\t" + entry.path + "\x00")
+	}
+	env := []string{"GIT_INDEX_FILE=" + tmpIndexPath}
+	if _, err := gitexec.WithInput(ctx, path, env, true, indexInfo.String(), "update-index", "-z", "--index-info"); err != nil {
+		return "", "", err
+	}
+	treeOut, err := gitexec.WithEnv(ctx, path, env, "write-tree")
+	if err != nil {
+		return "", "", err
+	}
+	tree = strings.TrimSpace(treeOut)
+	commitOut, err := gitexec.Run(ctx, path, "-c", "user.name=Detent", "-c", "user.email=detent@local", "-c", "commit.gpgsign=false", "commit-tree", tree, "-m", message)
+	if err != nil {
+		return "", "", err
+	}
+	return tree, strings.TrimSpace(commitOut), nil
 }
 
 func listTreeEntries(ctx context.Context, path, tree string) ([]treeEntry, error) {
@@ -1184,6 +1327,20 @@ func ReplayOntoPausedRebase(ctx context.Context, path string, snap Snapshot) ([]
 		}
 		addConflicts(conflicts)
 	}
+	if snap.unmergedTree != "" {
+		conflicts, err := replayUnmergedMatchingBase(ctx, path, snap.unmergedTree, snap.fromPausedRebase())
+		if err != nil {
+			return nil, err
+		}
+		addConflicts(conflicts)
+	}
+	if snap.unmergedDeletedTree != "" {
+		conflicts, err := replayUnmergedDeletedMatchingBase(ctx, path, snap.unmergedDeletedTree)
+		if err != nil {
+			return nil, err
+		}
+		addConflicts(conflicts)
+	}
 	if err := restoreDeletedShadowTree(ctx, path, snap.shadowsTree); err != nil {
 		return nil, err
 	}
@@ -1210,6 +1367,104 @@ func ReplayOntoPausedRebase(ctx context.Context, path string, snap Snapshot) ([]
 		conflicts = append(conflicts, p)
 	}
 	slices.Sort(conflicts)
+	return conflicts, nil
+}
+
+func replayUnmergedMatchingBase(ctx context.Context, path, unmergedTree string, fromPausedRebase bool) ([]string, error) {
+	entries, err := listTreeEntries(ctx, path, unmergedTree)
+	if err != nil || len(entries) == 0 {
+		return nil, err
+	}
+	unmerged, err := conflictPaths(ctx, path)
+	if err != nil || len(unmerged) == 0 {
+		return nil, err
+	}
+	unmergedSet := make(map[string]struct{}, len(unmerged))
+	for _, p := range unmerged {
+		unmergedSet[p] = struct{}{}
+	}
+	var conflicts []string
+	for _, entry := range entries {
+		if _, isUnmerged := unmergedSet[entry.path]; !isUnmerged {
+			continue
+		}
+		fullPath, err := safeWorktreePath(path, entry.path)
+		if err != nil {
+			return nil, err
+		}
+		if entry.mode == "120000" {
+			theirs, err := readGitBlob(ctx, path, entry.oid)
+			if err != nil {
+				return nil, err
+			}
+			if err := writeWorktreeSymlink(fullPath, string(theirs)); err != nil {
+				return nil, err
+			}
+			conflicts = append(conflicts, entry.path)
+			continue
+		}
+		stages, err := readIndexStageEntries(ctx, path, entry.path)
+		if err != nil {
+			return nil, err
+		}
+		ours, err := readGitBlob(ctx, path, stages[2].oid)
+		if err != nil {
+			return nil, err
+		}
+		theirs, err := readGitBlob(ctx, path, entry.oid)
+		if err != nil {
+			return nil, err
+		}
+		baseOID := stages[1].oid
+		if fromPausedRebase {
+			baseOID = entry.oid
+		}
+		baseBytes, err := readGitBlob(ctx, path, baseOID)
+		if err != nil {
+			return nil, err
+		}
+		merged, conflicted, err := mergeFileThreeWay(ctx, path, ours, baseBytes, theirs)
+		if err != nil {
+			return nil, err
+		}
+		writeMode := effectiveWorktreeMode(fullPath, entry.mode, entry.mode)
+		if err := writeWorktreeBlob(fullPath, writeMode, merged); err != nil {
+			return nil, err
+		}
+		if conflicted {
+			conflicts = append(conflicts, entry.path)
+		}
+	}
+	return conflicts, nil
+}
+
+func replayUnmergedDeletedMatchingBase(ctx context.Context, path, deletedTree string) ([]string, error) {
+	entries, err := listTreeEntries(ctx, path, deletedTree)
+	if err != nil || len(entries) == 0 {
+		return nil, err
+	}
+	unmerged, err := conflictPaths(ctx, path)
+	if err != nil || len(unmerged) == 0 {
+		return nil, err
+	}
+	unmergedSet := make(map[string]struct{}, len(unmerged))
+	for _, p := range unmerged {
+		unmergedSet[p] = struct{}{}
+	}
+	var conflicts []string
+	for _, entry := range entries {
+		if _, isUnmerged := unmergedSet[entry.path]; !isUnmerged {
+			continue
+		}
+		fullPath, err := safeWorktreePath(path, entry.path)
+		if err != nil {
+			return nil, err
+		}
+		if removeErr := os.Remove(fullPath); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+			return nil, removeErr
+		}
+		conflicts = append(conflicts, entry.path)
+	}
 	return conflicts, nil
 }
 
