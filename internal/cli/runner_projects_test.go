@@ -591,8 +591,13 @@ func TestRunnerProjectsKeepAssignedProjectThroughHubOutage(t *testing.T) {
 							t.Fatalf("refresh lost native runtime registration: %+v", view)
 						}
 						_, renewErr := scheduler.RenewClaim(t.Context(), "wi_example", time.Now())
-						if test.configurationCanceled && renewErr != nil || !test.configurationCanceled && !errors.Is(renewErr, hubclient.ErrUnavailable) {
+						if renewErr != nil {
 							t.Fatalf("claim renewal after configuration read: %v", renewErr)
+						}
+						if !test.configurationCanceled {
+							if err := scheduler.Heartbeat(t.Context()); !errors.Is(err, hubclient.ErrUnavailable) {
+								t.Fatalf("heartbeat after preparation outage: %v", err)
+							}
 						}
 					}
 					if err := scheduler.ReleaseClaim(t.Context(), "wi_example", "unused claim"); err != nil {
