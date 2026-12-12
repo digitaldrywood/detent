@@ -979,8 +979,8 @@ func TestNativeDerivedHoldDispatchEquivalence(t *testing.T) {
 		{name: "external blocker", disposition: &tracker.NativeDisposition{Status: "blocked", Blockers: true}, want: true},
 		{name: "instance limitation", disposition: &tracker.NativeDisposition{Status: "blocked", ReasonCode: "instance_limitation"}, want: true},
 		{name: "untyped", want: true},
-		{name: "human action", disposition: &tracker.NativeDisposition{Status: "blocked", HumanAction: true, Blockers: true}},
-		{name: "permission", disposition: &tracker.NativeDisposition{Status: "blocked", ReasonCode: "permission_wait", Blockers: true}},
+		{name: "human flag without a question", want: true, disposition: &tracker.NativeDisposition{Status: "blocked", HumanAction: true, Blockers: true}},
+		{name: "permission reason without a question", want: true, disposition: &tracker.NativeDisposition{Status: "blocked", ReasonCode: "permission_wait", Blockers: true}},
 		{name: "current dependency", disposition: &tracker.NativeDisposition{Status: "blocked", Blockers: true}, dependency: true},
 		{name: "operator lane", disposition: &tracker.NativeDisposition{Status: "blocked", Blockers: true}, state: "Blocked"},
 		{name: "terminal lane", disposition: &tracker.NativeDisposition{Status: "blocked", Blockers: true}, state: "Done"},
@@ -1429,7 +1429,7 @@ func TestHubOwnedBlockedRecoveryLeavesNewFailureDispatchable(t *testing.T) {
 }
 
 func TestNativeAbandonedMergingResumesCurrentReviewOrRepair(t *testing.T) {
-	for _, scenario := range []string{"missing change", "missing version", "awaiting review", "current rejection", "corrupt legacy review", "already landed"} {
+	for _, scenario := range []string{"missing change", "missing version", "awaiting review", "current rejection", "unverified criterion", "corrupt legacy review", "already landed"} {
 		t.Run(scenario, func(t *testing.T) {
 			f := newDispatchGuardFixture(t)
 			configureDispatchGuardState(t, f, tracker.NativeState{Name: "Rework", Dispatchable: true})
@@ -1464,12 +1464,21 @@ func TestNativeAbandonedMergingResumesCurrentReviewOrRepair(t *testing.T) {
 						ChangeVersionInput: changeTestInput(),
 					})
 					requireNativeStatus(t, response, http.StatusOK)
-					if scenario == "current rejection" || scenario == "corrupt legacy review" {
+					if scenario == "current rejection" || scenario == "unverified criterion" || scenario == "corrupt legacy review" {
 						var version tracker.ChangeVersion
 						decodeHubResponse(t, response, &version)
 						review := tracker.ChangeReview{
 							ID: hubapi.NewID("review"), VersionID: version.ID, Decision: "changes_requested", Body: "Handle the empty result.", CreatedAt: f.now,
 							Actor: tracker.Actor{Kind: "human", PrincipalID: f.authority.ID},
+						}
+						if scenario == "unverified criterion" {
+							const criterion = "Acceptance criterion requires production"
+							review.Decision, review.Body = "commented", ""
+							review.Validator = &gate.ValidatorResult{
+								VersionID: version.ID, Submitted: true, Verdict: gate.ValidatorVerdictWait, Repository: version.Repository,
+								BaseSHA: version.BaseSHA, HeadSHA: version.HeadSHA, NotVerified: []string{criterion},
+								CriteriaEvidence: []gate.CriterionEvidence{{Criterion: criterion, Kind: gate.EvidenceNotVerified, UnverifiedClass: gate.CriterionUnsatisfiable}},
+							}
 						}
 						content := eventstore.NewContent(f.service.RunDetailStore())
 						evidence, err := content.PrepareEvidence(t.Context(), eventstore.Evidence{OrganizationID: item.OrganizationID, ChangeID: change.ID, Kind: "review"}, historyTestJSON(t, review))

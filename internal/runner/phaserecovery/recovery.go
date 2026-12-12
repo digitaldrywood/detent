@@ -379,9 +379,11 @@ func ReworkFindings(version, head string, audit *tracker.SecurityAuditReview, re
 		}
 	}
 	if audit != nil && (audit.Verdict == "rework" || audit.Verdict == "wait") && audit.VersionID == version && audit.Run.HeadSHA == head {
-		if evidence := audit.Run.RepairEvidence(); evidence != "" {
-			findings = append(findings, evidence)
+		evidence := audit.Run.RepairEvidence()
+		if evidence == "" {
+			evidence = "The current audit requested another review without supplying findings. Recheck the current change and record the evidence."
 		}
+		findings = append(findings, evidence)
 	}
 	return strings.Join(findings, "\n\n")
 }

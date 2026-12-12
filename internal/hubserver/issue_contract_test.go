@@ -399,7 +399,7 @@ func TestNativeScheduledRepairContract(t *testing.T) {
 		{name: "repository changed during fetch", staleRepository: true},
 		{name: "marker without evidence", markerOnly: true},
 		{name: "duplicate preserves human body and hold", duplicate: true},
-		{name: "no-dispatch remains a hold", confirmed: true, noDispatch: true},
+		{name: "quoted machine diagnostic cannot opt out of dispatch", confirmed: true, noDispatch: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			f := newNativeFixture(t, nil, "", test.name)
@@ -654,8 +654,8 @@ func TestNativeScheduledRepairContract(t *testing.T) {
 			var stored tracker.NativeIssue
 			decodeHubResponse(t, response, &stored)
 			claimable := nativeClaimIssueContractAllowed(hubrecords.NativeClaimPlan{Descriptor: descriptor, Issue: stored})
-			if claimable == test.noDispatch {
-				t.Fatalf("claimable=%t", claimable)
+			if !claimable || test.noDispatch && !strings.Contains(stored.Body, "> &lt;!-- detent:no-dispatch --&gt;") {
+				t.Fatalf("diagnostics must remain quoted and dispatchable: claimable=%t", claimable)
 			}
 		})
 	}

@@ -319,6 +319,9 @@ func (d Deps) ClaimNativeIssueTenant(ctx context.Context, scope hubscope.NativeS
 }
 
 func (d Deps) PlanNativeClaimRecovery(ctx context.Context, scope hubscope.NativeScope, claim tracker.NativeClaim, plan hubrecords.NativeClaimPlan) (hubrecords.NativeClaimPlan, error) {
+	if !slices.Contains(scope.Credential.Runner.Operations, runnerauth.Collaborate) {
+		return plan, ErrNoClaimableWork
+	}
 	recovery, err := d.ReadRecoveryIntent(ctx, scope, plan.Item, plan.Version)
 	if err != nil {
 		return plan, err
@@ -1788,7 +1791,7 @@ func (d Deps) HydrateNativeClaimPlan(ctx context.Context, scope hubscope.NativeS
 		plan.ChangeReady = plan.ChangeRecord.OrganizationID == scope.Organization && plan.ChangeRecord.ProjectID == scope.Project && plan.ChangeRecord.WorkItemID == plan.Candidate.WorkItemID && detail.Change.ID == plan.ChangeRecord.ID && int64(detail.Change.Revision) == plan.ChangeRecord.Revision && detail.Change.CurrentVersion == currentVersion && currentVersion == plan.ChangeVersion.ID && state.Current && !state.ChangesRequested && !state.CriteriaWait() && !state.RepairPending && d.ChangeLandingClaimable("Merging", &detail)
 		if plan.ChangeReady {
 			plan.Issue.ListChange = &tracker.NativeListChange{LandingPending: true, HeadSHA: plan.ChangeVersion.HeadSHA}
-		} else if !state.CriteriaWait() && (!state.Current || state.ChangesRequested || state.AwaitingEvidence() || state.RepairPending) && detail.Summary.Status != "landed" {
+		} else if (!state.Reviewed || state.RepairPending) && detail.Summary.Status != "landed" {
 			return d.planIncompleteNativeLanding(ctx, scope, request, now, plan)
 		}
 	}

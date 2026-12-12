@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
 	"github.com/digitaldrywood/detent/internal/hubserver/leasestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
+	"github.com/digitaldrywood/detent/internal/runnerauth"
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workpad"
 )
@@ -122,7 +124,7 @@ func (d Deps) PrepareNativeClaimLegacyAuditFacts(ctx context.Context, scope hubs
 }
 
 func (d Deps) planIncompleteNativeLanding(ctx context.Context, scope hubscope.NativeScope, request tracker.NativeClaim, now time.Time, plan hubrecords.NativeClaimPlan) (hubrecords.NativeClaimPlan, error) {
-	if plan.Replay != nil || plan.Recovery != nil || plan.Project.Core.Profile != "native" ||
+	if plan.Replay != nil || plan.Recovery != nil || plan.Project.Core.Profile != "native" || !slices.Contains(scope.Credential.Runner.Operations, runnerauth.Collaborate) ||
 		!strings.EqualFold(plan.Candidate.State, "Merging") || plan.ChangeRecord.LandedAt != nil || plan.ChangeRecord.LandedVersionID != nil ||
 		plan.ChangeVersion.FrozenLanding != nil || plan.Observations != nil && plan.Observations.Landing != nil {
 		return plan, nil

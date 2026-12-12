@@ -495,10 +495,13 @@ func TestNativeClaimTenantPersistsProviderReservationAtomicallyAndReplaysIt(t *t
 		t.Fatalf("claim hydration read missing historical version payload: %v", err)
 	}
 	if err := withMissingDetail(plan.ChangeVersion.PayloadObjectKey, func() error {
-		_, err := service.hydrateNativeClaimPlan(t.Context(), scope, request, now, mergePlan, &descriptor)
+		hydrated, err := service.hydrateNativeClaimPlan(t.Context(), scope, request, now, mergePlan, &descriptor)
+		if hydrated.ChangeReady || hydrated.LandingRequired || hydrated.Recovery != nil && hydrated.Recovery.State == "Merging" {
+			t.Fatal("missing current version payload permitted landing")
+		}
 		return err
-	}); err == nil {
-		t.Fatal("claim hydration accepted a missing current version payload")
+	}); err != nil {
+		t.Fatalf("missing current version prevented reevaluation: %v", err)
 	}
 	for _, item := range items {
 		if err := service.refreshBoardRecord(t.Context(), organization.ID, viewstore.BoardCandidate{ProjectID: project.ID, WorkItemID: item.WorkItemID}, now); err != nil {

@@ -574,6 +574,7 @@ func TestRunnerClientEnrollmentSchedulingAndRotationRecovery(t *testing.T) {
 		}
 		id := string(issue.WorkItemID)
 		claim := scheduler.nativeClaims[id]
+		claim.source = stale.nativeProjects["native"]
 		claim.lease.FencingToken++
 		claim.leaseChanged = nil
 		stale.nativeClaims[id] = claim

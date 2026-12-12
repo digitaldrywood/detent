@@ -239,6 +239,7 @@ func TestLocalGitChangeSourceRefusesUnverifiedRecovery(t *testing.T) {
 			dir := filepath.Join(t.TempDir(), "second")
 			runGit(t, source, "clone", "--no-local", subRemote, dir)
 			runGit(t, dir, "remote", "set-url", "origin", repository)
+			runGit(t, dir, "config", "url."+subRemote+".insteadOf", repository)
 			backend, err := NewBackend(KindLocalGit, LocalGitOptions{Root: filepath.Join(t.TempDir(), "workspaces"), SourceRoot: dir, AutoBranch: true})
 			if err != nil {
 				t.Fatal(err)
@@ -251,7 +252,6 @@ func TestLocalGitChangeSourceRefusesUnverifiedRecovery(t *testing.T) {
 			}
 			issue := Issue{Identifier: "native#584", NativeRework: true, Source: retained, BaseRef: base}
 			if test.published || test.unpublished {
-				runGit(t, dir, "config", "url."+subRemote+".insteadOf", repository)
 				initial := issue
 				initial.Source = nil
 				info, err := backend.Create(t.Context(), initial)
@@ -445,8 +445,8 @@ func TestLocalGitChangeSourceRefusesUnverifiedRecovery(t *testing.T) {
 			}
 			if _, err := backend.Create(t.Context(), issue); err == nil {
 				t.Fatal("unverified source started a worker checkout")
-			} else if test.name == "missing legacy source" && !strings.Contains(err.Error(), "source-owning runner") {
-				t.Fatalf("legacy recovery lacks a concrete supported action: %v", err)
+			} else if test.name == "missing legacy source" && !errors.Is(err, ErrChangeSourceUnavailable) {
+				t.Fatalf("legacy recovery lost its exact missing-source result: %v", err)
 			}
 			if _, err := backend.(*LocalGit).Existing(issue); !errors.Is(err, ErrMissingWorkspace) {
 				t.Fatalf("refused recovery issued a fresh base checkout: %v", err)

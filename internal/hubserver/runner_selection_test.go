@@ -236,7 +236,7 @@ func TestRunnerAllowedProviderEligibility(t *testing.T) {
 					"expected_revision": "1",
 					"selection": map[string]any{
 						"stages": map[string]any{
-							"code": map[string]any{"backend": "claude", "model": "claude-sonnet-4-6"},
+							"code": map[string]any{"backend": config.AgentBackendClaudeCode, "model": "claude-sonnet-4-6"},
 						},
 					},
 				}), http.StatusOK)
@@ -709,6 +709,7 @@ func TestRunnerAllowedOrdering(t *testing.T) {
 		{"landings follow project rank", 1, 3, 1, 0, -time.Hour, time.Hour, "both", false, "reviewed", "reviewed", false, false, false},
 		{"landing priority precedes creation", 3, 2, 0, 0, -time.Hour, time.Hour, "both", false, "reviewed", "reviewed", false, false, false},
 		{"landing creation breaks priority ties", 3, 3, 0, 0, -time.Hour, time.Hour, "both", true, "reviewed", "reviewed", false, false, false},
+		{"authorized recovery competes as implementation", 1, 3, 0, 0, -time.Hour, time.Hour, "recovery", true, "missing version", "", false, false, false},
 		{"missing landing version yields to implementation", 1, 3, 0, 0, -time.Hour, time.Hour, "both", false, "missing version", "", false, false, false},
 		{"unreviewed landing yields to implementation", 1, 3, 0, 0, -time.Hour, time.Hour, "both", false, "missing review", "", false, false, false},
 		{"failed landing check yields to implementation", 1, 3, 0, 0, -time.Hour, time.Hour, "both", false, "failed check", "", false, false, false},
@@ -729,7 +730,11 @@ func TestRunnerAllowedOrdering(t *testing.T) {
 				first = newLandingCapacityFixture(t, first.service, "first-landings", false).nativeFixture
 				second = newLandingCapacityFixture(t, first.service, "second-landings", false).nativeFixture
 			}
-			r := prepareRunner(t, first, runnerauth.Read, runnerauth.Claim, runnerauth.Heartbeat)
+			ops := []string{runnerauth.Read, runnerauth.Claim, runnerauth.Heartbeat}
+			if scenario.allowed == "recovery" {
+				ops = append(ops, runnerauth.Collaborate)
+			}
+			r := prepareRunner(t, first, ops...)
 			r.enroll(t)
 			r.reportCapacity(t)
 			allowed := []tracker.ProjectID{first.project.ID, second.project.ID}
@@ -924,6 +929,9 @@ func TestRunnerAllowedOrdering(t *testing.T) {
 			response := performHubAPIRequest(t, first.service, http.MethodPost, loser.base+"/claims", r.redemption.Credential, requestClaim(loser))
 			if response.Code == http.StatusOK {
 				t.Fatalf("lower-ranked or unauthorized project acquired work: %s", response.Body.String())
+			}
+			if scenario.firstLanding != "" && scenario.firstLanding != "reviewed" {
+				requireNativeStatus(t, response, http.StatusConflict)
 			}
 			assertRunnerAdmissionFacts(t, first, r)
 			if scenario.allowed == "provider" || scenario.allowed == "provider-override" {
