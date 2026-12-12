@@ -155,7 +155,7 @@ export function CapacityPanel({ runners, appUpdates, onOpen, showProviders = tru
                   return (
                     <TableCell key={column.key} className="align-top">
                       {matching.length > 0 ? (
-                        <div className="space-y-1.5">
+                        <div className="flex flex-col items-start gap-1.5">
                           {matching.map(({ runner, capacity, aliases }) => (
                             <ProviderCapacityCell
                               key={`${runner.id}-${capacity.provider}-${capacity.backend}-${capacity.billing ?? "unknown"}-${capacity.account_label ?? capacity.account_alias}`}

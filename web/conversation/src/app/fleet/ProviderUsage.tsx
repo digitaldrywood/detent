@@ -514,7 +514,7 @@ export function ProviderCapacityCell({
               API key
             </Link>
           ) : windows.length > 0 ? (
-            <div className="flex flex-col gap-1">
+            <div className="grid grid-cols-[max-content_minmax(1.5rem,4.5rem)_2.25rem_2rem] gap-x-1.5 gap-y-1">
               {windows.map((window) => {
                 const { stale, unknown, atRisk } = windowStatus(capacity, window, current);
                 const percent = window.percent_used;
@@ -527,7 +527,7 @@ export function ProviderCapacityCell({
                   <div
                     key={window.kind}
                     data-usage-window={window.kind}
-                    className="grid grid-cols-[max-content_minmax(1.5rem,4.5rem)_2.25rem_2rem] items-center gap-x-1.5 text-[11px] leading-tight"
+                    className="col-span-4 grid grid-cols-subgrid items-center text-[11px] leading-tight"
                   >
                     <span className="min-w-6 text-muted-foreground/80">{usageWindowShortLabel(window.kind)}</span>
                     <UsageMeterBar
