@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -19,6 +20,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubrecords"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
+	"github.com/digitaldrywood/detent/internal/hubserver/postgres"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/issueorigin"
 	"github.com/digitaldrywood/detent/internal/tracker"
@@ -297,7 +299,31 @@ func TestScheduledGitHubImportAdmission(t *testing.T) {
 						t.Fatalf("different create input reused the receipt: %v", err)
 					}
 					projectNativeItemPages(t, f.service, scope.Organization)
-					anotherKey := importReport(fmt.Sprintf("%d-third", number))
+					retryScope := scope
+					retryScope.ScheduledRepair = f.service.ObserveImportedScheduledRepair(t.Context(), scope, snapshot)
+					baseRepo := f.service.config.TenantRepository
+					var moved atomic.Bool
+					f.service.config.TenantRepository = scheduledDuplicateProofRepository{
+						Repository: baseRepo.(*postgres.Repository),
+						moved:      &moved,
+					}
+					rawAnother, err := f.service.CreateNativeIssueCommand(t.Context(), retryScope, tracker.CreateIssue{
+						Mutation:       tracker.Mutation{IdempotencyKey: fmt.Sprintf("%d-third", number)},
+						GitHubIssueURL: snapshot.URL,
+						State:          "Triage",
+						Labels:         labels,
+					})
+					f.service.config.TenantRepository = baseRepo
+					if err != nil {
+						t.Fatal(err)
+					}
+					var anotherKey tracker.NativeIssue
+					if err := json.Unmarshal(rawAnother, &anotherKey); err != nil {
+						t.Fatal(err)
+					}
+					if !moved.Load() {
+						t.Fatal("linked scheduled duplicate did not exercise duplicate-source read retry")
+					}
 					if !reflect.DeepEqual(sameKey, replay) || anotherKey.WorkItemID != issue.WorkItemID || anotherKey.Revision != issue.Revision {
 						t.Fatalf("repeat changed the verified occurrence owner: same=%+v new=%+v", sameKey, anotherKey)
 					}
@@ -372,4 +398,26 @@ func seedScheduledImportOccurrenceState(t *testing.T, f nativeFixture, scope hub
 		t.Fatal(err)
 	}
 	return issue
+}
+
+type scheduledDuplicateProofRepository struct {
+	*postgres.Repository
+	moved *atomic.Bool
+}
+
+func (r scheduledDuplicateProofRepository) ReadTenant(ctx context.Context, organization tracker.OrganizationID, workload corestore.Workload, read func(tenantstore.Reader) error) error {
+	return r.Repository.ReadTenant(ctx, organization, workload, func(reader tenantstore.Reader) error {
+		if r.moved.Load() {
+			return read(reader)
+		}
+		return read(createProofReader{
+			Reader: reader,
+			errFunc: func() error {
+				if r.moved.CompareAndSwap(false, true) {
+					return corestore.ErrRevisionConflict
+				}
+				return nil
+			},
+		})
+	})
 }
