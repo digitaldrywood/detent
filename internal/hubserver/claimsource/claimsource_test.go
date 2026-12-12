@@ -45,17 +45,18 @@ func TestAllowedFollowsDevelopSourceRule(t *testing.T) {
 		{"local dirty checkpoint without version admits owner", withCheckpoint(hubrecords.ClaimSourceFacts{}, local), "machine_checkpoint", "runner_checkpoint", true, "Checkpoint attempt on source runner machine_checkpoint preserves local source; recover on source runner machine_checkpoint"},
 		{"git ref checkpoint", withCheckpoint(unsourced, gitRef), "machine_other", "runner_other", true, "Checkpoint refs/detent/example is in the project repository; any eligible runner restores it"},
 		{"verified Hub source", withCheckpoint(stored, missing), "machine_other", "runner_other", true, "Verified Change source is stored on the Hub; any eligible runner restores it"},
-		{"missing checkpoint refuses source runner", withCheckpoint(unsourced, missing), "machine_checkpoint", "runner_checkpoint", false, "Checkpoint attempt on source runner machine_checkpoint is missing; restore and verify source before recovery"},
+		{"missing checkpoint allows any runner", withCheckpoint(unsourced, missing), "machine_other", "runner_other", true, "No usable local checkpoint; any eligible runner resumes from durable source"},
+		{"inaccessible checkpoint allows any runner", withCheckpoint(hubrecords.ClaimSourceFacts{}, &tracker.NativeCheckpoint{Storage: "local_only", Availability: "inaccessible", WorktreeState: "dirty"}), "machine_other", "runner_other", true, "No usable local checkpoint; any eligible runner resumes from durable source"},
 		{"customer store refuses", withCheckpoint(hubrecords.ClaimSourceFacts{}, customer), "machine_checkpoint", "runner_checkpoint", false, "Checkpoint attempt on source runner machine_checkpoint is available; restore and verify source before recovery"},
 		{"unverified version admits checkpoint runner", withCheckpoint(unsourced, local), "machine_checkpoint", "runner_checkpoint", true, "Change change version version has no verified Hub source; recapture the exact head on source runner machine_checkpoint"},
 		{"unverified version refuses other runner on source machine", withCheckpoint(unsourced, local), "machine_checkpoint", "runner_other", false, "Change change version version has no verified Hub source; recapture the exact head on source runner machine_checkpoint"},
 		{"unverified version without checkpoint uses version attempt", unsourced, "machine_source", "runner_source", true, "Change change version version has no verified Hub source; recapture the exact head on source runner machine_source"},
-		{"unreadable checkpoint without version refuses every runner", hubrecords.ClaimSourceFacts{AttemptID: "attempt", CheckpointMachine: "machine_checkpoint", CheckpointUnreadable: true}, "machine_other", "runner_other", false, "Checkpoint attempt on source runner machine_checkpoint is unreadable; restore and verify source before recovery"},
-		{"unreadable checkpoint with unverified version refuses every runner", func() hubrecords.ClaimSourceFacts {
+		{"unreadable checkpoint without version allows any runner", hubrecords.ClaimSourceFacts{AttemptID: "attempt", CheckpointMachine: "machine_checkpoint", CheckpointUnreadable: true}, "machine_other", "runner_other", true, "No usable local checkpoint; any eligible runner resumes from durable source"},
+		{"unreadable checkpoint with unverified version allows any runner", func() hubrecords.ClaimSourceFacts {
 			f := unsourced
 			f.AttemptID, f.CheckpointMachine, f.CheckpointUnreadable = "attempt", "machine_checkpoint", true
 			return f
-		}(), "machine_checkpoint", "runner_checkpoint", false, "Checkpoint attempt on source runner machine_checkpoint is unreadable; restore and verify source before recovery"},
+		}(), "machine_checkpoint", "runner_checkpoint", true, "No usable local checkpoint; any eligible runner resumes from durable source"},
 		{"unreadable checkpoint with verified Hub source", func() hubrecords.ClaimSourceFacts { f := stored; f.CheckpointUnreadable = true; return f }(), "machine_other", "runner_other", true, "Verified Change source is stored on the Hub; any eligible runner restores it"},
 		{"unverified version without owner refuses", hubrecords.ClaimSourceFacts{ChangeID: "change", VersionID: "version"}, "machine_other", "runner_other", false, "Change change version version has no verified Hub source; recapture the exact head on source runner "},
 	} {
