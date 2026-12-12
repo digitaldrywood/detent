@@ -76,7 +76,7 @@ func (b *AgentBackend) RunTurnWithTools(ctx context.Context, req runner.AgentTur
 		return result, &infrastructureError{err: fmt.Errorf("listen for Antigravity worker tools: %w", err), startup: true}
 	}
 	token := "Bearer " + rand.Text()
-	protocol := mcp.NewHTTPHandler(executor, "worker", mcp.HTTPConfig{MaxSessions: 1})
+	protocol := mcp.NewHTTPHandler(executor, "worker", mcp.HTTPConfig{MaxSessions: b.emptyConversationIDMaxAttempts()})
 	server := &http.Server{ReadHeaderTimeout: 5 * time.Second, BaseContext: func(net.Listener) context.Context { return ctx }, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte(token)) != 1 {
 			http.Error(w, "Worker tool connection is unauthorized", http.StatusUnauthorized)

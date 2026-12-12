@@ -189,6 +189,13 @@ func TestNativeSchedulerAndConnectorWithoutGitHub(t *testing.T) {
 	if _, err := adminNative.Transition(t.Context(), blockerNow.WorkItemID, tracker.Transition{Mutation: nativeMutationKey(), ExpectedRevision: blockerNow.Revision, State: "Done", Reason: "user_requested"}); err != nil {
 		t.Fatal(err)
 	}
+	if nativeIssue, err = adminNative.Issue(t.Context(), tracker.NativeWorkItemID(issue.ID)); err != nil {
+		t.Fatal(err)
+	}
+	clearAssignees := []string{}
+	if nativeIssue, err = adminNative.UpdateIssue(t.Context(), tracker.NativeWorkItemID(issue.ID), tracker.UpdateIssue{Mutation: nativeMutationKey(), ExpectedRevision: nativeIssue.Revision, Assignees: &clearAssignees}); err != nil {
+		t.Fatal(err)
+	}
 	confirmIssueContract(t, adminNative, issue.ID)
 	scheduler, err := newTestScheduler(workerClient, SchedulerConfig{OrganizationID: organization, NativeProjects: map[string]tracker.ProjectID{"local": project.ID},
 		Machine: Machine{ID: testsupport.NativeChangeMachineID, Hostname: "host", Capacity: 1, Version: "test"}, HeartbeatInterval: time.Second, LeaseTTL: 90 * time.Second})

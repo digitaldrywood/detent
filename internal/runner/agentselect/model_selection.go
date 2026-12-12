@@ -276,6 +276,20 @@ func resolveFreshSelection[P any](ctx context.Context, req ResolveRequest[P]) Se
 	automaticModel := strings.TrimSpace(req.BaseModel) == "" && explicitModel == ""
 	provider, ok := req.Backend.(ModelCatalogProvider[P])
 	if !ok {
+		for {
+			explicitModel, modelField := override.ModelForRole(req.Role)
+			if explicitModel == "" {
+				break
+			}
+			rejections = append(rejections, AgentOverrideRejection{
+				Field:  modelField,
+				Value:  explicitModel,
+				Reason: "selected backend does not advertise a model catalog",
+			})
+			override = ClearAgentOverrideField(override, modelField)
+		}
+		result = ConfiguredSelection(cfgReq)
+		result.Rejections = rejections
 		return result
 	}
 	models, err := provider.ListModels(ctx, req.Process)
@@ -397,14 +411,15 @@ func ConfiguredSelection(req ConfiguredRequest) Selection {
 	}
 	automaticModel := result.Model == ""
 	if automaticModel {
-		model := defaults.Model
-		result.Selection.ModelSource = "levels." + level + ".model"
-		if stage.Model != nil && *stage.Model != "" {
-			model = stage.Model
-			result.Selection.ModelSource = "stages." + req.Role + ".model"
+		if stage.Model != nil && strings.TrimSpace(*stage.Model) != "" {
+			result.Model = policy.Model(selectionValue(stage.Model))
+			result.Selection.ModelSource = SelectionSource(policy, "stages."+req.Role+".model", selectionValue(stage.Model))
+		} else if req.BackendConfig.Kind == "" || req.BackendConfig.Kind == config.AgentBackendCodex {
+			result.Model = policy.Model(selectionValue(defaults.Model))
+			result.Selection.ModelSource = SelectionSource(policy, "levels."+level+".model", selectionValue(defaults.Model))
+		} else {
+			result.Selection.ModelSource = "backend"
 		}
-		result.Model = policy.Model(selectionValue(model))
-		result.Selection.ModelSource = SelectionSource(policy, result.Selection.ModelSource, selectionValue(model))
 	}
 	result.Effort = explicitEffort
 	result.Selection.EffortSource = "issue." + effortField

@@ -1,12 +1,15 @@
 package hubserver
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"testing"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/artifact"
+	"github.com/digitaldrywood/detent/internal/attachment"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/leasestore"
@@ -17,20 +20,65 @@ import (
 func TestNativeRecoveryBoundedNonSourceCheckpoints(t *testing.T) {
 	t.Parallel()
 	cases := []struct {
-		name           string
-		prependSource  bool
-		nullCleanFlags bool
-		wantSourceID   string
+		name             string
+		prependSource    bool
+		corruptSource    bool
+		missingRun       bool
+		noHandoff        bool
+		pendingPush      bool
+		unprojected      int
+		newerEffect      string
+		lostNewer        bool
+		retainCheckpoint bool
+		damagedHistory   bool
+		outage           bool
+		wrongFence       bool
+		wantError        int
+		skipCleanAfter   bool
+		nullCleanFlags   bool
+		beyondBudget     bool
+		wantSourceID     string
 	}{
+		{name: "newer push with lost event takes precedence", prependSource: true, newerEffect: "git_push", skipCleanAfter: true, wantSourceID: "attempt_pending"},
+		{name: "newer PR creation with lost event takes precedence", prependSource: true, newerEffect: "pr_create", skipCleanAfter: true, wantSourceID: "attempt_pending"},
+		{name: "lost newer source does not hide pending push", prependSource: true, pendingPush: true, lostNewer: true, skipCleanAfter: true, wantSourceID: "attempt_source_0000"},
+		{name: "orphan checkpoint does not hide pending push", prependSource: true, pendingPush: true, lostNewer: true, retainCheckpoint: true, skipCleanAfter: true, wantSourceID: "attempt_source_0000"},
+		{name: "damaged classified history resumes at the pending push", prependSource: true, pendingPush: true, damagedHistory: true, beyondBudget: true, wantSourceID: "attempt_source_0000"},
 		{name: "only non-source checkpoints", prependSource: false, wantSourceID: ""},
+		{name: "missing run payload uses matching event", prependSource: true, missingRun: true, wantSourceID: "attempt_source_0000"},
+		{name: "missing run and checkpoint history allows fresh start", prependSource: true, missingRun: true, corruptSource: true, skipCleanAfter: true},
+		{name: "checkpoint event without handoff allows fresh start", prependSource: true, noHandoff: true},
+		{name: "temporary storage outage retries", prependSource: true, outage: true, skipCleanAfter: true, wantError: http.StatusServiceUnavailable},
+		{name: "surviving run preserves pending push without event handoff", prependSource: true, pendingPush: true, noHandoff: true, skipCleanAfter: true, wantSourceID: "attempt_source_0000"},
+		{name: "surviving run behind legacy checkpoints retains pending push", prependSource: true, pendingPush: true, noHandoff: true, nullCleanFlags: true, beyondBudget: true, wantSourceID: "attempt_source_0000"},
+		{name: "pending push beyond optional history is recovered", prependSource: true, pendingPush: true, nullCleanFlags: true, beyondBudget: true, wantSourceID: "attempt_source_0000"},
+		{name: "unprojected pending push behind clean legacy checkpoints", prependSource: true, pendingPush: true, nullCleanFlags: true, beyondBudget: true, unprojected: 2, wantSourceID: "attempt_source_0000"},
+		{name: "unprojected push backlog behind lost newer source resumes on retry", prependSource: true, lostNewer: true, pendingPush: true, nullCleanFlags: true, beyondBudget: true, unprojected: corestore.MaxPageSize + 1, wantSourceID: "attempt_source_0000"},
+		{name: "lost pending push requires reconciliation", prependSource: true, pendingPush: true, missingRun: true, corruptSource: true, skipCleanAfter: true, wantError: http.StatusServiceUnavailable},
+		{name: "wrong fence cannot supply a missing run", prependSource: true, missingRun: true, wrongFence: true, skipCleanAfter: true, wantError: http.StatusInternalServerError},
 		{name: "older source checkpoint behind 205 non-source checkpoints", prependSource: true, wantSourceID: "attempt_source_0000"},
 		{name: "older source checkpoint behind 205 legacy null non-source checkpoints", prependSource: true, nullCleanFlags: true, wantSourceID: "attempt_source_0000"},
+		{name: "known source beyond optional history is recovered", prependSource: true, nullCleanFlags: true, beyondBudget: true, wantSourceID: "attempt_source_0000"},
+		{name: "missing source checkpoint blob is skipped and recovery succeeds", prependSource: true, corruptSource: true, wantSourceID: ""},
+		{name: "missing latest source checkpoint degrades during hydration", prependSource: true, corruptSource: true, skipCleanAfter: true, wantSourceID: ""},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
+			if !tc.beyondBudget {
+				t.Parallel()
+			}
 			details := &memoryRunDetails{}
-			f := newChangeFixture(t, newPostgresNativeService(t, Config{RunDetails: details}))
+			var unavailable, olderCleanEvent string
+			store := collaborationReadProbe{DetailStore: details, beforeRead: func(_ context.Context, ref attachment.ArchiveReference) error {
+				if ref.Key == olderCleanEvent {
+					return fmt.Errorf("read optional checkpoint beyond the recovery budget")
+				}
+				if ref.Key == unavailable {
+					return artifact.ErrStorage
+				}
+				return nil
+			}}
+			f := newChangeFixture(t, newPostgresNativeService(t, Config{RunDetails: store}))
 			worker := f.worker(t, "bounded-worker")
 			lease := claimNativeAttempt(t, f.nativeFixture, worker, "bounded-machine", "bounded-session", f.issue.WorkItemID)
 			started := nativeStartedEvent(lease)
@@ -50,7 +98,8 @@ func TestNativeRecoveryBoundedNonSourceCheckpoints(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			recordCheckpoint := func(attemptID, leaseID, eventID string, ts time.Time, checkpoint *tracker.NativeCheckpoint) {
+			unprojected := tc.unprojected
+			recordCheckpoint := func(attemptID, leaseID, eventID string, ts time.Time, checkpoint *tracker.NativeCheckpoint) (string, string, string) {
 				t.Helper()
 				cpRaw, err := json.Marshal(checkpoint)
 				if err != nil {
@@ -75,6 +124,13 @@ func TestNativeRecoveryBoundedNonSourceCheckpoints(t *testing.T) {
 					Sequence:     1,
 					Handoff:      checkpoint,
 				}
+				eventRun := runData
+				if tc.noHandoff && attemptID == "attempt_source_0000" {
+					eventRun.Handoff = nil
+				}
+				if tc.wrongFence {
+					eventRun.FencingToken++
+				}
 				raw, err := json.Marshal(tracker.CollaborationEvent{
 					ID:             eventID,
 					OrganizationID: f.project.OrganizationID,
@@ -85,7 +141,7 @@ func TestNativeRecoveryBoundedNonSourceCheckpoints(t *testing.T) {
 					SchemaVersion:  1,
 					Actor:          actor,
 					RecordedAt:     ts,
-					Data:           tracker.CollaborationData{Run: &runData},
+					Data:           tracker.CollaborationData{Run: &eventRun},
 				})
 				if err != nil {
 					t.Fatal(err)
@@ -104,6 +160,11 @@ func TestNativeRecoveryBoundedNonSourceCheckpoints(t *testing.T) {
 				}
 				ev.WorkItemID = f.issue.WorkItemID
 				ev.AttemptID = attemptID
+				if unprojected > 0 {
+					unprojected--
+					ev.PushKnown = false
+					ev.PushExternalEffect, ev.PushEffectState = "", ""
+				}
 				preserves := checkpoint.PreservesSource()
 				if err := f.service.config.TenantRepository.WriteTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(w tenantstore.Writer) error {
 					if _, err := w.AppendEvent(t.Context(), ev); err != nil {
@@ -132,46 +193,155 @@ func TestNativeRecoveryBoundedNonSourceCheckpoints(t *testing.T) {
 				if _, err := admin.ExecContext(t.Context(), `UPDATE leases SET released_at=$1 WHERE organization_id=$2 AND lease_id=$3`, ts, f.project.OrganizationID, leaseID); err != nil {
 					t.Fatal(err)
 				}
+				return ev.PayloadObjectKey, cpRef.Key, runRef.Key
 			}
 
 			if tc.prependSource {
 				sourceCP := nativeTestCheckpoint()
+				if tc.pendingPush {
+					sourceCP.ExternalEffect, sourceCP.EffectState = "git_push", "pending"
+				}
 				if !sourceCP.PreservesSource() {
 					t.Fatal("source test checkpoint unexpectedly does not preserve source")
 				}
-				recordCheckpoint("attempt_source_0000", "lease_source_0000", "evt_source_0000", now.Add(time.Second), sourceCP)
+				evKey, cpKey, runKey := recordCheckpoint("attempt_source_0000", "lease_source_0000", "evt_source_0000", now.Add(time.Second), sourceCP)
+				if tc.outage {
+					unavailable = runKey
+				}
+				details.mu.Lock()
+				if tc.corruptSource {
+					delete(details.data, evKey)
+				}
+				if tc.corruptSource || tc.noHandoff {
+					delete(details.data, cpKey)
+				}
+				if tc.missingRun {
+					delete(details.data, runKey)
+				}
+				details.mu.Unlock()
 			}
 
-			cleanCP := nativeTestCheckpoint()
-			cleanCP.WorktreeState = "clean"
-			cleanCP.Resume = "fresh_checkout"
-			cleanCP.ExternalEffect = ""
-			cleanCP.EffectState = ""
-			if cleanCP.PreservesSource() {
-				t.Fatal("clean test checkpoint unexpectedly preserves source")
+			if tc.newerEffect != "" {
+				pending := nativeTestCheckpoint()
+				pending.ExternalEffect, pending.EffectState, pending.EffectID = tc.newerEffect, "ambiguous", "effect_pending"
+				key, _, _ := recordCheckpoint("attempt_pending", "lease_pending", "evt_pending", now.Add(2*time.Second), pending)
+				details.mu.Lock()
+				delete(details.data, key)
+				details.mu.Unlock()
 			}
-			total := claimPreparationLimit + 5
-			for i := 1; i <= total; i++ {
-				recordCheckpoint(
-					fmt.Sprintf("attempt_bounded_%04d", i),
-					fmt.Sprintf("lease_bounded_%04d", i),
-					fmt.Sprintf("evt_bounded_%04d", i),
-					now.Add(time.Duration(i+1)*time.Second),
-					cleanCP,
-				)
-			}
-			if tc.nullCleanFlags {
-				if _, err := admin.ExecContext(t.Context(), `UPDATE native_attempts SET checkpoint_preserves_source=NULL WHERE organization_id=$1 AND issue_id=$2 AND id LIKE 'attempt_bounded_%'`, f.project.OrganizationID, issueRowID); err != nil {
-					t.Fatal(err)
+			if !tc.skipCleanAfter {
+				cleanCP := nativeTestCheckpoint()
+				cleanCP.WorktreeState = "clean"
+				cleanCP.Resume = "fresh_checkout"
+				cleanCP.ExternalEffect = ""
+				cleanCP.EffectState = ""
+				if cleanCP.PreservesSource() {
+					t.Fatal("clean test checkpoint unexpectedly preserves source")
+				}
+				total := claimPreparationLimit + 5
+				if tc.beyondBudget {
+					total = 2*corestore.MaxPageSize + 1
+				}
+				for i := 1; i <= total; i++ {
+					if tc.damagedHistory {
+						cleanCP.WorktreeState = "dirty"
+					}
+					eventKey, checkpointKey, runKey := recordCheckpoint(
+						fmt.Sprintf("attempt_bounded_%04d", i),
+						fmt.Sprintf("lease_bounded_%04d", i),
+						fmt.Sprintf("evt_bounded_%04d", i),
+						now.Add(time.Duration(i+1)*time.Second),
+						cleanCP,
+					)
+					if tc.damagedHistory {
+						details.mu.Lock()
+						delete(details.data, eventKey)
+						delete(details.data, checkpointKey)
+						delete(details.data, runKey)
+						details.mu.Unlock()
+					}
+					if i == 1 && tc.beyondBudget {
+						olderCleanEvent = eventKey
+					}
+				}
+				if tc.nullCleanFlags {
+					if _, err := admin.ExecContext(t.Context(), `UPDATE native_attempts SET checkpoint_preserves_source=NULL WHERE organization_id=$1 AND issue_id=$2 AND id LIKE 'attempt_bounded_%'`, f.project.OrganizationID, issueRowID); err != nil {
+						t.Fatal(err)
+					}
 				}
 			}
 
-			resp := performHubAPIRequest(t, f.service, http.MethodGet, path+"?view=recovery", worker, nil)
+			if tc.lostNewer {
+				newer := nativeTestCheckpoint()
+				eventKey, checkpointKey, runKey := recordCheckpoint("attempt_newer", "lease_newer", "evt_newer", now.Add(2*time.Second), newer)
+				details.mu.Lock()
+				delete(details.data, eventKey)
+				if !tc.retainCheckpoint {
+					delete(details.data, checkpointKey)
+				}
+				delete(details.data, runKey)
+				details.mu.Unlock()
+			}
+			if tc.pendingPush && tc.beyondBudget && !tc.damagedHistory {
+				if _, err := admin.ExecContext(t.Context(), "UPDATE native_attempts SET checkpoint_preserves_source=NULL WHERE organization_id=$1 AND issue_id=$2 AND id='attempt_source_0000'", f.project.OrganizationID, issueRowID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			url := path + "?view=recovery"
+			if tc.missingRun || tc.noHandoff || tc.outage || tc.newerEffect != "" {
+				url += "&projection=bounded"
+			}
+			resp := performHubAPIRequest(t, f.service, http.MethodGet, url, worker, nil)
+			if tc.beyondBudget {
+				requireNativeStatus(t, resp, http.StatusServiceUnavailable)
+				olderCleanEvent = ""
+				resp = performHubAPIRequest(t, f.service, http.MethodGet, url, worker, nil)
+			}
+			if tc.wantError != 0 {
+				requireNativeStatus(t, resp, tc.wantError)
+				return
+			}
 			requireNativeStatus(t, resp, http.StatusOK)
 			var recovery tracker.NativeRecovery
 			decodeHubResponse(t, resp, &recovery)
 			if recovery.SourceAttemptID != tc.wantSourceID {
 				t.Fatalf("SourceAttemptID = %q, want %q", recovery.SourceAttemptID, tc.wantSourceID)
+			}
+			if tc.missingRun && tc.corruptSource && recovery.SourceAttempt() != nil {
+				t.Fatal("lost history left a resume target")
+			}
+			if tc.wantSourceID != "" && (recovery.SourceAttempt() == nil || !recovery.SourceAttempt().Checkpoint.PreservesSource()) {
+				t.Fatal("lost the usable checkpoint")
+			}
+			if tc.pendingPush && !recovery.SourceAttempt().Checkpoint.UncertainForgeEffect() {
+				t.Fatal("lost pending push during recovery")
+			}
+			if tc.newerEffect != "" {
+				checkpoint := recovery.SourceAttempt().Checkpoint
+				if !checkpoint.UncertainForgeEffect() || checkpoint.ExternalEffect != tc.newerEffect || checkpoint.EffectID != "effect_pending" {
+					t.Fatalf("lost the unresolved operation: %+v", checkpoint)
+				}
+			}
+			if tc.damagedHistory {
+				pending := nativeTestCheckpoint()
+				pending.ExternalEffect, pending.EffectState = "pr_create", "pending"
+				recordCheckpoint("attempt_recent", "lease_recent", "evt_recent", now.Add(time.Hour), pending)
+				clean := &tracker.NativeCheckpoint{WorktreeState: "clean", Resume: "fresh_checkout"}
+				recordCheckpoint("attempt_clean", "lease_clean", "evt_clean", now.Add(2*time.Hour), clean)
+				updated := performHubAPIRequest(t, f.service, http.MethodGet, url, worker, nil)
+				requireNativeStatus(t, updated, http.StatusOK)
+				var latest tracker.NativeRecovery
+				decodeHubResponse(t, updated, &latest)
+				if latest.SourceAttemptID != "attempt_recent" || !latest.SourceAttempt().Checkpoint.UncertainForgeEffect() {
+					t.Fatal("resumed an old search after a new checkpoint")
+				}
+			}
+			if tc.skipCleanAfter && tc.corruptSource {
+				for _, att := range recovery.Attempts {
+					if att.AttemptID == "attempt_source_0000" && att.Checkpoint != nil {
+						t.Fatalf("attempt_source_0000 Checkpoint = %+v, want nil", att.Checkpoint)
+					}
+				}
 			}
 		})
 	}

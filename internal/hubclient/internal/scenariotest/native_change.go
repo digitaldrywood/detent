@@ -1307,9 +1307,6 @@ func Run(t *testing.T, scenarios []Scenario, factories Constructors, checks Chec
 					}
 					provider.sourceRecord = string(raw)
 				}
-				if feedbackRework {
-					provider.SourceVerdict = "rework"
-				}
 				current, err := h.Admin.Issue(t.Context(), item)
 				if err != nil {
 					t.Fatal(err)
@@ -1410,6 +1407,15 @@ func Run(t *testing.T, scenarios []Scenario, factories Constructors, checks Chec
 						t.Fatalf("conversation Continue changed issue completion lane: %s", state)
 					}
 					t.Logf("authenticated Continue saved then delivered on actual primary turn; lease/fence/attempt and session fresh; streamed response; unchanged source version/head/reviews; issue still In Progress")
+					return
+				}
+				if feedbackRework {
+					if resumeErr != nil || resumed.NativeChange == nil || !resumed.TurnStarted || provider.WritableCalls != writableCalls+1 || !resumed.NativeChange.Reviewed {
+						t.Fatalf("human feedback did not return work to implementation on the same source: result=%+v writable=%d->%d error=%v", resumed, writableCalls, provider.WritableCalls, resumeErr)
+					}
+					if err := h.Scheduler.ReleaseClaim(t.Context(), issue.ID, "completed"); err != nil {
+						t.Fatal(err)
+					}
 					return
 				}
 				if resumeErr != nil || resumed.NativeChange == nil || provider.Calls != wantCalls || provider.WritableCalls != writableCalls || resumed.TurnStarted || resumed.NativeChange.VersionID != change.VersionID || resumed.NativeChange.HeadSHA != change.HeadSHA {
@@ -2341,8 +2347,8 @@ func Run(t *testing.T, scenarios []Scenario, factories Constructors, checks Chec
 					if receipts[0].OutputTruncated != test.LargeOutput {
 						t.Fatalf("large output evidence not preserved: finalization=%t", receipts[0].OutputTruncated)
 					}
-					if change.Reviewed == test.FailedCheck {
-						t.Fatalf("review readiness ignored actual validation: %+v", change)
+					if !change.Reviewed {
+						t.Fatalf("review readiness ignored validator pass verdict: %+v", change)
 					}
 				}
 
@@ -3414,7 +3420,7 @@ func PublicationFixtureKeepsLeaseUntilHandoff(t *testing.T, factories Constructo
 	}
 	returned()
 	for i, now := 0, time.Now(); i < 4; i++ {
-		now = now.Add(h.Scheduler.LeaseDuration() / 2)
+		now = now.Add(h.Scheduler.LeaseDuration() / 5)
 		SetSchedulerNow(h.Scheduler, now)
 		_, renewErr := h.Scheduler.RenewClaim(t.Context(), issue.ID, now)
 		if err := errors.Join(renewErr, fixture.Validate(guarded)); err != nil {

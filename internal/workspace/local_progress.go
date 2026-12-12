@@ -42,7 +42,7 @@ func (l *LocalGit) LocalProgress(ctx context.Context, info Info, issue Issue) (L
 	if err != nil {
 		return LocalProgress{}, err
 	}
-	head, err := runGitAt(ctx, normalized.Path, "rev-parse", "--verify", "HEAD")
+	head, err := readGitAt(ctx, normalized.Path, "rev-parse", "--verify", "HEAD")
 	if err != nil {
 		return LocalProgress{}, err
 	}
@@ -51,19 +51,27 @@ func (l *LocalGit) LocalProgress(ctx context.Context, info Info, issue Issue) (L
 	if err != nil {
 		return LocalProgress{}, err
 	}
-	ancestor, err := runGitAt(ctx, normalized.Path, "merge-base", base, head)
+	ancestor, err := readGitAt(ctx, normalized.Path, "merge-base", base, head)
 	if err != nil {
 		return LocalProgress{}, err
 	}
-	committed, err := gitProgressPatch(ctx, normalized.Path, strings.TrimSpace(ancestor), head)
+	indexPath, err := gitexec.PathFor(ctx, normalized.Path, "index")
 	if err != nil {
 		return LocalProgress{}, err
 	}
-	tracked, err := gitProgressPatch(ctx, normalized.Path, head)
-	if err != nil {
+	var committed, tracked string
+	if err := gitexec.WithDiffInspection(ctx, normalized.Path, indexPath, head, func(inspectionCtx context.Context) error {
+		var err error
+		committed, err = gitProgressPatch(inspectionCtx, normalized.Path, strings.TrimSpace(ancestor), head)
+		if err != nil {
+			return err
+		}
+		tracked, err = gitProgressPatch(inspectionCtx, normalized.Path, head)
+		return err
+	}); err != nil {
 		return LocalProgress{}, err
 	}
-	verifiedHead, err := runGitAt(ctx, normalized.Path, "rev-parse", "--verify", "HEAD")
+	verifiedHead, err := readGitAt(ctx, normalized.Path, "rev-parse", "--verify", "HEAD")
 	if err != nil {
 		return LocalProgress{}, err
 	}
@@ -83,11 +91,11 @@ func worktreeReworkBranchRef(branch string) string {
 
 func (l *LocalGit) localOnlyProgressBase(ctx context.Context, path string, issue Issue) (string, error) {
 	if issue.ReleaseDelivery != nil {
-		base, err := runGitAt(ctx, path, "rev-parse", "--verify", "--end-of-options", issue.ReleaseDelivery.BaseSHA+"^{commit}")
+		base, err := readGitAt(ctx, path, "rev-parse", "--verify", "--end-of-options", issue.ReleaseDelivery.BaseSHA+"^{commit}")
 		return strings.TrimSpace(base), err
 	}
 	recordedRef := worktreeReworkBranchRef(issue.ProgressBaseRef)
-	if raw, recErr := runGitAt(ctx, path, "rev-parse", "--verify", "--quiet", recordedRef+"^{commit}"); recErr == nil {
+	if raw, recErr := readGitAt(ctx, path, "rev-parse", "--verify", "--quiet", recordedRef+"^{commit}"); recErr == nil {
 		if recorded := strings.TrimSpace(raw); recorded != "" {
 			return recorded, nil
 		}
@@ -103,7 +111,7 @@ func (l *LocalGit) localProgressBase(ctx context.Context, path string, issue Iss
 
 func (l *LocalGit) localProgressBaseWithSource(ctx context.Context, path string, issue Issue) (string, []string, []string, bool, error) {
 	if issue.ReleaseDelivery != nil {
-		base, err := runGitAt(ctx, path, "rev-parse", "--verify", "--end-of-options", issue.ReleaseDelivery.BaseSHA+"^{commit}")
+		base, err := readGitAt(ctx, path, "rev-parse", "--verify", "--end-of-options", issue.ReleaseDelivery.BaseSHA+"^{commit}")
 		return strings.TrimSpace(base), nil, nil, false, err
 	}
 	recordedRef := worktreeReworkBranchRef(issue.ProgressBaseRef)
@@ -173,12 +181,12 @@ func (l *LocalGit) targetRemoteTrackingRefs(ctx context.Context, path string, is
 		if !slices.Contains(refs, remoteHeadRef) {
 			refs = append(refs, remoteHeadRef)
 		}
-	} else if rawHeadRef, headRefErr := runGitAt(ctx, path, "rev-parse", "--verify", "--quiet", remoteHeadRef+"^{commit}"); headRefErr == nil && strings.TrimSpace(rawHeadRef) != defaultBase {
+	} else if rawHeadRef, headRefErr := readGitAt(ctx, path, "rev-parse", "--verify", "--quiet", remoteHeadRef+"^{commit}"); headRefErr == nil && strings.TrimSpace(rawHeadRef) != defaultBase {
 		if !slices.Contains(refs, remoteHeadRef) {
 			refs = append(refs, remoteHeadRef)
 		}
 	}
-	raw, err := runGitAt(ctx, path, "config", "--get-all", "remote."+remote+".fetch")
+	raw, err := readGitAt(ctx, path, "config", "--get-all", "remote."+remote+".fetch")
 	if err != nil || strings.TrimSpace(raw) == "" {
 		return refs, extraPublished, nil
 	}
@@ -200,7 +208,7 @@ func (l *LocalGit) targetRemoteTrackingRefs(ctx context.Context, path string, is
 			var mapped string
 			if matchesDefault {
 				mapped = dst
-			} else if rawDst, dstErr := runGitAt(ctx, path, "rev-parse", "--verify", "--quiet", dst+"^{commit}"); dstErr == nil && strings.TrimSpace(rawDst) != defaultBase {
+			} else if rawDst, dstErr := readGitAt(ctx, path, "rev-parse", "--verify", "--quiet", dst+"^{commit}"); dstErr == nil && strings.TrimSpace(rawDst) != defaultBase {
 				mapped = dst
 			}
 			if mapped != "" && !slices.Contains(refs, mapped) {
@@ -233,7 +241,7 @@ func (l *LocalGit) targetRemoteTrackingRefs(ctx context.Context, path string, is
 func (l *LocalGit) configuredProgressBaseWithRef(ctx context.Context, path string, issue Issue) (string, string, error) {
 	if branch := strings.TrimSpace(issue.ProgressBaseRef); branch != "" {
 		for _, ref := range []string{"refs/remotes/origin/" + branch, "refs/heads/" + branch} {
-			if base, err := runGitAt(ctx, path, "rev-parse", "--verify", ref+"^{commit}"); err == nil {
+			if base, err := readGitAt(ctx, path, "rev-parse", "--verify", ref+"^{commit}"); err == nil {
 				remoteRef := ""
 				if strings.HasPrefix(ref, "refs/remotes/") {
 					remoteRef = ref
@@ -244,27 +252,27 @@ func (l *LocalGit) configuredProgressBaseWithRef(ctx context.Context, path strin
 		return "", "", fmt.Errorf("local progress base branch %q is unavailable", branch)
 	}
 	if ref := strings.TrimSpace(issue.BaseRef); ref != "" {
-		base, err := runGitAt(ctx, path, "rev-parse", "--verify", "--end-of-options", ref+"^{commit}")
+		base, err := readGitAt(ctx, path, "rev-parse", "--verify", "--end-of-options", ref+"^{commit}")
 		if err != nil {
 			return "", "", err
 		}
 		remoteRef := ""
-		if full, symErr := runGitAt(ctx, path, "rev-parse", "--symbolic-full-name", "--end-of-options", ref); symErr == nil {
+		if full, symErr := readGitAt(ctx, path, "rev-parse", "--symbolic-full-name", "--end-of-options", ref); symErr == nil {
 			if trimmed := strings.TrimSpace(full); strings.HasPrefix(trimmed, "refs/remotes/") {
 				remoteRef = trimmed
 			}
 		}
 		return strings.TrimSpace(base), remoteRef, nil
 	}
-	if base, err := l.runGit(ctx, "rev-parse", "--verify", "refs/remotes/origin/HEAD^{commit}"); err == nil {
+	if base, err := readGitAt(ctx, l.sourceRoot, "rev-parse", "--verify", "refs/remotes/origin/HEAD^{commit}"); err == nil {
 		return strings.TrimSpace(base), "refs/remotes/origin/HEAD", nil
 	}
-	base, err := l.runGit(ctx, "rev-parse", "--verify", "HEAD")
+	base, err := readGitAt(ctx, l.sourceRoot, "rev-parse", "--verify", "HEAD")
 	return strings.TrimSpace(base), "", err
 }
 
 func (l *LocalGit) verifiedWorktreeReworkBase(ctx context.Context, path string, issue Issue, recordedRef string) (string, string, bool, error) {
-	raw, err := runGitAt(ctx, path, "rev-parse", "--verify", "--quiet", recordedRef+"^{commit}")
+	raw, err := readGitAt(ctx, path, "rev-parse", "--verify", "--quiet", recordedRef+"^{commit}")
 	if err != nil {
 		return "", "", false, nil
 	}

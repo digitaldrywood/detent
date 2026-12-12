@@ -35,15 +35,25 @@ type receiptFixture struct {
 
 func newReceiptFixture(t *testing.T) receiptFixture {
 	t.Helper()
+	return newReceiptFixtureAtVersion(t, new(string), 2)
+}
+
+func newReceiptFixtureAtVersion(t *testing.T, version *string, runners int) receiptFixture {
+	t.Helper()
+	return newReceiptFixtureWithClock(t, version, runners, time.Now)
+}
+
+func newReceiptFixtureWithClock(t *testing.T, version *string, runners int, now func() time.Time) receiptFixture {
+	t.Helper()
 	repository := hubtest.Repository(t)
 	organization := hubtest.Organization(t, repository, hubtest.OrganizationOptions{ID: "org_startup"}).OrganizationID
 	project := hubtest.Project(t, repository, organization, hubtest.ProjectOptions{})
 	h := hubtest.NewHTTP(t, hubtest.HTTPOptions{Repository: repository, Organization: organization}, func(group *echo.Group, deps hubtest.HTTPDeps) {
-		service := New(Deps{Repository: repository, Now: time.Now})
-		RegisterRoutes(group, HTTPDeps{Service: func() *Service { return service }, Auth: func() *hubauth.Authenticator { return deps.Auth }, Admin: deps.API(hubauth.Admin), Worker: deps.API(hubauth.Worker), Error: deps.Error, Invalid: func(c echo.Context, err error) error { return deps.Error(c, hubapi.Invalid(err.Error())) }})
+		service := func() *Service { return New(Deps{Repository: repository, Now: now, Version: *version}) }
+		RegisterRoutes(group, HTTPDeps{Service: service, Auth: func() *hubauth.Authenticator { return deps.Auth }, Admin: deps.API(hubauth.Admin), Worker: deps.API(hubauth.Worker), Error: deps.Error, Invalid: func(c echo.Context, err error) error { return deps.Error(c, hubapi.Invalid(err.Error())) }})
 	})
 	f := receiptFixture{service: h}
-	for range 2 {
+	for range runners {
 		actor, runner := h.RunnerCredential(t, hubtest.RunnerOptions{Projects: []tracker.ProjectID{project.ID}})
 		if err := repository.WriteTenant(t.Context(), organization, corestore.Serving, func(w tenantstore.Writer) error {
 			return w.ReplaceRunnerBackendIsolation(t.Context(), runner.Record.RunnerID, isolation.Report{"codex": {isolation.NativeTrusted, isolation.Sandbox}})
@@ -91,7 +101,7 @@ func assertMonotonicReceipt(t *testing.T, f receiptFixture, index int, want runn
 }
 
 func TestPostgresRunnerUpdateReceiptMonotonic(t *testing.T) {
-	for _, mode := range []string{"put-put"} {
+	for _, mode := range []string{"put-put", "put-put-unregistered-history"} {
 		t.Run(mode, func(t *testing.T) {
 			f := newReceiptFixture(t)
 			now := time.Now().UTC().Truncate(time.Microsecond)
@@ -104,6 +114,20 @@ func TestPostgresRunnerUpdateReceiptMonotonic(t *testing.T) {
 				if index == 1 {
 					newer.ObservedAt = old.ObservedAt
 				}
+				if mode == "put-put-unregistered-history" {
+					legacy := request
+					legacy.ID = "legacy_" + request.ID
+					newer.PreviousFailure = &runnerauth.UpdateFailure{Request: legacy, FailureReason: "Prior process update failed", ObservedAt: now}
+					observation := runnerauth.UpdateObservation{Discovery: "unknown", Protocol: 1, Service: "detent", Supported: true, Running: build, Receipt: &newer, ObservedAt: now, ReceivedAt: now}
+					observation.Revision = observation.BuildRevision()
+					if err := f.service.Repository.WriteTenant(t.Context(), "org_startup", corestore.Serving, func(w tenantstore.Writer) error {
+						return w.ReplaceRunnerUpdateObservation(t.Context(), f.bindings[index].RunnerID, &observation)
+					}); err != nil {
+						t.Errorf("persist current receipt with legacy history: %v", err)
+					}
+					writeMonotonicReceipt(t, f, index, "legacy history", newer, build)
+					newer.PreviousFailure = nil
+				}
 				writers := strings.Split(mode, "-")
 
 				if index == 1 {
@@ -115,6 +139,35 @@ func TestPostgresRunnerUpdateReceiptMonotonic(t *testing.T) {
 				assertMonotonicReceipt(t, f, index, newer)
 				writeMonotonicReceipt(t, f, index, "put", newer, build)
 				assertMonotonicReceipt(t, f, index, newer)
+			}
+		})
+	}
+}
+
+func TestPostgresRunnerUpdateReceiptFollowsCurrentHubTarget(t *testing.T) {
+	for _, hubVersion := range []string{"1.2.4", "1.2.3"} {
+		t.Run(hubVersion, func(t *testing.T) {
+			version := "1.2.4"
+			f := newReceiptFixtureAtVersion(t, &version, 2)
+			now := time.Now().UTC().Truncate(time.Microsecond)
+			for index := range f.bindings {
+				build := runnerauth.BuildEvidence{Version: "1.2.3", Commit: strings.Repeat("a", 40), SHA256: strings.Repeat("b", 64), Source: "release", VerifiedRelease: true, OS: "linux", Architecture: "amd64", ObservedAt: now}
+				prior := runnerauth.UpdateRequest{ID: fmt.Sprintf("update_prior_%d", index), RequestedAt: now, Service: "detent", Version: build.Version, Release: true, ExpectedBuildRevision: strings.Repeat("c", 64)}
+				seedMonotonicRequest(t, f, index, prior)
+				current := runnerauth.UpdateReceipt{Request: prior, Status: "applied", Applied: &build, ObservedAt: now.Add(time.Second)}
+				writeMonotonicReceipt(t, f, index, "store current receipt", current, build)
+				offer := prior
+				offer.ID, offer.Version, offer.FollowHub, offer.FromRelease = fmt.Sprintf("update_offer_%d", index), "1.2.4", true, true
+				seedMonotonicRequest(t, f, index, offer)
+				version = hubVersion
+				report := runnerauth.UpdateReceipt{Request: offer, Status: "draining", ObservedAt: now}
+				writeMonotonicReceipt(t, f, index, "report automatic offer", report, build)
+				want := current
+				if hubVersion == offer.Version {
+					want = report
+				}
+				assertMonotonicReceipt(t, f, index, want)
+				version = offer.Version
 			}
 		})
 	}

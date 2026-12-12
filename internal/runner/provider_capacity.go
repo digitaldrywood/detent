@@ -85,6 +85,14 @@ func (r *Runner) DispatchCapacity(_ context.Context, req RunRequest) (providerca
 		_, hasCatalog := backend.(AgentModelCatalogProvider)
 		if automatic {
 			cfgReq := agentselect.ConfiguredRequest{Issue: req.Issue, BaseModel: baseModel, Role: role, Config: workflow.Config, BackendConfig: backendConfig}
+			if !hasCatalog && overrideErr == nil {
+				for explicitModel != "" {
+					_, field := override.ModelForRole(role)
+					override = agentselect.ClearAgentOverrideField(override, field)
+					explicitModel, _ = override.ModelForRole(role)
+				}
+				cfgReq.Override = &override
+			}
 			requested := agentselect.ConfiguredSelection(cfgReq)
 			if requested.Err != nil {
 				return providercapacity.Requirement{}, requested.Err

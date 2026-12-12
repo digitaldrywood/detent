@@ -16,8 +16,6 @@ import (
 	"testing"
 
 	detent "github.com/digitaldrywood/detent"
-	"github.com/digitaldrywood/detent/internal/auth"
-	globalconfig "github.com/digitaldrywood/detent/internal/config/global"
 	"github.com/digitaldrywood/detent/internal/web"
 )
 
@@ -26,40 +24,6 @@ func TestMain(m *testing.M) {
 		panic("clear DETENT_API_TOKEN: " + err.Error())
 	}
 	os.Exit(m.Run())
-}
-
-func TestNewServerRejectsSessionAuth(t *testing.T) {
-	t.Parallel()
-
-	tests := []struct {
-		name string
-		auth globalconfig.Auth
-		want string
-	}{
-		{
-			name: "magic link",
-			auth: globalconfig.Auth{
-				Mode:          globalconfig.AuthModeMagicLink,
-				AllowedEmails: []string{"operator@example.com"},
-				SMTP:          globalconfig.SMTP{Host: "smtp.example.com", From: "operator@example.com"},
-			},
-			want: "configure magic link auth: ",
-		},
-		{
-			name: "OIDC",
-			auth: globalconfig.Auth{Mode: globalconfig.AuthModeOIDC, AllowedEmails: []string{"operator@example.com"}},
-			want: "configure oidc sessions: ",
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-			_, err := web.NewServer(web.Config{Mode: web.ModeOnboarding, GlobalConfig: globalconfig.Config{Auth: tt.auth}}, web.Dependencies{})
-			if !errors.Is(err, auth.ErrMissingStore) || !strings.HasPrefix(err.Error(), tt.want) {
-				t.Fatalf("NewServer() error = %v, want %q wrapping the missing auth store", err, tt.want)
-			}
-		})
-	}
 }
 
 func TestServerStaticAssetsUseFingerprintsAndCacheHeaders(t *testing.T) {

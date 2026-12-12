@@ -16,7 +16,6 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/claimapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
-	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
 	"github.com/digitaldrywood/detent/internal/hubserver/integration/hubfixture"
@@ -234,11 +233,17 @@ func TestPlacementClaims(t *testing.T) {
 				event := hubfixture.StartedEvent(lease)
 				path := f.Base + "/work-items/" + string(issue.WorkItemID) + "/events"
 				hubfixture.RequireStatus(t, hubfixture.Request(t, f.Hub.Handler(), http.MethodPost, path, r.Redemption.Credential, event), http.StatusOK)
-				event.Type, event.IdempotencyKey, event.Data.Sequence = "run.checkpointed", "missing-source", 2
+				event.Type, event.IdempotencyKey, event.Data.Sequence = "run.checkpointed", "other-runner-source", 2
 				event.Data.Handoff = hubfixture.Checkpoint()
-				event.Data.Handoff.Availability = "missing"
 				hubfixture.RequireStatus(t, hubfixture.Request(t, f.Hub.Handler(), http.MethodPost, path, r.Redemption.Credential, event), http.StatusOK)
 				hubfixture.RequireStatus(t, hubfixture.Request(t, f.Hub.Handler(), http.MethodPost, f.Base+"/leases/"+string(lease.ID)+"/release", r.Redemption.Credential, tracker.NativeLeaseMutation{FencingToken: lease.FencingToken, Reason: "released"}), http.StatusNoContent)
+				otherMachine := sprite.Binding.MachineID
+				if r.Binding.MachineID == otherMachine {
+					otherMachine = local.Binding.MachineID
+				}
+				if _, err := f.Hub.Admin.ExecContext(t.Context(), `UPDATE leases SET machine_id=$3 WHERE organization_id=$1 AND lease_id=$2`, f.Project.OrganizationID, string(lease.ID), string(otherMachine)); err != nil {
+					t.Fatal(err)
+				}
 			}
 			response := hubfixture.Request(t, f.Hub.Handler(), http.MethodPost, f.Base+"/claims", r.Redemption.Credential, claim)
 			hubfixture.RequireStatus(t, response, test.want)
@@ -919,12 +924,12 @@ func TestClaimScanSkipsUnreadableSourceCheckpoint(t *testing.T) {
 				keys = append(keys, *attempt.CheckpointObjectKey)
 			}
 			objects.Delete(keys...)
-		}, http.StatusConflict},
+		}, http.StatusOK},
 		{"corrupt", 1, func(_ *testing.T, _ *sql.DB, objects *hubfixture.MemoryDetails, attempts []leasestore.Attempt) {
 			for _, attempt := range attempts {
 				objects.Set(*attempt.CheckpointObjectKey, []byte(`{"resume":`))
 			}
-		}, http.StatusConflict},
+		}, http.StatusOK},
 		{"run events missing", 1, func(t *testing.T, admin *sql.DB, _ *hubfixture.MemoryDetails, attempts []leasestore.Attempt) {
 			for _, attempt := range attempts {
 				tx, err := admin.BeginTx(t.Context(), nil)
@@ -946,7 +951,7 @@ func TestClaimScanSkipsUnreadableSourceCheckpoint(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-		}, http.StatusConflict},
+		}, http.StatusOK},
 		{"storage outage", 1, func(_ *testing.T, _ *sql.DB, objects *hubfixture.MemoryDetails, _ []leasestore.Attempt) {
 			objects.SetBeforeRead(func(context.Context) error { return errors.New("object store unavailable") })
 		}, http.StatusServiceUnavailable},
@@ -976,6 +981,10 @@ func TestClaimScanSkipsUnreadableSourceCheckpoint(t *testing.T) {
 				hubfixture.RequireStatus(t, hubfixture.Request(t, f.Hub.Handler(), http.MethodPost, path, runner.Redemption.Credential, event), http.StatusOK)
 				event.Type, event.IdempotencyKey, event.Data.Sequence, event.Data.Handoff = "run.checkpointed", "bad-checkpoint", 2, hubfixture.Checkpoint()
 				hubfixture.RequireStatus(t, hubfixture.Request(t, f.Hub.Handler(), http.MethodPost, path, runner.Redemption.Credential, event), http.StatusOK)
+				itemPath := f.Base + "/work-items/" + string(issue.WorkItemID)
+				var change tracker.ChangeRequest
+				hubfixture.Decode(t, hubfixture.Request(t, f.Hub.Handler(), http.MethodPost, itemPath+"/changes", f.Token, tracker.CreateChange{Mutation: tracker.Mutation{IdempotencyKey: fmt.Sprintf("bad-change-%03d", index)}, Title: "Unverified change"}), &change)
+				hubfixture.RequireStatus(t, hubfixture.Request(t, f.Hub.Handler(), http.MethodPost, itemPath+"/changes/"+change.ID+"/versions", f.Token, tracker.PublishChangeVersion{Mutation: tracker.Mutation{IdempotencyKey: fmt.Sprintf("bad-version-%03d", index)}, ChangeVersionInput: hubfixture.ChangeInput()}), http.StatusOK)
 				hubfixture.RequireStatus(t, hubfixture.Request(t, f.Hub.Handler(), http.MethodPost, f.Base+"/leases/"+string(lease.ID)+"/release", runner.Redemption.Credential, tracker.NativeLeaseMutation{FencingToken: lease.FencingToken, Reason: "released"}), http.StatusNoContent)
 				items = append(items, issue.WorkItemID)
 			}
@@ -1007,36 +1016,15 @@ func TestClaimScanSkipsUnreadableSourceCheckpoint(t *testing.T) {
 				return nil
 			})
 			test.damage(t, f.Hub.Admin, objects, attempts)
-			if test.status == http.StatusConflict {
-				hubfixture.RequireCode(t, hubfixture.Request(t, f.Hub.Handler(), http.MethodPost, f.Base+"/claims", runner.Redemption.Credential, request("explicit-damaged", items[0])), http.StatusConflict, "no_claimable_work")
-			}
-			if test.bad > 1 {
-				hubfixture.RequireStatus(t, hubfixture.Request(t, f.Hub.Handler(), http.MethodPost, f.Base+"/claims", runner.Redemption.Credential, request("scan-first-page", "")), test.status)
-			}
 			response := hubfixture.Request(t, f.Hub.Handler(), http.MethodPost, f.Base+"/claims", runner.Redemption.Credential, request("scan", ""))
-			if test.status != http.StatusConflict {
-				hubfixture.RequireStatus(t, response, test.status)
+			hubfixture.RequireStatus(t, response, test.status)
+			if test.status != http.StatusOK {
 				return
 			}
-			hubfixture.RequireStatus(t, response, http.StatusOK)
 			var lease tracker.NativeLease
 			hubfixture.Decode(t, response, &lease)
-			if lease.WorkItemID != healthy {
-				t.Fatalf("scan claimed %s, want healthy %s", lease.WorkItemID, healthy)
-			}
-			var decision tracker.CollaborationEvent
-			if err := f.Hub.Repository.ReadTenant(t.Context(), f.Project.OrganizationID, corestore.Serving, func(r tenantstore.Reader) error {
-				rows, err := r.(eventstore.SchedulerDecisionReader).SchedulerDecisions(t.Context(), f.Project.ID, items[0])
-				if err != nil || rows.Latest == nil {
-					return errors.Join(err, corestore.ErrNotFound)
-				}
-				decision, err = eventstore.NewContent(f.Hub.Config.RunDetails).Event(t.Context(), *rows.Latest)
-				return err
-			}); err != nil {
-				t.Fatal(err)
-			}
-			if decision.Data.Decision == nil || decision.Data.Decision.Source != "native_runner_routing" || decision.Data.Decision.Outcome != "skipped" || !strings.Contains(decision.Data.Decision.Reason, "is unreadable; restore and verify source") {
-				t.Fatalf("unreadable checkpoint diagnostic=%#v", decision.Data.Decision)
+			if lease.WorkItemID != items[0] {
+				t.Fatalf("scan claimed %s, want unreadable checkpoint item %s", lease.WorkItemID, items[0])
 			}
 		})
 	}

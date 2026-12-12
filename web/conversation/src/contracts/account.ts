@@ -234,6 +234,7 @@ export const Member = Schema.Struct({
   user_id: Schema.String,
   email: Schema.String,
   name: Schema.optional(Schema.String),
+  profile_picture_url: Schema.optional(Schema.String),
   never_signed_in: Schema.optional(Schema.Boolean),
   role: Schema.String,
   /** `active` for a member who can sign in; anything else is disabled. */

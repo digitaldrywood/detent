@@ -1643,6 +1643,60 @@ func TestNativeRecoveryPromptIncludesContext(t *testing.T) {
 			}
 		})
 	}
+	t.Run("retains latest failing validation alongside landing without mutating source", func(t *testing.T) {
+		oversizedOutput := "older-fail-marker"
+		latestOutput := strings.Repeat("z\n", 4<<10) + "gofmt-failure-marker\n"
+		execution := &testExecution{recovery: tracker.NativeRecovery{
+			Issue: tracker.NativeIssue{Title: "Native issue"},
+			Attempts: []tracker.NativeAttempt{
+				{
+					Status: "failed",
+					NativeRunData: tracker.NativeRunData{
+						Runtime: &tracker.NativeRuntimeObservation{
+							Validation: &gate.CommandResult{Command: "make check-landing", ExitCode: 1, Output: oversizedOutput},
+						},
+					},
+				},
+				{
+					Status: "failed",
+					NativeRunData: tracker.NativeRunData{
+						Runtime: &tracker.NativeRuntimeObservation{
+							Landing:    &tracker.NativeLandingReceipt{VersionID: "v2", RefusalKind: "conflict"},
+							Validation: &gate.CommandResult{Command: "make check-landing", ExitCode: 2, Output: latestOutput},
+						},
+					},
+				},
+				{
+					Status: "succeeded",
+					NativeRunData: tracker.NativeRunData{
+						Runtime: &tracker.NativeRuntimeObservation{
+							Validation: &gate.CommandResult{Command: "make check-landing", ExitCode: 0, Output: "passing-marker"},
+						},
+					},
+				},
+			},
+		}}
+		prompt, err := nativeRecoveryPrompt(execution)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(prompt) > 16384 {
+			t.Fatalf("recovery prompt = %d bytes, failing validation output was not bounded", len(prompt))
+		}
+		for _, want := range []string{"v2", "conflict", "gofmt-failure-marker", `"exit_code":2`, `"output_truncated":true`} {
+			if !strings.Contains(prompt, want) {
+				t.Errorf("prompt omitted %q", want)
+			}
+		}
+		for _, unwanted := range []string{"older-fail-marker", "passing-marker"} {
+			if strings.Contains(prompt, unwanted) {
+				t.Errorf("prompt unexpectedly retained %q", unwanted)
+			}
+		}
+		if execution.recovery.Attempts[1].Runtime.Validation.Output != latestOutput || execution.recovery.Attempts[1].Runtime.Validation.OutputTruncated {
+			t.Fatal("prompt projection mutated source Runtime.Validation")
+		}
+	})
 }
 
 type nativeExecutionTransport func(*http.Request) (*http.Response, error)
@@ -2542,6 +2596,10 @@ type conversationAgentBackend struct {
 }
 
 func (*conversationAgentBackend) SupportsLiveControl() bool { return true }
+
+func (*conversationAgentBackend) ListModels(context.Context, AgentProcessRequest) ([]AgentModel, error) {
+	return []AgentModel{{ID: "example-model", Model: "example-model", SupportedReasoningEfforts: []string{"low", "medium", "high"}}}, nil
+}
 
 func (*conversationAgentBackend) VerifyResume(context.Context, AgentProcessRequest, AgentResume) error {
 	return nil

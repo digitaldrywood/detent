@@ -1669,6 +1669,9 @@ func TestRESTFanoutEndpointFamilyIncludesBulkHydrationReads(t *testing.T) {
 		{name: "issue dependencies", path: "/repos/digitaldrywood/detent/issues/1384/dependencies/blocked_by?per_page=100", wantFamily: "issue dependencies"},
 		{name: "issue field values", path: "/repos/digitaldrywood/detent/issues/1384/issue-field-values?per_page=100", wantFamily: "issue field values"},
 		{name: "workflow run", path: "/repos/digitaldrywood/detent/actions/runs/8001", wantFamily: "workflow runs"},
+		{name: "workflow run attempt", path: "/repos/digitaldrywood/detent/actions/runs/8001/attempts/1", wantFamily: "workflow runs"},
+		{name: "workflow run attempt jobs", path: "/repos/digitaldrywood/detent/actions/runs/8001/attempts/1/jobs?per_page=100", wantFamily: "workflow runs"},
+		{name: "workflow job", path: "/repos/digitaldrywood/detent/actions/jobs/9001", wantFamily: "workflow runs"},
 		{name: "check run annotations", path: "/repos/digitaldrywood/detent/check-runs/9001/annotations?per_page=100", wantFamily: "check run annotations"},
 	}
 
@@ -3073,18 +3076,25 @@ func TestClientRESTResourceReserveAdmission(t *testing.T) {
 	tests := []struct {
 		name            string
 		path            string
+		coreLimit       int64
 		coreRemaining   int64
 		searchRemaining int64
+		policyReserve   int64
+		contextReserve  int64
 		conditional     bool
 		expired         bool
 		want            error
 	}{
-		{name: "healthy search with reserved core", path: "/search/issues", coreRemaining: 900, searchRemaining: 29},
-		{name: "last search request", path: "/search/issues", coreRemaining: 4900, searchRemaining: 1},
-		{name: "core at reserve", path: "/repos/o/r/pulls", coreRemaining: 1000, searchRemaining: 29, want: ErrRESTBudgetReserved},
-		{name: "core above reserve with empty search", path: "/repos/o/r/pulls", coreRemaining: 1001, searchRemaining: 0},
-		{name: "conditional core at reserve", path: "/repos/o/r/pulls", coreRemaining: 1000, conditional: true},
-		{name: "expired core reserve", path: "/repos/o/r/pulls", coreRemaining: 900, expired: true},
+		{name: "healthy search with reserved core", path: "/search/issues", coreLimit: 5000, coreRemaining: 900, searchRemaining: 29, policyReserve: 1000},
+		{name: "last search request", path: "/search/issues", coreLimit: 5000, coreRemaining: 4900, searchRemaining: 1, policyReserve: 1000},
+		{name: "core at reserve", path: "/repos/o/r/pulls", coreLimit: 5000, coreRemaining: 1000, searchRemaining: 29, policyReserve: 1000, want: ErrRESTBudgetReserved},
+		{name: "core above reserve with empty search", path: "/repos/o/r/pulls", coreLimit: 5000, coreRemaining: 1001, searchRemaining: 0, policyReserve: 1000},
+		{name: "conditional core at reserve", path: "/repos/o/r/pulls", coreLimit: 5000, coreRemaining: 1000, policyReserve: 1000, conditional: true},
+		{name: "expired core reserve", path: "/repos/o/r/pulls", coreLimit: 5000, coreRemaining: 900, policyReserve: 1000, expired: true},
+		{name: "context reserve refuses workflow job at reserve", path: "/repos/o/r/actions/jobs/456", coreLimit: 5000, coreRemaining: 1000, contextReserve: 1000, want: ErrRESTBudgetReserved},
+		{name: "context reserve allows workflow job above reserve", path: "/repos/o/r/actions/jobs/456", coreLimit: 5000, coreRemaining: 1001, contextReserve: 1000},
+		{name: "context reserve scales for smaller configured quota", path: "/repos/o/r/actions/runs/123/attempts/1", coreLimit: 1000, coreRemaining: 1000, contextReserve: 1000},
+		{name: "context reserve protects scaled floor on smaller quota", path: "/repos/o/r/actions/runs/123/attempts/1", coreLimit: 1000, coreRemaining: 200, contextReserve: 1000, want: ErrRESTBudgetReserved},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -3096,14 +3106,14 @@ func TestClientRESTResourceReserveAdmission(t *testing.T) {
 			family := restEndpointFamily(http.MethodGet, tt.path)
 			resource := restEndpointRateLimitResource(family)
 			remaining := tt.coreRemaining
-			limit := int64(5000)
+			limit := tt.coreLimit
 			if resource == "search" {
 				remaining = tt.searchRemaining
 				limit = 30
 			}
 			client := &Client{
 				logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
-				restPolicy: RESTBudgetPolicy{MinRemainingReserve: 1000},
+				restPolicy: RESTBudgetPolicy{MinRemainingReserve: tt.policyReserve},
 				restBudgets: map[string]connector.RESTRateLimitBudget{
 					restCredentialFamilyKey("test", family): {
 						CredentialIdentity: "test",
@@ -3114,7 +3124,11 @@ func TestClientRESTResourceReserveAdmission(t *testing.T) {
 					},
 				},
 			}
-			err := client.restBudgetPolicyError(context.Background(), "test", http.MethodGet, tt.path, tt.conditional, now)
+			ctx := context.Background()
+			if tt.contextReserve > 0 {
+				ctx = WithRESTCoreReserve(ctx, tt.contextReserve)
+			}
+			err := client.restBudgetPolicyError(ctx, "test", http.MethodGet, tt.path, tt.conditional, now)
 			if !errors.Is(err, tt.want) {
 				t.Fatalf("admission error = %v, want %v", err, tt.want)
 			}

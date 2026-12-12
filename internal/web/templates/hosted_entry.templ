@@ -1,8 +1,10 @@
 package templates
 
+import "net/url"
+
 templ hostedEntryPage(data HostedPageData) {
 	<!DOCTYPE html>
-	<html lang="en">
+	<html lang="en" class="dark">
 		<head>
 			<meta charset="utf-8"/>
 			<meta name="viewport" content="width=device-width, initial-scale=1"/>
@@ -15,18 +17,24 @@ templ hostedEntryPage(data HostedPageData) {
 		</head>
 		<body class="detent-sign-in detent-entry">
 			<header>
-				<nav aria-label="Hosted workspace">
-					<a class="entry-logo" href={ hostedURL(data, "/organization") }><span aria-hidden="true">D</span> Detent</a>
-					if data.Email != "" {
-						<p class="entry-account">{ data.Email }</p>
-						<a class="entry-button" href={ hostedURL(data, "/organization") }>Organization</a>
+				<div class="entry-header">
+					if data.Mode == "oauth-error" || data.Mode == "oauth-device-result" {
+						<div class="entry-logo">@hostedEntryBrand()</div>
 					} else {
-						<a class="entry-button" href={ hostedSignInURL(data) }>Sign in</a>
+						<a class="entry-logo" href={ hostedURL(data, "/organization") }>@hostedEntryBrand()</a>
+						if data.Email != "" {
+							<p class="entry-account">{ data.Email }</p>
+							if data.Mode == "denied" || data.Mode == "unavailable" {
+								<a class="entry-button" href={ hostedURL(data, "/organization") }>Organization</a>
+							}
+						} else {
+							<a class="entry-button" href={ hostedSignInURL(data) }>Sign in</a>
+						}
+						if data.CanSupport && data.SupportActor == "" {
+							<a class="entry-button" href="/support">Support access</a>
+						}
 					}
-					if data.CanSupport && data.SupportActor == "" {
-						<a class="entry-button" href="/support">Support access</a>
-					}
-				</nav>
+				</div>
 			</header>
 			<main id="hosted-content">
 				<section class="entry-card" aria-labelledby="entry-title">
@@ -51,14 +59,18 @@ templ hostedEntryPage(data HostedPageData) {
 					}
 					if data.Mode == "oauth" {
 						@hostedOAuthConsent(data)
+					} else if data.Mode == "oauth-device" {
+						@hostedOAuthDeviceEntry(data)
+					} else if data.Mode == "oauth-device-confirm" {
+						@hostedOAuthDeviceConfirm(data)
 					} else if data.Mode == "unavailable" {
 						<h2>Please try again shortly</h2>
 						<p class="entry-message">A temporary service problem prevented us from opening your organization.</p>
-					} else {
+					} else if data.Mode == "denied" {
 						<h2>This page is unavailable to your account</h2>
 						<p class="entry-message">Your organization or project access may have changed. Sign in again or return to your organization to check your current access.</p>
 					}
-					if data.Mode != "oauth" {
+					if data.Mode == "denied" || data.Mode == "unavailable" {
 						<div class="entry-actions">
 							if data.Mode == "unavailable" {
 								<a href={ templ.URL(data.RetryURL) } class="entry-button entry-primary">Try again</a>
@@ -80,24 +92,153 @@ templ hostedEntryPage(data HostedPageData) {
 	</html>
 }
 
+templ hostedEntryBrand() {
+	<svg viewBox="0 0 100 100" aria-hidden="true" fill="currentColor">
+		<path fill-rule="evenodd" d="M22 15 H50 C73 15 87 31 87 50 C87 69 73 85 50 85 H22 Z M41 32 H50 C63 32 70 41 70 50 C70 59 63 68 50 68 H41 Z"/>
+		<circle cx="51.5" cy="55.5" r="7.4"/>
+	</svg>
+	Detent
+}
+
 templ hostedOAuthConsent(data HostedPageData) {
-	<p><strong>{ data.OAuthClient }</strong> wants to connect to your Detent account.</p>
-	<p>Choose the workspace this client can access. It can read and act with your current role and project permissions. You can revoke access at any time.</p>
-	<p class="entry-message">Client names are supplied by the client. Continue only if you started this connection. Return address: { data.OAuthRedirect }</p>
-	<form method="post" action={ templ.URL("/oauth/consent/" + data.OAuthRequest) }>
-		@hostedCSRF(data.CSRF)
-		<fieldset class="entry-workspaces">
-			<legend>Workspace</legend>
+	if data.OAuthRunner {
+		<p class="entry-intro">{ data.OAuthClient } is asking to join your workspace as a runner.</p>
+	} else {
+		<p class="entry-intro">{ data.OAuthClient } wants to connect to your Detent account.</p>
+		<p class="entry-message">It can read and act with your current role and project permissions in the workspace you choose. You can revoke access at any time.</p>
+	}
+	if data.OAuthRunner && data.OrganizationID == "" && len(data.Organizations) > 1 {
+		<nav class="entry-choices" aria-label="Choose a workspace">
 			for _, organization := range data.Organizations {
-				<label><input type="radio" name="organization" value={ organization.ID } checked?={ len(data.Organizations) == 1 } required/> { organization.Name }</label>
+				<a href={ templ.URL(data.OAuthConsentPath + "?organization=" + url.QueryEscape(organization.ID)) } class="entry-button">{ organization.Name }</a>
 			}
-		</fieldset>
-		if len(data.Organizations) == 0 {
-			<p role="status">You have no available workspaces yet. <a href="/organizations/new">Create a workspace</a> first, then retry connecting.</p>
+		</nav>
+		<form method="post" action={ templ.URL(data.OAuthConsentPath) }>
+			@hostedCSRF(data.CSRF)
+			<div class="entry-actions">
+				<button type="submit" name="decision" value="deny" class="entry-button" formnovalidate>Cancel</button>
+			</div>
+		</form>
+	} else {
+		<form method="post" action={ templ.URL(data.OAuthConsentPath) }>
+			@hostedCSRF(data.CSRF)
+			if data.OAuthRunner && data.OrganizationID != "" {
+				<input type="hidden" name="organization" value={ data.OrganizationID }/>
+				<dl class="entry-summary">
+					<div>
+						<dt>Computer</dt>
+						<dd>{ data.OAuthClient }</dd>
+					</div>
+					<div>
+						<dt>Signed in as</dt>
+						<dd>{ data.Email }</dd>
+					</div>
+					<div>
+						<dt>Workspace</dt>
+						<dd>
+							<span>{ data.OrganizationName }</span>
+							if len(data.Organizations) > 1 {
+								<a href={ templ.URL(data.OAuthConsentPath) } aria-label="Change workspace">Change</a>
+							}
+						</dd>
+					</div>
+				</dl>
+				<fieldset class="entry-choices">
+					<legend>Projects this computer can work on</legend>
+					<div class="entry-option">
+						<label>
+							<input type="radio" name="runner_scope" value="organization" checked aria-describedby="all-projects-description"/>
+							<span>
+								All current and future projects
+								<small id="all-projects-description">This computer can work on every project in the workspace.</small>
+							</span>
+						</label>
+					</div>
+					if len(data.Projects) > 0 {
+						<div class="entry-option">
+							<label>
+								<input type="radio" name="runner_scope" value="projects"/>
+								<span>Only the projects I select</span>
+							</label>
+							<div class="entry-projects">
+								for _, project := range data.Projects {
+									<label><input type="checkbox" name="project" value={ project.ID }/> { project.Name }</label>
+								}
+							</div>
+						</div>
+					}
+				</fieldset>
+				<p class="entry-footnote">This connection can read and act with your current role and project permissions in this workspace. The CLI can also create and link projects if your role allows it. You can revoke access at any time.</p>
+			} else {
+				<fieldset class="entry-choices">
+					<legend>Workspace</legend>
+					for _, organization := range data.Organizations {
+						<div class="entry-option">
+							<label><input type="radio" name="organization" value={ organization.ID } checked?={ len(data.Organizations) == 1 } required/> { organization.Name }</label>
+						</div>
+					}
+				</fieldset>
+			}
+			if len(data.Organizations) == 0 {
+				<p role="status">You have no available workspaces yet. <a href="/organizations/new">Create a workspace</a> first, then retry connecting.</p>
+			}
+			<div class="entry-actions entry-approval-actions">
+				<button type="submit" name="decision" value="allow" class="entry-button entry-primary" disabled?={ len(data.Organizations) == 0 }>
+					if data.OAuthRunner {
+						Approve
+					} else {
+						Connect
+					}
+				</button>
+				<button type="submit" name="decision" value="deny" class="entry-button" formnovalidate>Cancel</button>
+			</div>
+		</form>
+	}
+	<p class="entry-footnote">
+		if data.OAuthCLI {
+			Approve only if you started this from a terminal. The name is supplied by that computer.
+		} else {
+			Approve only if you started this connection. The client supplies its name.
 		}
+		if data.OAuthRedirect != "" {
+			After approval your browser returns to <span>{ data.OAuthRedirect }</span>.
+			if data.OAuthRunner {
+				If your browser is on a different computer than the terminal, cancel and run <code>detent connect --remote</code>.
+			}
+		}
+	</p>
+}
+
+templ hostedOAuthDeviceEntry(data HostedPageData) {
+	<form method="post" action="/oauth/device">
+		@hostedCSRF(data.CSRF)
+		<label class="entry-device-code" for="device-code">
+			Code from your terminal
+			<input id="device-code" name="user_code" type="text" value={ data.DeviceUserCode } placeholder="XXXX-XXXX" autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="32" required/>
+		</label>
 		<div class="entry-actions">
-			<button type="submit" name="decision" value="allow" class="entry-button entry-primary" disabled?={ len(data.Organizations) == 0 }>{ data.Title }</button>
-			<button type="submit" name="decision" value="deny" class="entry-button" formnovalidate>Cancel</button>
+			<button type="submit" class="entry-button entry-primary">Continue</button>
+		</div>
+	</form>
+}
+
+templ hostedOAuthDeviceConfirm(data HostedPageData) {
+	<p class="entry-intro">Confirm that you started this sign-in and that the code matches the one in your terminal.</p>
+	<dl class="entry-summary">
+		<div>
+			<dt>Computer</dt>
+			<dd>{ data.OAuthClient }</dd>
+		</div>
+		<div>
+			<dt>Code</dt>
+			<dd><code>{ data.DeviceUserCode }</code></dd>
+		</div>
+	</dl>
+	<form method="post" action={ templ.URL(data.OAuthConsentPath) }>
+		@hostedCSRF(data.CSRF)
+		<div class="entry-actions entry-approval-actions">
+			<button type="submit" name="decision" value="confirm" class="entry-button entry-primary">Confirm</button>
+			<button type="submit" name="decision" value="deny" class="entry-button">Cancel</button>
 		</div>
 	</form>
 }

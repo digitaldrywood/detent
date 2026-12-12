@@ -554,3 +554,101 @@ func TestDispatchCapacityMultiProjectDistinctIdentities(t *testing.T) {
 		})
 	}
 }
+
+func TestDispatchCapacityNonCatalogStripsModelOverridesAndAvoidsCodexLeak(t *testing.T) {
+	t.Parallel()
+	const (
+		normalCodex  = "gpt-6.2-sol"
+		complexCodex = "gpt-6.2-astra"
+		stageModel   = "gemini-4-neon-medium"
+	)
+
+	for _, test := range []struct {
+		name             string
+		stageModel       string
+		body             string
+		label            string
+		wantCapacity     string
+		wantAttemptModel string
+	}{
+		{
+			name:             "explicit global model override stripped to stage model",
+			stageModel:       stageModel,
+			body:             "```detent-agent\nschema: 1\nmodel: " + complexCodex + "\n```",
+			wantCapacity:     stageModel,
+			wantAttemptModel: stageModel,
+		},
+		{
+			name:             "role and global overrides stripped to provider_default without stage model",
+			body:             "```detent-agent\nschema: 1\nmodel: " + complexCodex + "\ncode:\n  model: " + normalCodex + "\n```",
+			label:            "complexity:complex",
+			wantCapacity:     "provider_default",
+			wantAttemptModel: "",
+		},
+		{
+			name:             "complex label without stage model does not leak codex model",
+			label:            "complexity:complex",
+			wantCapacity:     "provider_default",
+			wantAttemptModel: "",
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			cfg := config.Default()
+			cfg.Agents.Backends = []config.AgentBackend{
+				{ID: "antigravity", Kind: config.AgentBackendAntigravity, Protocol: "stream-json", Command: "agy"},
+			}
+			stage := config.ModelSelectionStage{Backend: new("antigravity"), Effort: new("medium")}
+			if test.stageModel != "" {
+				stage.Model = new(test.stageModel)
+			}
+			selection := config.SolFirstModelSelection()
+			selection.Enabled = new(true)
+			selection.NormalModel = new(normalCodex)
+			selection.ComplexModel = new(complexCodex)
+			selection.BackendKinds = &[]string{config.AgentBackendAntigravity}
+			selection.Stages = map[string]config.ModelSelectionStage{RoleCode: stage}
+			cfg.Agents.ModelSelection = selection
+			r, err := NewRunner(Dependencies{
+				ProcessSource: emptyProcessSource,
+				Workflow:      config.Workflow{Config: cfg},
+				Workspace:     &fakeWorkspaceBackend{info: workspace.Info{Path: t.TempDir()}},
+				AgentBackends: map[string]AgentBackend{"antigravity": nonCatalogAgentBackend{}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			reports := []providercapacity.Report{{Backend: "antigravity", Models: []string{"provider_default"}}}
+			issue := connector.Issue{State: "Todo", Description: test.body}
+			if test.label != "" {
+				issue.Labels = []string{test.label}
+			}
+			req := RunRequest{Issue: issue, Mode: RunModeImplement, ProviderReports: reports}
+			got, err := r.DispatchCapacity(t.Context(), req)
+			if err != nil {
+				t.Fatalf("DispatchCapacity() error = %v", err)
+			}
+			if got.Backend != "antigravity" || got.Model != test.wantCapacity {
+				t.Fatalf("DispatchCapacity() = %+v, want backend=antigravity model=%q", got, test.wantCapacity)
+			}
+			workflow, rt, _, _ := r.runtimeSnapshot()
+			sel, backend, backendCfg, err := agentselect.SelectRequestBackend(rt.backendSet(), req.selectionRequest(), selector.Context{}, got.Role)
+			if err != nil {
+				t.Fatalf("SelectRequestBackend() error = %v", err)
+			}
+			selected := agentselect.Resolve(t.Context(), agentselect.ResolveRequest[AgentProcessRequest]{
+				SelectionRequest: req.selectionRequest(),
+				Process:          AgentProcessRequest{Workspace: t.TempDir()},
+				BaseModel:        sel.Model,
+				Role:             got.Role,
+				Config:           workflow.Config,
+				BackendConfig:    backendCfg,
+				Backend:          backend,
+				CacheAttempt:     true,
+			})
+			if selected.Err != nil || selected.Model != test.wantAttemptModel {
+				t.Fatalf("Resolve() = %+v, want model %q", selected, test.wantAttemptModel)
+			}
+		})
+	}
+}

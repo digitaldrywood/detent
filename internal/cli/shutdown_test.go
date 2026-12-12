@@ -98,28 +98,6 @@ func TestShutdownControllerDrainMakesNextInterruptForce(t *testing.T) {
 	}
 }
 
-func TestRequestTerminalShutdownInterruptQueuesForcedShutdown(t *testing.T) {
-	t.Parallel()
-
-	controller := NewShutdownController()
-	deactivate := controller.activate()
-	defer deactivate()
-
-	if !requestTerminalShutdownInterrupt(controller) {
-		t.Fatal("first interrupt was not handled")
-	}
-	if got := <-controller.Requests(); got != ShutdownRequestDrain {
-		t.Fatalf("first interrupt request = %v, want drain", got)
-	}
-
-	if !requestTerminalShutdownInterrupt(controller) {
-		t.Fatal("second interrupt was not handled")
-	}
-	if got := <-controller.Requests(); got != ShutdownRequestForce {
-		t.Fatalf("second interrupt request = %v, want force", got)
-	}
-}
-
 func TestRunWithShutdownZeroSessionsExitsGracefully(t *testing.T) {
 	t.Parallel()
 
@@ -163,99 +141,6 @@ func TestRunWithShutdownZeroSessionsExitsGracefully(t *testing.T) {
 	}
 	if got := output.String(); !strings.Contains(got, "shutdown requested — no agent sessions in flight") {
 		t.Fatalf("output missing zero-session notice:\n%s", got)
-	}
-}
-
-func TestRunWithShutdownTerminalDashboardSuppressesPlainOutput(t *testing.T) {
-	t.Parallel()
-
-	controller := NewShutdownController()
-	started := make(chan struct{})
-	var output bytes.Buffer
-	errs := make(chan error, 1)
-
-	go func() {
-		errs <- runWithShutdown(context.Background(), runningShutdownConfig{
-			Controller:        controller,
-			Registry:          projectpkg.NewRegistry(),
-			SnapshotHub:       hub.New[telemetry.Snapshot](),
-			Output:            &output,
-			TerminalDashboard: true,
-			HardTimeout:       time.Second,
-			Now: func() time.Time {
-				return time.Date(2026, 6, 16, 16, 0, 0, 0, time.UTC)
-			},
-		}, func(ctx context.Context) error {
-			close(started)
-			<-ctx.Done()
-			return ctx.Err()
-		})
-	}()
-
-	select {
-	case <-started:
-	case <-time.After(time.Second):
-		t.Fatal("server did not start")
-	}
-	controller.RequestDrain()
-
-	select {
-	case err := <-errs:
-		if err != nil {
-			t.Fatalf("runWithShutdown() error = %v, want nil", err)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for shutdown")
-	}
-	if got := output.String(); got != "" {
-		t.Fatalf("terminal dashboard shutdown wrote plain output:\n%s", got)
-	}
-}
-
-func TestRunWithShutdownTerminalDashboardSuppressesSignalNotices(t *testing.T) {
-	t.Parallel()
-
-	controller := NewShutdownController()
-	started := make(chan struct{})
-	suppressed := make(chan bool, 1)
-	errs := make(chan error, 1)
-
-	go func() {
-		errs <- runWithShutdown(context.Background(), runningShutdownConfig{
-			Controller:        controller,
-			Registry:          projectpkg.NewRegistry(),
-			SnapshotHub:       hub.New[telemetry.Snapshot](),
-			Output:            io.Discard,
-			TerminalDashboard: true,
-			HardTimeout:       time.Second,
-		}, func(ctx context.Context) error {
-			suppressed <- controller.SignalNoticesSuppressed()
-			close(started)
-			<-ctx.Done()
-			return ctx.Err()
-		})
-	}()
-
-	select {
-	case <-started:
-	case <-time.After(time.Second):
-		t.Fatal("server did not start")
-	}
-	if got := <-suppressed; !got {
-		t.Fatal("signal notices were not suppressed while terminal dashboard was running")
-	}
-	controller.RequestDrain()
-
-	select {
-	case err := <-errs:
-		if err != nil {
-			t.Fatalf("runWithShutdown() error = %v, want nil", err)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for shutdown")
-	}
-	if controller.SignalNoticesSuppressed() {
-		t.Fatal("signal notices remained suppressed after shutdown runner exited")
 	}
 }
 

@@ -26,14 +26,15 @@ import (
 type MemberGrant = operatoradmin.ProjectGrant
 
 type MemberView struct {
-	ID            string        `json:"id"`
-	UserID        string        `json:"user_id"`
-	Email         string        `json:"email"`
-	Name          string        `json:"name,omitempty"`
-	NeverSignedIn bool          `json:"never_signed_in"`
-	Role          string        `json:"role"`
-	Status        string        `json:"status"`
-	Grants        []MemberGrant `json:"grants"`
+	ID                string        `json:"id"`
+	UserID            string        `json:"user_id"`
+	Email             string        `json:"email"`
+	Name              string        `json:"name,omitempty"`
+	ProfilePictureURL string        `json:"profile_picture_url,omitempty"`
+	NeverSignedIn     bool          `json:"never_signed_in"`
+	Role              string        `json:"role"`
+	Status            string        `json:"status"`
+	Grants            []MemberGrant `json:"grants"`
 }
 
 type InvitationView struct {

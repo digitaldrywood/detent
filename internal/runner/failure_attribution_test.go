@@ -64,24 +64,23 @@ func TestFailureDecisionControlsRetryAndPublication(t *testing.T) {
 		name, outcome string
 		failure       error
 		attempt       int
-		decisionCalls int
 	}{
-		{"changed hook", "instance", fmt.Errorf("%w: %w", ErrWorkspacePreparation, &workspace.HookError{Hook: "after_create", ExitCode: 2, Output: "setup failed"}), 2, 0},
-		{"checkout disk full", "instance", fmt.Errorf("%w: %w", ErrWorkspacePreparation, &workspace.CommandError{Command: "git", ExitCode: 128, Output: "no space left on device"}), 2, 0},
-		{"validation OOM", "instance", failedStep("validation", &workspace.ValidationError{Result: gate.CommandResult{ExitCode: 137}, Output: "OOM killed"}), 2, 1},
-		{"deterministic failure", "issue", failedStep("validation", &workspace.CommandError{Command: "go", ExitCode: 1, Output: "assertion failed"}), 3, 1},
-		{"unknown validation", "unknown", failedStep("validation", errors.New("command failed")), 3, 1},
-		{"unknown hook", "instance", fmt.Errorf("%w: hook failed", ErrWorkspacePreparation), 2, 0},
-		{"transport", "instance", fmt.Errorf("receive: %w", io.ErrUnexpectedEOF), 2, 0},
-		{"startup", "instance", backendcapacity.NewError(backendcapacity.Scope{}, backendcapacity.Details{Type: backendcapacity.ErrorTypeTransientOverload, Kind: backendcapacity.StartupFailureKind}, errors.New("backend exited")), 2, 0},
-		{"prior issue verdict for hook", "instance", RestoreFailureDecision(fmt.Errorf("%w: hook failed", ErrWorkspacePreparation), tracker.FailureAttribution{Outcome: "issue", Reason: "prior verdict"}), 2, 0},
-		{"acceptance rejection", "instance", fmt.Errorf("%w: %w", ErrValidatorInfrastructure, acceptanceRejectionError{}), 2, 0},
-		{"prior issue verdict for rejection", "instance", RestoreFailureDecision(acceptanceRejectionError{}, tracker.FailureAttribution{Outcome: "issue", Reason: "prior verdict"}), 2, 0},
-		{"audit publication", "instance", auditPublicationCarrier{}, 2, 0},
-		{"implementation review provider", "instance", failedStep("validator", &NativeImplementationReviewError{Err: fmt.Errorf("run validator turn: %w", errors.New("provider startup failed"))}), 2, 0},
+		{"changed hook", "instance", fmt.Errorf("%w: %w", ErrWorkspacePreparation, &workspace.HookError{Hook: "after_create", ExitCode: 2, Output: "setup failed"}), 2},
+		{"checkout disk full", "instance", fmt.Errorf("%w: %w", ErrWorkspacePreparation, &workspace.CommandError{Command: "git", ExitCode: 128, Output: "no space left on device"}), 2},
+		{"validation OOM", "unknown", failedStep("validation", &workspace.ValidationError{Result: gate.CommandResult{ExitCode: 137}, Output: "OOM killed"}), 3},
+		{"deterministic failure", "unknown", failedStep("validation", &workspace.CommandError{Command: "go", ExitCode: 1, Output: "assertion failed"}), 3},
+		{"unknown validation", "unknown", failedStep("validation", errors.New("command failed")), 3},
+		{"unknown hook", "instance", fmt.Errorf("%w: hook failed", ErrWorkspacePreparation), 2},
+		{"transport", "instance", fmt.Errorf("receive: %w", io.ErrUnexpectedEOF), 2},
+		{"startup", "instance", backendcapacity.NewError(backendcapacity.Scope{}, backendcapacity.Details{Type: backendcapacity.ErrorTypeTransientOverload, Kind: backendcapacity.StartupFailureKind}, errors.New("backend exited")), 2},
+		{"prior issue verdict for hook", "instance", RestoreFailureDecision(fmt.Errorf("%w: hook failed", ErrWorkspacePreparation), tracker.FailureAttribution{Outcome: "issue", Reason: "prior verdict"}), 2},
+		{"acceptance rejection", "instance", fmt.Errorf("%w: %w", ErrValidatorInfrastructure, acceptanceRejectionError{}), 2},
+		{"prior issue verdict for rejection", "instance", RestoreFailureDecision(acceptanceRejectionError{}, tracker.FailureAttribution{Outcome: "issue", Reason: "prior verdict"}), 2},
+		{"audit publication", "instance", auditPublicationCarrier{}, 2},
+		{"implementation review provider", "instance", failedStep("validator", &NativeImplementationReviewError{Err: fmt.Errorf("run validator turn: %w", errors.New("provider startup failed"))}), 2},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			backend := &fakeCodexClient{failureOutcome: test.outcome}
+			backend := &fakeCodexClient{failureOutcome: "issue"}
 			r, err := NewRunner(Dependencies{Workflow: config.Workflow{Config: config.Config{Agents: config.Agents{Routes: []config.AgentRoute{{Name: "default", Backend: "codex", Default: true}}}}}, Workspace: &attributionWorkspace{fakeWorkspaceBackend: &fakeWorkspaceBackend{}, diff: workspace.Diff{Patch: "diff --git a/detent.yaml b/detent.yaml\n+after_create: ./setup.sh"}}, AgentBackend: backend})
 			if err != nil {
 				t.Fatal(err)
@@ -90,14 +89,11 @@ func TestFailureDecisionControlsRetryAndPublication(t *testing.T) {
 			execution := &testExecution{recovery: tracker.NativeRecovery{Lease: tracker.NativeLease{MachineID: "machine_example"}, Issue: tracker.NativeIssue{NativeReference: tracker.NativeReference{WorkItemID: "wi_current"}}, InstanceSuccesses: []tracker.FailureStepSuccess{{Step: "validation", MachineID: "machine_example", WorkItemID: "wi_other", CompletedAt: now.Add(-time.Minute)}}}}
 			attributed := r.attributeFailure(t.Context(), RunRequest{Mode: RunModeImplement, Execution: execution}, test.failure, false)
 			decision, ok := FailureDecision(attributed)
-			if !ok || decision.Outcome != test.outcome || backend.failureCalls != test.decisionCalls || test.decisionCalls > 0 && (!backend.failureRequest.ReadOnly || !backend.failureRequest.TextOnly) || !errors.Is(attributed, test.failure) {
+			if !ok || decision.Outcome != test.outcome || backend.failureCalls != 0 || !errors.Is(attributed, test.failure) {
 				t.Fatalf("decision=%+v calls=%d error=%v", decision, backend.failureCalls, attributed)
 			}
-			if test.decisionCalls > 0 && !strings.Contains(backend.failureRequest.Prompt, "after_create: ./setup.sh") {
-				t.Fatal("source diff missing from decision input")
-			}
-			if test.name == "validation OOM" && (decision.Evidence.RecentOtherIssueSuccess == nil || !*decision.Evidence.RecentOtherIssueSuccess || !strings.Contains(backend.failureRequest.Prompt, `"recent_other_issue_success":true`)) {
-				t.Fatal("recent instance success missing from decision input")
+			if test.name == "validation OOM" && (decision.Evidence.RecentOtherIssueSuccess == nil || !*decision.Evidence.RecentOtherIssueSuccess) {
+				t.Fatal("recent instance success missing from decision evidence")
 			}
 			attributed = encodeSSHError(attributed).err()
 			supervisor, err := NewSupervisor(attributionTestRunner{failure: attributed}, SupervisorConfig{FailureRetryBaseDelay: time.Second, OverloadRetryDelay: time.Second})

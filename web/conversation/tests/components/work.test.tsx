@@ -103,7 +103,7 @@ const LANES: readonly Lane[] = PROJECT.states.map((state) => ({
 describe("the board card", () => {
   it.each([null, 1, 4])("enforces INV-13 identity, status and compact metadata (attempt %s)", (attemptNumber) => {
     const value = item({
-      priority: "High", blockedBy: [], updatedAt: "2026-09-09T10:00:00Z",
+      priority: "High", assignees: [], blockedBy: [], updatedAt: "2026-09-09T10:00:00Z",
       attempt: attemptNumber === null ? null : {
         ...toAttemptView([ATTEMPTS[0]!])!, attemptNumber, status: "failed", running: false,
       },
@@ -187,6 +187,42 @@ describe("the board card", () => {
       />,
     );
     expect(screen.queryByTestId("worker-strip")).toBeNull();
+  });
+
+  it("renders a human assignee avatar and resolved name on board cards when not live", () => {
+    const members = [
+      { id: "owner@example.test", label: "Example Owner", email: "owner@example.test", userId: "user_01EXAMPLE" },
+    ];
+    const { unmount } = render(
+      <IssueCard
+        item={item({ assignees: ["user_01EXAMPLE"] })}
+        showProject={false}
+        members={members}
+        now={NOW}
+        onOpen={vi.fn()}
+        moves={[]}
+        onMove={vi.fn()}
+      />,
+    );
+    const badge = screen.getByTestId("issue-card-assignee");
+    expect(badge.textContent).toContain("Example Owner");
+    expect(badge.textContent).not.toContain("user_01EXAMPLE");
+    expect(badge.getAttribute("title")).toBe("Assigned to Example Owner · held from automated dispatch");
+    expect(within(badge).getByTestId("assignee-avatar").textContent).toBe("EO");
+    unmount();
+
+    render(
+      <IssueCard
+        item={item({ assignees: ["user_01EXAMPLE"], attempt: toAttemptView(ATTEMPTS) })}
+        showProject={false}
+        members={members}
+        now={NOW}
+        onOpen={vi.fn()}
+        moves={[]}
+        onMove={vi.fn()}
+      />,
+    );
+    expect(screen.queryByTestId("issue-card-assignee")).toBeNull();
   });
 
   it.each([

@@ -64,10 +64,17 @@ func TestNativeRequiredGateSeparatesValidationFromLanding(t *testing.T) {
 			e.CurrentVersion.Landing.RefusalKind = "base_moved"
 			e.CurrentVersion.Landing.Refusal = "Base branch moved; waiting to retry landing"
 		}},
-		{name: "batch member conflict retains automatic landing retry without Waiting", want: GatePending, pending: true, local: true, edit: func(e *tracker.NativeRuntimeEvidence) {
+		{name: "batch member conflict requires repair", want: GateFailed, local: true, wantReason: "Batch member conflicts with the current staging tree", edit: func(e *tracker.NativeRuntimeEvidence) {
 			e.CurrentVersion.Landing.Path = "batch_member"
 			e.CurrentVersion.Landing.RefusalKind = "conflict"
 			e.CurrentVersion.Landing.Refusal = "Batch member conflicts with the current staging tree"
+			e.LatestTransition = nil
+		}},
+		{name: "typed conflict takes precedence over bare Waiting flag", want: GateFailed, local: true, wantReason: "Source conflicts with the base branch", edit: func(e *tracker.NativeRuntimeEvidence) {
+			e.CurrentVersion.Landing.Waiting = true
+			e.CurrentVersion.Landing.RefusalKind = "conflict"
+			e.CurrentVersion.Landing.Refusal = "Source conflicts with the base branch"
+			e.LatestTransition = nil
 		}},
 		{name: "ordinary conflict still requires repair", want: GateFailed, local: true, wantReason: "Source conflicts with the base branch", edit: func(e *tracker.NativeRuntimeEvidence) {
 			e.CurrentVersion.Landing.RefusalKind = "conflict"

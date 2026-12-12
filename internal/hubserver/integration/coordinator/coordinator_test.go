@@ -17,6 +17,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/hubtest"
 	"github.com/digitaldrywood/detent/internal/hubserver/integration/hubfixture"
 	"github.com/digitaldrywood/detent/internal/runner"
+	"github.com/digitaldrywood/detent/internal/testenv"
 )
 
 func TestMain(m *testing.M) { hubtest.Main(m) }
@@ -117,11 +118,35 @@ func startConversation(t *testing.T, backend toolBackend, h *hubfixture.Hub, p h
 	c.id = created.Data.Conversation.ID
 	select {
 	case result := <-backend.results:
+		c.waitIdle(t)
 		return c, result
 	case <-t.Context().Done():
 		t.Fatalf("coordinator never called %s", name)
 	}
 	return c, runner.AgentToolResult{}
+}
+
+func (c *conversation) waitIdle(t *testing.T) {
+	t.Helper()
+	testenv.WaitUntil(t, t.Context(), func() error {
+		raw := lunaCall(t, c.h, c.p.Token, "get_conversation", map[string]any{"project_id": string(c.p.Project.ID), "conversation_id": c.id})
+		var state struct {
+			Data struct {
+				Conversation struct {
+					Execution struct {
+						Status string `json:"status"`
+					} `json:"execution"`
+				} `json:"conversation"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(raw, &state); err != nil {
+			return err
+		}
+		if state.Data.Conversation.Execution.Status != "idle" {
+			return errors.New("waiting for coordinator turn to finish: " + state.Data.Conversation.Execution.Status)
+		}
+		return nil
+	})
 }
 
 func (c *conversation) ask(t *testing.T, name, arguments string) runner.AgentToolResult {
@@ -131,6 +156,7 @@ func (c *conversation) ask(t *testing.T, name, arguments string) runner.AgentToo
 	lunaCall(t, c.h, c.p.Token, "post_conversation_command", map[string]any{"request_id": "turn-" + strconv.Itoa(c.turns), "project_id": string(c.p.Project.ID), "conversation_id": c.id, "input": map[string]any{"kind": "message", "text": "Example follow-up " + strconv.Itoa(c.turns)}})
 	select {
 	case result := <-c.backend.results:
+		c.waitIdle(t)
 		return result
 	case <-t.Context().Done():
 		t.Fatalf("coordinator never called %s", name)

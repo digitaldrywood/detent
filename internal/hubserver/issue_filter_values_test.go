@@ -183,5 +183,35 @@ func TestIssueFilterValues(t *testing.T) {
 		if want := 2 * (1 - index); count != want {
 			t.Fatalf("updated exact filter values=%d want=%d", count, want)
 		}
+		var runnerAuto, runnerExplicit, inspect int
+		if err := f.service.config.TenantRepository.ReadTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(r tenantstore.Reader) error {
+			p1, err := r.CandidatePage(t.Context(), claimstore.CandidateQuery{ProjectID: f.project.ID, Limit: 1, RunnerSelection: true, AvailableAt: f.service.config.Clock()})
+			if err != nil {
+				return err
+			}
+			runnerAuto = len(p1.Items)
+			p2, err := r.CandidatePage(t.Context(), claimstore.CandidateQuery{ProjectID: f.project.ID, Limit: 1, RunnerSelection: true, Assignees: []string{"replacement"}, AvailableAt: f.service.config.Clock()})
+			if err != nil {
+				return err
+			}
+			runnerExplicit = len(p2.Items)
+			p3, err := r.CandidatePage(t.Context(), claimstore.CandidateQuery{ProjectID: f.project.ID, Limit: 1, RunnerSelection: true, IncludeAssigned: true, AvailableAt: f.service.config.Clock()})
+			if err != nil {
+				return err
+			}
+			inspect = len(p3.Items)
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if wantAuto := index; runnerAuto != wantAuto {
+			t.Fatalf("automated runner candidates (assignees=%v) = %d, want %d", values, runnerAuto, wantAuto)
+		}
+		if wantExplicit := 1 - index; runnerExplicit != wantExplicit {
+			t.Fatalf("explicit assignee runner candidates (assignees=%v) = %d, want %d", values, runnerExplicit, wantExplicit)
+		}
+		if inspect != 1 {
+			t.Fatalf("non-runner introspection candidates (assignees=%v) = %d, want 1", values, inspect)
+		}
 	}
 }

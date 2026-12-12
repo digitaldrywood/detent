@@ -91,10 +91,11 @@ func conversationRunFromContext(ctx context.Context) *conversationRun {
 	return runnerconv.FromContext[AgentAttachment](ctx)
 }
 
-func prepareConversationTurn(c *conversationRun, request AgentTurnRequest) AgentTurnRequest {
+func prepareConversationTurn(c *conversationRun, request AgentTurnRequest, backend AgentBackend) AgentTurnRequest {
 	if c == nil {
 		return request
 	}
+	originalModel := request.Model
 	prepared := c.PrepareTurn(runnerconv.TurnRequest[AgentAttachment]{
 		Prompt:              request.Prompt,
 		Model:               request.Model,
@@ -106,7 +107,11 @@ func prepareConversationTurn(c *conversationRun, request AgentTurnRequest) Agent
 		ConversationControl: request.ConversationControl,
 	})
 	request.Prompt = prepared.Prompt
-	request.Model = prepared.Model
+	if _, hasCatalog := backend.(AgentModelCatalogProvider); hasCatalog {
+		request.Model = prepared.Model
+	} else {
+		request.Model = originalModel
+	}
 	request.ReasoningEffort = prepared.ReasoningEffort
 	request.ReadOnly = prepared.ReadOnly
 	request.Resume.ThreadID = prepared.ResumeThreadID
@@ -116,7 +121,10 @@ func prepareConversationTurn(c *conversationRun, request AgentTurnRequest) Agent
 	return request
 }
 
-func applyConversationPreferences(request AgentTurnRequest, preferences ConversationPreferences) AgentTurnRequest {
+func applyConversationPreferences(request AgentTurnRequest, preferences ConversationPreferences, backend AgentBackend) AgentTurnRequest {
+	if _, hasCatalog := backend.(AgentModelCatalogProvider); !hasCatalog {
+		preferences.Model = ""
+	}
 	applied := runnerconv.ApplyPreferences(runnerconv.TurnRequest[AgentAttachment]{
 		Model:           request.Model,
 		ReasoningEffort: request.ReasoningEffort,

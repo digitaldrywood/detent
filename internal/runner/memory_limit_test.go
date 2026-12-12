@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/digitaldrywood/detent/internal/procgroup"
 )
@@ -95,4 +97,76 @@ func (b processStartingAgentBackend) RunTurn(_ context.Context, _ AgentTurnReque
 		return AgentTurnResult{}, nil
 	}
 	return AgentTurnResult{}, onUpdate(AgentUpdate{Type: AgentUpdateProcessStarted, WorkerProcess: b.identity})
+}
+
+func TestRunAgentBackendTurnMemoryGovernorTracksRetriedProcess(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		firstPolled := make(chan struct{})
+		secondPolled := make(chan struct{})
+		polls := 0
+		backend := retriedProcessAgentBackend{
+			first:        procgroup.Identity{PID: 1899},
+			second:       procgroup.Identity{PID: 2900},
+			afterFirst:   firstPolled,
+			beforeReturn: secondPolled,
+		}
+		_, err, cleanupErr := runAgentBackendTurnWithToolsUsingLimit(
+			t.Context(),
+			backend,
+			AgentTurnRequest{
+				MaxRSSBytes:     512,
+				RSSPollInterval: time.Second,
+				processRSS: func(_ context.Context, identity procgroup.Identity) (uint64, error) {
+					polls++
+					if identity.PID == 1899 {
+						if polls == 1 {
+							close(firstPolled)
+						}
+						return 256, nil
+					}
+					if identity.PID == 2900 && polls >= 3 {
+						close(secondPolled)
+						return 600, nil
+					}
+					return 256, nil
+				},
+			},
+			nil,
+			nil,
+			nil,
+			nil,
+		)
+		if !errors.Is(err, ErrSessionMemoryCeilingExceeded) {
+			t.Fatalf("runAgentBackendTurnWithToolsUsingLimit() error = %v, want memory ceiling on retried process", err)
+		}
+		if cleanupErr != nil {
+			t.Fatalf("cleanup error = %v, want nil", cleanupErr)
+		}
+	})
+}
+
+type retriedProcessAgentBackend struct {
+	first        procgroup.Identity
+	second       procgroup.Identity
+	afterFirst   <-chan struct{}
+	beforeReturn <-chan struct{}
+}
+
+func (b retriedProcessAgentBackend) RunTurn(ctx context.Context, _ AgentTurnRequest, onUpdate AgentUpdateHandler) (AgentTurnResult, error) {
+	if err := onUpdate(AgentUpdate{Type: AgentUpdateProcessStarted, WorkerProcess: b.first}); err != nil {
+		return AgentTurnResult{}, err
+	}
+	<-b.afterFirst
+	if err := onUpdate(AgentUpdate{Type: AgentUpdateProcessStarted, WorkerProcess: b.second}); err != nil {
+		return AgentTurnResult{}, err
+	}
+	select {
+	case <-b.beforeReturn:
+		<-ctx.Done()
+		return AgentTurnResult{}, ctx.Err()
+	case <-ctx.Done():
+		return AgentTurnResult{}, ctx.Err()
+	}
 }

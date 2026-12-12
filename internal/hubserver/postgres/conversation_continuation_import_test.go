@@ -390,7 +390,7 @@ func TestConversationHistoryImportPreservesContinuationOwnership(t *testing.T) {
 			t.Errorf("upgrade changed retained history: %v -> %v", retained, after)
 		}
 		if start.head {
-			if applied := continuationAppliedVersions(t, admin); !slices.Equal(applied, append(postgres.PopulatedHeadVersions(t), postgres.PopulatedHeadPendingVersions()...)) {
+			if applied := continuationAppliedVersions(t, admin); !slices.Equal(applied, append(postgres.PopulatedHeadVersions(t), postgres.PopulatedHeadPendingVersions(t)...)) {
 				t.Errorf("populated head application order = %v", applied)
 			}
 		}

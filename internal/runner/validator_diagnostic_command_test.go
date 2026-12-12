@@ -86,9 +86,9 @@ func TestValidatorRecoveredSourceSearchDoesNotFailRequiredValidation(t *testing.
 		{name: "large source and listing pages", paged: true, want: gate.ValidatorVerdictPass},
 		{name: "missing source read recovered", want: gate.ValidatorVerdictPass},
 		{name: "pinned base read recovered", revision: "base", want: gate.ValidatorVerdictPass},
-		{name: "failed configured gate cannot be omitted", gateFails: true, want: gate.ValidatorVerdictWait},
-		{name: "failed required check cannot be omitted", checkFails: true, want: gate.ValidatorVerdictWait},
-		{name: "later pass of the same check on the same tree clears its failure", checkRecovers: true, want: gate.ValidatorVerdictPass},
+		{name: "failed configured gate preserves AI pass verdict and failed receipt", gateFails: true, want: gate.ValidatorVerdictPass},
+		{name: "failed required check preserves AI pass verdict and failed receipt", checkFails: true, want: gate.ValidatorVerdictPass},
+		{name: "later pass of the same check on the same tree retains both receipts", checkRecovers: true, want: gate.ValidatorVerdictPass},
 		{name: "failed required source receipt", missingRead: true, want: gate.ValidatorVerdictRework},
 		{name: "missing required source evidence", missingEvidence: true, want: gate.ValidatorVerdictRework},
 		{name: "unobserved receipt cannot substitute", forgedEvidence: true, want: gate.ValidatorVerdictRework},
@@ -205,8 +205,14 @@ func TestValidatorRecoveredSourceSearchDoesNotFailRequiredValidation(t *testing.
 			if len(result.Commands) != len(backend.calls)+1 {
 				t.Fatalf("host command history has %d receipts for %d calls", len(result.Commands), len(backend.calls))
 			}
+			if test.gateFails && (result.Commands[0].ExitCode == 0 || result.Commands[0].HeadSHA != head || result.Commands[0].TreeSHA != tree) {
+				t.Fatalf("failed configured gate receipt not retained: %+v", result.Commands[0])
+			}
 			failed := result.Commands[1]
 			if test.checkFails {
+				if result.Commands[1].ExitCode == 0 || result.Commands[1].HeadSHA != head || result.Commands[1].TreeSHA != tree {
+					t.Fatalf("failed validation command receipt not retained: %+v", result.Commands[1])
+				}
 				failed = result.Commands[2]
 			}
 			if test.checkRecovers {

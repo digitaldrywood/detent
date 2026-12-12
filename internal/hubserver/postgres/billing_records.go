@@ -441,6 +441,10 @@ func (s *session) ApplyBillingUsage(ctx context.Context, receipt billingstore.Us
 	return billingrecords.ApplyBillingUsage(ctx, s.transactionHandle(), receipt, limit)
 }
 
+func (s *session) ChargeBillingUsageWindow(ctx context.Context, usage billingstore.Usage, limit int64) (billingstore.UsageResult, error) {
+	return billingrecords.ChargeBillingUsageWindow(ctx, s.transactionHandle(), usage, limit)
+}
+
 func (s *session) CollaborationBytes(ctx context.Context) (int64, error) {
 	return billingrecords.CollaborationBytes(ctx, s.transactionHandle())
 }

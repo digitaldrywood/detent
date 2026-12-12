@@ -4,7 +4,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -180,6 +179,39 @@ func TestClaimCandidatePageUsesTenantScopedTypedFactsAndBoundedCursor(t *testing
 	}
 	if len(first.Items) != 1 || first.Items[0].WorkItemID != "wi_first" || first.Items[0].Priority != 1 || first.Items[0].Author != "author" || first.Items[0].Repository != "example/repository" || len(first.Items[0].Assignees) != 1 || len(first.Items[0].Labels) != 1 || first.Items[0].Labels[0] != "Ready" || first.Items[0].LabelRank != 2 {
 		t.Fatalf("first candidate page = %+v", first)
+	}
+	if _, err := admin.ExecContext(t.Context(), `INSERT INTO issue_dependencies(organization_id,dependent_project_id,dependent_issue_id,blocker_project_id,blocker_issue_id,created_at)
+		SELECT 'org_first','prj_claim',dep.id,'prj_claim',blk.id,$1
+		FROM issues dep JOIN issues blk ON blk.organization_id=dep.organization_id AND blk.project_id=dep.project_id
+		WHERE dep.organization_id='org_first' AND dep.project_id='prj_claim' AND dep.native_id='wi_workspace' AND blk.native_id='wi_second'`, now); err != nil {
+		t.Fatal(err)
+	}
+	for _, prioritize := range []bool{false, true} {
+		unblockerQuery := claimstore.CandidateQuery{ProjectID: "prj_claim", Scope: "prj_claim", AvailableAt: now, Limit: 2, PrioritizeUnblockers: prioritize}
+		var page claimstore.CandidatePage
+		if err := tenantRepository.ReadTenant(t.Context(), "org_first", corestore.Serving, func(r tenantstore.Reader) error {
+			var err error
+			page, err = r.CandidatePage(t.Context(), unblockerQuery)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if len(page.Items) != 2 || page.Items[0].WorkItemID != "wi_first" || page.Items[1].WorkItemID != "wi_second" {
+			t.Fatalf("prioritize=%t page = %+v", prioritize, page)
+		}
+		if page.Items[0].Unblockers != 0 || page.Items[1].Unblockers != 1 {
+			t.Fatalf("prioritize=%t unblockers = (%d,%d), want (0,1)", prioritize, page.Items[0].Unblockers, page.Items[1].Unblockers)
+		}
+		wantRank := int64(0)
+		if prioritize {
+			wantRank = -1
+		}
+		if page.Items[1].UnblockerRank != wantRank || len(page.Items[0].Labels) != 1 || page.Items[0].Labels[0] != "Ready" {
+			t.Fatalf("prioritize=%t items = %+v, want unblocker_rank=%d and labels=[Ready]", prioritize, page.Items, wantRank)
+		}
+	}
+	if _, err := admin.ExecContext(t.Context(), `DELETE FROM issue_dependencies WHERE organization_id='org_first' AND dependent_project_id='prj_claim'`); err != nil {
+		t.Fatal(err)
 	}
 	for _, test := range []struct {
 		name               string
@@ -533,27 +565,27 @@ func TestClaimCandidatePageSkipsUnclassifiedSourceCheckpoint(t *testing.T) {
 			}
 		}
 	}
-	page := func() []tracker.NativeWorkItemID {
+	page := func() map[tracker.NativeWorkItemID]bool {
 		t.Helper()
-		var ids []tracker.NativeWorkItemID
+		flags := make(map[tracker.NativeWorkItemID]bool)
 		if err := tenantRepository.ReadTenant(t.Context(), "org_first", corestore.Serving, func(r tenantstore.Reader) error {
-			page, err := r.CandidatePage(t.Context(), claimstore.CandidateQuery{ProjectID: "prj_claim", Scope: "prj_claim", AvailableAt: now, Limit: 10})
+			page, err := r.CandidatePage(t.Context(), claimstore.CandidateQuery{ProjectID: "prj_claim", Scope: "prj_claim", AvailableAt: now, IncludeUnclassifiedSource: true, Limit: 10})
 			for _, item := range page.Items {
-				ids = append(ids, item.WorkItemID)
+				flags[item.WorkItemID] = item.SourceUnclassified
 			}
 			return err
 		}); err != nil {
 			t.Fatal(err)
 		}
-		return ids
+		return flags
 	}
-	if got := page(); len(got) != 2 || slices.Contains(got, "wi_unknown") {
-		t.Fatalf("unclassified source candidates=%v, want clean and dirty only", got)
+	if got := page(); len(got) != 3 || !got["wi_unknown"] || got["wi_clean"] || got["wi_dirty"] {
+		t.Fatalf("unclassified source candidates=%v, want all three with only wi_unknown unclassified", got)
 	}
 	if _, err := admin.ExecContext(t.Context(), `UPDATE native_attempts SET checkpoint_preserves_source=true WHERE organization_id='org_first' AND id='wi_unknown_2'`); err != nil {
 		t.Fatal(err)
 	}
-	if got := page(); len(got) != 3 {
-		t.Fatalf("classified source candidates=%v, want all three", got)
+	if got := page(); len(got) != 3 || got["wi_unknown"] || got["wi_clean"] || got["wi_dirty"] {
+		t.Fatalf("classified source candidates=%v, want all three classified", got)
 	}
 }

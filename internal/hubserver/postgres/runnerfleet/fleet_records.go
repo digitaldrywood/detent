@@ -145,6 +145,9 @@ AND ($3='' OR (r.scope='organization' OR EXISTS(SELECT 1 FROM token_grants g WHE
 	if err := fleetIsolationRecords(ctx, tx, records, indices, ids); err != nil {
 		return nil, err
 	}
+	if err := runnerRecords(tx).FillLifecycles(ctx, records, indices, ids); err != nil {
+		return nil, err
+	}
 	if err := fleetUpdateRecords(ctx, tx, records, indices, ids); err != nil {
 		return nil, err
 	}

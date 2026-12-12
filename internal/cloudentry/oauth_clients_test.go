@@ -22,7 +22,8 @@ func TestOAuthClientMigrationAndBackfill(t *testing.T) {
 	admin := entryPostgresDatabase(t)
 	var logs lockedBuffer
 	cfg := secretEntryConfig(t, &logs)
-	cfg.Now = time.Now
+	now := time.Date(2026, time.October, 25, 12, 0, 0, 0, time.UTC)
+	cfg.Now = func() time.Time { return now }
 	entryPostgresConfig(t, admin)(&cfg)
 	registry, storage, err := openEntryStores(ctx, cfg, nil)
 	if err != nil {
@@ -51,36 +52,62 @@ func TestOAuthClientMigrationAndBackfill(t *testing.T) {
 		}
 		ids[i] = "oauth_client_" + sealed
 	}
-	slices.Sort(ids)
 	const broken = "oauth_client_!unreadable"
-	const created = "2026-10-20T00:00:00Z"
+	createdAt := now.Add(-5 * 24 * time.Hour)
+	expiresAtTime := now.Add(7 * 24 * time.Hour)
+	created := formatTime(createdAt)
+	expiresAt := formatTime(expiresAtTime)
 	for _, id := range append(slices.Clone(ids), broken) {
 		for _, statement := range []struct {
 			query string
 			args  []any
 		}{
 			{"INSERT INTO platform.oauth_clients(id,name,auth_method,secret_hash,created_at) VALUES($1,$2,$3,$4,$5)", []any{id, registration.Name, registration.AuthMethod, registration.SecretHash, created}},
-			{"INSERT INTO platform.oauth_grants(id,client_id,owner_subject,owner_email,organization_id,permission,resource,created_at,access_hash,access_expires_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)", []any{"grant_" + id, id, "user_owner", "owner@example.test", "org_example", "write", testPublicURL + "/mcp", created, apikey.HashToken("access_" + id), "2026-11-01T00:00:00Z"}},
-			{"INSERT INTO platform.oauth_refresh_tokens(organization_id,token_hash,grant_id,expires_at) VALUES('org_example',$1,$2,$3)", []any{apikey.HashToken("refresh_" + id), "grant_" + id, "2026-11-01T00:00:00Z"}},
+			{"INSERT INTO platform.oauth_grants(id,client_id,owner_subject,owner_email,organization_id,permission,resource,created_at,access_hash,access_expires_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)", []any{"grant_" + id, id, "user_owner", "owner@example.test", "org_example", "write", testPublicURL + "/mcp", created, apikey.HashToken("access_" + id), expiresAt}},
+			{"INSERT INTO platform.oauth_refresh_tokens(organization_id,token_hash,grant_id,expires_at) VALUES('org_example',$1,$2,$3)", []any{apikey.HashToken("refresh_" + id), "grant_" + id, expiresAt}},
 		} {
 			if _, err := db.ExecContext(ctx, statement.query, statement.args...); err != nil {
 				t.Fatal(err)
 			}
 		}
 	}
-	for _, id := range append(slices.Clone(ids), broken) {
-		var accessHash, refreshHash string
-		if err := storage.reader.QueryRowContext(ctx, `SELECT g.access_hash,t.token_hash FROM platform.oauth_grants g JOIN platform.oauth_refresh_tokens t ON t.grant_id=g.id WHERE g.client_id=$1 AND g.revoked_at IS NULL`, id).Scan(&accessHash, &refreshHash); err != nil || accessHash != apikey.HashToken("access_"+id) || refreshHash != apikey.HashToken("refresh_"+id) {
-			t.Fatalf("live grant changed by migration: %v", err)
+	rows, err := storage.reader.QueryContext(ctx, `SELECT id FROM platform.oauth_clients WHERE id<>$1 ORDER BY id`, broken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	orderedIDs := make([]string, 0, len(ids))
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			_ = rows.Close()
+			t.Fatal(err)
+		}
+		orderedIDs = append(orderedIDs, id)
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		t.Fatal(err)
+	}
+	if len(orderedIDs) != len(ids) {
+		t.Fatalf("ordered clients=%d want=%d", len(orderedIDs), len(ids))
+	}
+	assertLiveGrants := func(stage string) {
+		t.Helper()
+		for _, id := range append(slices.Clone(orderedIDs), broken) {
+			var accessHash, refreshHash string
+			var accessExpiresAt, refreshExpiresAt time.Time
+			if err := storage.reader.QueryRowContext(ctx, `SELECT g.access_hash,t.token_hash,g.access_expires_at,t.expires_at FROM platform.oauth_grants g JOIN platform.oauth_refresh_tokens t ON t.grant_id=g.id WHERE g.client_id=$1 AND g.revoked_at IS NULL`, id).Scan(&accessHash, &refreshHash, &accessExpiresAt, &refreshExpiresAt); err != nil || accessHash != apikey.HashToken("access_"+id) || refreshHash != apikey.HashToken("refresh_"+id) || !accessExpiresAt.Equal(expiresAtTime) || !refreshExpiresAt.Equal(expiresAtTime) {
+				t.Fatalf("live grant changed %s: access_expires_at=%v refresh_expires_at=%v err=%v", stage, accessExpiresAt, refreshExpiresAt, err)
+			}
 		}
 	}
-	if _, err := admin.ExecContext(ctx, `CREATE FUNCTION public.fail_second_client() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected insert failure'; END $$; CREATE TRIGGER fail_second_client BEFORE INSERT ON platform.oauth_client_redirect_uris FOR EACH ROW WHEN (NEW.client_id=`+sqlLiteral(ids[1])+` AND NEW.position=1) EXECUTE FUNCTION public.fail_second_client()`); err != nil {
+	assertLiveGrants("before backfill")
+	if _, err := admin.ExecContext(ctx, `CREATE FUNCTION public.fail_second_client() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected insert failure'; END $$; CREATE TRIGGER fail_second_client BEFORE INSERT ON platform.oauth_client_redirect_uris FOR EACH ROW WHEN (NEW.client_id=`+sqlLiteral(orderedIDs[1])+` AND NEW.position=1) EXECUTE FUNCTION public.fail_second_client()`); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.backfillOAuthClients(ctx); err == nil {
 		t.Fatal("injected failure was ignored")
 	}
-	for i, id := range ids {
+	for i, id := range orderedIDs {
 		want := 0
 		if i == 0 {
 			want = 2
@@ -90,26 +117,29 @@ func TestOAuthClientMigrationAndBackfill(t *testing.T) {
 			t.Fatalf("client %d committed redirects=%d want=%d err=%v", i, count, want, err)
 		}
 	}
-	if strings.Count(logs.String(), "backfill OAuth client unavailable") != 1 || !strings.Contains(logs.String(), created) || !strings.Contains(logs.String(), `"error":`) {
-		t.Fatalf("unreadable client not logged once: %s", logs.String())
+	if _, err := admin.ExecContext(ctx, "DROP TRIGGER fail_second_client ON platform.oauth_client_redirect_uris"); err != nil {
+		t.Fatal(err)
 	}
-	for _, value := range append(append(slices.Clone(ids), broken), registration.RedirectURIs...) {
+	beforeRerun := len(logs.String())
+	if err := s.backfillOAuthClients(ctx); err != nil {
+		t.Fatal(err)
+	}
+	rerunLogs := logs.String()[beforeRerun:]
+	if strings.Count(rerunLogs, "backfill OAuth client unavailable") != 1 || !strings.Contains(rerunLogs, created) || !strings.Contains(rerunLogs, `"error":`) {
+		t.Fatalf("unreadable client not logged once: %s", rerunLogs)
+	}
+	for _, value := range append(append(slices.Clone(orderedIDs), broken), registration.RedirectURIs...) {
 		if strings.Contains(logs.String(), value) {
 			t.Fatal("backfill log exposed client data")
 		}
 	}
-	if _, err := admin.ExecContext(ctx, "DROP TRIGGER fail_second_client ON platform.oauth_client_redirect_uris"); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.backfillOAuthClients(ctx); err != nil {
-		t.Fatal(err)
-	}
-	for _, id := range ids {
+	for _, id := range orderedIDs {
 		got, err := s.oauthRegistration(ctx, id)
 		if err != nil || !reflect.DeepEqual(got, registration) {
 			t.Fatalf("backfilled registration differs: %v", err)
 		}
 	}
+	assertLiveGrants("after backfill")
 	if _, err := admin.ExecContext(ctx, `CREATE TRIGGER refuse_backfill_rewrite BEFORE INSERT ON platform.oauth_client_redirect_uris FOR EACH ROW EXECUTE FUNCTION public.fail_second_client()`); err != nil {
 		t.Fatal(err)
 	}
