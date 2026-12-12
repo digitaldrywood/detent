@@ -82,6 +82,15 @@ func createInterruptedStagingFixture(t *testing.T, workspaceRoot, name, targetWo
 	return stagingDir
 }
 
+func createInterruptedStagingWithIdentityFixture(t *testing.T, workspaceRoot, name, targetWorkdir, projectID, repo, origin, cloneURL string) string {
+	t.Helper()
+	stagingDir := createInterruptedStagingFixture(t, workspaceRoot, name, targetWorkdir, projectID, repo, origin, cloneURL)
+	if err := workspace.WriteCheckoutIdentity(t.Context(), filepath.Join(stagingDir, "checkout"), targetWorkdir, projectID, repo); err != nil {
+		t.Fatalf("record interrupted staging checkout identity: %v", err)
+	}
+	return stagingDir
+}
+
 func TestRunnerCheckoutRetentionFixture(t *testing.T) {
 	t.Parallel()
 	base, err := filepath.EvalSymlinks(t.TempDir())
@@ -135,7 +144,7 @@ func TestRunnerCheckoutRetentionFixture(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	interruptedStaging := createInterruptedStagingFixture(t, workspaceRoot, "crashed", installed.Workdir, installed.ID, repo, origin, cloneURL)
+	interruptedStaging := createInterruptedStagingWithIdentityFixture(t, workspaceRoot, "crashed", installed.Workdir, installed.ID, repo, origin, cloneURL)
 
 	var logs bytes.Buffer
 	logger := slog.New(slog.NewTextHandler(&logs, nil))
@@ -609,6 +618,29 @@ func TestRunnerCheckoutRetentionPreservationGuards(t *testing.T) {
 			},
 		},
 		{
+			name: "interrupted staging with packed local annotated tag on origin commit",
+			setup: func(t *testing.T, _, origin, workspaceRoot, clonePath string) (map[string]struct{}, workspace.ProcessSource, func()) {
+				staging := createInterruptedStagingFixture(t, workspaceRoot, "local-packed-ann-tag", clonePath, "prj_target", repo, origin, cloneURL)
+				checkoutDir := filepath.Join(staging, "checkout")
+				runDoctorWorkflowSourceGit(t, checkoutDir, "-c", "user.name=Detent Test", "-c", "user.email=test@example.com", "-c", "tag.gpgsign=false", "tag", "-a", "local-staging-packed", "-m", "keep packed staging note", "origin/HEAD")
+				runDoctorWorkflowSourceGit(t, checkoutDir, "pack-refs")
+				return map[string]struct{}{"prj_target": {}}, nil, nil
+			},
+			verifySurvived: func(t *testing.T, base, _ string) {
+				checkoutDir := filepath.Join(base, "workspaces", workspace.CheckoutStagingPrefix+"local-packed-ann-tag", "checkout")
+				oid := strings.TrimSpace(runDoctorWorkflowSourceGit(t, checkoutDir, "rev-parse", "--verify", "refs/tags/local-staging-packed"))
+				if oid == "" {
+					t.Fatal("packed local annotated tag in interrupted staging did not survive")
+				}
+				if got := strings.TrimSpace(runDoctorWorkflowSourceGit(t, checkoutDir, "cat-file", "-t", oid)); got != "tag" {
+					t.Fatalf("packed local tag object type = %q, want tag", got)
+				}
+				if got := strings.TrimSpace(runDoctorWorkflowSourceGit(t, checkoutDir, "for-each-ref", "--format=%(contents)", "refs/tags/local-staging-packed")); got != "keep packed staging note" {
+					t.Fatalf("packed local tag message = %q, want %q", got, "keep packed staging note")
+				}
+			},
+		},
+		{
 			name: "operator replaces checkout during process scan",
 			setup: func(t *testing.T, base, origin, _, clonePath string) (map[string]struct{}, workspace.ProcessSource, func()) {
 				borrowed := filepath.Join(base, "borrowed-during-scan")
@@ -822,7 +854,7 @@ func TestRunnerCheckoutRetentionViaRunnerSweepRetention(t *testing.T) {
 	if err := prepareRunnerCheckoutWithClone(t.Context(), detachedProject, cloneURL, baseClone); err != nil {
 		t.Fatal(err)
 	}
-	interruptedStaging := createInterruptedStagingFixture(t, workspaceRoot, "interrupted", detachedProject.Workdir, detachedProject.ID, repo, origin, cloneURL)
+	interruptedStaging := createInterruptedStagingWithIdentityFixture(t, workspaceRoot, "interrupted", detachedProject.Workdir, detachedProject.ID, repo, origin, cloneURL)
 	borrowedSamePrefix := filepath.Join(workspaceRoot, workspace.CheckoutStagingPrefix+"operator")
 	if err := baseClone(t.Context(), cloneURL, borrowedSamePrefix); err != nil {
 		t.Fatal(err)
@@ -996,7 +1028,18 @@ func TestRunnerProjectsProvisionDetachAndRestart(t *testing.T) {
 	if err := cloneOriginForRetentionTest(t, originBorrowed, borrowedURL)(t.Context(), borrowedURL, samePrefixBorrowed); err != nil {
 		t.Fatal(err)
 	}
-	interruptedStaging := createInterruptedStagingFixture(t, workspaceRoot, "stale", filepath.Join(workspaceRoot, "prj_alpha"), "prj_alpha", alphaRepo, originAlpha, alphaURL)
+	interruptedStaging := createInterruptedStagingWithIdentityFixture(t, workspaceRoot, "stale", filepath.Join(workspaceRoot, "prj_alpha"), "prj_alpha", alphaRepo, originAlpha, alphaURL)
+	packedLocalTagStaging := createInterruptedStagingFixture(t, workspaceRoot, "packed-local-tag", filepath.Join(workspaceRoot, "prj_beta"), "prj_beta", betaRepo, originBeta, betaURL)
+	packedLocalTagCheckout := filepath.Join(packedLocalTagStaging, "checkout")
+	runDoctorWorkflowSourceGit(t, packedLocalTagCheckout, "-c", "user.name=Detent Test", "-c", "user.email=test@example.com", "-c", "tag.gpgsign=false", "tag", "-a", "local-packed-ann", "-m", "preserve packed local tag", "origin/HEAD")
+	runDoctorWorkflowSourceGit(t, packedLocalTagCheckout, "pack-refs")
+	packedLocalTagOID := strings.TrimSpace(runDoctorWorkflowSourceGit(t, packedLocalTagCheckout, "rev-parse", "--verify", "refs/tags/local-packed-ann"))
+	if _, err := os.Stat(filepath.Join(packedLocalTagCheckout, ".git", "refs", "tags", "local-packed-ann")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected git pack-refs to pack local tag ref, stat err = %v", err)
+	}
+	if got := strings.TrimSpace(runDoctorWorkflowSourceGit(t, packedLocalTagCheckout, "rev-list", "--count", "HEAD", "--all", "--reflog", "--not", "--remotes")); got != "0" {
+		t.Fatalf("expected zero unpublished commits for packed local tag on origin/HEAD, got %q", got)
+	}
 
 	var mu sync.Mutex
 	assigned := []tracker.ProjectID{"prj_alpha", "prj_beta"}
@@ -1248,6 +1291,18 @@ func TestRunnerProjectsProvisionDetachAndRestart(t *testing.T) {
 	}
 	if _, err := os.Stat(samePrefixBorrowed); err != nil {
 		t.Fatalf("same-prefix borrowed checkout did not survive full lifecycle: %v", err)
+	}
+	if _, err := os.Stat(packedLocalTagCheckout); err != nil {
+		t.Fatalf("interrupted staging with packed local tag did not survive restart: %v", err)
+	}
+	if got := strings.TrimSpace(runDoctorWorkflowSourceGit(t, packedLocalTagCheckout, "rev-parse", "--verify", "refs/tags/local-packed-ann")); got != packedLocalTagOID {
+		t.Fatalf("packed local tag OID after restart = %q, want %q", got, packedLocalTagOID)
+	}
+	if got := strings.TrimSpace(runDoctorWorkflowSourceGit(t, packedLocalTagCheckout, "cat-file", "-t", packedLocalTagOID)); got != "tag" {
+		t.Fatalf("packed local tag object type after restart = %q, want tag", got)
+	}
+	if got := strings.TrimSpace(runDoctorWorkflowSourceGit(t, packedLocalTagCheckout, "for-each-ref", "--format=%(contents)", "refs/tags/local-packed-ann")); got != "preserve packed local tag" {
+		t.Fatalf("packed local tag message after restart = %q, want %q", got, "preserve packed local tag")
 	}
 
 	t.Run("preserves clone adopted by second project while sweep waits on common-dir lock", func(t *testing.T) {
