@@ -120,6 +120,8 @@ func LargeBodyRequest(method, path string, contentLength int64) bool {
 	}
 	if limit <= cloudassert.MaxBodyBytes {
 		switch path {
+		case NativeBase + "/conversations/:conversation/actions":
+			limit = 4 * CoordinatorWorkflowArgumentBytes
 		case NativeBase + "/work-items/:item/source-intake", NativeBase + "/onboarding/issue-intake/result":
 			limit = 64 << 20
 		case NativeBase + "/workspaces/:workspace/worker/action-runs":

@@ -1,10 +1,14 @@
 package hubapi_test
 
 import (
+	"bytes"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/labstack/echo/v4"
 
 	"github.com/digitaldrywood/detent/internal/cloudassert"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
@@ -56,6 +60,8 @@ func TestLargeBodyRequest(t *testing.T) {
 		{"events small length", http.MethodPost, "/api/v2/organizations/org_1/projects/prj_1/work-items/wi_1/events", 512, false},
 		{"events large length", http.MethodPost, "/api/v2/organizations/org_1/projects/prj_1/work-items/wi_1/events", cloudassert.MaxBodyBytes + 1, true},
 		{"events unknown length", http.MethodPost, "/api/v2/organizations/org_1/projects/prj_1/work-items/wi_1/events", -1, true},
+		{"conversation actions small length", http.MethodPost, hubapi.NativeBase + "/conversations/:conversation/actions", 512, false},
+		{"conversation actions large length", http.MethodPost, hubapi.NativeBase + "/conversations/:conversation/actions", cloudassert.MaxBodyBytes + 1, true},
 		{"get request", http.MethodGet, "/api/v2/organizations/org_1/projects/prj_1/work-items/wi_1/changes/chg_1/versions", -1, false},
 		{"ordinary post", http.MethodPost, "/api/v2/organizations/org_1/projects/prj_1/work-items", -1, false},
 	} {
@@ -65,5 +71,33 @@ func TestLargeBodyRequest(t *testing.T) {
 				t.Fatalf("LargeBodyRequest(%q, %q, %d) = %v, want %v", test.method, test.path, test.contentLength, got, test.want)
 			}
 		})
+	}
+}
+
+func TestDecodeAPIJSONPreservesConversationActionsAllowance(t *testing.T) {
+	t.Parallel()
+	type payload struct {
+		Body string `json:"body"`
+	}
+	raw, err := json.Marshal(payload{Body: strings.Repeat("x", cloudassert.MaxBodyBytes+64*1024)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if int64(len(raw)) <= cloudassert.MaxBodyBytes || int64(len(raw)) >= 4*hubapi.CoordinatorWorkflowArgumentBytes {
+		t.Fatalf("unexpected test payload size %d", len(raw))
+	}
+	e := echo.New()
+	req := httptest.NewRequest(http.MethodPost, "/api/v2/organizations/org_1/projects/prj_1/conversations/conv_1/actions", bytes.NewReader(raw))
+	req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+	rec := httptest.NewRecorder()
+	c := e.NewContext(req, rec)
+	c.SetPath(hubapi.NativeBase + "/conversations/:conversation/actions")
+
+	var decoded payload
+	if err := hubapi.DecodeAPIJSON(c, &decoded); err != nil {
+		t.Fatalf("DecodeAPIJSON rejected conversation action body between 2 MiB and 4*CoordinatorWorkflowArgumentBytes: %v", err)
+	}
+	if len(decoded.Body) != cloudassert.MaxBodyBytes+64*1024 {
+		t.Fatalf("decoded body length = %d, want %d", len(decoded.Body), cloudassert.MaxBodyBytes+64*1024)
 	}
 }

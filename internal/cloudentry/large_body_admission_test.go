@@ -3,12 +3,19 @@ package cloudentry
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"sync"
 	"sync/atomic"
 	"testing"
+
+	"github.com/digitaldrywood/detent/internal/apikey"
+	"github.com/digitaldrywood/detent/internal/isolation"
+	"github.com/digitaldrywood/detent/internal/runnerauth"
+	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
 type entrySpyReadCloser struct {
@@ -40,13 +47,82 @@ func (r *entrySpyReadCloser) Read(p []byte) (int, error) {
 	return n, err
 }
 
+func enrollEntryRunner(t *testing.T, f entryFixture, owner *browser, csrf, projectID, hostname string) string {
+	t.Helper()
+	binding := runnerauth.NewBinding()
+	enrollReq := runnerauth.EnrollmentRequest{
+		Binding:    binding,
+		ProjectIDs: []tracker.ProjectID{tracker.ProjectID(projectID)},
+		Operations: []string{runnerauth.Read, runnerauth.Collaborate, runnerauth.Claim, runnerauth.Heartbeat, runnerauth.Events},
+		TTLSeconds: 900,
+	}
+	enrollBody, err := json.Marshal(enrollReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, testPublicURL+"/organizations/org_alpha/api/v2/organizations/org_alpha/runner-enrollments", bytes.NewReader(enrollBody))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Origin", testPublicURL)
+	req.Header.Set("X-CSRF-Token", csrf)
+	for _, cookie := range owner.Jar.Cookies(req.URL) {
+		req.AddCookie(cookie)
+	}
+	rec := httptest.NewRecorder()
+	f.service.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("runner enrollment status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var issued runnerauth.Enrollment
+	if err := json.Unmarshal(rec.Body.Bytes(), &issued); err != nil {
+		t.Fatal(err)
+	}
+	credential, err := apikey.GenerateToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	redemption := runnerauth.Redemption{
+		BackendIsolation: isolation.Report{"codex": {isolation.Sandbox, isolation.NativeTrusted}},
+		Binding:          binding,
+		Credential:       credential,
+		Hostname:         hostname,
+		DisplayName:      hostname,
+		Capacity:         1,
+		Version:          "test",
+		OS:               "linux",
+		Architecture:     "amd64",
+	}
+	redeemBody, err := json.Marshal(redemption)
+	if err != nil {
+		t.Fatal(err)
+	}
+	redeemReq := httptest.NewRequest(http.MethodPost, testPublicURL+"/organizations/org_alpha/api/v2/organizations/org_alpha/runner-enrollments/redeem", bytes.NewReader(redeemBody))
+	redeemReq.Header.Set("Authorization", "Bearer "+issued.Token)
+	redeemReq.Header.Set("Content-Type", "application/json")
+	redeemRec := httptest.NewRecorder()
+	f.service.Handler().ServeHTTP(redeemRec, redeemReq)
+	if redeemRec.Code != http.StatusCreated {
+		t.Fatalf("runner redemption status=%d body=%s", redeemRec.Code, redeemRec.Body.String())
+	}
+	return credential
+}
+
 func TestSharedEntryProxyBoundsConcurrentLargeBodies(t *testing.T) {
 	t.Parallel()
 	f := newEntryFixture(t)
-	path := "/api/v2/organizations/org_alpha/projects/prj_alpha/work-items/wi_1/changes/chg_1/versions"
+	alice := newBrowser(t, f.service.Handler())
+	if location := alice.Login("/organizations/org_alpha/organization", "user_alice:porg_alpha"); location != "/organizations/org_alpha/organization" {
+		t.Fatalf("post-login location = %q", location)
+	}
+	_, orgPage := alice.Get("/organizations/org_alpha/organization")
+	csrf := csrfFrom(t, orgPage)
+	projectID := createEntryTestProject(t, alice, "Large Body Project", csrf)
+	worker1 := enrollEntryRunner(t, f, alice, csrf, projectID, "runner-1.example.test")
+	worker2 := enrollEntryRunner(t, f, alice, csrf, projectID, "runner-2.example.test")
+	path := "/api/v2/organizations/org_alpha/projects/" + projectID + "/work-items/wi_1/changes/chg_1/versions"
 
-	var firstBytes, secondBytes atomic.Int64
+	var firstBytes, secondBytes, invalidBytes atomic.Int64
 	firstStarted := make(chan struct{})
+	firstServed := make(chan struct{})
 	releaseFirst := make(chan struct{})
 	var releaseOnce sync.Once
 	unblockFirst := func() { releaseOnce.Do(func() { close(releaseFirst) }) }
@@ -55,6 +131,7 @@ func TestSharedEntryProxyBoundsConcurrentLargeBodies(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.Header.Get("X-Test-Request") {
 		case "first":
+			defer close(firstServed)
 			r.Body = &entrySpyReadCloser{
 				ReadCloser: r.Body,
 				readBytes:  &firstBytes,
@@ -68,6 +145,12 @@ func TestSharedEntryProxyBoundsConcurrentLargeBodies(t *testing.T) {
 				readBytes:  &secondBytes,
 				blockAfter: -1,
 			}
+		case "invalid":
+			r.Body = &entrySpyReadCloser{
+				ReadCloser: r.Body,
+				readBytes:  &invalidBytes,
+				blockAfter: -1,
+			}
 		}
 		f.service.Handler().ServeHTTP(w, r)
 	}))
@@ -76,6 +159,30 @@ func TestSharedEntryProxyBoundsConcurrentLargeBodies(t *testing.T) {
 	transport := &http.Transport{}
 	t.Cleanup(transport.CloseIdleConnections)
 	client := &http.Client{Transport: transport}
+
+	for i := range 6 {
+		badReq, err := http.NewRequestWithContext(t.Context(), http.MethodPost, server.URL+path, bytes.NewReader(bytes.Repeat([]byte("x"), 1<<16)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if i > 0 {
+			badReq.Header.Set("Authorization", fmt.Sprintf("Bearer invalid-token-%d", i))
+		}
+		badReq.Header.Set("Content-Type", "application/json")
+		badReq.Header.Set("X-Test-Request", "invalid")
+		badResp, err := client.Do(badReq)
+		if err != nil {
+			t.Fatalf("invalid request %d failed: %v", i, err)
+		}
+		badBody, _ := io.ReadAll(badResp.Body)
+		_ = badResp.Body.Close()
+		if badResp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("invalid request %d status=%d want=%d body=%s", i, badResp.StatusCode, http.StatusUnauthorized, badBody)
+		}
+	}
+	if got := invalidBytes.Load(); got != 0 {
+		t.Fatalf("unauthenticated requests buffered %d bytes on proxy, want 0", got)
+	}
 
 	firstCtx, cancelFirst := context.WithCancel(t.Context())
 	t.Cleanup(cancelFirst)
@@ -86,7 +193,7 @@ func TestSharedEntryProxyBoundsConcurrentLargeBodies(t *testing.T) {
 		if err != nil {
 			return
 		}
-		req.Header.Set("Authorization", "Bearer worker-key-1")
+		req.Header.Set("Authorization", "Bearer "+worker1)
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("X-Test-Request", "first")
 		resp, err := client.Do(req)
@@ -106,7 +213,7 @@ func TestSharedEntryProxyBoundsConcurrentLargeBodies(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	secondReq.Header.Set("Authorization", "Bearer worker-key-1")
+	secondReq.Header.Set("Authorization", "Bearer "+worker1)
 	secondReq.Header.Set("Content-Type", "application/json")
 	secondReq.Header.Set("X-Test-Request", "second")
 	secondResp, err := client.Do(secondReq)
@@ -126,14 +233,35 @@ func TestSharedEntryProxyBoundsConcurrentLargeBodies(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	otherReq.Header.Set("Authorization", "Bearer worker-key-2")
+	otherReq.Header.Set("Authorization", "Bearer "+worker2)
 	otherReq.Header.Set("Content-Type", "application/json")
 	otherResp, err := client.Do(otherReq)
 	if err != nil {
 		t.Fatalf("second runner request failed: %v", err)
 	}
+	otherBody, _ := io.ReadAll(otherResp.Body)
 	_ = otherResp.Body.Close()
-	if otherResp.StatusCode == http.StatusServiceUnavailable {
-		t.Fatalf("second runner was unexpectedly refused with 503 while first runner held 1 slot")
+	if otherResp.StatusCode == http.StatusServiceUnavailable || otherResp.StatusCode == http.StatusUnauthorized {
+		t.Fatalf("second runner was unexpectedly refused with status=%d body=%s while first runner held 1 slot", otherResp.StatusCode, otherBody)
+	}
+
+	cancelFirst()
+	unblockFirst()
+	<-firstDone
+	<-firstServed
+
+	afterReq, err := http.NewRequestWithContext(t.Context(), http.MethodPost, server.URL+path, bytes.NewReader([]byte(`{}`)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	afterReq.Header.Set("Authorization", "Bearer "+worker1)
+	afterReq.Header.Set("Content-Type", "application/json")
+	afterResp, err := client.Do(afterReq)
+	if err != nil {
+		t.Fatalf("worker1 follow-up failed: %v", err)
+	}
+	_ = afterResp.Body.Close()
+	if afterResp.StatusCode == http.StatusServiceUnavailable {
+		t.Fatalf("worker1 proxy slot was not released after stalled request ended")
 	}
 }

@@ -137,6 +137,7 @@ func TestLargeBodyWorkerAdmissionBoundsConcurrentRequests(t *testing.T) {
 
 			var firstBytes, secondBytes atomic.Int64
 			firstStarted := make(chan struct{})
+			firstServed := make(chan struct{})
 			releaseFirst := make(chan struct{})
 			var releaseOnce sync.Once
 			unblockFirst := func() { releaseOnce.Do(func() { close(releaseFirst) }) }
@@ -145,6 +146,7 @@ func TestLargeBodyWorkerAdmissionBoundsConcurrentRequests(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch r.Header.Get("X-Test-Request") {
 				case "first":
+					defer close(firstServed)
 					r.Body = &spyReadCloser{
 						ReadCloser: r.Body,
 						readBytes:  &firstBytes,
@@ -234,6 +236,7 @@ func TestLargeBodyWorkerAdmissionBoundsConcurrentRequests(t *testing.T) {
 			cancelFirst()
 			unblockFirst()
 			<-firstDone
+			<-firstServed
 
 			afterReq, err := http.NewRequestWithContext(t.Context(), http.MethodPost, server.URL+requestPath, strings.NewReader(`{}`))
 			if err != nil {

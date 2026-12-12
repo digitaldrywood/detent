@@ -25,7 +25,6 @@ import (
 	"github.com/digitaldrywood/detent/internal/cloudentry/socket"
 	"github.com/digitaldrywood/detent/internal/entryauthority"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
-	"github.com/digitaldrywood/detent/internal/hubserver/requestmetrics"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
@@ -297,27 +296,19 @@ func (s *Service) proxy(c echo.Context) error {
 		return c.JSON(http.StatusNotFound, map[string]string{"code": "not_found", "message": "Resource was not found"})
 	}
 	limit := hubapi.SharedEntryRequestBodyLimit(request.Method, request.URL.Path)
-	if hubapi.LargeBodyRequest(request.Method, request.URL.Path, request.ContentLength) {
-		release, ok := s.largeBodies.Acquire(requestmetrics.LargeBodyCallerFromRequest(request))
-		if !ok {
-			return c.JSON(http.StatusServiceUnavailable, map[string]string{"code": "large_body_busy", "message": "Large request body admission is busy; retry the request"})
-		}
-		defer release()
-	} else if limit > cloudassert.MaxBodyBytes {
+	largeBody := hubapi.LargeBodyRequest(request.Method, request.URL.Path, request.ContentLength)
+	if !largeBody && limit > cloudassert.MaxBodyBytes {
 		limit = cloudassert.MaxBodyBytes
 	}
-	body, err := io.ReadAll(io.LimitReader(request.Body, limit+1))
-	if err != nil {
-		return c.JSON(http.StatusBadRequest, map[string]string{"code": "invalid_request", "message": "Request body could not be read"})
-	}
-	if int64(len(body)) > limit {
-		return c.JSON(http.StatusRequestEntityTooLarge, map[string]string{"code": "payload_too_large", "message": "Request body is too large"})
-	}
-	claims, err := s.claims(organization, cloudassert.KindMachine, request.Method, request.URL.RequestURI(), body)
+	claims, err := s.claims(organization, cloudassert.KindMachine, request.Method, request.URL.RequestURI(), nil)
 	if err != nil {
 		return c.JSON(http.StatusServiceUnavailable, map[string]string{"code": "unavailable", "message": "Service is temporarily unavailable"})
 	}
 	verification := "machine"
+	var (
+		largeBodyCaller string
+		keyExpiresAt    *time.Time
+	)
 	if request.Header.Get(echo.HeaderAuthorization) != "" {
 		hash, err := keyBearer(c)
 		if err != nil {
@@ -340,14 +331,36 @@ func (s *Service) proxy(c echo.Context) error {
 			return keyError(c, err)
 		}
 		if err == nil {
-			claims, err = s.keyClaims(ctx, key, organization, request.Method, request.URL.RequestURI(), body)
+			claims, err = s.keyClaims(ctx, key, organization, request.Method, request.URL.RequestURI(), nil)
 			if err != nil {
 				return keyError(c, err)
+			}
+			if claims.ExpiresAt.Before(claims.IssuedAt.Add(assertionLifetime)) {
+				exp := claims.ExpiresAt
+				keyExpiresAt = &exp
+			} else if key.ExpiresAt != nil {
+				exp := *key.ExpiresAt
+				keyExpiresAt = &exp
 			}
 			if err := s.recordCredentialUse(ctx, key, organization.ID); err != nil {
 				return keyError(c, err)
 			}
 			verification = "key"
+			largeBodyCaller = organization.ID + ":key:" + key.ID
+		} else if largeBody {
+			_, bearer, _ := strings.Cut(request.Header.Get(echo.HeaderAuthorization), " ")
+			status, responseBody, callErr := s.machineCall(ctx, organization, http.MethodGet, "/organizations/"+organization.ID+"/api/v2/capabilities", nil, bearer)
+			if callErr != nil {
+				s.config.Logger.WarnContext(ctx, "shared entry machine auth preflight failed", "organization", organization.ID, "error", callErr)
+				return c.JSON(http.StatusBadGateway, map[string]string{"code": "tenant_unavailable", "message": "The organization is temporarily unavailable"})
+			}
+			if status != http.StatusOK && status != http.StatusForbidden {
+				if len(responseBody) > 0 {
+					return c.Blob(status, echo.MIMEApplicationJSON, responseBody)
+				}
+				return c.NoContent(status)
+			}
+			largeBodyCaller = organization.ID + ":machine:" + hash
 		}
 	} else {
 		status, verified, err := s.browserClaims(c, organization, &claims)
@@ -362,6 +375,27 @@ func (s *Service) proxy(c echo.Context) error {
 			}
 			return s.browserFailure(c, organization.ID, status)
 		}
+		largeBodyCaller = organization.ID + ":browser:" + claims.Subject
+	}
+	if largeBody {
+		release, ok := s.largeBodies.Acquire(largeBodyCaller)
+		if !ok {
+			return c.JSON(http.StatusServiceUnavailable, map[string]string{"code": "large_body_busy", "message": "Large request body admission is busy; retry the request"})
+		}
+		defer release()
+	}
+	body, err := io.ReadAll(io.LimitReader(request.Body, limit+1))
+	if err != nil {
+		return c.JSON(http.StatusBadRequest, map[string]string{"code": "invalid_request", "message": "Request body could not be read"})
+	}
+	if int64(len(body)) > limit {
+		return c.JSON(http.StatusRequestEntityTooLarge, map[string]string{"code": "payload_too_large", "message": "Request body is too large"})
+	}
+	claims.BodyDigest = cloudassert.BodyDigest(body)
+	claims.IssuedAt = s.config.Now()
+	claims.ExpiresAt = claims.IssuedAt.Add(assertionLifetime)
+	if keyExpiresAt != nil && keyExpiresAt.Before(claims.ExpiresAt) {
+		claims.ExpiresAt = *keyExpiresAt
 	}
 	if diffUploadRequest(request) {
 		replacement, status, result, err := s.uploadAttemptDiff(c, organization, claims, body)
