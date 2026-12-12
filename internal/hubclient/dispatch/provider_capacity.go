@@ -49,6 +49,7 @@ func (s *Scheduler) claimPreviewCandidates(ctx context.Context, request orchestr
 	admissionDeferred := false
 	claimAttempted := false
 	var waiting error
+	var storageOutage error
 	var degraded error
 	for {
 		if boundedPreview && request.CandidateLimit > 0 {
@@ -65,6 +66,9 @@ func (s *Scheduler) claimPreviewCandidates(ctx context.Context, request orchestr
 			return claim.Result{Degraded: degraded}, ctx.Err()
 		}
 		if combinedPreview && page.CapacityFull {
+			if storageOutage != nil {
+				return claim.Result{Degraded: degraded}, storageOutage
+			}
 			return claim.Result{Degraded: degraded}, nil
 		}
 		if len(page.Items) > 100 {
@@ -91,6 +95,13 @@ func (s *Scheduler) claimPreviewCandidates(ctx context.Context, request orchestr
 						waiting = err
 						continue
 					}
+					if claim.StorageUnreachable(discoveryCtx, err) {
+						if storageOutage == nil {
+							storageOutage = claim.SchedulingError(err)
+						}
+						degraded = errors.Join(degraded, err)
+						continue
+					}
 					return claim.Result{Degraded: degraded}, err
 				}
 				candidate = issueFromNative(issue)
@@ -112,6 +123,13 @@ func (s *Scheduler) claimPreviewCandidates(ctx context.Context, request orchestr
 							degraded = errors.Join(degraded, err)
 							continue
 						}
+						if claim.StorageUnreachable(discoveryCtx, err) {
+							if storageOutage == nil {
+								storageOutage = claim.SchedulingError(err)
+							}
+							degraded = errors.Join(degraded, err)
+							continue
+						}
 						return claim.Result{Degraded: degraded}, err
 					}
 					var recovery tracker.NativeRecovery
@@ -120,6 +138,13 @@ func (s *Scheduler) claimPreviewCandidates(ctx context.Context, request orchestr
 						if err != nil {
 							if claim.LaterClaimRefused(discoveryCtx, err) {
 								waiting = err
+								degraded = errors.Join(degraded, err)
+								continue
+							}
+							if claim.StorageUnreachable(discoveryCtx, err) {
+								if storageOutage == nil {
+									storageOutage = claim.SchedulingError(err)
+								}
 								degraded = errors.Join(degraded, err)
 								continue
 							}
@@ -181,6 +206,13 @@ func (s *Scheduler) claimPreviewCandidates(ctx context.Context, request orchestr
 				}
 				hydrated, err := claim.Hydrate(ctx, nativeAdmissionSource{scheduler: s, source: source}, []tracker.NativeLease{lease}, false, nil)
 				if err != nil {
+					if claim.StorageUnreachable(ctx, err) {
+						if storageOutage == nil {
+							storageOutage = err
+						}
+						degraded = errors.Join(degraded, err)
+						continue
+					}
 					return claim.Result{}, err
 				}
 				if len(hydrated.Candidates) == 0 {
@@ -197,6 +229,13 @@ func (s *Scheduler) claimPreviewCandidates(ctx context.Context, request orchestr
 				degraded = errors.Join(degraded, err)
 				continue
 			}
+			if claim.StorageUnreachable(ctx, err) {
+				if storageOutage == nil {
+					storageOutage = claim.SchedulingError(err)
+				}
+				degraded = errors.Join(degraded, err)
+				continue
+			}
 			var failure *APIError
 			leaseConflict := errors.As(err, &failure) && failure != nil && failure.Code == "lease_conflict"
 			providerDeferred := providerEnabled && failure != nil && (failure.Code == "provider_capacity" || failure.Code == "provider_incompatible" || failure.Code == "provider_candidate_changed")
@@ -209,6 +248,9 @@ func (s *Scheduler) claimPreviewCandidates(ctx context.Context, request orchestr
 			return claim.Result{Degraded: degraded}, ctx.Err()
 		}
 		if !combinedPreview && providerEnabled && len(page.Items) == 0 && page.Next == 0 {
+			if storageOutage != nil {
+				return claim.Result{Degraded: degraded}, storageOutage
+			}
 			if claimAttempted {
 				var err error
 				claimRequest.SessionID, err = s.sessionID()
@@ -228,6 +270,9 @@ func (s *Scheduler) claimPreviewCandidates(ctx context.Context, request orchestr
 			return claim.Result{Degraded: degraded}, err
 		}
 		if page.Next == 0 || request.CandidateLimit > 0 && evaluated >= request.CandidateLimit {
+			if storageOutage != nil {
+				return claim.Result{Degraded: degraded}, storageOutage
+			}
 			if admissionDeferred {
 				return claim.Result{Degraded: degraded}, nil
 			}
