@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -632,6 +633,7 @@ func TestPrepareReworkRequireCurrentBase(t *testing.T) {
 		dirtyConflict                            bool
 		untrackedTargetCollision                 bool
 		untrackedTargetSymlink                   bool
+		untrackedTargetPathspec                  bool
 		untrackedNestedOuterSymlink              bool
 		dirtyConflictedSymlink                   bool
 		dirtyTrackedDirReplacedBySymlink         bool
@@ -713,6 +715,16 @@ func TestPrepareReworkRequireCurrentBase(t *testing.T) {
 			itemCommit:               true,
 			untrackedTargetCollision: true,
 			untrackedTargetSymlink:   true,
+			conflict:                 true,
+			wantStatus:               MergePrepareStatusConflict,
+		},
+		{
+			name:                     "stale base with untracked pathspec-like filename colliding with target preserves both files",
+			requireCurrentBase:       true,
+			advanceBase:              true,
+			itemCommit:               true,
+			untrackedTargetCollision: true,
+			untrackedTargetPathspec:  true,
 			conflict:                 true,
 			wantStatus:               MergePrepareStatusConflict,
 		},
@@ -1070,12 +1082,19 @@ func TestPrepareReworkRequireCurrentBase(t *testing.T) {
 				runGit(t, f.info.Path, "add", "README.md")
 				writeCheckpointFile(t, f.info.Path, "README.md", "same-file unstaged edit\n")
 			}
+			pathspecCollisionName := ":(literal)draft"
+			if runtime.GOOS == "windows" {
+				pathspecCollisionName = "[d]raft"
+			}
 			if tc.untrackedTargetCollision {
 				if tc.untrackedNestedOuterSymlink {
 					if err := os.MkdirAll(filepath.Join(f.info.Path, "outer", "inner"), 0o700); err != nil {
 						t.Fatal(err)
 					}
 					writeCheckpointFile(t, f.info.Path, filepath.Join("outer", "inner", "local.txt"), "local nested untracked bytes\n")
+				} else if tc.untrackedTargetPathspec {
+					writeCheckpointFile(t, f.info.Path, pathspecCollisionName, "local pathspec untracked bytes\n")
+					writeCheckpointFile(t, f.info.Path, "draft", "local draft untracked bytes\n")
 				} else {
 					writeCheckpointFile(t, f.info.Path, "target-tracked.txt", "local untracked bytes\n")
 				}
@@ -1118,6 +1137,10 @@ func TestPrepareReworkRequireCurrentBase(t *testing.T) {
 						}
 						runGit(t, f.source, "add", "symlink-dest.txt", "target-tracked.txt")
 						runGit(t, f.source, "commit", "-m", "upstream tracks symlink at local untracked path")
+					} else if tc.untrackedTargetPathspec {
+						writeCheckpointFile(t, f.source, pathspecCollisionName, "upstream pathspec tracked bytes\n")
+						runGit(t, f.source, "--literal-pathspecs", "add", "--", pathspecCollisionName)
+						runGit(t, f.source, "commit", "-m", "upstream tracks pathspec-like filename")
 					} else {
 						writeCheckpointFile(t, f.source, "target-tracked.txt", "upstream tracked bytes\n")
 						runGit(t, f.source, "add", "target-tracked.txt")
@@ -1331,6 +1354,8 @@ func TestPrepareReworkRequireCurrentBase(t *testing.T) {
 					wantConflictPath = "target-tracked.txt"
 					if tc.untrackedNestedOuterSymlink {
 						wantConflictPath = "outer"
+					} else if tc.untrackedTargetPathspec {
+						wantConflictPath = pathspecCollisionName
 					}
 				}
 				if len(result.ConflictPaths) == 0 || result.ConflictPaths[0] != wantConflictPath {
@@ -1497,6 +1522,16 @@ func TestPrepareReworkRequireCurrentBase(t *testing.T) {
 						}
 						if got := readFile(t, filepath.Join(f.info.Path, "target-tracked.txt")); got != "local untracked bytes\n" {
 							t.Fatalf("untracked target collision overwrote local bytes: %q", got)
+						}
+					} else if tc.untrackedTargetPathspec {
+						if got := runGit(t, f.info.Path, "show", "HEAD:"+pathspecCollisionName); got != "upstream pathspec tracked bytes\n" {
+							t.Fatalf("untracked target pathspec collision HEAD:%s = %q, want upstream pathspec tracked bytes", pathspecCollisionName, got)
+						}
+						if got := readFile(t, filepath.Join(f.info.Path, pathspecCollisionName)); got != "local pathspec untracked bytes\n" {
+							t.Fatalf("untracked target pathspec collision lost %s bytes: %q", pathspecCollisionName, got)
+						}
+						if got := readFile(t, filepath.Join(f.info.Path, "draft")); got != "local draft untracked bytes\n" {
+							t.Fatalf("untracked target pathspec collision lost draft bytes: %q", got)
 						}
 					} else {
 						if got := runGit(t, f.info.Path, "show", "HEAD:target-tracked.txt"); got != "upstream tracked bytes\n" {

@@ -300,7 +300,7 @@ func captureUnmergedWithBase(ctx context.Context, path, origHead, baseHead strin
 	parent := baseHead
 	indexTree := snap.baseTree
 	if len(stagedPaths) != 0 {
-		lsArgs := append([]string{"ls-files", "--stage", "-z", "--"}, stagedPaths...)
+		lsArgs := append([]string{"--literal-pathspecs", "ls-files", "--stage", "-z", "--"}, stagedPaths...)
 		stageOut, err := gitexec.WithEnv(ctx, path, []string{"GIT_OPTIONAL_LOCKS=0"}, lsArgs...)
 		if err != nil {
 			return Snapshot{}, err
@@ -363,13 +363,13 @@ func captureUnmergedWithBase(ctx context.Context, path, origHead, baseHead strin
 	}
 	if len(unstagedPaths) != 0 || len(unmergedExisting) != 0 || len(unmergedDeleted) != 0 {
 		if len(unstagedPaths) != 0 {
-			addArgs := append([]string{"add", "-u", "--"}, unstagedPaths...)
+			addArgs := append([]string{"--literal-pathspecs", "add", "-u", "--"}, unstagedPaths...)
 			if _, err := gitexec.WithEnv(ctx, path, env, addArgs...); err != nil {
 				return Snapshot{}, err
 			}
 		}
 		if len(unmergedExisting) != 0 {
-			addArgs := append([]string{"add", "--force", "--"}, unmergedExisting...)
+			addArgs := append([]string{"--literal-pathspecs", "add", "--force", "--"}, unmergedExisting...)
 			if _, err := gitexec.WithEnv(ctx, path, env, addArgs...); err != nil {
 				return Snapshot{}, err
 			}
@@ -633,7 +633,7 @@ func captureDeletedShadowCommit(ctx context.Context, path string) (shadowsTree, 
 		return "", "", err
 	}
 	env := []string{"GIT_INDEX_FILE=" + tmpIndexPath}
-	addArgs := append([]string{"add", "--force", "--"}, shadowPaths...)
+	addArgs := append([]string{"--literal-pathspecs", "add", "--force", "--"}, shadowPaths...)
 	if _, err := gitexec.WithEnv(ctx, path, env, addArgs...); err != nil {
 		return "", "", err
 	}
@@ -718,7 +718,7 @@ func captureUntrackedCommit(ctx context.Context, path string, paths []string) (u
 		return "", "", err
 	}
 	env := []string{"GIT_INDEX_FILE=" + tmpIndexPath}
-	addArgs := append([]string{"add", "--force", "--"}, existing...)
+	addArgs := append([]string{"--literal-pathspecs", "add", "--force", "--"}, existing...)
 	if _, err := gitexec.WithEnv(ctx, path, env, addArgs...); err != nil {
 		return "", "", err
 	}
@@ -796,8 +796,8 @@ func listTreeEntriesForPaths(ctx context.Context, path, tree string, paths []str
 	if tree == "" || len(paths) == 0 {
 		return map[string]treeEntry{}, nil
 	}
-	args := make([]string, 0, 4+len(paths))
-	args = append(args, "ls-tree", "-r", "-z", tree, "--")
+	args := make([]string, 0, 6+len(paths))
+	args = append(args, "--literal-pathspecs", "ls-tree", "-r", "-z", tree, "--")
 	args = append(args, paths...)
 	out, err := gitexec.Run(ctx, path, args...)
 	if err != nil {
@@ -1639,7 +1639,7 @@ func applyTreeDiffOntoWorktree(ctx context.Context, path, fromTree, toTree strin
 			if conflicted {
 				conflicts = append(conflicts, relPath)
 			} else if stageInIndex {
-				if _, err := gitexec.Run(ctx, path, "add", "--force", "--", relPath); err != nil {
+				if _, err := gitexec.Run(ctx, path, "--literal-pathspecs", "add", "--force", "--", relPath); err != nil {
 					return nil, err
 				}
 			}
@@ -1678,7 +1678,7 @@ func applyTreeDiffOntoWorktree(ctx context.Context, path, fromTree, toTree strin
 					return nil, err
 				}
 				if stageInIndex {
-					if _, err := gitexec.Run(ctx, path, "add", "--force", "--", relPath); err != nil {
+					if _, err := gitexec.Run(ctx, path, "--literal-pathspecs", "add", "--force", "--", relPath); err != nil {
 						return nil, err
 					}
 				}
@@ -1707,7 +1707,7 @@ func applyTreeDiffOntoWorktree(ctx context.Context, path, fromTree, toTree strin
 					return nil, err
 				}
 				if stageInIndex {
-					if _, err := gitexec.Run(ctx, path, "add", "--force", "--", relPath); err != nil {
+					if _, err := gitexec.Run(ctx, path, "--literal-pathspecs", "add", "--force", "--", relPath); err != nil {
 						return nil, err
 					}
 				}
@@ -1718,7 +1718,7 @@ func applyTreeDiffOntoWorktree(ctx context.Context, path, fromTree, toTree strin
 			}
 			if bytes.Equal(ours, theirs) {
 				if stageInIndex {
-					if _, err := gitexec.Run(ctx, path, "add", "--force", "--", relPath); err != nil {
+					if _, err := gitexec.Run(ctx, path, "--literal-pathspecs", "add", "--force", "--", relPath); err != nil {
 						return nil, err
 					}
 				}
@@ -1743,7 +1743,7 @@ func applyTreeDiffOntoWorktree(ctx context.Context, path, fromTree, toTree strin
 				}
 				conflicts = append(conflicts, relPath)
 			} else if stageInIndex {
-				if _, err := gitexec.Run(ctx, path, "add", "--force", "--", relPath); err != nil {
+				if _, err := gitexec.Run(ctx, path, "--literal-pathspecs", "add", "--force", "--", relPath); err != nil {
 					return nil, err
 				}
 			}
@@ -1757,7 +1757,7 @@ func applyTreeDiffOntoWorktree(ctx context.Context, path, fromTree, toTree strin
 					return nil, err
 				}
 				if stageInIndex {
-					if _, err := gitexec.Run(ctx, path, "add", "--force", "--", relPath); err != nil {
+					if _, err := gitexec.Run(ctx, path, "--literal-pathspecs", "add", "--force", "--", relPath); err != nil {
 						return nil, err
 					}
 				}
@@ -1790,7 +1790,7 @@ func applyTreeDiffOntoWorktree(ctx context.Context, path, fromTree, toTree strin
 					return nil, err
 				}
 				if stageInIndex {
-					if _, err := gitexec.Run(ctx, path, "add", "--force", "--", relPath); err != nil {
+					if _, err := gitexec.Run(ctx, path, "--literal-pathspecs", "add", "--force", "--", relPath); err != nil {
 						return nil, err
 					}
 				}
@@ -1801,7 +1801,7 @@ func applyTreeDiffOntoWorktree(ctx context.Context, path, fromTree, toTree strin
 			}
 			if bytes.Equal(ours, theirs) && oldMode == newMode {
 				if stageInIndex {
-					if _, err := gitexec.Run(ctx, path, "add", "--force", "--", relPath); err != nil {
+					if _, err := gitexec.Run(ctx, path, "--literal-pathspecs", "add", "--force", "--", relPath); err != nil {
 						return nil, err
 					}
 				}
@@ -1813,7 +1813,7 @@ func applyTreeDiffOntoWorktree(ctx context.Context, path, fromTree, toTree strin
 					return nil, err
 				}
 				if stageInIndex {
-					if _, err := gitexec.Run(ctx, path, "add", "--force", "--", relPath); err != nil {
+					if _, err := gitexec.Run(ctx, path, "--literal-pathspecs", "add", "--force", "--", relPath); err != nil {
 						return nil, err
 					}
 				}
@@ -1839,7 +1839,7 @@ func applyTreeDiffOntoWorktree(ctx context.Context, path, fromTree, toTree strin
 				}
 				conflicts = append(conflicts, relPath)
 			} else if stageInIndex {
-				if _, err := gitexec.Run(ctx, path, "add", "--force", "--", relPath); err != nil {
+				if _, err := gitexec.Run(ctx, path, "--literal-pathspecs", "add", "--force", "--", relPath); err != nil {
 					return nil, err
 				}
 			}
@@ -1860,7 +1860,7 @@ func conflictPaths(ctx context.Context, path string) ([]string, error) {
 }
 
 func readIndexStageEntries(ctx context.Context, path, relPath string) (map[int]indexStageEntry, error) {
-	out, err := gitexec.WithEnv(ctx, path, []string{"GIT_OPTIONAL_LOCKS=0"}, "ls-files", "--stage", "-z", "--", relPath)
+	out, err := gitexec.WithEnv(ctx, path, []string{"GIT_OPTIONAL_LOCKS=0"}, "--literal-pathspecs", "ls-files", "--stage", "-z", "--", relPath)
 	if err != nil {
 		return nil, err
 	}

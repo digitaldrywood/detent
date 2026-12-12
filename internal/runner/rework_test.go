@@ -1489,6 +1489,7 @@ func TestCurrentBaseReworkCheckpointAndPhaseRecovery(t *testing.T) {
 			dirtyTrackedDirReplacedBySymlink         bool
 			untrackedTargetCollision                 bool
 			untrackedTargetSymlink                   bool
+			untrackedTargetPathspec                  bool
 			advanceAfterPausedRebase                 bool
 			advanceAfterPausedUnstaged               bool
 			advanceAfterPausedUnstagedMatchHead      bool
@@ -1589,6 +1590,16 @@ func TestCurrentBaseReworkCheckpointAndPhaseRecovery(t *testing.T) {
 				currentBaseWork:          true,
 				untrackedTargetCollision: true,
 				untrackedTargetSymlink:   true,
+				wantAgentCalls:           1,
+				wantNextPhase:            "implement",
+				wantOnNewBase:            true,
+			},
+			{
+				name:                     "current-base rework with retained untracked pathspec-like filename colliding with target preserves both files",
+				retainedLease:            true,
+				currentBaseWork:          true,
+				untrackedTargetCollision: true,
+				untrackedTargetPathspec:  true,
 				wantAgentCalls:           1,
 				wantNextPhase:            "implement",
 				wantOnNewBase:            true,
@@ -1935,8 +1946,17 @@ func TestCurrentBaseReworkCheckpointAndPhaseRecovery(t *testing.T) {
 					}
 					writeLocalProgressFile(t, seedInfo.Path, filepath.Join("README.md", "new-work.txt"), "uncommitted directory file bytes\n")
 				}
+				pathspecCollisionName := ":(literal)draft"
+				if runtime.GOOS == "windows" {
+					pathspecCollisionName = "[d]raft"
+				}
 				if tc.untrackedTargetCollision {
-					writeLocalProgressFile(t, seedInfo.Path, "target-tracked.txt", "local untracked bytes\n")
+					if tc.untrackedTargetPathspec {
+						writeLocalProgressFile(t, seedInfo.Path, pathspecCollisionName, "local pathspec untracked bytes\n")
+						writeLocalProgressFile(t, seedInfo.Path, "draft", "local draft untracked bytes\n")
+					} else {
+						writeLocalProgressFile(t, seedInfo.Path, "target-tracked.txt", "local untracked bytes\n")
+					}
 				}
 				if tc.dirtyConflictedSymlink {
 					if err := os.Remove(filepath.Join(seedInfo.Path, "phase-work.txt")); err != nil {
@@ -1966,6 +1986,10 @@ func TestCurrentBaseReworkCheckpointAndPhaseRecovery(t *testing.T) {
 						}
 						runRunnerGit(t, source, "add", "symlink-dest.txt", "target-tracked.txt")
 						runRunnerGit(t, source, "commit", "-m", "upstream tracks symlink at local untracked path")
+					} else if tc.untrackedTargetPathspec {
+						writeLocalProgressFile(t, source, pathspecCollisionName, "upstream pathspec tracked bytes\n")
+						runRunnerGit(t, source, "--literal-pathspecs", "add", "--", pathspecCollisionName)
+						runRunnerGit(t, source, "commit", "-m", "upstream tracks pathspec-like filename")
 					} else {
 						writeLocalProgressFile(t, source, "target-tracked.txt", "upstream tracked bytes\n")
 						runRunnerGit(t, source, "add", "target-tracked.txt")
@@ -2438,16 +2462,39 @@ func TestCurrentBaseReworkCheckpointAndPhaseRecovery(t *testing.T) {
 							if got := gitfixture.ReadFile(t, filepath.Join(baseAgent.request.Workspace, "symlink-dest.txt")); got != "symlink target original\n" {
 								t.Fatalf("untracked target symlink collision overwrote symlink destination: %q", got)
 							}
-						} else if got := runRunnerGit(t, baseAgent.request.Workspace, "show", "HEAD:target-tracked.txt"); got != "upstream tracked bytes\n" {
-							t.Fatalf("untracked target collision HEAD:target-tracked.txt = %q, want upstream tracked bytes", got)
+							if got := gitfixture.ReadFile(t, filepath.Join(baseAgent.request.Workspace, "target-tracked.txt")); got != "local untracked bytes\n" {
+								t.Fatalf("untracked target collision lost local untracked bytes: %q", got)
+							}
+							if !strings.Contains(baseAgent.request.Prompt, "target-tracked.txt") || !strings.Contains(baseAgent.request.Prompt, "Target base SHA: "+newBase) {
+								t.Fatalf("untracked target collision prompt missing conflict details: %q", baseAgent.request.Prompt)
+							}
+							runRunnerGit(t, baseAgent.request.Workspace, "add", "target-tracked.txt")
+						} else if tc.untrackedTargetPathspec {
+							if got := runRunnerGit(t, baseAgent.request.Workspace, "show", "HEAD:"+pathspecCollisionName); got != "upstream pathspec tracked bytes\n" {
+								t.Fatalf("untracked target pathspec collision HEAD:%s = %q, want upstream pathspec tracked bytes", pathspecCollisionName, got)
+							}
+							if got := gitfixture.ReadFile(t, filepath.Join(baseAgent.request.Workspace, pathspecCollisionName)); got != "local pathspec untracked bytes\n" {
+								t.Fatalf("untracked target pathspec collision lost %s bytes: %q", pathspecCollisionName, got)
+							}
+							if got := gitfixture.ReadFile(t, filepath.Join(baseAgent.request.Workspace, "draft")); got != "local draft untracked bytes\n" {
+								t.Fatalf("untracked target pathspec collision lost draft bytes: %q", got)
+							}
+							if !strings.Contains(baseAgent.request.Prompt, pathspecCollisionName) || !strings.Contains(baseAgent.request.Prompt, "Target base SHA: "+newBase) {
+								t.Fatalf("untracked target pathspec collision prompt missing conflict details: %q", baseAgent.request.Prompt)
+							}
+							runRunnerGit(t, baseAgent.request.Workspace, "--literal-pathspecs", "add", "--", pathspecCollisionName, "draft")
+						} else {
+							if got := runRunnerGit(t, baseAgent.request.Workspace, "show", "HEAD:target-tracked.txt"); got != "upstream tracked bytes\n" {
+								t.Fatalf("untracked target collision HEAD:target-tracked.txt = %q, want upstream tracked bytes", got)
+							}
+							if got := gitfixture.ReadFile(t, filepath.Join(baseAgent.request.Workspace, "target-tracked.txt")); got != "local untracked bytes\n" {
+								t.Fatalf("untracked target collision lost local untracked bytes: %q", got)
+							}
+							if !strings.Contains(baseAgent.request.Prompt, "target-tracked.txt") || !strings.Contains(baseAgent.request.Prompt, "Target base SHA: "+newBase) {
+								t.Fatalf("untracked target collision prompt missing conflict details: %q", baseAgent.request.Prompt)
+							}
+							runRunnerGit(t, baseAgent.request.Workspace, "add", "target-tracked.txt")
 						}
-						if got := gitfixture.ReadFile(t, filepath.Join(baseAgent.request.Workspace, "target-tracked.txt")); got != "local untracked bytes\n" {
-							t.Fatalf("untracked target collision lost local untracked bytes: %q", got)
-						}
-						if !strings.Contains(baseAgent.request.Prompt, "target-tracked.txt") || !strings.Contains(baseAgent.request.Prompt, "Target base SHA: "+newBase) {
-							t.Fatalf("untracked target collision prompt missing conflict details: %q", baseAgent.request.Prompt)
-						}
-						runRunnerGit(t, baseAgent.request.Workspace, "add", "target-tracked.txt")
 					}
 				}
 				agent := &completingReworkAgent{resolvingReworkAgent: baseAgent, complete: complete}
