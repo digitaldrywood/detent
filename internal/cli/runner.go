@@ -547,7 +547,7 @@ func buildRunnerDependenciesWithIdentity(
 			return buildWorkspaceBackendWithCurrentContext(ctx, cfg, projectWorkdir, logger, current, commitIdentity)
 		},
 		AgentBackendFactory: runnerpkg.AgentBackendFactoryFunc(func(backend workflowconfig.AgentBackend) (runnerpkg.AgentBackend, error) {
-			return buildAgentBackendWithIsolation(backend, isolationPolicies...)
+			return buildAgentBackendWithIsolationContext(ctx, backend, isolationPolicies...)
 		}),
 		Store:              sessionStore,
 		Pricing:            pricing,
@@ -682,10 +682,6 @@ func buildAgentBackend(backend workflowconfig.AgentBackend) (runnerpkg.AgentBack
 
 func buildAgentBackendContext(ctx context.Context, backend workflowconfig.AgentBackend) (runnerpkg.AgentBackend, error) {
 	return buildAgentBackendWithIsolationContext(ctx, backend)
-}
-
-func buildAgentBackendWithIsolation(backend workflowconfig.AgentBackend, policies ...func() (isolation.Policy, error)) (runnerpkg.AgentBackend, error) {
-	return buildAgentBackendWithIsolationContext(context.Background(), backend, policies...)
 }
 
 func buildAgentBackendWithIsolationContext(ctx context.Context, backend workflowconfig.AgentBackend, policies ...func() (isolation.Policy, error)) (runnerpkg.AgentBackend, error) {
@@ -852,10 +848,6 @@ func buildClaudeAgentBackend(backend workflowconfig.AgentBackend, policies ...fu
 		return nil, fmt.Errorf("create claude backend: %w", err)
 	}
 	return agentBackend, nil
-}
-
-func buildCodexAgentBackend(command string, cfg workflowconfig.CodexOptions, policies ...func() (isolation.Policy, error)) (runnerpkg.AgentBackend, error) {
-	return buildCodexAgentBackendContext(context.Background(), command, cfg, policies...)
 }
 
 func buildCodexAgentBackendContext(ctx context.Context, command string, cfg workflowconfig.CodexOptions, policies ...func() (isolation.Policy, error)) (runnerpkg.AgentBackend, error) {
