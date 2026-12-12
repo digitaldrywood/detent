@@ -1785,6 +1785,90 @@ func TestEnrolledRunnerServiceLogRetention(t *testing.T) {
 				t.Fatal(err)
 			}
 
+			stdoutTruncInterrupt := openServiceLogFixture(t, outPath)
+			stderrTruncInterrupt := openServiceLogFixture(t, errPath)
+			if _, err := stderrTruncInterrupt.WriteString(strings.Repeat("t", 32) + "TRUNC-PUBLIS-016"); err != nil {
+				t.Fatal(err)
+			}
+			errPublishTruncateInterrupt := errors.New("interrupted immediately after active-file truncation")
+			var publishTruncateSnapName string
+			interruptedTruncateLog := serviceLog{
+				path:   errPath,
+				stream: stderrTruncInterrupt,
+				onPublishAfterMove: func(name string) error {
+					if name == filepath.Base(rotatedLogPath(errPath, 1)) {
+						_, err := stderrTruncInterrupt.WriteString("POST-MOVE-10")
+						return err
+					}
+					return nil
+				},
+				onPublishAfterTruncate: func(snapshotName string) error {
+					publishTruncateSnapName = snapshotName
+					return errPublishTruncateInterrupt
+				},
+			}
+			if err := interruptedTruncateLog.retain(logRotation{MaxSizeBytes: int64(loweredMaxSize), MaxBackups: maxBackups}); !errors.Is(err, errPublishTruncateInterrupt) {
+				t.Fatalf("interrupted post-truncate publish retain error = %v, want %v", err, errPublishTruncateInterrupt)
+			}
+			if err := interruptedTruncateLog.close(); err != nil {
+				t.Fatalf("close interruptedTruncateLog: %v", err)
+			}
+			if publishTruncateSnapName == "" {
+				t.Fatal("expected staged carryover snapshot before post-truncate interruption")
+			}
+			assertServiceLogText(t, errPath, "")
+			assertServiceLogText(t, rotatedLogPath(errPath, 1), "TRUNC-PUBLIS-016")
+			assertServiceLogText(t, rotatedLogPath(errPath, 2), "CARRY-PUBLIS-016")
+			publishCompactMarkerPath := filepath.Join(filepath.Dir(errPath), serviceLogCompactMarkerName(filepath.Base(errPath)))
+			if _, err := os.Lstat(publishCompactMarkerPath); err != nil {
+				t.Fatalf("compact marker missing after post-truncate interruption: %v", err)
+			}
+			publishTruncateSnapPath := filepath.Join(filepath.Dir(errPath), publishTruncateSnapName)
+			if _, err := os.Lstat(publishTruncateSnapPath); err != nil {
+				t.Fatalf("carryover snapshot missing after post-truncate interruption: %v", err)
+			}
+			if err := errors.Join(stdoutTruncInterrupt.Close(), stderrTruncInterrupt.Close()); err != nil {
+				t.Fatal(err)
+			}
+
+			stdoutTruncRecover := openServiceLogFixture(t, outPath)
+			defer stdoutTruncRecover.Close()
+			stderrTruncRecover := openServiceLogFixture(t, errPath)
+			defer stderrTruncRecover.Close()
+			ctxTruncRecover, cancelTruncRecover := context.WithCancel(t.Context())
+			_, doneTruncRecover := startEnrolled(ctxTruncRecover, stdoutTruncRecover, stderrTruncRecover)
+			t.Cleanup(func() {
+				cancelTruncRecover()
+				<-doneTruncRecover
+			})
+			assertServiceLogText(t, errPath, "POST-MOVE-10")
+			assertServiceLogText(t, rotatedLogPath(errPath, 1), "TRUNC-PUBLIS-016")
+			assertServiceLogText(t, rotatedLogPath(errPath, 2), "CARRY-PUBLIS-016")
+			reconciledTruncMarkerRaw, err := os.ReadFile(slot1MarkerPath)
+			if err != nil {
+				t.Fatalf("read reconciled post-truncate slot-1 marker: %v", err)
+			}
+			if fields := strings.Fields(string(reconciledTruncMarkerRaw)); len(fields) != 6 || fields[0] != "owned" || fields[2] != "1" {
+				t.Fatalf("reconciled post-truncate slot-1 marker = %q, want 6-field owned marker for slot 1", string(reconciledTruncMarkerRaw))
+			}
+			if _, err := os.Lstat(publishCompactMarkerPath); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("compact marker lstat after post-truncate recovery = %v, want os.ErrNotExist", err)
+			}
+			if _, err := os.Lstat(publishTruncateSnapPath); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("carryover snapshot lstat after post-truncate recovery = %v, want os.ErrNotExist", err)
+			}
+			if _, err := stderrTruncRecover.WriteString("+ok"); err != nil {
+				t.Fatal(err)
+			}
+			assertServiceLogText(t, errPath, "POST-MOVE-10+ok")
+			cancelTruncRecover()
+			if err := <-doneTruncRecover; !errors.Is(err, context.Canceled) {
+				t.Fatalf("post-truncate carryover recovery run exit = %v, want context.Canceled", err)
+			}
+			if err := errors.Join(stdoutTruncRecover.Close(), stderrTruncRecover.Close()); err != nil {
+				t.Fatal(err)
+			}
+
 			// Published .1 replaced before finishPendingTruncateInRoot clears the active stream
 			// must leave the foreign .1 and active tail intact and keep the original descriptor appendable.
 			stdoutReplacePublish := openServiceLogFixture(t, outPath)
