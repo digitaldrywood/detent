@@ -15,18 +15,23 @@ func TestDoctorModelSelectionProvenance(t *testing.T) {
 	for _, enabled := range []bool{true, false} {
 		t.Run(map[bool]string{true: "enabled", false: "disabled"}[enabled], func(t *testing.T) {
 			cfg := workflowconfig.Default()
-			cfg.Agents.ModelSelection.ComplexModel = new("project-complex")
+			cfg.Agents.ModelSelection.Stages = map[string]workflowconfig.ModelSelectionStage{
+				"plan": {Model: new("project-complex"), Effort: new("low")},
+			}
 			cfg.Agents.ModelSelection.Enabled = &enabled
 			host := workflowconfig.Agents{
-				Backends:       []workflowconfig.AgentBackend{{ID: "design", Kind: workflowconfig.AgentBackendClaudeCode, Command: "SECRET_ENV=value /private/secret-wrapper"}},
-				Routes:         []workflowconfig.AgentRoute{{Name: "design", Backend: "design", Model: "sonnet"}},
-				ModelSelection: workflowconfig.ModelSelection{Preset: new("sol_first"), NormalModel: new("host-normal")},
+				Backends: []workflowconfig.AgentBackend{{ID: "design", Kind: workflowconfig.AgentBackendClaudeCode, Command: "SECRET_ENV=value /private/secret-wrapper"}},
+				Routes:   []workflowconfig.AgentRoute{{Name: "design", Backend: "design", Model: "sonnet"}},
+				ModelSelection: workflowconfig.ModelSelection{
+					Enabled: new(true),
+					Stages:  map[string]workflowconfig.ModelSelectionStage{"code": {Model: new("host-normal"), Effort: new("high")}},
+				},
 			}
 			got := checkDoctorModelSelection("alpha", cfg.WithAgentDefaults(host, workflowconfig.AgentBudgetDefaults{}))
 			if got.Status != doctorOK {
 				t.Fatalf("check = %+v", got)
 			}
-			for _, want := range []string{"normal_model=instance", "complex_model=project", "levels.normal.effort=preset", "backend design (claude_code): instance", "route design: instance", "subscription charges"} {
+			for _, want := range []string{"stages.code.model=instance", "stages.plan.model=project", "stages.code.effort=instance", "backend design (claude_code): instance", "route design: instance", "subscription charges"} {
 				if !strings.Contains(got.Detail, want) {
 					t.Errorf("detail missing %q", want)
 				}
@@ -201,24 +206,17 @@ func TestDoctorModelSelectionSessionLimits(t *testing.T) {
 		t.Run(map[bool]string{true: "enabled", false: "disabled"}[enabled], func(t *testing.T) {
 			cfg := workflowconfig.Default()
 			cfg.Agent.MaxSessionDurationMS, cfg.Agent.MaxSessionTokens = 100, 200
-			cfg.Agents.ModelSelection = workflowconfig.ModelSelection{Preset: new("sol_first"), Enabled: &enabled, Levels: map[string]workflowconfig.ModelSelectionDefaults{
-				"complex":      {MaxSessionDurationMS: new(500), MaxSessionTokens: new(int64(600))},
-				"very_complex": {MaxSessionDurationMS: new(0)},
-			}}
-			got := checkDoctorModelSelection("alpha", cfg)
-			wants := []string{"level normal effective limits: max_session_duration_ms=100, max_session_tokens=200", "flat limits (selection disabled or backend ineligible): max_session_duration_ms=100, max_session_tokens=200"}
-			if enabled {
-				wants = append(wants, "level complex effective limits: max_session_duration_ms=500, max_session_tokens=600", "level very_complex effective limits: max_session_duration_ms=0, max_session_tokens=200")
-			} else {
-				wants = append(wants, "level complex effective limits: max_session_duration_ms=100, max_session_tokens=200")
+			cfg.Agents.ModelSelection = workflowconfig.ModelSelection{
+				Enabled: &enabled,
+				Stages:  map[string]workflowconfig.ModelSelectionStage{"code": {Model: new("gpt-6.1-sol"), Effort: new("high")}},
 			}
+			got := checkDoctorModelSelection("alpha", cfg)
 			if got.Status != doctorOK {
 				t.Fatalf("doctor = %+v", got)
 			}
-			for _, want := range wants {
-				if !strings.Contains(got.Detail, want) {
-					t.Errorf("missing %q in %s", want, got.Detail)
-				}
+			want := "session limits: max_session_duration_ms=100, max_session_tokens=200"
+			if !strings.Contains(got.Detail, want) {
+				t.Errorf("missing %q in %s", want, got.Detail)
 			}
 		})
 	}
