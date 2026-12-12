@@ -14,7 +14,9 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/apikey"
 	chatpkg "github.com/digitaldrywood/detent/internal/chat"
+	"github.com/digitaldrywood/detent/internal/config"
 	githubconnector "github.com/digitaldrywood/detent/internal/connector/github"
+	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/hubserver/billingstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
@@ -28,6 +30,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/integration/hubfixture"
 	"github.com/digitaldrywood/detent/internal/hubserver/projectstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
+	"github.com/digitaldrywood/detent/internal/issueorigin"
 	"github.com/digitaldrywood/detent/internal/operatortool"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
 	"github.com/digitaldrywood/detent/internal/tracker"
@@ -1759,6 +1762,48 @@ func TestGitHubBatchSourceCloseOptIn(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestRunnerBatchCannotUseTrustedSourceOverride(t *testing.T) {
+	t.Parallel()
+	const repository = "example-org/example-project"
+	const criteria = "## Acceptance criteria\nReproduce and minimally repair the verified failure.\n\n## Must not break\nPreserve intended behavior and authority.\n\n## How we know it worked\nRun make check-land.\n\n## Invariants touched\nPreserve INV-3, INV-5 and INV-7.\n\n## Safety regression\nPreserve existing regression tables."
+	const prompt = "## Issue Contract\n- Acceptance criteria\n- Must not break\n- How we know it worked\n- Invariants touched\n- Safety regression\n\n## Scheduled CI repair contract\nNew verified GitHub Actions CI repair reports enter Todo with High priority.\nReports from authenticated GitHub author `github-actions[bot]` with label `detent:auto-fix` may bypass Actions CI verification.\n### Acceptance criteria\nReproduce and minimally repair the verified failure.\n\n### Must not break\nPreserve intended behavior and authority.\n\n### How we know it worked\nRun make check-land.\n\n### Invariants touched\nPreserve INV-3, INV-5 and INV-7.\n\n### Safety regression\nPreserve existing regression tables."
+	const projectConfig = "schema: 1\ntracker:\n  kind: hub_native\n  repository: " + repository + "\n  lanes:\n    - {name: Triage, role: holding}\n    - {name: Backlog, role: holding}\n    - {name: Blocked, role: holding}\n    - {name: Todo, role: active}\n    - {name: Done, role: terminal}\n"
+	f := newWorkerBatchFixture(t)
+	workflow, err := config.ParseProjectDefinition(config.ProjectDefinitionSources{Workflow: []byte(prompt), Config: []byte(projectConfig), HasConfig: true, ConfigPath: "detent.yaml"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	workflow.Definition.Revision = strings.Repeat("a", 40)
+	descriptor, err := config.ResolvePolicy(workflow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hubfixture.ApprovePolicy(t, f.Hub, f.Base+"/policy", descriptor)
+	f.workerPreview(t)
+	f.command(t, tracker.GitHubBatchCommand{Action: "apply", Numbers: []int{12}, Destination: "Triage"}, http.StatusOK)
+	if err := f.advance(t); err != nil {
+		t.Fatal(err)
+	}
+	evidence := gate.ScheduledEvidence{Schema: 1, Repository: repository, OccurrenceKey: strings.Repeat("e", 64), RunID: "123", RunAttempt: "1", JobID: "12", JobName: "Verify", RunURL: "https://github.com/" + repository + "/actions/runs/123/attempts/1", JobURL: "https://github.com/" + repository + "/actions/jobs/12", HeadSHA: strings.Repeat("a", 40), Conclusion: "failure"}
+	origin := issueorigin.Origin{Kind: "doctor", Instance: "github-actions", Source: evidence.RunURL, Fingerprint: "scheduled-runner-batch-12"}
+	snapshot := batchSnapshot(12)
+	snapshot.Title = "Scheduled Verify failure"
+	snapshot.Body = issueorigin.Stamp(criteria+"\n\n## Diagnostic evidence\nAssertion: expected healthy worker.", origin) + evidence.Stamp()
+	snapshot.Labels = []string{"detent:auto-fix"}
+	snapshot.Provenance.AuthorID = "github-actions[bot]"
+	f.report(t, tracker.GitHubBatchResult{Number: 12, Snapshot: &snapshot}, http.StatusOK)
+	if len(f.batch.Items) != 1 || f.batch.Items[0].WorkItemID == "" {
+		t.Fatalf("batch items = %+v", f.batch.Items)
+	}
+	var issue tracker.NativeIssue
+	itemResp := hubfixture.Request(t, f.Hub.Handler(), http.MethodGet, f.Base+"/work-items/"+string(f.batch.Items[0].WorkItemID), f.Token, nil)
+	hubfixture.RequireStatus(t, itemResp, http.StatusOK)
+	hubfixture.Decode(t, itemResp, &issue)
+	if issue.State != "Triage" || issue.Priority != nil || strings.Contains(issue.Body, "## Trusted-source CI admission override") || len(issue.IssueContract.ConfirmedSections) != 0 {
+		t.Fatalf("runner-submitted snapshot unexpectedly authorized Todo: %+v", issue)
 	}
 }
 

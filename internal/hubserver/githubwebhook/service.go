@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/labstack/echo/v4"
@@ -56,10 +57,18 @@ type webhookErrorResponse struct {
 }
 
 func SnapshotFromSource(source githubcontract.IssueSource, now time.Time) tracker.GitHubIssueSnapshot {
-	author := source.AuthorID
-	if author == "" {
-		author = "unavailable"
+	author := strings.TrimSpace(source.AuthorID)
+	displayAuthor := author
+	if displayAuthor == "" {
+		displayAuthor = "unavailable"
 	}
-	return tracker.GitHubIssueSnapshot{URL: source.URL, Title: source.Title, Body: source.Body, Labels: slices.Clone(source.Labels),
-		Provenance: tracker.Provenance{Provider: "github", ExternalID: source.NodeID, AuthorID: author, CreatedAt: source.CreatedAt, UpdatedAt: source.UpdatedAt, ObservedAt: now}}
+	return tracker.GitHubIssueSnapshot{
+		URL:                 source.URL,
+		Title:               source.Title,
+		Body:                source.Body,
+		Labels:              slices.Clone(source.Labels),
+		Provenance:          tracker.Provenance{Provider: "github", ExternalID: source.NodeID, AuthorID: displayAuthor, CreatedAt: source.CreatedAt, UpdatedAt: source.UpdatedAt, ObservedAt: now},
+		SourceAuthenticated: true,
+		AuthenticatedAuthor: author,
+	}
 }

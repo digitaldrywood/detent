@@ -203,7 +203,8 @@ func (s *Service) applyLinkedIssueRecordOnce(ctx context.Context, scope hubscope
 	var project projectstore.Record
 	var version eventstore.CollaborationVersion
 	var source eventstore.LinkedSource
-	var existingEvents []eventstore.Event
+	var scheduledIntent eventstore.ScheduledImportIntent
+	var hasScheduledIntent bool
 	now := s.config.Clock().UTC()
 	err = s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
 		var err error
@@ -223,8 +224,8 @@ func (s *Service) applyLinkedIssueRecordOnce(ctx context.Context, scope hubscope
 		if err != nil {
 			return err
 		}
-		if source.SnapshotObjectKey != "" && scope.ScheduledRepair != nil && scope.ScheduledRepair.LabelUpdate {
-			existingEvents, err = r.Events(ctx, scope.Project, itemID, 0, 100)
+		if scope.ScheduledRepair != nil && scope.ScheduledRepair.LabelUpdate {
+			scheduledIntent, hasScheduledIntent, err = readScheduledImportIntent(ctx, r, scope.Project, itemID)
 			if err != nil {
 				return err
 			}
@@ -246,6 +247,7 @@ func (s *Service) applyLinkedIssueRecordOnce(ctx context.Context, scope hubscope
 	}
 	originalIssue := issue
 	initialImport := source.SnapshotObjectKey == ""
+	labelUpdate := scope.ScheduledRepair != nil && scope.ScheduledRepair.LabelUpdate
 	stale := false
 	if !initialImport {
 		old, err := content.LinkedIssueSnapshot(ctx, scope.Organization, eventstore.Reference(source.SnapshotObjectKey, source.SnapshotSHA256, source.SnapshotBytes, source.SnapshotContentBytes))
@@ -255,12 +257,29 @@ func (s *Service) applyLinkedIssueRecordOnce(ctx context.Context, scope hubscope
 		if request.Snapshot.Provenance.UpdatedAt.Before(old.Provenance.UpdatedAt) {
 			stale = true
 		} else if request.Snapshot.Provenance.UpdatedAt.Equal(old.Provenance.UpdatedAt) {
-			stale = slices.Equal(request.Snapshot.Labels, old.Labels)
+			if !labelUpdate || sameLabels(request.Snapshot.Labels, old.Labels) {
+				stale = true
+			} else if live, liveErr := s.resolveLinkedIssueSnapshot(ctx, scope, canonical); liveErr != nil || live == nil || live.Provenance.UpdatedAt.Before(old.Provenance.UpdatedAt) {
+				stale = true
+			} else {
+				if len(live.Comments) == 0 && len(request.Snapshot.Comments) > 0 {
+					live.Comments = request.Snapshot.Comments
+				}
+				request.Snapshot = *live
+				if request.Snapshot.Provenance.UpdatedAt.Equal(old.Provenance.UpdatedAt) && sameLabels(request.Snapshot.Labels, old.Labels) {
+					stale = true
+				} else {
+					scope.ScheduledRepair = s.ObserveImportedScheduledRepair(ctx, scope, request.Snapshot)
+					if scope.ScheduledRepair != nil {
+						scope.ScheduledRepair.LabelUpdate = true
+					}
+				}
+			}
 		}
 	}
 	untouchedImportHold := false
-	if !initialImport && !stale && scope.ScheduledRepair != nil && scope.ScheduledRepair.LabelUpdate {
-		untouchedImportHold, err = untouchedScheduledImportTriage(ctx, content, originalIssue, source, existingEvents)
+	if !stale && labelUpdate && hasScheduledIntent {
+		untouchedImportHold, err = untouchedScheduledImportTriage(ctx, content, originalIssue, source, scheduledIntent, initialImport, row.EventSequence)
 		if err != nil {
 			return nil, err
 		}
@@ -279,13 +298,13 @@ func (s *Service) applyLinkedIssueRecordOnce(ctx context.Context, scope hubscope
 		issue.UpdatedAt = hubcontent.PayloadTimestamp(ctx, now)
 		issue.Revision++
 		issue.LinkedSource = &tracker.LinkedIssueSource{URL: canonical, Status: "complete"}
-		canAdmit := initialImport || (untouchedImportHold && scope.ScheduledRepair != nil && scope.ScheduledRepair.LabelUpdate && scope.ScheduledRepair.TrustedSourceOverride())
+		canAdmit := (initialImport && !labelUpdate) || (untouchedImportHold && labelUpdate && scope.ScheduledRepair.TrustedSourceOverride())
 		if canAdmit {
 			admitted, err = s.githubImportService().ApplyScheduledRepair(ctx, scope, &issue)
 			if err != nil {
 				return nil, err
 			}
-		} else if !initialImport && !untouchedImportHold {
+		} else if labelUpdate || (!initialImport && !untouchedImportHold) {
 			scope.ScheduledRepair = nil
 		}
 	} else {
@@ -488,7 +507,47 @@ func (s *Service) applyLinkedIssueRecordOnce(ctx context.Context, scope hubscope
 	return response, nil
 }
 
-func untouchedScheduledImportTriage(ctx context.Context, content *eventstore.Content, issue tracker.NativeIssue, source eventstore.LinkedSource, events []eventstore.Event) (bool, error) {
+func sameLabels(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	left := slices.Clone(a)
+	right := slices.Clone(b)
+	slices.Sort(left)
+	slices.Sort(right)
+	return slices.Equal(left, right)
+}
+
+func (s *Service) resolveLinkedIssueSnapshot(ctx context.Context, scope hubscope.NativeScope, canonical string) (*tracker.GitHubIssueSnapshot, error) {
+	if s.config.ImportBackend == nil {
+		return nil, errors.New("import backend unavailable")
+	}
+	_, repository, number, err := tracker.ParseGitHubIssueURL(canonical)
+	if err != nil {
+		return nil, err
+	}
+	page, err := s.config.ImportBackend.FetchImportPage(ctx, GitHubImportRequest{Profile: "native", Repository: repository, IssueNumber: number, Stage: "issue"})
+	if err != nil || page.Issue == nil {
+		return nil, errors.New("authoritative issue snapshot unavailable")
+	}
+	fetchedURL, _, _, err := tracker.ParseGitHubIssueURL(page.Issue.URL)
+	if err != nil || fetchedURL != canonical {
+		return nil, errors.New("authoritative issue snapshot URL mismatch")
+	}
+	snapshot := linkedSnapshotFromSource(*page.Issue, s.config.Clock().UTC())
+	snapshot.URL = canonical
+	return &snapshot, nil
+}
+
+func readScheduledImportIntent(ctx context.Context, r tenantstore.Reader, project tracker.ProjectID, item tracker.NativeWorkItemID) (eventstore.ScheduledImportIntent, bool, error) {
+	if owner, ok := r.(eventstore.ScheduledImportIntentReader); ok {
+		intent, err := owner.ScheduledImportIntent(ctx, project, item)
+		return intent, err == nil, err
+	}
+	return eventstore.ScheduledImportIntent{}, false, nil
+}
+
+func untouchedScheduledImportTriage(ctx context.Context, content *eventstore.Content, issue tracker.NativeIssue, source eventstore.LinkedSource, intent eventstore.ScheduledImportIntent, initialImport bool, eventSequence int64) (bool, error) {
 	if issue.State != "Triage" || issue.Terminal || issue.Archived || issue.Priority != nil {
 		return false, nil
 	}
@@ -501,31 +560,21 @@ func untouchedScheduledImportTriage(ctx context.Context, content *eventstore.Con
 	if issue.IssueContract != nil && (issue.IssueContract.HumanAction != "" || len(issue.IssueContract.ConfirmedSections) > 0) {
 		return false, nil
 	}
-	if len(events) == 0 || len(events) >= 100 {
+	if eventSequence <= 0 || intent.HasNativeEvent {
 		return false, nil
 	}
-	sawImportHold := false
-	for _, row := range events {
-		switch row.Type {
-		case "issue.created", "comment.imported":
-		case "comment.created":
-			if row.ActorKind != "integration" {
-				return false, nil
-			}
-		case "github.imported":
-			decoded, err := content.Event(ctx, row)
-			if err != nil {
-				return false, err
-			}
-			if strings.Contains(decoded.Data.Reason, "Scheduled CI import admitted via ") {
-				return false, nil
-			}
-			if strings.Contains(decoded.Data.Reason, "Scheduled CI import") {
-				sawImportHold = true
-			}
-		default:
-			return false, nil
-		}
+	if initialImport {
+		return issue.Actor.Kind == "integration", nil
 	}
-	return sawImportHold, nil
+	if intent.FirstImportEvent == nil {
+		return false, nil
+	}
+	decoded, err := content.Event(ctx, *intent.FirstImportEvent)
+	if err != nil {
+		return false, err
+	}
+	if strings.Contains(decoded.Data.Reason, "Scheduled CI import admitted via ") {
+		return false, nil
+	}
+	return strings.Contains(decoded.Data.Reason, "Scheduled CI import"), nil
 }

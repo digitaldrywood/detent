@@ -1632,3 +1632,32 @@ func (s *session) AttemptEvents(ctx context.Context, project tracker.ProjectID, 
 	}
 	return out, nil
 }
+
+func (s *session) ScheduledImportIntent(ctx context.Context, project tracker.ProjectID, item tracker.NativeWorkItemID) (eventstore.ScheduledImportIntent, error) {
+	hasNative, err := s.queries.RecordHasScheduledImportNativeEvent(ctx, pgquery.RecordHasScheduledImportNativeEventParams{
+		OrganizationID: s.organization,
+		ProjectID:      project,
+		WorkItemID:     item,
+	})
+	if err != nil {
+		return eventstore.ScheduledImportIntent{}, mapError(ctx, err)
+	}
+	intent := eventstore.ScheduledImportIntent{HasNativeEvent: hasNative}
+	if hasNative {
+		return intent, nil
+	}
+	row, err := s.queries.RecordFirstGitHubImportEvent(ctx, pgquery.RecordFirstGitHubImportEventParams{
+		OrganizationID: s.organization,
+		ProjectID:      project,
+		WorkItemID:     item,
+	})
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return intent, nil
+		}
+		return eventstore.ScheduledImportIntent{}, mapError(ctx, err)
+	}
+	first := eventRecord(row)
+	intent.FirstImportEvent = &first
+	return intent, nil
+}

@@ -156,7 +156,11 @@ func (s *Service) ObserveImportedScheduledRepair(ctx context.Context, scope hubs
 	if err != nil || repoErr != nil || !strings.EqualFold(repository, sourceRepository) {
 		return result
 	}
-	if trusted, ok := contract.ScheduledImportTrustedSource(); ok && snapshot.Provenance.AuthorID == trusted.Author && slices.Contains(snapshot.Labels, trusted.Label) {
+	if trusted, ok := contract.ScheduledImportTrustedSource(); ok &&
+		snapshot.SourceAuthenticated &&
+		snapshot.AuthenticatedAuthor != "" &&
+		snapshot.AuthenticatedAuthor == trusted.Author &&
+		slices.Contains(snapshot.Labels, trusted.Label) {
 		for _, item := range evidence {
 			if !strings.EqualFold(repository, item.Repository) {
 				return result
