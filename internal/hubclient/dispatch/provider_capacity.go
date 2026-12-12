@@ -30,6 +30,11 @@ func (s *Scheduler) claimPreviewCandidates(ctx context.Context, request orchestr
 	reports := append([]providercapacity.Report(nil), s.machine.ProviderReports...)
 	checks := s.localChecks[request.ProjectID]
 	s.mu.Unlock()
+	if providerEnabled && len(reports) == 0 {
+		if observed, err := s.ProviderObservations()(); err == nil && len(observed) > 0 {
+			reports = observed
+		}
+	}
 	preview := tracker.NativeCapacityPreview{NativeClaim: claimRequest, CheckCapacity: combinedPreview}
 	boundedPreview := combinedPreview
 	if !boundedPreview {

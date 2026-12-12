@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 
+	"github.com/digitaldrywood/detent/internal/agentidentity"
 	"github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/procgroup"
@@ -73,8 +74,8 @@ func (r *Runner) planPhaseAgent(ctx context.Context, req RunRequest, workflow co
 	}
 	base := agentselect.EffectiveModel("", selection.Model, agentselect.DefaultModelForSelection(runtime.router, RolePlan, selection))
 	selected := agentselect.Resolve(ctx, agentselect.ResolveRequest[AgentProcessRequest]{SelectionRequest: req.selectionRequest(), Process: process, BaseModel: base, Role: RolePlan, Config: workflow.Config, BackendConfig: provider, Backend: backend})
-	if err := errors.Join(selected.Err, cleanup()); err != nil {
-		return nil, RunResult{}, err
+	if err := r.agentPreflightError(selected.Err, cleanup()); err != nil {
+		return nil, RunResult{}, classifyAgentCapacityError(backend, selection, provider, agentidentity.Identity{}, err, nil, r.now())
 	}
 	modelProvider, tier, effort := agentselect.AgentTurnIdentityOptions(provider)
 	if selected.Effort != "" {

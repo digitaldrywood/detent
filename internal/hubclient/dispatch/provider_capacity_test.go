@@ -1542,3 +1542,120 @@ func TestPreviewRefusalSkipsToNextCandidate(t *testing.T) {
 		})
 	}
 }
+
+func TestClaimPreviewFallsBackToProviderObservationsBeforeHeartbeat(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 11, 20, 0, 0, 0, time.UTC)
+	requirement := providercapacity.Requirement{Role: "code", Backend: "codex", Model: "provider_default"}
+	issue := tracker.NativeIssue{
+		NativeReference: tracker.NativeReference{
+			OrganizationID: "org_test",
+			ProjectID:      "prj_test",
+			WorkItemID:     "wi_startup_preview",
+			Number:         1,
+			Revision:       1,
+		},
+		Title:              "Startup preview candidate",
+		State:              "Todo",
+		SchedulingEligible: new(true),
+		DependencyReady:    true,
+	}
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v2/capabilities":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"version":               "dev",
+				"protocol_majors":       []int{2},
+				"event_schema_versions": []int{1},
+				"features": []string{
+					"native_issues",
+					"scoped_collaboration",
+					tracker.NativeProviderCapacityCapability,
+					tracker.NativeDispatchWaitCapability,
+				},
+			})
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/claims/preview"):
+			_ = json.NewEncoder(w).Encode(tracker.NativeCapacityPage{Items: []tracker.NativeIssue{issue}})
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/claims"):
+			_ = json.NewEncoder(w).Encode(tracker.NativeLease{
+				ID:                  "lease_startup_preview",
+				WorkItemID:          issue.WorkItemID,
+				MachineID:           "machine-test",
+				SessionID:           "session-test-1",
+				FencingToken:        1,
+				ServerTime:          now,
+				ExpiresAt:           now.Add(time.Minute),
+				ProviderReservation: &providercapacity.Reservation{Requirement: requirement},
+			})
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/work-items/"+string(issue.WorkItemID)):
+			if r.URL.Query().Get("view") == "recovery" {
+				_ = json.NewEncoder(w).Encode(tracker.NativeRecovery{Issue: issue})
+			} else {
+				_ = json.NewEncoder(w).Encode(issue)
+			}
+		default:
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL.String())
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+	client, err := newTestClient(t, Config{URL: "https://hub.test", TokenSource: func() string { return "fixture" }, HTTPClient: providerHandlerClient(handler)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	native, err := client.Native("org_test", "prj_test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source, err := NewNativeConnector(native)
+	if err != nil {
+		t.Fatal(err)
+	}
+	observedReport := providercapacity.Report{
+		Provider:     "openai",
+		Backend:      "codex",
+		AccountAlias: "runner",
+		Models:       []string{"provider_default"},
+		Availability: "available",
+		ObservedAt:   now,
+	}
+	scheduler := &Scheduler{
+		client:            client,
+		machine:           Machine{ID: "machine-test", Capacity: 1},
+		now:               func() time.Time { return now },
+		sessionID:         func() (string, error) { return "session-test-1", nil },
+		leaseTTL:          time.Minute,
+		heartbeatInterval: time.Minute,
+		nativeHeartbeats:  map[tracker.ProjectID]time.Time{"prj_test": now},
+		claims:            make(map[string]tracker.Lease),
+		nativeClaims:      make(map[string]nativeClaim),
+		claimPolicies:     make(map[string]claimPolicy),
+		providerReports:   func() ([]providercapacity.Report, error) { return []providercapacity.Report{observedReport}, nil },
+	}
+	var gotReports []providercapacity.Report
+	request := orchestrator.SchedulingRequest{
+		ProjectID:      "local",
+		AdmissionLimit: 1,
+		CandidateLimit: 1,
+		WorkflowStates: []string{"Todo"},
+		CandidateReady: func(context.Context, connector.Issue) bool { return true },
+		ProviderRequirement: func(_ context.Context, _ connector.Issue, reports []providercapacity.Report) (providercapacity.Requirement, error) {
+			gotReports = append([]providercapacity.Report(nil), reports...)
+			if len(reports) == 0 {
+				return providercapacity.Requirement{}, providercapacity.ErrBackendAbsent
+			}
+			return requirement, nil
+		},
+	}
+	result, err := scheduler.claimPreviewCandidates(t.Context(), request, source, tracker.NativeClaim{MachineID: "machine-test", SessionID: "session-test-1"}, false)
+	if err != nil {
+		t.Fatalf("claimPreviewCandidates() error = %v", err)
+	}
+	if len(gotReports) != 1 || gotReports[0].Backend != "codex" {
+		t.Fatalf("ProviderRequirement reports = %+v, want observed codex report before heartbeat", gotReports)
+	}
+	if len(result.Candidates) != 1 || result.Candidates[0].Issue.ID != string(issue.WorkItemID) {
+		t.Fatalf("claimPreviewCandidates() candidates = %+v, want %s", result.Candidates, issue.WorkItemID)
+	}
+}
