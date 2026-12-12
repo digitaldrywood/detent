@@ -64,66 +64,88 @@ echo "Logs: $log_dir"
 
 gh api -X POST "repos/$repository/statuses/$sha" -f context="$context" -f state=pending -f description="Prometheus Linux validation running" >/dev/null
 
+# Fetch once on the remote host before fanning out waves so parallel lanes never race on git refs.
+ssh "$host" bash -s -- "$branch" "$remote_repo" <<'FETCH'
+  set -euo pipefail
+  DETENT_BRANCH="$1"
+  DETENT_REPO="$2"
+  repo_dir="$(eval echo "$DETENT_REPO")"
+  cd "$repo_dir"
+  git fetch origin "+refs/heads/$DETENT_BRANCH:refs/remotes/origin/$DETENT_BRANCH" --quiet
+  git worktree prune >/dev/null 2>&1 || true
+FETCH
+
 run_lane() {
   local mode="$1" log_file="$2"
-  ssh "$host" bash -s -- "$branch" "$sha" "$mode" "$remote_repo" <<'REMOTE' > "$log_file" 2>&1
+  ssh "$host" bash -s -- "$sha" "$mode" "$remote_repo" <<'REMOTE' > "$log_file" 2>&1
     set -euo pipefail
-    DETENT_BRANCH="$1"
-    DETENT_SHA="$2"
-    DETENT_MODE="$3"
-    DETENT_REPO="$4"
+    DETENT_SHA="$1"
+    DETENT_MODE="$2"
+    DETENT_REPO="$3"
     umask 0022
     export TZ=UTC
-    export PATH="$HOME/.local/bin:/usr/local/go/bin:/usr/lib/postgresql/17/bin:$HOME/.local/share/mise/shims:/usr/local/bin:$PATH"
+    export PATH="$HOME/.local/bin:/usr/local/go/bin:/usr/lib/postgresql/17/bin:/usr/local/bin:/usr/bin:/bin"
     export PLAYWRIGHT_BROWSERS_PATH="$HOME/.cache/ms-playwright"
     export DETENT_TOOLS_CACHE="$HOME/.cache/detent-validate/tools"
-    mkdir -p -m 700 "$DETENT_TOOLS_CACHE"
+    run_root="$HOME/.cache/detent-validate/run"
+    mkdir -p -m 700 "$DETENT_TOOLS_CACHE" "$run_root"
     repo_dir="$(eval echo "$DETENT_REPO")"
-    cd "$repo_dir"
-    git fetch origin "+refs/heads/$DETENT_BRANCH:refs/remotes/origin/$DETENT_BRANCH" --quiet
-    out="$(mktemp -d "/dev/shm/detent-prom-${DETENT_MODE}.XXXXXX")"
+    out="$(mktemp -d "${run_root}/${DETENT_MODE}.XXXXXX")"
     chmod 700 "$out"
     wt="$out/source"
     export TMPDIR="$out/tmp"
     mkdir -p -m 700 "$TMPDIR"
+    lock_file="${repo_dir}/.git/detent-prom-worktree.lock"
     cleanup() {
-      git -C "$repo_dir" worktree remove --force "$wt" >/dev/null 2>&1 || true
+      flock "$lock_file" git -C "$repo_dir" worktree remove --force "$wt" >/dev/null 2>&1 || true
       rm -rf "$out"
     }
     trap cleanup EXIT
-    git worktree add --detach "$wt" "$DETENT_SHA" >/dev/null
-    cd "$wt"
-    case "$DETENT_MODE" in
-      lint-build)
-        nice -n 10 make build TEST_PROCS=8
-        DETENT_ONLY_STEPS=assets,generated,migrations,build,vet,lint,windows-build-amd64,windows-build-arm64,windows-vet nice -n 10 make check-release TEST_PROCS=8 ASSETS_PREPARED=true
-        DETENT_HUBSERVER_SHARD=1/3 TEST_PARALLEL=6 HUBSERVER_TEST_TIMEOUT=5m nice -n 10 bash scripts/check-release.sh 6 hubserver-shard
-        ;;
-      app-browser)
-        make assets
-        DETENT_ONLY_STEPS=assets,app,browser,subprocess-lifecycle make check-release TEST_PROCS=6 ASSETS_PREPARED=true
-        DETENT_HUBSERVER_SHARD=2/3 TEST_PARALLEL=6 HUBSERVER_TEST_TIMEOUT=5m nice -n 10 bash scripts/check-release.sh 6 hubserver-shard
-        ;;
-      race-1)
-        DETENT_RACE_SHARD=1/2 TEST_PARALLEL=4 RACE_TEST_TIMEOUT=14m nice -n 10 bash scripts/check-release.sh 6 race
-        DETENT_HUBSERVER_SHARD=3/3 TEST_PARALLEL=6 HUBSERVER_TEST_TIMEOUT=5m nice -n 10 bash scripts/check-release.sh 6 hubserver-shard
-        ;;
-      race-2)
-        DETENT_RACE_SHARD=2/2 TEST_PARALLEL=4 RACE_TEST_TIMEOUT=14m nice -n 10 bash scripts/check-release.sh 6 race
-        ;;
-      full-2)
-        DETENT_FULL_EXCLUDE_HUBSERVER=true DETENT_FULL_EXCLUDE_WORKSPACE=true DETENT_FULL_SHARD=2/2 TEST_PARALLEL=2 TEST_TIMEOUT=14m nice -n 10 bash scripts/check-release.sh 4 full
-        env -u DETENT_API_TOKEN DETENT_TEST_POSTGRES=binary nice -n 10 go test -p 1 -parallel 1 -timeout=6m ./internal/cli
-        ;;
-      full-1)
-        DETENT_FULL_EXCLUDE_HUBSERVER=true DETENT_FULL_EXCLUDE_WORKSPACE=true DETENT_FULL_SHARD=1/2 TEST_PARALLEL=2 TEST_TIMEOUT=14m nice -n 10 bash scripts/check-release.sh 4 full
-        env -u DETENT_API_TOKEN DETENT_TEST_POSTGRES=binary nice -n 10 go test -p 1 -parallel 1 -timeout=5m ./internal/workspace/validationcmd ./internal/workspace/landing ./internal/workspace
-        ;;
-    esac
-    if [ "$(git rev-parse HEAD)" != "$DETENT_SHA" ] || [ -n "$(git status --porcelain)" ]; then
-      echo "Validation modified checkout at $DETENT_SHA" >&2
-      exit 1
-    fi
+    flock "$lock_file" git -C "$repo_dir" worktree add --detach "$wt" "$DETENT_SHA" >/dev/null
+
+    systemd-run --user --scope -p Delegate=yes -- bash -s -- "$wt" "$DETENT_MODE" "$DETENT_SHA" <<'INNER'
+      set -euo pipefail
+      wt="$1"
+      DETENT_MODE="$2"
+      DETENT_SHA="$3"
+      cg_rel="$(awk -F: '/^0::/{print $3}' /proc/self/cgroup)"
+      cg_dir="/sys/fs/cgroup${cg_rel}"
+      mkdir -p "${cg_dir}/detent-runner"
+      echo $$ > "${cg_dir}/detent-runner/cgroup.procs"
+      echo "+memory +pids" > "${cg_dir}/cgroup.subtree_control"
+      cd "$wt"
+      case "$DETENT_MODE" in
+        lint-build)
+          nice -n 10 make build TEST_PROCS=8
+          DETENT_ONLY_STEPS=assets,generated,migrations,build,vet,lint,windows-build-amd64,windows-build-arm64,windows-vet nice -n 10 make check-release TEST_PROCS=8 ASSETS_PREPARED=true
+          DETENT_HUBSERVER_SHARD=1/3 TEST_PARALLEL=6 HUBSERVER_TEST_TIMEOUT=5m nice -n 10 bash scripts/check-release.sh 6 hubserver-shard
+          ;;
+        app-browser)
+          make assets
+          DETENT_ONLY_STEPS=assets,app,browser,subprocess-lifecycle make check-release TEST_PROCS=6 ASSETS_PREPARED=true
+          DETENT_HUBSERVER_SHARD=2/3 TEST_PARALLEL=6 HUBSERVER_TEST_TIMEOUT=5m nice -n 10 bash scripts/check-release.sh 6 hubserver-shard
+          ;;
+        race-1)
+          DETENT_RACE_SHARD=1/2 TEST_PARALLEL=4 RACE_TEST_TIMEOUT=14m nice -n 10 bash scripts/check-release.sh 6 race
+          DETENT_HUBSERVER_SHARD=3/3 TEST_PARALLEL=6 HUBSERVER_TEST_TIMEOUT=5m nice -n 10 bash scripts/check-release.sh 6 hubserver-shard
+          ;;
+        race-2)
+          DETENT_RACE_SHARD=2/2 TEST_PARALLEL=4 RACE_TEST_TIMEOUT=14m nice -n 10 bash scripts/check-release.sh 6 race
+          ;;
+        full-2)
+          DETENT_FULL_EXCLUDE_HUBSERVER=true DETENT_FULL_EXCLUDE_WORKSPACE=true DETENT_FULL_SHARD=2/2 TEST_PARALLEL=2 TEST_TIMEOUT=14m nice -n 10 bash scripts/check-release.sh 4 full
+          env -u DETENT_API_TOKEN DETENT_TEST_POSTGRES=binary nice -n 10 go test -p 1 -parallel 1 -timeout=6m ./internal/cli
+          ;;
+        full-1)
+          DETENT_FULL_EXCLUDE_HUBSERVER=true DETENT_FULL_EXCLUDE_WORKSPACE=true DETENT_FULL_SHARD=1/2 TEST_PARALLEL=2 TEST_TIMEOUT=14m nice -n 10 bash scripts/check-release.sh 4 full
+          env -u DETENT_API_TOKEN DETENT_TEST_POSTGRES=binary nice -n 10 go test -p 1 -parallel 1 -timeout=5m ./internal/workspace/validationcmd ./internal/workspace/landing ./internal/workspace
+          ;;
+      esac
+      if [ "$(git rev-parse HEAD)" != "$DETENT_SHA" ] || [ -n "$(git status --porcelain)" ]; then
+        echo "Validation modified checkout at $DETENT_SHA" >&2
+        exit 1
+      fi
+INNER
 REMOTE
 }
 
