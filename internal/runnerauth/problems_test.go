@@ -183,6 +183,49 @@ func TestProblemDetails(t *testing.T) {
 			}
 		})
 	}
+	for _, test := range []struct {
+		name      string
+		input     string
+		forbidden []string
+		required  string
+	}{
+		{
+			name:      "YAML multiword plain scalar password",
+			input:     "password: correct horse battery staple\nError: MODULE_NOT_FOUND",
+			forbidden: []string{"correct", "horse", "battery", "staple"},
+			required:  "MODULE_NOT_FOUND",
+		},
+		{
+			name:      "YAML indented multiword plain scalar password",
+			input:     "password:\n  correct horse battery staple\nError: MODULE_NOT_FOUND",
+			forbidden: []string{"correct", "horse", "battery", "staple"},
+			required:  "MODULE_NOT_FOUND",
+		},
+		{
+			name:      "YAML inline comment before indented multiword plain scalar password",
+			input:     "password: # configured by CI\n  correct horse battery staple\nError: MODULE_NOT_FOUND",
+			forbidden: []string{"correct", "horse", "battery", "staple"},
+			required:  "MODULE_NOT_FOUND",
+		},
+		{
+			name:      "YAML flow mapping multiword plain scalar password",
+			input:     "{password: correct horse battery staple, error: MODULE_NOT_FOUND}",
+			forbidden: []string{"correct", "horse", "battery", "staple"},
+			required:  "MODULE_NOT_FOUND",
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			p := SanitizeProblem(Problem{ErrorOutput: test.input, Check: test.input})
+			for _, word := range test.forbidden {
+				if strings.Contains(p.ErrorOutput+p.Check, word) {
+					t.Fatalf("credential word %q was reported in %q / %q", word, p.ErrorOutput, p.Check)
+				}
+			}
+			if !strings.Contains(p.ErrorOutput, test.required) || !strings.Contains(p.Check, test.required) {
+				t.Fatalf("diagnostic %q was lost in %q / %q", test.required, p.ErrorOutput, p.Check)
+			}
+		})
+	}
 	now := time.Now()
 	a := NewProblem("backend_missing")
 	a.Subject = "codex"

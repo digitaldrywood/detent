@@ -49,7 +49,7 @@ var (
 	runnerSetupPEMBegin                = regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY[A-Z0-9 ]*-----`)
 	runnerSetupPEMEnd                  = regexp.MustCompile(`-----END [A-Z0-9 ]*PRIVATE KEY[A-Z0-9 ]*-----`)
 	runnerSetupQuotedSecretStart       = regexp.MustCompile(`(?i)(?:'` + runnerSetupSecretKeyName + `=|"` + runnerSetupSecretKeyName + `=|["']?` + runnerSetupSecretKeyName + `["']?\s*[:=]\s*['"]|["']?` + runnerSetupSecretKeyName + `["']?\s*:\s*\[|--(?:[a-z_-]*(?:token|secret|password|api[_-]?key|credential)[a-z_-]*|[a-z_-]*_auth)\s+['"]|\B--(?:proxy-)?user(?:=|[ \t]+)['"]|\B-[uU][ \t]*(?:'[^'\r\n:]*:|"[^"\r\n:]*:)|\B--cookie(?:=|[ \t]+)['"]|(?-i:\B-b[ \t]*(?:'[^'\r\n=]*=|"[^"\r\n=]*=))|\b(?:machine[ \t]+\S+|default)(?:[ \t]+(?:login|account)[ \t]+\S+)*[ \t]+password[ \t]+['"]|(?m:^[ \t]*(?:(?:login|account)[ \t]+\S+[ \t]+)*password[ \t]+['"]))`)
-	runnerSetupStructuredSecretPending = regexp.MustCompile(`(?i)["']?` + runnerSetupSecretKeyName + `["']?[ \t]*:(?:[ \t]+#[^\r\n]*|[ \t]*)(?:\r?\n|$)`)
+	runnerSetupStructuredSecretPending = regexp.MustCompile(`(?i)["']?` + runnerSetupSecretKeyName + `["']?[ \t]*:`)
 	runnerSetupYAMLSecretBlockStart    = regexp.MustCompile(`(?i)^([ \t]*)(?:-[ \t]+)?["']?` + runnerSetupSecretKeyName + `["']?[ \t]*:[ \t]*[|>](?:[+-][1-9]?|[1-9][+-]?)?[ \t]*(?:#[^\r\n]*)?\r?\n`)
 	runnerSetupYAMLBlockIndicator      = regexp.MustCompile(`^[|>](?:[+-][1-9]?|[1-9][+-]?)?[ \t]*(?:#[^\r\n]*)?\r?\n`)
 	runnerSetupHeaderNameStart         = regexp.MustCompile(`(?i)["']?(?:name|key|header)["']?\s*[:=]\s*(?:"` + runnerSetupSecretHeaderName + `"|'` + runnerSetupSecretHeaderName + `'|` + runnerSetupSecretHeaderName + `\b)`)
@@ -74,6 +74,7 @@ type runnerSetupOutput struct {
 	secretHeaderRecord  bool
 	secretTupleState    runnerSetupTupleState
 	secretValuePending  bool
+	secretPlainScalar   bool
 	secretBlockActive   bool
 	secretBlockSkipLine bool
 	secretBlockIndent   int
@@ -188,6 +189,14 @@ func (b *runnerSetupOutput) consumeSecrets(buf []byte) []byte {
 			b.secretStructured = false
 			continue
 		}
+		if b.secretPlainScalar {
+			if idx := bytes.IndexAny(buf, "\r\n,}]"); idx >= 0 {
+				b.secretPlainScalar = false
+				buf = buf[idx:]
+				continue
+			}
+			return nil
+		}
 		if b.secretValuePending {
 			rest := bytes.TrimLeft(buf, " \t\r\n")
 			if len(rest) == 0 {
@@ -222,15 +231,11 @@ func (b *runnerSetupOutput) consumeSecrets(buf []byte) []byte {
 					b.secretBlockIndent = b.lineIndent
 					buf = rest[loc[1]:]
 				} else {
-					b.secretTail = true
-					b.secretEscaped = false
-					b.secretStructured = true
+					b.secretPlainScalar = true
 					buf = rest
 				}
 			default:
-				b.secretTail = true
-				b.secretEscaped = false
-				b.secretStructured = true
+				b.secretPlainScalar = true
 				buf = rest
 			}
 			continue
@@ -345,13 +350,9 @@ func (b *runnerSetupOutput) consumeSecrets(buf []byte) []byte {
 		if pendingLoc != nil &&
 			(pemLoc == nil || pendingLoc[0] < pemLoc[0]) &&
 			(quotedLoc == nil || pendingLoc[0] < quotedLoc[0]) {
-			matched := buf[pendingLoc[0]:pendingLoc[1]]
 			b.appendRing(buf[:pendingLoc[0]])
 			b.appendRing([]byte("[redacted]"))
 			b.secretValuePending = true
-			if bytes.IndexByte(matched, '#') >= 0 && matched[len(matched)-1] != '\n' {
-				b.secretBlockSkipLine = true
-			}
 			buf = buf[pendingLoc[1]:]
 			continue
 		}
@@ -489,7 +490,7 @@ func leadingIndent(buf []byte) int {
 func (b *runnerSetupOutput) processLine(line []byte) {
 	b.lineIndent = leadingIndent(line)
 	rem := b.consumeSecrets(line)
-	if !b.inPEM && b.secretQuote == 0 && !b.secretTail && b.secretArrayDepth == 0 && !b.secretValuePending && !b.secretBlockActive && !b.secretBlockSkipLine && len(rem) > 0 {
+	if !b.inPEM && b.secretQuote == 0 && !b.secretTail && b.secretArrayDepth == 0 && !b.secretValuePending && !b.secretPlainScalar && !b.secretBlockActive && !b.secretBlockSkipLine && len(rem) > 0 {
 		b.appendRing(rem)
 	}
 }
@@ -501,7 +502,7 @@ func (b *runnerSetupOutput) flushOversizedPending() {
 		return
 	}
 	flush := len(rem) - runnerSetupPEMMarkerOverlap
-	if !b.inPEM && b.secretQuote == 0 && !b.secretTail && b.secretArrayDepth == 0 && !b.secretValuePending && !b.secretBlockActive && !b.secretBlockSkipLine {
+	if !b.inPEM && b.secretQuote == 0 && !b.secretTail && b.secretArrayDepth == 0 && !b.secretValuePending && !b.secretPlainScalar && !b.secretBlockActive && !b.secretBlockSkipLine {
 		b.appendRing(rem[:flush])
 	}
 	b.pending = append(b.pending[:0], rem[flush:]...)
@@ -540,6 +541,7 @@ func (b *runnerSetupOutput) String() string {
 		secretHeaderRecord:  b.secretHeaderRecord,
 		secretTupleState:    b.secretTupleState,
 		secretValuePending:  b.secretValuePending,
+		secretPlainScalar:   b.secretPlainScalar,
 		secretBlockActive:   b.secretBlockActive,
 		secretBlockSkipLine: b.secretBlockSkipLine,
 		secretBlockIndent:   b.secretBlockIndent,

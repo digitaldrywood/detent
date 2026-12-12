@@ -157,7 +157,7 @@ const (
 	problemSecretShellTail         = `(?:\\[^\r\n]|` + problemSecretSingleQuoted + `|` + problemSecretDoubleQuoted + `|[^\s"'\\]+)*`
 	problemSecretShellValue        = `(?:` + problemSecretDoubleQuoted + `|` + problemSecretSingleQuoted + `|\\[^\r\n]|[^\s"'\\]+)` + problemSecretShellTail
 	problemSecretStructuredArray   = `(?:\[(?:` + problemSecretDoubleQuoted + `|` + problemSecretSingleQuoted + `|[^\]])*\]|\[(?:[\s,]*(?:` + problemSecretDoubleQuoted + `|` + problemSecretSingleQuoted + `))*[ \t,]*[^\]\r\n]*)`
-	problemSecretStructuredValue   = `(?:` + problemSecretStructuredArray + `|(?:` + problemSecretDoubleQuoted + `|` + problemSecretSingleQuoted + `|\\[^\r\n])(?:` + problemSecretDoubleQuoted + `|` + problemSecretSingleQuoted + `|\\[^\r\n]|[^\s"'\\,}\]]+)*|[^\s"'\\]+` + problemSecretShellTail + `)`
+	problemSecretStructuredValue   = `(?:` + problemSecretStructuredArray + `|(?:` + problemSecretDoubleQuoted + `|` + problemSecretSingleQuoted + `|\\[^\r\n])(?:` + problemSecretDoubleQuoted + `|` + problemSecretSingleQuoted + `|\\[^\r\n]|[^\s"'\\,}\]]+)*|[^\s"'\\,}\]][^\r\n,}\]]*)`
 	problemSecretYAMLCommentLines  = `(?:[ \t]*(?:#[^\r\n]*)?\r?\n)*[ \t]*`
 	problemSecretColonSep          = `[ \t]*:(?:[ \t]+#[^\r\n]*\r?\n` + problemSecretYAMLCommentLines + `|[ \t]*\r?\n` + problemSecretYAMLCommentLines + `|[ \t]*)`
 	problemBasicAuthSingleQuoted   = `(?:'[^'\r\n:]*:[^']*'|'[^'\r\n:]*:[^'\r\n]*)`
