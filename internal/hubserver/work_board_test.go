@@ -11,10 +11,12 @@ import (
 	"net/url"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/labstack/echo/v4"
 
 	"github.com/digitaldrywood/detent/internal/apikey"
+	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/boardview"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
@@ -44,6 +46,7 @@ type countingBoardViewRepository struct {
 	readCalls      atomic.Int64
 	snapshotCalls  atomic.Int64
 	boardViewCalls atomic.Int64
+	afterSnapshot  func(int64)
 }
 
 func (r *countingBoardViewRepository) ReadTenant(ctx context.Context, org tracker.OrganizationID, workload corestore.Workload, fn func(tenantstore.Reader) error) error {
@@ -52,14 +55,18 @@ func (r *countingBoardViewRepository) ReadTenant(ctx context.Context, org tracke
 }
 
 func (r *countingBoardViewRepository) ReadTenantSnapshot(ctx context.Context, org tracker.OrganizationID, workload corestore.Workload, fn func(tenantstore.Reader) error) error {
-	r.snapshotCalls.Add(1)
-	return r.snapshot.ReadTenantSnapshot(ctx, org, workload, func(reader tenantstore.Reader) error {
+	n := r.snapshotCalls.Add(1)
+	err := r.snapshot.ReadTenantSnapshot(ctx, org, workload, func(reader tenantstore.Reader) error {
 		model, ok := reader.(boardViewReader)
 		if !ok {
 			return fn(reader)
 		}
 		return fn(countingBoardViewReader{Reader: reader, boardView: model, boardViewCalls: &r.boardViewCalls})
 	})
+	if err == nil && r.afterSnapshot != nil {
+		r.afterSnapshot(n)
+	}
+	return err
 }
 
 func TestWorkBoardEncodingNegotiation(t *testing.T) {
@@ -335,6 +342,76 @@ func TestWorkBoardEncodingNegotiation(t *testing.T) {
 			}
 			if len(view.Cards) != 1 || view.Cards[0].Issue.WorkItemID != "wi_board_encoding" {
 				t.Fatalf("board cards = %+v, want wi_board_encoding", view.Cards)
+			}
+		})
+	}
+
+	newProjectCredential := func(t *testing.T) hubapi.APICredential {
+		t.Helper()
+		tokenID := hubapi.NewID("credential")
+		rawToken := hubapi.NewID("token")
+		now := service.config.Clock().UTC().Truncate(time.Microsecond)
+		if err := counter.Repository.WriteTenant(t.Context(), org, corestore.Serving, func(w tenantstore.Writer) error {
+			row := accessstore.Credential{OrganizationID: org, ID: tokenID, Name: "Example operator " + tokenID, Hash: apikey.HashToken(rawToken), Scope: "operator", NativeOnly: true, Kind: "service", ProjectAccess: "selected", CreatedAt: now, UpdatedAt: now}
+			if err := w.CreateAccessCredential(t.Context(), row); err != nil {
+				return err
+			}
+			return w.CreateAccessTokenGrant(t.Context(), accessstore.TokenGrant{OrganizationID: org, TokenID: tokenID, ProjectID: fixture.project.ID})
+		}); err != nil {
+			t.Fatal(err)
+		}
+		cred, status, err := service.authenticateTenantAPIHash(t.Context(), org, apikey.HashToken(rawToken), "", "")
+		if err != nil {
+			t.Fatalf("authenticate credential status=%d: %v", status, err)
+		}
+		return cred
+	}
+
+	for _, test := range []struct {
+		name  string
+		query string
+	}{
+		{
+			name:  "known lane revoked between access and lane reads returns 404",
+			query: url.Values{"project": {string(fixture.project.ID)}, "lane": {"Todo"}}.Encode(),
+		},
+		{
+			name:  "unknown lane revoked between access and lane reads returns 404",
+			query: url.Values{"project": {string(fixture.project.ID)}, "lane": {"Nonexistent"}}.Encode(),
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			cred := newProjectCredential(t)
+			counter.readCalls.Store(0)
+			counter.snapshotCalls.Store(0)
+			counter.boardViewCalls.Store(0)
+			counter.afterSnapshot = func(n int64) {
+				if n != 1 {
+					return
+				}
+				if err := counter.Repository.WriteTenant(t.Context(), org, corestore.Serving, func(w tenantstore.Writer) error {
+					return w.DeleteAccessTokenGrant(t.Context(), cred.ID, fixture.project.ID)
+				}); err != nil {
+					t.Errorf("revoke token grant: %v", err)
+				}
+			}
+			t.Cleanup(func() { counter.afterSnapshot = nil })
+
+			req := httptest.NewRequest(http.MethodGet, "/api/v2/organizations/"+string(org)+"/work-board?"+test.query, nil).WithContext(t.Context())
+			req.Header.Set("Accept-Encoding", "*;q=0")
+			rec := httptest.NewRecorder()
+			c := echo.New().NewContext(req, rec)
+			c.SetParamNames("organization")
+			c.SetParamValues(string(org))
+			c.Set("hub_api_credential", cred)
+			if err := service.workBoard(c); err != nil {
+				t.Fatal(err)
+			}
+			if rec.Code != http.StatusNotFound {
+				t.Fatalf("status = %d, want %d (body=%q)", rec.Code, http.StatusNotFound, rec.Body.String())
+			}
+			if got := counter.boardViewCalls.Load(); got != 0 {
+				t.Fatalf("boardViewCalls = %d, want 0", got)
 			}
 		})
 	}

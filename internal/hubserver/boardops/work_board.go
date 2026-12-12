@@ -241,7 +241,7 @@ func (s *Service) validateWorkBoardBeforeNotAcceptable(ctx context.Context, scop
 		if err != nil {
 			return err
 		}
-		if !cached && !checkLanes {
+		if !cached && (!checkLanes || len(selected) == 0) {
 			if len(selected) == 0 {
 				return hubapi.NativeNotFound()
 			}
@@ -250,15 +250,13 @@ func (s *Service) validateWorkBoardBeforeNotAcceptable(ctx context.Context, scop
 		var stale bool
 		var projects []boardview.Project
 		err = repository.ReadTenantSnapshot(ctx, scope.Organization, corestore.Serving, func(reader tenantstore.Reader) error {
-			if cached {
-				var current boardAccessEntry
-				if err := s.boardAccessRevisions(ctx, reader, scope, &current); err != nil {
-					return err
-				}
-				if current.revisions != entry.revisions {
-					stale = true
-					return nil
-				}
+			var current boardAccessEntry
+			if err := s.boardAccessRevisions(ctx, reader, scope, &current); err != nil {
+				return err
+			}
+			if current.revisions != entry.revisions {
+				stale = true
+				return nil
 			}
 			if len(selected) == 0 || !checkLanes {
 				return nil
