@@ -730,15 +730,16 @@ func (s *session) ReportProviderOutageProbeFailure(ctx context.Context, outage p
 	if updatedAt.IsZero() {
 		updatedAt = outage.LastObservedAt
 	}
+	appliesToOutage := `(last_observed_at<=$8 OR (probe_claimed_at IS NOT NULL AND last_observed_at<=probe_claimed_at))`
 	row, err := scanProviderOutage(s.db.QueryRow(ctx, `UPDATE provider_outages
-		SET kind=CASE WHEN last_observed_at<=$8 THEN $5 ELSE kind END,
-			reason=CASE WHEN last_observed_at<=$8 THEN $6 ELSE reason END,
-			trigger=CASE WHEN last_observed_at<=$8 THEN $7 ELSE trigger END,
+		SET kind=CASE WHEN `+appliesToOutage+` THEN $5 ELSE kind END,
+			reason=CASE WHEN `+appliesToOutage+` THEN $6 ELSE reason END,
+			trigger=CASE WHEN `+appliesToOutage+` THEN $7 ELSE trigger END,
 			last_observed_at=GREATEST(last_observed_at,$8),
-			reset_at=CASE WHEN last_observed_at<=$8 THEN $9 ELSE reset_at END,
-			resume_at=CASE WHEN last_observed_at<=$8 THEN $10 ELSE resume_at END,
-			next_probe_at=CASE WHEN last_observed_at<=$8 THEN $11 ELSE next_probe_at END,
-			last_probe_at=$12,
+			reset_at=CASE WHEN `+appliesToOutage+` THEN $9 ELSE reset_at END,
+			resume_at=CASE WHEN `+appliesToOutage+` THEN $10 ELSE resume_at END,
+			next_probe_at=CASE WHEN `+appliesToOutage+` THEN $11 ELSE next_probe_at END,
+			last_probe_at=CASE WHEN `+appliesToOutage+` THEN GREATEST(COALESCE(probe_claimed_at,$12),$12) ELSE $12 END,
 			last_probe_result=$13,
 			last_probe_detail=$14,
 			probe_attempts=GREATEST(probe_attempts,1),

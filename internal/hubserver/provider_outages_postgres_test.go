@@ -1385,6 +1385,125 @@ func TestProviderOutagesAndProbeRecoveryAcrossRunnersAndTenantsPostgres(t *testi
 		}
 	})
 
+	t.Run("lagging clock failed probe report preserves hub backoff deadline", func(t *testing.T) {
+		requireNativeStatus(t, performHubAPIRequest(t, tenantA.service, http.MethodPost, tenantA.base+"/provider-outages", runnerA1.redemption.Credential, tracker.ProviderOutageMutation{
+			Action: "clear",
+		}), http.StatusOK)
+
+		outageAt := getNow()
+		initial := performHubAPIRequest(t, tenantA.service, http.MethodPost, tenantA.base+"/provider-outages", runnerA1.redemption.Credential, tracker.ProviderOutageMutation{
+			Action:    "report",
+			Scope:     codexScope,
+			Kind:      "http_503",
+			ErrorType: "provider_outage",
+			Reason:    "initial 503 before lagging probe",
+		})
+		requireNativeStatus(t, initial, http.StatusOK)
+		var reported tracker.ProviderOutageMutationResponse
+		decodeHubResponse(t, initial, &reported)
+		if reported.Outage == nil || !reported.Outage.NextProbeAt.Equal(outageAt.Add(providercapacity.OutageProbeDelay)) {
+			t.Fatalf("initial 503 outage = %+v, want NextProbeAt=%s", reported.Outage, outageAt.Add(providercapacity.OutageProbeDelay))
+		}
+
+		claimAt := reported.Outage.NextProbeAt
+		setNow(claimAt)
+		publishAll()
+
+		probeIssue := tenantA.create(t, "tenant-a-lagging-report-probe")
+		claim := claimFor(tenantA, runnerA1, probeIssue, "codex", "test-model", "lagging-report-probe-claim")
+		defer claim.Body.Close()
+		if claim.StatusCode != http.StatusOK {
+			t.Fatalf("initial canary claim = %d, want 200", claim.StatusCode)
+		}
+		var lease tracker.NativeLease
+		if err := json.NewDecoder(claim.Body).Decode(&lease); err != nil {
+			t.Fatal(err)
+		}
+
+		laggingObservedAt := claimAt.Add(-15 * time.Minute)
+		result := performHubAPIRequest(t, tenantA.service, http.MethodPost, tenantA.base+"/provider-outages", runnerA1.redemption.Credential, tracker.ProviderOutageMutation{
+			Action:        "report",
+			Scope:         codexScope,
+			CapacityProbe: true,
+			Kind:          "http_503",
+			ErrorType:     "provider_outage",
+			Reason:        "lagging runner immediate 503",
+			ObservedAt:    &laggingObservedAt,
+			ProbeIssueID:  string(probeIssue.WorkItemID),
+			LeaseID:       lease.ID,
+			FencingToken:  int64(lease.FencingToken),
+			ProbeAttempt:  1,
+		})
+		requireNativeStatus(t, result, http.StatusOK)
+		var finished tracker.ProviderOutageMutationResponse
+		decodeHubResponse(t, result, &finished)
+		wantDeadline := claimAt.Add(providercapacity.OutageProbeDelayForAttempt(1))
+		if finished.Outage == nil ||
+			finished.Outage.ProbeIssueID != "" ||
+			finished.Outage.ProbeLeaseID != "" ||
+			finished.Outage.ProbeAttempts != 1 ||
+			!finished.Outage.NextProbeAt.Equal(wantDeadline) ||
+			!finished.Outage.ResumeAt.Equal(wantDeadline) ||
+			finished.Outage.ProbeEligible ||
+			finished.Outage.ProbeDueReason != "waiting_for_next_probe" ||
+			!finished.Outage.ProbeDueAt.Equal(wantDeadline) {
+			t.Fatalf("lagging probe failure response = %+v, want unowned attempt 1 waiting_for_next_probe until %s", finished.Outage, wantDeadline)
+		}
+
+		requireNativeStatus(t, performHubAPIRequest(t, tenantA.service, http.MethodPost, tenantA.base+"/leases/"+string(lease.ID)+"/release", runnerA1.redemption.Credential, tracker.NativeLeaseMutation{
+			FencingToken: lease.FencingToken,
+			Reason:       "released",
+		}), http.StatusNoContent)
+
+		var replacementAtReport tracker.ProviderOutageList
+		decodeHubResponse(t, performHubAPIRequest(t, tenantA.service, http.MethodGet, tenantA.base+"/provider-outages", runnerA2.redemption.Credential, nil), &replacementAtReport)
+		if len(replacementAtReport.Items) != 1 ||
+			replacementAtReport.Items[0].ProbeEligible ||
+			replacementAtReport.Items[0].ProbeDueReason != "waiting_for_next_probe" ||
+			!replacementAtReport.Items[0].NextProbeAt.Equal(wantDeadline) ||
+			!replacementAtReport.Items[0].ProbeDueAt.Equal(wantDeadline) ||
+			replacementAtReport.Items[0].ProbeAttempts != 1 {
+			t.Fatalf("replacement read after lagging probe report = %+v, want waiting_for_next_probe until %s", replacementAtReport.Items, wantDeadline)
+		}
+		beforeDeadlineIssue := tenantA.create(t, "tenant-a-lagging-report-before-deadline")
+		if resp := claimFor(tenantA, runnerA2, beforeDeadlineIssue, "codex", "test-model", "lagging-report-claim-immediate"); resp.StatusCode != http.StatusConflict {
+			t.Fatalf("replacement claim immediately after lagging probe report = %d, want 409", resp.StatusCode)
+		}
+
+		setNow(wantDeadline.Add(-time.Second))
+		publishAll()
+		if resp := claimFor(tenantA, runnerA2, beforeDeadlineIssue, "codex", "test-model", "lagging-report-claim-before-boundary"); resp.StatusCode != http.StatusConflict {
+			t.Fatalf("replacement claim before deadline boundary = %d, want 409", resp.StatusCode)
+		}
+
+		setNow(wantDeadline)
+		publishAll()
+		var replacementAtBoundary tracker.ProviderOutageList
+		decodeHubResponse(t, performHubAPIRequest(t, tenantA.service, http.MethodGet, tenantA.base+"/provider-outages", runnerA2.redemption.Credential, nil), &replacementAtBoundary)
+		if len(replacementAtBoundary.Items) != 1 ||
+			!replacementAtBoundary.Items[0].ProbeEligible ||
+			replacementAtBoundary.Items[0].ProbeDueReason != "next_probe_due" ||
+			!replacementAtBoundary.Items[0].ProbeDueAt.Equal(wantDeadline) {
+			t.Fatalf("replacement read at deadline boundary = %+v, want eligible next_probe_due at %s", replacementAtBoundary.Items, wantDeadline)
+		}
+		boundaryClaim := claimFor(tenantA, runnerA2, beforeDeadlineIssue, "codex", "test-model", "lagging-report-claim-at-boundary")
+		defer boundaryClaim.Body.Close()
+		if boundaryClaim.StatusCode != http.StatusOK {
+			t.Fatalf("replacement claim at deadline boundary = %d, want 200", boundaryClaim.StatusCode)
+		}
+		var boundaryLease tracker.NativeLease
+		if err := json.NewDecoder(boundaryClaim.Body).Decode(&boundaryLease); err != nil {
+			t.Fatal(err)
+		}
+		requireNativeStatus(t, performHubAPIRequest(t, tenantA.service, http.MethodPost, tenantA.base+"/leases/"+string(boundaryLease.ID)+"/release", runnerA2.redemption.Credential, tracker.NativeLeaseMutation{
+			FencingToken: boundaryLease.FencingToken,
+			Reason:       "released",
+		}), http.StatusNoContent)
+		requireNativeStatus(t, performHubAPIRequest(t, tenantA.service, http.MethodPost, tenantA.base+"/provider-outages", runnerA1.redemption.Credential, tracker.ProviderOutageMutation{
+			Action: "clear",
+		}), http.StatusOK)
+	})
+
 	t.Run("lease-less probe reclamation fences previous attempt", func(t *testing.T) {
 		scope := providercapacity.OutageScope{BackendID: "validator-codex", Provider: "openai"}
 		mutate := func(runner runnerFixture, request tracker.ProviderOutageMutation, status int) tracker.ProviderOutageMutationResponse {
