@@ -202,7 +202,10 @@ func TestRunnerCheckoutRetentionPreservationGuards(t *testing.T) {
 		cloneURL = "https://github.com/" + repo + ".git"
 	)
 
-	var reflogCommit string
+	var (
+		reflogCommit    string
+		annotatedTagOID string
+	)
 	tests := []struct {
 		name           string
 		setup          func(t *testing.T, base, origin, workspaceRoot, clonePath string) (activeIDs map[string]struct{}, scanner workspace.ProcessSource, cleanup func())
@@ -359,6 +362,34 @@ func TestRunnerCheckoutRetentionPreservationGuards(t *testing.T) {
 			verifySurvived: func(t *testing.T, _, clonePath string) {
 				if out := strings.TrimSpace(runDoctorWorkflowSourceGit(t, clonePath, "rev-parse", "--verify", "refs/tags/v-local-only")); out == "" {
 					t.Fatal("local tag did not survive")
+				}
+			},
+		},
+		{
+			name: "local annotated tag on unchanged remote commit",
+			setup: func(t *testing.T, _, _, _, clonePath string) (map[string]struct{}, workspace.ProcessSource, func()) {
+				runDoctorWorkflowSourceGit(t, clonePath, "-c", "user.name=Detent Test", "-c", "user.email=test@example.com", "-c", "tag.gpgsign=false", "tag", "-a", "v-local-annotated", "-m", "local annotated tag message", "HEAD")
+				annotatedTagOID = strings.TrimSpace(runDoctorWorkflowSourceGit(t, clonePath, "rev-parse", "--verify", "refs/tags/v-local-annotated"))
+				if got := strings.TrimSpace(runDoctorWorkflowSourceGit(t, clonePath, "cat-file", "-t", annotatedTagOID)); got != "tag" {
+					t.Fatalf("annotated tag object type = %q, want tag", got)
+				}
+				if got := strings.TrimSpace(runDoctorWorkflowSourceGit(t, clonePath, "rev-list", "--count", "HEAD", "--all", "--reflog", "--not", "--remotes")); got != "0" {
+					t.Fatalf("expected zero unpushed commits for annotated tag on unchanged remote commit, got %q", got)
+				}
+				return nil, nil, nil
+			},
+			verifySurvived: func(t *testing.T, _, clonePath string) {
+				if annotatedTagOID == "" {
+					t.Fatal("annotated tag object ID was not recorded")
+				}
+				if got := strings.TrimSpace(runDoctorWorkflowSourceGit(t, clonePath, "rev-parse", "--verify", "refs/tags/v-local-annotated")); got != annotatedTagOID {
+					t.Fatalf("annotated tag object ID = %q, want %q", got, annotatedTagOID)
+				}
+				if got := strings.TrimSpace(runDoctorWorkflowSourceGit(t, clonePath, "cat-file", "-t", annotatedTagOID)); got != "tag" {
+					t.Fatalf("annotated tag object type after sweep = %q, want tag", got)
+				}
+				if got := strings.TrimSpace(runDoctorWorkflowSourceGit(t, clonePath, "for-each-ref", "--format=%(contents)", "refs/tags/v-local-annotated")); got != "local annotated tag message" {
+					t.Fatalf("annotated tag message = %q, want %q", got, "local annotated tag message")
 				}
 			},
 		},

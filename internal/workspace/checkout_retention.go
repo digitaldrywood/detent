@@ -936,17 +936,28 @@ func gitDirRefsSafeToRetire(ctx context.Context, ceiling, gitDir string) bool {
 	if _, err := runCheckoutRetentionGit(ctx, ceiling, gitDir, "--git-dir="+gitDir, "rev-parse", "--verify", "--quiet", "refs/stash"); err == nil {
 		return false
 	}
-	heads, err := runCheckoutRetentionGit(ctx, ceiling, gitDir, "--git-dir="+gitDir, "for-each-ref", "--format=%(refname)", "refs/heads/")
+	refs, err := runCheckoutRetentionGit(ctx, ceiling, gitDir, "--git-dir="+gitDir, "for-each-ref", "--format=%(objecttype) %(refname)")
 	if err != nil {
 		return false
 	}
-	for _, line := range strings.Split(heads, "\n") {
-		if strings.HasPrefix(strings.TrimSpace(line), "refs/heads/detent/") {
+	hasRemote := false
+	for _, line := range strings.Split(refs, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		objectType, refName, ok := strings.Cut(line, " ")
+		if !ok || objectType != "commit" {
 			return false
 		}
+		if refName == "refs/stash" || strings.HasPrefix(refName, "refs/heads/detent/") {
+			return false
+		}
+		if strings.HasPrefix(refName, "refs/remotes/") {
+			hasRemote = true
+		}
 	}
-	remotes, err := runCheckoutRetentionGit(ctx, ceiling, gitDir, "--git-dir="+gitDir, "for-each-ref", "--count=1", "--format=%(refname)", "refs/remotes/")
-	if err != nil || strings.TrimSpace(remotes) == "" {
+	if !hasRemote {
 		return false
 	}
 	unpushed, err := runCheckoutRetentionGit(ctx, ceiling, gitDir, "--git-dir="+gitDir, "rev-list", "--count", "HEAD", "--all", "--reflog", "--not", "--remotes")
