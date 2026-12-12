@@ -6,6 +6,7 @@ import (
 	"time"
 
 	executioncontract "github.com/digitaldrywood/detent/internal/hubclient/execution"
+	"github.com/digitaldrywood/detent/internal/orchestrator"
 	"github.com/digitaldrywood/detent/internal/procgroup"
 	"github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/tracker"
@@ -218,6 +219,9 @@ func (e *nativeExecution) ClaimState(ctx context.Context) (executioncontract.Exe
 	opActive := opPending && !workerExited && !opStartedAt.IsZero() && now.Before(opStartedAt.Add(e.silentWindow()))
 	if !e.mu.TryLock() {
 		if !controller && !localWorker && !reviewing && !opActive {
+			if e.completionOwner.Load() || e.preparedPublisher.Load() {
+				return executioncontract.ExecutionState{Override: -1}, orchestrator.ErrSchedulingClaimAwaitingDelivery
+			}
 			return executioncontract.ExecutionState{Override: -1}, nil
 		}
 		if snap := e.deadlineSnapshot.Load(); snap != nil && snap.finalizing && !snap.deadline.IsZero() && !now.Before(snap.deadline) {
@@ -281,6 +285,10 @@ func (e *nativeExecution) ClaimState(ctx context.Context) (executioncontract.Exe
 		if (controller || localWorker) && !deadline.IsZero() && now.Before(deadline) {
 			e.mu.Unlock()
 			return executioncontract.ExecutionState{Override: 1}, nil
+		}
+		if !controller && !localWorker && (e.completionOwner.Load() || pending || !deadline.IsZero() && now.Before(deadline)) {
+			e.mu.Unlock()
+			return executioncontract.ExecutionState{Override: -1}, orchestrator.ErrSchedulingClaimAwaitingDelivery
 		}
 		var err error
 		if !pending && observation != nil && observation.Phase == "completed" {

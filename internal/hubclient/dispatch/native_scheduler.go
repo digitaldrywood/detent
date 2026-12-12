@@ -943,6 +943,9 @@ func (s *Scheduler) nativeClaimRenewable(ctx context.Context, claim nativeClaim)
 	localWorker := false
 	if execution := claim.execution; execution != nil {
 		state, err := execution.ClaimState(ctx)
+		if errors.Is(err, orchestrator.ErrSchedulingClaimAwaitingDelivery) && !s.now().Before(claim.deadline) {
+			return false, nil
+		}
 		if state.Override < 0 && errors.Is(err, runner.ErrExecutionAuthorityUnavailable) {
 			return false, errors.Join(orchestrator.ErrSchedulingClaimLost, err)
 		}

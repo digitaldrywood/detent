@@ -1,6 +1,7 @@
 package nativechange
 
 import (
+	"errors"
 	"io"
 	"net/http"
 	"reflect"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/hubclient/internal/scenariotest"
+	"github.com/digitaldrywood/detent/internal/orchestrator"
 	"github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
@@ -51,8 +53,12 @@ func TestNativeExecutionLandsReviewedVersion(t *testing.T) {
 				execution.completionOutageDeadline = execution.completionOutageDeadline.Add(-2 * time.Minute)
 				setup.Requests.Store(original)
 			}()
-			if _, err := setup.Scheduler.RenewClaim(t.Context(), setup.Issue.ID, time.Now()); err != nil {
-				t.Fatalf("outage discarded published completion: %v", err)
+			before := setup.Scheduler.ClaimHeartbeatDeadline(setup.Issue.ID)
+			if _, err := setup.Scheduler.RenewClaimHeartbeat(t.Context(), setup.Issue.ID, time.Now()); !errors.Is(err, orchestrator.ErrSchedulingClaimAwaitingDelivery) {
+				t.Fatalf("idle completion was renewed or discarded: %v", err)
+			}
+			if after := setup.Scheduler.ClaimHeartbeatDeadline(setup.Issue.ID); !after.Equal(before) {
+				t.Fatalf("idle completion moved lease deadline from %s to %s", before, after)
 			}
 
 		})
