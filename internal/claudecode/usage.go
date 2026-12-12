@@ -85,10 +85,12 @@ func (b *AgentBackend) ReadCapacity(ctx context.Context) (runner.CapacityObserva
 		AccountKnown: info.AccountKnown,
 		Status:       runner.CapacityStatus{Available: true, Detail: "Provider usage is diagnostic only"},
 	}
-	if infoErr == nil {
-		if info.Billing == "api_key" || info.AccountState == "signed_out" || (info.AccountKnown && info.AccountLabel == "" && info.Billing == "unknown") {
-			return obs, nil
-		}
+	if infoErr != nil {
+		obs.AccountLabel = ""
+		obs.AccountState = "unknown"
+		obs.AccountKnown = false
+	} else if info.Billing == "api_key" || info.AccountState == "signed_out" || (info.AccountKnown && info.AccountLabel == "" && info.Billing == "unknown") {
+		return obs, nil
 	}
 
 	token, tokenErr := b.readOAuthAccessToken(ctx, now)

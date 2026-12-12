@@ -22,8 +22,11 @@ func TestReadCapacityOAuthUsage(t *testing.T) {
 	expiredAt := now.Add(-time.Minute).UnixMilli()
 	validExpiry := now.Add(time.Hour).UnixMilli()
 
-	authStatusCmd := func(stdout string) CommandFactoryWithArgs {
+	authStatusCmd := func(stdout string, fail bool) CommandFactoryWithArgs {
 		return func(ctx context.Context, _ []string) *exec.Cmd {
+			if fail {
+				return exec.CommandContext(ctx, "sh", "-c", "exit 1")
+			}
 			return exec.CommandContext(ctx, "sh", "-c", "printf '%s' \"$1\"", "sh", stdout)
 		}
 	}
@@ -31,12 +34,15 @@ func TestReadCapacityOAuthUsage(t *testing.T) {
 	tests := []struct {
 		name           string
 		authStatusJSON string
+		authStatusFail bool
 		credsJSON      string
 		useKeychain    bool
 		usageStatus    int
 		usageBody      string
 		wantBilling    string
 		wantAccount    string
+		wantState      string
+		wantKnown      bool
 		want5h         *float64
 		wantWeekly     *float64
 		wantAvailable  bool
@@ -99,6 +105,23 @@ func TestReadCapacityOAuthUsage(t *testing.T) {
 			usageBody:      `{"error":"rate limited"}`,
 			wantBilling:    "subscription",
 			wantAccount:    "user@example.com",
+			wantState:      "signed_in",
+			wantKnown:      true,
+			wantAvailable:  true,
+			wantAPICalled:  true,
+		},
+		{
+			name:           "failed auth status with fresh oauth usage marks identity unknown",
+			authStatusFail: true,
+			credsJSON:      `{"claudeAiOauth":{"accessToken":"tok-file","expiresAt":` + jsonInt(validExpiry) + `}}`,
+			usageStatus:    http.StatusOK,
+			usageBody:      `{"five_hour":{"utilization":73.5,"resets_at":"` + reset5h + `"},"seven_day":{"utilization":81,"resets_at":"` + reset7d + `"}}`,
+			wantBilling:    "subscription",
+			wantAccount:    "",
+			wantState:      "unknown",
+			wantKnown:      false,
+			want5h:         floatPtr(73.5),
+			wantWeekly:     floatPtr(81),
 			wantAvailable:  true,
 			wantAPICalled:  true,
 		},
@@ -140,7 +163,7 @@ func TestReadCapacityOAuthUsage(t *testing.T) {
 			t.Cleanup(client.CloseIdleConnections)
 
 			backend, err := NewAgentBackend(Options{
-				CommandFactoryWithArgs: authStatusCmd(tt.authStatusJSON),
+				CommandFactoryWithArgs: authStatusCmd(tt.authStatusJSON, tt.authStatusFail),
 				ConfigDir:              configDir,
 				UsageURL:               server.URL,
 				HTTPClient:             client,
@@ -171,6 +194,9 @@ func TestReadCapacityOAuthUsage(t *testing.T) {
 			}
 			if obs.AccountLabel != tt.wantAccount {
 				t.Fatalf("AccountLabel = %q, want %q", obs.AccountLabel, tt.wantAccount)
+			}
+			if tt.wantState != "" && (obs.AccountState != tt.wantState || obs.AccountKnown != tt.wantKnown) {
+				t.Fatalf("AccountState/AccountKnown = (%q, %v), want (%q, %v)", obs.AccountState, obs.AccountKnown, tt.wantState, tt.wantKnown)
 			}
 			if obs.Status.Available != tt.wantAvailable {
 				t.Fatalf("Status.Available = %v, want %v", obs.Status.Available, tt.wantAvailable)

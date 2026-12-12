@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -783,6 +784,127 @@ func TestWithProviderUsageFileModeSignOutAndAccountSwitch(t *testing.T) {
 		}}, []*runner.ProviderUsage{usage})
 		if reports[0].AccountLabel != "agy@example.com" || reports[0].AccountState != "signed_in" || len(reports[0].UsageWindows) != 2 {
 			t.Fatalf("agy file report = %+v, want signed_in agy@example.com with both weekly and five_hour", reports[0])
+		}
+	})
+
+	t.Run("claude failed status probe with fresh usage clears stale email while full probe failure preserves fallback", func(t *testing.T) {
+		root := t.TempDir()
+		claudeDir := filepath.Join(root, "claude-profile")
+		if err := os.MkdirAll(claudeDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		validExpiry := now.Add(2 * time.Hour).UnixMilli()
+		if err := os.WriteFile(filepath.Join(claudeDir, ".credentials.json"), []byte(fmt.Sprintf(`{"claudeAiOauth":{"accessToken":"tok-seeded","expiresAt":%d}}`, validExpiry)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		modePath := filepath.Join(root, "status-mode")
+		if err := os.WriteFile(modePath, []byte("ok"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		scriptPath := filepath.Join(root, "fake-claude-partial")
+		script := fmt.Sprintf("#!/bin/sh\nif [ \"$(cat %q)\" = \"ok\" ]; then\n  printf '{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"email\":\"seeded@example.com\"}'\n  exit 0\nfi\nexit 1\n", modePath)
+		if err := os.WriteFile(scriptPath, []byte(script), 0o700); err != nil {
+			t.Fatal(err)
+		}
+
+		var usagePhase atomic.Int32
+		reset5h := now.Add(3 * time.Hour).Format(time.RFC3339)
+		reset7d := now.Add(96 * time.Hour).Format(time.RFC3339)
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			switch usagePhase.Load() {
+			case 0:
+				_, _ = fmt.Fprintf(w, `{"five_hour":{"utilization":22,"resets_at":%q},"seven_day":{"utilization":40,"resets_at":%q}}`, reset5h, reset7d)
+			case 1:
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = w.Write([]byte(`{"error":"upstream"}`))
+			default:
+				_, _ = fmt.Fprintf(w, `{"five_hour":{"utilization":77,"resets_at":%q},"seven_day":{"utilization":83,"resets_at":%q}}`, reset5h, reset7d)
+			}
+		}))
+		defer server.Close()
+		client := &http.Client{Transport: &http.Transport{}}
+		t.Cleanup(client.CloseIdleConnections)
+
+		currentTime := now
+		claudeCfg := workflowconfig.AgentBackend{
+			ID:      "claude",
+			Kind:    workflowconfig.AgentBackendClaudeCode,
+			Command: fmt.Sprintf("CLAUDE_CONFIG_DIR=%q %q", claudeDir, scriptPath),
+		}
+		claudeBackend, err := buildClaudeAgentBackendWithOptions(claudeCfg.Command, claudeCfg.ClaudeCodeOptions(), claudecode.Options{
+			UsageURL:   server.URL,
+			HTTPClient: client,
+			Now:        func() time.Time { return currentTime },
+		})
+		if err != nil {
+			t.Fatalf("buildClaudeAgentBackendWithOptions() error = %v", err)
+		}
+
+		usage := &runner.ProviderUsage{}
+		if _, err := usage.RefreshCapacity(t.Context(), claudeCfg, claudeBackend, currentTime); err != nil {
+			t.Fatalf("initial RefreshCapacity() error = %v", err)
+		}
+		baseReport := []providercapacity.Report{{
+			Provider:     "anthropic",
+			Backend:      "claude",
+			AccountAlias: "runner",
+			Models:       []string{"sonnet"},
+			Availability: "unknown",
+			ObservedAt:   currentTime,
+		}}
+		seeded := withProviderUsage(slices.Clone(baseReport), []*runner.ProviderUsage{usage})
+		if seeded[0].AccountLabel != "seeded@example.com" || seeded[0].AccountState != "signed_in" {
+			t.Fatalf("seeded report = %+v, want signed_in seeded@example.com", seeded[0])
+		}
+
+		if err := os.WriteFile(modePath, []byte("fail"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		usagePhase.Store(1)
+		currentTime = now.Add(2 * time.Minute)
+		if _, err := usage.RefreshCapacity(t.Context(), claudeCfg, claudeBackend, currentTime); err == nil {
+			t.Fatal("full-failure RefreshCapacity() error = nil, want error")
+		}
+		fallback := withProviderUsage(slices.Clone(seeded), []*runner.ProviderUsage{usage})
+		if fallback[0].AccountLabel != "seeded@example.com" || fallback[0].AccountState != "signed_in" || len(fallback[0].UsageWindows) != 2 || *fallback[0].UsageWindows[0].PercentUsed != 22 {
+			t.Fatalf("full-failure fallback report = %+v, want preserved seeded@example.com with 22%% five_hour", fallback[0])
+		}
+
+		usagePhase.Store(2)
+		currentTime = now.Add(4 * time.Minute)
+		if _, err := usage.RefreshCapacity(t.Context(), claudeCfg, claudeBackend, currentTime); err != nil {
+			t.Fatalf("partial-success RefreshCapacity() error = %v", err)
+		}
+		partial := withProviderUsage(slices.Clone(seeded), []*runner.ProviderUsage{usage})
+		if err := providercapacity.Validate(partial); err != nil {
+			t.Fatalf("Validate(partial) = %v", err)
+		}
+		heartbeatJSON, err := json.Marshal(partial)
+		if err != nil {
+			t.Fatalf("json.Marshal(partial) error = %v", err)
+		}
+		if strings.Contains(string(heartbeatJSON), "seeded@example.com") {
+			t.Fatalf("serialized heartbeat leaked stale email: %s", heartbeatJSON)
+		}
+		if !strings.Contains(string(heartbeatJSON), "77") || !strings.Contains(string(heartbeatJSON), "83") {
+			t.Fatalf("serialized heartbeat missing new usage percentages: %s", heartbeatJSON)
+		}
+		var decoded []providercapacity.Report
+		if err := json.Unmarshal(heartbeatJSON, &decoded); err != nil {
+			t.Fatalf("json.Unmarshal(heartbeatJSON) error = %v", err)
+		}
+		if len(decoded) != 1 || decoded[0].AccountState != "unknown" || decoded[0].AccountLabel != "" || decoded[0].Billing != "subscription" {
+			t.Fatalf("decoded partial report = %+v, want unknown empty label subscription", decoded)
+		}
+		byKind := make(map[string]float64, len(decoded[0].UsageWindows))
+		for _, win := range decoded[0].UsageWindows {
+			if win.PercentUsed != nil {
+				byKind[win.Kind] = *win.PercentUsed
+			}
+		}
+		if byKind["five_hour"] != 77 || byKind["weekly"] != 83 {
+			t.Fatalf("decoded usage windows = %v, want five_hour=77 weekly=83", byKind)
 		}
 	})
 
