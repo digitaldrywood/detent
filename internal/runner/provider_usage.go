@@ -321,7 +321,8 @@ func (u *ProviderUsage) observeCapacity(backend string, observation CapacityObse
 	}
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	if observation.AccountKnown || observation.AccountID != "" || strings.TrimSpace(observation.AccountLabel) != "" || (observation.AccountState != "" && observation.AccountState != "unknown") {
+	if observation.AccountKnown || observation.AccountID != "" || strings.TrimSpace(observation.AccountLabel) != "" ||
+		(observation.AccountState != "" && (observation.AccountState != "unknown" || err == nil)) {
 		u.observeAccountLocked(backend, observation.AccountID, observation.AccountLabel, observation.AccountState)
 	}
 	u.observeBillingLocked(backend, observation.Billing)
@@ -336,7 +337,7 @@ func (u *ProviderUsage) observeAccountAndBilling(backend, accountID, label, stat
 	}
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	if accountKnown || accountID != "" || strings.TrimSpace(label) != "" || (state != "" && state != "unknown") {
+	if accountKnown || accountID != "" || strings.TrimSpace(label) != "" || state != "" {
 		u.observeAccountLocked(backend, accountID, label, state)
 	}
 	u.observeBillingLocked(backend, billing)

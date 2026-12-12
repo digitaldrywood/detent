@@ -512,68 +512,103 @@ export function ProviderCapacityCell({
             <span className="max-w-32 truncate text-[11px] text-muted-foreground">{runnerName}</span>
           ) : null}
           {capacity.billing === "api_key" ? (
-            <Link
-              to="/usage"
-              onClick={(event) => event.stopPropagation()}
-              aria-label="View runner-reported API spend in Usage"
-              className="text-muted-foreground hover:underline"
-            >
-              API key
-            </Link>
+            <div className="flex flex-col gap-0.5">
+              {accountText ? (
+                <span
+                  data-provider-account=""
+                  className="max-w-44 truncate text-[11px] leading-tight text-muted-foreground"
+                >
+                  {accountText}
+                </span>
+              ) : null}
+              <Link
+                to="/usage"
+                onClick={(event) => event.stopPropagation()}
+                aria-label="View runner-reported API spend in Usage"
+                className="text-muted-foreground hover:underline"
+              >
+                API key
+              </Link>
+            </div>
           ) : windows.length > 0 ? (
-            <div className="grid grid-cols-[max-content_minmax(1.5rem,4.5rem)_2.25rem_2rem] gap-x-1.5 gap-y-1">
-              {windows.map((window) => {
-                const { stale, unknown, atRisk } = windowStatus(capacity, window, current);
-                const percent = window.percent_used;
-                const displayPercent = percent === undefined ? undefined : Math.round(percent);
-                const elapsed = windowElapsedPercent(window, current);
-                const dimmed = stale || unknown;
-                const tone = usageBarTone(percent, dimmed, elapsed);
-                const usage = `${window.kind.replaceAll("_", " ")} · ${displayPercent === undefined ? "Usage unknown" : `${displayPercent}% used`}${atRisk ? " · At risk" : stale ? " · Stale" : unknown ? " · Unknown" : ""}`;
-                return (
-                  <div
-                    key={window.kind}
-                    data-usage-window={window.kind}
-                    className="col-span-4 grid grid-cols-subgrid items-center text-[11px] leading-tight"
-                  >
-                    <span className="min-w-6 text-muted-foreground/80">{usageWindowShortLabel(window.kind)}</span>
-                    <UsageMeterBar
-                      percent={percent}
-                      displayPercent={displayPercent}
-                      elapsed={elapsed}
-                      tone={tone}
-                      dimmed={dimmed}
-                      usage={usage}
-                      widthClass="w-full"
-                    />
-                    <span className={cn("text-right tabular-nums", TEXT_TONE_CLASSES[tone])}>
-                      {displayPercent === undefined ? "?" : `${displayPercent}%`}
-                    </span>
-                    <span data-reset-countdown="" className="text-right text-muted-foreground/80 tabular-nums">
-                      {window.reset_at ? countdown(window.reset_at, current) : "–"}
-                    </span>
-                  </div>
-                );
-              })}
+            <div className="flex flex-col gap-1">
+              {accountText ? (
+                <span
+                  data-provider-account=""
+                  className="max-w-44 truncate text-[11px] leading-tight text-muted-foreground"
+                >
+                  {accountText}
+                </span>
+              ) : null}
+              <div className="grid grid-cols-[max-content_minmax(1.5rem,4.5rem)_2.25rem_2rem] gap-x-1.5 gap-y-1">
+                {windows.map((window) => {
+                  const { stale, unknown, atRisk } = windowStatus(capacity, window, current);
+                  const percent = window.percent_used;
+                  const displayPercent = percent === undefined ? undefined : Math.round(percent);
+                  const elapsed = windowElapsedPercent(window, current);
+                  const dimmed = stale || unknown;
+                  const tone = usageBarTone(percent, dimmed, elapsed);
+                  const usage = `${window.kind.replaceAll("_", " ")} · ${displayPercent === undefined ? "Usage unknown" : `${displayPercent}% used`}${atRisk ? " · At risk" : stale ? " · Stale" : unknown ? " · Unknown" : ""}`;
+                  return (
+                    <div
+                      key={window.kind}
+                      data-usage-window={window.kind}
+                      className="col-span-4 grid grid-cols-subgrid items-center text-[11px] leading-tight"
+                    >
+                      <span className="min-w-6 text-muted-foreground/80">{usageWindowShortLabel(window.kind)}</span>
+                      <UsageMeterBar
+                        percent={percent}
+                        displayPercent={displayPercent}
+                        elapsed={elapsed}
+                        tone={tone}
+                        dimmed={dimmed}
+                        usage={usage}
+                        widthClass="w-full"
+                      />
+                      <span className={cn("text-right tabular-nums", TEXT_TONE_CLASSES[tone])}>
+                        {displayPercent === undefined ? "?" : `${displayPercent}%`}
+                      </span>
+                      <span data-reset-countdown="" className="text-right text-muted-foreground/80 tabular-nums">
+                        {window.reset_at ? countdown(window.reset_at, current) : "–"}
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
             </div>
           ) : capacity.account_label ? (
-            <span className="max-w-28 truncate text-muted-foreground">{capacity.account_label}</span>
+            <span
+              data-provider-account=""
+              className="max-w-44 truncate text-[11px] leading-tight text-muted-foreground"
+            >
+              {capacity.account_label}
+            </span>
           ) : capacity.account_state === "signed_out" ? (
-            <span className="inline-flex items-center gap-1.5 text-muted-foreground">
+            <span data-provider-account="" className="inline-flex items-center gap-1.5 text-muted-foreground">
               <span aria-hidden="true" className="size-1.5 shrink-0 rounded-full bg-warning" />
               <span>Not signed in</span>
             </span>
           ) : (
-            <span className="inline-flex items-center gap-1.5 text-muted-foreground">
-              <span
-                aria-hidden="true"
-                className={cn(
-                  "size-1.5 shrink-0 rounded-full",
-                  capacity.state === "exhausted" || capacity.state === "cooldown" ? "bg-warning" : "bg-success",
-                )}
-              />
-              <span>{capacity.state === "exhausted" ? "Exhausted" : capacity.state === "cooldown" ? "Cooling down" : "Ready"}</span>
-            </span>
+            <div className="flex flex-col gap-0.5">
+              {accountText ? (
+                <span
+                  data-provider-account=""
+                  className="max-w-44 truncate text-[11px] leading-tight text-muted-foreground"
+                >
+                  {accountText}
+                </span>
+              ) : null}
+              <span className="inline-flex items-center gap-1.5 text-muted-foreground">
+                <span
+                  aria-hidden="true"
+                  className={cn(
+                    "size-1.5 shrink-0 rounded-full",
+                    capacity.state === "exhausted" || capacity.state === "cooldown" ? "bg-warning" : "bg-success",
+                  )}
+                />
+                <span>{capacity.state === "exhausted" ? "Exhausted" : capacity.state === "cooldown" ? "Cooling down" : "Ready"}</span>
+              </span>
+            </div>
           )}
         </TooltipTrigger>
         <TooltipPopup side="top" className={popupClass}>
