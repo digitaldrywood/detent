@@ -316,10 +316,14 @@ func TestNativeIssueContract(t *testing.T) {
 			requireNativeStatus(t, response, http.StatusOK)
 			issue = tracker.NativeIssue{}
 			decodeHubResponse(t, response, &issue)
-			if issue.State != "Blocked" || issue.IssueContract == nil || issue.IssueContract.HumanAction != "" || issue.IssueContract.ReturnState != "" {
+			wantState := "Blocked"
+			if test.untyped {
+				wantState = "Todo"
+			}
+			if issue.State != wantState || issue.IssueContract == nil || issue.IssueContract.HumanAction != "" || issue.IssueContract.ReturnState != "" {
 				t.Fatalf("worker hold wrote issue-contract hold fields: %+v", issue.IssueContract)
 			}
-			recovery := tracker.Transition{Mutation: tracker.Mutation{IdempotencyKey: "recover", LeaseID: fence.LeaseID, FencingToken: fence.FencingToken}, State: "Todo", Reason: "worker_progress", ReasonDetail: "recorded blocker recovery"}
+			recovery := tracker.Transition{Mutation: tracker.Mutation{IdempotencyKey: "recover"}, State: "Todo", Reason: "user_requested"}
 
 			fixed := complete
 			if test.machine {
@@ -329,14 +333,16 @@ func TestNativeIssueContract(t *testing.T) {
 			requireNativeStatus(t, response, http.StatusOK)
 			issue = tracker.NativeIssue{}
 			decodeHubResponse(t, response, &issue)
-			if issue.State != "Blocked" || issue.IssueContract.HumanAction != "" {
+			if issue.State != wantState || issue.IssueContract.HumanAction != "" {
 				t.Fatalf("human edit did not clear the contract action: %+v", issue.IssueContract)
 			}
-			recovery.ExpectedRevision = issue.Revision
-			response = performHubAPIRequest(t, f.service, http.MethodPost, path+"/workflow", worker, recovery)
-			requireNativeStatus(t, response, http.StatusOK)
-			issue = tracker.NativeIssue{}
-			decodeHubResponse(t, response, &issue)
+			if issue.State == "Blocked" {
+				recovery.ExpectedRevision = issue.Revision
+				response = performHubAPIRequest(t, f.service, http.MethodPost, path+"/workflow", f.token, recovery)
+				requireNativeStatus(t, response, http.StatusOK)
+				issue = tracker.NativeIssue{}
+				decodeHubResponse(t, response, &issue)
+			}
 			requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/leases/"+heldLease.LeaseID+"/release", worker, tracker.NativeLeaseMutation{FencingToken: fence.FencingToken, Reason: "completed"}), http.StatusNoContent)
 			check(true, true)
 			if strings.TrimSpace(issue.IssueContract.ReturnState) != "" {
@@ -683,13 +689,13 @@ func TestNativeIssueContractWriteBoundaries(t *testing.T) {
 		{name: "human Backlog", operation: "create", state: "Backlog", allowed: true},
 		{name: "machine Backlog", operation: "create", state: "Backlog", machine: true, allowed: true},
 
-		{name: "move to Todo", operation: "move", state: "Todo"},
+		{name: "move to Todo", operation: "move", state: "Todo", allowed: true},
 		{name: "edit Todo", operation: "edit", state: "Todo"},
 		{name: "create without policy", operation: "create", state: "Todo", noPolicy: true},
-		{name: "move without policy", operation: "move", state: "Todo", noPolicy: true},
+		{name: "move without policy", operation: "move", state: "Todo", noPolicy: true, allowed: true},
 		{name: "edit without policy", operation: "edit", state: "Todo", noPolicy: true},
 		{name: "create config error", operation: "create", state: "Todo", configError: true},
-		{name: "move config error", operation: "move", state: "Todo", configError: true},
+		{name: "move malformed template config", operation: "move", state: "Todo", configError: true, allowed: true},
 		{name: "edit config error", operation: "edit", state: "Todo", configError: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {

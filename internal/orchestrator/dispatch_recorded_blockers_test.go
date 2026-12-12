@@ -16,15 +16,15 @@ import (
 	"github.com/digitaldrywood/detent/internal/workpad"
 )
 
-func TestDispatchRecordedPullRequestBlocker(t *testing.T) {
+func TestDispatchRechecksCurrentEdgesIgnoringRecordedPullRequestBlocker(t *testing.T) {
 	for _, tt := range []struct {
 		name     string
 		mutation string
 		missing  bool
 		retry    bool
 	}{
-		{name: "open PR across ten ticks"},
-		{name: "unverifiable reference", missing: true},
+		{name: "active dependency across ten ticks"},
+		{name: "missing reference is diagnostic", missing: true},
 		{name: "due retry", retry: true},
 		{name: "dispatch failure after lane write", mutation: "dispatch"},
 		{name: "retry poll lane write", mutation: "poll"},
@@ -39,7 +39,7 @@ func TestDispatchRecordedPullRequestBlocker(t *testing.T) {
 				issue.BlockedBy = []connector.BlockedRef{{Identifier: "digitaldrywood/detent#2635", Source: connector.BlockedRefSourceNative}}
 			}
 			issue.WorkpadSignal = &workpad.Signal{Source: workpad.SourceStructured, Status: workpad.StatusBlocked, Blockers: []workpad.Blocker{typedTestBlocker(workpad.Predicate{Type: workpad.PredicatePullRequestState, Identifier: "digitaldrywood/detent#2635", States: []string{"open"}})}}
-			blocker := connector.Issue{ID: "2635", Identifier: "digitaldrywood/detent#2635", State: "Done", Closed: true, PullRequest: &connector.PullRequest{State: "open"}}
+			blocker := connector.Issue{ID: "2635", Identifier: "digitaldrywood/detent#2635", State: "Todo", PullRequest: &connector.PullRequest{State: "open"}}
 			tracker := &blockerEvidenceTestConnector{dependencyAutoUnblockConnector: &dependencyAutoUnblockConnector{hydratedIssues: []connector.Issue{issue}, blockers: []connector.Issue{blocker}}}
 			if tt.missing {
 				tracker.blockers = nil
@@ -96,6 +96,14 @@ func TestDispatchRecordedPullRequestBlocker(t *testing.T) {
 				return
 			}
 
+			if tt.missing {
+				orch.dispatchReadyIssues(t.Context(), &state, []connector.Issue{issue}, now)
+				if len(state.Running) != 1 || tracker.identifierBatches != 0 {
+					t.Fatalf("reported prerequisite without a current edge vetoed dispatch: %+v", state.SchedulerDecisions)
+				}
+				return
+			}
+
 			for tick := range 10 {
 				orch.dispatchReadyIssues(t.Context(), &state, []connector.Issue{issue}, now.Add(time.Duration(tick)*time.Minute))
 				if !tt.missing && tracker.identifierBatches != tick+1 {
@@ -107,11 +115,11 @@ func TestDispatchRecordedPullRequestBlocker(t *testing.T) {
 				if tt.retry && !reflect.DeepEqual(state.Retry[issue.ID], savedRetry) {
 					t.Fatalf("tick %d lost saved retry: %+v", tick, state.Retry)
 				}
-				if len(state.Blocked) != 0 {
-					t.Fatal("dependency wait created a park")
+				if blocked, held := state.Blocked[issue.ID]; held && blocked.Source != BlockedSourceDependency {
+					t.Fatal("dependency wait created an independent hold")
 				}
 			}
-			blocker.PullRequest = &connector.PullRequest{State: "merged"}
+			blocker.State, blocker.Closed = "Done", true
 			tracker.blockers = []connector.Issue{blocker}
 			orch.dispatchReadyIssues(t.Context(), &state, []connector.Issue{issue}, now.Add(11*time.Minute))
 			if len(state.Running) != 1 {
@@ -132,7 +140,7 @@ func (c *dispatchReferenceMutationConnector) UpdateIssueState(ctx context.Contex
 		return err
 	}
 	if id == c.writerID {
-		c.blockers[0].PullRequest = &connector.PullRequest{State: "merged"}
+		c.blockers[0].State, c.blockers[0].Closed = "Done", true
 		if c.failAfterWrite {
 			return errors.New("lane written, response lost")
 		}
@@ -158,9 +166,9 @@ func (c *queuedRecordedBlockerConnector) FetchIssueStatesByIDs(context.Context, 
 	return []connector.Issue{c.fresh}, nil
 }
 
-func TestQueuedDispatchRechecksRecordedBlockers(t *testing.T) {
-	for _, prState := range []string{"open", "merged"} {
-		t.Run(prState, func(t *testing.T) {
+func TestQueuedDispatchRechecksCurrentDependencies(t *testing.T) {
+	for _, blocked := range []bool{false, true} {
+		t.Run(fmt.Sprintf("dependency_open=%t", blocked), func(t *testing.T) {
 			now := time.Now()
 			cfg := normalizeConfig(Config{Project: scheduler.ProjectCandidate{ID: "project"}, MaxConcurrentAgents: 1, ActiveStates: []string{"Todo"}, TerminalStates: []string{"Done"}})
 			issue := dispatchTestIssue("2470", "Todo")
@@ -183,14 +191,17 @@ func TestQueuedDispatchRechecksRecordedBlockers(t *testing.T) {
 			if len(o.globalDispatchPending) != 1 {
 				t.Fatalf("not queued: %+v", state.SchedulerDecisions)
 			}
-			tracker.blockers[0].PullRequest = &connector.PullRequest{State: prState}
+			if blocked {
+				tracker.fresh.BlockedBy = []connector.BlockedRef{{Identifier: blocker.Identifier, Source: connector.BlockedRefSourceNative}}
+				tracker.blockers[0].State = "Todo"
+			}
 			if err := gate.Release(held); err != nil {
 				t.Fatal(err)
 			}
 			o.dispatchGrantedRequests(t.Context(), &state, now.Add(time.Second))
-			wantRunning := prState == "merged"
+			wantRunning := !blocked
 			if (len(state.Running) == 1) != wantRunning {
-				t.Fatalf("running = %d for PR %s", len(state.Running), prState)
+				t.Fatalf("running = %d with open dependency = %t", len(state.Running), blocked)
 			}
 			if !wantRunning && gate.PoolSnapshot().Used != 0 {
 				t.Fatal("blocked grant leaked capacity")
@@ -221,7 +232,7 @@ func TestQueuedDispatchUsesCurrentWorkpad(t *testing.T) {
 				fresh:                        fresh,
 			}}
 			comment := func(status, action string) connector.IssueComment {
-				return connector.IssueComment{Body: "## Codex Workpad\n\n```detent-status\nschema: 1\nstatus: " + status + "\nblockers: []\nhuman_action: " + action + "\n```"}
+				return connector.IssueComment{AuthorAuthorized: true, Body: "## Codex Workpad\n\n```detent-status\nschema: 1\nstatus: " + status + "\nblockers: []\nhuman_action: " + action + "\n```"}
 			}
 			tracker.comments = []connector.IssueComment{comment("in_progress", "null")}
 			tracker.fresh.Comments = append([]connector.IssueComment(nil), tracker.comments...)
@@ -264,7 +275,7 @@ func (c *commentRecordedBlockerConnector) FetchIssueComments(context.Context, co
 	return c.comments, c.commentErr
 }
 
-func TestDispatchLoadsRecordedBlockerComments(t *testing.T) {
+func TestDispatchDoesNotRequireHistoricalBlockerComments(t *testing.T) {
 	for _, tt := range []struct {
 		name              string
 		readError         bool
@@ -294,25 +305,14 @@ func TestDispatchLoadsRecordedBlockerComments(t *testing.T) {
 			state := newState(cfg)
 			now := time.Now()
 			o.dispatchReadyIssues(t.Context(), &state, []connector.Issue{issue}, now)
-			if len(state.Running) != 0 {
-				t.Fatal("dispatched without clear Workpad evidence")
-			}
-			if tt.readError {
-				if got := state.SchedulerDecisions[0].Reason; got != dispatchSkipTrackerUnavailable {
-					t.Fatalf("skip reason = %s, want tracker unavailability", got)
-				}
-			}
-			tracker.commentErr = nil
-			tracker.blockers[0].PullRequest = &connector.PullRequest{State: "merged"}
-			o.dispatchReadyIssues(t.Context(), &state, []connector.Issue{issue}, now.Add(time.Minute))
 			if len(state.Running) != 1 {
-				t.Fatal("cleared comments did not release dispatch")
+				t.Fatalf("historical comment vetoed dispatch: %+v", state.SchedulerDecisions)
 			}
 		})
 	}
 }
 
-func TestDispatchCommentFailureRecordsInstanceEvidence(t *testing.T) {
+func TestDispatchIgnoresOptionalCommentReadFailure(t *testing.T) {
 	for _, retrying := range []bool{false, true} {
 		t.Run(fmt.Sprint("retry=", retrying), func(t *testing.T) {
 			cfg := normalizeConfig(Config{MaxConcurrentAgents: 1, ActiveStates: []string{"Todo"}})
@@ -325,22 +325,19 @@ func TestDispatchCommentFailureRecordsInstanceEvidence(t *testing.T) {
 			for tick := range 2 {
 				if retrying {
 					state.Retry[issue.ID] = saved
-					_, _, reason := o.liveDispatchPlanner(t.Context(), nil).retryAction(&state, issue, saved, now.Add(time.Duration(tick)*time.Second))
-					if reason != dispatchSkipTrackerUnavailable {
+					_, _, reason := o.liveDispatchPlanner(t.Context()).retryAction(&state, issue, saved, now.Add(time.Duration(tick)*time.Second))
+					if reason != "" {
 						t.Fatalf("reason = %s", reason)
 					}
-					if !reflect.DeepEqual(state.Retry[issue.ID], saved) {
-						t.Fatal("tracker failure discarded retry")
-					}
 				} else {
-					decision := o.liveDispatchPlanner(t.Context(), nil).dispatchableIssueDecision(issue, &state, false, now.Add(time.Duration(tick)*time.Second), "")
-					if decision.reason != dispatchSkipTrackerUnavailable {
+					decision := o.liveDispatchPlanner(t.Context()).dispatchableIssueDecision(issue, &state, false, now.Add(time.Duration(tick)*time.Second), "")
+					if !decision.dispatchable {
 						t.Fatalf("decision = %+v", decision)
 					}
 				}
 			}
-			if state.TrackerUnavailable == nil || state.TrackerUnavailable.Operation != "issue_comments" {
-				t.Fatalf("missing instance outage: %+v", state.TrackerUnavailable)
+			if state.TrackerUnavailable != nil {
+				t.Fatalf("optional comments opened an outage: %+v", state.TrackerUnavailable)
 			}
 			if len(state.Blocked) != 0 {
 				t.Fatal("tracker failure parked issue")
@@ -356,7 +353,7 @@ func TestRecordedBlockerDispatchOwnership(t *testing.T) {
 			wantDispatch        bool
 		}{
 			{name: "instance report", owner: workpad.BlockerOwnerInstance, wantDispatch: true},
-			{name: "human report", owner: workpad.BlockerOwnerHuman},
+			{name: "human blocker without a question", owner: workpad.BlockerOwnerHuman, wantDispatch: true},
 			{name: "instance and human action", owner: workpad.BlockerOwnerInstance, action: "make skill available or waive it"},
 		} {
 			t.Run(fmt.Sprintf("%s/retry=%t", tc.name, retry), func(t *testing.T) {
@@ -384,7 +381,7 @@ func TestRecordedBlockerDispatchOwnership(t *testing.T) {
 					if tc.action != "" {
 						want = tc.action
 					}
-					if d.Reason != dispatchSkipBlockedByDependency || !strings.Contains(d.WaitReason, want) {
+					if d.Reason != dispatchSkipBlocked || !strings.Contains(d.WaitReason, want) {
 						t.Fatalf("decision=%+v, want evidence %q", d, want)
 					}
 				}
@@ -438,11 +435,11 @@ func TestWorkpadHumanActionSnapshot(t *testing.T) {
 func TestDispatchParkReasonRemainsVisible(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
-		name, reason, recovery, want string
+		name, reason, recovery string
 	}{
-		{name: "park and recovery", reason: workpadBlockedUnactionedReason, recovery: "park_acknowledgement_required", want: workpadBlockedUnactionedReason + ": park_acknowledgement_required"},
-		{name: "park only", reason: "no_progress_limit", want: "no_progress_limit"},
-		{name: "recovery only", recovery: "park_acknowledgement_required", want: "park_acknowledgement_required"},
+		{name: "park and recovery", reason: workpadBlockedUnactionedReason, recovery: "park_acknowledgement_required"},
+		{name: "park only", reason: "no_progress_limit"},
+		{name: "recovery only", recovery: "park_acknowledgement_required"},
 		{name: "legacy unknown hold"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -452,8 +449,9 @@ func TestDispatchParkReasonRemainsVisible(t *testing.T) {
 			state.Blocked[issue.ID] = Blocked{Issue: issue, Reason: tc.reason, RecoveryReason: tc.recovery}
 			p := dispatchPlanner{cfg: cfg}
 			got := p.dispatchableIssueDecision(issue, &state, false, time.Now(), "")
-			if got.dispatchable || got.reason != dispatchSkipBlocked || got.detail != tc.want {
-				t.Fatalf("decision=%+v, want existing blocked reason with detail %q", got, tc.want)
+			held := state.Blocked[issue.ID]
+			if !got.dispatchable || held.Reason != tc.reason || held.RecoveryReason != tc.recovery {
+				t.Fatalf("historical park should be diagnostic only: decision=%+v held=%+v", got, held)
 			}
 		})
 	}

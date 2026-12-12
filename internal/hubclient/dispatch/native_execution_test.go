@@ -870,13 +870,11 @@ func TestNativeGuardDeadlineAndRenewal(t *testing.T) {
 					})
 					fixtureClient(client).requests.Store(mockTransport)
 					fixtureClient(client).renewals.Store(mockTransport)
-					if name == "guard during native finish" {
-						guarded, stopGuard, err = execution.Guard(t.Context())
-						if err != nil {
-							t.Fatal(err)
-						}
-						synctest.Wait()
+					guarded, stopGuard, err = execution.Guard(t.Context())
+					if err != nil {
+						t.Fatal(err)
 					}
+					synctest.Wait()
 					finished := make(chan error, 1)
 					go func() { finished <- scheduler.ReleaseClaim(guarded, id, "released") }()
 					<-started

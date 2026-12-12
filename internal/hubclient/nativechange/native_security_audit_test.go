@@ -38,7 +38,7 @@ func TestNativeSecurityAuditReusesUnchangedVerdict(t *testing.T) {
 		blocked   bool
 		human     bool
 	}{
-		{name: "undecidable audit retains human hold", decisions: []string{"commented"}, human: true},
+		{name: "undecidable audit retains unresolved evidence", decisions: []string{"commented"}, human: true},
 		{name: "approved", decisions: []string{"approved"}},
 		{name: "blocking audit", decisions: []string{"changes_requested"}, blocked: true},
 		{name: "earlier pass does not clear block", decisions: []string{"approved", "changes_requested"}, blocked: true},
@@ -92,14 +92,12 @@ func TestNativeSecurityAuditReusesUnchangedVerdict(t *testing.T) {
 				t.Fatalf("unchanged terminal audit was scheduled again: %+v, %v", input, err)
 			}
 			if tc.human {
-				disposition := execution.preparedDisposition
-				if disposition == nil || disposition.Status != "blocked" || !disposition.HumanAction || disposition.ReasonCode != "" || disposition.Blockers || len(disposition.BlockerEvidence) != 0 || execution.change.Reviewed {
-					t.Fatalf("existing human_action park was not used: %+v", disposition)
+				audit := execution.change.SecurityAudit
+				if execution.preparedDisposition != nil || execution.change.Reviewed || audit == nil {
+					t.Fatalf("unresolved audit lost evidence or fabricated a human action: %+v", execution.change)
 				}
-				for _, text := range []string{"auth", "first verdict undetermined", "higher-model verdict undetermined", "Whether the caller validates tenant authorization"} {
-					if !strings.Contains(execution.preparedMessage, text) || !strings.Contains(disposition.FinalSummary, text) {
-						t.Fatalf("completion missing %q", text)
-					}
+				if !strings.Contains(audit.Run.RepairEvidence(), "Whether the caller validates tenant authorization") {
+					t.Fatalf("unresolved fact was discarded: %+v", audit)
 				}
 			}
 			if tc.blocked && (execution.change.Reviewed || execution.change.SecurityAudit == nil || execution.change.SecurityAudit.Verdict != "rework" || len(execution.change.SecurityAudit.Run.Findings) != 1) {

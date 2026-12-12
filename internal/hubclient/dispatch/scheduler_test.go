@@ -390,9 +390,9 @@ func TestNativeOptionalReportsNegotiateHubSupport(t *testing.T) {
 		landingCapacity  int
 		landingSupported bool
 	}{
-		{name: "old Hub state ranking", states: []string{"Merging"}, wantWait: true},
-		{name: "old Hub label ranking", labels: []string{"hotfix"}, wantWait: true},
-		{name: "old Hub unblocker ranking", unblocker: true, preview: true, wantWait: true},
+		{name: "old Hub state ranking", states: []string{"Merging"}},
+		{name: "old Hub label ranking", labels: []string{"hotfix"}},
+		{name: "old Hub unblocker ranking", unblocker: true, preview: true},
 		{name: "old Hub without ranking"},
 		{name: "compatible Hub claim", supported: true, states: []string{"Merging"}, labels: []string{"hotfix"}, unblocker: true},
 		{name: "compatible Hub preview", supported: true, preview: true, states: []string{"Merging"}, labels: []string{"hotfix"}, unblocker: true},

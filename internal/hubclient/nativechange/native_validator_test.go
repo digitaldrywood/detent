@@ -303,6 +303,7 @@ func TestNativePrepareReviewAcrossAttempts(t *testing.T) {
 				name            string
 				code            string
 				previousVersion string
+				wantReady       bool
 				mutate          func(*tracker.ChangeDetail)
 				prepare         func(*nativeExecution)
 			}{
@@ -315,7 +316,7 @@ func TestNativePrepareReviewAcrossAttempts(t *testing.T) {
 				{name: "incomplete disposition", code: "disposition_incomplete", prepare: func(e *nativeExecution) { e.preparedDisposition.Status = "private status" }},
 				{name: "blockers", code: "disposition_blockers", prepare: func(e *nativeExecution) { e.preparedDisposition.Blockers = true }},
 				{name: "human action", code: "disposition_human_action", prepare: func(e *nativeExecution) { e.preparedDisposition.HumanAction = true }},
-				{name: "reason", code: "disposition_reason", prepare: func(e *nativeExecution) { e.preparedDisposition.ReasonCode = "private reason" }},
+				{name: "reason without blockers", wantReady: true, prepare: func(e *nativeExecution) { e.preparedDisposition.ReasonCode = "private reason" }},
 				{name: "no change", code: "no_change_source_mismatch", prepare: func(e *nativeExecution) { e.change.NoChange = &tracker.NativeNoChangeCompletion{} }},
 				{name: "changed current version", code: "version_not_current", previousVersion: "version_previous"},
 				{name: "landed current version", code: "version_not_current", mutate: func(d *tracker.ChangeDetail) { d.Change.Landed = &tracker.ChangeLanding{VersionID: ref.VersionID} }},
@@ -329,7 +330,7 @@ func TestNativePrepareReviewAcrossAttempts(t *testing.T) {
 				{name: "attempt", code: "source_owner_mismatch", mutate: func(d *tracker.ChangeDetail) { d.Versions[0].AttemptID = "attempt_other" }},
 				{name: "run", code: "source_owner_mismatch", mutate: func(d *tracker.ChangeDetail) { d.Versions[0].RunID = "run_other" }},
 				{name: "unrecovered source", code: "source_owner_mismatch", prepare: func(e *nativeExecution) { e.recoveredSource = nil }},
-				{name: "unrecorded source owner", code: "source_owner_mismatch", prepare: func(e *nativeExecution) { e.claim.recovery.Attempts = nil }},
+				{name: "source owner absent from attempt history", wantReady: true, prepare: func(e *nativeExecution) { e.claim.recovery.Attempts = nil }},
 			} {
 				t.Run(test.name, func(t *testing.T) {
 					savedChange, savedDisposition := second.change, second.preparedDisposition
@@ -370,6 +371,12 @@ func TestNativePrepareReviewAcrossAttempts(t *testing.T) {
 						second.change.VersionID = test.previousVersion
 					}
 					err := second.PrepareReview(t.Context(), expected)
+					if test.wantReady {
+						if err != nil {
+							t.Fatalf("valid version could not be reviewed: %v", err)
+						}
+						return
+					}
 					if test.code == "" {
 						var readErr *runner.NativeImplementationReviewError
 						if !errors.As(err, &readErr) || !errors.Is(err, ErrUnavailable) {

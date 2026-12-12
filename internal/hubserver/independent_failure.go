@@ -6,9 +6,9 @@ import (
 	"fmt"
 	"reflect"
 	"slices"
-	"strings"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/failureattribution"
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
@@ -125,7 +125,7 @@ func (s *Service) prepareIndependentRepairs(ctx context.Context, scope hubscope.
 			repairPlan.Issue.Terminal = selection.Terminal
 			if repairPlan.Issue.WorkItemID == item {
 				out.refusal = "Dependencies cannot form a cycle"
-			} else if repairPlan.Issue.Terminal && (repairPlan.Issue.State == "Cancelled" || strings.Contains(strings.ToLower(repairPlan.Issue.Body), "detent:no-dispatch")) {
+			} else if repairPlan.Issue.Terminal && (repairPlan.Issue.State == "Cancelled" || connector.DispatchOptOut(repairPlan.Issue.Body)) {
 				out.refusal = "Repair owner is terminal and cannot accept new work"
 			} else if !repairPlan.Issue.Terminal {
 				if request.Priority != nil && (repairPlan.Issue.Priority == nil || *request.Priority < *repairPlan.Issue.Priority) {

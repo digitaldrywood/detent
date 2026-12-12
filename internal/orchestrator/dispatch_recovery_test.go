@@ -146,8 +146,8 @@ func TestPullRequestHydrationRecoveryKeepsAdmissionWithFreshEvidence(t *testing.
 	unavailable := dispatchTestIssueWithUnavailablePullRequestHydration("issue-pr", "Rework")
 	unavailable.PullRequest.HydrationUnavailableReason = "rest_budget_reserved"
 	orch.prepareDispatchCandidates(context.Background(), &state, []connector.Issue{unavailable}, now)
-	if decision := orch.dispatchPlanner().dispatchableIssueDecision(unavailable, &state, false, now, ""); decision.dispatchable || decision.reason != dispatchSkipPullRequestHydration {
-		t.Fatalf("unavailable PR decision = %#v, want conservative hydration refusal", decision)
+	if decision := orch.dispatchPlanner().dispatchableIssueDecision(unavailable, &state, false, now, ""); !decision.dispatchable {
+		t.Fatalf("unavailable PR prevented repair: %#v", decision)
 	}
 
 	recovered := dispatchTestIssueWithPullRequest("issue-pr", "Rework", "OPEN")

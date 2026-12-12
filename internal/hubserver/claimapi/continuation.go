@@ -26,9 +26,8 @@ type localContinuationKey struct {
 }
 
 type localContinuationValue struct {
-	cursor       claimstore.CandidateCursor
-	orgWatermark int64
-	expiresAt    time.Time
+	cursor    claimstore.CandidateCursor
+	expiresAt time.Time
 }
 
 type shortlistContinuationKey struct {

@@ -591,6 +591,22 @@ func TestNativeClaimTenantPersistsProviderReservationAtomicallyAndReplaysIt(t *t
 	if len(sharedPreview.Items) != 2 || !slices.Contains([]tracker.NativeWorkItemID{items[0].WorkItemID, items[1].WorkItemID}, sharedPreview.Items[0].WorkItemID) || !slices.Contains([]tracker.NativeWorkItemID{items[0].WorkItemID, items[1].WorkItemID}, sharedPreview.Items[1].WorkItemID) || sharedPreview.Items[0].WorkItemID == sharedPreview.Items[1].WorkItemID {
 		t.Fatalf("two-candidate preview order = %+v", sharedPreview.Items)
 	}
+	if err := withMissingDetail(plan.Version.PayloadObjectKey, func() error {
+		response := performHubAPIRequest(t, service, http.MethodPost, claimPath+"/preview", secret, tracker.NativeCapacityPreview{NativeClaim: previewClaim, Limit: 2})
+		if response.Code != http.StatusOK {
+			return fmt.Errorf("missing item body failed the page: %d", response.Code)
+		}
+		var page tracker.NativeCapacityPage
+		if err := json.Unmarshal(response.Body.Bytes(), &page); err != nil {
+			return err
+		}
+		if len(page.Items) != 1 || page.Items[0].WorkItemID != items[1].WorkItemID || page.Next == 0 {
+			return fmt.Errorf("missing item body lost healthy neighbor or cursor: %+v", page)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 	sharedPreviewResponse = performHubAPIRequest(t, service, http.MethodPost, claimPath+"/preview", secret, tracker.NativeCapacityPreview{NativeClaim: previewClaim, Limit: 1})
 	requireNativeStatus(t, sharedPreviewResponse, http.StatusOK)
 	var singlePreview tracker.NativeCapacityPage

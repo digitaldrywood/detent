@@ -68,7 +68,7 @@ func (revisionSource) PushItemPhase(context.Context, workspace.Info, workspace.I
 
 func TestPlanQuestionOwnsTheDraft(t *testing.T) {
 	t.Parallel()
-	for _, name := range []string{"replacement question", "draft contains status", "draft contains unfinished status", "long human draft", "review turn limit", "automated approval followed by human review"} {
+	for _, name := range []string{"replacement question", "draft contains status", "draft contains unfinished status", "long human draft", "review turn limit", "malformed review", "omitted findings", "automated approval followed by human review"} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			const draft = "Add a README example."
@@ -92,11 +92,25 @@ func TestPlanQuestionOwnsTheDraft(t *testing.T) {
 			request := Request{
 				Execution: publication, Backend: revisionSource{}, Now: time.Now,
 				Continuation: &tracker.NativePhaseContinuation{Plan: plan},
-				HumanReview:  true, AutomatedReview: name == "review turn limit" || name == "automated approval followed by human review",
+				HumanReview:  true, AutomatedReview: name == "review turn limit" || name == "malformed review" || name == "omitted findings" || name == "automated approval followed by human review",
 				Prompt: func() (string, error) { return "Draft the plan.", nil },
 				OpenAgent: func() (func(context.Context, string) (string, error), error) {
-					return func(context.Context, string) (string, error) {
+					return func(_ context.Context, prompt string) (string, error) {
 						turns++
+						if name == "malformed review" || name == "omitted findings" {
+							switch turns {
+							case 2:
+								if name == "omitted findings" {
+									return "CHANGES REQUESTED", nil
+								}
+								return "The draft looks good.", nil
+							case 3:
+								if !strings.HasPrefix(prompt, "Independently review") || !strings.Contains(prompt, draft) || !strings.Contains(prompt, "Previous review response:") {
+									t.Fatalf("review retry lost draft or parse feedback: %q", prompt)
+								}
+								return "APPROVED", nil
+							}
+						}
 						if turns > 1 {
 							if name == "automated approval followed by human review" {
 								return "APPROVED", nil

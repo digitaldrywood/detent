@@ -217,6 +217,9 @@ func (e *nativeExecution) ClaimState(ctx context.Context) (executioncontract.Exe
 	e.workerLaunchMu.Unlock()
 	opActive := opPending && !workerExited && !opStartedAt.IsZero() && now.Before(opStartedAt.Add(e.silentWindow()))
 	if !e.mu.TryLock() {
+		if !controller && !localWorker && !reviewing && !opActive {
+			return executioncontract.ExecutionState{Override: -1}, nil
+		}
 		if snap := e.deadlineSnapshot.Load(); snap != nil && snap.finalizing && !snap.deadline.IsZero() && !now.Before(snap.deadline) {
 			if controller {
 				e.cancelExecution(errors.Join(runner.ErrWorkerProcessReap, errors.New("finalization deadline expired")))
@@ -275,7 +278,7 @@ func (e *nativeExecution) ClaimState(ctx context.Context) (executioncontract.Exe
 	}
 	if pending || prepared {
 		deadline := e.completionDeadline(observation)
-		if !deadline.IsZero() && now.Before(deadline) {
+		if (controller || localWorker) && !deadline.IsZero() && now.Before(deadline) {
 			e.mu.Unlock()
 			return executioncontract.ExecutionState{Override: 1}, nil
 		}

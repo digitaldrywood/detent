@@ -99,6 +99,66 @@ func removeFixtureBlob(t *testing.T, dir, oid string) {
 	}
 }
 
+func TestLocalGitRestoresExactPushedHeadWithoutBundle(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name                  string
+		pushed, corruptDigest bool
+	}{
+		{name: "pushed exact head", pushed: true},
+		{name: "pushed head with a corrupt recorded diff digest", pushed: true, corruptDigest: true},
+		{name: "unpublished reviewed head"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			source, remote := initSourceRepo(t), initBareRemote(t)
+			const repository = "https://github.com/example-org/example-project"
+			runGit(t, source, "remote", "add", "origin", repository)
+			runGit(t, source, "config", "url."+remote+".insteadOf", repository)
+			runGit(t, source, "push", "origin", "main")
+			receiver := filepath.Join(t.TempDir(), "receiver")
+			runGit(t, source, "clone", "--no-local", remote, receiver)
+			runGit(t, receiver, "remote", "set-url", "origin", repository)
+			runGit(t, receiver, "config", "url."+remote+".insteadOf", repository)
+			base := strings.TrimSpace(runGit(t, source, "rev-parse", "HEAD"))
+			writeFileDiffFile(t, source, "retained.txt", "committed change")
+			runGit(t, source, "add", "retained.txt")
+			runGit(t, source, "commit", "-m", "retain change")
+			head := strings.TrimSpace(runGit(t, source, "rev-parse", "HEAD"))
+			capture, err := CaptureChangeSource(t.Context(), source, base, head)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if test.pushed {
+				runGit(t, source, "push", "origin", "HEAD:refs/heads/change")
+			}
+			backend, err := NewLocalGit(LocalGitOptions{Root: filepath.Join(t.TempDir(), "workspaces"), SourceRoot: receiver, AutoBranch: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if test.corruptDigest {
+				capture.Source.DiffSHA256 = strings.Repeat("d", 64)
+			}
+			result := &ChangeSource{Version: tracker.ChangeVersion{ID: "version", ChangeVersionInput: tracker.ChangeVersionInput{BaseSHA: base, HeadSHA: head, Repository: repository, Source: &capture.Source}}}
+			info, err := backend.Create(t.Context(), Issue{ProjectID: "example", Identifier: "example#1", Source: result, FreshCheckout: true})
+			switch {
+			case !test.pushed:
+				if !errors.Is(err, ErrChangeSourceUnavailable) || info.Path != "" || result.VerifiedGit {
+					t.Fatalf("unpublished reviewed head was replaced: %+v %v", info, err)
+				}
+			case test.corruptDigest:
+				if err == nil || info.Path != "" || result.VerifiedGit {
+					t.Fatalf("corrupt diff was treated as verified: %+v %v", info, err)
+				}
+			default:
+				if err != nil || !result.VerifiedGit || strings.TrimSpace(runGit(t, info.Path, "rev-parse", "HEAD")) != head {
+					t.Fatalf("reviewed commit was not restored: %+v %v", info, err)
+				}
+			}
+		})
+	}
+}
+
 func TestLocalGitChangeSourceRefusesUnverifiedRecovery(t *testing.T) {
 	t.Parallel()
 	source := initSourceRepo(t)

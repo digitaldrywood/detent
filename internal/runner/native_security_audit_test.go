@@ -485,12 +485,12 @@ func TestNativeSecurityAuditVerification(t *testing.T) {
 		{name: "confirmed first session", initial: confirmed, verdict: "rework"},
 		{name: "higher model confirms p2", initial: undetermined, final: strings.ReplaceAll(confirmed, "p1", "p2"), verdict: "rework"},
 		{name: "higher model rejects", initial: undetermined, final: disproved, verdict: "pass"},
-		{name: "higher model cannot decide", initial: undetermined, final: undetermined, verdict: "wait"},
+		{name: "higher model cannot decide", initial: undetermined, final: undetermined, verdict: "rework"},
 		{name: "verifier failure stays instance owned", initial: undetermined, final: undetermined, failed: true},
 		{name: "verifier omission stays instance owned", initial: undetermined, final: `{"verdict":"pass","summary":"Safe","findings":[]}`, failed: true},
 		{name: "complex model unavailable", initial: undetermined, failed: true, unavailable: true},
 		{name: "complex catalog unavailable", initial: undetermined, failed: true, catalogFailure: true},
-		{name: "already complex still gets fresh verification", initial: undetermined, final: undetermined, verdict: "wait", alreadyComplex: true},
+		{name: "already complex still gets fresh verification", initial: undetermined, final: undetermined, verdict: "rework", alreadyComplex: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
@@ -557,15 +557,11 @@ func TestNativeSecurityAuditVerification(t *testing.T) {
 			if tt.verdict == "pass" && (execution.audit.Run.Findings[0].Status != "rejected" || execution.audit.Run.Findings[0].Body == "") {
 				t.Fatal("rejected lead or reasoning was discarded")
 			}
-			action := execution.audit.Run.HumanAction()
-			if tt.verdict == "wait" {
-				for _, part := range []string{"auth", "first verdict undetermined", "higher-model verdict undetermined", "Whether the caller enforces tenant authorization"} {
-					if !strings.Contains(action, part) {
-						t.Fatalf("human action missing %q: %s", part, action)
-					}
+			if execution.audit.Run.Verdict == securityaudit.VerdictUndetermined {
+				feedback := execution.audit.Run.RepairEvidence()
+				if execution.audit.Verdict != "rework" || !strings.Contains(feedback, "Whether the caller enforces tenant authorization") {
+					t.Fatalf("undetermined lead did not return evidence to Rework: %q", feedback)
 				}
-			} else if action != "" {
-				t.Fatalf("unexpected human action: %s", action)
 			}
 			if sessions.finished.TotalTokens != 10 {
 				t.Fatalf("session accounting double-counted verification: %+v", sessions.finished)

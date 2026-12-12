@@ -66,25 +66,24 @@ func testAssessRoundNeverBlocksOnMachineOrReviewFailure(t *testing.T) {
 	)
 
 	cases := []struct {
-		name           string
-		phase          string
-		feedback       string
-		result         RunResult
-		runErr         error
-		llmResponse    string
-		wantAction     string
-		wantNextPhase  string
-		wantPhasesLine string
+		name               string
+		phase              string
+		feedback           string
+		result             RunResult
+		runErr             error
+		llmResponse        string
+		wantAction         string
+		wantNextPhase      string
+		wantReasonContains string
 	}{
 		{
-			name:           "project gate failure with stale blocked message continues in implement",
-			phase:          "project_gate",
-			result:         RunResult{FinalMessage: blockedMessage},
-			runErr:         errors.New("check-landing exited 2"),
-			llmResponse:    `{"action":"human_action","next_phase":"","reason":"No continuation phase is available.","human_action":"Please fix check-landing?"}`,
-			wantAction:     progresscheck.RoundContinue,
-			wantNextPhase:  "implement",
-			wantPhasesLine: "Available phases: implement\n",
+			name:          "project gate failure with stale blocked message continues in implement",
+			phase:         "project_gate",
+			result:        RunResult{FinalMessage: blockedMessage},
+			runErr:        errors.New("check-landing exited 2"),
+			llmResponse:   `{"action":"human_action","next_phase":"","reason":"No continuation phase is available.","human_action":"Please fix check-landing?"}`,
+			wantAction:    progresscheck.RoundContinue,
+			wantNextPhase: "implement",
 		},
 		{
 			name:     "rejected acceptance validator with nil runErr cannot ask human",
@@ -97,10 +96,9 @@ func testAssessRoundNeverBlocksOnMachineOrReviewFailure(t *testing.T) {
 					Validator: &gate.ValidatorResult{Verdict: gate.ValidatorVerdictRework, Summary: "Missing test"},
 				},
 			},
-			llmResponse:    `{"action":"human_action","next_phase":"","reason":"Ask human.","human_action":"Should we add a test?"}`,
-			wantAction:     progresscheck.RoundContinue,
-			wantNextPhase:  "implement",
-			wantPhasesLine: "Available phases: implement\n",
+			llmResponse:   `{"action":"human_action","next_phase":"","reason":"Ask human.","human_action":"Should we add a test?"}`,
+			wantAction:    progresscheck.RoundContinue,
+			wantNextPhase: "implement",
 		},
 		{
 			name:  "native change error with nil runErr cannot ask human",
@@ -119,10 +117,10 @@ func testAssessRoundNeverBlocksOnMachineOrReviewFailure(t *testing.T) {
 				FinalMessage: blockedMessage,
 				NativeChange: &NativeChange{HeadSHA: head, VersionError: "checkpoint could not be safely published: possible credential in selected content"},
 			},
-			llmResponse:    `{"action":"continue","next_phase":"implement","reason":"Remove credential fixture."}`,
-			wantAction:     progresscheck.RoundContinue,
-			wantNextPhase:  "implement",
-			wantPhasesLine: "checkpoint could not be safely published: possible credential in selected content",
+			llmResponse:        `{"action":"continue","next_phase":"implement","reason":"Remove credential fixture."}`,
+			wantAction:         progresscheck.RoundContinue,
+			wantNextPhase:      "implement",
+			wantReasonContains: "checkpoint could not be safely published: possible credential in selected content",
 		},
 		{
 			name:          "genuine blocked human action in implement stays human_action",
@@ -132,15 +130,14 @@ func testAssessRoundNeverBlocksOnMachineOrReviewFailure(t *testing.T) {
 			wantNextPhase: "",
 		},
 		{
-			name:           "session ceiling in implement rejects fabricated human question and continues",
-			phase:          "implement",
-			feedback:       "turn_review_deadline: prior round summary",
-			result:         RunResult{},
-			runErr:         ErrSessionDurationExceeded,
-			llmResponse:    `{"action":"human_action","next_phase":"","reason":"Contradictory requirements.","human_action":"Which behavior is required?"}`,
-			wantAction:     progresscheck.RoundContinue,
-			wantNextPhase:  "implement",
-			wantPhasesLine: "Available phases: implement\n",
+			name:          "session ceiling in implement rejects fabricated human question and continues",
+			phase:         "implement",
+			feedback:      "turn_review_deadline: prior round summary",
+			result:        RunResult{},
+			runErr:        ErrSessionDurationExceeded,
+			llmResponse:   `{"action":"human_action","next_phase":"","reason":"Contradictory requirements.","human_action":"Which behavior is required?"}`,
+			wantAction:    progresscheck.RoundContinue,
+			wantNextPhase: "implement",
 		},
 	}
 
@@ -163,16 +160,15 @@ func testAssessRoundNeverBlocksOnMachineOrReviewFailure(t *testing.T) {
 				Issue:         connector.Issue{ID: "wi_example", Identifier: "prj_example#1", Description: "Fix gate"},
 				phaseReceipts: true,
 			}
-			assessment, input, err := r.assessRound(t.Context(), exec, req, ws, workspace.Info{}, workspace.Issue{}, tc.phase, tc.feedback, tc.result, tc.runErr, false)
+			assessment, input, err := r.assessRound(t.Context(), req, ws, workspace.Info{}, workspace.Issue{}, tc.phase, tc.feedback, tc.result, tc.runErr)
 			if err != nil {
 				t.Fatalf("assessRound() error = %v", err)
 			}
-			if tc.wantPhasesLine == "" {
-				if agent.prompt != "" {
-					t.Fatalf("deterministic round unexpectedly invoked LLM:\n%s", agent.prompt)
-				}
-			} else if !strings.Contains(agent.prompt, tc.wantPhasesLine) {
-				t.Fatalf("prompt missing %q:\n%s", tc.wantPhasesLine, agent.prompt)
+			if agent.prompt != "" {
+				t.Fatalf("round evidence invoked a second model: %q", agent.prompt)
+			}
+			if tc.wantReasonContains != "" && !strings.Contains(input.Reason, tc.wantReasonContains) {
+				t.Fatalf("round evidence missing %q: %q", tc.wantReasonContains, input.Reason)
 			}
 			if assessment.Action != tc.wantAction || assessment.NextPhase != tc.wantNextPhase || input.Action != tc.wantAction || input.NextPhase != tc.wantNextPhase {
 				t.Fatalf("got assessment=%+v input=%+v, want action=%q next_phase=%q", assessment, input, tc.wantAction, tc.wantNextPhase)
@@ -264,7 +260,7 @@ func testRepeatedNoChangeRefusalAcrossBaseUpdates(t *testing.T) {
 		VersionCode: workspace.LandRefusalBaseMoved, VersionError: "the no-change verification base advanced",
 	}
 	result := RunResult{NativeChange: change}
-	_, first, err := r.assessRound(t.Context(), execution, req, ws, workspace.Info{}, workspace.Issue{}, "implement", "", result, nil, true)
+	_, first, err := r.assessRound(t.Context(), req, ws, workspace.Info{}, workspace.Issue{}, "implement", "", result, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -276,16 +272,14 @@ func testRepeatedNoChangeRefusalAcrossBaseUpdates(t *testing.T) {
 	ws.head, ws.tree = laterBase, laterTree
 	change.HeadSHA, change.NoChange.VerifiedSHA = laterBase, laterBase
 	agent.response = `{"action":"blocked","reason":"The same freshness refusal recurred after rechecking on the newer source."}`
-	assessment, later, err := r.assessRound(t.Context(), execution, req, ws, workspace.Info{}, workspace.Issue{}, "implement", "", result, nil, true)
+	assessment, later, err := r.assessRound(t.Context(), req, ws, workspace.Info{}, workspace.Issue{}, "implement", "", result, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if later.HeadSHA != laterBase || later.TreeSHA != laterTree || later.FailureSignature != first.FailureSignature {
 		t.Fatalf("later refusal lost its identity on the newer source: %+v", later)
 	}
-	if !strings.Contains(agent.prompt, "Repeated no-change base freshness refusal.") ||
-		!strings.Contains(agent.prompt, "Current head_sha: "+laterBase) ||
-		!strings.Contains(agent.prompt, "Current tree_sha: "+laterTree+" (changed vs prior verdict ("+firstTree+"))") ||
+	if agent.prompt != "" || !strings.Contains(later.Reason, change.VersionError) ||
 		assessment.Action != progresscheck.RoundContinue || assessment.NextPhase != "implement" || assessment.HumanAction != "" ||
 		later.Action != progresscheck.RoundContinue || later.NextPhase != "implement" {
 		t.Fatalf("judge blocked verdict was not rejected to implement or prompt missed source refs: assessment=%+v later=%+v\n%s", assessment, later, agent.prompt)
@@ -298,15 +292,6 @@ func testRepeatedPreStartAndReviewSetupRefusals(t *testing.T) {
 		head2 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 		tree1 = "cccccccccccccccccccccccccccccccccccccccc"
 	)
-	agent := &roundVerdictTestAgent{response: `{"action":"continue","next_phase":"implement","reason":"Retry after diagnosing repeated setup refusal."}`}
-	ws := roundVerdictTestWorkspace{fakeWorkspaceBackend: &fakeWorkspaceBackend{}, head: head1, tree: tree1}
-	r, err := NewRunner(Dependencies{
-		Workflow:  config.Workflow{Config: config.Default(), Prompt: "Complete the issue"},
-		Workspace: ws, AgentBackend: agent,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
 	attempts := []tracker.NativeAttempt{
 		{
 			Status: "cancelled",
@@ -337,16 +322,13 @@ func testRepeatedPreStartAndReviewSetupRefusals(t *testing.T) {
 			},
 		},
 	}
+	head := head1
 	execution := &roundVerdictTestExecution{testExecution: &testExecution{recovery: tracker.NativeRecovery{Attempts: attempts}}}
-	req := RunRequest{Mode: RunModeImplement, Execution: execution, phaseReceipts: true}
-	if _, _, err := r.assessRound(t.Context(), execution, req, ws, workspace.Info{}, workspace.Issue{}, "implement", "setup refusal", RunResult{}, nil, true); err != nil {
-		t.Fatal(err)
+	if !strings.Contains(priorAttemptEvidence(execution.recovery, head), "Repeated fenced pre-start or review-setup refusal (pre_provider|lease_released|provider_capacity_unavailable) across 2 distinct attempts (att-1, att-2).") {
+		t.Fatalf("round prompt did not surface deduplicated repeated refusal summary:\n%s", priorAttemptEvidence(execution.recovery, head))
 	}
-	if !strings.Contains(agent.prompt, "Repeated fenced pre-start or review-setup refusal (pre_provider|lease_released|provider_capacity_unavailable) across 2 distinct attempts (att-1, att-2).") {
-		t.Fatalf("round prompt did not surface deduplicated repeated refusal summary:\n%s", agent.prompt)
-	}
-	if strings.Count(agent.prompt, "- attempt=att-1 ") != 1 {
-		t.Fatalf("duplicate attempt ID appeared more than once in round history:\n%s", agent.prompt)
+	if strings.Count(priorAttemptEvidence(execution.recovery, head), "- attempt=att-1 ") != 1 {
+		t.Fatalf("duplicate attempt ID appeared more than once in round history:\n%s", priorAttemptEvidence(execution.recovery, head))
 	}
 
 	repaired := append(append([]tracker.NativeAttempt(nil), attempts...), tracker.NativeAttempt{
@@ -358,12 +340,9 @@ func testRepeatedPreStartAndReviewSetupRefusals(t *testing.T) {
 		},
 	})
 	execution.recovery = tracker.NativeRecovery{Attempts: repaired}
-	ws.head = head2
-	if _, _, err := r.assessRound(t.Context(), execution, req, ws, workspace.Info{}, workspace.Issue{}, "implement", "setup refusal", RunResult{}, nil, true); err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(agent.prompt, "Repeated fenced pre-start or review-setup refusal") {
-		t.Fatalf("real source repair should clear prior refusal loop summary:\n%s", agent.prompt)
+	head = head2
+	if strings.Contains(priorAttemptEvidence(execution.recovery, head), "Repeated fenced pre-start or review-setup refusal") {
+		t.Fatalf("real source repair should clear prior refusal loop summary:\n%s", priorAttemptEvidence(execution.recovery, head))
 	}
 
 	reviewAttempts := []tracker.NativeAttempt{
@@ -394,12 +373,9 @@ func testRepeatedPreStartAndReviewSetupRefusals(t *testing.T) {
 		},
 	}
 	execution.recovery = tracker.NativeRecovery{Attempts: reviewAttempts}
-	ws.head = head1
-	if _, _, err := r.assessRound(t.Context(), execution, req, ws, workspace.Info{}, workspace.Issue{}, "implement", "setup refusal", RunResult{}, nil, true); err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(agent.prompt, "Repeated fenced pre-start or review-setup refusal (validator|validator|acceptance review setup refused) across 2 distinct attempts (att-val-1, att-val-2).") {
-		t.Fatalf("round prompt did not surface alternating review-setup refusal summary:\n%s", agent.prompt)
+	head = head1
+	if !strings.Contains(priorAttemptEvidence(execution.recovery, head), "Repeated fenced pre-start or review-setup refusal (validator|validator|acceptance review setup refused) across 2 distinct attempts (att-val-1, att-val-2).") {
+		t.Fatalf("round prompt did not surface alternating review-setup refusal summary:\n%s", priorAttemptEvidence(execution.recovery, head))
 	}
 
 	execution.recovery.ChangeDetail = &tracker.ChangeDetail{
@@ -409,11 +385,8 @@ func testRepeatedPreStartAndReviewSetupRefusals(t *testing.T) {
 			Validator: &gate.ValidatorResult{Summary: "ok"},
 		}},
 	}
-	if _, _, err := r.assessRound(t.Context(), execution, req, ws, workspace.Info{}, workspace.Issue{}, "implement", "setup refusal", RunResult{}, nil, true); err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(agent.prompt, "Repeated fenced pre-start or review-setup refusal") {
-		t.Fatalf("approved validator review on current head should clear review-setup loop summary:\n%s", agent.prompt)
+	if strings.Contains(priorAttemptEvidence(execution.recovery, head), "Repeated fenced pre-start or review-setup refusal") {
+		t.Fatalf("approved validator review on current head should clear review-setup loop summary:\n%s", priorAttemptEvidence(execution.recovery, head))
 	}
 
 	refusalTime := time.Date(2026, 12, 4, 15, 0, 0, 0, time.UTC)
@@ -423,21 +396,15 @@ func testRepeatedPreStartAndReviewSetupRefusals(t *testing.T) {
 			{EvidenceID: "dispatch_refusal:org_1:prj_1:lease_1:1", RunnerID: "runner_1", Stage: tracker.StartRefusalStageDispatch, Signature: "memory_pressure_high", Generation: 1, RefusedAt: refusalTime},
 		},
 	}
-	if _, _, err := r.assessRound(t.Context(), execution, req, ws, workspace.Info{}, workspace.Issue{}, "implement", "setup refusal", RunResult{}, nil, true); err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(agent.prompt, "Repeated fenced pre-start or review-setup refusal") {
-		t.Fatalf("replayed single start refusal should not trigger repeated refusal summary:\n%s", agent.prompt)
+	if strings.Contains(priorAttemptEvidence(execution.recovery, head), "Repeated fenced pre-start or review-setup refusal") {
+		t.Fatalf("replayed single start refusal should not trigger repeated refusal summary:\n%s", priorAttemptEvidence(execution.recovery, head))
 	}
 
 	execution.recovery.StartRefusals = append(execution.recovery.StartRefusals, tracker.NativeStartRefusalReceipt{
 		EvidenceID: "dispatch_refusal:org_1:prj_1:lease_2:2", RunnerID: "runner_1", Stage: tracker.StartRefusalStageDispatch, Signature: "memory_pressure_high", Generation: 2, RefusedAt: refusalTime.Add(time.Minute),
 	})
-	if _, _, err := r.assessRound(t.Context(), execution, req, ws, workspace.Info{}, workspace.Issue{}, "implement", "setup refusal", RunResult{}, nil, true); err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(agent.prompt, "Repeated fenced pre-start or review-setup refusal (dispatch|start_refusal|memory_pressure_high) across 2 distinct attempts (dispatch_refusal:org_1:prj_1:lease_1:1, dispatch_refusal:org_1:prj_1:lease_2:2).") {
-		t.Fatalf("round prompt did not surface repeated zero-attempt start refusals:\n%s", agent.prompt)
+	if !strings.Contains(priorAttemptEvidence(execution.recovery, head), "Repeated fenced pre-start or review-setup refusal (dispatch|start_refusal|memory_pressure_high) across 2 distinct attempts (dispatch_refusal:org_1:prj_1:lease_1:1, dispatch_refusal:org_1:prj_1:lease_2:2).") {
+		t.Fatalf("round prompt did not surface repeated zero-attempt start refusals:\n%s", priorAttemptEvidence(execution.recovery, head))
 	}
 }
 
@@ -993,20 +960,17 @@ func testProjectGateUnchangedTreeContinuesRepair(t *testing.T) {
 		phaseReceipts: true,
 	}
 	repairErr := &sourceRepair{err: failedStep("validation", errors.New("exit status 2")), output: gateOut}
-	_, first, err := r.assessRound(t.Context(), exec, req, ws, info, workspace.Issue{}, "project_gate", gateOut, RunResult{}, repairErr, false)
+	_, first, err := r.assessRound(t.Context(), req, ws, info, workspace.Issue{}, "project_gate", gateOut, RunResult{}, repairErr)
 	if err != nil {
 		t.Fatal(err)
 	}
 	exec.previous = &progresscheck.RoundVerdict{RoundInput: first}
-	assessment, second, err := r.assessRound(t.Context(), exec, req, ws, info, workspace.Issue{}, "project_gate", gateOut, RunResult{}, repairErr, false)
+	assessment, second, err := r.assessRound(t.Context(), req, ws, info, workspace.Issue{}, "project_gate", gateOut, RunResult{}, repairErr)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(agent.prompt, "an unchanged tree means the prior turn did not apply the fix yet") {
-		t.Fatalf("unchanged-tree prompt missing actionable repair instruction:\n%s", agent.prompt)
-	}
-	if strings.Contains(agent.prompt, "or blocked if the failure is stuck/non-converging") {
-		t.Fatalf("unchanged-tree prompt still contains false binary:\n%s", agent.prompt)
+	if agent.prompt != "" || !strings.Contains(second.Reason, gateOut) {
+		t.Fatalf("repeated source failure did not retain its command evidence: prompt %q, reason %q", agent.prompt, second.Reason)
 	}
 	if assessment.Action != progresscheck.RoundContinue || assessment.NextPhase != RunModeImplement || second.Action != progresscheck.RoundContinue || second.NextPhase != RunModeImplement {
 		t.Fatalf("project_gate blocked verdict was not rejected to implement: assessment=%+v input=%+v", assessment, second)
@@ -1032,18 +996,18 @@ func testProjectGateUnchangedTreeContinuesRepair(t *testing.T) {
 		retryDelay: func(int) time.Duration { return 0 },
 	}
 	result := RunResult{TurnStarted: true, FinalState: FinalStateCompleted}
-	verdictAttempted := false
+
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
-	_, roundBlocked, continueRepair, err := run.prepareAndHandleSourceRepair(ctx, ctx, ctx, &agentTurnExecution{
+	_, continueRepair, err := run.prepareAndHandleSourceRepair(ctx, ctx, ctx, &agentTurnExecution{
 		turnCount:  1,
 		turnResult: AgentTurnResult{ThreadID: "thread-1", SessionID: "session-1"},
-	}, &result, nil, &verdictAttempted)
+	}, &result, nil)
 	if err != nil {
 		t.Fatalf("prepareAndHandleSourceRepair() error = %v", err)
 	}
-	if roundBlocked || !continueRepair {
-		t.Fatalf("prepareAndHandleSourceRepair() = (roundBlocked=%v, continueRepair=%v), want (false, true)", roundBlocked, continueRepair)
+	if !continueRepair {
+		t.Fatalf("prepareAndHandleSourceRepair() continued = %v, want true", continueRepair)
 	}
 	if strings.Contains(result.FinalMessage, "status: blocked") {
 		t.Fatalf("project_gate repair fabricated blocked FinalMessage: %q", result.FinalMessage)
@@ -1120,18 +1084,18 @@ func TestSourceRepairProceedsWhenRoundJudgeUnavailable(t *testing.T) {
 		retryDelay: func(int) time.Duration { return 0 },
 	}
 	result := RunResult{TurnStarted: true, FinalState: FinalStateCompleted}
-	verdictAttempted := false
+
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
-	_, roundBlocked, continueRepair, err := run.prepareAndHandleSourceRepair(ctx, ctx, ctx, &agentTurnExecution{
+	_, continueRepair, err := run.prepareAndHandleSourceRepair(ctx, ctx, ctx, &agentTurnExecution{
 		turnCount:  1,
 		turnResult: AgentTurnResult{ThreadID: "thread-1", SessionID: "session-1"},
-	}, &result, nil, &verdictAttempted)
+	}, &result, nil)
 	if err != nil {
 		t.Fatalf("prepareAndHandleSourceRepair() error = %v, want nil on judge outage", err)
 	}
-	if roundBlocked || !continueRepair {
-		t.Fatalf("prepareAndHandleSourceRepair() = (roundBlocked=%v, continueRepair=%v), want (false, true)", roundBlocked, continueRepair)
+	if !continueRepair {
+		t.Fatalf("prepareAndHandleSourceRepair() continued = %v, want true", continueRepair)
 	}
 	if !strings.Contains(run.turnRequest.Prompt, gateOut) {
 		t.Fatalf("repair prompt missing gate output %q:\n%s", gateOut, run.turnRequest.Prompt)
@@ -2134,13 +2098,13 @@ func TestSourceRepairFailsOnGitSourceErrorEvenWithJudgeFallback(t *testing.T) {
 		retryDelay: func(int) time.Duration { return 0 },
 	}
 	result := RunResult{TurnStarted: true, FinalState: FinalStateCompleted}
-	verdictAttempted := false
+
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
-	_, _, continueRepair, err := run.prepareAndHandleSourceRepair(ctx, ctx, ctx, &agentTurnExecution{
+	_, continueRepair, err := run.prepareAndHandleSourceRepair(ctx, ctx, ctx, &agentTurnExecution{
 		turnCount:  1,
 		turnResult: AgentTurnResult{ThreadID: "thread-1", SessionID: "session-1"},
-	}, &result, nil, &verdictAttempted)
+	}, &result, nil)
 	if continueRepair || !errors.Is(err, headErr) {
 		t.Fatalf("prepareAndHandleSourceRepair() = (continueRepair=%v, err=%v), want (false, wrapping %v)", continueRepair, err, headErr)
 	}

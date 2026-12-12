@@ -32,7 +32,7 @@ func (s *Service) applyRecordedAuditRecovery(ctx context.Context, scope hubscope
 	if err != nil {
 		return err
 	}
-	recovery, err := s.planRecordedRecoveryTenant(ctx, scope, row, issue, "", true, &clearance)
+	recovery, err := s.planRecordedRecoveryTenant(ctx, scope, row, issue, true, &clearance)
 	if err != nil {
 		return err
 	}
@@ -70,6 +70,7 @@ type recordedAuditQuestion struct {
 	action string
 	runner string
 	proof  string
+	after  int64
 }
 
 func auditQuestion(clearance releaseaudits.AuditHoldClearance, runner string) recordedAuditQuestion {

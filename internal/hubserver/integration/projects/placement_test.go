@@ -47,6 +47,7 @@ func TestPlacementClaims(t *testing.T) {
 		{"Sprites-only excludes local", "sprites_only", "free", "local", 3, http.StatusConflict, -1},
 		{"Sprites-only ignores free local", "sprites_only", "free", "sprite", 1, http.StatusOK, -1},
 		{"local-first warm Sprite yields to local", "local_first", "free", "sprite", 4, http.StatusConflict, -1},
+		{"local-first uses Sprite overflow once local slots are assigned", "local_first", "free", "sprite", 4, http.StatusOK, -1},
 		{"local-first local remains eligible", "local_first", "free", "local", 4, http.StatusOK, -1},
 		{"below threshold", "local_first", "full", "sprite", 2, http.StatusConflict, -1},
 		{"equal threshold", "local_first", "full", "sprite", 3, http.StatusOK, -1},
@@ -76,7 +77,7 @@ func TestPlacementClaims(t *testing.T) {
 		{"managed local ignores quota exhaustion", "blended", "provider_full", "local", 3, http.StatusOK, 2},
 		{"managed local preserves policy approval", "blended", "policy", "local", 3, http.StatusConflict, 2},
 		{"managed local preserves project grant", "blended", "grant", "local", 3, http.StatusNotFound, 2},
-		{"managed local preserves source refusal", "blended", "source", "local", 3, http.StatusConflict, 2},
+		{"managed local can recover without its historical source runner", "blended", "source", "local", 3, http.StatusOK, 2},
 		{"managed local preserves dependency hold", "blended", "dependency", "local", 3, http.StatusConflict, 2},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -179,6 +180,11 @@ func TestPlacementClaims(t *testing.T) {
 			for i := range test.depth {
 				created := f.Create(t, fmt.Sprintf("ready %d", i))
 				if i == 0 {
+					if _, err := f.Hub.Admin.ExecContext(t.Context(), "UPDATE queue_entries SET priority_override=0 WHERE organization_id=$1 AND project_id=$2 AND work_item_id=$3", f.Project.OrganizationID, f.Project.ID, created.WorkItemID); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if i == 0 || test.name == "local-first uses Sprite overflow once local slots are assigned" && i == test.depth-1 {
 					issue = created
 				}
 			}

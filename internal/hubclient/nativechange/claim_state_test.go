@@ -296,13 +296,13 @@ func TestClaimStateGhostLeaseRenewalBounds(t *testing.T) {
 		wantCanceled     bool
 	}{
 		{
-			name:            "prepared outcome without controller within leaseTTL stays renewable",
+			name:            "prepared outcome without controller does not extend the lease",
 			leaseTTL:        10 * time.Minute,
 			now:             base.Add(9*time.Minute + 59*time.Second),
 			preparedOutcome: "succeeded",
 			phase:           "implementation",
 			heartbeatAt:     base,
-			wantOverride:    1,
+			wantOverride:    -1,
 		},
 		{
 			name:            "prepared outcome without controller and zero outage deadline past leaseTTL stops renewal",

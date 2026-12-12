@@ -95,7 +95,6 @@ func TestRunAgentTurnReclaimsWorkerScratch(t *testing.T) {
 				0,
 				agentidentity.Identity{},
 				nil,
-				0,
 				"",
 				"",
 			)
@@ -227,7 +226,6 @@ func TestRunAgentTurnCleansWorkerScratchAfterProcessReap(t *testing.T) {
 				sessionID,
 				agentidentity.Identity{},
 				nil,
-				0,
 				"",
 				"",
 			)
@@ -282,7 +280,6 @@ func TestRunAgentTurnRecreatesWorkerScratchForEveryAttempt(t *testing.T) {
 				0,
 				agentidentity.Identity{},
 				nil,
-				0,
 				"",
 				"",
 			)

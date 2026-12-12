@@ -29,9 +29,12 @@ func TestClassifyLandingPush(t *testing.T) {
 		out  string
 		want string
 	}{
-		{name: "github protected branch", out: "remote: error: GH006: Protected branch update failed for refs/heads/develop.", want: LandRefusalProtected},
-		{name: "github required checks rule", out: "remote: error: GH013: Repository rule violations: 3 of 3 required status checks are expected", want: LandRefusalProtected},
-		{name: "hook declined", out: "! [remote rejected] main -> main (pre-receive hook declined)", want: LandRefusalProtected},
+		{name: "github protected branch", out: "remote: error: GH006: Protected branch update failed for refs/heads/develop.", want: LandRefusalHook},
+		{name: "github required checks rule", out: "remote: error: GH013: Repository rule violations: 3 of 3 required status checks are expected", want: LandRefusalChecksPending},
+		{name: "hook declined", out: "! [remote rejected] main -> main (pre-receive hook declined)", want: LandRefusalHook},
+		{name: "required check failed", out: "required status check failed", want: LandRefusalChecksFailed},
+		{name: "direct delivery policy", out: "GH013: Changes must be made through a pull request.", want: LandRefusalProtected},
+		{name: "instance authentication", out: "Permission denied (publickey)"},
 		{name: "base moved", out: "! [rejected] main -> main (fetch first)", want: LandRefusalBaseMoved},
 		{name: "stale lease", out: "! [rejected] main -> main (stale info)", want: LandRefusalBaseMoved},
 		{name: "unknown", out: "fatal: unable to access 'https://example.test/': Could not resolve host", want: ""},
@@ -44,7 +47,7 @@ func TestClassifyLandingPush(t *testing.T) {
 			if errors.As(err, &refusal) != (test.want != "") || refusal != nil && refusal.Kind != test.want {
 				t.Fatalf("classifyLandingPush(%q) = %v, want kind %q", test.out, err, test.want)
 			}
-			if test.want == LandRefusalProtected && refusal.TargetBranch != "main" {
+			if refusal != nil && (refusal.TargetBranch != "main" || !strings.Contains(refusal.Reason, test.out)) {
 				t.Fatalf("protected refusal lost push target: %#v", refusal)
 			}
 			var recorded *gitexec.CommandError

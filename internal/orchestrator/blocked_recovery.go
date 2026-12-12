@@ -199,8 +199,21 @@ func (o *Orchestrator) recoverBlockedIssue(
 	if normalizeState(issue.State) != normalizeState(blockedStatusState) && (issue.IssueContract == nil || issue.IssueContract.ReturnState == "" || normalizeState(issue.State) != normalizeState(o.cfg.StopRunTargetState)) {
 		return false
 	}
-	issue = issue.WithNativeWorkpadAuthority()
-	if o.currentBlockedOperatorStop(ctx, state, issue) || explicitHumanAction(issue) != "" {
+	if o.nativeWorkflow() || o.currentBlockedOperatorStop(ctx, state, issue) || explicitHumanAction(issue) != "" {
+		return false
+	}
+	if reader, ok := o.connector.(connector.CurrentLaneEntryReader); ok {
+		entry, found, err := reader.CurrentLaneEntry(ctx, issue)
+		if err != nil {
+			o.recordDependencyAutoUnblockError(state, issue, err, now)
+			return false
+		}
+		if found && entry.Actor.Kind == "human" {
+			return false
+		}
+	}
+	issue = issueWithoutSelfDependencies(issue)
+	if issueBlockedByNonTerminal(issue, o.cfg.TerminalStates) {
 		return false
 	}
 	if o.currentBlockedHumanIntent(ctx, state, issue) {
@@ -213,32 +226,6 @@ func (o *Orchestrator) recoverBlockedIssue(
 			return false
 		}
 		return o.applyRecordedBlockerRecovery(ctx, state, issue, nil, []telemetry.BlockerEvidence{*evidence}, now)
-	}
-	signal, _ := rawIssueWorkpadSignal(issue)
-	if signal != nil && signal.Invalid == nil {
-		dependencies := workpad.CloneSignal(signal)
-		dependencies.Blockers = nil
-		for _, blocker := range signal.Blockers {
-			if blocker.Owner == workpad.BlockerOwnerOrchestrator && blocker.Predicate != nil && blocker.Predicate.Type == workpad.PredicateIssueState {
-				dependencies.Blockers = append(dependencies.Blockers, blocker)
-			}
-		}
-		recorded := o.evaluateRecordedBlockerSignal(ctx, state, issue, dependencies, nil, now)
-		if recorded.Found {
-			setBlockedEvidence(state, issue.ID, recorded.Evidence)
-			if recorded.Holds || recorded.Unverifiable {
-				return false
-			}
-			withDependencies, _, _ := o.issueWithCurrentWorkpadDependencyRefs(ctx, o.issueWithDependencyRefs(issue))
-			blockers := o.resolveDependencyBlockers(ctx, withDependencies)
-			return o.applyRecordedBlockerRecovery(ctx, state, withDependencies, blockers, recorded.Evidence, now)
-		}
-	}
-	if hasRecordedDependencyBlocker(issue) && blockedRefsExplicitlyUnresolved(issue.BlockedBy, o.cfg.TerminalStates) {
-		return false
-	}
-	if o.nativeWorkflow() {
-		return false
 	}
 	if err := o.retryMachineFailure(ctx, state, issue, nextAttempt(state.Retry[issue.ID].Attempt), now, issue.BlockerReason, ""); err != nil {
 		if o.logger != nil {
@@ -290,47 +277,9 @@ func (o *Orchestrator) newBlockedRecoveryMetadata(
 	}
 }
 
-func (o *Orchestrator) blockedCauseHoldReason(
-	issue connector.Issue,
-	state *State,
-	workpadBlockers []dependencyBlocker,
-	dependencyCfg DependencyAutoUnblockConfig,
-	workpadCurrent bool,
-) string {
-	if reason := BlockedRecoveryHumanHoldReason(issue, o.cfg.AutoPromote.OptoutLabel); reason != "" {
-		return reason
-	}
-	if workpadCurrent && workpadHasRecordedNonDependencyBlocker(issue.WorkpadSignal) {
-		return "recorded_blocker"
-	}
-	if len(workpadBlockers) > 0 && !dependencyBlockersReady(workpadBlockers, dependencyCfg, o.cfg.TerminalStates) {
-		return "workpad_blocker"
-	}
-	if state != nil {
-		if blocked, ok := state.Blocked[strings.TrimSpace(issue.ID)]; ok && blocked.Source == BlockedSourceOperatorStop {
-			return "operator_stop"
-		}
-	}
-	return ""
-}
-
-func workpadHasRecordedNonDependencyBlocker(signal *workpad.Signal) bool {
-	if signal == nil || signal.Invalid != nil || strings.TrimSpace(signal.Status) != workpad.StatusBlocked {
-		return false
-	}
-	for _, blocker := range signal.Blockers {
-		if blocker.Unverifiable || blocker.Predicate != nil && blocker.Predicate.Type != workpad.PredicateIssueState {
-			return true
-		}
-	}
-	return false
-}
-
 func BlockedRecoveryHumanHoldReason(issue connector.Issue, optoutLabel string) string {
-	if issue.WorkpadSignal != nil {
-		if strings.TrimSpace(issue.WorkpadSignal.HumanAction) != "" || issue.WorkpadSignal.ReasonCode == "permission_wait" {
-			return "human_action"
-		}
+	if explicitHumanAction(issue) != "" {
+		return "human_action"
 	}
 	configuredOptout := normalizeLabel(optoutLabel)
 	for _, label := range issue.Labels {
@@ -339,15 +288,12 @@ func BlockedRecoveryHumanHoldReason(issue connector.Issue, optoutLabel string) s
 			return "human_action"
 		}
 	}
-	if issue.WorkpadSignal != nil && issue.WorkpadSignal.Invalid != nil {
-		return "invalid_workpad_signal"
-	}
 	return ""
 }
 
 func (o *Orchestrator) currentBlockedOperatorStop(ctx context.Context, state *State, issue connector.Issue) bool {
 	if state != nil {
-		if intent, ok := state.Blocked[issue.ID]; ok && intent.Source == BlockedSourceOperatorStop {
+		if intent := state.Blocked[issue.ID]; intent.Source == BlockedSourceOperatorStop && blockedEntryMatchesCurrent(issue, intent.BlockedAt) {
 			return true
 		}
 	}
@@ -383,27 +329,16 @@ func (o *Orchestrator) currentBlockedRecoveryPark(
 	return workflowLaneBlockedRecoveryMetadata{}, false
 }
 
-func (o *Orchestrator) currentBlockedHumanIntent(ctx context.Context, state *State, issue connector.Issue) bool {
+func (o *Orchestrator) currentBlockedHumanIntent(ctx context.Context, _ *State, issue connector.Issue) bool {
 	if explicitHumanAction(issue) != "" {
 		return true
-	}
-	if state != nil {
-		if blocked, ok := state.Blocked[issue.ID]; ok && blockedEntryMatchesCurrent(issue, blocked.BlockedAt) && explicitHumanAction(blocked.Issue) != "" {
-			return true
-		}
 	}
 	entry, ok := o.latestWorkflowLaneEntry(ctx, issue)
 	if !ok || normalizeState(entry.Event.PhaseName) != normalizeState(blockedStatusState) || !workflowLaneEntryMatchesCurrent(issue, entry.Event) {
 		return false
 	}
-	if strings.TrimSpace(entry.Metadata.HumanAction) != "" {
-		return true
-	}
-	signal, parsed := workpad.SignalFromComment(entry.Metadata.ReasonDetail, "", "")
-	if parsed && signal != nil && signal.Invalid == nil && strings.TrimSpace(signal.HumanAction) != "" {
-		return true
-	}
-	return false
+	_, typed := terminalPermissionWait(entry.Metadata.ReasonDetail)
+	return typed
 }
 
 func (o *Orchestrator) currentBlockedRecoveryParkedAt(
@@ -479,25 +414,30 @@ func BlockedRecoveryOperatorRemedy(issue connector.Issue, reason string) string 
 
 func explicitHumanAction(issue connector.Issue) string {
 	if issue.IssueContract != nil && strings.TrimSpace(issue.IssueContract.HumanAction) != "" {
-		return issue.IssueContract.HumanAction
+		return strings.TrimSpace(issue.IssueContract.HumanAction)
 	}
-	signal, _ := rawIssueWorkpadSignal(issue)
-	if current := issue.WorkpadSignal; current != nil && current.RecordedAt != nil && (signal == nil || signal.RecordedAt == nil || signal.RecordedAt.Before(*current.RecordedAt)) {
-		signal = current
-	}
-	if signal != nil && signal.Invalid == nil && signal.Source == workpad.SourceStructured && strings.TrimSpace(signal.HumanAction) != "" {
+	if signal := currentWorkpadHumanAction(issue); signal != nil {
 		return strings.TrimSpace(signal.HumanAction)
 	}
-	index := currentWorkpadCommentIndex(issue.Comments)
-	if index >= 0 && (signal == nil || signal.Invalid != nil || signal.Source != workpad.SourceStructured || signal.Status != workpad.StatusInProgress || !issue.Comments[index].AuthorAuthorized) {
-		for _, comment := range issue.Comments {
-			prior, ok := workpad.SignalFromComment(comment.Body, comment.URL, dependencyIssueRepo(issue.Identifier))
-			if ok && prior != nil && prior.Invalid == nil && prior.Source == workpad.SourceStructured && strings.TrimSpace(prior.HumanAction) != "" {
-				return strings.TrimSpace(prior.HumanAction)
+	return ""
+}
+
+func currentWorkpadHumanAction(issue connector.Issue) *workpad.Signal {
+	signal := issue.WorkpadSignal
+	if issue.Metadata["hub_profile"] != "native" {
+		if index := latestWorkpadCommentIndex(issue.Comments, true); index >= 0 {
+			comment := issue.Comments[index]
+			parsed, _ := workpad.SignalFromComment(comment.Body, comment.URL, dependencyIssueRepo(issue.Identifier))
+			if parsed != nil && parsed.Invalid == nil && parsed.Source == workpad.SourceStructured {
+				parsed.RecordedAt = autoPromoteWorkpadRecordedAt(comment)
+				signal = parsed
 			}
 		}
 	}
-	return ""
+	if signal != nil && signal.Invalid == nil && signal.Source == workpad.SourceStructured && signal.Status == workpad.StatusBlocked && strings.TrimSpace(signal.HumanAction) != "" {
+		return signal
+	}
+	return nil
 }
 
 func (o *Orchestrator) blockHumanOwnedWorkerFailure(
@@ -507,16 +447,21 @@ func (o *Orchestrator) blockHumanOwnedWorkerFailure(
 	running Running,
 	cause string,
 	detail string,
-	humanAction string,
 	eventName string,
 	eventAttrs ...any,
 ) bool {
 	if state == nil || event.Err == nil || strings.TrimSpace(cause) == "" {
 		return false
 	}
-	if cause != permissionWaitReason && cause != "human_action" && explicitHumanAction(running.Issue) == "" {
+	humanAction := explicitHumanAction(running.Issue)
+	if wait, ok := terminalPermissionWait(event.Result.FinalMessage); ok {
+		humanAction = wait.Question
+	}
+	humanAction = strings.TrimSpace(o.operatorText(humanAction))
+	if humanAction == "" {
 		return o.retryMachineCompletion(ctx, state, event, running, nextAttempt(running.Attempt), detail)
 	}
+
 	issue := cloneIssue(running.Issue)
 	metadata := o.newBlockedRecoveryMetadata(
 		ctx,
@@ -656,36 +601,8 @@ func blockedRefsUnresolved(refs []connector.BlockedRef, terminalStates []string)
 	return false
 }
 
-func hasRecordedDependencyBlocker(issue connector.Issue) bool {
-	signal, _ := rawIssueWorkpadSignal(issue)
-	if signal == nil || signal.Invalid != nil {
-		return false
-	}
-	for _, blocker := range signal.Blockers {
-		if blocker.Owner == workpad.BlockerOwnerOrchestrator && blocker.Predicate != nil && blocker.Predicate.Type == workpad.PredicateIssueState {
-			return true
-		}
-	}
-	return false
-}
-
-func blockedRefsExplicitlyUnresolved(refs []connector.BlockedRef, terminalStates []string) bool {
-	for _, ref := range refs {
-		switch strings.ToLower(strings.TrimSpace(ref.TrackerState)) {
-		case connector.BlockedRefTrackerStateClosed:
-			continue
-		case connector.BlockedRefTrackerStateOpen:
-			return true
-		}
-		if strings.TrimSpace(ref.State) != "" && !stateIn(ref.State, terminalStates) {
-			return true
-		}
-	}
-	return false
-}
-
 func blockedRecoveryHumanOnly(issue connector.Issue) bool {
-	return BlockedRecoveryHumanHoldReason(issue, "") == "human_action" || issue.WorkpadSignal != nil && issue.WorkpadSignal.ReasonCode == "permission_wait"
+	return BlockedRecoveryHumanHoldReason(issue, "") == "human_action"
 }
 
 func blockedRecoveryNoCurrentHeadCI(pr *connector.PullRequest) bool {

@@ -92,10 +92,7 @@ func (s *Scheduler) Heartbeat(ctx context.Context) error {
 	for _, source := range s.nativeProjectSnapshot() {
 		if err := s.heartbeatNativeMachine(ctx, source, projectOwner, true); err != nil {
 			result = errors.Join(result, err)
-			continue
 		}
-		_, err := s.reconnectNativeClaims(ctx, nil, source, 0)
-		result = errors.Join(result, err)
 	}
 	return result
 }
@@ -531,8 +528,12 @@ func (s *Scheduler) fetchNativeCandidate(ctx context.Context, request orchestrat
 		return nil, schedulingError(err)
 	}
 	if len(request.DispatchPriorityByState) != 0 || len(request.DispatchPriorityByLabel) != 0 || request.PrioritizeUnblockers {
-		if err := source.NativeClient().Negotiate(ctx, tracker.NativeDispatchPriorityCapability); err != nil {
+		supported, err := source.NativeClient().HubFeature(ctx, tracker.NativeDispatchPriorityCapability)
+		if err != nil {
 			return nil, schedulingError(err)
+		}
+		if !supported {
+			request.DispatchPriorityByState, request.DispatchPriorityByLabel, request.PrioritizeUnblockers = nil, nil, false
 		}
 	}
 	if request.LandingCapacity > 0 {
@@ -592,7 +593,7 @@ func (s *Scheduler) fetchNativeCandidate(ctx context.Context, request orchestrat
 	if request.CandidateLimit > 0 {
 		limit = min(limit, request.CandidateLimit)
 	}
-	leases, err := s.reconnectNativeClaims(ctx, &request, source, limit)
+	leases, err := s.reconnectNativeClaims(ctx, request, source, limit)
 	if err != nil {
 		return nil, schedulingError(err)
 	}
@@ -680,7 +681,7 @@ func (s *Scheduler) fetchNativeCandidate(ctx context.Context, request orchestrat
 		previous := s.nativeClaims[issueID]
 		previous.signalLeaseChange()
 		s.nativeClaims[issueID] = claim
-		s.claimPolicies[issueID] = claimPolicy{project: request.ProjectID, repository: request.Repository, descriptor: request.Policy}
+		s.claimPolicies[issueID] = claimPolicy{project: request.ProjectID, descriptor: request.Policy}
 		claim.source.NativeClient().Transport().RememberLease(claim.source.NativeClient().Scope(), tracker.NativeWorkItemID(issueID), claim.lease)
 	}
 	s.mu.Unlock()
@@ -771,8 +772,8 @@ func (s *Scheduler) reconcileReleasedExecution(ctx context.Context, source *Nati
 	return nil
 }
 
-func (s *Scheduler) reconnectNativeClaims(ctx context.Context, request *orchestrator.SchedulingRequest, source *NativeConnector, limit int) ([]tracker.NativeLease, error) {
-	if s.client.Enrollment() == nil {
+func (s *Scheduler) reconnectNativeClaims(ctx context.Context, request orchestrator.SchedulingRequest, source *NativeConnector, limit int) ([]tracker.NativeLease, error) {
+	if limit <= 0 || s.client.Enrollment() == nil {
 		return nil, nil
 	}
 	slots := s.client.ClaimSlots()
@@ -799,27 +800,14 @@ func (s *Scheduler) reconnectNativeClaims(ctx context.Context, request *orchestr
 	if !pending {
 		return nil, nil
 	}
-	if request == nil {
-		defer s.holdNativeFetch(ctx)()
-	}
 	var owner runnerauth.Runner
 	path := "/api/v2/organizations/" + string(file.Identity.OrganizationID) + "/runners/" + file.Identity.RunnerID + "/routing"
 	if err := s.client.Request(ctx, http.MethodGet, path, nil, &owner); err != nil {
 		return nil, err
 	}
-	var policyID string
-	if request != nil {
-		policyID = request.Policy.ID
-	} else {
-		approval, err := source.NativeClient().ProjectPolicy(ctx)
-		if err != nil {
-			return nil, err
-		}
-		policyID = approval.Policy.ID
-	}
 	var leases []tracker.NativeLease
 	for _, held := range owner.Leases {
-		if held.ProjectID != source.NativeClient().ProjectID() || held.Policy.ID != policyID || len(held.Exclusions) != 0 {
+		if held.ProjectID != source.NativeClient().ProjectID() || held.Policy.ID != request.Policy.ID || len(held.Exclusions) != 0 {
 			continue
 		}
 		s.mu.Lock()
@@ -843,7 +831,12 @@ func (s *Scheduler) reconnectNativeClaims(ctx context.Context, request *orchestr
 			interrupted = interrupted || attempt.Status == "interrupted"
 			adopted = adopted || attempt.Status != "running" && attempt.Status != "interrupted"
 		}
-		if adopted || request == nil && !interrupted {
+		if adopted {
+			continue
+		}
+		candidate := issueFromNative(recovery.Issue)
+		if request.CandidateKnownWait != nil && request.CandidateKnownWait(candidate) ||
+			request.CandidateReady != nil && !request.CandidateReady(ctx, candidate) {
 			continue
 		}
 		renewable := *recovery.ContinuationEligible
@@ -854,9 +847,6 @@ func (s *Scheduler) reconnectNativeClaims(ctx context.Context, request *orchestr
 			}
 		}
 		if !renewable {
-			if request == nil {
-				continue
-			}
 			if err := source.NativeClient().ReleaseAttempt(ctx, tracker.NativeLease{ID: held.ID, FencingToken: held.FencingToken}, "cancelled", true); err != nil && !nativeLeaseLost(err) {
 				return nil, err
 			}
@@ -869,9 +859,6 @@ func (s *Scheduler) reconnectNativeClaims(ctx context.Context, request *orchestr
 		if err != nil {
 			return nil, err
 		}
-		if request == nil || request.CandidateKnownWait != nil && request.CandidateKnownWait(issueFromNative(recovery.Issue)) {
-			continue
-		}
 		leases = append(leases, lease)
 		if len(leases) == limit {
 			break
@@ -881,14 +868,11 @@ func (s *Scheduler) reconnectNativeClaims(ctx context.Context, request *orchestr
 }
 
 func (s *Scheduler) renewNativeClaim(ctx context.Context, issueID string, claim nativeClaim, landingCapacity int) (orchestrator.Claimed, error) {
-	if claim.lost {
+	s.mu.Lock()
+	pinned := s.claimPolicies[issueID]
+	s.mu.Unlock()
+	if claim.lost || pinned.descriptor.ID != claim.lease.PolicyID || s.nativeProject(pinned.project) != claim.source {
 		return orchestrator.Claimed{}, s.nativeClaimError(ctx, issueID, claim.lease.FencingToken, orchestrator.ErrSchedulingClaimLost)
-	}
-	if err := s.checkClaimPolicyApproval(ctx, issueID, claim.lease.PolicyID); err != nil {
-		return orchestrator.Claimed{}, s.nativeClaimError(ctx, issueID, claim.lease.FencingToken, err)
-	}
-	if err := s.ensureNativeMachine(ctx, claim.source); err != nil {
-		return orchestrator.Claimed{}, s.nativeClaimError(ctx, issueID, claim.lease.FencingToken, err)
 	}
 	renewable, err := s.nativeClaimRenewable(ctx, claim)
 	if err != nil {
@@ -905,9 +889,6 @@ func (s *Scheduler) renewNativeClaim(ctx context.Context, issueID string, claim 
 	renewed, ok := s.applyNativeLeaseRenewal(issueID, renewStarted, claim.lease, lease, false)
 	if !ok {
 		return orchestrator.Claimed{}, orchestrator.ErrSchedulingClaimLost
-	}
-	if err := s.checkClaimRunner(ctx, issueID, claim.lease.PolicyID); err != nil {
-		return orchestrator.Claimed{}, s.nativeClaimError(ctx, issueID, claim.lease.FencingToken, err)
 	}
 	return renewed, nil
 }

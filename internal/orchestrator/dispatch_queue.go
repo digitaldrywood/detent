@@ -188,16 +188,11 @@ func (o *Orchestrator) dispatchGrantedRequest(ctx context.Context, state *State,
 	// State reads need not include PR enrichment. Keep fresh tracker fields
 	// authoritative (including an empty lane or assignee), while preserving the
 	// PR identity needed by the existing hydrator to refresh its head and checks.
-	// A lightweight state read can omit comments. Read current Workpad evidence
-	// rather than carrying a predicate from the request that was queued.
-	if action.issue.WorkpadSignal != nil && fresh.WorkpadSignal == nil {
-		if _, canRead := o.connector.(connector.IssueCommentReader); !canRead {
+	if fresh.Metadata["hub_profile"] != "native" {
+		fresh, err = o.refreshDependencyAutoUnblockComments(ctx, fresh)
+		if err != nil {
 			return
 		}
-	}
-	fresh, err = o.refreshDependencyAutoUnblockComments(ctx, fresh)
-	if err != nil {
-		return
 	}
 	if fresh.PullRequest == nil {
 		fresh.PullRequest = cloneIssue(action.issue).PullRequest
@@ -235,7 +230,7 @@ func (o *Orchestrator) dispatchGrantedRequest(ctx context.Context, state *State,
 			}
 		}()
 	}
-	if !o.liveDispatchPlanner(ctx, nil).dispatchableIssueDecisionForModelRequirement(action.issue, state, action.retryState != nil, now, action.workerHost, action.modelPermitRequired).dispatchable {
+	if !o.liveDispatchPlanner(ctx).dispatchableIssueDecisionForModelRequirement(action.issue, state, action.retryState != nil, now, action.workerHost, action.modelPermitRequired).dispatchable {
 		return
 	}
 	consumed := grant

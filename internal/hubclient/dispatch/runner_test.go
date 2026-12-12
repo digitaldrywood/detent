@@ -651,15 +651,12 @@ func TestRunnerClientEnrollmentSchedulingAndRotationRecovery(t *testing.T) {
 				t.Fatal(err)
 			}
 			index := slices.IndexFunc(owner.Leases, func(lease runnerauth.RunnerLease) bool { return lease.ID == retained.ID })
-			if index < 0 || owner.Leases[index].FencingToken != retained.FencingToken || owner.Leases[index].ExpiresAt.Before(tc.at.Add(85*time.Second)) {
-				t.Fatalf("waiting retry did not renew its original authority at %v", tc.at)
+			if index >= 0 && owner.Leases[index].ExpiresAt.After(retained.ExpiresAt) {
+				t.Fatalf("waiting retry extended its original authority at %v", tc.at)
 			}
 		}) {
 			return
 		}
-	}
-	if waiting, err := resumedScheduler.FetchCandidateIssues(t.Context(), request); err != nil || len(waiting) != 0 {
-		t.Fatalf("reconnect admitted a waiting retry after the original expiry: candidates=%+v error=%v", waiting, err)
 	}
 	request.CandidateKnownWait = nil
 	resumedCandidates, err := resumedScheduler.FetchCandidateIssues(t.Context(), request)
@@ -676,10 +673,13 @@ func TestRunnerClientEnrollmentSchedulingAndRotationRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	resumedLease := resumedScheduler.nativeClaims[string(issue.WorkItemID)].lease
-	if resumedLease.ID != retained.ID || resumedLease.FencingToken != retained.FencingToken {
-		t.Fatalf("incomplete interruption replaced reconnect authority: old=%+v new=%+v", retained, resumedLease)
+	if resumedLease.ID == retained.ID || resumedLease.FencingToken <= retained.FencingToken {
+		t.Fatalf("expired interruption did not receive fresh authority: old=%+v new=%+v", retained, resumedLease)
 	}
-	t.Log("genuine incomplete interruption retained its original lease/fence on reconnect")
+	if _, err := native.Renew(t.Context(), retained, 90); !nativeLeaseLost(err) {
+		t.Fatalf("expired interruption retained renewal authority: %v", err)
+	}
+	retained = resumedLease
 	resumedExecution := resumedScheduler.RunExecution(string(issue.WorkItemID))
 	if resumedExecution == nil {
 		t.Fatal("resumed claim has no native execution")
@@ -719,7 +719,9 @@ func TestRunnerClientEnrollmentSchedulingAndRotationRecovery(t *testing.T) {
 		t.Fatalf("recovery retained the held lease: %v", err)
 	}
 	heldRecovery, err := adminNative.Recovery(t.Context(), issue.WorkItemID)
-	if err != nil || len(heldRecovery.Attempts) != 1 || heldRecovery.Attempts[0].Outcome != "cancelled" || heldRecovery.Attempts[0].ClaimReleasedAt == nil {
+	if err != nil || len(heldRecovery.Attempts) == 0 || !slices.ContainsFunc(heldRecovery.Attempts, func(attempt tracker.NativeAttempt) bool {
+		return attempt.LeaseID == retained.ID && attempt.Outcome == "cancelled" && attempt.ClaimReleasedAt != nil
+	}) {
 		t.Fatalf("recovery retained a running attempt: %+v, %v", heldRecovery.Attempts, err)
 	}
 	current, err = adminNative.Transition(t.Context(), issue.WorkItemID, tracker.Transition{Mutation: nativeMutationKey(), ExpectedRevision: current.Revision, State: "Todo", Reason: "user_requested"})
@@ -949,20 +951,32 @@ func TestBlockedMachineReportDoesNotSerializeLeaseRenewal(t *testing.T) {
 		t.Fatal("machine registration did not start")
 	}
 	for _, tc := range []struct {
-		name      string
-		policyID  string
-		renewed   tracker.FencingToken
-		current   tracker.FencingToken
-		wantLost  bool
-		wantToken tracker.FencingToken
-		retained  bool
+		name       string
+		policyID   string
+		renewed    tracker.FencingToken
+		current    tracker.FencingToken
+		wantLost   bool
+		wantToken  tracker.FencingToken
+		retained   bool
+		unassigned bool
 	}{
 		{name: "unrelated lease renews", policyID: approved.ID, renewed: 1, current: 1, wantToken: 1, retained: true},
 		{name: "stale pinned policy drops the claim", policyID: "stale", renewed: 1, current: 1, wantLost: true},
+		{name: "unassigned project cannot renew", policyID: approved.ID, renewed: 1, current: 1, wantLost: true, unassigned: true},
 		{name: "superseded fencing token cannot reinstall", policyID: approved.ID, renewed: 1, current: 2, wantLost: true, wantToken: 2, retained: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			stale := install(tc.name, tc.policyID, tc.renewed)
+			if tc.unassigned {
+				scheduler.projectsMu.Lock()
+				delete(scheduler.nativeProjects, "free")
+				scheduler.projectsMu.Unlock()
+				t.Cleanup(func() {
+					scheduler.projectsMu.Lock()
+					scheduler.nativeProjects["free"] = free
+					scheduler.projectsMu.Unlock()
+				})
+			}
 			if tc.current != tc.renewed {
 				install(tc.name, tc.policyID, tc.current)
 			}

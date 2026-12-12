@@ -2429,8 +2429,9 @@ func TestCompletedAttemptSurvivesHubOutage(t *testing.T) {
 				if err := scheduler.Heartbeat(ctx); err != nil {
 					t.Fatal(err)
 				}
-				if _, err := scheduler.RenewClaim(ctx, "wi_test", now()); err != nil {
-					t.Fatalf("renew completed attempt: %v", err)
+				state, err := execution.ClaimState(ctx)
+				if err != nil || state.Override != -1 {
+					t.Fatalf("idle completion remained renewable: %+v %v", state, err)
 				}
 			}
 			retryStarted := time.Now()

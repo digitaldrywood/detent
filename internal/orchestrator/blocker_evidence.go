@@ -145,11 +145,11 @@ func (o *Orchestrator) workpadHoldSupersededByLaneEntry(ctx context.Context, iss
 	if !ok {
 		return false
 	}
-	signal, _ := rawIssueWorkpadSignal(issue)
-	if signal == nil || strings.TrimSpace(signal.Status) != workpad.StatusBlocked {
+	if issue.IssueContract != nil && strings.TrimSpace(issue.IssueContract.HumanAction) != "" {
 		return false
 	}
-	if signal.RecordedAt == nil || signal.RecordedAt.IsZero() {
+	recordedAt, known := workpadSignalCommentTime(issue, currentWorkpadHumanAction(issue))
+	if !known {
 		return false
 	}
 	entry, found, err := reader.CurrentLaneEntry(ctx, issue)
@@ -159,7 +159,7 @@ func (o *Orchestrator) workpadHoldSupersededByLaneEntry(ctx context.Context, iss
 		}
 		return false
 	}
-	return found && entry.EnteredAt.After(*signal.RecordedAt)
+	return found && entry.EnteredAt.After(recordedAt)
 }
 
 // recordedHumanActionEvidence is shared by dispatch evaluation and the Needs-you snapshot.
@@ -200,7 +200,7 @@ func clearedHumanActionRecordedAt(issue connector.Issue, parkedAt time.Time, pre
 	}
 	comments := issue.Comments
 	if !preserveCompleted {
-		index := currentWorkpadCommentIndex(comments)
+		index := latestWorkpadCommentIndex(comments, true)
 		if index < 0 {
 			return nil
 		}
@@ -687,19 +687,6 @@ func tokenInList(value string, values []string) bool {
 		}
 	}
 	return false
-}
-
-func setBlockedEvidence(state *State, issueID string, evidence []telemetry.BlockerEvidence) {
-	if state == nil {
-		return
-	}
-	issueID = strings.TrimSpace(issueID)
-	entry, ok := state.Blocked[issueID]
-	if !ok {
-		return
-	}
-	entry.BlockerEvidence = cloneBlockerEvidence(evidence)
-	state.Blocked[issueID] = entry
 }
 
 func (o *Orchestrator) applyRecordedBlockerRecovery(

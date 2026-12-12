@@ -60,7 +60,7 @@ func TestNativeSourceTransfer(t *testing.T) {
 		{name: "hosted recovery explains active execution", running: true, hosted: true, status: http.StatusUnprocessableEntity},
 		{name: "hosted recovery explains released interrupted source", running: true, released: true, hosted: true, status: http.StatusUnprocessableEntity},
 		{name: "interrupted owner and pre-provider replacement retain canonical source", running: true, released: true, hosted: true, replacement: true, status: http.StatusUnprocessableEntity},
-		{name: "partition and lease expiry do not prove quiescence", running: true, expired: true, status: http.StatusUnprocessableEntity},
+		{name: "expired lease allows exact verified source transfer", running: true, expired: true, status: http.StatusOK},
 		{name: "terminal execution still owns lease", status: http.StatusUnprocessableEntity},
 		{name: "legacy dirty changes no longer pin the source", dirty: true, released: true, status: http.StatusOK},
 		{name: "write grant does not grant runner management", denied: true, released: true, status: http.StatusForbidden},
@@ -683,10 +683,14 @@ func TestNativeSourceTransfer(t *testing.T) {
 					response = performHubAPIRequest(t, f.service, http.MethodGet, itemPath+"/source-recovery", f.token, nil)
 					requireNativeStatus(t, response, http.StatusOK)
 					decodeHubResponse(t, response, &observed)
-					if observed.Quiesced {
-						t.Fatal("unreleased claim without an attempt became quiesced")
+					if observed.Quiesced != (advance > 0) {
+						t.Fatalf("pre-start claim quiesced = %t after advancing %s", observed.Quiesced, advance)
 					}
-					requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, itemPath+"/source-recovery", token, request), http.StatusUnprocessableEntity)
+					wantStatus := http.StatusUnprocessableEntity
+					if advance > 0 {
+						wantStatus = http.StatusOK
+					}
+					requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, itemPath+"/source-recovery", token, request), wantStatus)
 				}
 				return
 			}

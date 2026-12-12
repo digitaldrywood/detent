@@ -12,7 +12,6 @@ import (
 	"github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/hubserver/billingstore"
-	"github.com/digitaldrywood/detent/internal/hubserver/claimsource"
 	"github.com/digitaldrywood/detent/internal/hubserver/claimstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
@@ -120,7 +119,7 @@ func (d Deps) nativeClaimForeignCompetitorBound(ctx context.Context, scope hubsc
 	}
 	var after claimstore.RankedShortlistCursor
 	var orgWatermark int64
-	providerAvailable := make(map[string]bool)
+	providerAvailable := make(map[runnerstore.ProviderAccountKey]bool)
 	projectContexts := make(map[tracker.ProjectID]*shortlistProjectContext)
 	var ownRank int
 	var ownPreferred bool
@@ -347,7 +346,7 @@ func (d Deps) nativeClaimForeignCompetitorBound(ctx context.Context, scope hubsc
 	return foreignCompetitorBound{checked: true, ownRank: ownRank, ownPreferred: ownPreferred}, nil
 }
 
-func (d Deps) shortlistCandidateEligible(ctx context.Context, pctx *shortlistProjectContext, rows hubrecords.NativeClaimPlan, request tracker.NativeClaim, identity runnerstore.Identity, machine leasestore.Machine, reports []providercapacity.Report, providerAvailable map[string]bool, now time.Time) (bool, error) {
+func (d Deps) shortlistCandidateEligible(ctx context.Context, pctx *shortlistProjectContext, rows hubrecords.NativeClaimPlan, request tracker.NativeClaim, identity runnerstore.Identity, machine leasestore.Machine, reports []providercapacity.Report, providerAvailable map[runnerstore.ProviderAccountKey]bool, now time.Time) (bool, error) {
 	if pctx.selectorRejected {
 		return false, nil
 	}
@@ -370,7 +369,7 @@ func (d Deps) shortlistCandidateEligible(ctx context.Context, pctx *shortlistPro
 		rows = recovered
 	}
 	plan, err := d.HydrateNativeClaimPlan(ctx, pctx.scope, pctx.request, now, rows, pctx.descriptor)
-	if errors.Is(err, ErrNoClaimableWork) || errors.Is(err, corestore.ErrNotFound) {
+	if errors.Is(err, ErrNoClaimableWork) || incompleteClaimCandidate(err) {
 		return false, nil
 	}
 	if err != nil {
@@ -427,14 +426,15 @@ func (d Deps) shortlistCandidateEligible(ctx context.Context, pctx *shortlistPro
 		}
 		return false, nil
 	}
-	if landing && selectedReport != nil {
-		available, known := providerAvailable[selectedReport.Backend]
+	if selectedReport != nil {
+		key := providerAccountKey(identity.RunnerID, *selectedReport)
+		available, known := providerAvailable[key]
 		if !known {
 			available, err = d.shortlistProviderAvailable(ctx, pctx.scope.Organization, identity.RunnerID, *selectedReport, now)
 			if err != nil {
 				return false, err
 			}
-			providerAvailable[selectedReport.Backend] = available
+			providerAvailable[key] = available
 		}
 		if !available {
 			return false, nil
@@ -444,26 +444,7 @@ func (d Deps) shortlistCandidateEligible(ctx context.Context, pctx *shortlistPro
 	if err != nil || !allowed {
 		return false, err
 	}
-	source := plan.Source
-	if !source.Loaded {
-		source, err = claimsource.Read(ctx, claimsource.Deps{Repository: d.Repository, Details: d.DetailsFor(ctx), Checkpoint: d.ReadCheckpoint, ScheduleClassify: d.ScheduleLegacySourceClassify}, pctx.scope.Organization, pctx.scope.Project, plan.Item)
-		if errors.Is(err, corestore.ErrNotFound) {
-			return false, nil
-		}
-		if err != nil {
-			return false, err
-		}
-	}
-	sourceDecision := EvaluateCandidateEligibility(CandidateEligibilityInput{
-		Plan:                 plan,
-		Contract:             contract,
-		RunnerID:             identity.RunnerID,
-		MachineID:            string(identity.MachineID),
-		Source:               source,
-		CheckSource:          true,
-		SkipDispositionCheck: true,
-	})
-	return sourceDecision.Eligible, nil
+	return true, nil
 }
 
 func (d Deps) shortlistBudgetAllowed(ctx context.Context, scope hubscope.NativeScope, plan hubrecords.NativeClaimPlan, machine leasestore.Machine, now time.Time) (bool, error) {
@@ -533,19 +514,20 @@ func shortlistProviderIndex(resolver *runner.BoardIdentityResolver, plan hubreco
 }
 
 func (d Deps) shortlistProviderAvailable(ctx context.Context, org tracker.OrganizationID, runnerID string, report providercapacity.Report, now time.Time) (bool, error) {
-	key := runnerstore.ProviderAccountKey{RunnerID: runnerID, Provider: report.Provider, Backend: report.Backend, AccountAlias: report.AccountAlias, SharedAccountAlias: report.SharedAccountAlias}
+	key := providerAccountKey(runnerID, report)
 	var available bool
 	err := d.Repository.ReadTenant(ctx, org, corestore.Serving, func(r tenantstore.Reader) error {
 		capacity, err := r.RunnerProviderAccount(ctx, key, now)
 		if err != nil || !capacity.SelectedReport {
 			return err
 		}
-		if capacity.MaxConcurrent == 0 {
+		limit := runnerfleet.ProviderConcurrencyLimit(report.MaxConcurrent, capacity.MaxConcurrent)
+		if limit == 0 {
 			available = true
 			return nil
 		}
 		used, err := r.ProviderReservationUsage(ctx, report, runnerID, "", now)
-		available = used < capacity.MaxConcurrent
+		available = used < limit
 		return err
 	})
 	return available, err

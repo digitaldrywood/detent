@@ -851,12 +851,20 @@ func (l *LocalGit) Create(ctx context.Context, issue Issue) (result Info, return
 		if issue.AttemptWorkspace.Key() != "" && !ownsCheckpointRef(issue, checkpoint.Ref) {
 			return Info{}, fmt.Errorf("%w: checkpoint belongs to another attempt", ErrCheckpointUnsafe)
 		}
-		if err := l.fetchCheckpointRef(ctx, &checkpoint); err != nil {
-			if errors.Is(err, errLegacyPausedRebaseCheckpoint) && !issue.RequireCheckpoint {
-				issue.Checkpoint, issue.FreshCheckout = nil, true
-			} else {
+		release, err := l.acquireSourceOperation(ctx)
+		if err != nil {
+			return Info{}, err
+		}
+		err = l.fetchCheckpointRef(ctx, &checkpoint)
+		release()
+		if err == nil && issue.Source != nil && checkpoint.HeadSHA != issue.Source.Version.HeadSHA {
+			err = fmt.Errorf("%w: checkpoint differs from the selected Change head", ErrCheckpointUnsafe)
+		}
+		if err != nil {
+			if issue.RequireCheckpoint || ctx.Err() != nil {
 				return Info{}, err
 			}
+			issue.Checkpoint, issue.FreshCheckout = nil, true
 		} else {
 			retainProgress := issue.Checkpoint == nil
 			if _, isDir, err := pathExists(info.Path); err != nil {
@@ -1027,7 +1035,7 @@ func (l *LocalGit) createWorktree(ctx context.Context, info *Info, issue Issue, 
 	}
 	if baseRef == "HEAD" {
 		switch {
-		case issue.VerifyPhaseBranch:
+		case issue.VerifyPhaseBranch || issue.FreshCheckout && issue.PinStartHead:
 			baseRef, err = l.newBranchBaseRef(ctx)
 			if err == nil {
 				baseRef, err = l.resolveWorktreeStartHead(ctx, baseRef)
@@ -1053,6 +1061,11 @@ func (l *LocalGit) createWorktree(ctx context.Context, info *Info, issue Issue, 
 			}
 		}
 		if exists {
+			if issue.AttemptWorkspace.Key() != "" {
+				if err := l.checkWorkspaceCleanup(ctx, *info, issue); err != nil {
+					return false, err
+				}
+			}
 			if err := l.removeWorktreeForce(ctx, path); err != nil {
 				return false, err
 			}

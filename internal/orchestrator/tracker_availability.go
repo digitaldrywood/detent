@@ -267,7 +267,6 @@ func (o *Orchestrator) completeTrackerAvailabilityRecovery(state *State, recover
 	state.TrackerUnavailable = nil
 	clear(state.trackerEvidence)
 	releaseTrackerUnavailableRetries(state, recoveredAt)
-	o.activateDispatchRecovery(state, dispatchRecoveryTrackerUnavailable, trackerUnavailableStatusMessage(condition), recoveredAt, "")
 	recordStateEvent(state, telemetry.ActivityEvent{
 		At:      recoveredAt.UTC(),
 		Event:   "tracker_availability_recovered",
@@ -378,7 +377,6 @@ func (o *Orchestrator) clearTrackerAvailability(state *State, clearedAt time.Tim
 	state.TrackerUnavailable = nil
 	clear(state.trackerEvidence)
 	releaseTrackerUnavailableRetries(state, clearedAt)
-	o.activateDispatchRecovery(state, dispatchRecoveryTrackerUnavailable, trackerUnavailableStatusMessage(condition), clearedAt, "")
 	recordStateEvent(state, telemetry.ActivityEvent{
 		At:      clearedAt.UTC(),
 		Event:   "tracker_availability_operator_cleared",

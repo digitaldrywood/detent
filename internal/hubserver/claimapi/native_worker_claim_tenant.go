@@ -45,26 +45,25 @@ import (
 )
 
 type Deps struct {
-	Repository                       tenantstore.Repository
-	Now                              func() time.Time
-	Details                          func() attachment.DetailStore
-	AuthorizeAccess                  func(context.Context, accessstore.Reader, hubscope.NativeScope, bool) error
-	Logger                           *slog.Logger
-	RunEventsEnabled                 func() bool
-	ReadRecoveryIntent               func(context.Context, hubscope.NativeScope, corestore.WorkItem, eventstore.CollaborationVersion) (*leasestore.RecordedRecovery, error)
-	PrepareRecoveryWrite             func(context.Context, hubscope.NativeScope, *leasestore.RecordedRecovery) (func(context.Context, tenantstore.Writer) error, error)
-	DetailsFor                       func(context.Context) attachment.DetailStore
-	PrepareCancellation              func(context.Context, hubscope.NativeScope, int64, bool) (*leasestore.AttemptCancellation, error)
-	EvaluateContract                 func(hubrecords.NativeClaimPlan) (ContractEvaluation, error)
-	ErrPlacementSnapshotRequired     error
-	ValidateRunnerVersion            func(string) error
-	PlansEnabled                     func() bool
-	Entitlement                      func(context.Context, billingstore.Reader, time.Time) (hostedplans.HostedEntitlement, error)
-	WorkspaceOptions                 func() (time.Duration, string, bool)
-	WorkspaceClaimable               func(postgres.WorkspaceSession, workspacesession.Capabilities, bool, string, string, string, string) (bool, string)
-	AnsweredExclusion                func(ctx context.Context, scope hubscope.NativeScope, plan hubrecords.NativeClaimPlan, now time.Time) (*tracker.NativeAnsweredExclusion, bool, error)
+	Repository                   tenantstore.Repository
+	Now                          func() time.Time
+	Details                      func() attachment.DetailStore
+	AuthorizeAccess              func(context.Context, accessstore.Reader, hubscope.NativeScope, bool) error
+	Logger                       *slog.Logger
+	RunEventsEnabled             func() bool
+	ReadRecoveryIntent           func(context.Context, hubscope.NativeScope, corestore.WorkItem, eventstore.CollaborationVersion) (*leasestore.RecordedRecovery, error)
+	PrepareRecoveryWrite         func(context.Context, hubscope.NativeScope, *leasestore.RecordedRecovery) (func(context.Context, tenantstore.Writer) error, error)
+	DetailsFor                   func(context.Context) attachment.DetailStore
+	PrepareCancellation          func(context.Context, hubscope.NativeScope, int64, bool) (*leasestore.AttemptCancellation, error)
+	EvaluateContract             func(hubrecords.NativeClaimPlan) (ContractEvaluation, error)
+	ErrPlacementSnapshotRequired error
+	ValidateRunnerVersion        func(string) error
+	PlansEnabled                 func() bool
+	Entitlement                  func(context.Context, billingstore.Reader, time.Time) (hostedplans.HostedEntitlement, error)
+	WorkspaceOptions             func() (time.Duration, string, bool)
+	WorkspaceClaimable           func(postgres.WorkspaceSession, workspacesession.Capabilities, bool, string, string, string, string) (bool, string)
+
 	CurrentChangeDetail              func(ctx context.Context, scope hubscope.NativeScope, plan hubrecords.NativeClaimPlan, now time.Time) (tracker.ChangeDetail, error)
-	ReadCheckpoint                   func(ctx context.Context, snapshot hubrecords.TenantAttemptSnapshot) (*tracker.NativeCheckpoint, error)
 	ReadPlacementSnapshot            func(ctx context.Context, scope hubscope.NativeScope, now time.Time, overrides []tracker.NativeCapacityCandidate) (hubrecords.PlacementSnapshot, error)
 	IssueResponse                    func(tracker.NativeIssue) tracker.NativeIssue
 	ProjectModel                     func(ctx context.Context, settings projectstore.Settings, models ...policystore.OrganizationModels) (projectsettings.ModelSelection, error)
@@ -81,7 +80,6 @@ type Deps struct {
 	PreviewBodyRead                  func(ctx context.Context, scope hubscope.NativeScope, item tracker.NativeWorkItemID, revision tracker.Revision, changeID, versionID, body string) (*tracker.NativeRecoveryBodyRead, error)
 	SpriteAllocationAllowed          func(ctx context.Context, r tenantstore.Reader, scope hubscope.NativeScope, identity runnerstore.Identity, machine leasestore.Machine, granted bool) (bool, error)
 	RefusedAPIError                  func(c echo.Context, status int, code, reason string, response any, attributes ...any) error
-	ScheduleLegacySourceClassify     func(organization tracker.OrganizationID, project tracker.ProjectID, item corestore.WorkItem)
 }
 
 const (
@@ -90,8 +88,7 @@ const (
 )
 
 var (
-	errNativeClaimPlanRefused  = fmt.Errorf("claim plan refused: %w", ErrNoClaimableWork)
-	errMissingClaimDisposition = fmt.Errorf("candidate missing claim disposition: %w", ErrNoClaimableWork)
+	errNativeClaimPlanRefused = fmt.Errorf("claim plan refused: %w", ErrNoClaimableWork)
 )
 
 type ContractEvaluation struct {
@@ -102,11 +99,10 @@ type ContractEvaluation struct {
 }
 
 type NativeClaimCandidateScan struct {
-	Plans        []hubrecords.NativeClaimPlan
-	Replay       *hubrecords.NativeClaimPlan
-	PageNext     claimstore.CandidateCursor
-	PageCount    int
-	OrgWatermark int64
+	Plans     []hubrecords.NativeClaimPlan
+	Replay    *hubrecords.NativeClaimPlan
+	PageNext  claimstore.CandidateCursor
+	PageCount int
 }
 
 var errClaimHostSlotTaken = fmt.Errorf("runner host slot taken: %w", ErrNoClaimableWork)
@@ -164,7 +160,7 @@ func (d Deps) ClaimNativeIssueTenant(ctx context.Context, scope hubscope.NativeS
 				}
 				return d.ClaimNativeIssueTenantWithPlan(ctx, scope, request, ttl, now, plan, nil)
 			}
-			if resumed && pageIdx == 0 && (scan.OrgWatermark != saved.orgWatermark || scan.PageCount == 0) {
+			if resumed && pageIdx == 0 && scan.PageCount == 0 {
 				claimContinuations.clearLocal(contKey)
 				after = claimstore.CandidateCursor{}
 				resumed = false
@@ -189,7 +185,7 @@ func (d Deps) ClaimNativeIssueTenant(ctx context.Context, scope hubscope.NativeS
 				}
 				rows.Placement = placement
 				plan, err := d.HydrateNativeClaimPlan(ctx, scope, request, now, rows, descriptor)
-				if errors.Is(err, ErrNoClaimableWork) || errors.Is(err, corestore.ErrNotFound) {
+				if errors.Is(err, ErrNoClaimableWork) || incompleteClaimCandidate(err) {
 					continue
 				}
 				if err != nil {
@@ -261,9 +257,8 @@ func (d Deps) ClaimNativeIssueTenant(ctx context.Context, scope hubscope.NativeS
 			after = scan.PageNext
 			if pageIdx == nativeClaimScanMaxPages-1 {
 				claimContinuations.setLocal(contKey, localContinuationValue{
-					cursor:       after,
-					orgWatermark: scan.OrgWatermark,
-					expiresAt:    now.Add(continuationTTL),
+					cursor:    after,
+					expiresAt: now.Add(continuationTTL),
 				})
 			}
 		}
@@ -370,7 +365,6 @@ type requestedClaimRefusal struct {
 type claimRoutingRefusal struct {
 	code, reason string
 	requirements policy.Requirements
-	sourceFacts  hubrecords.ClaimSourceFacts
 }
 
 func (d Deps) explicitClaimSelectorRefusal(ctx context.Context, scope hubscope.NativeScope, request tracker.NativeClaim, now time.Time) (*hubapi.NativeError, policy.Requirements, error) {
@@ -472,13 +466,7 @@ func (r claimRoutingRefusal) holds(ctx context.Context, reader tenantstore.Reade
 		}
 		usage, err := reader.ClaimCapacityUsage(ctx, string(identity.MachineID), identity.RunnerID, scope.Project, now)
 		return err == nil && (usage.Runner >= int64(runnerCapacity) || projectConfigured && usage.Project >= int64(projectCapacity)), err
-	case "source_unavailable":
-		item, err := reader.WorkItem(ctx, scope.Project, request.WorkItemID)
-		if err != nil || identityRefusal != nil {
-			return false, err
-		}
-		reason, err := claimsource.Refusal(ctx, reader, scope.Project, item, r.sourceFacts, string(identity.MachineID), identity.RunnerID)
-		return reason == r.reason, err
+
 	}
 	return false, nil
 }
@@ -719,11 +707,7 @@ func (d Deps) readNativeClaimCandidatesAfter(ctx context.Context, scope hubscope
 		if err != nil {
 			return err
 		}
-		orgWatermark, wmErr := r.OrganizationBoardWatermark(ctx)
-		if wmErr != nil {
-			return wmErr
-		}
-		scan = NativeClaimCandidateScan{PageNext: page.Next, PageCount: len(page.Items), OrgWatermark: orgWatermark}
+		scan = NativeClaimCandidateScan{PageNext: page.Next, PageCount: len(page.Items)}
 		if len(page.Items) == 0 {
 			return nil
 		}
@@ -862,7 +846,7 @@ func (d Deps) claimNativeIssueTenantWithPlan(ctx context.Context, scope hubscope
 		return leasestore.Lease{}, err
 	}
 	if plan.Replay == nil && !plan.Source.Loaded {
-		plan.Source, err = claimsource.Read(ctx, claimsource.Deps{Repository: d.Repository, Details: d.Details(), Checkpoint: d.ReadCheckpoint, ScheduleClassify: d.ScheduleLegacySourceClassify}, scope.Organization, scope.Project, plan.Item)
+		plan.Source, err = claimsource.Read(ctx, claimsource.Deps{Repository: d.Repository}, scope.Organization, scope.Project, plan.Item)
 		if err != nil {
 			return leasestore.Lease{}, err
 		}
@@ -1084,13 +1068,6 @@ func (d Deps) claimNativeIssueTenantWithPlan(ctx context.Context, scope hubscope
 			current := plan
 			current.Item = item
 			current.LatestAttempt, current.LatestAttemptFound = latest, err == nil
-			if NativeClaimAnswerRequired(current) && current.LatestAttempt.ClaimDisposition == nil {
-				d.Logger.WarnContext(ctx, "native claim candidate isolated missing claim disposition",
-					"organization_id", scope.Organization, "project_id", scope.Project,
-					"work_item_id", plan.Candidate.WorkItemID, "attempt_id", current.LatestAttempt.ID)
-				return errMissingClaimDisposition
-			}
-
 			if NativeClaimDispatchSatisfied(current) {
 				return ErrNoClaimableWork
 			}
@@ -1242,13 +1219,6 @@ func (d Deps) claimNativeIssueTenantWithPlan(ctx context.Context, scope hubscope
 		var selectionRequired error
 		if !workspaceItem && replay == nil {
 			if len(request.ProviderCandidates) == 0 {
-				checks, err := ReadRunnerLocalChecks(ctx, w, identity.RunnerID, scope.Project)
-				if err != nil {
-					return err
-				}
-				if checks.HasSignedOutBackend() {
-					return ProviderWait("provider_incompatible", "Runner must select a backend before claiming work")
-				}
 				reports, err := w.RunnerProviderReports(ctx, identity.RunnerID)
 				if err != nil {
 					return err
@@ -1369,11 +1339,6 @@ func (d Deps) claimNativeIssueTenantWithPlan(ctx context.Context, scope hubscope
 			"organization_id", scope.Organization, "project_id", scope.Project,
 			"work_item_id", plan.Candidate.WorkItemID, "runner_id", scope.Credential.Runner.RunnerID, "reason", placementRefusal)
 	}
-	if explicitItem && sourceRefusal != "" && errors.Is(err, ErrNoClaimableWork) {
-		if recordErr := d.recordClaimRoutingRefusal(ctx, scope, request, now, &claimRoutingRefusal{code: "source_unavailable", reason: sourceRefusal, sourceFacts: plan.Source}); recordErr != nil {
-			return leasestore.Lease{}, recordErr
-		}
-	}
 	if explicitItem && errors.Is(err, ErrNoClaimableWork) && isolationRefused {
 		if recordErr := d.recordRequestedClaimRefusal(ctx, scope, request, now, false, "no_claimable_work", nil); recordErr != nil {
 			return leasestore.Lease{}, recordErr
@@ -1434,6 +1399,10 @@ func SelectTenantProviderReservation(ctx context.Context, w tenantstore.Writer, 
 	return SelectTenantProviderRequirement(ctx, w, identity.RunnerID, project, candidate.Requirement, now)
 }
 
+func providerAccountKey(runnerID string, report providercapacity.Report) runnerstore.ProviderAccountKey {
+	return runnerstore.ProviderAccountKey{RunnerID: runnerID, Provider: report.Provider, Backend: report.Backend, AccountAlias: report.AccountAlias, SharedAccountAlias: report.SharedAccountAlias}
+}
+
 func SelectTenantProviderRequirement(ctx context.Context, w tenantstore.Writer, runnerID string, project tracker.ProjectID, requirement providercapacity.Requirement, now time.Time) (providercapacity.Reservation, error) {
 	checks, err := ReadRunnerLocalChecks(ctx, w, runnerID, project)
 	if err != nil {
@@ -1460,7 +1429,7 @@ func SelectTenantProviderRequirement(ctx context.Context, w tenantstore.Writer, 
 	if selected == nil {
 		return providercapacity.Reservation{}, ProviderWait("provider_incompatible", "Runner does not advertise the selected backend")
 	}
-	capacity, err := w.LockRunnerProviderAccount(ctx, runnerstore.ProviderAccountKey{RunnerID: runnerID, Provider: selected.Provider, Backend: selected.Backend, AccountAlias: selected.AccountAlias, SharedAccountAlias: selected.SharedAccountAlias}, now)
+	capacity, err := w.LockRunnerProviderAccount(ctx, providerAccountKey(runnerID, *selected), now)
 	if err != nil {
 		return providercapacity.Reservation{}, err
 	}
@@ -1554,10 +1523,10 @@ func (d Deps) ReadNativeClaimPlan(ctx context.Context, scope hubscope.NativeScop
 			return hubrecords.NativeClaimPlan{}, err
 		}
 	}
-	if err := d.PrepareNativeClaimLegacyAuditFacts(ctx, scope, []hubrecords.NativeClaimPlan{plan}); err != nil {
+	plans := []hubrecords.NativeClaimPlan{plan}
+	if err := d.PrepareNativeClaimLegacyAuditFacts(ctx, scope, plans); err != nil {
 		return hubrecords.NativeClaimPlan{}, err
 	}
-	plans := []hubrecords.NativeClaimPlan{plan}
 	if err := d.PrepareNativeClaimApprovals(ctx, scope, plans); err != nil {
 		return hubrecords.NativeClaimPlan{}, err
 	}
@@ -1739,20 +1708,15 @@ func (d Deps) HydrateNativeClaimPlan(ctx context.Context, scope hubscope.NativeS
 			return hubrecords.NativeClaimPlan{}, err
 		}
 	}
-	if NativeClaimAnswerRequired(plan) && plan.LatestAttempt.ClaimDisposition == nil {
-		if d.Logger != nil {
-			d.Logger.WarnContext(ctx, "native claim candidate isolated missing claim disposition",
-				"organization_id", scope.Organization, "project_id", scope.Project,
-				"work_item_id", plan.Candidate.WorkItemID, "attempt_id", plan.LatestAttempt.ID)
-		}
-		return hubrecords.NativeClaimPlan{}, errMissingClaimDisposition
-	}
 	var err error
 	if descriptor == nil && plan.Approval != nil {
 		descriptor = &plan.Approval.Policy
 	}
 	if descriptor == nil {
 		loaded, err := eventstore.NewContent(d.DetailsFor(ctx)).ProjectPolicy(ctx, plan.Policy)
+		if incompleteClaimCandidate(err) {
+			return hubrecords.NativeClaimPlan{}, hubapi.NativeRunEventStorageUnavailable()
+		}
 		if err != nil {
 			return hubrecords.NativeClaimPlan{}, err
 		}
@@ -1777,11 +1741,6 @@ func (d Deps) HydrateNativeClaimPlan(ctx context.Context, scope hubscope.NativeS
 	}
 
 	if NativeClaimDispatchSatisfied(plan) {
-		return hubrecords.NativeClaimPlan{}, errNativeClaimPlanRefused
-	}
-	if _, excluded, err := d.AnsweredExclusion(ctx, scope, plan, now); err != nil {
-		return hubrecords.NativeClaimPlan{}, err
-	} else if excluded {
 		return hubrecords.NativeClaimPlan{}, errNativeClaimPlanRefused
 	}
 	plan.Issue.State = hubapi.ValueOrEmpty(plan.Item.WorkflowStateName)
@@ -1812,9 +1771,15 @@ func (d Deps) HydrateNativeClaimPlan(ctx context.Context, scope hubscope.NativeS
 	}
 	if hubapi.StringsEqualFold(plan.Candidate.State, "Merging") || plan.LandingPending {
 		if plan.ChangeRecord.ID == "" || plan.ChangeRecord.CurrentVersionID == nil || *plan.ChangeRecord.CurrentVersionID != plan.ChangeVersion.ID || plan.ChangeVersion.ID != plan.Change.VersionID || plan.ChangeVersion.HeadSHA != plan.Change.HeadSHA {
-			return plan, nil
+			return d.planIncompleteNativeLanding(ctx, scope, request, now, plan)
+		}
+		if plan.ChangeFacts == nil || plan.ChangeFacts.VersionObservations == nil {
+			return d.planIncompleteNativeLanding(ctx, scope, request, now, plan)
 		}
 		detail, err := d.CurrentChangeDetail(ctx, scope, plan, now)
+		if hubrecords.IsPermanentArtifactCorruption(err) {
+			return d.planIncompleteNativeLanding(ctx, scope, request, now, plan)
+		}
 		if err != nil {
 			return hubrecords.NativeClaimPlan{}, err
 		}
@@ -1823,6 +1788,8 @@ func (d Deps) HydrateNativeClaimPlan(ctx context.Context, scope hubscope.NativeS
 		plan.ChangeReady = plan.ChangeRecord.OrganizationID == scope.Organization && plan.ChangeRecord.ProjectID == scope.Project && plan.ChangeRecord.WorkItemID == plan.Candidate.WorkItemID && detail.Change.ID == plan.ChangeRecord.ID && int64(detail.Change.Revision) == plan.ChangeRecord.Revision && detail.Change.CurrentVersion == currentVersion && currentVersion == plan.ChangeVersion.ID && state.Current && !state.ChangesRequested && !state.CriteriaWait() && !state.RepairPending && d.ChangeLandingClaimable("Merging", &detail)
 		if plan.ChangeReady {
 			plan.Issue.ListChange = &tracker.NativeListChange{LandingPending: true, HeadSHA: plan.ChangeVersion.HeadSHA}
+		} else if !state.CriteriaWait() && (!state.Current || state.ChangesRequested || state.AwaitingEvidence() || state.RepairPending) && detail.Summary.Status != "landed" {
+			return d.planIncompleteNativeLanding(ctx, scope, request, now, plan)
 		}
 	}
 	plan.LandingRequired, err = NativeClaimLandingCapacityRequired(plan)
@@ -2001,8 +1968,9 @@ func NativeTenantCandidateQuery(scope hubscope.NativeScope, request tracker.Nati
 		ProjectID: scope.Project, Scope: string(scope.Project), WorkItemID: item, WorkItemIDs: workItemIDs, LegacyPlanStop: request.LegacyPlanStop,
 		States: request.WorkflowStates, Authors: request.Authors, Assignees: request.Assignees,
 		IncludeLabels: request.LabelInclude, ExcludeLabels: request.LabelExclude,
-		WorkspaceLane:   slices.Contains(request.Capabilities, tracker.NativeWorkspaceCapability),
-		RunnerSelection: true, RunnerID: scope.Credential.Runner.RunnerID, PrioritizeUnblockers: request.PrioritizeUnblockers,
+		WorkspaceLane:          slices.Contains(request.Capabilities, tracker.NativeWorkspaceCapability),
+		ExcludeSatisfiedAnchor: item != "",
+		RunnerSelection:        true, RunnerID: scope.Credential.Runner.RunnerID, PrioritizeUnblockers: request.PrioritizeUnblockers,
 		StatePriority: request.DispatchPriorityByState, LabelPriority: request.DispatchPriorityByLabel,
 		AvailableAt: now, Limit: 1,
 	}

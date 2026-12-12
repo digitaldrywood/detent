@@ -46,3 +46,17 @@ func RecordedNativeBlockers(issue NativeIssue, attempts []NativeAttempt, history
 	}
 	return latest, lane.Data.FromState, true
 }
+
+func CurrentNativeBlockerLane(issue NativeIssue, history []CollaborationEvent) (CollaborationEvent, bool) {
+	if issue.Profile != "native" || issue.Archived || !strings.EqualFold(issue.State, "Blocked") {
+		return CollaborationEvent{}, false
+	}
+	var lane CollaborationEvent
+	for _, event := range history {
+		if event.AggregateID == issue.WorkItemID && event.ProjectID == issue.ProjectID && event.OrganizationID == issue.OrganizationID &&
+			event.Type == "workflow.transitioned" && event.AggregateSequence > lane.AggregateSequence {
+			lane = event
+		}
+	}
+	return lane, lane.Actor.Kind == "runner" && lane.Data.Operation != "operator_stop" && lane.Data.ToState == issue.State
+}

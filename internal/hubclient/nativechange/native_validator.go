@@ -69,8 +69,6 @@ func (e *nativeExecution) prepareReview(ctx context.Context, expected tracker.Na
 		return reviewRefusal("disposition_blockers")
 	case e.preparedDisposition.HumanAction:
 		return reviewRefusal("disposition_human_action")
-	case e.preparedDisposition.ReasonCode != "":
-		return reviewRefusal("disposition_reason")
 	}
 	detail, err := e.claim.source.NativeClient().RuntimeChange(ctx, e.claim.lease.WorkItemID, expected.ChangeID)
 	if err != nil {
@@ -83,16 +81,20 @@ func (e *nativeExecution) prepareReview(ctx context.Context, expected tracker.Na
 		if version.ID != expected.VersionID {
 			continue
 		}
-		owner := e.data
+		if version.HeadSHA != expected.HeadSHA || version.PolicyID != e.data.PolicyID || version.Policy.ID != e.data.PolicyID ||
+			version.AttemptID == "" || version.RunID == "" || e.lastDiff == nil || version.BaseSHA != e.lastDiff.BaseSHA || version.HeadSHA != e.lastDiff.HeadSHA {
+			return reviewRefusal("source_owner_mismatch")
+		}
 		if e.recoveredSource != nil && *e.recoveredSource == expected {
 			for _, attempt := range e.claim.recovery.Attempts {
-				if attempt.AttemptID == version.AttemptID {
-					owner = attempt.NativeRunData
-					break
+				if attempt.AttemptID == version.AttemptID && (attempt.RunID != version.RunID || attempt.PolicyID != version.PolicyID) {
+					return reviewRefusal("source_owner_mismatch")
+				}
+				if attempt.RunID == version.RunID && attempt.AttemptID != version.AttemptID {
+					return reviewRefusal("source_owner_mismatch")
 				}
 			}
-		}
-		if version.HeadSHA != expected.HeadSHA || version.PolicyID != e.data.PolicyID || version.Policy.ID != e.data.PolicyID || owner.PolicyID != e.data.PolicyID || version.AttemptID != owner.AttemptID || version.RunID != owner.RunID || e.lastDiff == nil || version.BaseSHA != e.lastDiff.BaseSHA || version.HeadSHA != e.lastDiff.HeadSHA {
+		} else if version.AttemptID != e.data.AttemptID || version.RunID != e.data.RunID {
 			return reviewRefusal("source_owner_mismatch")
 		}
 		e.stepReviews = &detail
@@ -298,7 +300,6 @@ func (e *nativeExecution) RecordSecurityAudit(ctx context.Context, result tracke
 			return errors.New("no-change audit differs from the verified source")
 		}
 		e.change.SecurityAudit = &result
-		e.applySecurityAuditHumanAction(&result)
 		return nil
 	}
 	var changeID, versionID string
@@ -346,7 +347,6 @@ func (e *nativeExecution) RecordSecurityAudit(ctx context.Context, result tracke
 		if e.change != nil {
 			e.change.SecurityAudit = &result
 		}
-		e.applySecurityAuditHumanAction(&result)
 		return nil
 	}
 	detail, err := client.RuntimeChange(ctx, item, e.change.ChangeID)
@@ -354,7 +354,6 @@ func (e *nativeExecution) RecordSecurityAudit(ctx context.Context, result tracke
 		return err
 	}
 	e.change.SecurityAudit = &result
-	e.applySecurityAuditHumanAction(&result)
 	e.change.Reviewed = detail.Change.CurrentVersion == e.change.VersionID && detail.Summary.Status == "reviewed"
 	e.stepReviews = &detail
 	return nil
@@ -447,12 +446,4 @@ func (e *nativeExecution) SourceReview(ctx context.Context) (runner.NativeChange
 		return *e.change, fmt.Errorf("%w: %s", ErrUnavailable, e.change.Error)
 	}
 	return *e.change, nil
-}
-
-func (e *nativeExecution) applySecurityAuditHumanAction(audit *tracker.SecurityAuditReview) {
-	if audit == nil || audit.Verdict != "wait" {
-		return
-	}
-	e.preparedMessage = audit.Run.CompletionMessage(e.preparedMessage)
-	e.preparedDisposition = runner.NativeDispositionFromMessage(e.preparedMessage)
 }

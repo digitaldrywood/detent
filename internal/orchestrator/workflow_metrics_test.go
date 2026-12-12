@@ -101,7 +101,7 @@ func TestTickPreservesOrchestratorTransitionSnapshot(t *testing.T) {
 			var canonicalSource *unavailableLaneMetricsConnector
 			if canonicalFailure {
 				recorded := now.Add(-2 * time.Hour)
-				held = connector.Issue{ID: "issue-history-unavailable", Identifier: "owner/repository#2", Title: "Held work", State: "Todo", AssignedToWorker: true, Comments: []connector.IssueComment{{Body: implementProgressWorkpadComment("", "manual takeover hold"), CreatedAt: &recorded}}}
+				held = connector.Issue{ID: "issue-history-unavailable", Identifier: "owner/repository#2", Title: "Held work", State: "Todo", AssignedToWorker: true, Comments: []connector.IssueComment{{Body: implementProgressWorkpadComment("", "manual takeover hold"), CreatedAt: &recorded, AuthorAuthorized: true}}}
 				if scenario.rejectedHead {
 					held.State, held.Comments = "Rework", nil
 					held.PullRequest = &connector.PullRequest{Number: 42, URL: "https://github.com/owner/repository/pull/42", State: "OPEN", HeadSHA: "rejected", MergeableState: "CLEAN", CIStatus: "success"}
@@ -240,8 +240,8 @@ func TestTickPreservesOrchestratorTransitionSnapshot(t *testing.T) {
 					}
 				} else {
 					decisionState := newState(cfg)
-					decision := orch.liveDispatchPlanner(t.Context(), nil).dispatchableIssueDecision(held, &decisionState, false, now, "")
-					if decision.dispatchable || decision.reason != dispatchSkipBlockedByDependency {
+					decision := orch.liveDispatchPlanner(t.Context()).dispatchableIssueDecision(held, &decisionState, false, now, "")
+					if decision.dispatchable || decision.reason != dispatchSkipBlocked {
 						t.Fatalf("unreadable history changed human authorization: %+v", decision)
 					}
 				}

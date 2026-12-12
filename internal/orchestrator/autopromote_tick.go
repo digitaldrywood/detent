@@ -2136,31 +2136,6 @@ func (o *Orchestrator) startValidatorStage(ctx context.Context, state *State, is
 		}
 		return
 	}
-	validatorConfig := gate.Effective(o.cfg.AutoPromote.Gate).Validator
-	if o.validator == nil {
-		failureErr := errors.New("validator runner unavailable")
-		result := validatorFailureResult(failureErr, validatorConfig.MaxAttempts, validatorConfig.MaxAttempts)
-		result.Summary = "validator review production could not start: " + failureErr.Error()
-		result.Findings[0].Body = result.Summary
-		o.validatorMu.Lock()
-		if o.validatorResults == nil {
-			o.validatorResults = map[string]validatorStageResult{}
-		}
-		o.validatorResults[identity.Key] = validatorStageResult{Result: result}
-		o.validatorMu.Unlock()
-		o.recordValidatorStageOutcome(ctx, issue, identity, result, validatorConfig.MaxAttempts, nil, now.UTC())
-		if o.logger != nil {
-			o.logger.Error(
-				"validator stage unavailable",
-				"issue_id", identity.IssueID,
-				"identifier", issue.Identifier,
-				"pull_request", pullRequestNumber(issue),
-				"head_sha", identity.HeadSHA,
-				"error", failureErr,
-			)
-		}
-		return
-	}
 	if _, _, ok := o.validatorStageResultForInput(ctx, issue); ok {
 		return
 	}
@@ -2201,6 +2176,14 @@ func (o *Orchestrator) startValidatorStage(ctx context.Context, state *State, is
 		}
 		return
 	}
+	validator := o.validator
+	retryConfig := Config{MaxRetryBackoff: o.cfg.MaxRetryBackoff, FailureRetryBaseDelay: o.cfg.FailureRetryBaseDelay}
+	if validator == nil {
+		failure := o.nextValidatorStageFailure(identity.Key, now, retryConfig, errors.New("validator runner unavailable"))
+		o.validatorMu.Unlock()
+		o.recordValidatorStageFailure(ctx, issue, identity, failure, now)
+		return
+	}
 	running := Running{Issue: cloneIssue(issue), StartedAt: now.UTC(), WorkerHost: "local"}
 	progress := newWorkerProgress(running, store.WorkAttemptHeartbeat{}, nil, o.cfg.OutputTruncationMaxBytes)
 	running.progress = progress
@@ -2212,10 +2195,8 @@ func (o *Orchestrator) startValidatorStage(ctx context.Context, state *State, is
 	o.validatorMu.Unlock()
 
 	selectorContext := o.cfg.SelectorContext
-	retryConfig := Config{
-		MaxRetryBackoff:       o.cfg.MaxRetryBackoff,
-		FailureRetryBaseDelay: o.cfg.FailureRetryBaseDelay,
-	}
+	validatorConfig := o.cfg.AutoPromote.Gate.Validator
+	overloadRetryDelay := o.cfg.OverloadRetryDelay
 	go func() {
 		defer o.validatorWG.Done()
 		defer progress.close()
@@ -2235,7 +2216,7 @@ func (o *Orchestrator) startValidatorStage(ctx context.Context, state *State, is
 			err = fmt.Errorf("%w: %w", runpkg.ErrValidatorInfrastructure, diffErr)
 		}
 		if err == nil {
-			result, err = o.validator.Validate(ctx, ValidatorRequest{
+			result, err = validator.Validate(ctx, ValidatorRequest{
 				Issue:            issue,
 				Diff:             diff,
 				StartedAt:        now.UTC(),
@@ -2248,30 +2229,22 @@ func (o *Orchestrator) startValidatorStage(ctx context.Context, state *State, is
 			}
 		}
 
+		if err == nil {
+			decision, pending := gate.EvaluateValidator(validatorConfig, result)
+			if !result.Submitted || pending && decision.Action == gate.ActionWait {
+				err = fmt.Errorf("validator review evidence is incomplete: %s", decision.Reason)
+			}
+		}
+
 		completedAt := o.clockNow().UTC()
 		o.validatorMu.Lock()
 		if err != nil {
 			o.validatorTokenTotals = addTokenTotals(o.validatorTokenTotals, o.validatorRuns[identity.Key].withProgress().Tokens)
 			delete(o.validatorRuns, identity.Key)
-			if errors.Is(err, runpkg.ErrValidatorInfrastructure) {
-				o.validatorMu.Unlock()
-				if capacityProbeKey != "" {
-					o.publishValidatorCapacityEvent(ctx, validatorCapacityEvent{
-						Scope:         capacityScope,
-						ProbeErr:      err,
-						CapacityProbe: true,
-						CompletedAt:   completedAt,
-					})
-				}
-				if o.logger != nil {
-					o.logger.Error("validator infrastructure failure", "issue_id", identity.IssueID, "head_sha", identity.HeadSHA, "error", err)
-				}
-				return
-			}
 			if capacityErr, ok := backendcapacity.As(err); ok {
 				if capacityErr.Details.Type == backendcapacity.ErrorTypeTransientOverload {
 					failure := o.validatorFailures[identity.Key]
-					failure.NextRetryAt = completedAt.Add(o.cfg.OverloadRetryDelay)
+					failure.NextRetryAt = completedAt.Add(overloadRetryDelay)
 					failure.Error = string(backendcapacity.ErrorTypeTransientOverload)
 					o.validatorFailures[identity.Key] = failure
 					o.validatorMu.Unlock()
@@ -2301,49 +2274,9 @@ func (o *Orchestrator) startValidatorStage(ctx context.Context, state *State, is
 				})
 				return
 			}
-			attempt := o.validatorFailures[identity.Key].Attempt + 1
-			retryAt := completedAt.Add(validatorStageRetryDelay(retryConfig, attempt))
-			failure := validatorStageFailure{Attempt: attempt, NextRetryAt: retryAt, Error: err.Error()}
-			retryableInput := connector.IsRetryable(err)
-			exhausted := attempt >= validatorConfig.MaxAttempts && !retryableInput
-			maxAttempts := validatorConfig.MaxAttempts
-			if retryableInput && maxAttempts <= attempt {
-				maxAttempts = attempt + 1
-			}
-			failureResult := validatorFailureResult(err, attempt, maxAttempts)
-			if exhausted {
-				delete(o.validatorFailures, identity.Key)
-				o.validatorResults[identity.Key] = validatorStageResult{Result: failureResult}
-			} else {
-				o.validatorFailures[identity.Key] = failure
-			}
+			failure := o.nextValidatorStageFailure(identity.Key, completedAt, retryConfig, err)
 			o.validatorMu.Unlock()
-			var nextRetryAt *time.Time
-			if !exhausted {
-				nextRetryAt = &retryAt
-			}
-			recordedAttempts := attempt
-			if retryableInput && recordedAttempts >= validatorConfig.MaxAttempts {
-				recordedAttempts = max(validatorConfig.MaxAttempts-1, 0)
-			}
-			o.recordValidatorStageOutcome(ctx, issue, identity, failureResult, recordedAttempts, nextRetryAt, completedAt)
-			if o.logger != nil {
-				attrs := []any{
-					"issue_id", strings.TrimSpace(issue.ID),
-					"identifier", issue.Identifier,
-					"pull_request", pullRequestNumber(issue),
-					"head_sha", identity.HeadSHA,
-					"attempt", attempt,
-					"max_attempts", validatorConfig.MaxAttempts,
-					"error", err,
-				}
-				if exhausted {
-					o.logger.Error("validator stage retries exhausted", attrs...)
-				} else {
-					attrs = append(attrs, "retry_at", failure.NextRetryAt)
-					o.logger.Warn("validator stage failed; retry scheduled", attrs...)
-				}
-			}
+			o.recordValidatorStageFailure(ctx, issue, identity, failure, completedAt)
 			if capacityProbeKey != "" {
 				o.publishValidatorCapacityEvent(ctx, validatorCapacityEvent{
 					Scope:         capacityScope,
@@ -2640,8 +2573,10 @@ func (o *Orchestrator) loadValidatorVerdict(ctx context.Context, issue connector
 	if verdict.ContextDigest == "" || verdict.ContextDigest != identity.ContextDigest || verdict.Repository == "" || verdict.Repository != identity.Repository || verdict.PRNumber == nil || *verdict.PRNumber != int64(identity.PRNumber) || verdict.BaseSHA == "" || verdict.BaseSHA != identity.BaseSHA || verdict.HeadSHA != identity.HeadSHA || (verdict.Submitted && verdict.DiffDigest == "") {
 		return validatorStageResult{}, false
 	}
-	validatorConfig := gate.Effective(o.cfg.AutoPromote.Gate).Validator
-	if !verdict.Submitted && strings.EqualFold(strings.TrimSpace(verdict.Verdict), gate.ValidatorVerdictError) && verdict.FailureAttempts < validatorConfig.MaxAttempts {
+	if !verdict.Submitted {
+		if !strings.EqualFold(strings.TrimSpace(verdict.Verdict), gate.ValidatorVerdictError) {
+			return validatorStageResult{}, false
+		}
 		nextRetryAt := o.clockNow().UTC()
 		if verdict.NextRetryAt != nil {
 			nextRetryAt = verdict.NextRetryAt.UTC()
@@ -2737,24 +2672,28 @@ func (o *Orchestrator) recordValidatorStageOutcome(
 	}
 }
 
-func validatorFailureResult(err error, attempt int, maxAttempts int) gate.ValidatorResult {
-	if attempt < 1 {
-		attempt = 1
-	}
-	if maxAttempts < 1 {
-		maxAttempts = gate.DefaultValidatorMaxAttempts
-	}
-	summary := fmt.Sprintf("validator review production attempt %d/%d failed: %v", attempt, maxAttempts, err)
-	if attempt >= maxAttempts {
-		summary = fmt.Sprintf("validator review production failed after %d attempts: %v", attempt, err)
-	}
-	return gate.ValidatorResult{
+func (o *Orchestrator) nextValidatorStageFailure(key string, now time.Time, retryConfig Config, err error) validatorStageFailure {
+	attempt := o.validatorFailures[key].Attempt + 1
+	failure := validatorStageFailure{Attempt: attempt, NextRetryAt: now.Add(validatorStageRetryDelay(retryConfig, attempt)), Error: err.Error()}
+	o.validatorFailures[key] = failure
+	return failure
+}
+
+func (o *Orchestrator) recordValidatorStageFailure(ctx context.Context, issue connector.Issue, identity validatorStageIdentity, failure validatorStageFailure, now time.Time) {
+	o.recordValidatorStageOutcome(ctx, issue, identity, gate.ValidatorResult{
 		Verdict: gate.ValidatorVerdictError,
-		Summary: summary,
-		Findings: []gate.Finding{{
-			Severity: "p1",
-			Body:     summary,
-		}},
+		Summary: failure.Error,
+	}, failure.Attempt, &failure.NextRetryAt, now)
+	if o.logger != nil {
+		o.logger.Warn("validator stage failed; retry scheduled",
+			"issue_id", identity.IssueID,
+			"identifier", issue.Identifier,
+			"pull_request", identity.PRNumber,
+			"head_sha", identity.HeadSHA,
+			"attempt", failure.Attempt,
+			"retry_at", failure.NextRetryAt,
+			"error", failure.Error,
+		)
 	}
 }
 
