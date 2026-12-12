@@ -1322,6 +1322,9 @@ func applyTreeDiffOntoWorktree(ctx context.Context, path, fromTree, toTree strin
 		}
 		if _, isUnmerged := unmergedSet[relPath]; isUnmerged {
 			if status == "D" {
+				if removeErr := os.Remove(fullPath); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+					return nil, removeErr
+				}
 				conflicts = append(conflicts, relPath)
 				continue
 			}

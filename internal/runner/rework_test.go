@@ -1491,6 +1491,7 @@ func TestCurrentBaseReworkCheckpointAndPhaseRecovery(t *testing.T) {
 			untrackedTargetSymlink                   bool
 			advanceAfterPausedRebase                 bool
 			advanceAfterPausedUnstaged               bool
+			advanceAfterPausedDeleted                bool
 			advanceAfterPausedUntrackedAtDeletedPath bool
 			advanceAfterUnmergedStagedAdd            bool
 			interruptAfterResolvedRebase             bool
@@ -1623,6 +1624,18 @@ func TestCurrentBaseReworkCheckpointAndPhaseRecovery(t *testing.T) {
 				wantAgentCalls:             2,
 				wantNextPhase:              "implement",
 				wantOnNewBase:              true,
+			},
+			{
+				name:                      "current-base rework with retained paused rebase and deleted conflicted file preserves deletion and unresolved stages against advanced target",
+				retainedLease:             true,
+				currentBaseWork:           true,
+				targetPatchIDMismatch:     true,
+				interruptAfterRebase:      true,
+				advanceAfterPausedRebase:  true,
+				advanceAfterPausedDeleted: true,
+				wantAgentCalls:            2,
+				wantNextPhase:             "implement",
+				wantOnNewBase:             true,
 			},
 			{
 				name:                         "current-base rework with retained lease interrupted after resolving conflicting rebase resumes resolved work on current base",
@@ -2220,9 +2233,20 @@ func TestCurrentBaseReworkCheckpointAndPhaseRecovery(t *testing.T) {
 							runRunnerGit(t, baseAgent.request.Workspace, "-c", "commit.gpgsign=false", "-c", "core.editor=true", "rebase", "--continue")
 							return
 						}
-						got := gitfixture.ReadFile(t, filepath.Join(baseAgent.request.Workspace, "phase-work.txt"))
-						if !strings.Contains(got, strings.TrimSpace(phaseContent)) || !strings.Contains(got, "<<<<<<<") {
-							t.Fatalf("patch-ID equivalent conflict lost checkpoint literal or conflict markers: got %q, want %q", got, phaseContent)
+						var got string
+						if tc.advanceAfterPausedDeleted {
+							if _, statErr := os.Stat(filepath.Join(baseAgent.request.Workspace, "phase-work.txt")); !os.IsNotExist(statErr) {
+								t.Fatalf("retried paused rebase restored deleted conflicted file phase-work.txt at agent entry, stat err = %v", statErr)
+							}
+							stages := strings.Split(strings.TrimSpace(runRunnerGit(t, baseAgent.request.Workspace, "ls-files", "--unmerged", "--", "phase-work.txt")), "\n")
+							if len(stages) < 2 || stages[0] == "" {
+								t.Fatalf("retried paused rebase lost unresolved index stages for deleted phase-work.txt at agent entry: %v", stages)
+							}
+						} else {
+							got = gitfixture.ReadFile(t, filepath.Join(baseAgent.request.Workspace, "phase-work.txt"))
+							if !strings.Contains(got, strings.TrimSpace(phaseContent)) || !strings.Contains(got, "<<<<<<<") {
+								t.Fatalf("patch-ID equivalent conflict lost checkpoint literal or conflict markers: got %q, want %q", got, phaseContent)
+							}
 						}
 						if rebaseHeadContent := runRunnerGit(t, baseAgent.request.Workspace, "show", "REBASE_HEAD:phase-work.txt"); rebaseHeadContent != phaseContent {
 							t.Fatalf("REBASE_HEAD:phase-work.txt = %q, want %q", rebaseHeadContent, phaseContent)
@@ -2239,20 +2263,22 @@ func TestCurrentBaseReworkCheckpointAndPhaseRecovery(t *testing.T) {
 							if targetB := gitfixture.ReadFile(t, filepath.Join(baseAgent.request.Workspace, "target-b.txt")); targetB != "target b content\n" {
 								t.Fatalf("retried paused rebase missing advanced target B file: %q", targetB)
 							}
-							if !strings.Contains(got, "return \"twowordsv2\"") {
-								t.Fatalf("retried paused rebase conflict missing target B content: %q", got)
-							}
-							if tc.advanceAfterPausedUntrackedAtDeletedPath {
-								if saved := gitfixture.ReadFile(t, filepath.Join(baseAgent.request.Workspace, "deleted-on-target.txt")); saved != "worker pending bytes at deleted path\n" {
-									t.Fatalf("retried paused rebase lost untracked pending bytes at target-deleted path: got %q, want %q", saved, "worker pending bytes at deleted path\n")
+							if !tc.advanceAfterPausedDeleted {
+								if !strings.Contains(got, "return \"twowordsv2\"") {
+									t.Fatalf("retried paused rebase conflict missing target B content: %q", got)
 								}
-							} else {
-								wantPartial := "// staged partial resolution"
-								if tc.advanceAfterPausedUnstaged {
-									wantPartial = "// unstaged partial resolution"
-								}
-								if !strings.Contains(got, wantPartial) {
-									t.Fatalf("retried paused rebase conflict lost partial resolution %q: %q", wantPartial, got)
+								if tc.advanceAfterPausedUntrackedAtDeletedPath {
+									if saved := gitfixture.ReadFile(t, filepath.Join(baseAgent.request.Workspace, "deleted-on-target.txt")); saved != "worker pending bytes at deleted path\n" {
+										t.Fatalf("retried paused rebase lost untracked pending bytes at target-deleted path: got %q, want %q", saved, "worker pending bytes at deleted path\n")
+									}
+								} else {
+									wantPartial := "// staged partial resolution"
+									if tc.advanceAfterPausedUnstaged {
+										wantPartial = "// unstaged partial resolution"
+									}
+									if !strings.Contains(got, wantPartial) {
+										t.Fatalf("retried paused rebase conflict lost partial resolution %q: %q", wantPartial, got)
+									}
 								}
 							}
 						}
@@ -2437,6 +2463,12 @@ func TestCurrentBaseReworkCheckpointAndPhaseRecovery(t *testing.T) {
 								writeLocalProgressFile(t, req.Workspace, "deleted-on-target.txt", "worker pending bytes at deleted path\n")
 								if untracked := strings.TrimSpace(runRunnerGit(t, req.Workspace, "ls-files", "--others", "--exclude-standard", "--", "deleted-on-target.txt")); untracked != "deleted-on-target.txt" {
 									t.Fatalf("expected deleted-on-target.txt to be untracked during paused rebase, got %q", untracked)
+								}
+								return
+							}
+							if tc.advanceAfterPausedDeleted {
+								if rmErr := os.Remove(filepath.Join(req.Workspace, "phase-work.txt")); rmErr != nil {
+									t.Fatalf("remove conflicted phase-work.txt during paused rebase: %v", rmErr)
 								}
 								return
 							}

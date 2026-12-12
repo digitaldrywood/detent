@@ -644,6 +644,7 @@ func TestPrepareReworkRequireCurrentBase(t *testing.T) {
 		interruptAfterRebase                     bool
 		advanceAfterPausedRebase                 bool
 		advanceAfterPausedUnstaged               bool
+		advanceAfterPausedDeleted                bool
 		advanceAfterPausedUntrackedAtDeletedPath bool
 		advanceAfterUnmergedWithStagedAdd        bool
 		conflict                                 bool
@@ -846,6 +847,16 @@ func TestPrepareReworkRequireCurrentBase(t *testing.T) {
 			advanceAfterPausedUnstaged: true,
 			conflict:                   true,
 			wantStatus:                 MergePrepareStatusConflict,
+		},
+		{
+			name:                      "paused rebase on stale target A with deleted conflicted file preserves deletion and unresolved stages against advanced target B",
+			requireCurrentBase:        true,
+			advanceBase:               true,
+			itemCommit:                true,
+			advanceAfterPausedRebase:  true,
+			advanceAfterPausedDeleted: true,
+			conflict:                  true,
+			wantStatus:                MergePrepareStatusConflict,
 		},
 		{
 			name:                   "stale base with tracked file replaced by directory containing new file returns conflict and preserves new file",
@@ -1248,6 +1259,10 @@ func TestPrepareReworkRequireCurrentBase(t *testing.T) {
 					if untracked := strings.TrimSpace(runGit(t, f.info.Path, "ls-files", "--others", "--exclude-standard", "--", "deleted-on-target.txt")); untracked != "deleted-on-target.txt" {
 						t.Fatalf("expected deleted-on-target.txt to be untracked during paused rebase, got %q", untracked)
 					}
+				} else if tc.advanceAfterPausedDeleted {
+					if rmErr := os.Remove(filepath.Join(f.info.Path, "feature.txt")); rmErr != nil {
+						t.Fatalf("remove conflicted feature.txt during paused rebase: %v", rmErr)
+					}
 				} else if tc.advanceAfterPausedUnstaged {
 					writeCheckpointFile(t, f.info.Path, "feature.txt", "item work feature unstaged partial resolution\n")
 				} else {
@@ -1325,6 +1340,14 @@ func TestPrepareReworkRequireCurrentBase(t *testing.T) {
 							}
 							if got := runGit(t, f.info.Path, "show", "refs/heads/"+f.info.Branch+":deleted-on-target.txt"); got != "original tracked bytes\n" {
 								t.Fatalf("retried paused rebase mutated branch checkpoint deleted-on-target.txt: %q", got)
+							}
+						} else if tc.advanceAfterPausedDeleted {
+							if _, statErr := os.Stat(filepath.Join(f.info.Path, "feature.txt")); !os.IsNotExist(statErr) {
+								t.Fatalf("retried paused rebase restored deleted conflicted file feature.txt, stat err = %v", statErr)
+							}
+							stages := strings.Split(strings.TrimSpace(runGit(t, f.info.Path, "ls-files", "--unmerged", "--", "feature.txt")), "\n")
+							if len(stages) < 2 || stages[0] == "" {
+								t.Fatalf("retried paused rebase lost unresolved index stages for deleted feature.txt: %v", stages)
 							}
 						} else {
 							wantPartial := "item work feature partial resolution"
