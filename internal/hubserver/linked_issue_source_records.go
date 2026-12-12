@@ -224,7 +224,7 @@ func (s *Service) applyLinkedIssueRecordOnce(ctx context.Context, scope hubscope
 		if err != nil {
 			return err
 		}
-		if scope.ScheduledRepair != nil && scope.ScheduledRepair.LabelUpdate {
+		if scope.ScheduledRepair != nil {
 			scheduledIntent, hasScheduledIntent, err = readScheduledImportIntent(ctx, r, scope.Project, itemID)
 			if err != nil {
 				return err
@@ -248,26 +248,38 @@ func (s *Service) applyLinkedIssueRecordOnce(ctx context.Context, scope hubscope
 	originalIssue := issue
 	initialImport := source.SnapshotObjectKey == ""
 	labelUpdate := scope.ScheduledRepair != nil && scope.ScheduledRepair.LabelUpdate
-	stale := false
+	untouchedImportHold := false
+	if scope.ScheduledRepair != nil && hasScheduledIntent {
+		untouchedImportHold, err = untouchedScheduledImportTriage(ctx, content, originalIssue, source, scheduledIntent, initialImport, row.EventSequence)
+		if err != nil {
+			return nil, err
+		}
+	}
+	snapshotStale := false
+	canAdmitOnStaleSnapshot := false
 	if !initialImport {
 		old, err := content.LinkedIssueSnapshot(ctx, scope.Organization, eventstore.Reference(source.SnapshotObjectKey, source.SnapshotSHA256, source.SnapshotBytes, source.SnapshotContentBytes))
 		if err != nil {
 			return nil, err
 		}
 		if request.Snapshot.Provenance.UpdatedAt.Before(old.Provenance.UpdatedAt) {
-			stale = true
+			snapshotStale = true
+			canAdmitOnStaleSnapshot = labelUpdate && sameLabels(request.Snapshot.Labels, old.Labels)
 		} else if request.Snapshot.Provenance.UpdatedAt.Equal(old.Provenance.UpdatedAt) {
-			if !labelUpdate || sameLabels(request.Snapshot.Labels, old.Labels) {
-				stale = true
+			if !labelUpdate {
+				snapshotStale = true
+			} else if sameLabels(request.Snapshot.Labels, old.Labels) {
+				snapshotStale = true
+				canAdmitOnStaleSnapshot = true
 			} else if live, liveErr := s.resolveLinkedIssueSnapshot(ctx, scope, canonical); liveErr != nil || live == nil || live.Provenance.UpdatedAt.Before(old.Provenance.UpdatedAt) {
-				stale = true
+				snapshotStale = true
 			} else {
 				if len(live.Comments) == 0 && len(request.Snapshot.Comments) > 0 {
 					live.Comments = request.Snapshot.Comments
 				}
 				request.Snapshot = *live
 				if request.Snapshot.Provenance.UpdatedAt.Equal(old.Provenance.UpdatedAt) && sameLabels(request.Snapshot.Labels, old.Labels) {
-					stale = true
+					snapshotStale = true
 				} else {
 					scope.ScheduledRepair = s.ObserveImportedScheduledRepair(ctx, scope, request.Snapshot)
 					if scope.ScheduledRepair != nil {
@@ -277,39 +289,45 @@ func (s *Service) applyLinkedIssueRecordOnce(ctx context.Context, scope hubscope
 			}
 		}
 	}
-	untouchedImportHold := false
-	if !stale && labelUpdate && hasScheduledIntent {
-		untouchedImportHold, err = untouchedScheduledImportTriage(ctx, content, originalIssue, source, scheduledIntent, initialImport, row.EventSequence)
-		if err != nil {
-			return nil, err
-		}
-	}
 	alreadyConfirmed := !initialImport && originalIssue.IssueContract != nil && len(originalIssue.IssueContract.ConfirmedSections) > 0
-	if !source.TitleSupplied && !source.TitleOwned && !stale {
+	if !source.TitleSupplied && !source.TitleOwned && !snapshotStale {
 		issue.Title = request.Snapshot.Title
 	}
-	if !source.BodySupplied && !source.BodyOwned && !alreadyConfirmed && !stale {
+	if !source.BodySupplied && !source.BodyOwned && !alreadyConfirmed && !snapshotStale {
 		issue.Body = request.Snapshot.Body
 	}
 	admitted := false
-	if !stale {
+	canAdmit := untouchedImportHold && ((!labelUpdate && initialImport) || (labelUpdate && scope.ScheduledRepair.TrustedSourceOverride()))
+	if !snapshotStale {
 		issue.Provenance = &request.Snapshot.Provenance
 		issue.LastActivityAt = now
 		issue.UpdatedAt = hubcontent.PayloadTimestamp(ctx, now)
 		issue.Revision++
 		issue.LinkedSource = &tracker.LinkedIssueSource{URL: canonical, Status: "complete"}
-		canAdmit := (initialImport && !labelUpdate) || (untouchedImportHold && labelUpdate && scope.ScheduledRepair.TrustedSourceOverride())
 		if canAdmit {
 			admitted, err = s.githubImportService().ApplyScheduledRepair(ctx, scope, &issue)
 			if err != nil {
 				return nil, err
 			}
-		} else if labelUpdate || (!initialImport && !untouchedImportHold) {
+		} else {
+			scope.ScheduledRepair = nil
+		}
+	} else if canAdmit && canAdmitOnStaleSnapshot {
+		admitted, err = s.githubImportService().ApplyScheduledRepair(ctx, scope, &issue)
+		if err != nil {
+			return nil, err
+		}
+		if admitted {
+			issue.LastActivityAt = now
+			issue.UpdatedAt = hubcontent.PayloadTimestamp(ctx, now)
+			issue.Revision++
+		} else {
 			scope.ScheduledRepair = nil
 		}
 	} else {
 		scope.ScheduledRepair = nil
 	}
+	writeIssue := !snapshotStale || admitted
 	snapshot := request.Snapshot
 	snapshot.URL = canonical
 	newComments := make([]hubrecords.LinkedIssueCommentPlan, 0, len(snapshot.Comments))
@@ -333,7 +351,7 @@ func (s *Service) applyLinkedIssueRecordOnce(ctx context.Context, scope hubscope
 	}
 	snapshot.Comments = nil
 	var snapshotRef attachment.ArchiveReference
-	if !stale {
+	if !snapshotStale {
 		snapshotRef, err = content.PrepareLinkedIssueSnapshot(ctx, scope.Organization, snapshot)
 		if err != nil {
 			return nil, err
@@ -343,8 +361,10 @@ func (s *Service) applyLinkedIssueRecordOnce(ctx context.Context, scope hubscope
 	var fields hubrecords.WorkItemRecordFields
 	var issueVersion eventstore.CollaborationVersion
 	var issueEvent eventstore.Event
-	if !stale {
-		issue.LinkedSource.Snapshot = &snapshot
+	if writeIssue {
+		if !snapshotStale {
+			issue.LinkedSource.Snapshot = &snapshot
+		}
 		issueRaw, err := json.Marshal(issue)
 		if err != nil {
 			return nil, err
@@ -384,7 +404,7 @@ func (s *Service) applyLinkedIssueRecordOnce(ctx context.Context, scope hubscope
 			return nil, err
 		}
 	}
-	if stale {
+	if !writeIssue {
 		issue = originalIssue
 	}
 	response, err := json.Marshal(hubrecords.RelationshipOmittedIssue(scope.ReporterIssue(issue)))
@@ -457,7 +477,7 @@ func (s *Service) applyLinkedIssueRecordOnce(ctx context.Context, scope hubscope
 		} else {
 			currentSource.ExpectedSnapshotSHA256 = new(source.SnapshotSHA256)
 		}
-		if !stale {
+		if !snapshotStale {
 			currentSource.SnapshotObjectKey, currentSource.SnapshotSHA256 = snapshotRef.Key, snapshotRef.SHA256
 			currentSource.SnapshotBytes, currentSource.SnapshotContentBytes = snapshotRef.CompressedSize, snapshotRef.UncompressedSize
 			if _, err := w.UpdateLinkedSource(ctx, currentSource); err != nil {
@@ -481,7 +501,7 @@ func (s *Service) applyLinkedIssueRecordOnce(ctx context.Context, scope hubscope
 				return err
 			}
 		}
-		if !stale {
+		if writeIssue {
 			if err := hubrecords.WriteWorkItemRecord(ctx, w, issuePlan, fields); err != nil {
 				return err
 			}

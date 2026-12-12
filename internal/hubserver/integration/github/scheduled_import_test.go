@@ -317,7 +317,7 @@ func TestScheduledWebhookImportEndToEnd(t *testing.T) {
 		for _, tc := range []struct {
 			name            string
 			setup           func(t *testing.T, api, operatorAPI func(string, string, any, any), base string, issue *tracker.NativeIssue, currentPolicyID string, workflowBytes func(string) policy.Descriptor)
-			preLabelWebhook func(t *testing.T, sendWebhook func(delivery, action, updatedAt, issueBody string, labels []string), sendComment func(delivery, commentID, createdAt, commentBody string), body string)
+			preLabelWebhook func(t *testing.T, sendWebhook func(delivery, action, updatedAt, issueBody string, labels []string), sendComment func(delivery, commentID, createdAt, commentBody string, labels []string), body string)
 			extraSteps      func(repository, body string) []restStep
 			labelBody       func(string) string
 			labelUpdatedAt  string
@@ -329,18 +329,27 @@ func TestScheduledWebhookImportEndToEnd(t *testing.T) {
 				name:      "untouched triage with 100 integration-only events admits on label add",
 				wantState: "Todo",
 				wantAdmit: true,
-				preLabelWebhook: func(t *testing.T, _ func(string, string, string, string, []string), sendComment func(string, string, string, string), _ string) {
+				preLabelWebhook: func(t *testing.T, _ func(string, string, string, string, []string), sendComment func(string, string, string, string, []string), _ string) {
 					for i := 1; i <= 100; i++ {
 						ts := time.Date(2026, 10, 1, 0, 1, 0, 0, time.UTC).Add(time.Duration(i) * time.Second).Format(time.RFC3339)
-						sendComment(fmt.Sprintf("comment-delivery-%d", i), fmt.Sprintf("IC_comment_%d", i), ts, fmt.Sprintf("Imported CI log excerpt %d", i))
+						sendComment(fmt.Sprintf("comment-delivery-%d", i), fmt.Sprintf("IC_comment_%d", i), ts, fmt.Sprintf("Imported CI log excerpt %d", i), nil)
 					}
 				},
 				labelUpdatedAt: "2026-10-01T00:05:00Z",
 			},
 			{
+				name:      "comment carrying configured label arriving before label add admits once",
+				wantState: "Todo",
+				wantAdmit: true,
+				preLabelWebhook: func(t *testing.T, _ func(string, string, string, string, []string), sendComment func(string, string, string, string, []string), _ string) {
+					sendComment("comment-with-label-first", "IC_comment_with_label", "2026-10-01T00:00:05Z", "Operator applied auto-fix label", []string{"hotfix", "detent:auto-fix"})
+				},
+				labelUpdatedAt: "2026-10-01T00:00:05Z",
+			},
+			{
 				name:      "same-timestamp label removal before delayed label add preserves triage",
 				wantState: "Triage",
-				preLabelWebhook: func(t *testing.T, sendWebhook func(string, string, string, string, []string), _ func(string, string, string, string), body string) {
+				preLabelWebhook: func(t *testing.T, sendWebhook func(string, string, string, string, []string), _ func(string, string, string, string, []string), body string) {
 					sendWebhook("unlabeled-first-same-ts", "unlabeled", "2026-10-01T00:00:05Z", body, []string{"hotfix"})
 				},
 				extraSteps: func(repository, body string) []restStep {
@@ -357,7 +366,7 @@ func TestScheduledWebhookImportEndToEnd(t *testing.T) {
 			{
 				name:      "same-timestamp conflict fails closed when authoritative read unavailable",
 				wantState: "Triage",
-				preLabelWebhook: func(t *testing.T, sendWebhook func(string, string, string, string, []string), _ func(string, string, string, string), body string) {
+				preLabelWebhook: func(t *testing.T, sendWebhook func(string, string, string, string, []string), _ func(string, string, string, string, []string), body string) {
 					sendWebhook("unlabeled-first-same-ts-unavail", "unlabeled", "2026-10-01T00:00:05Z", body, []string{"hotfix"})
 				},
 				extraSteps: func(repository, _ string) []restStep {
@@ -370,7 +379,7 @@ func TestScheduledWebhookImportEndToEnd(t *testing.T) {
 				name:      "same-timestamp conflict resolves and admits when authoritative read confirms label",
 				wantState: "Todo",
 				wantAdmit: true,
-				preLabelWebhook: func(t *testing.T, sendWebhook func(string, string, string, string, []string), _ func(string, string, string, string), body string) {
+				preLabelWebhook: func(t *testing.T, sendWebhook func(string, string, string, string, []string), _ func(string, string, string, string, []string), body string) {
 					sendWebhook("unlabeled-first-same-ts-confirm", "unlabeled", "2026-10-01T00:00:05Z", body, []string{"hotfix"})
 				},
 				extraSteps: func(repository, body string) []restStep {
@@ -513,12 +522,19 @@ func TestScheduledWebhookImportEndToEnd(t *testing.T) {
 						t.Fatalf("webhook %s: %d %s", delivery, response.Code, response.Body.String())
 					}
 				}
-				sendCommentWebhook := func(delivery, commentID, createdAt, commentBody string) {
+				sendCommentWebhook := func(delivery, commentID, createdAt, commentBody string, labels []string) {
 					t.Helper()
+					if labels == nil {
+						labels = []string{"hotfix"}
+					}
+					webhookLabels := make([]map[string]string, 0, len(labels))
+					for _, label := range labels {
+						webhookLabels = append(webhookLabels, map[string]string{"name": label})
+					}
 					payload, err := json.Marshal(map[string]any{
 						"action":     "created",
 						"repository": map[string]any{"node_id": "R_example", "name": name, "full_name": repository, "owner": map[string]string{"login": owner}},
-						"issue":      map[string]any{"node_id": "I_label_report", "number": 19, "title": "Scheduled Verify failure", "body": body, "html_url": "https://github.com/" + repository + "/issues/19", "state": "open", "user": map[string]string{"login": "github-actions[bot]"}, "labels": []map[string]string{{"name": "hotfix"}}, "assignees": []string{}, "created_at": "2026-10-01T00:00:00Z", "updated_at": createdAt},
+						"issue":      map[string]any{"node_id": "I_label_report", "number": 19, "title": "Scheduled Verify failure", "body": body, "html_url": "https://github.com/" + repository + "/issues/19", "state": "open", "user": map[string]string{"login": "github-actions[bot]"}, "labels": webhookLabels, "assignees": []string{}, "created_at": "2026-10-01T00:00:00Z", "updated_at": createdAt},
 						"comment":    map[string]any{"node_id": commentID, "body": commentBody, "user": map[string]string{"login": "github-actions[bot]"}, "created_at": createdAt, "updated_at": createdAt},
 					})
 					if err != nil {
@@ -619,6 +635,28 @@ func TestScheduledWebhookImportEndToEnd(t *testing.T) {
 					api(http.MethodGet, base+"/work-items", nil, &issues)
 					if len(issues.Items) != 1 {
 						t.Fatalf("duplicate issues created: %d", len(issues.Items))
+					}
+					admitTransitions := 0
+					cursor = ""
+					for {
+						historyURL := base + "/work-items/" + string(issue.WorkItemID) + "/history?limit=100"
+						if cursor != "" {
+							historyURL += "&cursor=" + cursor
+						}
+						var history tracker.Page[tracker.CollaborationEvent]
+						api(http.MethodGet, historyURL, nil, &history)
+						for _, event := range history.Items {
+							if event.Type == "github.imported" && event.Data.FromState == "Triage" && event.Data.ToState == "Todo" {
+								admitTransitions++
+							}
+						}
+						if history.NextCursor == "" {
+							break
+						}
+						cursor = history.NextCursor
+					}
+					if admitTransitions != 1 {
+						t.Fatalf("Triage-to-Todo github.imported history events after replay = %d, want 1", admitTransitions)
 					}
 				} else if issue.Priority != nil || strings.Contains(issue.Body, "## Trusted-source CI admission override") || (tc.name != "operator no-dispatch hold preserved" && len(issue.IssueContract.ConfirmedSections) != 0) {
 					t.Fatalf("preserved triage/hold was unexpectedly admitted: %+v", issue)

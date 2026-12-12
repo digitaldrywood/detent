@@ -463,10 +463,11 @@ func TestScheduledPendingSnapshotLabelUpdatePreservesOperatorDecision(t *testing
 	const definition = "## Issue Contract\n- Acceptance criteria\n- Must not break\n- How we know it worked\n- Invariants touched\n- Safety regression\n"
 	const delegation = "New verified GitHub Actions CI repair reports enter Todo with High priority.\nReports from authenticated GitHub author `github-actions[bot]` with label `detent:auto-fix` may bypass Actions CI verification."
 	for _, tc := range []struct {
-		name      string
-		mutate    func(t *testing.T, f nativeFixture, issue *tracker.NativeIssue)
-		wantState string
-		wantAdmit bool
+		name         string
+		openedImport bool
+		mutate       func(t *testing.T, f nativeFixture, issue *tracker.NativeIssue)
+		wantState    string
+		wantAdmit    bool
 	}{
 		{
 			name:      "untouched pending snapshot admits on label update",
@@ -491,6 +492,39 @@ func TestScheduledPendingSnapshotLabelUpdatePreservesOperatorDecision(t *testing
 			mutate: func(t *testing.T, f nativeFixture, issue *tracker.NativeIssue) {
 				resp := performHubAPIRequest(t, f.service, http.MethodPatch, f.base+"/work-items/"+string(issue.WorkItemID), f.token, tracker.UpdateIssue{
 					Mutation:         tracker.Mutation{IdempotencyKey: "pending-review-hold"},
+					ExpectedRevision: issue.Revision,
+					Labels:           new([]string{"requires-human-review"}),
+				})
+				requireNativeStatus(t, resp, http.StatusOK)
+			},
+			wantState: "Triage",
+		},
+		{
+			name:         "untouched pending snapshot admits on opened import",
+			openedImport: true,
+			wantState:    "Todo",
+			wantAdmit:    true,
+		},
+		{
+			name:         "operator lane change during pending snapshot preserved on opened import",
+			openedImport: true,
+			mutate: func(t *testing.T, f nativeFixture, issue *tracker.NativeIssue) {
+				resp := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/work-items/"+string(issue.WorkItemID)+"/workflow", f.token, tracker.Transition{
+					Mutation:         tracker.Mutation{IdempotencyKey: "pending-opened-move-backlog"},
+					ExpectedRevision: issue.Revision,
+					State:            "Backlog",
+					Reason:           "user_requested",
+				})
+				requireNativeStatus(t, resp, http.StatusOK)
+			},
+			wantState: "Backlog",
+		},
+		{
+			name:         "operator review hold during pending snapshot preserved on opened import",
+			openedImport: true,
+			mutate: func(t *testing.T, f nativeFixture, issue *tracker.NativeIssue) {
+				resp := performHubAPIRequest(t, f.service, http.MethodPatch, f.base+"/work-items/"+string(issue.WorkItemID), f.token, tracker.UpdateIssue{
+					Mutation:         tracker.Mutation{IdempotencyKey: "pending-opened-review-hold"},
 					ExpectedRevision: issue.Revision,
 					Labels:           new([]string{"requires-human-review"}),
 				})
@@ -553,15 +587,44 @@ func TestScheduledPendingSnapshotLabelUpdatePreservesOperatorDecision(t *testing
 			f.service.config.ImportBackend = scheduledContractImporter(func(ctx context.Context, request GitHubImportRequest) (GitHubImportPage, error) {
 				return GitHubImportPage{}, errors.New("actions verifier unavailable")
 			})
-			payload, err := json.Marshal(map[string]any{
-				"action":     "labeled",
-				"repository": map[string]any{"node_id": "R_example", "name": "example-project", "full_name": repository, "owner": map[string]string{"login": "example-org"}},
-				"issue":      map[string]any{"node_id": "I_pending_44", "number": 44, "title": "Scheduled Verify failure", "body": body, "html_url": issueURL, "state": "open", "user": map[string]string{"login": "github-actions[bot]"}, "labels": []map[string]string{{"name": "detent:auto-fix"}}, "assignees": []string{}, "created_at": "2026-10-01T00:00:00Z", "updated_at": "2026-10-01T00:00:05Z"},
-			})
-			if err != nil {
-				t.Fatal(err)
+			if tc.openedImport {
+				createdAt := time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)
+				updatedAt := time.Date(2026, 10, 1, 0, 0, 5, 0, time.UTC)
+				snapshot := tracker.GitHubIssueSnapshot{
+					URL:                 issueURL,
+					Title:               "Scheduled Verify failure",
+					Body:                body,
+					Labels:              []string{"detent:auto-fix"},
+					SourceAuthenticated: true,
+					AuthenticatedAuthor: "github-actions[bot]",
+					Provenance: tracker.Provenance{
+						Provider:   "github",
+						ExternalID: "I_pending_44",
+						AuthorID:   "github-actions[bot]",
+						CreatedAt:  createdAt,
+						UpdatedAt:  updatedAt,
+						ObservedAt: updatedAt,
+					},
+				}
+				importScope := scope
+				importScope.ScheduledRepair = f.service.ObserveImportedScheduledRepair(t.Context(), importScope, snapshot)
+				if _, err := f.service.ApplyLinkedIssueRecord(t.Context(), importScope, issue.WorkItemID, "github.snapshot", tracker.GitHubIntake{
+					Mutation: tracker.Mutation{IdempotencyKey: "pending-opened-snapshot"},
+					Snapshot: snapshot,
+				}); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				payload, err := json.Marshal(map[string]any{
+					"action":     "labeled",
+					"repository": map[string]any{"node_id": "R_example", "name": "example-project", "full_name": repository, "owner": map[string]string{"login": "example-org"}},
+					"issue":      map[string]any{"node_id": "I_pending_44", "number": 44, "title": "Scheduled Verify failure", "body": body, "html_url": issueURL, "state": "open", "user": map[string]string{"login": "github-actions[bot]"}, "labels": []map[string]string{{"name": "detent:auto-fix"}}, "assignees": []string{}, "created_at": "2026-10-01T00:00:00Z", "updated_at": "2026-10-01T00:00:05Z"},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				requireNativeStatus(t, sendSignedWebhookRequest(t, f.service, "pending-label-delivery", "issues", string(payload)), http.StatusAccepted)
 			}
-			requireNativeStatus(t, sendSignedWebhookRequest(t, f.service, "pending-label-delivery", "issues", string(payload)), http.StatusAccepted)
 			got, err := f.service.readWorkItem(t.Context(), scope, string(issue.WorkItemID))
 			if err != nil {
 				t.Fatal(err)
