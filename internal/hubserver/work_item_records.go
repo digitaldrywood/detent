@@ -771,6 +771,9 @@ func (s *Service) runWorkItemRecordMutation(ctx context.Context, scope hubscope.
 		if request, ok := plannedInput.(tracker.CreateIssue); ok && !plan.Existing && request.GitHubIssueURL == "" && scope.Credential.HostedRole != "reporter" {
 			if origin, machine := issueorigin.Parse(request.Body); machine {
 				machineSearch, err = s.prepareWorkItemDuplicates(ctx, scope, request, true)
+				if errors.Is(err, corestore.ErrRevisionConflict) {
+					continue
+				}
 				if err != nil {
 					return nil, err
 				}
@@ -809,6 +812,9 @@ func (s *Service) runWorkItemRecordMutation(ctx context.Context, scope hubscope.
 		var scheduledOccurrence bool
 		if request, ok := plannedInput.(tracker.CreateIssue); ok && !plan.Existing && request.GitHubIssueURL != "" {
 			plan, machineSearch, scheduledOccurrence, err = s.prepareLinkedScheduledDuplicate(ctx, scope, plan, request)
+			if errors.Is(err, corestore.ErrRevisionConflict) {
+				continue
+			}
 			if err != nil {
 				return nil, err
 			}
@@ -840,6 +846,9 @@ func (s *Service) runWorkItemRecordMutation(ctx context.Context, scope hubscope.
 				}
 			} else if machineSearch == nil && request.GitHubIssueURL == "" && request.Provenance == nil && scope.Credential.Scope != hubapi.APIScopeWorker && plan.Project.Settings.DuplicateChallenge {
 				duplicateSearch, err = s.prepareWorkItemDuplicates(ctx, scope, request, false)
+				if errors.Is(err, corestore.ErrRevisionConflict) {
+					continue
+				}
 				if err != nil {
 					return nil, err
 				}

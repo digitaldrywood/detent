@@ -318,6 +318,9 @@ func runNativeReworkRecoversReviewedSourceAcrossMachines(t *testing.T, factories
 						t.Fatal("same-runner recovery replaced the source object fault")
 					}
 				} else {
+					if !test.checkpointOnly {
+						_, _ = h.Admin.ChangeSource(t.Context(), item, change.ID, version.ID)
+					}
 					sourceIdentity, err := h.Native.Transport().RunnerIdentity(t.Context())
 					if err != nil {
 						t.Fatal(err)

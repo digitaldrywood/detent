@@ -37,6 +37,9 @@ func (r *Runner) audit(ctx context.Context, req SecurityAuditRequest) (SecurityA
 		ctx, cancel = context.WithTimeout(ctx, timeout)
 		defer cancel()
 	}
+	if req.usageExecution != nil {
+		defer r.startRuntimeHeartbeat(ctx, RunRequest{Execution: req.usageExecution, WorkAttemptID: req.workAttemptID, Generation: req.generation}, "validation")()
+	}
 	ctx, err := withNativePricing(ctx, workflow, backend, req.WorkspacePath)
 	if err != nil {
 		return SecurityAuditExecution{}, err

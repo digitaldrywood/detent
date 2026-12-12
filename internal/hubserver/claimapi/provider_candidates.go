@@ -281,22 +281,23 @@ func (d Deps) PreviewProviderCandidatesTenant(ctx context.Context, scope hubscop
 	}
 	landingCapacityChecked := false
 	landingCapacityAvailable := false
+	var foreignBound foreignCompetitorBound
 	page := nativeClaimPreviewPage(nativePreviewPagePrefix)
 	var last tracker.WorkItemID
 	for _, plan := range plans {
 		if plan.Candidate.WorkItemID == "" {
 			continue
 		}
-		if !d.nativeClaimIssueContractAllowed(plan) || hubapi.StringsEqualFold(plan.Candidate.State, "Merging") && !plan.ChangeReady {
-			continue
+		contract, err := d.EvaluateContract(plan)
+		if err != nil {
+			return nil, err
 		}
-		if plan.LandingPending && !plan.ChangeReady {
-			continue
-		}
-		if plan.Replay == nil && slices.ContainsFunc(request.ProviderCandidates, func(candidate tracker.NativeCapacityCandidate) bool {
-			return candidate.WorkItemID == plan.Candidate.WorkItemID && int64(candidate.Revision) == plan.Item.Revision && checks.BackendSignedOut(candidate.Requirement.Backend)
-		}) {
-			continue
+		var selectedBackend string
+		for _, candidate := range request.ProviderCandidates {
+			if candidate.WorkItemID == plan.Candidate.WorkItemID && int64(candidate.Revision) == plan.Item.Revision {
+				selectedBackend = candidate.Requirement.Backend
+				break
+			}
 		}
 		if plan.LandingRequired || request.LandingCapacity > 0 {
 			if !landingCapacityChecked {
@@ -306,7 +307,28 @@ func (d Deps) PreviewProviderCandidatesTenant(ctx context.Context, scope hubscop
 				}
 				landingCapacityChecked = true
 			}
-			if !landingCapacityChecked || !landingCapacityAvailable {
+		}
+		eligibility := EvaluateCandidateEligibility(CandidateEligibilityInput{
+			Plan:                     plan,
+			Contract:                 contract,
+			LandingRequired:          hubapi.StringsEqualFold(plan.Candidate.State, "Merging") || plan.LandingPending,
+			LandingCapacityChecked:   plan.LandingRequired || request.LandingCapacity > 0,
+			LandingCapacityAvailable: landingCapacityAvailable,
+			LocalChecks:              checks,
+			SelectedBackend:          selectedBackend,
+			SkipDispositionCheck:     true,
+		})
+		if !eligibility.Eligible {
+			continue
+		}
+		if request.CheckCapacity {
+			if !foreignBound.checked {
+				foreignBound, err = d.nativeClaimForeignCompetitorBound(ctx, scope, request.NativeClaim, now)
+				if err != nil {
+					return nil, err
+				}
+			}
+			if foreignBound.outranks(plan.Candidate) {
 				continue
 			}
 		}

@@ -123,7 +123,7 @@ func (r *ReviewDispatch) CheckRestored(t *testing.T, req runner.RunRequest, rest
 	if observation == nil || observation.Phase != "completed" {
 		t.Fatalf("expected completed implementation heartbeat: %+v", observation)
 	}
-	setNow(restored, observation.HeartbeatAt.Add(2*time.Minute))
+	setNow(restored, observation.HeartbeatAt.Add(80*time.Second))
 	if _, err := restored.RestoreCompletion(t.Context(), orchestrator.SchedulingRequest{ProjectID: req.ProjectID, Policy: req.Policy}, req.Issue, previous.CompletionState()); err != nil {
 		t.Fatal(err)
 	}
@@ -202,11 +202,11 @@ func BeforeReviewDispatch(t *testing.T, orch *orchestrator.Orchestrator, schedul
 				result <- errors.New("missing completed implementation heartbeat")
 				return
 			}
-			mid := runtime.HeartbeatAt.Add(time.Minute)
+			mid := runtime.HeartbeatAt.Add(45 * time.Second)
 			setNow(scheduler, mid)
 			_, err := scheduler.RenewClaimHeartbeat(ctx, id, mid)
 			if err == nil {
-				now := runtime.HeartbeatAt.Add(2 * time.Minute)
+				now := runtime.HeartbeatAt.Add(80 * time.Second)
 				setNow(scheduler, now)
 				_, err = scheduler.RenewClaimHeartbeat(ctx, id, now)
 			}

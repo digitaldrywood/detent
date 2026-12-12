@@ -1,9 +1,13 @@
 package templates
 
 import (
+	"bytes"
+	"context"
 	"regexp"
 	"strings"
 	"testing"
+
+	"github.com/a-h/templ"
 )
 
 func TestHostedBillingOverLimitRemedy(t *testing.T) {
@@ -83,6 +87,74 @@ func TestHostedAppShellRendersHostedProjectNavigation(t *testing.T) {
 	html := renderSSEFingerprintComponent(t, hostedAppShell(hostedTestData("organization")))
 	if !strings.Contains(html, "Private project") {
 		t.Error("hosted shell lost explicitly supplied hosted project navigation")
+	}
+}
+
+func TestHostedOAuthConsent(t *testing.T) {
+	t.Parallel()
+	const terminalWarning = "Approve only if you started this from a terminal."
+	const connectionWarning = "Approve only if you started this connection."
+	for _, test := range []struct {
+		name         string
+		cli          bool
+		runner       bool
+		organization string
+		path         string
+		want         []string
+		omit         []string
+	}{
+		{
+			name: "runner approval", cli: true, runner: true, organization: "org_example",
+			want: []string{
+				"Approve this computer", "is asking to join your workspace as a runner.", "<dt>Computer</dt>",
+				"<dt>Signed in as</dt>", "<dt>Workspace</dt>", ">Change</a>", `class="entry-projects"`,
+				`name="runner_scope" value="organization" checked`, `name="runner_scope" value="projects"`,
+				`name="project" value="prj_example"`, ">Approve</button>", "cancel and run <code>detent connect --remote</code>",
+				`</fieldset><p class="entry-footnote">This connection can read and act with your current role and project permissions in this workspace. The CLI can also create and link projects if your role allows it. You can revoke access at any time.</p>`,
+				terminalWarning,
+			},
+			omit: []string{connectionWarning},
+		},
+		{
+			name: "runner workspace choice", cli: true, runner: true,
+			want: []string{`href="/oauth/consent/example-request?organization=org_example"`, ">Example Workspace</a>"},
+			omit: []string{`name="decision" value="allow"`},
+		},
+		{
+			name: "device approval without runner scope", cli: true, path: "/oauth/device/consent/example-request",
+			want: []string{terminalWarning},
+			omit: []string{connectionWarning, "After approval your browser returns to"},
+		},
+		{
+			name: "assistant approval",
+			want: []string{"Connect assistant", `class="entry-option"`, `name="organization" value="org_example"`, ">Connect</button>", connectionWarning},
+			omit: []string{`name="runner_scope"`, "detent connect --remote", terminalWarning},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			path, redirect := test.path, ""
+			if path == "" {
+				path, redirect = "/oauth/consent/example-request", "http://127.0.0.1:12345/callback"
+			}
+			data := HostedPageData{
+				Mode: "oauth", Title: "Connect assistant", Email: "person@example.test", CSRF: "csrf-example",
+				OAuthClient: "Example Computer", OAuthConsentPath: path, OAuthCLI: test.cli, OAuthRunner: test.runner,
+				OAuthRedirect: redirect, OrganizationID: test.organization, OrganizationName: "Example Workspace",
+				Organizations: []HostedOrganizationChoice{{ID: "org_example", Name: "Example Workspace"}, {ID: "org_other", Name: "Other Workspace"}},
+				Projects:      []HostedProjectChoice{{ID: "prj_example", Name: "example-project"}},
+			}
+			html := renderSSEFingerprintComponent(t, HostedPage(data))
+			for _, want := range append(test.want, `<html lang="en" class="dark">`, `viewBox="0 0 100 100"`, "person@example.test", `method="post" action="`+path+`"`, `name="csrf" value="csrf-example"`, `name="decision" value="deny"`, ">Cancel</button>") {
+				if !strings.Contains(html, want) {
+					t.Errorf("missing %q", want)
+				}
+			}
+			for _, omit := range append(test.omit, ">Organization</a>", "<script") {
+				if strings.Contains(html, omit) {
+					t.Errorf("unexpected %q", omit)
+				}
+			}
+		})
 	}
 }
 
@@ -292,4 +364,13 @@ func hostedTestData(mode string) HostedPageData {
 		Projects:      []HostedProjectChoice{{ID: "project-example", Name: "Private project"}},
 		Members:       []HostedMember{{ID: "member-example", UserID: "user-example", Role: "member"}},
 	}
+}
+
+func renderSSEFingerprintComponent(t *testing.T, component templ.Component) string {
+	t.Helper()
+	var buf bytes.Buffer
+	if err := component.Render(context.Background(), &buf); err != nil {
+		t.Fatalf("Render() error = %v", err)
+	}
+	return buf.String()
 }

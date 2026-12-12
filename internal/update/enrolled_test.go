@@ -1232,3 +1232,94 @@ func TestSchedulerEnrolledAlreadyOnTarget(t *testing.T) {
 		})
 	}
 }
+
+func TestApplyHubRequestAlreadyRunningSkipsDrain(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 11, 17, 0, 0, 0, time.UTC)
+	running := runnerauth.BuildEvidence{
+		Version:         "0.217.0",
+		Commit:          "aeeb54c00e7d301a774f68e95ff8fb033e406204",
+		OS:              "linux",
+		Architecture:    "amd64",
+		SHA256:          "5e0ad4ebbfa8a6cd5c81fb1deee9316f4e8b959928d330dfd0e3deb536969c0a",
+		Source:          "release",
+		VerifiedRelease: true,
+		ObservedAt:      now,
+	}
+	request := runnerauth.UpdateRequest{
+		ID:                    "update_already_running",
+		Service:               "detent",
+		Version:               "0.217.0",
+		Release:               true,
+		FromRelease:           true,
+		ExpectedBuildRevision: strings.Repeat("b", 64),
+		RequestedAt:           now,
+	}
+
+	tests := []struct {
+		name           string
+		initialReceipt *runnerauth.UpdateReceipt
+	}{
+		{name: "fresh request skips drain"},
+		{
+			name: "prior refused receipt transitions to running without drain",
+			initialReceipt: &runnerauth.UpdateReceipt{
+				Request:       request,
+				Status:        "refused",
+				FailureReason: "Update drain failed",
+				ObservedAt:    now.Add(-time.Minute),
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			var lifecycleCalls int
+			var drainCalls int
+			updater := &schedulerUpdaterStub{}
+			scheduler, err := NewScheduler(SchedulerConfig{
+				CheckInterval: time.Hour,
+				Updater:       updater,
+				RunningBuild:  running,
+				StatePath:     filepath.Join(t.TempDir(), "state.json"),
+				Now:           func() time.Time { return now },
+				ReserveIdle:   func(context.Context) (func(), bool) { return func() {}, true },
+				ReserveDrain: func(context.Context) (func(), error) {
+					drainCalls++
+					return func() {}, nil
+				},
+				RequestRestart: func(string) bool { return true },
+			})
+			if err != nil {
+				t.Fatalf("NewScheduler() error = %v", err)
+			}
+			if tt.initialReceipt != nil {
+				scheduler.setEnrolledReceipt(tt.initialReceipt)
+			}
+			scheduler.SetLifecycleReporter(func(_ context.Context, _ runnerauth.LifecycleState, _ string, _ string, _ string) error {
+				lifecycleCalls++
+				return nil
+			})
+
+			obs := scheduler.EnrolledUpdate(t.Context(), running, &request)
+			if obs == nil || obs.Receipt == nil {
+				t.Fatalf("EnrolledUpdate() = %+v, want receipt", obs)
+			}
+			if obs.Receipt.Status != "running" {
+				t.Fatalf("Receipt.Status = %q, want running", obs.Receipt.Status)
+			}
+			if lifecycleCalls != 0 {
+				t.Fatalf("ReportLifecycle calls = %d, want 0", lifecycleCalls)
+			}
+			if drainCalls != 0 {
+				t.Fatalf("ReserveDrain calls = %d, want 0", drainCalls)
+			}
+			if updater.applyCalls != 0 {
+				t.Fatalf("Updater.Apply calls = %d, want 0", updater.applyCalls)
+			}
+		})
+	}
+}

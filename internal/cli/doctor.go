@@ -56,6 +56,7 @@ type doctorCheck struct {
 	Status                     doctorStatus                               `json:"status"`
 	Detail                     string                                     `json:"detail"`
 	Hint                       string                                     `json:"hint,omitempty"`
+	IdiomFindings              []doctor.IdiomFinding                      `json:"idiom_findings,omitempty"`
 	BinaryResolution           *doctorBinaryResolution                    `json:"binary_resolution,omitempty"`
 	WorkflowSkillSuggestions   []doctorWorkflowSkillSuggestion            `json:"workflow_skill_suggestions,omitempty"`
 	AutoPromoteCandidates      []doctorAutoPromoteCandidateDiagnostic     `json:"auto_promote_candidates,omitempty"`

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -159,8 +160,13 @@ func TestRunnerProjectCapacityClaims(t *testing.T) {
 			hubfixture.RequireStatus(t, runtime, http.StatusOK)
 			var refusalEvidence tracker.NativeRuntimeEvidence
 			hubfixture.Decode(t, runtime, &refusalEvidence)
-			if latest := refusalEvidence.LatestDecision; latest == nil || latest.Data.Decision == nil || latest.Data.Decision.Reason != "runner_capacity" || latest.Data.Decision.RunnerID != r.Binding.RunnerID {
-				t.Fatalf("expected a recorded capacity refusal for this runner: %+v", latest)
+			if refusalEvidence.LatestDecision != nil {
+				t.Fatalf("capacity refusal wrote hot-path decision: %+v", refusalEvidence.LatestDecision)
+			}
+			if !slices.ContainsFunc(refusalEvidence.Admission, func(admission tracker.NativeRuntimeAdmission) bool {
+				return admission.RunnerID == r.Binding.RunnerID && admission.Outcome == "skipped" && admission.ReasonCode == "runner_capacity"
+			}) {
+				t.Fatalf("expected live runner_capacity admission refusal for this runner: %+v", refusalEvidence.Admission)
 			}
 			release(r, otherWork)
 			change(r, 3, map[tracker.ProjectID]int{first.Project.ID: 3})

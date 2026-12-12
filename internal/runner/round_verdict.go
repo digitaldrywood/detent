@@ -18,11 +18,17 @@ import (
 	"github.com/digitaldrywood/detent/internal/runtimeoutput"
 	"github.com/digitaldrywood/detent/internal/sessiontimeout"
 	"github.com/digitaldrywood/detent/internal/tracker"
-	"github.com/digitaldrywood/detent/internal/workpad"
 	"github.com/digitaldrywood/detent/internal/workspace"
 )
 
 var errNativeLandingSetup = errors.New("native landing setup is unavailable")
+
+type roundJudgeUnavailableError struct {
+	err error
+}
+
+func (e *roundJudgeUnavailableError) Error() string { return e.err.Error() }
+func (e *roundJudgeUnavailableError) Unwrap() error { return e.err }
 
 type RoundVerdictExecution interface {
 	LatestRoundVerdict(context.Context) (*progresscheck.RoundVerdict, error)
@@ -175,20 +181,25 @@ func (r *Runner) assessRound(ctx context.Context, execution RoundVerdictExecutio
 		findings = strings.TrimSpace(findings + "\nProvider round outcome: " + providerBoundary)
 		fallback = progresscheck.RoundAssessment{Action: progresscheck.RoundContinue, NextPhase: phase}
 	}
-	sessionExpired := errors.Is(runErr, ErrSessionDurationExceeded)
-	canAskHuman := (runErr == nil || sessionExpired) &&
-		result.terminalFailure == nil && !hasChangeFailure &&
-		result.NativeLanding == nil && implementMode &&
-		phase == "implement" && (feedback == "" || sessionExpired) &&
-		fallback.Action != progresscheck.RoundDone
 	selectorCtx := runworkspace.SelectorContext(req.SelectorContext, workflow)
 	role, selection, agent, backendConfig, err := agentselect.SelectReadOnlyBackend(runtime.backendSet(), req.Issue, selectorCtx, RunModeImplement)
 	if err != nil {
-		return progresscheck.RoundAssessment{}, progresscheck.RoundInput{}, err
+		return progresscheck.RoundAssessment{}, progresscheck.RoundInput{}, &roundJudgeUnavailableError{err: err}
 	}
 	modelProvider, serviceTier, effort := agentselect.AgentTurnIdentityOptions(backendConfig)
 	request := AgentTurnRequest{Model: agentselect.EffectiveModel("", selection.Model, agentselect.DefaultModelForSelection(runtime.router, role, selection)), ModelProvider: modelProvider, ServiceTier: serviceTier, ReasoningEffort: effort, MaxDuration: progresscheck.MaxDuration}
-	generate := r.textGenerator(agent, request, req.Execution, backendConfig.Kind, progresscheck.MaxOutputBytes, "Assess the recorded round evidence. Do not call tools or read files.")
+	rawGenerate := r.textGenerator(agent, request, req.Execution, backendConfig.Kind, progresscheck.MaxOutputBytes, "Assess the recorded round evidence. Do not call tools or read files.")
+	generate := func(ctx context.Context, prompt string) (string, error) {
+		out, genErr := rawGenerate(ctx, prompt)
+		if genErr != nil {
+			var textGenErr *textGenerationError
+			if errors.As(genErr, &textGenErr) {
+				return "", &roundJudgeUnavailableError{err: genErr}
+			}
+			return "", genErr
+		}
+		return out, nil
+	}
 	var discussion strings.Builder
 	for _, comment := range slices.Backward(req.Execution.Recovery().Discussion) {
 		humanAuthor := comment.Actor.Kind == "human" && comment.Actor.PrincipalID != ""
@@ -219,7 +230,7 @@ func (r *Runner) assessRound(ctx context.Context, execution RoundVerdictExecutio
 				attemptHistory = "Repeated no-change base freshness refusal.\n" + attemptHistory
 			}
 		} else if tree != "" && previous.TreeSHA == tree {
-			attemptHistory = fmt.Sprintf("Repeated failure signature detected on unchanged source tree %s. Choose continue for transient provider/transport outages, or blocked if the failure is stuck/non-converging.\n%s", tree, attemptHistory)
+			attemptHistory = fmt.Sprintf("Repeated failure signature detected on unchanged source tree %s. On an actionable project_gate, lint, format, or test failure, an unchanged tree means the prior turn did not apply the fix yet: choose continue with next_phase \"implement\" and concrete instructions naming the exact failing file, line, and command, not blocked. Also choose continue for transient provider/transport outages.\n%s", tree, attemptHistory)
 		}
 	}
 	var criteriaRevision string
@@ -232,7 +243,7 @@ func (r *Runner) assessRound(ctx context.Context, execution RoundVerdictExecutio
 		Phase: phase, Head: head, Tree: tree, Signature: signature,
 		Issue: req.Issue.Description, Findings: findings, Feedback: feedback, Completion: completion,
 		HumanDiscussion: discussion.String(), AttemptHistory: attemptHistory, Criteria: criteria, CriteriaRevision: criteriaRevision, Previous: previous, ProviderBoundary: providerBoundary, ProviderError: runErr,
-	}, fallback, canReimplement, canAskHuman, generate)
+	}, fallback, canReimplement, false, generate)
 }
 
 func formatAttemptHistory(attempts []tracker.NativeAttempt) string {
@@ -271,13 +282,4 @@ func formatAttemptHistory(attempts []tracker.NativeAttempt) string {
 		count++
 	}
 	return history.String()
-}
-
-func applyRoundHumanAction(result *RunResult, v progresscheck.RoundAssessment) {
-	switch v.Action {
-	case progresscheck.RoundHumanAction:
-		result.FinalMessage = workpad.BlockedDetail(result.FinalMessage, v.HumanAction)
-	case progresscheck.RoundBlocked:
-		result.FinalMessage = workpad.BlockedDetail(result.FinalMessage, v.Reason)
-	}
 }

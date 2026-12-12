@@ -24,11 +24,14 @@ import (
 	"github.com/digitaldrywood/detent/internal/progresscheck"
 	"github.com/digitaldrywood/detent/internal/runner/internal/runobserve"
 	"github.com/digitaldrywood/detent/internal/runner/phaserecovery"
+	"github.com/digitaldrywood/detent/internal/runner/planphase"
 	"github.com/digitaldrywood/detent/internal/runner/prompt"
 	"github.com/digitaldrywood/detent/internal/runner/workergithub"
 	sessionmodel "github.com/digitaldrywood/detent/internal/runnersession/model"
+	"github.com/digitaldrywood/detent/internal/runtimeoutput"
 	"github.com/digitaldrywood/detent/internal/store"
 	"github.com/digitaldrywood/detent/internal/tracker"
+	"github.com/digitaldrywood/detent/internal/workpad"
 	"github.com/digitaldrywood/detent/internal/workspace"
 	"github.com/digitaldrywood/detent/internal/workspace/checkpoint"
 	"github.com/digitaldrywood/detent/internal/workspace/gitexec"
@@ -275,6 +278,14 @@ type PublicationSourceExecution interface {
 	SetPublicationSource(func(context.Context, tracker.ChangeVersion, workspace.LandOptions) (workspace.GitHubPublication, error))
 }
 
+type PublicationReconciliationExecution interface {
+	ReconcilePublication(context.Context, tracker.NativeCheckpoint) error
+}
+
+type RecoveryRefreshExecution interface {
+	RefreshRecovery(context.Context) (tracker.NativeRecovery, error)
+}
+
 type ChangeSourceExecution interface {
 	SetChangeSource(func(context.Context, string, string) (tracker.ChangeSourceCapture, error))
 	RecoverChangeSource(context.Context) (workspace.ChangeSource, error)
@@ -489,13 +500,26 @@ func (r *Runner) runExecution(ctx context.Context, req RunRequest) (RunResult, e
 			return RunResult{}, err
 		}
 	}
-	if workflow.Config.Plan.Enabled && mode == RunModeImplement && req.Execution != nil && req.Admission == nil {
+	_, hasPlanPhase := req.Execution.(planphase.Execution)
+	if hasPlanPhase && workflow.Config.Plan.Enabled && mode == RunModeImplement && req.Execution != nil && req.Admission == nil {
 		if req.phaseContinuation == nil {
 			return RunResult{}, failedStep("publication", errors.New("native planning requires Git phase receipts"))
 		}
 		if gate.EffectivePlan(workflow.Config.Plan).Review != gate.PlanReviewAutomated && req.phaseContinuation.Plan == nil {
 			return RunResult{}, failedStep("publication", errors.New("native human plan approval is unavailable"))
 		}
+	}
+	if !hasPlanPhase && mode == RunModeImplement && req.Execution != nil && req.Admission == nil &&
+		req.phaseContinuation != nil && req.phaseContinuation.Plan != nil &&
+		!req.phaseContinuation.Plan.Accepted &&
+		strings.TrimSpace(req.phaseContinuation.Plan.Draft) != "" &&
+		strings.TrimSpace(req.phaseContinuation.Plan.Answer) == "" &&
+		gate.EffectivePlan(workflow.Config.Plan).Review != gate.PlanReviewAutomated {
+		return RunResult{
+			FinalState:   FinalStateCompleted,
+			Output:       RunOutputPlanApprovalWait,
+			FinalMessage: workpad.BlockedDetail(req.phaseContinuation.Plan.Draft, tracker.PlanApprovalQuestion),
+		}, nil
 	}
 	sourceReviewed := false
 	if runworkspace.NormalizeRunMode(req.Mode) == RunModeImplement {
@@ -526,10 +550,32 @@ func (r *Runner) runExecution(ctx context.Context, req RunRequest) (RunResult, e
 	var result RunResult
 	var runErr error
 	if continuation := req.NativeReviewContinuation; continuation != nil {
+		checkRun := &runnerRun{
+			r:        r,
+			workflow: workflow,
+			mode:     mode,
+			req:      req,
+		}
+		if mustImpl, checkErr := checkRun.mustScheduleImplementationForContinuation(guarded, continuation.Source); checkErr != nil {
+			runErr = checkErr
+		} else if mustImpl {
+			req.NativeReviewContinuation = nil
+		}
+	}
+	if runErr == nil && req.NativeReviewContinuation != nil {
+		continuation := req.NativeReviewContinuation
 		result = RunResult{FinalState: FinalStateCompleted, FinalMessage: continuation.FinalMessage}
 		if execution, ok := req.Execution.(NativeReviewContinuationExecution); ok {
 			runErr = execution.PrepareReview(guarded, continuation.Source)
 			if runErr == nil {
+				if invalidated, checkErr := r.reviewContinuationInvalidated(guarded, workflow, mode, &req, continuation.Source); checkErr != nil {
+					runErr = checkErr
+				} else if invalidated {
+					req.NativeReviewContinuation = nil
+					result = RunResult{}
+				}
+			}
+			if runErr == nil && req.NativeReviewContinuation != nil {
 				var release func()
 				req.retainedReview, release = r.existingReviewWorkspace(guarded, req, phaseWorkspace)
 				defer release()
@@ -537,7 +583,7 @@ func (r *Runner) runExecution(ctx context.Context, req RunRequest) (RunResult, e
 		} else {
 			runErr = fmt.Errorf("%w: native review continuation is unavailable", ErrNativeRecoveryRequired)
 		}
-		if runErr == nil && (req.AttemptWorkspace.Key() != "" || supportsResumeReviewWorkspace(phaseWorkspace)) {
+		if runErr == nil && req.NativeReviewContinuation != nil && (req.AttemptWorkspace.Key() != "" || supportsResumeReviewWorkspace(phaseWorkspace)) {
 			result.retainedReview = req.retainedReview
 			if result.retainedReview == nil {
 				var release func()
@@ -550,7 +596,8 @@ func (r *Runner) runExecution(ctx context.Context, req RunRequest) (RunResult, e
 				result.WorkspaceBranch = result.retainedReview.info.Branch
 			}
 		}
-	} else {
+	}
+	if runErr == nil && req.NativeReviewContinuation == nil {
 		retryDelay := roundRetryDelay(workflow.Config.Agent.MaxRetryBackoffMS)
 		var retries progresscheck.RoundDeadlines
 		for {
@@ -603,7 +650,7 @@ func (r *Runner) runExecution(ctx context.Context, req RunRequest) (RunResult, e
 	blocked := disposition != nil && disposition.Status == "blocked"
 	_, hasCompletion := req.Execution.(CompletionExecution)
 	willValidate := hasCompletion && outcome == "succeeded" && !blocked && !sourceReviewed && !result.sourceReviewed &&
-		!result.planApprovalWait && result.NativeLanding == nil
+		result.Output != RunOutputPlanApprovalWait && result.NativeLanding == nil
 	finishCtx, cancel := r.finalizationContext(context.WithoutCancel(guarded), r.afterRunTimeout, context.DeadlineExceeded)
 	defer cancel()
 	if runtime, ok := req.Execution.(RuntimeExecution); ok {
@@ -653,7 +700,7 @@ func (r *Runner) runExecution(ctx context.Context, req RunRequest) (RunResult, e
 			runErr = errors.Join(runErr, failedStep("publication", err))
 			outcome = "failed"
 		} else if outcome == "succeeded" && !blocked && !sourceReviewed && !result.sourceReviewed &&
-			!result.planApprovalWait && result.NativeLanding == nil {
+			result.Output != RunOutputPlanApprovalWait && result.NativeLanding == nil {
 			if err := r.validateNativeChange(guarded, req); err != nil {
 				runErr = errors.Join(runErr, err)
 				sourceUnavailable = errors.Is(err, ErrNativeRecoveryRequired) && errors.Is(err, connector.ErrTrackerUnavailable)
@@ -689,14 +736,7 @@ func (r *Runner) runExecution(ctx context.Context, req RunRequest) (RunResult, e
 		if change, ok := req.Execution.(ChangeExecution); ok {
 			result.NativeChange = change.NativeChange()
 		}
-		assessment, err := r.decideRound(guarded, req, retained.backend, retained.info, retained.issue, "project_gate", "", result, runErr, false, nil)
-		if err == nil && runErr == nil && (assessment.Action == progresscheck.RoundBlocked || assessment.Action == progresscheck.RoundHumanAction || assessment.HumanAction != "") {
-			applyRoundHumanAction(&result, assessment)
-			if prepared, ok := req.Execution.(CompletionExecution); ok {
-				err = prepared.PrepareFinish(finishCtx, outcome, result.FinalMessage, nil)
-			}
-		}
-		if err != nil {
+		if _, err := r.decideRound(guarded, req, retained.backend, retained.info, retained.issue, "project_gate", "", result, runErr, false, nil); err != nil {
 			runErr = errors.Join(runErr, err)
 			outcome = "interrupted"
 		}
@@ -838,6 +878,62 @@ func executionCheckpointPreservingPublication(execution Execution, state *worksp
 		}
 	}
 	return executionCheckpoint(state)
+}
+
+func (r *Runner) reviewContinuationInvalidated(ctx context.Context, workflow config.Workflow, mode string, req *RunRequest, source tracker.NativeChangeReference) (bool, error) {
+	if phase, ok := req.Execution.(PhaseReceiptExecution); ok {
+		liveContinuation, err := phase.PhaseReceipts(ctx, gate.Effective(workflow.Config.Gate).Run)
+		if err != nil && !errors.Is(err, ErrPhaseReceiptsUnsupported) {
+			return false, err
+		}
+		if liveContinuation != nil && liveContinuation.NextPhase == RunModeImplement {
+			return true, nil
+		}
+	}
+	if _, ok := req.Execution.(RecoveryRefreshExecution); ok {
+		checkRun := &runnerRun{
+			r:        r,
+			workflow: workflow,
+			mode:     mode,
+			req:      *req,
+		}
+		if mustImpl, err := checkRun.mustScheduleImplementationForContinuation(ctx, source); err != nil || mustImpl {
+			return mustImpl, err
+		}
+	}
+	checkValidation := func(validation NativeValidation) bool {
+		if validation.Version == nil && len(validation.Discussion.Issue) == 0 && len(validation.Discussion.Change) == 0 {
+			return false
+		}
+		var since time.Time
+		if validation.Version != nil {
+			since = validation.Version.CreatedAt
+		}
+		if since.IsZero() {
+			if recovery := req.Execution.Recovery(); recovery.ChangeDetail != nil {
+				for _, v := range recovery.ChangeDetail.Versions {
+					if source.VersionID != "" && v.ID == source.VersionID {
+						since = v.CreatedAt
+						break
+					}
+				}
+			}
+		}
+		if since.IsZero() {
+			return len(validation.Discussion.Issue) > 0 || len(validation.Discussion.Change) > 0
+		}
+		return validation.Discussion.HumanFeedbackSince(since)
+	}
+	if reviewExec, ok := req.Execution.(NativeReviewExecution); ok {
+		validation, err := reviewExec.ReviewVersion(ctx)
+		if err != nil {
+			return false, err
+		}
+		if validation.Version != nil || len(validation.Discussion.Issue) > 0 || len(validation.Discussion.Change) > 0 {
+			return checkValidation(validation), nil
+		}
+	}
+	return false, nil
 }
 
 func (req RunRequest) publicationRecovery(mode string) bool {
@@ -993,6 +1089,7 @@ func (r *Runner) prepareExecutionCompletion(ctx context.Context, req RunRequest,
 			diagnostics.HostOperation("workspace.finalize_native_work", r.now(), resultErr, false)
 		}()
 	}
+	defer r.startRuntimeHeartbeat(ctx, req, nativeRuntimePhase(req))()
 	finalizationErr := executionCancellation(req)
 	var incomplete *workspace.SourceFinalizationIncomplete
 	if req.finalizeNativeWork && !req.reviewOnly && finalizationErr == nil && ctx.Err() == nil && !req.retainCheckpoint {
@@ -1514,11 +1611,37 @@ func nativeRecoveryPrompt(execution Execution) (string, error) {
 	recovery.Issue.Body = ""
 	recovery.History = nil
 	recovery.Attempts = slices.Clone(recovery.Attempts)
+	latestFailingValidationIdx := -1
+	for i := len(recovery.Attempts) - 1; i >= 0; i-- {
+		if runtime := recovery.Attempts[i].Runtime; runtime != nil && runtime.Validation != nil && runtime.Validation.ExitCode != 0 {
+			latestFailingValidationIdx = i
+			break
+		}
+	}
 	for i := range recovery.Attempts {
 		runtime := recovery.Attempts[i].Runtime
 		recovery.Attempts[i].Runtime = nil
-		if runtime != nil && runtime.Landing != nil {
-			recovery.Attempts[i].Runtime = &tracker.NativeRuntimeObservation{Landing: runtime.Landing}
+		if runtime == nil {
+			continue
+		}
+		var retained tracker.NativeRuntimeObservation
+		hasRetained := false
+		if runtime.Landing != nil {
+			retained.Landing = runtime.Landing
+			hasRetained = true
+		}
+		if i == latestFailingValidationIdx {
+			validation := *runtime.Validation
+			bounded, truncated := runtimeoutput.Diagnostic(validation.Output, 4<<10)
+			validation.Output = bounded
+			if truncated {
+				validation.OutputTruncated = true
+			}
+			retained.Validation = &validation
+			hasRetained = true
+		}
+		if hasRetained {
+			recovery.Attempts[i].Runtime = &retained
 		}
 	}
 	detailInstructions := ""
@@ -1595,6 +1718,52 @@ func prepareNoChangeReviewWorkspace(ctx context.Context, req RunRequest, input N
 	return &cloned, cleanup, nil
 }
 
+const finalizationHeartbeatInterval = time.Minute
+
+func (r *Runner) emitRuntimeHeartbeat(ctx context.Context, req RunRequest, phase string, at time.Time) error {
+	runtime, ok := req.Execution.(RuntimeExecution)
+	if !ok {
+		return nil
+	}
+	return runtime.ObserveRuntime(ctx, tracker.NativeRuntimeObservation{
+		LocalAttemptID: req.WorkAttemptID,
+		Generation:     req.Generation,
+		Phase:          phase,
+		HeartbeatAt:    at,
+	})
+}
+
+func (r *Runner) startRuntimeHeartbeat(ctx context.Context, req RunRequest, phase string) func() {
+	if _, ok := req.Execution.(RuntimeExecution); !ok {
+		return func() {}
+	}
+	nowFn := r.now
+	if nowFn == nil {
+		nowFn = func() time.Time { return time.Now().UTC() }
+	}
+	beatCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(finalizationHeartbeatInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-beatCtx.Done():
+				return
+			case <-ticker.C:
+				if err := r.emitRuntimeHeartbeat(beatCtx, req, phase, nowFn()); errors.Is(err, ErrExecutionAuthorityUnavailable) {
+					return
+				}
+			}
+		}
+	}()
+	return func() {
+		cancel()
+		<-done
+	}
+}
+
 func (r *Runner) validateNativeChange(ctx context.Context, req RunRequest) (err error) {
 	defer func() { err = failedStep("validator", err) }()
 	if approved, err := r.auditNativeChange(ctx, req); err != nil || !approved {
@@ -1623,6 +1792,7 @@ func (r *Runner) validateNativeChange(ctx context.Context, req RunRequest) (err 
 	_, _, backend, routeErr := agentselect.SelectBackendForRole(runtime.backendSet(), req.Issue, runworkspace.SelectorContext(req.SelectorContext, workflow), RoleValidator)
 	ctx, cancel := r.finalizationContext(ctx, r.nativeWorkTimeout(workflow.Config, backend, durationFromMillis(cfg.TurnTimeoutMS)), NewCancellationCause(context.DeadlineExceeded, "runner.finalization"))
 	defer cancel()
+	defer r.startRuntimeHeartbeat(ctx, req, "validation")()
 	input, err := execution.ValidatorVersion(ctx)
 	if err != nil || input.Version == nil {
 		if err != nil {
@@ -1697,6 +1867,7 @@ func (r *Runner) reviewNativeChange(ctx context.Context, req RunRequest) (approv
 	_, _, backend, routeErr := agentselect.SelectBackendForRole(runtime.backendSet(), req.Issue, runworkspace.SelectorContext(req.SelectorContext, workflow), RoleReview)
 	ctx, cancel := r.finalizationContext(ctx, r.nativeWorkTimeout(workflow.Config, backend, 0), NewCancellationCause(context.DeadlineExceeded, "runner.finalization"))
 	defer cancel()
+	defer r.startRuntimeHeartbeat(ctx, req, "validation")()
 	input, err := execution.ReviewVersion(ctx)
 	if err != nil || input.Version == nil {
 		return err == nil, err

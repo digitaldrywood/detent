@@ -8,8 +8,10 @@ import (
 
 type HostedPageData struct {
 	OAuthClient          string
-	OAuthRequest         string
+	OAuthConsentPath     string
+	DeviceUserCode       string
 	OAuthRedirect        string
+	OAuthCLI             bool
 	OAuthRunner          bool
 	FreeSlotUsed         bool
 	CreationKey          string
@@ -122,6 +124,9 @@ type HostedMember struct {
 }
 
 func hostedPageTitle(data HostedPageData) string {
+	if data.Mode == "oauth" && data.OAuthRunner {
+		return "Approve this computer"
+	}
 	if data.Title != "" {
 		return data.Title
 	}

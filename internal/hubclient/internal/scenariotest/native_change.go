@@ -1307,9 +1307,6 @@ func Run(t *testing.T, scenarios []Scenario, factories Constructors, checks Chec
 					}
 					provider.sourceRecord = string(raw)
 				}
-				if feedbackRework {
-					provider.SourceVerdict = "rework"
-				}
 				current, err := h.Admin.Issue(t.Context(), item)
 				if err != nil {
 					t.Fatal(err)
@@ -1410,6 +1407,15 @@ func Run(t *testing.T, scenarios []Scenario, factories Constructors, checks Chec
 						t.Fatalf("conversation Continue changed issue completion lane: %s", state)
 					}
 					t.Logf("authenticated Continue saved then delivered on actual primary turn; lease/fence/attempt and session fresh; streamed response; unchanged source version/head/reviews; issue still In Progress")
+					return
+				}
+				if feedbackRework {
+					if resumeErr != nil || resumed.NativeChange == nil || !resumed.TurnStarted || provider.WritableCalls != writableCalls+1 || !resumed.NativeChange.Reviewed {
+						t.Fatalf("human feedback did not return work to implementation on the same source: result=%+v writable=%d->%d error=%v", resumed, writableCalls, provider.WritableCalls, resumeErr)
+					}
+					if err := h.Scheduler.ReleaseClaim(t.Context(), issue.ID, "completed"); err != nil {
+						t.Fatal(err)
+					}
 					return
 				}
 				if resumeErr != nil || resumed.NativeChange == nil || provider.Calls != wantCalls || provider.WritableCalls != writableCalls || resumed.TurnStarted || resumed.NativeChange.VersionID != change.VersionID || resumed.NativeChange.HeadSHA != change.HeadSHA {
