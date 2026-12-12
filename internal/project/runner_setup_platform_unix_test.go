@@ -1754,6 +1754,21 @@ func TestRunnerSetupRetainsBoundedRedactedDiagnostics(t *testing.T) {
 				payload:   "auth:\n  password: alpha\n    bravo\n  error: Error: MODULE_NOT_FOUND\n",
 				forbidden: []string{"alpha", "bravo"},
 			},
+			{
+				name:      "JSON object credential",
+				payload:   `{"credentials":{"user":"ci","pass":"fixture-word"}}` + "\nError: MODULE_NOT_FOUND\n",
+				forbidden: []string{"fixture-word"},
+			},
+			{
+				name:      "JSON nested object credential preserves sibling",
+				payload:   `{"credentials":{"user":"ci","nested":{"note":"a\"}b"},"pass":"fixture-word"},"error":"Error: MODULE_NOT_FOUND"}` + "\n",
+				forbidden: []string{"fixture-word"},
+			},
+			{
+				name:      "JSON object credential spanning truncation boundary",
+				payload:   "{\n  \"credentials\": {\n" + strings.Repeat("    \"pad\": \"padding-line-padding-line\",\n", 60) + "    \"pass\": \"fixture-word\"\n  }\n}\nError: MODULE_NOT_FOUND\n",
+				forbidden: []string{"fixture-word"},
+			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				root := t.TempDir()

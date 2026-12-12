@@ -249,6 +249,18 @@ func TestProblemDetails(t *testing.T) {
 			forbidden: []string{"alpha", "bravo"},
 			required:  "MODULE_NOT_FOUND",
 		},
+		{
+			name:      "JSON object credential",
+			input:     `{"credentials":{"user":"ci","pass":"fixture-word"}}` + "\nError: MODULE_NOT_FOUND",
+			forbidden: []string{"fixture-word"},
+			required:  "MODULE_NOT_FOUND",
+		},
+		{
+			name:      "JSON nested object credential preserves sibling",
+			input:     `{"credentials":{"user":"ci","nested":{"note":"a\"}b"},"pass":"fixture-word"},"error":"MODULE_NOT_FOUND"}`,
+			forbidden: []string{"fixture-word"},
+			required:  "MODULE_NOT_FOUND",
+		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			p := SanitizeProblem(Problem{ErrorOutput: test.input, Check: test.input})

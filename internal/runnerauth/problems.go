@@ -201,6 +201,7 @@ var problemSecrets = []*regexp.Regexp{
 
 var problemOpaqueSecret = regexp.MustCompile(`[a-zA-Z0-9_./+=-]{32,}`)
 var problemYAMLSecretBlockStart = regexp.MustCompile(`(?i)^([ \t]*)(?:-[ \t]+)?["']?` + problemSecretKeyName + `["']?[ \t]*:(?:[ \t]*(?:#[^\r\n]*)?|[ \t]*[^\s"'{\[\\][^\r\n]*)\r?$`)
+var problemStructuredSecretObjectStart = regexp.MustCompile(`(?i)["']?` + problemSecretKeyName + `["']?` + problemSecretColonSep + `\{`)
 
 func SanitizeProblem(p Problem) Problem {
 	p.Subject = boundedProblemText(p.Subject, false)
@@ -243,6 +244,63 @@ func redactYAMLSecretBlocks(value string) string {
 	return strings.Join(out, "\n")
 }
 
+func redactStructuredSecretObjects(value string) string {
+	if !strings.Contains(value, "{") || !strings.Contains(value, ":") {
+		return value
+	}
+	var out strings.Builder
+	rest := value
+	for {
+		loc := problemStructuredSecretObjectStart.FindStringIndex(rest)
+		if loc == nil {
+			if out.Len() == 0 {
+				return value
+			}
+			out.WriteString(rest)
+			return out.String()
+		}
+		out.WriteString(rest[:loc[0]])
+		out.WriteString("[redacted]")
+		rest = rest[loc[1]:]
+		depth := 1
+		var quote byte
+		escaped := false
+		consumed := len(rest)
+		for i := 0; i < len(rest); i++ {
+			c := rest[i]
+			if quote != 0 {
+				if quote == '"' {
+					if escaped {
+						escaped = false
+						continue
+					}
+					if c == '\\' {
+						escaped = true
+						continue
+					}
+				}
+				if c == quote {
+					quote = 0
+				}
+				continue
+			}
+			switch c {
+			case '"', '\'':
+				quote = c
+			case '{':
+				depth++
+			case '}':
+				depth--
+				if depth == 0 {
+					consumed = i + 1
+					i = len(rest)
+				}
+			}
+		}
+		rest = rest[consumed:]
+	}
+}
+
 func boundedProblemText(value string, redactOpaque bool) string {
 	value = strings.Map(func(r rune) rune {
 		if r < 32 && r != '\n' && r != '\t' {
@@ -251,6 +309,7 @@ func boundedProblemText(value string, redactOpaque bool) string {
 		return r
 	}, value)
 	value = redactYAMLSecretBlocks(value)
+	value = redactStructuredSecretObjects(value)
 	for _, pattern := range problemSecrets {
 		value = pattern.ReplaceAllString(value, "[redacted]")
 	}
