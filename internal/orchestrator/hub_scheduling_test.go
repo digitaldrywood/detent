@@ -763,10 +763,10 @@ func TestHubSchedulingReadinessBeforeClaim(t *testing.T) {
 			prior.State = "Blocked"
 			s.Blocked[issue.ID] = Blocked{Issue: prior, Source: BlockedSourceMergeDuration, Reason: "prior landing refused"}
 		}},
-		{name: "fresh Rework preserves same lane hold", state: "Rework", native: true, filterKnownWait: true, knownWait: dispatchSkipBlocked, setup: func(s *State, issue connector.Issue) {
+		{name: "fresh Rework ignores old landing wait", state: "Rework", native: true, filterKnownWait: true, want: true, setup: func(s *State, issue connector.Issue) {
 			s.Blocked[issue.ID] = Blocked{Issue: issue, Source: BlockedSourceMergeDuration, Reason: "current landing wait"}
 		}},
-		{name: "fresh Rework preserves ownership hold", state: "Rework", native: true, filterKnownWait: true, knownWait: dispatchSkipBlocked, setup: func(s *State, issue connector.Issue) {
+		{name: "fresh Rework rechecks ownership", state: "Rework", native: true, filterKnownWait: true, want: true, setup: func(s *State, issue connector.Issue) {
 			prior := cloneIssue(issue)
 			prior.State = "Blocked"
 			s.Blocked[issue.ID] = Blocked{Issue: prior, Source: BlockedSourceOwnership}

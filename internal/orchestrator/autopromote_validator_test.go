@@ -208,7 +208,7 @@ func TestTickAutoPromoteStartsValidatorBeforeAutomatedReview(t *testing.T) {
 	}
 }
 
-func TestTickAutoPromoteValidatorUnavailableRoutesRework(t *testing.T) {
+func TestTickAutoPromoteValidatorUnavailableKeepsReviewPending(t *testing.T) {
 	t.Parallel()
 
 	ctx := t.Context()
@@ -235,24 +235,16 @@ func TestTickAutoPromoteValidatorUnavailableRoutesRework(t *testing.T) {
 	state := newState(cfg)
 
 	orch.tick(ctx, &state, now)
-	waitForValidatorResult(t, orch, issue)
-	verdict := waitForPersistedValidatorFailure(t, memo, store.ValidatorVerdictKey{
-		ProjectID: "detent",
-		IssueID:   issue.ID,
-		HeadSHA:   issue.PullRequest.HeadSHA,
-	}, gate.DefaultValidatorMaxAttempts)
-	if verdict.Summary != "validator review production could not start: validator runner unavailable" {
-		t.Fatalf("validator summary = %q", verdict.Summary)
+	if result, _, ready := orch.validatorStageResult(ctx, issue); ready {
+		t.Fatalf("missing validator produced a verdict: %#v", result)
 	}
-
+	identity := validatorStageIdentityForIssue(issue)
+	if failure := orch.validatorFailures[identity.Key]; failure.NextRetryAt.IsZero() {
+		t.Fatalf("missing validator has no retry deadline: %#v", failure)
+	}
 	orch.tick(ctx, &state, now.Add(time.Second))
-	if got, want := tracker.updates, []autoPromoteTickUpdate{{issueID: issue.ID, state: "Rework"}}; !reflect.DeepEqual(got, want) {
-		t.Fatalf("updates = %#v, want %#v", got, want)
-	}
-	for _, fragment := range []string{"validator stage unavailable", "issue_id=issue-validator-unavailable", "pull_request=1299"} {
-		if !strings.Contains(logs.String(), fragment) {
-			t.Fatalf("logs missing %q:\n%s", fragment, logs.String())
-		}
+	if len(tracker.updates) != 0 || len(tracker.prComments) != 0 {
+		t.Fatalf("missing validator changed issue or PR: updates %#v, comments %#v", tracker.updates, tracker.prComments)
 	}
 }
 
@@ -323,9 +315,10 @@ func TestValidatorFailedMemoRejectsDifferentPRProvenance(t *testing.T) {
 				t.Fatal(err)
 			}
 			o := &Orchestrator{cfg: Config{Project: scheduler.ProjectCandidate{ID: "detent"}}, validatorMemo: memo}
-			_, ok := o.loadValidatorVerdict(t.Context(), issue, identity)
-			if ok != tt.want {
-				t.Fatalf("loaded failed memo = %t, want %t", ok, tt.want)
+			_, ready := o.loadValidatorVerdict(t.Context(), issue, identity)
+			_, retry := o.validatorFailures[identity.Key]
+			if ready || retry != tt.want {
+				t.Fatalf("failed memo verdict ready = %t, retry = %t, want retry = %t", ready, retry, tt.want)
 			}
 		})
 	}
@@ -356,16 +349,15 @@ func TestValidatorProvenanceFailureStaysRetryable(t *testing.T) {
 func TestValidatorDiffFetchFailureUsesInstancePath(t *testing.T) {
 	t.Parallel()
 	for _, tt := range []struct {
-		name      string
-		err       error
-		retryable bool
+		name string
+		err  error
 	}{
 		{name: "401", err: &githubconnector.StatusError{StatusCode: http.StatusUnauthorized, Err: githubconnector.ErrAuthenticationFailed}},
 		{name: "403", err: &githubconnector.StatusError{StatusCode: http.StatusForbidden, Err: githubconnector.ErrAuthenticationFailed}},
 		{name: "404", err: &githubconnector.StatusError{StatusCode: http.StatusNotFound, Err: githubconnector.ErrNotFound}},
-		{name: "500", err: &githubconnector.StatusError{StatusCode: http.StatusInternalServerError, Err: githubconnector.ErrTransient}, retryable: true},
-		{name: "timeout", err: fmt.Errorf("%w: %w", githubconnector.ErrTransient, context.DeadlineExceeded), retryable: true},
-		{name: "rate limit", err: &githubconnector.StatusError{StatusCode: http.StatusTooManyRequests, Err: githubconnector.ErrRateLimited}, retryable: true},
+		{name: "500", err: &githubconnector.StatusError{StatusCode: http.StatusInternalServerError, Err: githubconnector.ErrTransient}},
+		{name: "timeout", err: fmt.Errorf("%w: %w", githubconnector.ErrTransient, context.DeadlineExceeded)},
+		{name: "rate limit", err: &githubconnector.StatusError{StatusCode: http.StatusTooManyRequests, Err: githubconnector.ErrRateLimited}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
@@ -388,25 +380,15 @@ func TestValidatorDiffFetchFailureUsesInstancePath(t *testing.T) {
 				t.Fatalf("diff fetch failure became a validator verdict: %#v", result)
 			}
 			identity := validatorStageIdentityForIssue(issue)
-			_, hasRetry := orch.validatorFailures[identity.Key]
-			if hasRetry != tt.retryable {
-				t.Fatalf("issue-local validator retry = %t, want %t", hasRetry, tt.retryable)
+			if failure := orch.validatorFailures[identity.Key]; failure.NextRetryAt.IsZero() {
+				t.Fatalf("validator retry has no deadline: %#v", failure)
 			}
 			verdict, memoErr := memo.ValidatorVerdict(t.Context(), store.ValidatorVerdictKey{ProjectID: "detent", IssueID: issue.ID, HeadSHA: identity.HeadSHA})
-			if tt.retryable {
-				if memoErr != nil || verdict.NextRetryAt == nil {
-					t.Fatalf("transient fetch failure memo = %#v, error = %v, want retry deadline", verdict, memoErr)
-				}
-				if strings.Contains(logs.String(), "validator infrastructure failure") {
-					t.Fatalf("transient fetch failure used instance failure path: %s", logs.String())
-				}
-			} else {
-				if !errors.Is(memoErr, store.ErrNotFound) {
-					t.Fatalf("permanent fetch failure persisted validator memo = %#v, error = %v", verdict, memoErr)
-				}
-				if !strings.Contains(logs.String(), "validator infrastructure failure") {
-					t.Fatalf("permanent fetch failure did not use instance failure path: %s", logs.String())
-				}
+			if memoErr != nil || verdict.NextRetryAt == nil || verdict.Submitted || len(verdict.Findings) != 0 {
+				t.Fatalf("diff fetch failure lost retry deadline or fabricated findings: %#v, error = %v", verdict, memoErr)
+			}
+			if !strings.Contains(logs.String(), "validator stage failed; retry scheduled") {
+				t.Fatalf("diff fetch failure did not report the retry: %s", logs.String())
 			}
 		})
 	}
@@ -435,8 +417,8 @@ func TestValidatorRetryDeadlineSurvivesReloadWithOneMaxAttempt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if verdict.FailureAttempts != 0 || verdict.NextRetryAt == nil || !verdict.NextRetryAt.Equal(deadline) {
-		t.Fatalf("persisted retry = attempts %d, deadline %v, want 0 and %s", verdict.FailureAttempts, verdict.NextRetryAt, deadline)
+	if verdict.FailureAttempts != 1 || verdict.NextRetryAt == nil || !verdict.NextRetryAt.Equal(deadline) {
+		t.Fatalf("persisted retry = attempts %d, deadline %v, want 1 and %s", verdict.FailureAttempts, verdict.NextRetryAt, deadline)
 	}
 	reloaded := &Orchestrator{cfg: cfg, validator: validator, validatorMemo: memo,
 		now: func() time.Time { return now.Add(time.Second) }, logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
@@ -664,7 +646,7 @@ func TestTickAutoPromoteValidatorFailureBackoff(t *testing.T) {
 	waitForValidatorRequests(t, validator, 2)
 }
 
-func TestTickAutoPromoteValidatorFailureExhaustionRoutesRework(t *testing.T) {
+func TestTickAutoPromoteValidatorRetriesThroughRestartThenRoutesSubmittedP1(t *testing.T) {
 	t.Parallel()
 
 	ctx := t.Context()
@@ -710,39 +692,40 @@ func TestTickAutoPromoteValidatorFailureExhaustionRoutesRework(t *testing.T) {
 		t.Fatalf("failed validator memo lacks PR provenance: %#v", first)
 	}
 
-	clock.Set(failure.NextRetryAt)
-	orch.tick(ctx, &state, clock.Now())
-	failure = waitForValidatorFailure(t, orch, issue, 2)
-	waitForPersistedValidatorFailure(t, memo, key, 2)
+	for attempt := 2; attempt <= gate.DefaultValidatorMaxAttempts+1; attempt++ {
+		clock.Set(failure.NextRetryAt)
+		orch.tick(ctx, &state, clock.Now())
+		orch.validatorWG.Wait()
+		persisted, err := memo.ValidatorVerdict(ctx, key)
+		if err != nil || persisted.FailureAttempts != attempt || persisted.NextRetryAt == nil || len(persisted.Findings) != 0 {
+			t.Fatalf("attempt %d persisted %#v, error %v", attempt, persisted, err)
+		}
+		failure = orch.validatorFailures[validatorStageIdentityForIssue(issue).Key]
+	}
 
+	rejection := &autoPromoteTickValidator{result: gate.ValidatorResult{
+		Submitted: true, Verdict: gate.ValidatorVerdictRework, Score: 0.4,
+		Findings: []gate.Finding{{Severity: "p1", Body: "Missing input validation"}},
+	}}
+	orch = &Orchestrator{cfg: cfg, connector: tracker, validator: rejection, validatorMemo: memo, now: clock.Now}
+	state = newState(cfg)
+	orch.tick(ctx, &state, clock.Now())
+	orch.validatorWG.Wait()
+	if len(rejection.Requests()) != 0 || len(tracker.updates) != 0 || len(tracker.prComments) != 0 {
+		t.Fatalf("restored retry did not wait: requests %d, updates %#v, comments %#v", len(rejection.Requests()), tracker.updates, tracker.prComments)
+	}
 	clock.Set(failure.NextRetryAt)
 	orch.tick(ctx, &state, clock.Now())
 	orch.validatorWG.Wait()
-	waitForValidatorRequests(t, validator, gate.DefaultValidatorMaxAttempts)
-	waitForValidatorResult(t, orch, issue)
-	exhausted := waitForPersistedValidatorFailure(t, memo, key, gate.DefaultValidatorMaxAttempts)
-	if exhausted.NextRetryAt != nil {
-		t.Fatalf("exhausted validator retry_at = %s, want nil", exhausted.NextRetryAt)
+	if len(rejection.Requests()) != 1 {
+		t.Fatalf("validator requests after deadline = %d, want 1", len(rejection.Requests()))
 	}
-
-	clock.Set(clock.Now().Add(time.Second))
 	orch.tick(ctx, &state, clock.Now())
 	if got, want := tracker.updates, []autoPromoteTickUpdate{{issueID: issue.ID, state: "Rework"}}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("updates = %#v, want %#v", got, want)
 	}
-	for _, fragment := range []string{
-		"validator stage failed; retry scheduled",
-		"validator stage retries exhausted",
-		"issue_id=issue-validator-exhausted",
-		"pull_request=1298",
-		"validator returned no output",
-	} {
-		if !strings.Contains(logs.String(), fragment) {
-			t.Fatalf("logs missing %q:\n%s", fragment, logs.String())
-		}
-	}
-	if len(tracker.prComments) != 1 || !strings.Contains(tracker.prComments[0].body, "Validator verdict: error") {
-		t.Fatalf("pull request comments = %#v, want validator error", tracker.prComments)
+	if len(tracker.prComments) != 1 || !strings.Contains(tracker.prComments[0].body, "Missing input validation") {
+		t.Fatalf("pull request comments = %#v, want submitted finding", tracker.prComments)
 	}
 }
 

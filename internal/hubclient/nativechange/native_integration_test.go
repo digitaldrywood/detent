@@ -219,6 +219,10 @@ func TestNativeSchedulerAndConnectorWithoutGitHub(t *testing.T) {
 	}
 	conn = provided.(*NativeConnector)
 	exerciseNativeExecution(t, scheduler, native, issue.ID, func(ctx context.Context) {
+		renewed, err := scheduler.RenewClaim(ctx, issue.ID, time.Now())
+		if err != nil || !renewed.LeaseRenewedAt.After(claim.LeaseRenewedAt) {
+			t.Fatalf("active execution did not renew its lease: %+v, %v", renewed, err)
+		}
 		for index := range 23 {
 			if err := conn.CreateComment(ctx, issue.ID, fmt.Sprintf("Discussion %d", index)); err != nil {
 				t.Fatal(err)
@@ -240,9 +244,6 @@ func TestNativeSchedulerAndConnectorWithoutGitHub(t *testing.T) {
 
 	})
 
-	if _, err := scheduler.RenewClaim(t.Context(), issue.ID, time.Now()); err != nil {
-		t.Fatal(err)
-	}
 	if err := conn.UpdateIssueState(t.Context(), issue.ID, "In Progress"); err != nil {
 		t.Fatal(err)
 	}

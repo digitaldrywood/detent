@@ -188,30 +188,31 @@ func (o *Orchestrator) dispatchGrantedRequest(ctx context.Context, state *State,
 	// State reads need not include PR enrichment. Keep fresh tracker fields
 	// authoritative (including an empty lane or assignee), while preserving the
 	// PR identity needed by the existing hydrator to refresh its head and checks.
-	// A lightweight state read can omit comments. Read current Workpad evidence
-	// rather than carrying a predicate from the request that was queued.
-	if action.issue.WorkpadSignal != nil && fresh.WorkpadSignal == nil {
-		if _, canRead := o.connector.(connector.IssueCommentReader); !canRead {
+	if fresh.Metadata["hub_profile"] != "native" {
+		fresh, err = o.refreshDependencyAutoUnblockComments(ctx, fresh)
+		if err != nil {
 			return
 		}
 	}
-	fresh, err = o.refreshDependencyAutoUnblockComments(ctx, fresh)
-	if err != nil {
-		return
-	}
-	if fresh.PullRequest == nil {
-		fresh.PullRequest = cloneIssue(action.issue).PullRequest
-	}
-	if fresh.PRNumber == nil {
-		fresh.PRNumber = action.issue.PRNumber
+	if fresh.PRVerifiedAt.IsZero() && fresh.PullRequest == nil && fresh.PRNumber == nil || action.issue.PRVerifiedAt.After(fresh.PRVerifiedAt) {
+		applyDispatchAssociation(&fresh, action.issue)
 	}
 	if fresh.BranchName == "" {
 		fresh.BranchName = action.issue.BranchName
 	}
 	if hydrator, ok := o.connector.(connector.PullRequestHydrator); ok && o.dispatchPlanner().githubRESTDependent(fresh) && (fresh.PullRequest != nil || fresh.PRNumber != nil) {
-		fresh, err = hydrator.HydratePullRequest(ctx, fresh)
-		if err != nil {
+		hydrated, err := hydrator.HydratePullRequest(ctx, cloneIssue(fresh))
+		if err == nil {
+			fresh = hydrated
+		} else if ctx.Err() != nil || mergeWorkerIssue(fresh) {
 			return
+		} else {
+			pr := &connector.PullRequest{HydrationUnavailableReason: associationUnavailable}
+			if fresh.PullRequest != nil {
+				pr.Number = fresh.PullRequest.Number
+			}
+			fresh.PullRequest = pr
+			fresh.PRVerifiedAt, fresh.PRHeadSHA, fresh.PRHeadCommittedAt = time.Time{}, "", nil
 		}
 	}
 	prepared := o.prepareDispatchCandidates(ctx, state, []connector.Issue{fresh}, now)
@@ -235,7 +236,7 @@ func (o *Orchestrator) dispatchGrantedRequest(ctx context.Context, state *State,
 			}
 		}()
 	}
-	if !o.liveDispatchPlanner(ctx, nil).dispatchableIssueDecisionForModelRequirement(action.issue, state, action.retryState != nil, now, action.workerHost, action.modelPermitRequired).dispatchable {
+	if !o.liveDispatchPlanner(ctx).dispatchableIssueDecisionForModelRequirement(action.issue, state, action.retryState != nil, now, action.workerHost, action.modelPermitRequired).dispatchable {
 		return
 	}
 	consumed := grant

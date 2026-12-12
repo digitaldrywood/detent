@@ -378,14 +378,13 @@ func TestRunnerRunKillsSessionAtTokenCeilingWithoutLessonWrites(t *testing.T) {
 	}
 }
 
-func TestRunnerRunEnforcesOnlyHistoricalBudgetProjection(t *testing.T) {
+func TestRunnerRunRecordsBudgetProjectionWithoutStopping(t *testing.T) {
 	t.Parallel()
 
 	startedAt := time.Date(2026, 8, 19, 12, 0, 0, 0, time.UTC)
 	tests := []struct {
 		name             string
 		estimateSessions int64
-		wantError        bool
 		wantFinalState   string
 	}{
 		{
@@ -393,10 +392,9 @@ func TestRunnerRunEnforcesOnlyHistoricalBudgetProjection(t *testing.T) {
 			wantFinalState: FinalStateCompleted,
 		},
 		{
-			name:             "historical estimate stops overspend",
+			name:             "historical estimate records overspend without stopping",
 			estimateSessions: 5,
-			wantError:        true,
-			wantFinalState:   FinalStateBudgetProjectionExceeded,
+			wantFinalState:   FinalStateCompleted,
 		},
 	}
 
@@ -449,8 +447,8 @@ func TestRunnerRunEnforcesOnlyHistoricalBudgetProjection(t *testing.T) {
 				Identifier:    "digitaldrywood/detent#1943",
 				ModelOverride: "gpt-budget",
 			}})
-			if got := errors.Is(err, ErrSessionBudgetProjectionExceeded); got != tt.wantError {
-				t.Fatalf("Run() projection error = %t, want %t: %v", got, tt.wantError, err)
+			if err != nil {
+				t.Fatalf("Run() error = %v", err)
 			}
 			if result.FinalState != tt.wantFinalState {
 				t.Fatalf("FinalState = %q, want %q", result.FinalState, tt.wantFinalState)
@@ -464,12 +462,7 @@ func TestRunnerRunEnforcesOnlyHistoricalBudgetProjection(t *testing.T) {
 			if sessionStore.usage.ProjectionOvershootUSD <= 0 {
 				t.Fatalf("ProjectionOvershootUSD = %.6f, want recorded overshoot", sessionStore.usage.ProjectionOvershootUSD)
 			}
-			if tt.wantError {
-				var projectionErr *SessionBudgetProjectionError
-				if !errors.As(err, &projectionErr) || projectionErr.EstimateSource != budget.EstimateSourceHistorical {
-					t.Fatalf("Run() error = %#v, want historical estimate source", err)
-				}
-			}
+
 		})
 	}
 }

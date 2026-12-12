@@ -495,10 +495,13 @@ func TestNativeClaimTenantPersistsProviderReservationAtomicallyAndReplaysIt(t *t
 		t.Fatalf("claim hydration read missing historical version payload: %v", err)
 	}
 	if err := withMissingDetail(plan.ChangeVersion.PayloadObjectKey, func() error {
-		_, err := service.hydrateNativeClaimPlan(t.Context(), scope, request, now, mergePlan, &descriptor)
+		hydrated, err := service.hydrateNativeClaimPlan(t.Context(), scope, request, now, mergePlan, &descriptor)
+		if hydrated.ChangeReady || hydrated.LandingRequired || hydrated.Recovery != nil && hydrated.Recovery.State == "Merging" {
+			t.Fatal("missing current version payload permitted landing")
+		}
 		return err
-	}); err == nil {
-		t.Fatal("claim hydration accepted a missing current version payload")
+	}); err != nil {
+		t.Fatalf("missing current version prevented reevaluation: %v", err)
 	}
 	for _, item := range items {
 		if err := service.refreshBoardRecord(t.Context(), organization.ID, viewstore.BoardCandidate{ProjectID: project.ID, WorkItemID: item.WorkItemID}, now); err != nil {
@@ -590,6 +593,22 @@ func TestNativeClaimTenantPersistsProviderReservationAtomicallyAndReplaysIt(t *t
 	decodeHubResponse(t, sharedPreviewResponse, &sharedPreview)
 	if len(sharedPreview.Items) != 2 || !slices.Contains([]tracker.NativeWorkItemID{items[0].WorkItemID, items[1].WorkItemID}, sharedPreview.Items[0].WorkItemID) || !slices.Contains([]tracker.NativeWorkItemID{items[0].WorkItemID, items[1].WorkItemID}, sharedPreview.Items[1].WorkItemID) || sharedPreview.Items[0].WorkItemID == sharedPreview.Items[1].WorkItemID {
 		t.Fatalf("two-candidate preview order = %+v", sharedPreview.Items)
+	}
+	if err := withMissingDetail(plan.Version.PayloadObjectKey, func() error {
+		response := performHubAPIRequest(t, service, http.MethodPost, claimPath+"/preview", secret, tracker.NativeCapacityPreview{NativeClaim: previewClaim, Limit: 2})
+		if response.Code != http.StatusOK {
+			return fmt.Errorf("missing item body failed the page: %d", response.Code)
+		}
+		var page tracker.NativeCapacityPage
+		if err := json.Unmarshal(response.Body.Bytes(), &page); err != nil {
+			return err
+		}
+		if len(page.Items) != 1 || page.Items[0].WorkItemID != items[1].WorkItemID || page.Next == 0 {
+			return fmt.Errorf("missing item body lost healthy neighbor or cursor: %+v", page)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
 	}
 	sharedPreviewResponse = performHubAPIRequest(t, service, http.MethodPost, claimPath+"/preview", secret, tracker.NativeCapacityPreview{NativeClaim: previewClaim, Limit: 1})
 	requireNativeStatus(t, sharedPreviewResponse, http.StatusOK)

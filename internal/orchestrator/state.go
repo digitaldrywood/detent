@@ -208,7 +208,6 @@ type Running struct {
 	ForgeProbeHost              string
 	ForgeWriteCompleted         bool
 	ModelPermitExempt           bool
-	CIStopRequested             bool
 	CompletionOwnershipReleased bool
 	CompletionLane              string
 	CompletionWorkpadURL        string

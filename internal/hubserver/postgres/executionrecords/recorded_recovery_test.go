@@ -16,7 +16,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
-func TestRecordedRecoveryRejectsChangedSourceAndDependencies(t *testing.T) {
+func TestRecordedRecoveryRechecksCurrentLaneAndFence(t *testing.T) {
 	t.Parallel()
 	admin := pgstoretest.Template.Database(t)
 	repository, _ := pgstoretest.RepositoryFor(t, admin, pgstoretest.SmallPool())
@@ -27,25 +27,18 @@ func TestRecordedRecoveryRejectsChangedSourceAndDependencies(t *testing.T) {
 			name   string
 			mutate func(*leasestore.RecordedRecovery)
 			edit   bool
+			stop   bool
 			claim  bool
 			newer  bool
 			want   error
 		}{
-			{name: "current source"},
-			{name: "sequence", mutate: func(r *leasestore.RecordedRecovery) { r.Attempt.Sequence++ }, want: tracker.ErrStaleFencingToken},
-			{name: "payload", mutate: func(r *leasestore.RecordedRecovery) { r.Attempt.PayloadObjectKey += "/changed" }, want: tracker.ErrStaleFencingToken},
-			{name: "checkpoint", mutate: func(r *leasestore.RecordedRecovery) { r.Attempt.CheckpointObjectKey = new("different") }, want: tracker.ErrStaleFencingToken},
+			{name: "current blocked lane"},
 			{name: "lease", mutate: func(r *leasestore.RecordedRecovery) { r.Attempt.LeaseID += "_different" }, want: tracker.ErrStaleFencingToken},
 			{name: "fence", mutate: func(r *leasestore.RecordedRecovery) { r.Attempt.FencingToken++ }, want: tracker.ErrStaleFencingToken},
-			{name: "report", mutate: func(r *leasestore.RecordedRecovery) { r.ReportEventID += "_different" }, want: corestore.ErrRevisionConflict},
-			{name: "report sequence", mutate: func(r *leasestore.RecordedRecovery) { r.ReportSequence++ }, want: corestore.ErrRevisionConflict},
 			{name: "workflow", mutate: func(r *leasestore.RecordedRecovery) { r.WorkflowObjectKey += "/changed" }, want: corestore.ErrRevisionConflict},
 			{name: "workflow sequence", mutate: func(r *leasestore.RecordedRecovery) { r.WorkflowSequence++ }, want: corestore.ErrRevisionConflict},
-			{name: "missing relation", mutate: func(r *leasestore.RecordedRecovery) { r.DependencyNumbers = []int64{3} }, want: corestore.ErrRevisionConflict},
-			{name: "duplicate relation", mutate: func(r *leasestore.RecordedRecovery) { r.DependencyNumbers = []int64{2, 2} }, want: corestore.ErrRevisionConflict},
-			{name: "reported reference overflow", mutate: func(r *leasestore.RecordedRecovery) { r.DependencyNumbers = make([]int64, corestore.MaxPageSize+1) }, want: corestore.ErrRevisionConflict},
-			{name: "tenant", mutate: func(r *leasestore.RecordedRecovery) { r.Attempt.OrganizationID = "org_other" }, want: corestore.ErrRevisionConflict},
-			{name: "source edited after report", edit: true, want: corestore.ErrRevisionConflict},
+			{name: "item changed after planning", edit: true, want: corestore.ErrRevisionConflict},
+			{name: "operator stop after planning", stop: true, want: corestore.ErrRevisionConflict},
 			{name: "current source after refused edit"},
 			{name: "new active claim", claim: true, want: tracker.ErrStaleFencingToken},
 			{name: "newer released attempt", claim: true, newer: true, want: tracker.ErrStaleFencingToken},
@@ -64,6 +57,16 @@ func TestRecordedRecoveryRejectsChangedSourceAndDependencies(t *testing.T) {
 					}
 					if test.edit {
 						value := tracker.CollaborationEvent{ID: "later_edit", OrganizationID: organization, ProjectID: recovery.ProjectID, AggregateID: recovery.WorkItemID, Type: "issue.edited", SchemaVersion: 1, Actor: pgstoretest.HistoryActor(), RecordedAt: recovery.Now, Data: tracker.CollaborationData{Revision: 3}}
+						event, err := content.PrepareEvent(t.Context(), organization, pgstoretest.HistoryJSON(t, value))
+						if err != nil {
+							return err
+						}
+						if _, err := w.AppendEvent(t.Context(), event); err != nil {
+							return err
+						}
+					}
+					if test.stop {
+						value := tracker.CollaborationEvent{ID: "later_stop", OrganizationID: organization, ProjectID: recovery.ProjectID, AggregateID: recovery.WorkItemID, Type: "workflow.transitioned", SchemaVersion: 1, Actor: pgstoretest.HistoryActor(), RecordedAt: recovery.Now, Data: tracker.CollaborationData{Revision: tracker.Revision(recovery.ExpectedRevision), FromState: "Blocked", ToState: "Blocked", Operation: "operator_stop"}}
 						event, err := content.PrepareEvent(t.Context(), organization, pgstoretest.HistoryJSON(t, value))
 						if err != nil {
 							return err
@@ -105,7 +108,8 @@ func seedRecordedRecovery(t *testing.T, repository *postgres.Repository, admin *
 	pgstoretest.SeedLeaseFamily(t, repository, organization)
 	lease := pgstoretest.ClaimLease(t, repository, organization, pgstoretest.LeaseClaim(1))
 	for _, statement := range []string{
-		`INSERT INTO project_workflow_states(organization_id,project_id,name,board_rank,terminal,dispatchable,operator_only) VALUES($1,'prj_1','Done',0,true,false,false)`,
+		`INSERT INTO project_workflow_states(organization_id,project_id,name,board_rank,terminal,dispatchable,operator_only) VALUES($1,'prj_1','Done',0,true,false,false),($1,'prj_1','Blocked',9,false,false,false)`,
+		`UPDATE issues SET workflow_state_name='Blocked' WHERE organization_id=$1 AND id=1`,
 		`INSERT INTO issues(organization_id,id,native_id,project_id,number,title,workflow_state_name) VALUES($1,3,'wi_dependency','prj_1',2,'Example prerequisite','Done')`,
 		`INSERT INTO issue_dependencies(organization_id,dependent_project_id,dependent_issue_id,blocker_project_id,blocker_issue_id) VALUES($1,'prj_1',1,'prj_1',3)`,
 	} {
@@ -121,7 +125,8 @@ func seedRecordedRecovery(t *testing.T, repository *postgres.Repository, admin *
 		t.Fatal(err)
 	}
 	var attempt leasestore.Attempt
-	var report, lane eventstore.Event
+	var lane eventstore.Event
+	var row corestore.WorkItem
 	if err := repository.WriteTenant(t.Context(), organization, corestore.Serving, func(w tenantstore.Writer) error {
 		data := pgstoretest.AttemptEvent(lease)
 		data.Status, data.CheckpointObjectKey = "succeeded", &checkpointRef.Key
@@ -132,29 +137,24 @@ func seedRecordedRecovery(t *testing.T, repository *postgres.Repository, admin *
 		if err != nil {
 			return err
 		}
-		for index, kind := range []string{"run.finished", "workflow.transitioned"} {
-			value := tracker.CollaborationEvent{ID: kind, OrganizationID: organization, ProjectID: "prj_1", AggregateID: "wi_1", Type: kind, SchemaVersion: 1, Actor: tracker.Actor{Kind: "runner", PrincipalID: "example"}, RecordedAt: lease.AcquiredAt, Data: tracker.CollaborationData{Revision: tracker.Revision(index + 1)}}
-			if index == 0 {
-				value.Data.Run = &tracker.NativeRunData{AttemptID: attempt.ID}
-			}
-			event, err := content.PrepareEvent(t.Context(), organization, pgstoretest.HistoryJSON(t, value))
-			if err != nil {
-				return err
-			}
-			event, err = w.AppendEvent(t.Context(), event)
-			if err != nil {
-				return err
-			}
-			if index == 0 {
-				report = event
-			} else {
-				lane = event
-			}
+		value := tracker.CollaborationEvent{ID: "block", OrganizationID: organization, ProjectID: "prj_1", AggregateID: "wi_1", Type: "workflow.transitioned", SchemaVersion: 1, Actor: tracker.Actor{Kind: "runner", PrincipalID: "example"}, RecordedAt: lease.AcquiredAt, Data: tracker.CollaborationData{Revision: 1, FromState: "Todo", ToState: "Blocked"}}
+		lane, err = content.PrepareEvent(t.Context(), organization, pgstoretest.HistoryJSON(t, value))
+		if err != nil {
+			return err
+		}
+		lane, err = w.AppendEvent(t.Context(), lane)
+		if err != nil {
+			return err
+		}
+		row, err = w.WorkItem(t.Context(), "prj_1", "wi_1")
+		if err != nil {
+			return err
 		}
 		_, err = w.Release(t.Context(), pgstoretest.LeaseFence(lease), "completed")
 		return err
 	}); err != nil {
 		t.Fatal(err)
 	}
-	return leasestore.RecordedRecovery{ProjectID: "prj_1", WorkItemID: "wi_1", Attempt: attempt, ReportEventID: report.ID, ReportSequence: report.Sequence, ReportRevision: 1, WorkflowEventID: lane.ID, WorkflowSequence: lane.Sequence, WorkflowObjectKey: lane.PayloadObjectKey, DependencyNumbers: []int64{2}, Now: time.Now().UTC()}
+	return leasestore.RecordedRecovery{ProjectID: "prj_1", WorkItemID: "wi_1", FromState: "Blocked", IssueID: row.ID, ExpectedRevision: row.Revision, EventSequence: row.EventSequence,
+		Attempt: attempt, WorkflowEventID: lane.ID, WorkflowSequence: lane.Sequence, WorkflowObjectKey: lane.PayloadObjectKey, Now: time.Now().UTC()}
 }

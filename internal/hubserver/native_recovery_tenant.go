@@ -652,7 +652,8 @@ func (s *Service) recoveryCheckpoint(ctx context.Context, scope hubscope.NativeS
 		if err != nil && !hubrecords.IsPermanentArtifactCorruption(err) {
 			return nil, err
 		}
-		if run := value.Data.Run; err == nil && run != nil {
+		if err == nil && value.Data.Run != nil {
+			run := value.Data.Run
 			if run.AttemptID != attempt.ID || run.RunID != attempt.RunID || run.Sequence < 1 || run.Sequence > attempt.Sequence || run.FencingToken != tracker.FencingToken(attempt.FencingToken) {
 				return nil, artifact.ErrIntegrity
 			}
@@ -666,10 +667,13 @@ func (s *Service) recoveryCheckpoint(ctx context.Context, scope hubscope.NativeS
 	err := s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
 		return hubrecords.ReadTenantAttemptCheckpointPayload(ctx, r, &snapshot)
 	})
-	if err != nil {
-		return nil, err
+	var checkpoint *tracker.NativeCheckpoint
+	if err == nil {
+		checkpoint, err = s.readNativeAttemptCheckpointTenant(ctx, snapshot)
 	}
-	checkpoint, err := s.readNativeAttemptCheckpointTenant(ctx, snapshot)
+	if errors.Is(err, corestore.ErrNotFound) {
+		err = errors.Join(artifact.ErrMissing, err)
+	}
 	if !hubrecords.IsPermanentArtifactCorruption(err) {
 		return checkpoint, err
 	}

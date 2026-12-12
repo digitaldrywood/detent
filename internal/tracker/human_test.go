@@ -14,7 +14,7 @@ func TestHumanAndEpicNeverDispatch(t *testing.T) {
 	}{
 		{name: "marker after excerpt", body: strings.Repeat("x", 600) + "\n```detent-human\nschema: 1\n```", reason: "human_owned"},
 		{name: "label", labels: []string{"human-owned"}, reason: "human_owned"},
-		{name: "tracking epic", title: "Epic: launch", reason: "tracking_epic"},
+		{name: "tracking epic", title: "Epic: launch", labels: []string{"epic"}, reason: "tracking_epic"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			item := Normalize(Record{ID: 1, Title: tt.title, Body: tt.body, Labels: tt.labels, SourceState: "open", WorkflowState: &WorkflowState{Name: "Todo", Dispatchable: true}})

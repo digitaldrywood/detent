@@ -11,7 +11,6 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/policy"
 	"github.com/digitaldrywood/detent/internal/providercapacity"
-	"github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
@@ -51,13 +50,9 @@ type NativeClaimPlan struct {
 }
 
 type ClaimSourceFacts struct {
-	Loaded                              bool
-	AttemptID, CheckpointObjectKey      string
-	Checkpoint                          *tracker.NativeCheckpoint
-	CheckpointMachine, CheckpointRunner string
-	ChangeID, VersionID                 string
-	VersionMachine, VersionRunner       string
-	VersionStored, CheckpointUnreadable bool
+	Loaded              bool
+	ChangeID, VersionID string
+	VersionStored       bool
 }
 
 func SameNativeClaimProjectPolicy(left, right policystore.Revision) bool {
@@ -101,7 +96,6 @@ type PlacementSnapshot struct {
 	Requirements policy.Requirements
 	Items        map[tracker.WorkItemID]providercapacity.Requirement
 	Local        map[tracker.WorkItemID]int
-	Resolver     *runner.BoardIdentityResolver `json:"-"`
 }
 
 type ClaimPlacementSnapshot struct {

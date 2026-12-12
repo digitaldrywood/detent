@@ -97,7 +97,7 @@ func (s *Service) prepareOrTransitionNativeIssue(ctx context.Context, scope hubs
 	if !human && !auditRecovery && (conversationID != "" || scope.Credential.Scope != hubapi.APIScopeWorker || scope.Credential.Runner.RunnerID == "" || scope.Credential.Runner.OrganizationID != scope.Organization || scope.Credential.EntryKey != nil) {
 		return nil, hubscope.RunnerUnauthorized()
 	}
-	if strings.TrimSpace(request.IdempotencyKey) == "" || len(request.IdempotencyKey) > 128 || request.ExpectedRevision <= 0 || !human && (request.LeaseID == "" || request.FencingToken <= 0) {
+	if strings.TrimSpace(request.IdempotencyKey) == "" || len(request.IdempotencyKey) > 128 || request.ExpectedRevision <= 0 || !human && claim == nil && (request.LeaseID == "" || request.FencingToken <= 0) {
 		return nil, hubapi.NativePublicInvalid("A current revision and idempotency key are required; workers also require a lease and fencing token")
 	}
 	if human && request.Reason != "user_requested" || !human && !recordedRecovery && request.Reason != "worker_progress" && request.Reason != string(gate.ReasonValidatorRework) {
@@ -109,7 +109,7 @@ func (s *Service) prepareOrTransitionNativeIssue(ctx context.Context, scope hubs
 	if !human && strings.EqualFold(request.State, "Cancelled") {
 		return nil, hubapi.NativeWorkItemStorageUnavailable()
 	}
-	untypedWorkerHold := !human && !recordedRecovery && strings.EqualFold(request.State, "Blocked") && !typedWorkerHumanAction(request.ReasonDetail)
+	untypedWorkerHold := !human && !recordedRecovery && strings.EqualFold(request.State, "Blocked") && workerHumanAction(request.ReasonDetail) == ""
 	if human && scope.Credential.HostedRole == "reporter" && request.State != "Cancelled" {
 		return nil, operatortool.ErrAccessDenied
 	}
@@ -180,9 +180,12 @@ func (s *Service) prepareOrTransitionNativeIssue(ctx context.Context, scope hubs
 		if issue.Profile != "native" && !compatible || issue.Archived || int64(request.ExpectedRevision) != row.Revision {
 			return nil, hubapi.NativeConflict(tracker.Revision(row.Revision))
 		}
+		if !human && !recordedRecovery && strings.EqualFold(issue.State, "Blocked") && !untypedWorkerHold {
+			return nil, hubapi.NativeConflict(tracker.Revision(row.Revision))
+		}
 		reasonDetail := strings.TrimSpace(request.ReasonDetail)
 		var recordedHold *recordedWorkerHumanAction
-		if untypedWorkerHold {
+		if untypedWorkerHold && !strings.EqualFold(issue.State, "Blocked") {
 			recordedHold = issueContractWorkerHumanAction(row, issue)
 		}
 		if recordedHold != nil {
@@ -255,31 +258,26 @@ func (s *Service) prepareOrTransitionNativeIssue(ctx context.Context, scope hubs
 				return nil, err
 			}
 		}
-		var machineHold *leasestore.Attempt
-		if !human && !recordedRecovery && strings.EqualFold(request.State, "Blocked") && issueContractWorkerHumanAction(row, issue) == nil {
-			machineHold, _, err = s.recordedWorkerMachineHold(ctx, scope, row, request)
-			if err != nil {
-				return nil, err
-			}
-		}
+		retryWorkerBlock := untypedWorkerHold && recordedHold == nil
 		destination := request.State
 		var retryPolicy policystore.Revision
-		if machineHold != nil {
-			if hubrecords.DispatchableProjectState(project, issue.State) {
-				destination = issue.State
-			} else {
-				_, retryPolicy, err = s.readTenantProjectPolicyRevision(ctx, scope.Organization, scope.Project)
+		if retryWorkerBlock {
+			destination = issue.State
+			if !strings.EqualFold(issue.State, "Blocked") && !hubrecords.DispatchableProjectState(project, issue.State) {
+				approval, approved, err := s.readTenantProjectPolicyRevision(ctx, scope.Organization, scope.Project)
 				if err != nil {
 					return nil, err
 				}
+				retryPolicy = approved
+				workflow := config.Workflow{Config: config.Default()}
 				if retryPolicy.PolicyID != "" {
-					retry, err := recordedRetryLane(ctx, content, retryPolicy)
+					workflow, err = config.ApplyNativePolicy(workflow, approval.Policy)
 					if err != nil {
 						return nil, err
 					}
-					if retry = recordedMachineRetryLane(project, issue.State, retry); retry != "" {
-						destination = retry
-					}
+				}
+				if retry := recordedMachineRetryLane(project, issue.State, workflow.Config.Tracker.BlockedRecovery.TargetState); retry != "" {
+					destination = retry
 				}
 			}
 		}
@@ -351,11 +349,11 @@ func (s *Service) prepareOrTransitionNativeIssue(ctx context.Context, scope hubs
 		if err != nil {
 			return nil, err
 		}
-		unchanged := machineHold != nil && previousState == destination || human && stop == nil && previousState == destination && bytes.Equal(previousContract, currentContract)
+		unchanged := retryWorkerBlock && previousState == destination || human && stop == nil && previousState == destination && bytes.Equal(previousContract, currentContract)
 		if unchanged {
 			issue.Revision = tracker.Revision(row.Revision)
 			issue.UpdatedAt = previousUpdatedAt
-			if machineHold != nil || !strings.EqualFold(destination, "Blocked") {
+			if retryWorkerBlock || !strings.EqualFold(destination, "Blocked") {
 				issue.LastActivityAt = previousActivityAt
 			}
 		}
@@ -534,7 +532,7 @@ func (s *Service) prepareOrTransitionNativeIssue(ctx context.Context, scope hubs
 			if locked.Archived || locked.Revision != row.Revision || locked.ID != row.ID || locked.NativeID != issue.WorkItemID {
 				return corestore.ErrRevisionConflict
 			}
-			if (recordedRecovery || machineHold != nil) && locked.EventSequence != row.EventSequence {
+			if (recordedRecovery || retryWorkerBlock) && locked.EventSequence != row.EventSequence {
 				return corestore.ErrRevisionConflict
 			}
 			if answerComment != nil && locked.EventSequence != row.EventSequence {
@@ -633,15 +631,6 @@ func (s *Service) prepareOrTransitionNativeIssue(ctx context.Context, scope hubs
 				if !allowed {
 					return tracker.ErrMachineNotFound
 				}
-				if machineHold != nil {
-					latest, err := w.LatestAttempt(ctx, locked.ID)
-					if err != nil {
-						return err
-					}
-					if latest.ID != machineHold.ID || latest.Sequence != machineHold.Sequence || latest.PayloadObjectKey != machineHold.PayloadObjectKey {
-						return corestore.ErrRevisionConflict
-					}
-				}
 				if recordedHold != nil && !recordedHold.current(locked) {
 					return corestore.ErrRevisionConflict
 				}
@@ -653,7 +642,7 @@ func (s *Service) prepareOrTransitionNativeIssue(ctx context.Context, scope hubs
 				}
 			}
 			if unchanged {
-				if machineHold == nil && strings.EqualFold(destination, "Blocked") {
+				if retryWorkerBlock && !strings.EqualFold(destination, "Blocked") || !retryWorkerBlock && strings.EqualFold(destination, "Blocked") {
 					if _, err := w.AppendEvent(ctx, event); err != nil {
 						return err
 					}
@@ -777,13 +766,16 @@ func (s *Service) prepareOrTransitionNativeIssue(ctx context.Context, scope hubs
 	}
 }
 
-func typedWorkerHumanAction(detail string) bool {
+func workerHumanAction(detail string) string {
 	content, found := workpad.LastStatusBlock(detail)
 	if !found {
-		return false
+		return ""
 	}
 	signal, err := workpad.ParseStatusBlock(content, "")
-	return err == nil && signal.Invalid == nil && signal.Status == workpad.StatusBlocked && strings.TrimSpace(signal.HumanAction) != ""
+	if err != nil || signal.Invalid != nil || signal.Status != workpad.StatusBlocked {
+		return ""
+	}
+	return strings.TrimSpace(signal.HumanAction)
 }
 
 const maxRecordedWorkerHumanActionBytes = 1 << 10
@@ -901,7 +893,6 @@ func (s *Service) validateTenantTransitionIssueContract(ctx context.Context, sco
 	}
 	descriptor := policy.Descriptor{}
 	found := err == nil
-	exempt := issue.LinkedSource != nil && issue.LinkedSource.Status != "complete" || strings.EqualFold(issue.State, "Triage") || issue.IssueContract != nil && issue.IssueContract.Exempt || strings.Contains(strings.ToLower(issue.Body), "detent:no-dispatch")
 	if found {
 		descriptor, err = eventstore.NewContent(s.RunDetailStore()).ProjectPolicy(ctx, revision)
 		if err != nil {
@@ -941,23 +932,6 @@ func (s *Service) validateTenantTransitionIssueContract(ctx context.Context, sco
 		if err := applyHumanWorkflowContract(issue, previousState, request, descriptor, workflow, s.config.Clock().UTC()); err != nil {
 			return revision, found, err
 		}
-	}
-	if exempt {
-		return revision, found, nil
-	}
-	target := workflow.Config.BacklogAdmission.TargetState
-	if target == "" {
-		target = "Todo"
-	}
-	if !strings.EqualFold(issue.State, target) {
-		return revision, found, nil
-	}
-	contract, err := config.ResolvePolicyIssueContract(descriptor)
-	if err != nil {
-		return revision, found, err
-	}
-	if evaluation := contract.Evaluate(hubrecords.NativeContractIssue(*issue)); len(evaluation.Missing) > 0 {
-		return revision, found, hubapi.NativeWorkflowInvalid(strings.Join(evaluation.Missing, ", ") + ". File into Backlog/Triage to draft it first.")
 	}
 	return revision, found, nil
 }

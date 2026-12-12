@@ -278,7 +278,7 @@ func (o *Orchestrator) handleRunResult(ctx context.Context, state *State, event 
 	}
 	if issueConfigurationFailure(event.Err, "", "") {
 		o.completeDurableWorkAttempt(ctx, state, running, event.CompletedAt, store.WorkAttemptTerminalFailure, "issue_configuration", event.Err.Error(), "failed", "retry issue configuration evaluation")
-		if !o.blockHumanOwnedWorkerFailure(ctx, state, event, running, "issue_configuration", event.Err.Error(), "correct the issue detent-agent override, then request recovery", "worker_issue_configuration_blocked") {
+		if !o.blockHumanOwnedWorkerFailure(ctx, state, event, running, "issue_configuration", event.Err.Error(), "worker_issue_configuration_blocked") {
 			o.deferTrackerUnavailableCompletion(ctx, state, event, running, event.Err)
 		}
 		return
@@ -459,7 +459,6 @@ func (o *Orchestrator) handleRunResult(ctx context.Context, state *State, event 
 				running,
 				budgetProjectionCeilingFailureCause,
 				fmt.Sprintf("session cost %.6f USD exceeded the admitted projection %.6f USD using estimate source %q", projectionErr.ObservedCostUSD, projectionErr.ProjectedCostUSD, projectionErr.EstimateSource),
-				"inspect the preserved worktree and either narrow the task or adjust the budget policy before moving the issue to Rework",
 				"worker_budget_projection_ceiling_tripped",
 				"estimate_source", projectionErr.EstimateSource,
 			) {
@@ -643,8 +642,7 @@ func (o *Orchestrator) handleRunResult(ctx context.Context, state *State, event 
 		if err := o.releaseClaimWithRetry(ctx, state, running.Issue, event.IssueID, "orchestrator_release"); err != nil && o.logger != nil {
 			o.logger.Warn("per-issue budget hold claim release failed", "issue_id", event.IssueID, "error", err)
 		}
-		delete(state.Retry, event.IssueID)
-		delete(state.PriorAttempts, event.IssueID)
+		o.scheduleRetry(state, running.Issue, nextAttempt(running.Attempt), event.CompletedAt, event.Result.BudgetRefusal.Message, false, running.WorkerHost)
 		return
 	}
 	if terminalState == store.WorkAttemptTerminalNoProgress {

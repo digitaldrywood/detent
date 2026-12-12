@@ -1510,7 +1510,6 @@ func Default() Config {
 			DispatchPriorityByLabel:    []string{},
 			PrioritizeUnblockers:       true,
 			AutoPromote: AutoPromote{
-				QuietSeconds:           600,
 				OptoutLabel:            "",
 				AllowedIssueLabels:     []string{},
 				GateWaitState:          AutoPromoteGateWaitStateSource,

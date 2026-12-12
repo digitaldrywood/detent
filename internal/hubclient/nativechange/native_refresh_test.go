@@ -143,7 +143,7 @@ func TestNativeRefreshOversizedAttemptDetails(t *testing.T) {
 					}
 					result = tracker.Page[tracker.CollaborationEvent]{Items: []tracker.CollaborationEvent{
 						{OrganizationID: native.OrganizationID, ProjectID: native.ProjectID, AggregateID: native.WorkItemID, Type: "run.finished", Actor: tracker.Actor{Kind: "runner"}, Data: tracker.CollaborationData{Revision: 2, Run: &tracker.NativeRunData{AttemptID: "attempt_3", FencingToken: 4}}},
-						{OrganizationID: native.OrganizationID, ProjectID: native.ProjectID, AggregateID: native.WorkItemID, AggregateSequence: 2, Type: "workflow.transitioned", RecordedAt: now, Actor: tracker.Actor{Kind: "runner"}, Data: tracker.CollaborationData{Revision: 3, FromState: "In Progress", ToState: "Blocked", Reason: "worker_progress"}},
+						{OrganizationID: native.OrganizationID, ProjectID: native.ProjectID, AggregateID: native.WorkItemID, AggregateSequence: 2, Type: "workflow.transitioned", RecordedAt: now, Actor: tracker.Actor{Kind: "runner"}, Data: tracker.CollaborationData{Revision: 3, FromState: "In Progress", ToState: "Blocked", Reason: "worker_progress", ReasonDetail: workpad.BlockedDetail("", "Operator approval required")}},
 					}}
 				case strings.HasSuffix(r.URL.Path, "/work-items"):
 					if r.URL.Query().Get("limit") != "200" || r.URL.Query().Get("state") != "Blocked" {

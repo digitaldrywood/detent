@@ -414,8 +414,8 @@ func TestDirtyCheckpointReworkMakesProgress(t *testing.T) {
 	}{
 		{name: "retained dirty checkpoint"},
 		{name: "retained partially staged checkpoint", staged: true},
-		{name: "unavailable checkpoint retries before provider", missing: true},
-		{name: "legacy dirty source requires retained checkpoint", legacy: true},
+		{name: "unavailable checkpoint restarts on the repository base", missing: true},
+		{name: "legacy dirty source stays intact on independent retry", legacy: true},
 		{name: "rework preparation outage belongs to instance", prepareFailure: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -451,10 +451,19 @@ func TestDirtyCheckpointReworkMakesProgress(t *testing.T) {
 			}}}
 			agent := &resolvingReworkAgent{staged: true, t: t}
 			agent.beforeStage = func() {
-				if test.missing || test.legacy || test.prepareFailure {
-					t.Fatal("provider started without the recorded checkpoint")
+				if test.prepareFailure {
+					t.Fatal("provider started during a preparation outage")
 				}
 				path := agent.request.Workspace
+				if test.missing || test.legacy {
+					if path == info.Path || strings.TrimSpace(runRunnerGit(t, path, "rev-parse", "HEAD")) != base {
+						t.Fatal("retry did not start in an independent checkout at the repository base")
+					}
+					if got := strings.TrimSpace(runRunnerGit(t, path, "status", "--porcelain")); got != "" {
+						t.Fatalf("replacement checkout inherited old work: %s", got)
+					}
+					return
+				}
 				if got, err := os.ReadFile(filepath.Join(path, "checkpoint.md")); err != nil || string(got) != "recorded work\n" {
 					t.Fatalf("checkpoint source lost: %q (%v)", string(got), err)
 				}
@@ -469,19 +478,23 @@ func TestDirtyCheckpointReworkMakesProgress(t *testing.T) {
 					runRunnerGit(t, info.Path, "remote", "set-url", "origin", filepath.Join(t.TempDir(), "missing.git"))
 				}
 			}
-			r, err := NewRunner(Dependencies{ProcessSource: emptyProcessSource, Workflow: config.Workflow{Config: config.Config{Tracker: config.Tracker{Kind: config.TrackerHubNative}}, Prompt: "Apply the requested rework"}, Workspace: runWorkspace, AgentBackend: agent})
+			request := RunRequest{Mode: RunModeImplement, Issue: issue, Execution: execution}
+			deps := Dependencies{ProcessSource: emptyProcessSource, Workflow: config.Workflow{Config: config.Config{Tracker: config.Tracker{Kind: config.TrackerHubNative}}, Prompt: "Apply the requested rework"}, Workspace: runWorkspace, AgentBackend: agent}
+			if test.legacy || test.missing {
+				request.AttemptWorkspace = workspace.AttemptWorkspace{Organization: "org_example", Project: "prj_example", Attempt: "attempt_22222222222222222222222222222222"}
+				deps.Store = newNativeSessionOwner(deps.Workflow.Config.Policy).client(request.AttemptWorkspace.Attempt)
+			}
+			r, err := NewRunner(deps)
 			if err != nil {
 				t.Fatal(err)
 			}
-			result, err := r.Run(t.Context(), RunRequest{Mode: RunModeImplement, Issue: issue, Execution: execution})
-			if test.legacy {
-				failure := nativeTerminalFailure(err, time.Now(), false)
-				if !errors.Is(err, ErrNativeRecoveryRequired) || failure == nil || failure.Attribution != "instance" || agent.calls != 0 || execution.finish != "interrupted" {
-					t.Fatalf("legacy dirty source reached provider: err=%v failure=%+v calls=%d", err, failure, agent.calls)
+			result, err := r.Run(t.Context(), request)
+			if test.legacy || test.missing {
+				if got := gitfixture.ReadFile(t, filepath.Join(info.Path, "checkpoint.md")); got != "recorded work\n" {
+					t.Fatalf("prior dirty checkout changed: %q", got)
 				}
-				return
 			}
-			if test.missing || test.prepareFailure {
+			if test.prepareFailure {
 				decision, ok := FailureDecision(err)
 				if !errors.Is(err, ErrWorkspacePreparation) || !ok || decision.Outcome != "instance" || agent.calls != 0 || execution.finish == "succeeded" {
 					t.Fatalf("refresh failure lost instance retry: err=%v decision=%+v calls=%d outcome=%s", err, decision, agent.calls, execution.finish)

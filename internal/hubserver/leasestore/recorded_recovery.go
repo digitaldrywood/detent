@@ -4,6 +4,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/policystore"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
@@ -16,18 +17,16 @@ type RecordedRecovery struct {
 	EventSequence               int64
 	ProjectID                   tracker.ProjectID
 	WorkItemID                  tracker.NativeWorkItemID
+	IssueID                     int64
 	Attempt                     Attempt
-	ReportEventID               string
-	ReportSequence              int64
-	ReportRevision              int64
 	WorkflowEventID             string
 	WorkflowSequence            int64
 	WorkflowObjectKey           string
-	DependencyNumbers           []int64
-	MergedDependencyNumbers     []int64
 	Policy                      policystore.Revision
-	AttemptPolicyID             string
+	FromState                   string
 	State                       string
+	ChangeSnapshot              *eventstore.Change
+	ChangeVersionID             string
 	Now                         time.Time
 }
 

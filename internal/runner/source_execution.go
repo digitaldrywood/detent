@@ -21,7 +21,7 @@ func (r *Runner) sourceFinalizationContext(ctx context.Context, req RunRequest, 
 
 func completedSourceDisposition(message string) bool {
 	disposition := NativeDispositionFromMessage(message)
-	return disposition != nil && disposition.Status == "complete" && !disposition.Blockers && !disposition.HumanAction && disposition.ReasonCode == ""
+	return disposition != nil && disposition.Status == "complete" && !disposition.Blockers && !disposition.HumanAction
 }
 
 func nativeSourceRework(change *NativeChange, message string) string {
@@ -192,6 +192,17 @@ func (r *Runner) resumeReviewWorkspace(ctx context.Context, req RunRequest, back
 		return nil, nil, fmt.Errorf("%w: hold review workspace: %w", ErrNativeRecoveryRequired, err)
 	}
 	info, err := worktree.Existing(target)
+	if errors.Is(err, workspace.ErrMissingWorkspace) && continuation.Source.VersionID != "" && req.Execution != nil {
+		err = recoverRunChangeSource(ctx, req, backend, &target, false, true)
+		if err == nil {
+			if target.Source == nil || target.Source.Version.ChangeID != continuation.Source.ChangeID ||
+				target.Source.Version.ID != continuation.Source.VersionID || target.Source.Version.HeadSHA != continuation.Source.HeadSHA {
+				err = errors.New("recovered review source differs from the selected version")
+			} else {
+				info, err = backend.Create(ctx, target)
+			}
+		}
+	}
 	if err == nil {
 		var head string
 		head, err = worktree.Head(ctx, info, target)
@@ -201,6 +212,9 @@ func (r *Runner) resumeReviewWorkspace(ctx context.Context, req RunRequest, back
 	}
 	if err == nil {
 		err = worktree.VerifyReviewTree(ctx, info, target)
+	}
+	if err == nil && req.Execution != nil {
+		err = req.Execution.Validate(ctx)
 	}
 	if err != nil {
 		release()
