@@ -6,7 +6,6 @@ import (
 	"strings"
 
 	"github.com/digitaldrywood/detent/internal/config"
-	"github.com/digitaldrywood/detent/internal/selector"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
@@ -60,7 +59,6 @@ func ModelSelectionCatalog() []Definition {
 			} else {
 				selection["type"] = []string{"object", "null"}
 			}
-			schema["$defs"] = map[string]any{"model_selection_selector": modelSelectionStructSchema(reflect.TypeFor[selector.Selector]())}
 		}
 		raw, err := json.Marshal(schema)
 		if err != nil {
@@ -74,9 +72,6 @@ func ModelSelectionCatalog() []Definition {
 func modelSelectionSchema(t reflect.Type) map[string]any {
 	if t.Kind() == reflect.Pointer {
 		t = t.Elem()
-	}
-	if t == reflect.TypeFor[selector.Selector]() {
-		return map[string]any{"$ref": "#/$defs/model_selection_selector"}
 	}
 	switch t.Kind() {
 	case reflect.Struct:

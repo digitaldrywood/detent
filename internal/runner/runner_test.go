@@ -1956,7 +1956,6 @@ func TestRunnerAuditReturnsCatalogSelectionError(t *testing.T) {
 
 	catalogErr := errors.New("initialize codex app-server: unexpected EOF")
 	auditBackend := &fakeCodexClient{catalogErr: catalogErr}
-	unavailable := "fail"
 	runner, err := NewRunner(Dependencies{ProcessSource: emptyProcessSource,
 		ProjectID:         "detent",
 		SecurityAuditRoot: t.TempDir(),
@@ -1965,7 +1964,7 @@ func TestRunnerAuditReturnsCatalogSelectionError(t *testing.T) {
 			Agents: config.Agents{
 				Backends:       []config.AgentBackend{{ID: "codex", Kind: config.AgentBackendCodex, Protocol: "app-server", Command: "codex app-server"}},
 				Routes:         []config.AgentRoute{{Name: "default", Backend: "codex", Default: true}},
-				ModelSelection: config.ModelSelection{Preset: new("sol_first"), Unavailable: &unavailable},
+				ModelSelection: defaultRunnerStageSelection(),
 			},
 		}},
 		Workspace:     &fakeWorkspaceBackend{},

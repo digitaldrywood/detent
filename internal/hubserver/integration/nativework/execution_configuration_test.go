@@ -79,7 +79,7 @@ func TestExecutionConfigurationCompatibility(t *testing.T) {
 			if !reflect.DeepEqual(resolved.Config.Gate, legacy.Config.Gate) || !reflect.DeepEqual(resolved.Config.Agent, legacy.Config.Agent) || !reflect.DeepEqual(resolved.Config.Worker, legacy.Config.Worker) || resolved.Prompt != legacy.Prompt {
 				t.Fatal("previous runner and resolved runner diverged")
 			}
-			if resolved.Config.EffectiveModelSelection().Model("normal") != "gpt-6.1-sol" || *resolved.Config.EffectiveModelSelection().Stages["plan"].Effort != "low" {
+			if resolved.Config.EffectiveModelSelection().Stages["code"].Model == nil || *resolved.Config.EffectiveModelSelection().Stages["code"].Model != "gpt-6.1-sol" || *resolved.Config.EffectiveModelSelection().Stages["plan"].Effort != "low" {
 				t.Fatal("Hub omitted effective model and effort")
 			}
 			running = resolved
