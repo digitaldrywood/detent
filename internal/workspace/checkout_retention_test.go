@@ -498,7 +498,7 @@ func TestRunnerCheckoutRetentionReclaimsInterruptedRetirementAfterRestart(t *tes
 		}
 	})
 
-	t.Run("preserves staging payload with unpublished commit leaving only .git", func(t *testing.T) {
+	t.Run("preserves staging payload with unpublished commit or index-only edits leaving only .git", func(t *testing.T) {
 		t.Parallel()
 		subBase, err := filepath.EvalSymlinks(t.TempDir())
 		if err != nil {
@@ -520,6 +520,17 @@ func TestRunnerCheckoutRetentionReclaimsInterruptedRetirementAfterRestart(t *tes
 			t.Fatal(err)
 		}
 
+		assertOnlyGitDir := func(t *testing.T, dir string) {
+			t.Helper()
+			entries, err := os.ReadDir(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(entries) != 1 || entries[0].Name() != ".git" {
+				t.Fatalf("expected only .git in %s, got %d entries", dir, len(entries))
+			}
+		}
+
 		unpublishedStaging := filepath.Join(subWorkspaceRoot, CheckoutStagingPrefix+"unpublished-empty-worktree")
 		unpublishedCheckout := filepath.Join(unpublishedStaging, "checkout")
 		if err := os.MkdirAll(unpublishedCheckout, 0o700); err != nil {
@@ -532,14 +543,7 @@ func TestRunnerCheckoutRetentionReclaimsInterruptedRetirementAfterRestart(t *tes
 		runGit(unpublishedCheckout, "remote", "set-url", "origin", cloneURL)
 		runGit(unpublishedCheckout, "rm", "-q", "README.md")
 		runGit(unpublishedCheckout, "-c", "user.name=Detent Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "delete last tracked file")
-
-		entries, err := os.ReadDir(unpublishedCheckout)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if len(entries) != 1 || entries[0].Name() != ".git" {
-			t.Fatalf("expected only .git in staging checkout after deleting last tracked file, got %d entries", len(entries))
-		}
+		assertOnlyGitDir(t, unpublishedCheckout)
 		revCmd := exec.CommandContext(t.Context(), "git", "rev-parse", "HEAD")
 		revCmd.Dir = unpublishedCheckout
 		revOut, err := revCmd.CombinedOutput()
@@ -547,6 +551,56 @@ func TestRunnerCheckoutRetentionReclaimsInterruptedRetirementAfterRestart(t *tes
 			t.Fatalf("git rev-parse HEAD: %v\n%s", err, revOut)
 		}
 		unpublishedSHA := strings.TrimSpace(string(revOut))
+
+		unbornIndexStaging := filepath.Join(subWorkspaceRoot, CheckoutStagingPrefix+"unborn-index-only")
+		unbornIndexCheckout := filepath.Join(unbornIndexStaging, "checkout")
+		if err := os.MkdirAll(unbornIndexCheckout, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := WriteCheckoutStagingIdentity(unbornIndexStaging, filepath.Join(subWorkspaceRoot, "prj_unborn_index"), "prj_unborn_index", repo); err != nil {
+			t.Fatalf("WriteCheckoutStagingIdentity(unbornIndex) error = %v", err)
+		}
+		runGit(unbornIndexCheckout, "init", "-q")
+		if err := os.WriteFile(filepath.Join(unbornIndexCheckout, "staged.txt"), []byte("unborn-index-secret\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		runGit(unbornIndexCheckout, "add", "staged.txt")
+		if err := os.Remove(filepath.Join(unbornIndexCheckout, "staged.txt")); err != nil {
+			t.Fatal(err)
+		}
+		assertOnlyGitDir(t, unbornIndexCheckout)
+
+		stagedEditStaging := filepath.Join(subWorkspaceRoot, CheckoutStagingPrefix+"staged-edit-index-only")
+		stagedEditCheckout := filepath.Join(stagedEditStaging, "checkout")
+		if err := os.MkdirAll(stagedEditCheckout, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := WriteCheckoutStagingIdentity(stagedEditStaging, filepath.Join(subWorkspaceRoot, "prj_staged_edit"), "prj_staged_edit", repo); err != nil {
+			t.Fatalf("WriteCheckoutStagingIdentity(stagedEdit) error = %v", err)
+		}
+		runGit(subBase, "clone", "-q", subOrigin, stagedEditCheckout)
+		runGit(stagedEditCheckout, "remote", "set-url", "origin", cloneURL)
+		if err := os.WriteFile(filepath.Join(stagedEditCheckout, "README.md"), []byte("staged-index-only-edit\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		runGit(stagedEditCheckout, "add", "README.md")
+		if err := os.Remove(filepath.Join(stagedEditCheckout, "README.md")); err != nil {
+			t.Fatal(err)
+		}
+		assertOnlyGitDir(t, stagedEditCheckout)
+
+		stagedDeleteStaging := filepath.Join(subWorkspaceRoot, CheckoutStagingPrefix+"staged-delete-index-only")
+		stagedDeleteCheckout := filepath.Join(stagedDeleteStaging, "checkout")
+		if err := os.MkdirAll(stagedDeleteCheckout, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := WriteCheckoutStagingIdentity(stagedDeleteStaging, filepath.Join(subWorkspaceRoot, "prj_staged_delete"), "prj_staged_delete", repo); err != nil {
+			t.Fatalf("WriteCheckoutStagingIdentity(stagedDelete) error = %v", err)
+		}
+		runGit(subBase, "clone", "-q", subOrigin, stagedDeleteCheckout)
+		runGit(stagedDeleteCheckout, "remote", "set-url", "origin", cloneURL)
+		runGit(stagedDeleteCheckout, "rm", "-q", "README.md")
+		assertOnlyGitDir(t, stagedDeleteCheckout)
 
 		emptyInitStaging := filepath.Join(subWorkspaceRoot, CheckoutStagingPrefix+"interrupted-init")
 		emptyInitCheckout := filepath.Join(emptyInitStaging, "checkout")
@@ -558,6 +612,18 @@ func TestRunnerCheckoutRetentionReclaimsInterruptedRetirementAfterRestart(t *tes
 		}
 		runGit(emptyInitCheckout, "init", "-q")
 
+		fetchedOnlyStaging := filepath.Join(subWorkspaceRoot, CheckoutStagingPrefix+"interrupted-fetch")
+		fetchedOnlyCheckout := filepath.Join(fetchedOnlyStaging, "checkout")
+		if err := os.MkdirAll(fetchedOnlyCheckout, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := WriteCheckoutStagingIdentity(fetchedOnlyStaging, filepath.Join(subWorkspaceRoot, "prj_fetched_only"), "prj_fetched_only", repo); err != nil {
+			t.Fatalf("WriteCheckoutStagingIdentity(fetchedOnly) error = %v", err)
+		}
+		runGit(subBase, "clone", "--no-checkout", "-q", subOrigin, fetchedOnlyCheckout)
+		runGit(fetchedOnlyCheckout, "remote", "set-url", "origin", cloneURL)
+		assertOnlyGitDir(t, fetchedOnlyCheckout)
+
 		report, err := SweepProjectCheckouts(WithProcessSource(t.Context(), noProcs), RetentionRequest{
 			Now: time.Now().UTC(),
 			ProjectCheckouts: &ProjectCheckoutRetention{
@@ -567,12 +633,16 @@ func TestRunnerCheckoutRetentionReclaimsInterruptedRetirementAfterRestart(t *tes
 		if err != nil {
 			t.Fatalf("SweepProjectCheckouts() error = %v", err)
 		}
-		if report.Staging.Count != 1 || report.Clones.Count != 0 {
-			t.Fatalf("unexpected removals: staging=%+v clones=%+v, want staging=1 clones=0", report.Staging, report.Clones)
+		if report.Staging.Count != 2 || report.Clones.Count != 0 {
+			t.Fatalf("unexpected removals: staging=%+v clones=%+v, want staging=2 clones=0", report.Staging, report.Clones)
 		}
 		if _, err := os.Lstat(emptyInitStaging); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("interrupted empty git init staging should be reclaimed: %v", err)
 		}
+		if _, err := os.Lstat(fetchedOnlyStaging); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("interrupted no-checkout clone staging should be reclaimed: %v", err)
+		}
+
 		showCmd := exec.CommandContext(t.Context(), "git", "show", "-s", "--format=%s", unpublishedSHA)
 		showCmd.Dir = unpublishedCheckout
 		showOut, err := showCmd.CombinedOutput()
@@ -581,6 +651,36 @@ func TestRunnerCheckoutRetentionReclaimsInterruptedRetirementAfterRestart(t *tes
 		}
 		if got := strings.TrimSpace(string(showOut)); got != "delete last tracked file" {
 			t.Fatalf("unpublished commit subject = %q, want %q", got, "delete last tracked file")
+		}
+
+		unbornShow := exec.CommandContext(t.Context(), "git", "show", ":staged.txt")
+		unbornShow.Dir = unbornIndexCheckout
+		unbornOut, err := unbornShow.CombinedOutput()
+		if err != nil {
+			t.Fatalf("unborn staged blob is not readable after sweep: %v\n%s", err, unbornOut)
+		}
+		if string(unbornOut) != "unborn-index-secret\n" {
+			t.Fatalf("unborn staged blob = %q, want %q", string(unbornOut), "unborn-index-secret\n")
+		}
+
+		editShow := exec.CommandContext(t.Context(), "git", "show", ":README.md")
+		editShow.Dir = stagedEditCheckout
+		editOut, err := editShow.CombinedOutput()
+		if err != nil {
+			t.Fatalf("staged index edit is not readable after sweep: %v\n%s", err, editOut)
+		}
+		if string(editOut) != "staged-index-only-edit\n" {
+			t.Fatalf("staged index edit = %q, want %q", string(editOut), "staged-index-only-edit\n")
+		}
+
+		deleteDiff := exec.CommandContext(t.Context(), "git", "diff", "--cached", "--name-status", "HEAD")
+		deleteDiff.Dir = stagedDeleteCheckout
+		deleteOut, err := deleteDiff.CombinedOutput()
+		if err != nil {
+			t.Fatalf("staged deletion check failed after sweep: %v\n%s", err, deleteOut)
+		}
+		if got := strings.TrimSpace(string(deleteOut)); got != "D\tREADME.md" {
+			t.Fatalf("staged deletion diff = %q, want %q", got, "D\tREADME.md")
 		}
 	})
 }

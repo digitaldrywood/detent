@@ -1034,7 +1034,8 @@ func checkModulesDirSafeToRetire(ctx context.Context, ceiling, modulesDir string
 			canon := canonicalCheckoutRetentionPath(candidate)
 			if _, seen := checkedGitDirs[canon]; !seen {
 				checkedGitDirs[canon] = struct{}{}
-				if !gitDirRefsSafeToRetire(ctx, ceiling, candidate) {
+				if !gitDirIndexSafeToRetire(ctx, ceiling, candidate, candidate) ||
+					!gitDirRefsSafeToRetire(ctx, ceiling, candidate) {
 					return false
 				}
 			}
@@ -1233,6 +1234,9 @@ func stagingPayloadSafeToRemove(
 	if !checkModulesDirSafeToRetire(ctx, canonicalRoot, filepath.Join(gitDir, "modules"), make(map[string]struct{})) {
 		return false
 	}
+	if !gitDirIndexSafeToRetire(ctx, canonicalRoot, checkoutSubdir, gitDir) {
+		return false
+	}
 	if isCheckoutGitDir(gitDir) && !gitDirHasNoCommits(ctx, canonicalRoot, gitDir) {
 		if !checkoutRepositoryMatches(ctx, canonicalRoot, checkoutSubdir, expectedRepo) ||
 			!gitDirRefsSafeToRetire(ctx, canonicalRoot, gitDir) {
@@ -1241,6 +1245,25 @@ func stagingPayloadSafeToRemove(
 	}
 	pids, err := scanOwnedWorkspaceProcessIDs(ctx, checkoutSubdir, scanWorkspacePaths)
 	return err == nil && len(pids) == 0
+}
+
+func gitDirIndexSafeToRetire(ctx context.Context, ceiling, worktreeDir, gitDir string) bool {
+	info, err := os.Lstat(filepath.Join(gitDir, "index"))
+	if errors.Is(err, fs.ErrNotExist) {
+		return true
+	}
+	if err != nil || !info.Mode().IsRegular() {
+		return false
+	}
+	if !isCheckoutGitDir(gitDir) {
+		return false
+	}
+	if _, err := runCheckoutRetentionGit(ctx, ceiling, gitDir, "--git-dir="+gitDir, "rev-parse", "--verify", "--quiet", "HEAD"); err != nil {
+		staged, lsErr := runCheckoutRetentionGit(ctx, ceiling, worktreeDir, "--git-dir="+gitDir, "--work-tree="+worktreeDir, "ls-files", "--stage", "-z")
+		return lsErr == nil && staged == ""
+	}
+	_, err = runCheckoutRetentionGit(ctx, ceiling, gitDir, "--git-dir="+gitDir, "diff-index", "--cached", "--quiet", "HEAD", "--")
+	return err == nil
 }
 
 func gitDirHasNoCommits(ctx context.Context, ceiling, gitDir string) bool {
