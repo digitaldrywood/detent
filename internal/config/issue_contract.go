@@ -120,33 +120,83 @@ func (c IssueContract) ScheduledImportBody() string {
 	return c.ScheduledRepairBody()
 }
 
+type ScheduledImportTrustedSource struct {
+	Author string `json:"author"`
+	Label  string `json:"label"`
+}
+
 var scheduledImportWorkflow = regexp.MustCompile("^New verified GitHub Actions CI repair reports from `(\\.github/workflows/[A-Za-z0-9_-][A-Za-z0-9_.-]*\\.ya?ml)` on `(release/v\\*|[A-Za-z0-9_][A-Za-z0-9_./-]*)` enter Todo with (Urgent|High) priority\\.$")
+var scheduledImportTrustedSource = regexp.MustCompile("^Reports from authenticated GitHub author `([A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\\[bot\\])?)` with label `([A-Za-z0-9][A-Za-z0-9_.:/-]*)` may bypass Actions CI verification\\.$")
 
 func (c IssueContract) ScheduledRepairWorkflow() (string, string, int, bool) {
 	if c.ScheduledRepairBody() == "" {
 		return "", "", 0, false
 	}
-	return c.scheduledWorkflow(true)
+	workflow, branch, priority, _, authorized := c.scheduledWorkflow(true)
+	return workflow, branch, priority, authorized
 }
 
 func (c IssueContract) ScheduledImportWorkflow() (string, string, int, bool) {
-	return c.scheduledWorkflow(false)
+	workflow, branch, priority, _, authorized := c.scheduledWorkflow(false)
+	return workflow, branch, priority, authorized
 }
 
-func (c IssueContract) scheduledWorkflow(allowLegacy bool) (string, string, int, bool) {
+func (c IssueContract) ScheduledImportTrustedSource() (ScheduledImportTrustedSource, bool) {
+	if c.ScheduledRepairBody() == "" {
+		return ScheduledImportTrustedSource{}, false
+	}
+	_, _, _, trusted, authorized := c.scheduledWorkflow(false)
+	if !authorized || trusted.Author == "" || trusted.Label == "" {
+		return ScheduledImportTrustedSource{}, false
+	}
+	return trusted, true
+}
+
+func (c IssueContract) scheduledWorkflow(allowLegacy bool) (string, string, int, ScheduledImportTrustedSource, bool) {
 	_, template, err := resolveAdmissionSection(c.Context, "Scheduled CI repair contract", "scheduled repair", BacklogAdmissionEffortFileWorkflow)
 	if err != nil {
-		return "", "", 0, false
+		return "", "", 0, ScheduledImportTrustedSource{}, false
 	}
 	preamble, _, _ := strings.Cut(template, "### ")
 	preamble = strings.TrimSpace(preamble)
-	if preamble == "New verified GitHub Actions CI repair reports enter Todo with Urgent priority." || allowLegacy && preamble == "" {
+	if preamble == "" {
+		if allowLegacy {
+			return ".github/workflows/ci.yml", "", 0, ScheduledImportTrustedSource{}, true
+		}
+		return "", "", 0, ScheduledImportTrustedSource{}, false
+	}
+	var lines []string
+	for line := range strings.SplitSeq(preamble, "\n") {
+		if trimmed := strings.TrimSpace(line); trimmed != "" {
+			lines = append(lines, trimmed)
+		}
+	}
+	if len(lines) == 0 || len(lines) > 2 {
+		return "", "", 0, ScheduledImportTrustedSource{}, false
+	}
+	workflow, branch, priority, ok := parseScheduledImportWorkflowLine(lines[0])
+	if !ok {
+		return "", "", 0, ScheduledImportTrustedSource{}, false
+	}
+	var trusted ScheduledImportTrustedSource
+	if len(lines) == 2 {
+		match := scheduledImportTrustedSource.FindStringSubmatch(lines[1])
+		if len(match) == 0 || len(match[1]) > 64 || len(match[2]) > 64 {
+			return "", "", 0, ScheduledImportTrustedSource{}, false
+		}
+		trusted = ScheduledImportTrustedSource{Author: match[1], Label: match[2]}
+	}
+	return workflow, branch, priority, trusted, true
+}
+
+func parseScheduledImportWorkflowLine(line string) (string, string, int, bool) {
+	if line == "New verified GitHub Actions CI repair reports enter Todo with Urgent priority." {
 		return ".github/workflows/ci.yml", "", 0, true
 	}
-	if preamble == "New verified GitHub Actions CI repair reports enter Todo with High priority." {
+	if line == "New verified GitHub Actions CI repair reports enter Todo with High priority." {
 		return ".github/workflows/ci.yml", "", 1, true
 	}
-	if match := scheduledImportWorkflow.FindStringSubmatch(preamble); len(match) > 0 {
+	if match := scheduledImportWorkflow.FindStringSubmatch(line); len(match) > 0 {
 		priority := 0
 		if match[3] == "High" {
 			priority = 1

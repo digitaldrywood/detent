@@ -82,6 +82,7 @@ type GitHubIssueSnapshot struct {
 	URL        string               `json:"url"`
 	Title      string               `json:"title"`
 	Body       string               `json:"body"`
+	Labels     []string             `json:"labels,omitempty"`
 	Provenance Provenance           `json:"provenance"`
 	Comments   []GitHubIssueComment `json:"comments"`
 }

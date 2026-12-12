@@ -34,13 +34,14 @@ type nativeWorkIssueContract struct {
 }
 
 type nativeWorkScheduledRepair struct {
-	PolicyID       string   `json:"policy_id"`
-	Repository     string   `json:"repository"`
-	Workflow       string   `json:"workflow"`
-	Branches       []string `json:"branches"`
-	Body           string   `json:"body"`
-	EvidenceSchema int      `json:"evidence_schema"`
-	Priority       int      `json:"priority"`
+	PolicyID       string                               `json:"policy_id"`
+	Repository     string                               `json:"repository"`
+	Workflow       string                               `json:"workflow"`
+	Branches       []string                             `json:"branches"`
+	Body           string                               `json:"body"`
+	EvidenceSchema int                                  `json:"evidence_schema"`
+	Priority       int                                  `json:"priority"`
+	TrustedSource  *config.ScheduledImportTrustedSource `json:"trusted_source,omitempty"`
 }
 
 // The scope is reconstructed by operatorCurrentAuthority on every invocation.
@@ -143,7 +144,11 @@ func (r operatorWorkReads) ReadWork(ctx context.Context, name string, request op
 				if branch == "" {
 					branches = []string{"develop", "release/v*"}
 				}
-				issueContract.ScheduledRepair = &nativeWorkScheduledRepair{PolicyID: approval.Policy.ID, Repository: repository, Workflow: workflow, Branches: branches, Body: repairContract.ScheduledRepairBody(), EvidenceSchema: 1, Priority: priority}
+				var trustedSource *config.ScheduledImportTrustedSource
+				if rule, ok := repairContract.ScheduledImportTrustedSource(); ok {
+					trustedSource = &rule
+				}
+				issueContract.ScheduledRepair = &nativeWorkScheduledRepair{PolicyID: approval.Policy.ID, Repository: repository, Workflow: workflow, Branches: branches, Body: repairContract.ScheduledRepairBody(), EvidenceSchema: 1, Priority: priority, TrustedSource: trustedSource}
 			}
 		}
 		labels, err := s.readNativeLabels(ctx, scope)

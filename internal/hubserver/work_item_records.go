@@ -310,7 +310,7 @@ func (s *Service) planWorkItemRecord(ctx context.Context, scope hubscope.NativeS
 			plan.LinkedSource = &eventstore.LinkedSource{OrganizationID: scope.Organization, ProjectID: scope.Project, URL: canonical, TitleSupplied: request.Title != "", BodySupplied: request.Body != ""}
 		}
 		plan.Issue = tracker.NativeIssue{NativeReference: tracker.NativeReference{OrganizationID: scope.Organization, ProjectID: scope.Project, WorkItemID: tracker.NativeWorkItemID(hubapi.NewID("wi")), Number: plan.Issue.Number, Revision: 1, Profile: "native"}, Type: request.Type, ReportContext: request.ReportContext, Title: title, Body: request.Body, State: state, Priority: request.Priority, Labels: request.Labels, Assignees: request.Assignees, Actor: scope.Actor(), Provenance: request.Provenance, CreatedAt: now, UpdatedAt: now, LastActivityAt: now, Dependencies: []tracker.NativeWorkItemID{}, Blockers: []tracker.NativeDependency{}, Dependents: []tracker.NativeDependency{}, IgnoreDependencies: !plan.Project.Core.RequireDependencies, DependencyReady: true, IssueContract: &issuecontract.State{Exempt: workspaceLabelAllowed(ctx)}}
-		if err := s.githubImportService().ApplyScheduledRepair(ctx, scope, &plan.Issue); err != nil {
+		if _, err := s.githubImportService().ApplyScheduledRepair(ctx, scope, &plan.Issue); err != nil {
 			return plan, err
 		}
 		if nativeHumanFiled(plan.Issue) && scope.Credential.HostedRole != "reporter" {
@@ -1433,7 +1433,7 @@ func (s *Service) prepareLinkedScheduledDuplicate(ctx context.Context, scope hub
 		return plan, nil, false, nil
 	}
 	preview := tracker.NativeIssue{Body: verified.ImportBody, IssueContract: &issuecontract.State{}}
-	if err := s.githubImportService().ApplyScheduledRepair(ctx, scope, &preview); err != nil {
+	if _, err := s.githubImportService().ApplyScheduledRepair(ctx, scope, &preview); err != nil {
 		return plan, nil, false, err
 	}
 	if len(preview.IssueContract.ConfirmedSections) == 0 {
@@ -1459,6 +1459,13 @@ func (s *Service) prepareLinkedScheduledDuplicate(ctx context.Context, scope hub
 		return matched, search, true, nil
 	}
 	externalID := "scheduled:" + verified.Evidence.OccurrenceKey
+	if verified.TrustedSourceOverride() {
+		occurrenceKey := verified.Evidence.OccurrenceKey
+		if occurrenceKey == "" {
+			occurrenceKey = verified.SourceExternalID
+		}
+		externalID = "scheduled-override:" + occurrenceKey
+	}
 	err = s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
 		_, err := r.CommentBySource(ctx, scope.Project, matched.Current.NativeID, "github:"+externalID)
 		return err
@@ -1472,7 +1479,12 @@ func (s *Service) prepareLinkedScheduledDuplicate(ctx context.Context, scope hub
 	}
 	now := s.config.Clock().UTC().Truncate(time.Microsecond)
 	body := fmt.Sprintf("Verified CI report: %s\nRun: %s\nJob: %s\nTested commit: %s\n", verified.ImportURL, verified.Evidence.RunURL, verified.Evidence.JobURL, verified.Evidence.HeadSHA) + verified.Evidence.Stamp()
-	comment := tracker.CreateComment{Body: body, Provenance: &tracker.Provenance{Provider: "github", ExternalID: externalID, AuthorID: "github-actions[bot]", CreatedAt: now, UpdatedAt: now, ObservedAt: now}}
+	authorID := "github-actions[bot]"
+	if verified.TrustedSourceOverride() {
+		body = fmt.Sprintf("Trusted-source CI admission override report: %s\nAdmission basis: %s\nApproved policy: %s\nAuthenticated source author: %s\nConfigured source label: %s\n", verified.ImportURL, verified.AdmissionBasis, verified.PolicyID, verified.SourceAuthor, verified.SourceLabel)
+		authorID = verified.SourceAuthor
+	}
+	comment := tracker.CreateComment{Body: body, Provenance: &tracker.Provenance{Provider: "github", ExternalID: externalID, AuthorID: authorID, CreatedAt: now, UpdatedAt: now, ObservedAt: now}}
 	matched, err = s.planWorkItemRecord(ctx, scope, matched, comment)
 	return matched, search, true, err
 }

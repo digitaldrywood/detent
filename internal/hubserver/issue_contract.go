@@ -3,6 +3,7 @@ package hubserver
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 
 	"github.com/digitaldrywood/detent/internal/config"
@@ -108,13 +109,24 @@ func validateConfiguredWorkflowPolicy(project projectstore.Record, descriptor po
 	return validateNativeWorkflowPolicy(project, descriptor, found)
 }
 
+func hasLabelFold(labels []string, target string) bool {
+	return slices.ContainsFunc(labels, func(label string) bool {
+		return strings.EqualFold(strings.TrimSpace(label), target)
+	})
+}
+
 func (s *Service) ObserveImportedScheduledRepair(ctx context.Context, scope hubscope.NativeScope, snapshot tracker.GitHubIssueSnapshot) *hubscope.NativeScheduledRepair {
 	origin, machine := issueorigin.Parse(snapshot.Body)
 	if !machine || origin.Kind != "doctor" || origin.Instance != "github-actions" {
 		return nil
 	}
-	result := &hubscope.NativeScheduledRepair{ImportURL: snapshot.URL, ImportBody: snapshot.Body, ImportReason: "Scheduled CI import requires an approved repair delegation and verified GitHub Actions provenance"}
-	if snapshot.Provenance.Provider != "github" || snapshot.Provenance.AuthorID != "github-actions[bot]" || strings.Contains(strings.ToLower(snapshot.Body), "detent:no-dispatch") || s.config.ImportBackend == nil {
+	result := &hubscope.NativeScheduledRepair{
+		ImportURL:        snapshot.URL,
+		ImportBody:       snapshot.Body,
+		SourceExternalID: snapshot.Provenance.ExternalID,
+		ImportReason:     "Scheduled CI import requires an approved repair delegation and verified GitHub Actions provenance",
+	}
+	if snapshot.Provenance.Provider != "github" || strings.Contains(strings.ToLower(snapshot.Body), "detent:no-dispatch") || hasLabelFold(snapshot.Labels, "requires-human-review") {
 		return result
 	}
 	approval, err := s.ReadTenantProjectPolicy(ctx, scope.Organization, scope.Project)
@@ -124,6 +136,10 @@ func (s *Service) ObserveImportedScheduledRepair(ctx context.Context, scope hubs
 	}
 	contract, err := config.ResolvePolicyIssueContract(approval.Policy)
 	if err != nil || contract.ScheduledImportBody() == "" {
+		return result
+	}
+	workflow, branch, _, authorized := contract.ScheduledImportWorkflow()
+	if !authorized {
 		return result
 	}
 	result.ImportReason = "Scheduled CI import requires complete sections matching the approved bounded repair contract"
@@ -137,18 +153,42 @@ func (s *Service) ObserveImportedScheduledRepair(ctx context.Context, scope hubs
 	_, sourceRepository, _, err := tracker.ParseGitHubIssueURL(snapshot.URL)
 	repository, repoErr := s.scheduledRepository(ctx, scope)
 	result.ImportReason = "Scheduled CI import requires a verified failed job from the configured repository CI workflow"
-	if err != nil || repoErr != nil || len(evidence) != 1 || !strings.EqualFold(repository, sourceRepository) || !strings.EqualFold(repository, evidence[0].Repository) || !hubrecords.ScheduledRepairOriginMatches(origin.Source, evidence[0]) {
+	if err != nil || repoErr != nil || !strings.EqualFold(repository, sourceRepository) {
 		return result
 	}
-	workflow, branch, _, authorized := contract.ScheduledImportWorkflow()
-	if !authorized {
+	if trusted, ok := contract.ScheduledImportTrustedSource(); ok && snapshot.Provenance.AuthorID == trusted.Author && slices.Contains(snapshot.Labels, trusted.Label) {
+		for _, item := range evidence {
+			if !strings.EqualFold(repository, item.Repository) {
+				return result
+			}
+		}
+		if len(evidence) == 1 && hubrecords.ScheduledRepairOriginMatches(origin.Source, evidence[0]) {
+			result.Evidence = evidence[0]
+		}
+		result.PolicyID = approval.Policy.ID
+		result.AdmissionBasis = hubscope.ScheduledImportBasisTrustedSourceOverride
+		result.Repository = repository
+		result.SourceAuthor = trusted.Author
+		result.SourceLabel = trusted.Label
+		result.ImportReason = ""
+		return result
+	}
+	if snapshot.Provenance.AuthorID != "github-actions[bot]" || s.config.ImportBackend == nil {
+		return result
+	}
+	if len(evidence) != 1 || !strings.EqualFold(repository, evidence[0].Repository) || !hubrecords.ScheduledRepairOriginMatches(origin.Source, evidence[0]) {
 		return result
 	}
 	page, err := s.config.ImportBackend.FetchImportPage(ctx, GitHubImportRequest{Profile: "native", Repository: repository, Stage: "scheduled", Scheduled: &evidence[0], ScheduledWorkflow: workflow, ScheduledBranch: branch})
 	if err != nil || page.Scheduled == nil {
 		return result
 	}
-	result.PolicyID, result.Evidence, result.ImportReason = approval.Policy.ID, *page.Scheduled, ""
+	result.PolicyID = approval.Policy.ID
+	result.AdmissionBasis = hubscope.ScheduledImportBasisVerifiedCI
+	result.Repository = repository
+	result.SourceAuthor = snapshot.Provenance.AuthorID
+	result.Evidence = *page.Scheduled
+	result.ImportReason = ""
 	return result
 }
 

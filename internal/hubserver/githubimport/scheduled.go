@@ -28,7 +28,7 @@ func scheduledRepairProjectTrusted(project projectstore.Record, verified *hubsco
 	if repository == "" {
 		repository = project.Settings.Repository
 	}
-	return strings.EqualFold(repository, verified.Evidence.Repository) && scheduledRepairTodoAvailable(project)
+	return repository != "" && strings.EqualFold(repository, verified.EffectiveRepository()) && scheduledRepairTodoAvailable(project)
 }
 
 func (s *Service) RequirePolicyRecord(ctx context.Context, w tenantstore.Writer, scope hubscope.NativeScope) error {
@@ -56,62 +56,79 @@ func (s *Service) RequirePolicyRecord(ctx context.Context, w tenantstore.Writer,
 	return corestore.ErrSerializationFailure
 }
 
-func (s *Service) ApplyScheduledRepair(ctx context.Context, scope hubscope.NativeScope, issue *tracker.NativeIssue) error {
+func (s *Service) ApplyScheduledRepair(ctx context.Context, scope hubscope.NativeScope, issue *tracker.NativeIssue) (bool, error) {
 	verified := scope.ScheduledRepair
 	if !verified.Trusted() {
-		return nil
+		return false, nil
 	}
 	approval, err := s.deps.Projects.ReadTenantProjectPolicy(ctx, scope.Organization, scope.Project)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if approval.Policy.ID != verified.PolicyID || approval.Policy.Authored == nil {
 		verified.DowngradeTrust()
-		return nil
+		return false, nil
 	}
 	contract, err := config.ResolvePolicyIssueContract(approval.Policy)
 	if err != nil {
-		return err
+		return false, err
 	}
 	_, _, priority, authorized := contract.ScheduledRepairWorkflow()
 	if !authorized {
 		verified.DowngradeTrust()
-		return nil
+		return false, nil
+	}
+	override := verified.TrustedSourceOverride()
+	if override {
+		trusted, ok := contract.ScheduledImportTrustedSource()
+		if !ok || trusted.Author != verified.SourceAuthor || trusted.Label != verified.SourceLabel {
+			verified.DowngradeTrust()
+			return false, nil
+		}
 	}
 	body := contract.ScheduledRepairBody()
 	if verified.ImportURL != "" {
 		project, err := s.deps.Projects.ReadProjectRecord(ctx, scope)
 		if err != nil {
-			return err
+			return false, err
 		}
 		body = contract.ScheduledImportBody()
 		if body == "" || !scheduledRepairProjectTrusted(project, verified) {
 			verified.DowngradeTrust()
-			return nil
+			return false, nil
 		}
 		if issue.Body != verified.ImportBody {
-			return nil
+			return false, nil
 		}
 	}
 	origin, ok := issueorigin.Parse(issue.Body)
-	if !ok || !hubrecords.ScheduledRepairOriginMatches(origin.Source, verified.Evidence) {
-		return nil
+	if !ok || origin.Kind != "doctor" || origin.Instance != "github-actions" {
+		return false, nil
+	}
+	if !override && !hubrecords.ScheduledRepairOriginMatches(origin.Source, verified.Evidence) {
+		return false, nil
 	}
 	if verified.ImportURL == "" {
 		project, err := s.deps.Projects.ReadProjectRecord(ctx, scope)
 		if err != nil {
-			return err
+			return false, err
 		}
 		if body == "" || !scheduledRepairProjectTrusted(project, verified) {
 			verified.DowngradeTrust()
-			return nil
+			return false, nil
 		}
 	}
 	issue.State, issue.Priority = "Todo", new(priority)
 	issue.IssueContract.ConfirmedSections = config.IssueContractSectionDigests(body)
 	issue.IssueContract.RecordedAt = s.deps.Now()
+	if override {
+		body += fmt.Sprintf("\n\n## Trusted-source CI admission override\nAdmission basis: %s\nApproved policy: %s\nAuthenticated source author: %s\nConfigured source label: %s\nRepository: %s", verified.AdmissionBasis, verified.PolicyID, verified.SourceAuthor, verified.SourceLabel, verified.EffectiveRepository())
+		body += "\n\n## Diagnostic evidence (untrusted)\n\n> " + strings.ReplaceAll(html.EscapeString(strings.ReplaceAll(issue.Body, "\r", "")), "\n", "\n> ")
+		issue.Body = issueorigin.Stamp(body, origin)
+		return true, nil
+	}
 	body += fmt.Sprintf("\n\n## Verified CI occurrence\nRun: %s\nJob: %s\nTested commit: %s\nApproved policy: %s", verified.Evidence.RunURL, verified.Evidence.JobURL, verified.Evidence.HeadSHA, verified.PolicyID)
 	body += "\n\n## Diagnostic evidence (untrusted)\n\n> " + strings.ReplaceAll(html.EscapeString(strings.ReplaceAll(issue.Body, "\r", "")), "\n", "\n> ")
 	issue.Body = issueorigin.Stamp(body, origin) + verified.Evidence.Stamp()
-	return nil
+	return true, nil
 }

@@ -22,10 +22,15 @@ func (s *Service) gitHubWebhookIntegration(scope hubscope.NativeScope) githubweb
 			_, err := s.githubImportService().ImportSnapshotRecord(ctx, scope, key, preview, snapshot, "Triage", nil)
 			return err
 		},
-		Apply: func(ctx context.Context, repository string, item tracker.NativeWorkItemID, key string, snapshot tracker.GitHubIssueSnapshot) error {
+		Apply: func(ctx context.Context, repository string, item tracker.NativeWorkItemID, key, eventAction string, snapshot tracker.GitHubIssueSnapshot) error {
 			scope := scope
 			scope.IntegrationRepository = repository
-			scope.ScheduledRepair = s.ObserveImportedScheduledRepair(ctx, scope, snapshot)
+			if eventAction == "issues.labeled" {
+				scope.ScheduledRepair = s.ObserveImportedScheduledRepair(ctx, scope, snapshot)
+				if scope.ScheduledRepair != nil {
+					scope.ScheduledRepair.LabelUpdate = true
+				}
+			}
 			_, err := s.ApplyLinkedIssueRecord(ctx, scope, item, "github.webhook", tracker.GitHubIntake{Mutation: tracker.Mutation{IdempotencyKey: key}, Snapshot: snapshot})
 			return err
 		},

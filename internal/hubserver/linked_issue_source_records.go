@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -75,7 +77,7 @@ func (s *Service) prepareLinkedIssueCreation(ctx context.Context, scope hubscope
 	plan.Issue.Provenance = &snapshot.Provenance
 	plan.Issue.ExternalReferences = nativeSourceReferences("", "", "", 0, "", snapshot.URL, plan.Issue.Provenance)
 	plan.Issue.ExternalReferences = append(plan.Issue.ExternalReferences, tracker.GitHubIssueSourceReference(snapshot.URL, snapshot.URL))
-	if err := s.githubImportService().ApplyScheduledRepair(ctx, scope, &plan.Issue); err != nil {
+	if _, err := s.githubImportService().ApplyScheduledRepair(ctx, scope, &plan.Issue); err != nil {
 		return plan, err
 	}
 	for _, imported := range snapshot.Comments {
@@ -201,6 +203,7 @@ func (s *Service) applyLinkedIssueRecordOnce(ctx context.Context, scope hubscope
 	var project projectstore.Record
 	var version eventstore.CollaborationVersion
 	var source eventstore.LinkedSource
+	var existingEvents []eventstore.Event
 	now := s.config.Clock().UTC()
 	err = s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
 		var err error
@@ -220,6 +223,12 @@ func (s *Service) applyLinkedIssueRecordOnce(ctx context.Context, scope hubscope
 		if err != nil {
 			return err
 		}
+		if source.SnapshotObjectKey != "" && scope.ScheduledRepair != nil && scope.ScheduledRepair.LabelUpdate {
+			existingEvents, err = r.Events(ctx, scope.Project, itemID, 0, 100)
+			if err != nil {
+				return err
+			}
+		}
 		if scope.Credential.Scope == hubapi.APIScopeWorker {
 			return requireLinkedIssueLease(ctx, r, scope, row, request.Mutation, now)
 		}
@@ -236,29 +245,51 @@ func (s *Service) applyLinkedIssueRecordOnce(ctx context.Context, scope hubscope
 		return nil, hubapi.NativePublicInvalid("Intake source does not match the linked issue")
 	}
 	originalIssue := issue
+	initialImport := source.SnapshotObjectKey == ""
 	stale := false
-	if source.SnapshotObjectKey != "" {
+	if !initialImport {
 		old, err := content.LinkedIssueSnapshot(ctx, scope.Organization, eventstore.Reference(source.SnapshotObjectKey, source.SnapshotSHA256, source.SnapshotBytes, source.SnapshotContentBytes))
 		if err != nil {
 			return nil, err
 		}
-		stale = !request.Snapshot.Provenance.UpdatedAt.After(old.Provenance.UpdatedAt)
+		if request.Snapshot.Provenance.UpdatedAt.Before(old.Provenance.UpdatedAt) {
+			stale = true
+		} else if request.Snapshot.Provenance.UpdatedAt.Equal(old.Provenance.UpdatedAt) {
+			stale = slices.Equal(request.Snapshot.Labels, old.Labels)
+		}
 	}
+	untouchedImportHold := false
+	if !initialImport && !stale && scope.ScheduledRepair != nil && scope.ScheduledRepair.LabelUpdate {
+		untouchedImportHold, err = untouchedScheduledImportTriage(ctx, content, originalIssue, source, existingEvents)
+		if err != nil {
+			return nil, err
+		}
+	}
+	alreadyConfirmed := !initialImport && originalIssue.IssueContract != nil && len(originalIssue.IssueContract.ConfirmedSections) > 0
 	if !source.TitleSupplied && !source.TitleOwned && !stale {
 		issue.Title = request.Snapshot.Title
 	}
-	if !source.BodySupplied && !source.BodyOwned && !stale {
+	if !source.BodySupplied && !source.BodyOwned && !alreadyConfirmed && !stale {
 		issue.Body = request.Snapshot.Body
 	}
+	admitted := false
 	if !stale {
 		issue.Provenance = &request.Snapshot.Provenance
 		issue.LastActivityAt = now
 		issue.UpdatedAt = hubcontent.PayloadTimestamp(ctx, now)
 		issue.Revision++
 		issue.LinkedSource = &tracker.LinkedIssueSource{URL: canonical, Status: "complete"}
-		if err := s.githubImportService().ApplyScheduledRepair(ctx, scope, &issue); err != nil {
-			return nil, err
+		canAdmit := initialImport || (untouchedImportHold && scope.ScheduledRepair != nil && scope.ScheduledRepair.LabelUpdate && scope.ScheduledRepair.TrustedSourceOverride())
+		if canAdmit {
+			admitted, err = s.githubImportService().ApplyScheduledRepair(ctx, scope, &issue)
+			if err != nil {
+				return nil, err
+			}
+		} else if !initialImport && !untouchedImportHold {
+			scope.ScheduledRepair = nil
 		}
+	} else {
+		scope.ScheduledRepair = nil
 	}
 	snapshot := request.Snapshot
 	snapshot.URL = canonical
@@ -312,10 +343,20 @@ func (s *Service) applyLinkedIssueRecordOnce(ctx context.Context, scope hubscope
 			return nil, err
 		}
 		reason := canonical
-		if verified := scope.ScheduledRepair; verified != nil && verified.ImportURL == canonical && verified.ImportReason != "" {
-			reason += ": " + verified.ImportReason
+		fromState, toState := "", ""
+		if verified := scope.ScheduledRepair; verified != nil && verified.ImportURL == canonical {
+			if admitted {
+				fromState, toState = originalIssue.State, issue.State
+				if verified.TrustedSourceOverride() {
+					reason = fmt.Sprintf("%s: Scheduled CI import admitted via %s (policy=%s, author=%s, label=%s)", canonical, verified.AdmissionBasis, verified.PolicyID, verified.SourceAuthor, verified.SourceLabel)
+				} else {
+					reason = fmt.Sprintf("%s: Scheduled CI import admitted via %s (policy=%s, author=%s)", canonical, verified.AdmissionBasis, verified.PolicyID, verified.SourceAuthor)
+				}
+			} else if verified.ImportReason != "" {
+				reason += ": " + verified.ImportReason
+			}
 		}
-		issueEventRaw, err := json.Marshal(tracker.CollaborationEvent{OrganizationID: scope.Organization, ProjectID: scope.Project, AggregateType: "issue", AggregateID: itemID, ID: hubcontent.PayloadNativeID(ctx, "evt"), Type: "github.imported", SchemaVersion: 1, Actor: *nativeIntegrationActor("github"), RecordedAt: issue.UpdatedAt, Data: tracker.CollaborationData{Revision: issue.Revision, Operation: "source_intake", Reason: reason}})
+		issueEventRaw, err := json.Marshal(tracker.CollaborationEvent{OrganizationID: scope.Organization, ProjectID: scope.Project, AggregateType: "issue", AggregateID: itemID, ID: hubcontent.PayloadNativeID(ctx, "evt"), Type: "github.imported", SchemaVersion: 1, Actor: *nativeIntegrationActor("github"), RecordedAt: issue.UpdatedAt, Data: tracker.CollaborationData{Revision: issue.Revision, Operation: "source_intake", FromState: fromState, ToState: toState, Reason: reason}})
 		if err != nil {
 			return nil, err
 		}
@@ -441,5 +482,50 @@ func (s *Service) applyLinkedIssueRecordOnce(ctx context.Context, scope hubscope
 		}
 		return nil, hubapi.ProjectRecordError(err)
 	}
+	if admitted {
+		s.signalNativeDispatch(scope)
+	}
 	return response, nil
+}
+
+func untouchedScheduledImportTriage(ctx context.Context, content *eventstore.Content, issue tracker.NativeIssue, source eventstore.LinkedSource, events []eventstore.Event) (bool, error) {
+	if issue.State != "Triage" || issue.Terminal || issue.Archived || issue.Priority != nil {
+		return false, nil
+	}
+	if source.TitleSupplied || source.TitleOwned || source.BodySupplied || source.BodyOwned {
+		return false, nil
+	}
+	if strings.Contains(strings.ToLower(issue.Body), "detent:no-dispatch") || hasLabelFold(issue.Labels, "requires-human-review") {
+		return false, nil
+	}
+	if issue.IssueContract != nil && (issue.IssueContract.HumanAction != "" || len(issue.IssueContract.ConfirmedSections) > 0) {
+		return false, nil
+	}
+	if len(events) == 0 || len(events) >= 100 {
+		return false, nil
+	}
+	sawImportHold := false
+	for _, row := range events {
+		switch row.Type {
+		case "issue.created", "comment.imported":
+		case "comment.created":
+			if row.ActorKind != "integration" {
+				return false, nil
+			}
+		case "github.imported":
+			decoded, err := content.Event(ctx, row)
+			if err != nil {
+				return false, err
+			}
+			if strings.Contains(decoded.Data.Reason, "Scheduled CI import admitted via ") {
+				return false, nil
+			}
+			if strings.Contains(decoded.Data.Reason, "Scheduled CI import") {
+				sawImportHold = true
+			}
+		default:
+			return false, nil
+		}
+	}
+	return sawImportHold, nil
 }

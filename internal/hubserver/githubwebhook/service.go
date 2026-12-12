@@ -3,6 +3,7 @@ package githubwebhook
 import (
 	"context"
 	"log/slog"
+	"slices"
 	"time"
 
 	"github.com/labstack/echo/v4"
@@ -20,7 +21,7 @@ type Integration struct {
 	Scope      hubapi.Scope
 	Repository string
 	Import     func(context.Context, string, string, tracker.GitHubIssuePreview, tracker.GitHubIssueSnapshot) error
-	Apply      func(context.Context, string, tracker.NativeWorkItemID, string, tracker.GitHubIssueSnapshot) error
+	Apply      func(context.Context, string, tracker.NativeWorkItemID, string, string, tracker.GitHubIssueSnapshot) error
 }
 
 type Deps struct {
@@ -59,6 +60,6 @@ func SnapshotFromSource(source githubcontract.IssueSource, now time.Time) tracke
 	if author == "" {
 		author = "unavailable"
 	}
-	return tracker.GitHubIssueSnapshot{URL: source.URL, Title: source.Title, Body: source.Body,
+	return tracker.GitHubIssueSnapshot{URL: source.URL, Title: source.Title, Body: source.Body, Labels: slices.Clone(source.Labels),
 		Provenance: tracker.Provenance{Provider: "github", ExternalID: source.NodeID, AuthorID: author, CreatedAt: source.CreatedAt, UpdatedAt: source.UpdatedAt, ObservedAt: now}}
 }

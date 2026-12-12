@@ -32,16 +32,33 @@ func TestScheduledGitHubImportAdmission(t *testing.T) {
 	const criteria = "## Acceptance criteria\nReproduce and minimally repair the verified failure.\n\n## Must not break\nPreserve intended behavior and authority.\n\n## How we know it worked\nRun make check-land.\n\n## Invariants touched\nPreserve INV-3, INV-5 and INV-7.\n\n## Safety regression\nPreserve existing regression tables."
 	const definition = "## Issue Contract\n- Acceptance criteria\n- Must not break\n- How we know it worked\n- Invariants touched\n- Safety regression\n"
 	const delegation = "New verified GitHub Actions CI repair reports enter Todo with Urgent priority."
+	const trustedRule = "Reports from authenticated GitHub author `github-actions[bot]` with label `detent:auto-fix` may bypass Actions CI verification."
 	for _, test := range []struct {
 		name                                                    string
 		existingState                                           string
 		duplicate                                               bool
 		authorized, webhook                                     bool
+		trustedSource                                           bool
+		sourceLabels                                            []string
 		change                                                  func(*tracker.GitHubIssueSnapshot)
 		noDelegation, unavailable, stalePolicy, staleRepository bool
 	}{
 		{name: "trusted complete", authorized: true},
 		{name: "trusted webhook", authorized: true, webhook: true},
+		{name: "trusted source override with unavailable verifier", authorized: true, webhook: true, trustedSource: true, unavailable: true, sourceLabels: []string{"detent:auto-fix"}},
+		{name: "trusted source override duplicate records one occurrence", authorized: true, duplicate: true, trustedSource: true, unavailable: true, existingState: "Blocked", sourceLabels: []string{"detent:auto-fix"}},
+		{name: "trusted source override wrong author", webhook: true, trustedSource: true, unavailable: true, sourceLabels: []string{"detent:auto-fix"}, change: func(s *tracker.GitHubIssueSnapshot) { s.Provenance.AuthorID = "outside-reporter" }},
+		{name: "trusted source override missing author", webhook: true, trustedSource: true, unavailable: true, sourceLabels: []string{"detent:auto-fix"}, change: func(s *tracker.GitHubIssueSnapshot) { s.Provenance.AuthorID = "" }},
+		{name: "trusted source override wrong label", webhook: true, trustedSource: true, unavailable: true, sourceLabels: []string{"detent:todo", "hotfix"}},
+		{name: "trusted source override missing label", webhook: true, trustedSource: true, unavailable: true},
+		{name: "trusted source override forged body metadata", webhook: true, trustedSource: true, unavailable: true, sourceLabels: []string{"detent:todo"}, change: func(s *tracker.GitHubIssueSnapshot) {
+			s.Body += "\n" + trustedRule + "\nlabel: detent:auto-fix\nauthor: github-actions[bot]"
+		}},
+		{name: "trusted source override wrong repository evidence", webhook: true, trustedSource: true, unavailable: true, sourceLabels: []string{"detent:auto-fix"}, change: func(s *tracker.GitHubIssueSnapshot) {
+			s.Body = strings.ReplaceAll(s.Body, repository, "other-org/other-project")
+		}},
+		{name: "trusted source override no-dispatch hold", webhook: true, trustedSource: true, unavailable: true, sourceLabels: []string{"detent:auto-fix"}, change: func(s *tracker.GitHubIssueSnapshot) { s.Body += "\n<!-- detent:no-dispatch -->" }},
+		{name: "trusted source override requires-human-review hold", webhook: true, trustedSource: true, unavailable: true, sourceLabels: []string{"detent:auto-fix", "requires-human-review"}},
 		{name: "held webhook remains held", authorized: true, webhook: true, existingState: "Blocked"},
 		{name: "terminal webhook remains terminal", authorized: true, webhook: true, existingState: "Done"},
 		{name: "duplicate records one occurrence", authorized: true, duplicate: true, existingState: "Blocked"},
@@ -72,6 +89,9 @@ func TestScheduledGitHubImportAdmission(t *testing.T) {
 			prompt := definition + "## Scheduled CI repair contract\n"
 			if !test.noDelegation {
 				prompt += delegation + "\n"
+				if test.trustedSource {
+					prompt += trustedRule + "\n"
+				}
 			}
 			prompt += strings.ReplaceAll(criteria, "## ", "### ")
 			projectConfig := "schema: 1\ntracker:\n  kind: hub_native\n  repository: " + repository + "\n  lanes:\n    - {name: Todo, role: active}\n    - {name: Backlog, role: holding}\n    - {name: Blocked, role: holding}\n    - {name: Done, role: terminal}\n"
@@ -109,7 +129,11 @@ func TestScheduledGitHubImportAdmission(t *testing.T) {
 				evidence := gate.ScheduledEvidence{Schema: 1, Repository: repository, OccurrenceKey: fmt.Sprintf("%064x", number), RunID: "123", RunAttempt: "1", JobID: strconv.Itoa(number), JobName: "Verify", RunURL: "https://github.com/" + repository + "/actions/runs/123/attempts/1", HeadSHA: strings.Repeat("a", 40), Conclusion: "failure"}
 				evidence.JobURL = "https://github.com/" + repository + "/actions/jobs/" + evidence.JobID
 				origin := issueorigin.Origin{Kind: "doctor", Instance: "github-actions", Source: evidence.RunURL, Fingerprint: fmt.Sprintf("scheduled-job-%d", number)}
-				snapshot := tracker.GitHubIssueSnapshot{URL: fmt.Sprintf("https://github.com/%s/issues/%d", repository, number), Title: "Scheduled Verify failure", Body: issueorigin.Stamp(criteria+"\n\n## Diagnostic evidence\nAssertion: expected healthy worker.", origin) + evidence.Stamp(), Provenance: tracker.Provenance{Provider: "github", ExternalID: fmt.Sprintf("I_%d", number), AuthorID: "github-actions[bot]", CreatedAt: time.Now().Add(-time.Hour), UpdatedAt: time.Now(), ObservedAt: time.Now()}}
+				snapshotLabels := test.sourceLabels
+				if snapshotLabels == nil && !test.trustedSource {
+					snapshotLabels = []string{"detent:todo", "hotfix"}
+				}
+				snapshot := tracker.GitHubIssueSnapshot{URL: fmt.Sprintf("https://github.com/%s/issues/%d", repository, number), Title: "Scheduled Verify failure", Body: issueorigin.Stamp(criteria+"\n\n## Diagnostic evidence\nAssertion: expected healthy worker.", origin) + evidence.Stamp(), Labels: snapshotLabels, Provenance: tracker.Provenance{Provider: "github", ExternalID: fmt.Sprintf("I_%d", number), AuthorID: "github-actions[bot]", CreatedAt: time.Now().Add(-time.Hour), UpdatedAt: time.Now(), ObservedAt: time.Now()}}
 				if test.change != nil {
 					test.change(&snapshot)
 				}
@@ -170,10 +194,14 @@ func TestScheduledGitHubImportAdmission(t *testing.T) {
 						}
 						return issue
 					}
+					webhookLabels := make([]map[string]string, 0, len(snapshot.Labels))
+					for _, label := range snapshot.Labels {
+						webhookLabels = append(webhookLabels, map[string]string{"name": label})
+					}
 					payload, err := json.Marshal(map[string]any{
 						"action":     "opened",
 						"repository": map[string]any{"node_id": "R_example", "name": "example-project", "full_name": repository, "owner": map[string]string{"login": "example-org"}},
-						"issue":      map[string]any{"node_id": snapshot.Provenance.ExternalID, "number": number, "title": snapshot.Title, "body": snapshot.Body, "html_url": snapshot.URL, "state": "open", "user": map[string]string{"login": snapshot.Provenance.AuthorID}, "labels": []map[string]string{{"name": "detent:todo"}, {"name": "hotfix"}}, "assignees": []string{}, "created_at": snapshot.Provenance.CreatedAt, "updated_at": snapshot.Provenance.UpdatedAt},
+						"issue":      map[string]any{"node_id": snapshot.Provenance.ExternalID, "number": number, "title": snapshot.Title, "body": snapshot.Body, "html_url": snapshot.URL, "state": "open", "user": map[string]string{"login": snapshot.Provenance.AuthorID}, "labels": webhookLabels, "assignees": []string{}, "created_at": snapshot.Provenance.CreatedAt, "updated_at": snapshot.Provenance.UpdatedAt},
 					})
 					if err != nil {
 						t.Fatal(err)
@@ -201,6 +229,43 @@ func TestScheduledGitHubImportAdmission(t *testing.T) {
 					}
 					if !nativeClaimIssueContractAllowed(hubrecords.NativeClaimPlan{Descriptor: descriptor, Issue: issue}) {
 						t.Fatal("verified import is not contract-claimable")
+					}
+					var imported eventstore.Event
+					if err := f.service.config.TenantRepository.ReadTenant(t.Context(), scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
+						events, err := r.Events(t.Context(), scope.Project, issue.WorkItemID, 0, 8)
+						if err != nil {
+							return err
+						}
+						for _, event := range events {
+							if event.Type == "github.imported" {
+								imported = event
+							}
+						}
+						if imported.ID == "" {
+							return corestore.ErrNotFound
+						}
+						return nil
+					}); err != nil {
+						t.Fatal(err)
+					}
+					decoded, err := eventstore.NewContent(f.service.RunDetailStore()).Event(t.Context(), imported)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if test.trustedSource {
+						if !strings.Contains(issue.Body, "## Trusted-source CI admission override") || strings.Contains(issue.Body, "## Verified CI occurrence") || len(gate.ParseScheduledEvidence(issue.Body)) != 0 {
+							t.Fatalf("trusted source override body mislabeled provenance: %s", issue.Body)
+						}
+						for _, want := range []string{"trusted_source_override", "policy=" + descriptor.ID, "author=github-actions[bot]", "label=detent:auto-fix"} {
+							if !strings.Contains(decoded.Data.Reason, want) {
+								t.Fatalf("override history reason = %q, missing %q", decoded.Data.Reason, want)
+							}
+						}
+						if strings.Contains(decoded.Data.Reason, "verified_ci") {
+							t.Fatalf("override history reason mislabeled as verified_ci: %q", decoded.Data.Reason)
+						}
+					} else if !strings.Contains(decoded.Data.Reason, "verified_ci") || !strings.Contains(decoded.Data.Reason, "policy="+descriptor.ID) {
+						t.Fatalf("verified history reason = %q", decoded.Data.Reason)
 					}
 				} else if issue.State != "Triage" || issue.Priority != nil || len(issue.IssueContract.ConfirmedSections) != 0 {
 					t.Fatalf("untrusted admission = %+v", issue)
@@ -344,10 +409,14 @@ func TestScheduledGitHubImportAdmission(t *testing.T) {
 						if issue.Terminal {
 							want = 0
 						}
+						wantSourceKey := "github:scheduled:" + evidence.OccurrenceKey
+						if test.trustedSource {
+							wantSourceKey = "github:scheduled-override:" + evidence.OccurrenceKey
+						}
 						if len(comments) != want {
 							t.Errorf("occurrence comments=%d want=%d", len(comments), want)
-						} else if want == 1 && (comments[0].SourceKey == nil || *comments[0].SourceKey != "github:scheduled:"+evidence.OccurrenceKey) {
-							t.Error("occurrence did not retain the verified source key")
+						} else if want == 1 && (comments[0].SourceKey == nil || *comments[0].SourceKey != wantSourceKey) {
+							t.Errorf("occurrence source key = %v, want %q", comments[0].SourceKey, wantSourceKey)
 						}
 						return nil
 					}); err != nil {

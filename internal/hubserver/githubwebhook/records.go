@@ -228,7 +228,7 @@ func (s *Service) Apply(ctx context.Context, scope Integration, row projectstore
 	if missing && (row.EventType != "issues" || row.Action != "opened") {
 		return nil
 	}
-	snapshot := SnapshotFromSource(githubcontract.IssueSource{URL: canonical, NodeID: source.NodeID, Number: source.Number, Title: source.Title, Body: source.Body, AuthorID: source.AuthorID, CreatedAt: source.CreatedAt, UpdatedAt: source.UpdatedAt}, row.ReceivedAt)
+	snapshot := SnapshotFromSource(githubcontract.IssueSource{URL: canonical, NodeID: source.NodeID, Number: source.Number, Title: source.Title, Body: source.Body, AuthorID: source.AuthorID, Labels: source.Labels, CreatedAt: source.CreatedAt, UpdatedAt: source.UpdatedAt}, row.ReceivedAt)
 	if row.EventType == "issue_comment" {
 		if row.Action != "created" || payload.Comment == nil || strings.Contains(payload.Comment.Body, "<!-- detent-summary:") {
 			return nil
@@ -264,7 +264,7 @@ func (s *Service) Apply(ctx context.Context, scope Integration, row projectstore
 		}
 		snapshot.Comments = append(snapshot.Comments, tracker.GitHubIssueComment{Body: "GitHub issue " + row.Action + ": " + canonical, Provenance: provenance})
 	}
-	err = scope.Apply(ctx, scope.Repository, linked.WorkItemID, key, snapshot)
+	err = scope.Apply(ctx, scope.Repository, linked.WorkItemID, key, row.EventType+"."+row.Action, snapshot)
 	return err
 }
 
