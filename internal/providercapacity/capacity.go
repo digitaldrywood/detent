@@ -398,7 +398,7 @@ func ValidAccountEmail(label string) bool {
 	if label == "" || !ValidAccountLabel(label) {
 		return false
 	}
-	if strings.ContainsAny(label, " \t\r\n<>\"'\\;,:") {
+	if strings.ContainsAny(label, " \t\r\n<>\"\\;,:") {
 		return false
 	}
 	addr, err := mail.ParseAddress(label)
@@ -406,7 +406,7 @@ func ValidAccountEmail(label string) bool {
 		return false
 	}
 	local, domain, ok := strings.Cut(addr.Address, "@")
-	if !ok || local == "" || domain == "" || !strings.Contains(domain, ".") || strings.HasPrefix(domain, ".") || strings.HasSuffix(domain, ".") || strings.Contains(domain, "..") {
+	if !ok || local == "" || domain == "" || strings.Contains(domain, "'") || !strings.Contains(domain, ".") || strings.HasPrefix(domain, ".") || strings.HasSuffix(domain, ".") || strings.Contains(domain, "..") {
 		return false
 	}
 	return true

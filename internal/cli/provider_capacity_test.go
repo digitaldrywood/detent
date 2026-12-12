@@ -1344,6 +1344,42 @@ func TestParseClaudeCommandProfileHomeOverride(t *testing.T) {
 			wantDisable: true,
 		},
 		{
+			name:        "double-quoted CLAUDE_CONFIG_DIR with ampersand resolves profile",
+			command:     fmt.Sprintf("CLAUDE_CONFIG_DIR=%q claude", filepath.Join(explicitDir, "r&d")),
+			wantDir:     filepath.Join(explicitDir, "r&d"),
+			wantDisable: false,
+		},
+		{
+			name:        "single-quoted CLAUDE_CONFIG_DIR with ampersand resolves profile",
+			command:     fmt.Sprintf("CLAUDE_CONFIG_DIR='%s' claude", filepath.Join(explicitDir, "r&d")),
+			wantDir:     filepath.Join(explicitDir, "r&d"),
+			wantDisable: false,
+		},
+		{
+			name:        "backslash-escaped ampersand in CLAUDE_CONFIG_DIR resolves profile",
+			command:     fmt.Sprintf("CLAUDE_CONFIG_DIR=%s claude", filepath.Join(explicitDir, `r\&d`)),
+			wantDir:     filepath.Join(explicitDir, "r&d"),
+			wantDisable: false,
+		},
+		{
+			name:        "unquoted ampersand disables default fallback",
+			command:     fmt.Sprintf("CLAUDE_CONFIG_DIR=%s claude", filepath.Join(explicitDir, "r&d")),
+			wantDir:     "",
+			wantDisable: true,
+		},
+		{
+			name:        "double-quoted command substitution disables default fallback",
+			command:     `CLAUDE_CONFIG_DIR="$(pwd)/design" claude`,
+			wantDir:     "",
+			wantDisable: true,
+		},
+		{
+			name:        "double-quoted backtick substitution disables default fallback",
+			command:     "CLAUDE_CONFIG_DIR=\"`pwd`/design\" claude",
+			wantDir:     "",
+			wantDisable: true,
+		},
+		{
 			name:        "wrapper with HOME override disables default fallback",
 			command:     fmt.Sprintf("HOME=%q /usr/local/bin/claude-wrapper", homeB),
 			wantDir:     "",
@@ -1495,6 +1531,35 @@ func TestClaudeHomeOverrideReadsMatchingAccountAndUsage(t *testing.T) {
 	}
 	if unsetKeychainObs.AccountLabel != "runner@example.com" || unsetKeychainObs.RateLimits == nil || unsetKeychainObs.RateLimits.Primary == nil || *unsetKeychainObs.RateLimits.Primary.PercentUsed != 15 || *unsetKeychainObs.RateLimits.Secondary.PercentUsed != 42 {
 		t.Fatalf("env -u CLAUDE_CONFIG_DIR keychain observation = %+v, want runner@example.com with 15%%/42%%", unsetKeychainObs)
+	}
+
+	ampDir := filepath.Join(root, "r&d-profile")
+	if err := os.MkdirAll(ampDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ampDir, ".credentials.json"),
+		[]byte(fmt.Sprintf(`{"claudeAiOauth":{"accessToken":"tok-design","expiresAt":%d}}`, validExpiry)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ampBin := filepath.Join(binDir, "claude-amp")
+	ampScript := fmt.Sprintf("#!/bin/sh\nif [ \"$CLAUDE_CONFIG_DIR\" = %q ]; then\n  printf '{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"email\":\"o\\047brien@example.com\"}'\nelse\n  exit 1\nfi\n", ampDir)
+	if err := os.WriteFile(ampBin, []byte(ampScript), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ampBackend, err := buildClaudeAgentBackendWithOptions(fmt.Sprintf("CLAUDE_CONFIG_DIR=%q %q", ampDir, ampBin), workflowconfig.ClaudeCodeOptions{}, overrides)
+	if err != nil {
+		t.Fatalf("buildClaudeAgentBackendWithOptions(ampersand dir) error = %v", err)
+	}
+	ampObs, err := ampBackend.(runner.AgentCapacityReader).ReadCapacity(t.Context())
+	if err != nil {
+		t.Fatalf("ampersand dir ReadCapacity() error = %v", err)
+	}
+	if ampObs.AccountLabel != "o'brien@example.com" || ampObs.AccountState != "signed_in" {
+		t.Fatalf("ampersand dir account = (%q, %q), want (o'brien@example.com, signed_in)", ampObs.AccountLabel, ampObs.AccountState)
+	}
+	if ampObs.RateLimits == nil || ampObs.RateLimits.Primary == nil || ampObs.RateLimits.Secondary == nil ||
+		*ampObs.RateLimits.Primary.PercentUsed != 75 || *ampObs.RateLimits.Secondary.PercentUsed != 88 {
+		t.Fatalf("ampersand dir RateLimits = %+v, want 75%%/88%%", ampObs.RateLimits)
 	}
 }
 

@@ -374,3 +374,28 @@ func TestDeclarationValidationAndApply(t *testing.T) {
 		t.Fatalf("mismatched provider declaration modified report: %+v", got[1])
 	}
 }
+
+func TestValidAccountEmail(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name  string
+		label string
+		valid bool
+	}{
+		{"standard", "operator@example.com", true},
+		{"apostrophe in local part", "o'brien@example.com", true},
+		{"plus tag with apostrophe", "d'angelo+ops@sub.example.com", true},
+		{"single-quoted wrapper", "'operator@example.com'", false},
+		{"apostrophe in domain", "operator@exa'mple.com", false},
+		{"display name", "Operator <operator@example.com>", false},
+		{"double quotes", `"operator"@example.com`, false},
+		{"missing domain dot", "operator@localhost", false},
+		{"token string", "sk-ant-api03-secret", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ValidAccountEmail(tc.label); got != tc.valid {
+				t.Fatalf("ValidAccountEmail(%q) = %t, want %t", tc.label, got, tc.valid)
+			}
+		})
+	}
+}

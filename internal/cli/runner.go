@@ -736,9 +736,6 @@ type claudeCommandProfile struct {
 }
 
 func parseClaudeCommandProfile(command string, lookupEnv func(string) (string, bool), userHomeDir func() (string, error)) claudeCommandProfile {
-	if strings.ContainsAny(command, ";|&`\n\r") || strings.Contains(command, "$(") {
-		return claudeCommandProfile{disableDefaultConfigDir: true}
-	}
 	if lookupEnv == nil {
 		lookupEnv = os.LookupEnv
 	}
@@ -959,6 +956,9 @@ func splitSimpleShellWordsWithEnv(command string, lookupEnv func(string) (string
 				quote = 0
 				continue
 			}
+			if quote == '"' && ch == '`' {
+				return nil, false
+			}
 			if quote == '"' && ch == '\\' && i+1 < len(command) {
 				i++
 				current.WriteByte(command[i])
@@ -977,6 +977,8 @@ func splitSimpleShellWordsWithEnv(command string, lookupEnv func(string) (string
 			continue
 		}
 		switch ch {
+		case ';', '|', '&', '`', '\n', '\r':
+			return nil, false
 		case '\'', '"':
 			quote = ch
 			inToken = true
@@ -998,7 +1000,7 @@ func splitSimpleShellWordsWithEnv(command string, lookupEnv func(string) (string
 			i = next
 			inToken = true
 			afterEquals = false
-		case ' ', '\t', '\n', '\r':
+		case ' ', '\t':
 			flush()
 		default:
 			if afterEquals && ch == '~' {
@@ -1027,6 +1029,9 @@ func expandShellVar(command string, start int, lookupEnv func(string) (string, b
 		return "$", start, true
 	}
 	next := command[start+1]
+	if next == '(' {
+		return "", start, false
+	}
 	if next == '{' {
 		end := strings.IndexByte(command[start+2:], '}')
 		if end < 0 {
