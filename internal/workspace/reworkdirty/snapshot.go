@@ -794,14 +794,17 @@ type treeEntry struct {
 
 func listTreeEntriesForPaths(ctx context.Context, path, tree string, paths []string) (map[string]treeEntry, error) {
 	if tree == "" || len(paths) == 0 {
-		return nil, nil
+		return map[string]treeEntry{}, nil
 	}
 	args := make([]string, 0, 4+len(paths))
 	args = append(args, "ls-tree", "-r", "-z", tree, "--")
 	args = append(args, paths...)
 	out, err := gitexec.Run(ctx, path, args...)
-	if err != nil || out == "" {
+	if err != nil {
 		return nil, err
+	}
+	if out == "" {
+		return map[string]treeEntry{}, nil
 	}
 	entries := make(map[string]treeEntry, len(paths))
 	for rec := range strings.SplitSeq(strings.TrimSuffix(out, "\x00"), "\x00") {
