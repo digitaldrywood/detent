@@ -252,6 +252,7 @@ type Issue struct {
 	Landing                 *LandOptions
 	NoChangeNeeded          bool
 	NativeRework            bool
+	RequireCurrentBase      bool
 	FreshCheckout           bool
 	ProjectID               string
 	ID                      string
@@ -299,19 +300,22 @@ type LocalGitOptions struct {
 type LocalGit struct {
 	cleanupInventory *cleanupInventoryScanner
 
-	commits               commitPolicy
-	uses                  *workspaceUses
-	root                  string
-	sourceRoot            string
-	autoBranch            bool
-	hooks                 Hooks
-	logger                *slog.Logger
-	createMu              *sync.Mutex
-	removeOwnedPath       func(string, string) error
-	scanWorkspacePaths    workspaceProcessScanner
-	retentionCursorMu     sync.Mutex
-	attemptCheckoutCursor string
-	attemptExecCursor     string
+	commits                      commitPolicy
+	uses                         *workspaceUses
+	root                         string
+	sourceRoot                   string
+	autoBranch                   bool
+	hooks                        Hooks
+	logger                       *slog.Logger
+	createMu                     *sync.Mutex
+	removeOwnedPath              func(string, string) error
+	scanWorkspacePaths           workspaceProcessScanner
+	retentionCursorMu            sync.Mutex
+	attemptCheckoutCursor        string
+	attemptExecCursor            string
+	reworkAfterResetHook         func(context.Context) error
+	reworkBeforeBranchUpdateHook func(context.Context) error
+	reworkAfterRebaseHook        func(context.Context) error
 }
 
 type PathError = workpath.PathError
