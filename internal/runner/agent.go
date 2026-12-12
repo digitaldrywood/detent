@@ -1308,9 +1308,11 @@ func (r *Runner) runAgentTurn(
 		if deliverableErr := progress.deliverableError(); deliverableErr != nil {
 			turnErr = deliverableErr
 			result.FinalState = FinalStateFailed
-		} else if credentialErr := workerCredentialBlockerError(progress.finalMessage()); credentialErr != nil {
-			turnErr = credentialErr
-			result.FinalState = FinalStateFailed
+		} else if turnRequest.DeliverableKind == config.DeliverablePullRequest {
+			if credentialErr := workerCredentialBlockerError(progress.finalMessage()); credentialErr != nil {
+				turnErr = credentialErr
+				result.FinalState = FinalStateFailed
+			}
 		}
 	}
 	result.DeliverableCommands = deliverableCommandEvidenceFromError(turnErr)
@@ -1524,7 +1526,7 @@ func buildRunPrompt(workflow config.Workflow, req *RunRequest, mode string, prom
 	if err != nil {
 		return "", fmt.Errorf("build prompt: %w", err)
 	}
-	if req.ForgeRetry != nil && !forgeRetryReadOperation(req.ForgeRetry.Operation) {
+	if req.ForgeRetry != nil && !forgeRetryReadOperation(req.ForgeRetry.Operation) && workflow.Config.Tracker.Kind != config.TrackerHubNative {
 		prompt = forgeRetryPrompt(*req.ForgeRetry, req.Issue)
 		if strings.TrimSpace(req.ForgeRetry.Branch) != "" && req.Issue.PullRequest == nil {
 			req.deliverableRecoveryBranch = strings.TrimSpace(req.ForgeRetry.Branch)
