@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 )
 
 func validationMemoryParent(required bool) (parent, mount string, _ error) {
@@ -87,8 +88,28 @@ func BindValidationMemory(cmd *exec.Cmd, budget uint64) (func() error, error) {
 	cmd.SysProcAttr.CgroupFD = int(fd.Fd())
 	return func() error {
 		_, err := kill.WriteString("1")
-		return errors.Join(err, kill.Close(), fd.Close(), os.Remove(dir))
+		closeErr := errors.Join(kill.Close(), fd.Close())
+		return errors.Join(err, closeErr, removeValidationCgroup(os.Remove, dir, time.Sleep))
 	}, nil
+}
+
+const (
+	validationCgroupRemoveAttempts = 200
+	validationCgroupRemoveInterval = 10 * time.Millisecond
+)
+
+func removeValidationCgroup(remove func(string) error, dir string, sleep func(time.Duration)) error {
+	for attempt := range validationCgroupRemoveAttempts {
+		err := remove(dir)
+		if err == nil || errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		if !errors.Is(err, syscall.EBUSY) || attempt == validationCgroupRemoveAttempts-1 {
+			return err
+		}
+		sleep(validationCgroupRemoveInterval)
+	}
+	return nil
 }
 
 func validationTaskLimit(parent, root string) (uint64, error) {
