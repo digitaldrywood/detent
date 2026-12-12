@@ -144,7 +144,7 @@ func (d Deps) MutateProviderOutageTenant(ctx context.Context, scope hubscope.Nat
 				if mutation.ResetAt != nil && !mutation.ResetAt.IsZero() {
 					existing.ResetAt = mutation.ResetAt.UTC()
 				}
-				existing.ResumeAt = providercapacity.OutageResumeAt(existing.ResetAt, observedAt)
+				existing.ResumeAt = providercapacity.OutageResumeAt(existing.ResetAt, now)
 				if mutation.ResumeAt != nil && !mutation.ResumeAt.IsZero() {
 					existing.ResumeAt = mutation.ResumeAt.UTC()
 				}
@@ -155,9 +155,9 @@ func (d Deps) MutateProviderOutageTenant(ctx context.Context, scope hubscope.Nat
 				delay := providercapacity.OutageProbeDelay
 				if providercapacity.IsProviderOutageKind(existing.Kind) {
 					delay = providercapacity.OutageProbeDelayForAttempt(attempts)
-					existing.ResumeAt = observedAt.Add(delay)
+					existing.ResumeAt = now.Add(delay)
 				}
-				existing.NextProbeAt = providercapacity.OutageBoundedProbeAt(existing.ResumeAt, observedAt.Add(delay), observedAt)
+				existing.NextProbeAt = providercapacity.OutageBoundedProbeAt(existing.ResumeAt, now.Add(delay), now)
 				if existing.QuotaReadUnsupported && existing.NextProbeAt.Before(existing.ResumeAt) {
 					existing.NextProbeAt = existing.ResumeAt
 				}
@@ -376,17 +376,13 @@ func (d Deps) MutateProviderOutageTenant(ctx context.Context, scope hubscope.Nat
 			if !found {
 				return ProviderWait("provider_probe_stale", "Provider outage probe ownership has changed")
 			}
-			failedAt := now
-			if mutation.ObservedAt != nil && !mutation.ObservedAt.IsZero() && !mutation.ObservedAt.After(now) {
-				failedAt = mutation.ObservedAt.UTC()
-			}
 			attempts := max(existing.ProbeAttempts, 1)
 			delay := providercapacity.OutageProbeDelayForAttempt(attempts)
-			nextProbeAt := providercapacity.OutageBoundedProbeAt(existing.ResumeAt, failedAt.Add(delay), failedAt)
+			nextProbeAt := providercapacity.OutageBoundedProbeAt(existing.ResumeAt, now.Add(delay), now)
 			saved, err := w.DeferProviderOutageProbe(ctx, claimstore.ProviderOutageProbeDefer{
 				Scope:           existing.Scope,
 				Owner:           probeOwner,
-				FailedAt:        failedAt,
+				FailedAt:        now,
 				NextProbeAt:     nextProbeAt,
 				LastProbeResult: cmp.Or(strings.TrimSpace(mutation.LastProbeResult), "failed"),
 				LastProbeDetail: strings.TrimSpace(mutation.LastProbeDetail),

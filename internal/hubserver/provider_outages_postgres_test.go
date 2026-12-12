@@ -1084,6 +1084,7 @@ func TestProviderOutagesAndProbeRecoveryAcrossRunnersAndTenantsPostgres(t *testi
 	var delayedLease tracker.NativeLease
 	decodeHubResponse(t, delayedClaimRec, &delayedLease)
 
+	laggingObservedAt := deferAt.Add(-15 * time.Minute)
 	deferCommittedRec := performHubAPIRequest(t, tenantA.service, http.MethodPost, tenantA.base+"/provider-outages", runnerA1.redemption.Credential, tracker.ProviderOutageMutation{
 		Action:          "defer_probe",
 		Scope:           codexScope,
@@ -1091,21 +1092,35 @@ func TestProviderOutagesAndProbeRecoveryAcrossRunnersAndTenantsPostgres(t *testi
 		LeaseID:         delayedLease.ID,
 		FencingToken:    int64(delayedLease.FencingToken),
 		ProbeAttempt:    1,
-		ObservedAt:      &deferAt,
+		ObservedAt:      &laggingObservedAt,
 		LastProbeResult: "failed",
-		LastProbeDetail: "probe 1 failed at T0+6m",
+		LastProbeDetail: "probe 1 failed at T0+6m with lagging runner clock",
 	})
 	requireNativeStatus(t, deferCommittedRec, http.StatusOK)
 	var deferCommittedResp tracker.ProviderOutageMutationResponse
 	decodeHubResponse(t, deferCommittedRec, &deferCommittedResp)
 	wantDeferredDeadline := deferAt.Add(providercapacity.OutageProbeDelayForAttempt(1))
-	if deferCommittedResp.Outage == nil || !deferCommittedResp.Outage.NextProbeAt.Equal(wantDeferredDeadline) {
-		t.Fatalf("committed defer outage = %+v, want NextProbeAt=%s", deferCommittedResp.Outage, wantDeferredDeadline)
+	if deferCommittedResp.Outage == nil || !deferCommittedResp.Outage.NextProbeAt.Equal(wantDeferredDeadline) || !deferCommittedResp.Outage.LastProbeAt.Equal(deferAt) {
+		t.Fatalf("committed defer outage = %+v, want NextProbeAt=%s LastProbeAt=%s (Hub time, not lagging %s)", deferCommittedResp.Outage, wantDeferredDeadline, deferAt, laggingObservedAt)
 	}
 	requireNativeStatus(t, performHubAPIRequest(t, tenantA.service, http.MethodPost, tenantA.base+"/leases/"+string(delayedLease.ID)+"/release", runnerA1.redemption.Credential, tracker.NativeLeaseMutation{
 		FencingToken: delayedLease.FencingToken,
 		Reason:       "released",
 	}), http.StatusNoContent)
+
+	// Replacement runner A2 must be refused immediately after the lagging defer until the Hub deadline.
+	var listAtLaggingDefer tracker.ProviderOutageList
+	decodeHubResponse(t, performHubAPIRequest(t, tenantA.service, http.MethodGet, tenantA.base+"/provider-outages", runnerA2.redemption.Credential, nil), &listAtLaggingDefer)
+	if len(listAtLaggingDefer.Items) != 1 ||
+		listAtLaggingDefer.Items[0].ProbeEligible ||
+		listAtLaggingDefer.Items[0].ProbeDueReason != "waiting_for_next_probe" ||
+		!listAtLaggingDefer.Items[0].ProbeDueAt.Equal(wantDeferredDeadline) {
+		t.Fatalf("replacement immediately after lagging defer = %+v, want waiting_for_next_probe due=%s", listAtLaggingDefer.Items, wantDeferredDeadline)
+	}
+	issueAtLaggingDefer := tenantA.create(t, "tenant-a-lagging-defer-409")
+	if resp := claimFor(tenantA, runnerA2, issueAtLaggingDefer, "codex", "test-model", "claim-at-lagging-defer"); resp.StatusCode != http.StatusConflict {
+		t.Fatalf("replacement claim immediately after lagging defer status = %d, want 409", resp.StatusCode)
+	}
 
 	// Deliver another T0 observation after the committed defer; deadline must remain T0+16m, not T0+10m.
 	setNow(initialReportAt.Add(7 * time.Minute))
@@ -1140,6 +1155,30 @@ func TestProviderOutagesAndProbeRecoveryAcrossRunnersAndTenantsPostgres(t *testi
 	if resp := claimFor(tenantA, runnerA2, issueAtDelayedDeadline, "codex", "test-model", "claim-at-delayed-10m"); resp.StatusCode != http.StatusConflict {
 		t.Fatalf("replacement claim at T0+10m status = %d, want 409", resp.StatusCode)
 	}
+
+	// At the Hub deadline boundary, replacement runner A2 sees next_probe_due and can claim the probe.
+	setNow(wantDeferredDeadline)
+	publishAll()
+	var listAtHubDeadline tracker.ProviderOutageList
+	decodeHubResponse(t, performHubAPIRequest(t, tenantA.service, http.MethodGet, tenantA.base+"/provider-outages", runnerA2.redemption.Credential, nil), &listAtHubDeadline)
+	if len(listAtHubDeadline.Items) != 1 ||
+		!listAtHubDeadline.Items[0].ProbeEligible ||
+		listAtHubDeadline.Items[0].ProbeDueReason != "next_probe_due" ||
+		!listAtHubDeadline.Items[0].ProbeDueAt.Equal(wantDeferredDeadline) {
+		t.Fatalf("replacement at Hub defer deadline = %+v, want eligible next_probe_due at %s", listAtHubDeadline.Items, wantDeferredDeadline)
+	}
+	boundaryClaimResp := claimFor(tenantA, runnerA2, issueAtDelayedDeadline, "codex", "test-model", "claim-at-hub-deadline")
+	if boundaryClaimResp.StatusCode != http.StatusOK {
+		t.Fatalf("replacement claim at Hub defer deadline status = %d, want 200", boundaryClaimResp.StatusCode)
+	}
+	var boundaryLease tracker.NativeLease
+	if err := json.NewDecoder(boundaryClaimResp.Body).Decode(&boundaryLease); err != nil {
+		t.Fatalf("decode boundary claim lease: %v", err)
+	}
+	requireNativeStatus(t, performHubAPIRequest(t, tenantA.service, http.MethodPost, tenantA.base+"/leases/"+string(boundaryLease.ID)+"/release", runnerA2.redemption.Credential, tracker.NativeLeaseMutation{
+		FencingToken: boundaryLease.FencingToken,
+		Reason:       "released",
+	}), http.StatusNoContent)
 
 	// 5. Ordinary outage report with stale cached QuotaReadUnsupported=true must not reverse a newer supported capacity read.
 	requireNativeStatus(t, performHubAPIRequest(t, tenantA.service, http.MethodPost, tenantA.base+"/provider-outages", runnerA1.redemption.Credential, tracker.ProviderOutageMutation{
