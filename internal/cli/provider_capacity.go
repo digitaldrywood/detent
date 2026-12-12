@@ -66,7 +66,6 @@ func runnerProviderReportsWithProbes(ctx context.Context, configuration func() g
 				reports, err = providercapacity.Load(cfg.Client.ProviderCapacityFile)
 			} else if snapshot != nil && snapshot.capacityFilePath == cfg.Client.ProviderCapacityFile {
 				reports = cloneProviderCapacityReports(snapshot.capacityReports)
-				err = snapshot.capacityErr
 			}
 			if err == nil && len(reports) > 0 {
 				for i := range reports {
@@ -202,7 +201,6 @@ type providerConfigurationSnapshot struct {
 	routes           []runnerProviderRoute
 	capacityFilePath string
 	capacityReports  []providercapacity.Report
-	capacityErr      error
 }
 
 func cloneProviderCapacityReports(reports []providercapacity.Report) []providercapacity.Report {
@@ -315,7 +313,7 @@ func cachedProviderModels(usage *runner.ProviderUsage) func(context.Context, wor
 }
 
 func runnerProviderModels(ctx context.Context, cfg workflowconfig.AgentBackend) ([]runner.AgentModel, error) {
-	backend, err := buildAgentBackend(cfg)
+	backend, err := buildAgentBackendContext(ctx, cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -482,7 +480,7 @@ func mergeUsageWindows(existing, observed []providercapacity.UsageWindow) []prov
 }
 
 func runnerProviderAccountInfo(ctx context.Context, cfg workflowconfig.AgentBackend) (runner.AgentAccountInfo, error) {
-	backend, err := buildAgentBackend(cfg)
+	backend, err := buildAgentBackendContext(ctx, cfg)
 	if err != nil {
 		return runner.AgentAccountInfo{Billing: "unknown"}, err
 	}

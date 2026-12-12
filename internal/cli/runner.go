@@ -677,10 +677,21 @@ func isInvalidConfiguredPath(err error) bool {
 }
 
 func buildAgentBackend(backend workflowconfig.AgentBackend) (runnerpkg.AgentBackend, error) {
-	return buildAgentBackendWithIsolation(backend)
+	return buildAgentBackendContext(context.Background(), backend)
+}
+
+func buildAgentBackendContext(ctx context.Context, backend workflowconfig.AgentBackend) (runnerpkg.AgentBackend, error) {
+	return buildAgentBackendWithIsolationContext(ctx, backend)
 }
 
 func buildAgentBackendWithIsolation(backend workflowconfig.AgentBackend, policies ...func() (isolation.Policy, error)) (runnerpkg.AgentBackend, error) {
+	return buildAgentBackendWithIsolationContext(context.Background(), backend, policies...)
+}
+
+func buildAgentBackendWithIsolationContext(ctx context.Context, backend workflowconfig.AgentBackend, policies ...func() (isolation.Policy, error)) (runnerpkg.AgentBackend, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	switch backend.Kind {
 	case workflowconfig.AgentBackendOpenCode:
 		cfg := backend.OpenCodeOptions()
@@ -706,7 +717,7 @@ func buildAgentBackendWithIsolation(backend workflowconfig.AgentBackend, policie
 			TurnTimeout: durationFromMillis(cfg.TurnTimeoutMS), StallTimeout: durationFromMillis(cfg.StallTimeoutMS),
 		})
 	case workflowconfig.AgentBackendCodex:
-		return buildCodexAgentBackend(backend.Command, backend.CodexOptions(), policies...)
+		return buildCodexAgentBackendContext(ctx, backend.Command, backend.CodexOptions(), policies...)
 	case workflowconfig.AgentBackendPiAgent:
 		cfg := backend.PiAgentOptions()
 		authDir, known := piAuthDirFromCommand(strings.TrimSpace(backend.Command))
@@ -844,11 +855,15 @@ func buildClaudeAgentBackend(backend workflowconfig.AgentBackend, policies ...fu
 }
 
 func buildCodexAgentBackend(command string, cfg workflowconfig.CodexOptions, policies ...func() (isolation.Policy, error)) (runnerpkg.AgentBackend, error) {
+	return buildCodexAgentBackendContext(context.Background(), command, cfg, policies...)
+}
+
+func buildCodexAgentBackendContext(ctx context.Context, command string, cfg workflowconfig.CodexOptions, policies ...func() (isolation.Policy, error)) (runnerpkg.AgentBackend, error) {
 	command = strings.TrimSpace(command)
 	if command == "" {
 		return nil, errors.New("codex command is required")
 	}
-	factory, serviceCommand, err := newCodexTransportFactory(command, cfg.Shell, codexprofile.PrepareCommandForRuntime)
+	factory, serviceCommand, err := codexprofile.NewTransportFactoryContext(ctx, command, cfg.Shell, buildCodexCommandFromConfig, codexprofile.PrepareCommandForRuntimeContext)
 	if err != nil {
 		return nil, err
 	}

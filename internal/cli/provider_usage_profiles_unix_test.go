@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"go.uber.org/goleak"
@@ -167,7 +168,7 @@ func TestProviderDiscoveryKeepsSnapshotWhenLocalFileBecomesFIFO(t *testing.T) {
 				runProviderUsagePoller(ctx, providerUsagePoller{
 					configuration: configuration, usage: usage, publishConfigs: snapshot.Store,
 					logger: slog.New(slog.NewTextHandler(&log, nil)),
-					buildBackend: func(workflowconfig.AgentBackend) (runner.AgentBackend, error) {
+					buildBackend: func(context.Context, workflowconfig.AgentBackend) (runner.AgentBackend, error) {
 						return fakePollerNoopBackend{}, nil
 					},
 					jitter: func(interval time.Duration) time.Duration { return interval },
@@ -350,6 +351,66 @@ func TestCodexPollHandlesFIFOConfigAndCancelsProductionBuilder(t *testing.T) {
 		cancel()
 		<-done
 	})
+
+	t.Run("builder timeout aborts blocked backend and polls next backend", func(t *testing.T) {
+		workflowPath := filepath.Join(t.TempDir(), "WORKFLOW.md")
+		raw := "---\nagents:\n  backends:\n    - id: codex-stalled\n      kind: codex\n      command: \"codex app-server\"\n    - id: pi-healthy\n      kind: pi_agent\n      provider: anthropic\n      command: \"pi\"\n---\nExample workflow.\n"
+		if err := os.WriteFile(workflowPath, []byte(raw), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			var log bytes.Buffer
+			usage := &runner.ProviderUsage{}
+			roundDone := make(chan struct{})
+			done := make(chan struct{})
+			at := time.Date(2026, 12, 10, 14, 30, 0, 0, time.UTC)
+			var piPolled atomic.Int32
+			go func() {
+				defer close(done)
+				runProviderUsagePoller(ctx, providerUsagePoller{
+					configuration: func() globalconfig.Config {
+						return globalconfig.Config{Projects: []globalconfig.Project{{ID: "example", Workflow: workflowPath}}}
+					},
+					usage:   usage,
+					timeout: defaultProviderUsagePollTimeout,
+					now:     func() time.Time { return at },
+					logger:  slog.New(slog.NewTextHandler(&log, nil)),
+					buildBackend: func(buildCtx context.Context, backend workflowconfig.AgentBackend) (runner.AgentBackend, error) {
+						if backend.ID == "codex-stalled" {
+							<-buildCtx.Done()
+							return nil, buildCtx.Err()
+						}
+						piPolled.Add(1)
+						return fakePollerNoopBackend{}, nil
+					},
+					jitter: func(interval time.Duration) time.Duration { return interval },
+					newTimer: func(time.Duration) (<-chan time.Time, func()) {
+						select {
+						case roundDone <- struct{}{}:
+						case <-ctx.Done():
+						}
+						return make(chan time.Time), func() {}
+					},
+				})
+			}()
+			defer func() {
+				cancel()
+				<-done
+			}()
+
+			synctest.Wait()
+			time.Sleep(defaultProviderUsagePollTimeout)
+			<-roundDone
+			if piPolled.Load() != 1 {
+				t.Fatalf("subsequent backend polls = %d, want 1", piPolled.Load())
+			}
+			if strings.Count(log.String(), "provider status poll skipped") != 1 || !strings.Contains(log.String(), "codex-stalled") || !strings.Contains(log.String(), "error=timeout") {
+				t.Fatalf("poller log = %q, want one timeout skip for codex-stalled", log.String())
+			}
+		})
+	})
 }
 
 func TestProviderCapacityFileFIFOStalledOverridePreservesHeartbeatAndShutdown(t *testing.T) {
@@ -371,7 +432,7 @@ func TestProviderCapacityFileFIFOStalledOverridePreservesHeartbeatAndShutdown(t 
 		t.Fatal(err)
 	}
 
-	t.Run("initial fifo override does not block heartbeat or shutdown", func(t *testing.T) {
+	t.Run("initial fifo override falls back to polled agents without failing heartbeat", func(t *testing.T) {
 		dir := t.TempDir()
 		fifo := filepath.Join(dir, "provider-capacity.json")
 		if err := syscall.Mkfifo(fifo, 0o600); err != nil {
@@ -383,10 +444,31 @@ func TestProviderCapacityFileFIFOStalledOverridePreservesHeartbeatAndShutdown(t 
 		}
 		defer func() { _ = writer.Close() }()
 
+		piDir := filepath.Join(dir, "pi-home")
+		if err := os.MkdirAll(piDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(piDir, "auth.json"), []byte(`{"anthropic":{"type":"oauth","access":"fixture","email":"pi@example.com"}}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		piBinary := filepath.Join(dir, "pi")
+		if err := os.WriteFile(piBinary, []byte("#!/bin/sh\n[ \"$1\" = --version ] || exit 1\nprintf 'pi 1.0.0\\n'\n"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		workflowPath := filepath.Join(dir, "WORKFLOW.md")
+		piCmd := "PI_CODING_AGENT_DIR=" + runnerShellQuote(piDir) + " " + piBinary
+		raw := fmt.Sprintf("---\nagents:\n  backends:\n    - id: pi-healthy\n      kind: pi_agent\n      provider: anthropic\n      command: %q\n---\nExample workflow.\n", piCmd)
+		if err := os.WriteFile(workflowPath, []byte(raw), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
 		ctx, cancel := context.WithCancel(t.Context())
 		var log bytes.Buffer
 		var snapshot atomic.Pointer[providerConfigurationSnapshot]
-		cfg := globalconfig.Config{Client: globalconfig.HubClient{ProviderCapacityFile: fifo}}
+		cfg := globalconfig.Config{
+			Client:   globalconfig.HubClient{ProviderCapacityFile: fifo},
+			Projects: []globalconfig.Project{{ID: "example", Workflow: workflowPath}},
+		}
 		configuration := func() globalconfig.Config { return cfg }
 		usage := &runner.ProviderUsage{}
 		roundDone := make(chan struct{})
@@ -397,8 +479,8 @@ func TestProviderCapacityFileFIFOStalledOverridePreservesHeartbeatAndShutdown(t 
 				configuration:  configuration,
 				usage:          usage,
 				publishConfigs: snapshot.Store,
+				now:            func() time.Time { return now },
 				logger:         slog.New(slog.NewTextHandler(&log, nil)),
-				buildBackend:   func(workflowconfig.AgentBackend) (runner.AgentBackend, error) { return fakePollerNoopBackend{}, nil },
 				jitter:         func(interval time.Duration) time.Duration { return interval },
 				newTimer: func(time.Duration) (<-chan time.Time, func()) {
 					select {
@@ -418,8 +500,12 @@ func TestProviderCapacityFileFIFOStalledOverridePreservesHeartbeatAndShutdown(t 
 		source := runnerProviderReportsWithProbes(ctx, configuration, "example-runner", func() time.Time { return now }, providerReportProbes{
 			configs: snapshot.Load, models: cachedProviderModels(usage),
 		}, usage)
-		if reports, err := source(); err == nil || len(reports) != 0 {
-			t.Fatalf("heartbeat with stalled initial override = (%+v, %v), want non-blocking error", reports, err)
+		reports, err := source()
+		if err != nil {
+			t.Fatalf("heartbeat with stalled initial override error = %v, want nil", err)
+		}
+		if len(reports) != 1 || reports[0].Backend != "pi-healthy" || reports[0].AccountLabel != "pi@example.com" || reports[0].Billing != "subscription" {
+			t.Fatalf("heartbeat reports = %+v, want polled pi-healthy report", reports)
 		}
 		if strings.Count(log.String(), "provider capacity file load failed") != 1 {
 			t.Fatalf("override warnings = %q, want one failure", log.String())
@@ -458,8 +544,10 @@ func TestProviderCapacityFileFIFOStalledOverridePreservesHeartbeatAndShutdown(t 
 				usage:          usage,
 				publishConfigs: snapshot.Store,
 				logger:         slog.New(slog.NewTextHandler(&log, nil)),
-				buildBackend:   func(workflowconfig.AgentBackend) (runner.AgentBackend, error) { return fakePollerNoopBackend{}, nil },
-				jitter:         func(interval time.Duration) time.Duration { return interval },
+				buildBackend: func(context.Context, workflowconfig.AgentBackend) (runner.AgentBackend, error) {
+					return fakePollerNoopBackend{}, nil
+				},
+				jitter: func(interval time.Duration) time.Duration { return interval },
 				newTimer: func(time.Duration) (<-chan time.Time, func()) {
 					select {
 					case roundDone <- struct{}{}:

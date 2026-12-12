@@ -19,6 +19,10 @@ func PrepareCommandForRuntime(command string) (ServiceCommand, error) {
 	return prepareCodexCommandForRuntime(command)
 }
 
+func PrepareCommandForRuntimeContext(ctx context.Context, command string) (ServiceCommand, error) {
+	return prepareCodexCommandForRuntimeContext(ctx, command)
+}
+
 func PrepareLegacyRollout(ctx context.Context, profile, threadID string) error {
 	return prepareLegacyCodexRollout(ctx, profile, threadID)
 }
@@ -50,10 +54,22 @@ func NewTransportFactory(
 	buildCmd func(context.Context, string, string) *exec.Cmd,
 	prepare func(string) (ServiceCommand, error),
 ) (*codex.LocalTransportFactory, ServiceCommand, error) {
+	return NewTransportFactoryContext(context.Background(), command, shell, buildCmd, func(_ context.Context, cmd string) (ServiceCommand, error) {
+		return prepare(cmd)
+	})
+}
+
+func NewTransportFactoryContext(
+	ctx context.Context,
+	command string,
+	shell string,
+	buildCmd func(context.Context, string, string) *exec.Cmd,
+	prepare func(context.Context, string) (ServiceCommand, error),
+) (*codex.LocalTransportFactory, ServiceCommand, error) {
 	if buildCmd == nil {
 		buildCmd = commandshell.Command
 	}
-	serviceCommand, err := prepare(command)
+	serviceCommand, err := prepare(ctx, command)
 	if err != nil {
 		return nil, ServiceCommand{}, fmt.Errorf("prepare Codex service profile: %w", err)
 	}
@@ -61,8 +77,8 @@ func NewTransportFactory(
 		cmd := buildCmd(ctx, serviceCommand.Command, shell)
 		procgroup.SetEnvironment(cmd, procgroup.Environment{Variables: serviceCommand.Environment})
 		return cmd
-	}, codex.WithLaunchPreparation(func(context.Context) error {
-		if _, err := prepare(command); err != nil {
+	}, codex.WithLaunchPreparation(func(launchCtx context.Context) error {
+		if _, err := prepare(launchCtx, command); err != nil {
 			return fmt.Errorf("prepare Codex worker profile: %w", err)
 		}
 		return nil

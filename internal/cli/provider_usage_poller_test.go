@@ -102,7 +102,7 @@ func TestProviderUsagePoller(t *testing.T) {
 					usage:         usage,
 					interval:      time.Hour,
 					jitter:        func(time.Duration) time.Duration { return jitterDelay },
-					buildBackend: func(backend workflowconfig.AgentBackend) (runner.AgentBackend, error) {
+					buildBackend: func(_ context.Context, backend workflowconfig.AgentBackend) (runner.AgentBackend, error) {
 						switch backend.ID {
 						case "antigravity":
 							return fakePollerCapacityBackend{
@@ -312,7 +312,7 @@ func TestProviderUsagePoller(t *testing.T) {
 					interval:      time.Hour,
 					jitter:        func(d time.Duration) time.Duration { return d },
 					logger:        logger,
-					buildBackend: func(backend workflowconfig.AgentBackend) (runner.AgentBackend, error) {
+					buildBackend: func(_ context.Context, backend workflowconfig.AgentBackend) (runner.AgentBackend, error) {
 						switch backend.ID {
 						case "missing-cli":
 							return nil, errors.New("binary not found")
@@ -416,7 +416,7 @@ func TestProviderUsagePoller(t *testing.T) {
 					timeout:       5 * time.Second,
 					jitter:        func(d time.Duration) time.Duration { return d },
 					logger:        logger,
-					buildBackend: func(backend workflowconfig.AgentBackend) (runner.AgentBackend, error) {
+					buildBackend: func(_ context.Context, backend workflowconfig.AgentBackend) (runner.AgentBackend, error) {
 						if backend.ID != "antigravity" {
 							return fakePollerNoopBackend{}, nil
 						}
@@ -533,7 +533,7 @@ func TestProviderUsagePoller(t *testing.T) {
 					interval:      time.Hour,
 					jitter:        func(d time.Duration) time.Duration { return d },
 					logger:        logger,
-					buildBackend: func(backend workflowconfig.AgentBackend) (runner.AgentBackend, error) {
+					buildBackend: func(_ context.Context, backend workflowconfig.AgentBackend) (runner.AgentBackend, error) {
 						return fakePollerCatalogAndCapacityBackend{
 							account: "codex-home",
 							list: func(context.Context, runner.AgentProcessRequest) ([]runner.AgentModel, error) {
@@ -613,7 +613,7 @@ func TestProviderUsagePoller(t *testing.T) {
 					usage:         usage,
 					interval:      time.Hour,
 					jitter:        func(d time.Duration) time.Duration { return d },
-					buildBackend: func(backend workflowconfig.AgentBackend) (runner.AgentBackend, error) {
+					buildBackend: func(_ context.Context, backend workflowconfig.AgentBackend) (runner.AgentBackend, error) {
 						return fakePollerCatalogAndCapacityBackend{
 							account: "codex-home",
 							list: func(ctx context.Context, _ runner.AgentProcessRequest) ([]runner.AgentModel, error) {
@@ -719,7 +719,7 @@ func TestProviderUsagePoller(t *testing.T) {
 					usage:         usage,
 					interval:      time.Hour,
 					jitter:        func(d time.Duration) time.Duration { return d },
-					buildBackend: func(backend workflowconfig.AgentBackend) (runner.AgentBackend, error) {
+					buildBackend: func(_ context.Context, backend workflowconfig.AgentBackend) (runner.AgentBackend, error) {
 						if backend.ID == "shared-usage" {
 							return fakePollerCapacityBackend{
 								account: backend.Provider + "-home",
@@ -881,7 +881,7 @@ func TestProviderUsagePoller(t *testing.T) {
 					usage:         boundaryUsage,
 					interval:      time.Hour,
 					jitter:        func(d time.Duration) time.Duration { return d },
-					buildBackend: func(backend workflowconfig.AgentBackend) (runner.AgentBackend, error) {
+					buildBackend: func(_ context.Context, backend workflowconfig.AgentBackend) (runner.AgentBackend, error) {
 						if backend.ID == "claude-peer" {
 							return fakePollerAccountBackend{
 								info: func(context.Context, runner.AgentProcessRequest) (runner.AgentAccountInfo, error) {
@@ -981,7 +981,7 @@ func TestProviderUsagePoller(t *testing.T) {
 					interval:      time.Hour,
 					jitter:        func(d time.Duration) time.Duration { return d },
 					logger:        logger,
-					buildBackend: func(backend workflowconfig.AgentBackend) (runner.AgentBackend, error) {
+					buildBackend: func(_ context.Context, backend workflowconfig.AgentBackend) (runner.AgentBackend, error) {
 						return fakePollerCatalogAndCapacityBackend{
 							account: backend.ID + "-home",
 							list: func(context.Context, runner.AgentProcessRequest) ([]runner.AgentModel, error) {
@@ -1045,7 +1045,7 @@ func TestProviderUsagePoller(t *testing.T) {
 					usage:         usage2,
 					interval:      time.Hour,
 					jitter:        func(d time.Duration) time.Duration { return d },
-					buildBackend: func(backend workflowconfig.AgentBackend) (runner.AgentBackend, error) {
+					buildBackend: func(_ context.Context, backend workflowconfig.AgentBackend) (runner.AgentBackend, error) {
 						return fakePollerCatalogAndCapacityBackend{
 							account: backend.ID + "-home",
 							list: func(context.Context, runner.AgentProcessRequest) ([]runner.AgentModel, error) {
@@ -1103,7 +1103,7 @@ func TestProviderUsagePoller(t *testing.T) {
 					usage:         usage3,
 					interval:      time.Hour,
 					jitter:        func(d time.Duration) time.Duration { return d },
-					buildBackend: func(backend workflowconfig.AgentBackend) (runner.AgentBackend, error) {
+					buildBackend: func(_ context.Context, backend workflowconfig.AgentBackend) (runner.AgentBackend, error) {
 						return fakePollerCatalogAndCapacityBackend{
 							account: backend.ID + "-home",
 							list: func(context.Context, runner.AgentProcessRequest) ([]runner.AgentModel, error) {
@@ -1215,7 +1215,7 @@ func TestProviderDiscoverySnapshotRefresh(t *testing.T) {
 			loadWorkflow: func(ctx context.Context, selected globalconfig.Project) (workflowconfig.Workflow, error) {
 				return project.LoadWorkflowForScheduling(ctx, selected, hub)
 			},
-			buildBackend: func(b workflowconfig.AgentBackend) (runner.AgentBackend, error) {
+			buildBackend: func(_ context.Context, b workflowconfig.AgentBackend) (runner.AgentBackend, error) {
 				polled = append(polled, b.ID)
 				return fakePollerNoopBackend{}, nil
 			},
@@ -1383,7 +1383,7 @@ func TestTokenAuthenticatedRemoteRunnerPollsAndDeliversNonBlockingHeartbeat(t *t
 				Runner:                &workflowStartupRunner{started: make(chan struct{}, 1)},
 				ConnectorFactory:      func(workflowconfig.Config) (connector.Connector, error) { return fakehub.New(fakehub.Config{}), nil },
 				remoteHeartbeatTicker: func(time.Duration) (<-chan time.Time, func()) { return ticks, func() {} },
-				providerPollBackend: func(backend workflowconfig.AgentBackend) (runner.AgentBackend, error) {
+				providerPollBackend: func(_ context.Context, backend workflowconfig.AgentBackend) (runner.AgentBackend, error) {
 					return fakePollerCatalogAndCapacityBackend{
 						account: "codex-home",
 						list: func(ctx context.Context, _ runner.AgentProcessRequest) ([]runner.AgentModel, error) {
@@ -1720,7 +1720,7 @@ Work on the issue.
 		timeout:       defaultProviderUsagePollTimeout,
 		now:           func() time.Time { return priorAt.Add(30 * time.Minute) },
 		logger:        slog.New(slog.NewTextHandler(&logBuf, nil)),
-		buildBackend: func(backend workflowconfig.AgentBackend) (runner.AgentBackend, error) {
+		buildBackend: func(_ context.Context, backend workflowconfig.AgentBackend) (runner.AgentBackend, error) {
 			return piagent.NewAgentBackend(piagent.Options{
 				BackendID: backend.ID,
 				Provider:  backend.Provider,
@@ -1803,7 +1803,7 @@ Work on the issue.
 		timeout:       5 * time.Second,
 		now:           func() time.Time { return now },
 		logger:        slog.New(slog.NewTextHandler(&logBuf, nil)),
-		buildBackend: func(workflowconfig.AgentBackend) (runner.AgentBackend, error) {
+		buildBackend: func(context.Context, workflowconfig.AgentBackend) (runner.AgentBackend, error) {
 			return claudecode.NewAgentBackend(claudecode.Options{
 				CommandFactoryWithArgs: func(ctx context.Context, _ []string) *exec.Cmd {
 					return exec.CommandContext(ctx, "sh", "-c", "printf '%s' \"$1\"", "sh", `{"loggedIn":true,"authMethod":"claude.ai","email":"user@example.com"}`)
@@ -1873,7 +1873,7 @@ func TestProviderUsagePollerCancellationNoGoroutineLeak(t *testing.T) {
 					interval:      time.Hour,
 					timeout:       5 * time.Second,
 					jitter:        func(d time.Duration) time.Duration { return d },
-					buildBackend: func(workflowconfig.AgentBackend) (runner.AgentBackend, error) {
+					buildBackend: func(context.Context, workflowconfig.AgentBackend) (runner.AgentBackend, error) {
 						return fakePollerCatalogAndCapacityBackend{
 							account: "codex-home",
 							list: func(probeCtx context.Context, _ runner.AgentProcessRequest) ([]runner.AgentModel, error) {

@@ -162,7 +162,7 @@ type BootConfig struct {
 
 	remoteHeartbeatTicker  remoterunner.Ticker
 	remoteWorkspaceSupport func() workspacerunner.Support
-	providerPollBackend    func(workflowconfig.AgentBackend) (runner.AgentBackend, error)
+	providerPollBackend    func(context.Context, workflowconfig.AgentBackend) (runner.AgentBackend, error)
 }
 
 type IsolatedRuntimeInfo struct {

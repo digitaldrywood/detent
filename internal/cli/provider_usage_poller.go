@@ -41,7 +41,7 @@ type providerUsagePoller struct {
 	configuration  func() globalconfig.Config
 	usage          *runner.ProviderUsage
 	loadWorkflow   func(context.Context, globalconfig.Project) (workflowconfig.Workflow, error)
-	buildBackend   func(workflowconfig.AgentBackend) (runner.AgentBackend, error)
+	buildBackend   func(context.Context, workflowconfig.AgentBackend) (runner.AgentBackend, error)
 	interval       time.Duration
 	timeout        time.Duration
 	now            func() time.Time
@@ -73,7 +73,7 @@ func runProviderUsagePoller(ctx context.Context, p providerUsagePoller) {
 		}
 	}
 	if p.buildBackend == nil {
-		p.buildBackend = buildAgentBackend
+		p.buildBackend = buildAgentBackendContext
 	}
 	if p.logger == nil {
 		p.logger = slog.Default()
@@ -150,8 +150,6 @@ func (p *providerUsagePoller) pollOnce(ctx context.Context) {
 			p.logger.Warn("provider capacity file load failed", "error", safeProviderPollError(err))
 			if p.capacityFile.path == cfg.Client.ProviderCapacityFile && len(p.capacityFile.reports) > 0 {
 				snapshot.capacityReports = p.capacityFile.reports
-			} else {
-				snapshot.capacityErr = err
 			}
 		}
 	} else {
@@ -174,7 +172,7 @@ func (p providerUsagePoller) pollBackend(ctx context.Context, backendCfg workflo
 	if pollCtx.Err() != nil {
 		return
 	}
-	backend, err := p.buildBackend(backendCfg)
+	backend, err := p.buildBackend(pollCtx, backendCfg)
 	if err != nil {
 		if ctx.Err() != nil {
 			return
