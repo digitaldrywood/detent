@@ -508,8 +508,7 @@ func (s *Service) RecordPreparedLeaseCancellation(ctx context.Context, w tenants
 	if workItem.ID != lease.IssueID {
 		return corestore.ErrNotFound
 	}
-	attemptEvent := leasestore.AttemptEvent{ID: attempt.ID, Fence: leasestore.Fence{LeaseID: lease.LeaseID, FencingToken: lease.FencingToken}, RunID: attempt.RunID,
-		Sequence: attempt.Sequence + 1, Status: "cancelled", DispatchGeneration: attempt.DispatchGeneration, PayloadObjectKey: prepared.PayloadReference.Key, PayloadReference: prepared.PayloadReference, WorkerCleanupRequired: new(s.deps.NativeRunCleanupRequired(prepared.Event.Data)), Failure: s.deps.AttemptFailureSummary(prepared.Event.Data, "cancelled"), Identity: leasestore.NewAttemptIdentity(prepared.Event.Data)}
+	attemptEvent := prepared.cancellationEvent()
 	runAuthority := hubrecords.NativeRunEventAuthority{Scope: scope, OrganizationID: scope.Organization, ProjectID: scope.Project, WorkItem: workItem, Lease: lease, Event: prepared.Event}
 	if err := s.deps.NativeRunEvents.ValidateNativeRunEvent(ctx, w, &runAuthority); err != nil {
 		return err
@@ -597,7 +596,7 @@ func (s *Service) PrepareLeaseCancellationTenant(ctx context.Context, scope hubs
 	if !human && scope.Credential.Runner.RunnerID != "" {
 		data.RunnerID = scope.Credential.Runner.RunnerID
 	}
-	return s.prepareCancelledRunContent(ctx, scope.Organization, scope.Project, lease, attempt, workItem, *data, request.Reason, true)
+	return s.prepareAttemptCancellationContent(ctx, scope, lease, attempt, workItem, event, data, request.Reason)
 }
 
 func (s *Service) PrepareExpiredNativeLeaseCancellation(ctx context.Context, scope hubscope.NativeScope, issueID int64, includeReleased bool) (*PreparedLeaseCancellation, error) {
@@ -651,12 +650,7 @@ func (s *Service) PrepareExpiredNativeLeaseCancellation(ctx context.Context, sco
 			return nil, err
 		}
 	}
-	var prepared *PreparedLeaseCancellation
-	if data == nil {
-		prepared, err = s.prepareAttemptCancellationContent(ctx, scope.Organization, scope.Project, lease, attempt, workItem, reason)
-	} else {
-		prepared, err = s.prepareCancelledRunContent(ctx, scope.Organization, scope.Project, lease, attempt, workItem, *data, reason, true)
-	}
+	prepared, err := s.prepareAttemptCancellationContent(ctx, scope, lease, attempt, workItem, event, data, reason)
 	if err != nil {
 		return nil, err
 	}
@@ -675,19 +669,22 @@ func (p *PreparedLeaseCancellation) AttemptCancellation() *leasestore.AttemptCan
 	if p == nil || !p.Expired {
 		return nil
 	}
+	return &leasestore.AttemptCancellation{Attempt: p.cancellationEvent(), History: p.History}
+}
+
+func (p *PreparedLeaseCancellation) cancellationEvent() leasestore.AttemptEvent {
 	attempt := p.Attempt
-	cancellation := &leasestore.AttemptCancellation{
-		Attempt: leasestore.AttemptEvent{ID: attempt.ID, RunID: attempt.RunID, Fence: leasestore.Fence{LeaseID: attempt.LeaseID, FencingToken: attempt.FencingToken},
-			Sequence: attempt.Sequence + 1, Status: "cancelled", DispatchGeneration: attempt.DispatchGeneration,
-			PayloadObjectKey: p.PayloadReference.Key, PayloadReference: p.PayloadReference, WorkerCleanupRequired: new(p.cleanupRequired), Failure: p.failure, Identity: leasestore.NewAttemptIdentity(p.Event.Data)},
-		History: p.History,
+	event := leasestore.AttemptEvent{
+		ID: attempt.ID, RunID: attempt.RunID, Fence: leasestore.Fence{LeaseID: attempt.LeaseID, FencingToken: attempt.FencingToken},
+		Sequence: attempt.Sequence + 1, Status: "cancelled", DispatchGeneration: attempt.DispatchGeneration,
+		PayloadObjectKey: p.PayloadReference.Key, PayloadReference: p.PayloadReference, WorkerCleanupRequired: new(p.cleanupRequired), Failure: p.failure, Identity: leasestore.NewAttemptIdentity(p.Event.Data),
 	}
 	if p.pendingCheckpoint.Key != "" {
-		cancellation.Attempt.CheckpointObjectKey = &p.pendingCheckpoint.Key
-		cancellation.Attempt.CheckpointReference = p.pendingCheckpoint
-		cancellation.Attempt.CheckpointPreservesSource = new(true)
+		event.CheckpointObjectKey = &p.pendingCheckpoint.Key
+		event.CheckpointReference = p.pendingCheckpoint
+		event.CheckpointPreservesSource = new(true)
 	}
-	return cancellation
+	return event
 }
 
 func (s *Service) readLeaseCancellationRun(ctx context.Context, attempt leasestore.Attempt, event eventstore.Event) (*tracker.NativeRunData, error) {
@@ -708,7 +705,11 @@ func (s *Service) readLeaseCancellationRun(ctx context.Context, attempt leasesto
 	return stored.Data.Run, nil
 }
 
-func (s *Service) prepareAttemptCancellationContent(ctx context.Context, organization tracker.OrganizationID, project tracker.ProjectID, lease leasestore.Lease, attempt leasestore.Attempt, workItem corestore.WorkItem, reason string) (*PreparedLeaseCancellation, error) {
+func (s *Service) prepareAttemptCancellationContent(ctx context.Context, scope hubscope.NativeScope, lease leasestore.Lease, attempt leasestore.Attempt, workItem corestore.WorkItem, event eventstore.Event, data *tracker.NativeRunData, reason string) (*PreparedLeaseCancellation, error) {
+	organization, project := scope.Organization, scope.Project
+	if data != nil && (event.Type != "run.checkpointed" || data.Handoff != nil) {
+		return s.prepareCancelledRunContent(ctx, organization, project, lease, attempt, workItem, *data, reason, true)
+	}
 	if s.deps.RunDetailStore() == nil {
 		return nil, hubapi.NativeRunEventStorageUnavailable()
 	}
@@ -722,6 +723,9 @@ func (s *Service) prepareAttemptCancellationContent(ctx context.Context, organiz
 			if err := hubrecords.ReadTenantAttemptRunPayload(ctx, r, &snapshot); err != nil {
 				return err
 			}
+		}
+		if data != nil {
+			return nil
 		}
 		bound, err := r.LeasePolicy(ctx, tracker.LeaseID(lease.LeaseID))
 		if errors.Is(err, corestore.ErrNotFound) || errors.Is(err, sql.ErrNoRows) {
@@ -738,7 +742,10 @@ func (s *Service) prepareAttemptCancellationContent(ctx context.Context, organiz
 			if mismatch := hubrecords.NativeAttemptRunMismatch(snapshot, run); mismatch != nil {
 				return nil, mismatch
 			}
-			prepared, err := s.prepareCancelledRunContent(ctx, organization, project, lease, attempt, workItem, run, reason, true)
+			if data == nil {
+				data = &run
+			}
+			prepared, err := s.prepareCancelledRunContent(ctx, organization, project, lease, attempt, workItem, *data, reason, true)
 			if err != nil || !run.Handoff.UncertainForgeEffect() {
 				return prepared, err
 			}
@@ -756,11 +763,14 @@ func (s *Service) prepareAttemptCancellationContent(ctx context.Context, organiz
 			return nil, err
 		}
 	}
-	data := tracker.NativeRunData{LeaseID: tracker.LeaseID(attempt.LeaseID), FencingToken: tracker.FencingToken(attempt.FencingToken), RunID: attempt.RunID, AttemptID: attempt.ID, PolicyID: policyID}
-	if lease.RunnerID != nil {
-		data.RunnerID = *lease.RunnerID
+	if data != nil {
+		return s.prepareCancelledRunContent(ctx, organization, project, lease, attempt, workItem, *data, reason, true)
 	}
-	return s.prepareCancelledRunContent(ctx, organization, project, lease, attempt, workItem, data, reason, false)
+	fallback := tracker.NativeRunData{LeaseID: tracker.LeaseID(attempt.LeaseID), FencingToken: tracker.FencingToken(attempt.FencingToken), RunID: attempt.RunID, AttemptID: attempt.ID, PolicyID: policyID}
+	if lease.RunnerID != nil {
+		fallback.RunnerID = *lease.RunnerID
+	}
+	return s.prepareCancelledRunContent(ctx, organization, project, lease, attempt, workItem, fallback, reason, false)
 }
 
 func (s *Service) prepareCancelledRunContent(ctx context.Context, organization tracker.OrganizationID, project tracker.ProjectID, lease leasestore.Lease, attempt leasestore.Attempt, workItem corestore.WorkItem, data tracker.NativeRunData, reason string, validate bool) (*PreparedLeaseCancellation, error) {
