@@ -4,6 +4,8 @@ package project
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"log/slog"
 	"os"
 	"os/exec"
@@ -13,6 +15,8 @@ import (
 	"testing"
 
 	globalconfig "github.com/digitaldrywood/detent/internal/config/global"
+	"github.com/digitaldrywood/detent/internal/runnerauth"
+	"github.com/digitaldrywood/detent/internal/workspace"
 )
 
 func TestRunnerSetupLifecycle(t *testing.T) {
@@ -30,6 +34,7 @@ func TestRunnerSetupLifecycle(t *testing.T) {
 	if err := os.WriteFile(gitConfig, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
+	t.Setenv("GIT_CEILING_DIRECTORIES", os.TempDir())
 	t.Setenv("GIT_CONFIG_GLOBAL", gitConfig)
 	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
 	for _, ref := range []bool{false, true} {
@@ -55,7 +60,19 @@ func TestRunnerSetupLifecycle(t *testing.T) {
 					runWorkflowSourceGit(t, root, "commit", "-m", "setup fixture")
 				}
 			}
-			script := "printf 'run\\n' >> trace\nmkdir -p tools\nprintf '#!/bin/sh\\nprintf cli-ready' > tools/setup-cli\nchmod +x tools/setup-cli\n"
+			traceTarget := "trace"
+			traceFile := filepath.Join(root, "trace")
+			cliPathFile := ""
+			if ref {
+				outDir := t.TempDir()
+				traceFile = filepath.Join(outDir, "trace")
+				traceTarget = traceFile
+				cliPathFile = filepath.Join(outDir, "cli-path")
+			}
+			script := "printf 'run\\n' >> " + traceTarget + "\nmkdir -p tools\nprintf '#!/bin/sh\\nprintf cli-ready' > tools/setup-cli\nchmod +x tools/setup-cli\n"
+			if cliPathFile != "" {
+				script += "printf '%s/tools/setup-cli' \"$PWD\" > " + cliPathFile + "\n"
+			}
 			write(script)
 			if ref {
 				if err := os.WriteFile(filepath.Join(root, "setup.sh"), []byte("exit 9\n"), 0o600); err != nil {
@@ -68,7 +85,7 @@ func TestRunnerSetupLifecycle(t *testing.T) {
 			second := NewRunnerSetup("runner-two", nil, logger)
 			assertRuns := func(want int) {
 				t.Helper()
-				content, err := os.ReadFile(filepath.Join(root, "trace"))
+				content, err := os.ReadFile(traceFile)
 				if err != nil || strings.Count(string(content), "\n") != want {
 					t.Fatalf("setup runs = %q, error = %v; want %d", content, err, want)
 				}
@@ -87,7 +104,15 @@ func TestRunnerSetupLifecycle(t *testing.T) {
 				if err := runner.Prepare(t.Context(), cfg); err != nil {
 					t.Fatal(err)
 				}
-				output, err := exec.CommandContext(t.Context(), filepath.Join(root, "tools", "setup-cli")).Output()
+				cliPath := filepath.Join(root, "tools", "setup-cli")
+				if cliPathFile != "" {
+					raw, err := os.ReadFile(cliPathFile)
+					if err != nil {
+						t.Fatal(err)
+					}
+					cliPath = strings.TrimSpace(string(raw))
+				}
+				output, err := exec.CommandContext(t.Context(), cliPath).Output()
 				if err != nil || string(output) != "cli-ready" {
 					t.Fatalf("next turn CLI = %q, error = %v", output, err)
 				}
@@ -108,7 +133,7 @@ func TestRunnerSetupLifecycle(t *testing.T) {
 				t.Fatal(err)
 			}
 			assertRuns(15)
-			write("printf 'failure\\n' >> trace\nexit 7\n")
+			write("printf 'failure\\n' >> " + traceTarget + "\nexit 7\n")
 			for range 2 {
 				if err := first.Prepare(t.Context(), cfg); err == nil {
 					t.Fatal("failing setup succeeded")
@@ -124,8 +149,8 @@ func TestRunnerSetupLifecycle(t *testing.T) {
 			}
 			assertRuns(18)
 			if ref {
-				if _, err := os.Stat(filepath.Join(root, ".git", "detent-runner-setup")); !os.IsNotExist(err) {
-					t.Fatalf("stateless setup created a reusable local receipt: %v", err)
+				if matches, err := filepath.Glob(filepath.Join(root, ".git", "detent-runner-setup*.marker")); err != nil || len(matches) > 0 {
+					t.Fatalf("stateless setup created a reusable local receipt: %v %v", matches, err)
 				}
 				for range 2 {
 					if err := first.Prepare(t.Context(), cfg); err != nil {
@@ -178,5 +203,1821 @@ func TestRunnerSetupWithoutLocalStoreRunsEachPreparation(t *testing.T) {
 	trace, err := os.ReadFile(filepath.Join(root, "trace"))
 	if err != nil || string(trace) != "run\nrun\n" {
 		t.Fatalf("setup runs = %q, error = %v", trace, err)
+	}
+}
+
+type memoryRunnerSetupStore struct {
+	mu     sync.Mutex
+	hashes map[string]string
+}
+
+func (m *memoryRunnerSetupStore) ProjectRunnerSetupHash(_ context.Context, runnerID, projectID string) (string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.hashes[runnerID+"\x00"+projectID], nil
+}
+
+func (m *memoryRunnerSetupStore) SetProjectRunnerSetupHash(_ context.Context, runnerID, projectID, hash string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.hashes == nil {
+		m.hashes = make(map[string]string)
+	}
+	m.hashes[runnerID+"\x00"+projectID] = hash
+	return nil
+}
+
+func TestRunnerSetupSelectedCheckoutAndReuse(t *testing.T) {
+	for _, entry := range os.Environ() {
+		key, _, _ := strings.Cut(entry, "=")
+		if strings.HasPrefix(key, "GIT_") {
+			t.Setenv(key, "")
+			if err := os.Unsetenv(key); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	gitConfig := filepath.Join(t.TempDir(), "gitconfig")
+	if err := os.WriteFile(gitConfig, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GIT_CONFIG_GLOBAL", gitConfig)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+	tests := []struct {
+		name string
+		mode string
+	}{
+		{name: "non-checkout workdir inside repo with workflow ref", mode: "workdir_workspaces_ref"},
+		{name: "stale dirty bootstrap checkout with workflow ref", mode: "stale_checkout_ref"},
+		{name: "matching head with untracked sentinel at install path", mode: "matching_head_untracked_sentinel"},
+		{name: "matching head with assume-unchanged manifest edit", mode: "matching_head_assume_unchanged"},
+		{name: "clean sparse checkout at matching head with workflow ref", mode: "sparse_checkout_ref"},
+		{name: "legacy non-checkout workdir with source_root", mode: "legacy_source_root"},
+		{name: "legacy non-checkout workdir via workflow path", mode: "legacy_workflow_path"},
+		{name: "legacy non-checkout workdir via nested workflow path", mode: "legacy_nested_workflow_path"},
+		{name: "symlinked hook to non-executable sibling in workflow ref", mode: "symlink_hook_ref"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := initWorkflowSourceRepo(t)
+			outDir := t.TempDir()
+			traceFile := filepath.Join(outDir, "trace")
+			manifestOut := filepath.Join(outDir, "manifest")
+			cliPathOut := filepath.Join(outDir, "cli-path")
+
+			writeFile := func(dir, rel, content string) {
+				t.Helper()
+				full := filepath.Join(dir, rel)
+				if err := os.MkdirAll(filepath.Dir(full), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			helperScript := "#!/bin/sh\nset -eu\nif [ ! -f package.json ]; then echo 'MODULE_NOT_FOUND: package.json' >&2; exit 1; fi\ncat package.json > " + manifestOut + "\nmkdir -p tools/bin\nprintf '#!/bin/sh\\nprintf cli-ready' > tools/bin/setup-cli\nchmod +x tools/bin/setup-cli\nprintf '%s/tools/bin/setup-cli' \"$PWD\" > " + cliPathOut + "\nprintf 'run\\n' >> " + traceFile + "\n"
+			hookScript := "#!/bin/sh\nset -eu\nif [ ! -f tools/scripts/runner-setup.ts ]; then echo 'MODULE_NOT_FOUND: tools/scripts/runner-setup.ts' >&2; exit 1; fi\nsh tools/scripts/runner-setup.ts\n"
+
+			var cfg globalconfig.Project
+			var dirtyFile string
+			var dirtyContent string
+			var expectedHead string
+
+			switch tc.mode {
+			case "workdir_workspaces_ref":
+				writeFile(repo, "WORKFLOW.md", "---\ntracker:\n  kind: hub_native\nhooks:\n  runner_setup: tools/scripts/runner-setup.sh\n  shell: sh\n---\nRun work.\n")
+				writeFile(repo, "package.json", `{"name":"example","version":"2.0.0"}`)
+				writeFile(repo, "tools/scripts/runner-setup.ts", helperScript)
+				writeFile(repo, "tools/scripts/runner-setup.sh", hookScript)
+				runWorkflowSourceGit(t, repo, "add", "WORKFLOW.md", "package.json", "tools/scripts/runner-setup.ts", "tools/scripts/runner-setup.sh")
+				runWorkflowSourceGit(t, repo, "commit", "-m", "add setup helper and manifest")
+
+				workspacesDir := filepath.Join(repo, "workspaces")
+				if err := os.MkdirAll(filepath.Join(workspacesDir, "active-issue"), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				cfg = globalconfig.Project{
+					ID:          "project-workspaces-ref",
+					Workdir:     workspacesDir,
+					Workflow:    "WORKFLOW.md",
+					WorkflowRef: "HEAD",
+				}
+
+			case "stale_checkout_ref":
+				writeFile(repo, "package.json", `{"name":"example","version":"1.0.0"}`)
+				runWorkflowSourceGit(t, repo, "add", "package.json")
+				runWorkflowSourceGit(t, repo, "commit", "-m", "stale base commit")
+				expectedHead = strings.TrimSpace(runWorkflowSourceGit(t, repo, "rev-parse", "HEAD"))
+
+				runWorkflowSourceGit(t, repo, "checkout", "-b", "newer-setup")
+				writeFile(repo, "WORKFLOW.md", "---\ntracker:\n  kind: hub_native\nhooks:\n  runner_setup: tools/scripts/runner-setup.sh\n  shell: sh\n---\nRun work.\n")
+				writeFile(repo, "package.json", `{"name":"example","version":"2.0.0"}`)
+				writeFile(repo, "tools/scripts/runner-setup.ts", helperScript)
+				writeFile(repo, "tools/scripts/runner-setup.sh", hookScript)
+				runWorkflowSourceGit(t, repo, "add", "WORKFLOW.md", "package.json", "tools/scripts/runner-setup.ts", "tools/scripts/runner-setup.sh")
+				runWorkflowSourceGit(t, repo, "commit", "-m", "newer setup revision")
+
+				runWorkflowSourceGit(t, repo, "checkout", expectedHead)
+				dirtyFile = filepath.Join(repo, "dirty.txt")
+				if err := os.WriteFile(dirtyFile, []byte("keep-me\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				cfg = globalconfig.Project{
+					ID:          "project-stale-ref",
+					Workdir:     repo,
+					Workflow:    "WORKFLOW.md",
+					WorkflowRef: "refs/heads/newer-setup",
+				}
+
+			case "matching_head_untracked_sentinel":
+				writeFile(repo, "WORKFLOW.md", "---\ntracker:\n  kind: hub_native\nhooks:\n  runner_setup: tools/scripts/runner-setup.sh\n  shell: sh\n---\nRun work.\n")
+				writeFile(repo, "package.json", `{"name":"example","version":"2.0.0"}`)
+				writeFile(repo, "tools/scripts/runner-setup.ts", helperScript)
+				writeFile(repo, "tools/scripts/runner-setup.sh", hookScript)
+				runWorkflowSourceGit(t, repo, "add", "WORKFLOW.md", "package.json", "tools/scripts/runner-setup.ts", "tools/scripts/runner-setup.sh")
+				runWorkflowSourceGit(t, repo, "commit", "-m", "matching head setup revision")
+				expectedHead = strings.TrimSpace(runWorkflowSourceGit(t, repo, "rev-parse", "HEAD"))
+
+				dirtyFile = filepath.Join(repo, "tools", "bin", "setup-cli")
+				dirtyContent = "keep-me\n"
+				writeFile(repo, "tools/bin/setup-cli", dirtyContent)
+				cfg = globalconfig.Project{
+					ID:          "project-matching-head-sentinel",
+					Workdir:     repo,
+					Workflow:    "WORKFLOW.md",
+					WorkflowRef: "HEAD",
+				}
+
+			case "matching_head_assume_unchanged":
+				writeFile(repo, "WORKFLOW.md", "---\ntracker:\n  kind: hub_native\nhooks:\n  runner_setup: tools/scripts/runner-setup.sh\n  shell: sh\n---\nRun work.\n")
+				writeFile(repo, "package.json", `{"name":"example","version":"2.0.0"}`)
+				writeFile(repo, "tools/scripts/runner-setup.ts", helperScript)
+				writeFile(repo, "tools/scripts/runner-setup.sh", hookScript)
+				runWorkflowSourceGit(t, repo, "add", "WORKFLOW.md", "package.json", "tools/scripts/runner-setup.ts", "tools/scripts/runner-setup.sh")
+				runWorkflowSourceGit(t, repo, "commit", "-m", "matching head assume-unchanged revision")
+				expectedHead = strings.TrimSpace(runWorkflowSourceGit(t, repo, "rev-parse", "HEAD"))
+
+				runWorkflowSourceGit(t, repo, "update-index", "--assume-unchanged", "package.json")
+				dirtyFile = filepath.Join(repo, "package.json")
+				dirtyContent = `{"name":"example","version":"9.9.9-local"}`
+				writeFile(repo, "package.json", dirtyContent)
+				if status := strings.TrimSpace(runWorkflowSourceGit(t, repo, "status", "--porcelain=v1")); status != "" {
+					t.Fatalf("expected empty porcelain status with assume-unchanged edit, status = %q", status)
+				}
+				cfg = globalconfig.Project{
+					ID:          "project-matching-head-assume-unchanged",
+					Workdir:     repo,
+					Workflow:    "WORKFLOW.md",
+					WorkflowRef: "HEAD",
+				}
+
+			case "sparse_checkout_ref":
+				writeFile(repo, "WORKFLOW.md", "---\ntracker:\n  kind: hub_native\nhooks:\n  runner_setup: setup.sh\n  shell: sh\n---\nRun work.\n")
+				writeFile(repo, "package.json", `{"name":"example","version":"2.0.0"}`)
+				writeFile(repo, "tools/scripts/runner-setup.ts", helperScript)
+				writeFile(repo, "setup.sh", hookScript)
+				runWorkflowSourceGit(t, repo, "add", "WORKFLOW.md", "package.json", "tools/scripts/runner-setup.ts", "setup.sh")
+				runWorkflowSourceGit(t, repo, "commit", "-m", "sparse checkout setup revision")
+				expectedHead = strings.TrimSpace(runWorkflowSourceGit(t, repo, "rev-parse", "HEAD"))
+				runWorkflowSourceGit(t, repo, "sparse-checkout", "init", "--cone")
+				if _, err := os.Stat(filepath.Join(repo, "tools")); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("expected sparse checkout to omit tools directory, stat err = %v", err)
+				}
+				if status := strings.TrimSpace(runWorkflowSourceGit(t, repo, "status", "--porcelain=v1")); status != "" {
+					t.Fatalf("expected clean sparse checkout, status = %q", status)
+				}
+				cfg = globalconfig.Project{
+					ID:          "project-sparse-ref",
+					Workdir:     repo,
+					Workflow:    "WORKFLOW.md",
+					WorkflowRef: "HEAD",
+				}
+
+			case "legacy_source_root":
+				workspacesDir := t.TempDir()
+				if err := os.MkdirAll(filepath.Join(workspacesDir, "issue-1"), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				writeFile(repo, "WORKFLOW.md", "---\ntracker:\n  kind: hub_native\nworkspace:\n  kind: local_git\n  source_root: "+repo+"\nhooks:\n  runner_setup: tools/scripts/runner-setup.sh\n  shell: sh\n---\nRun work.\n")
+				writeFile(repo, "package.json", `{"name":"example","version":"2.0.0"}`)
+				writeFile(repo, "tools/scripts/runner-setup.ts", helperScript)
+				writeFile(repo, "tools/scripts/runner-setup.sh", hookScript)
+				cfg = globalconfig.Project{
+					ID:       "project-legacy-source-root",
+					Workdir:  workspacesDir,
+					Workflow: filepath.Join(repo, "WORKFLOW.md"),
+				}
+
+			case "legacy_workflow_path":
+				workspacesDir := t.TempDir()
+				if err := os.MkdirAll(filepath.Join(workspacesDir, "issue-1"), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				writeFile(workspacesDir, "tools/scripts/runner-setup.sh", "#!/bin/sh\necho 'STALE_WORKDIR_HOOK' >&2\nexit 42\n")
+				writeFile(repo, "WORKFLOW.md", "---\ntracker:\n  kind: hub_native\nhooks:\n  runner_setup: tools/scripts/runner-setup.sh\n  shell: sh\n---\nRun work.\n")
+				writeFile(repo, "package.json", `{"name":"example","version":"2.0.0"}`)
+				writeFile(repo, "tools/scripts/runner-setup.ts", helperScript)
+				writeFile(repo, "tools/scripts/runner-setup.sh", hookScript)
+				cfg = globalconfig.Project{
+					ID:       "project-legacy-workflow-path",
+					Workdir:  workspacesDir,
+					Workflow: filepath.Join(repo, "WORKFLOW.md"),
+				}
+
+			case "legacy_nested_workflow_path":
+				workspacesDir := t.TempDir()
+				if err := os.MkdirAll(filepath.Join(workspacesDir, "issue-1"), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				writeFile(workspacesDir, "tools/scripts/runner-setup.sh", "#!/bin/sh\necho 'STALE_WORKDIR_HOOK' >&2\nexit 42\n")
+				writeFile(repo, "config/WORKFLOW.md", "---\ntracker:\n  kind: hub_native\nhooks:\n  runner_setup: tools/scripts/runner-setup.sh\n  shell: sh\n---\nRun work.\n")
+				writeFile(repo, "config/package.json", `{"name":"example","version":"0.1.0"}`)
+				writeFile(repo, "config/tools/scripts/runner-setup.sh", "#!/bin/sh\necho 'STALE_NESTED_HOOK' >&2\nexit 43\n")
+				writeFile(repo, "package.json", `{"name":"example","version":"2.0.0"}`)
+				writeFile(repo, "tools/scripts/runner-setup.ts", helperScript)
+				writeFile(repo, "tools/scripts/runner-setup.sh", hookScript)
+				cfg = globalconfig.Project{
+					ID:       "project-legacy-nested-workflow-path",
+					Workdir:  workspacesDir,
+					Workflow: filepath.Join(repo, "config", "WORKFLOW.md"),
+				}
+
+			case "symlink_hook_ref":
+				writeFile(repo, "package.json", `{"name":"example","version":"1.0.0"}`)
+				runWorkflowSourceGit(t, repo, "add", "package.json")
+				runWorkflowSourceGit(t, repo, "commit", "-m", "stale base commit")
+				expectedHead = strings.TrimSpace(runWorkflowSourceGit(t, repo, "rev-parse", "HEAD"))
+
+				runWorkflowSourceGit(t, repo, "checkout", "-b", "newer-setup")
+				writeFile(repo, "WORKFLOW.md", "---\ntracker:\n  kind: hub_native\nhooks:\n  runner_setup: tools/setup.sh\n  shell: sh\n---\nRun work.\n")
+				writeFile(repo, "package.json", `{"name":"example","version":"2.0.0"}`)
+				writeFile(repo, "tools/impl.sh", helperScript)
+				if err := os.Symlink("impl.sh", filepath.Join(repo, "tools", "setup.sh")); err != nil {
+					t.Fatal(err)
+				}
+				runWorkflowSourceGit(t, repo, "add", "WORKFLOW.md", "package.json", "tools/impl.sh", "tools/setup.sh")
+				runWorkflowSourceGit(t, repo, "commit", "-m", "symlinked setup revision")
+
+				runWorkflowSourceGit(t, repo, "checkout", expectedHead)
+				dirtyFile = filepath.Join(repo, "dirty.txt")
+				if err := os.WriteFile(dirtyFile, []byte("keep-me\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				cfg = globalconfig.Project{
+					ID:          "project-symlink-ref",
+					Workdir:     repo,
+					Workflow:    "WORKFLOW.md",
+					WorkflowRef: "refs/heads/newer-setup",
+				}
+			}
+
+			localStore := &memoryRunnerSetupStore{}
+			setup := NewRunnerSetup("runner-one", localStore, nil)
+
+			if err := setup.Prepare(t.Context(), cfg); err != nil {
+				t.Fatalf("first Prepare failed: %v", err)
+			}
+			gotManifest, err := os.ReadFile(manifestOut)
+			if err != nil || string(gotManifest) != `{"name":"example","version":"2.0.0"}` {
+				t.Fatalf("manifest read = %q, err = %v; want version 2.0.0", gotManifest, err)
+			}
+			gotTrace, err := os.ReadFile(traceFile)
+			if err != nil || strings.Count(string(gotTrace), "\n") != 1 {
+				t.Fatalf("first setup runs = %q, err = %v; want 1", gotTrace, err)
+			}
+			cliPathBytes, err := os.ReadFile(cliPathOut)
+			if err != nil {
+				t.Fatalf("read installed CLI path: %v", err)
+			}
+			installedCLI := strings.TrimSpace(string(cliPathBytes))
+			if out, err := exec.CommandContext(t.Context(), installedCLI).Output(); err != nil || string(out) != "cli-ready" {
+				t.Fatalf("checkout-relative CLI after first Prepare = %q, err = %v", out, err)
+			}
+
+			if err := setup.Prepare(t.Context(), cfg); err != nil {
+				t.Fatalf("second Prepare failed: %v", err)
+			}
+			gotTrace, err = os.ReadFile(traceFile)
+			if err != nil || strings.Count(string(gotTrace), "\n") != 1 {
+				t.Fatalf("reused setup runs = %q, err = %v; want 1", gotTrace, err)
+			}
+			if out, err := exec.CommandContext(t.Context(), installedCLI).Output(); err != nil || string(out) != "cli-ready" {
+				t.Fatalf("checkout-relative CLI after cached Prepare = %q, err = %v", out, err)
+			}
+
+			if tc.mode == "legacy_nested_workflow_path" {
+				if err := os.Remove(filepath.Join(repo, "tools", "scripts", "runner-setup.sh")); err != nil {
+					t.Fatal(err)
+				}
+				err := setup.Prepare(t.Context(), cfg)
+				if err == nil {
+					t.Fatal("Prepare succeeded after removing root hook despite stale copies")
+				}
+				if strings.Contains(err.Error(), "STALE_NESTED_HOOK") || strings.Contains(err.Error(), "STALE_WORKDIR_HOOK") {
+					t.Fatalf("missing root hook executed stale copy: %v", err)
+				}
+				gotTrace, err = os.ReadFile(traceFile)
+				if err != nil || strings.Count(string(gotTrace), "\n") != 1 {
+					t.Fatalf("setup runs after removing root hook = %q, err = %v; want 1", gotTrace, err)
+				}
+			}
+
+			if tc.mode == "symlink_hook_ref" {
+				updateDir := filepath.Join(t.TempDir(), "update")
+				runWorkflowSourceGit(t, repo, "worktree", "add", updateDir, "newer-setup")
+				writeFile(updateDir, "tools/impl.sh", helperScript+"# updated target\n")
+				runWorkflowSourceGit(t, updateDir, "add", "tools/impl.sh")
+				runWorkflowSourceGit(t, updateDir, "commit", "-m", "update symlink target")
+				runWorkflowSourceGit(t, repo, "worktree", "remove", "--force", updateDir)
+
+				if err := setup.Prepare(t.Context(), cfg); err != nil {
+					t.Fatalf("third Prepare after target update failed: %v", err)
+				}
+				gotTrace, err = os.ReadFile(traceFile)
+				if err != nil || strings.Count(string(gotTrace), "\n") != 2 {
+					t.Fatalf("setup runs after target update = %q, err = %v; want 2", gotTrace, err)
+				}
+			}
+
+			if tc.mode == "stale_checkout_ref" {
+				setupCheckoutDir := filepath.Dir(filepath.Dir(filepath.Dir(installedCLI)))
+				if err := os.RemoveAll(setupCheckoutDir); err != nil {
+					t.Fatal(err)
+				}
+				if err := setup.Prepare(t.Context(), cfg); err != nil {
+					t.Fatalf("Prepare after removed managed setup checkout failed: %v", err)
+				}
+				gotTrace, err = os.ReadFile(traceFile)
+				if err != nil || strings.Count(string(gotTrace), "\n") != 2 {
+					t.Fatalf("setup runs after removed managed setup checkout = %q, err = %v; want 2", gotTrace, err)
+				}
+				if out, err := exec.CommandContext(t.Context(), installedCLI).Output(); err != nil || string(out) != "cli-ready" {
+					t.Fatalf("checkout-relative CLI after managed setup checkout recreation = %q, err = %v", out, err)
+				}
+
+				if err := os.RemoveAll(setupCheckoutDir); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.MkdirAll(setupCheckoutDir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := setup.Prepare(t.Context(), cfg); err != nil {
+					t.Fatalf("Prepare after empty replacement managed setup directory failed: %v", err)
+				}
+				gotTrace, err = os.ReadFile(traceFile)
+				if err != nil || strings.Count(string(gotTrace), "\n") != 3 {
+					t.Fatalf("setup runs after empty replacement managed setup directory = %q, err = %v; want 3", gotTrace, err)
+				}
+				if out, err := exec.CommandContext(t.Context(), installedCLI).Output(); err != nil || string(out) != "cli-ready" {
+					t.Fatalf("checkout-relative CLI after empty replacement managed setup directory = %q, err = %v", out, err)
+				}
+
+				updateDir := filepath.Join(t.TempDir(), "update-helper")
+				runWorkflowSourceGit(t, repo, "worktree", "add", updateDir, "newer-setup")
+				writeFile(updateDir, "package.json", `{"name":"example","version":"3.0.0"}`)
+				writeFile(updateDir, "tools/scripts/runner-setup.ts", helperScript+"# updated helper\n")
+				runWorkflowSourceGit(t, updateDir, "add", "package.json", "tools/scripts/runner-setup.ts")
+				runWorkflowSourceGit(t, updateDir, "commit", "-m", "update helper and manifest with unchanged hook")
+				runWorkflowSourceGit(t, repo, "worktree", "remove", "--force", updateDir)
+
+				if err := setup.Prepare(t.Context(), cfg); err != nil {
+					t.Fatalf("Prepare after ref advance with unchanged hook failed: %v", err)
+				}
+				gotManifest, err = os.ReadFile(manifestOut)
+				if err != nil || string(gotManifest) != `{"name":"example","version":"3.0.0"}` {
+					t.Fatalf("manifest after ref advance = %q, err = %v; want version 3.0.0", gotManifest, err)
+				}
+				gotTrace, err = os.ReadFile(traceFile)
+				if err != nil || strings.Count(string(gotTrace), "\n") != 4 {
+					t.Fatalf("setup runs after ref advance = %q, err = %v; want 4", gotTrace, err)
+				}
+				if err := setup.Prepare(t.Context(), cfg); err != nil {
+					t.Fatalf("cached Prepare after ref advance failed: %v", err)
+				}
+				gotTrace, err = os.ReadFile(traceFile)
+				if err != nil || strings.Count(string(gotTrace), "\n") != 4 {
+					t.Fatalf("reused setup runs after ref advance = %q, err = %v; want 4", gotTrace, err)
+				}
+			}
+
+			if expectedHead != "" {
+				actualHead := strings.TrimSpace(runWorkflowSourceGit(t, repo, "rev-parse", "HEAD"))
+				if actualHead != expectedHead {
+					t.Fatalf("stale checkout HEAD mutated: got %s, want %s", actualHead, expectedHead)
+				}
+				if dirtyFile != "" {
+					wantDirty := dirtyContent
+					if wantDirty == "" {
+						wantDirty = "keep-me\n"
+					}
+					if dirty, err := os.ReadFile(dirtyFile); err != nil || string(dirty) != wantDirty {
+						t.Fatalf("dirty file in stale checkout was modified: %q, want %q, err = %v", dirty, wantDirty, err)
+					}
+				}
+				if tc.mode == "sparse_checkout_ref" {
+					if _, err := os.Stat(filepath.Join(repo, "tools")); !errors.Is(err, os.ErrNotExist) {
+						t.Fatalf("sparse checkout was materialized: tools stat err = %v", err)
+					}
+					if sparse := strings.TrimSpace(runWorkflowSourceGit(t, repo, "config", "--bool", "--get", "core.sparseCheckout")); sparse != "true" {
+						t.Fatalf("sparse checkout config changed: got %q, want true", sparse)
+					}
+				}
+				worktrees := runWorkflowSourceGit(t, repo, "worktree", "list", "--porcelain")
+				if count := strings.Count(worktrees, "detent-runner-setup-"); count != 1 {
+					t.Fatalf("expected exactly 1 managed setup worktree, got %d:\n%s", count, worktrees)
+				}
+			}
+		})
+	}
+
+	t.Run("matching head with ignored local helper absent from commit", func(t *testing.T) {
+		repo := initWorkflowSourceRepo(t)
+		writeFile := func(dir, rel, content string) {
+			t.Helper()
+			full := filepath.Join(dir, rel)
+			if err := os.MkdirAll(filepath.Dir(full), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		writeFile(repo, ".gitignore", "dist/\n")
+		writeFile(repo, "WORKFLOW.md", "---\ntracker:\n  kind: hub_native\nhooks:\n  runner_setup: tools/scripts/runner-setup.sh\n  shell: sh\n---\nRun work.\n")
+		writeFile(repo, "package.json", `{"name":"example","version":"2.0.0"}`)
+		writeFile(repo, "tools/scripts/runner-setup.sh", "#!/bin/sh\nset -eu\nif [ ! -f dist/setup.js ]; then echo 'MODULE_NOT_FOUND: dist/setup.js' >&2; exit 1; fi\nsh dist/setup.js\n")
+		runWorkflowSourceGit(t, repo, "add", ".gitignore", "WORKFLOW.md", "package.json", "tools/scripts/runner-setup.sh")
+		runWorkflowSourceGit(t, repo, "commit", "-m", "commit hook without ignored dist helper")
+		expectedHead := strings.TrimSpace(runWorkflowSourceGit(t, repo, "rev-parse", "HEAD"))
+
+		ignoredHelper := filepath.Join(repo, "dist", "setup.js")
+		ignoredContent := "#!/bin/sh\necho local-ignored-helper\n"
+		writeFile(repo, "dist/setup.js", ignoredContent)
+		if status := strings.TrimSpace(runWorkflowSourceGit(t, repo, "status", "--porcelain=v1")); status != "" {
+			t.Fatalf("expected empty porcelain status with ignored helper, status = %q", status)
+		}
+
+		cfg := globalconfig.Project{
+			ID:          "project-matching-head-ignored-helper",
+			Workdir:     repo,
+			Workflow:    "WORKFLOW.md",
+			WorkflowRef: "HEAD",
+		}
+		localStore := &memoryRunnerSetupStore{}
+		setup := NewRunnerSetup("runner-one", localStore, nil)
+
+		err := setup.Prepare(t.Context(), cfg)
+		if err == nil {
+			t.Fatal("expected Prepare to fail when dist/setup.js is absent from selected commit")
+		}
+		if !strings.Contains(err.Error(), "MODULE_NOT_FOUND: dist/setup.js") {
+			t.Fatalf("error missing expected helper diagnostic: %v", err)
+		}
+		if actualHead := strings.TrimSpace(runWorkflowSourceGit(t, repo, "rev-parse", "HEAD")); actualHead != expectedHead {
+			t.Fatalf("checkout HEAD mutated: got %s, want %s", actualHead, expectedHead)
+		}
+		if got, readErr := os.ReadFile(ignoredHelper); readErr != nil || string(got) != ignoredContent {
+			t.Fatalf("ignored local helper was modified: %q, want %q, err = %v", got, ignoredContent, readErr)
+		}
+	})
+
+	t.Run("matching head with submodule helper", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			deinit bool
+		}{
+			{name: "ignored dirty submodule helper"},
+			{name: "deinitialized submodule helper", deinit: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				subRepo := initWorkflowSourceRepo(t)
+				writeFile := func(dir, rel, content string) {
+					t.Helper()
+					full := filepath.Join(dir, rel)
+					if err := os.MkdirAll(filepath.Dir(full), 0o700); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+
+				committedSentinel := filepath.Join(t.TempDir(), "committed-submodule-ran")
+				writeFile(subRepo, "helper.sh", "#!/bin/sh\nprintf 'committed-submodule-ran\\n' >> "+committedSentinel+"\n")
+				runWorkflowSourceGit(t, subRepo, "add", "helper.sh")
+				runWorkflowSourceGit(t, subRepo, "commit", "-m", "add submodule helper")
+
+				repo := initWorkflowSourceRepo(t)
+				writeFile(repo, "WORKFLOW.md", "---\ntracker:\n  kind: hub_native\nhooks:\n  runner_setup: tools/scripts/runner-setup.sh\n  shell: sh\n---\nRun work.\n")
+				writeFile(repo, "package.json", `{"name":"example","version":"2.0.0"}`)
+				writeFile(repo, "tools/scripts/runner-setup.sh", "#!/bin/sh\nset -eu\nif [ ! -f sub/helper.sh ]; then echo 'MODULE_NOT_FOUND: sub/helper.sh' >&2; exit 1; fi\nsh sub/helper.sh\n")
+				runWorkflowSourceGit(t, repo, "-c", "protocol.file.allow=always", "submodule", "add", subRepo, "sub")
+				if !tc.deinit {
+					runWorkflowSourceGit(t, repo, "config", "submodule.sub.ignore", "all")
+				}
+				runWorkflowSourceGit(t, repo, "add", "WORKFLOW.md", "package.json", "tools/scripts/runner-setup.sh", ".gitmodules", "sub")
+				runWorkflowSourceGit(t, repo, "commit", "-m", "commit hook with local submodule")
+				expectedHead := strings.TrimSpace(runWorkflowSourceGit(t, repo, "rev-parse", "HEAD"))
+
+				subHelper := filepath.Join(repo, "sub", "helper.sh")
+				editedSentinel := filepath.Join(t.TempDir(), "edited-submodule-ran")
+				editedContent := "#!/bin/sh\nprintf 'edited-submodule-ran\\n' >> " + editedSentinel + "\n"
+				if tc.deinit {
+					runWorkflowSourceGit(t, repo, "submodule", "deinit", "-f", "sub")
+					if _, statErr := os.Stat(filepath.Join(repo, "sub", ".git")); !errors.Is(statErr, os.ErrNotExist) {
+						t.Fatalf("expected deinitialized submodule to omit .git, stat err = %v", statErr)
+					}
+					if _, statErr := os.Stat(subHelper); !errors.Is(statErr, os.ErrNotExist) {
+						t.Fatalf("expected deinitialized submodule to omit helper.sh, stat err = %v", statErr)
+					}
+				} else {
+					writeFile(repo, "sub/helper.sh", editedContent)
+				}
+				if status := strings.TrimSpace(runWorkflowSourceGit(t, repo, "status", "--porcelain=v1")); status != "" {
+					t.Fatalf("expected empty porcelain status, status = %q", status)
+				}
+
+				cfg := globalconfig.Project{
+					ID:          "project-matching-head-submodule-" + strings.ReplaceAll(tc.name, " ", "-"),
+					Workdir:     repo,
+					Workflow:    "WORKFLOW.md",
+					WorkflowRef: "HEAD",
+				}
+				localStore := &memoryRunnerSetupStore{}
+				setup := NewRunnerSetup("runner-one", localStore, nil)
+
+				if err := setup.Prepare(t.Context(), cfg); err != nil {
+					t.Fatalf("Prepare() error = %v", err)
+				}
+				if got, readErr := os.ReadFile(committedSentinel); readErr != nil || string(got) != "committed-submodule-ran\n" {
+					t.Fatalf("committed submodule helper output = %q, want %q, err = %v", got, "committed-submodule-ran\n", readErr)
+				}
+				if actualHead := strings.TrimSpace(runWorkflowSourceGit(t, repo, "rev-parse", "HEAD")); actualHead != expectedHead {
+					t.Fatalf("checkout HEAD mutated: got %s, want %s", actualHead, expectedHead)
+				}
+				if tc.deinit {
+					if _, statErr := os.Stat(filepath.Join(repo, "sub", ".git")); !errors.Is(statErr, os.ErrNotExist) {
+						t.Fatalf("deinitialized submodule was reinitialized (.git stat err = %v)", statErr)
+					}
+					if _, statErr := os.Stat(subHelper); !errors.Is(statErr, os.ErrNotExist) {
+						t.Fatalf("deinitialized submodule checkout was populated (helper stat err = %v)", statErr)
+					}
+				} else {
+					if _, statErr := os.Stat(editedSentinel); !errors.Is(statErr, os.ErrNotExist) {
+						t.Fatalf("locally edited submodule helper was executed (sentinel stat err = %v)", statErr)
+					}
+					if got, readErr := os.ReadFile(subHelper); readErr != nil || string(got) != editedContent {
+						t.Fatalf("edited submodule helper was modified: %q, want %q, err = %v", got, editedContent, readErr)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("cleanup failure preserves unrelated worktree registration", func(t *testing.T) {
+		repo := initWorkflowSourceRepo(t)
+		if err := os.WriteFile(filepath.Join(repo, "base.txt"), []byte("base\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		runWorkflowSourceGit(t, repo, "add", "base.txt")
+		runWorkflowSourceGit(t, repo, "commit", "-m", "base commit")
+		baseHead := strings.TrimSpace(runWorkflowSourceGit(t, repo, "rev-parse", "HEAD"))
+		runWorkflowSourceGit(t, repo, "checkout", "-b", "newer-setup")
+		if err := os.WriteFile(filepath.Join(repo, "WORKFLOW.md"), []byte("---\ntracker:\n  kind: hub_native\nhooks:\n  runner_setup: setup.sh\n  shell: sh\n---\nRun work.\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(repo, "setup.sh"), []byte("#!/bin/sh\nrm -f .git\nexit 1\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		runWorkflowSourceGit(t, repo, "add", "WORKFLOW.md", "setup.sh")
+		runWorkflowSourceGit(t, repo, "commit", "-m", "setup script breaks worktree gitfile and fails")
+		runWorkflowSourceGit(t, repo, "checkout", baseHead)
+
+		unrelatedBase, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		unrelatedDir := filepath.Join(unrelatedBase, "unrelated-worktree")
+		runWorkflowSourceGit(t, repo, "worktree", "add", "--detach", unrelatedDir, "HEAD")
+		offlineDir := unrelatedDir + ".offline"
+		if err := os.Rename(unrelatedDir, offlineDir); err != nil {
+			t.Fatal(err)
+		}
+
+		setup := NewRunnerSetup("runner-cleanup", nil, nil)
+		cfg := globalconfig.Project{
+			ID:          "project-cleanup-failure",
+			Workdir:     repo,
+			Workflow:    "WORKFLOW.md",
+			WorkflowRef: "refs/heads/newer-setup",
+		}
+		if err := setup.Prepare(t.Context(), cfg); err == nil {
+			t.Fatal("expected failing setup to return error")
+		}
+
+		worktrees := runWorkflowSourceGit(t, repo, "worktree", "list", "--porcelain")
+		if strings.Contains(worktrees, "detent-runner-setup-") {
+			t.Fatalf("managed setup worktree leaked after failed setup cleanup:\n%s", worktrees)
+		}
+		if !strings.Contains(worktrees, "worktree "+unrelatedDir) {
+			t.Fatalf("unrelated worktree registration was pruned during cleanup failure:\n%s", worktrees)
+		}
+		if err := os.Rename(offlineDir, unrelatedDir); err != nil {
+			t.Fatal(err)
+		}
+		runWorkflowSourceGit(t, repo, "worktree", "remove", "--force", unrelatedDir)
+	})
+
+	t.Run("stale copied gitfile in managed checkout preserves unrelated active worktree registration", func(t *testing.T) {
+		repo := initWorkflowSourceRepo(t)
+		if err := os.WriteFile(filepath.Join(repo, "base.txt"), []byte("base\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		runWorkflowSourceGit(t, repo, "add", "base.txt")
+		runWorkflowSourceGit(t, repo, "commit", "-m", "base commit")
+		baseHead := strings.TrimSpace(runWorkflowSourceGit(t, repo, "rev-parse", "HEAD"))
+		runWorkflowSourceGit(t, repo, "checkout", "-b", "newer-setup")
+		if err := os.WriteFile(filepath.Join(repo, "WORKFLOW.md"), []byte("---\ntracker:\n  kind: hub_native\nhooks:\n  runner_setup: setup.sh\n  shell: sh\n---\nRun work.\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(repo, "setup.sh"), []byte("#!/bin/sh\necho ok\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		runWorkflowSourceGit(t, repo, "add", "WORKFLOW.md", "setup.sh")
+		runWorkflowSourceGit(t, repo, "commit", "-m", "newer setup revision")
+		runWorkflowSourceGit(t, repo, "checkout", baseHead)
+
+		activeBase, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		activeDir := filepath.Join(activeBase, "active-worktree")
+		runWorkflowSourceGit(t, repo, "worktree", "add", "--detach", activeDir, "HEAD")
+		activeGitFile, err := os.ReadFile(filepath.Join(activeDir, ".git"))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		commonDir, err := runnerSetupGitCommonDir(t.Context(), repo)
+		if err != nil {
+			t.Fatal(err)
+		}
+		managedDir := runnerSetupManagedWorktreeDir(commonDir, "runner-copied-gitfile", "project-copied-gitfile")
+		if err := os.MkdirAll(managedDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(managedDir, ".git"), activeGitFile, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		setup := NewRunnerSetup("runner-copied-gitfile", nil, nil)
+		cfg := globalconfig.Project{
+			ID:          "project-copied-gitfile",
+			Workdir:     repo,
+			Workflow:    "WORKFLOW.md",
+			WorkflowRef: "refs/heads/newer-setup",
+		}
+		if err := setup.Prepare(t.Context(), cfg); err != nil {
+			t.Fatalf("Prepare() error = %v", err)
+		}
+
+		worktrees := runWorkflowSourceGit(t, repo, "worktree", "list", "--porcelain")
+		if !strings.Contains(worktrees, "worktree "+activeDir) {
+			t.Fatalf("active worktree registration was deleted during managed checkout cleanup:\n%s", worktrees)
+		}
+		if gotHead := strings.TrimSpace(runWorkflowSourceGit(t, activeDir, "rev-parse", "HEAD")); gotHead != baseHead {
+			t.Fatalf("active worktree HEAD = %q, want %q", gotHead, baseHead)
+		}
+		runWorkflowSourceGit(t, repo, "worktree", "remove", "--force", activeDir)
+	})
+
+	t.Run("cleanup does not delete linked worktree targeted by managed path symlink", func(t *testing.T) {
+		repo := initWorkflowSourceRepo(t)
+		if err := os.WriteFile(filepath.Join(repo, "base.txt"), []byte("base\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		runWorkflowSourceGit(t, repo, "add", "base.txt")
+		runWorkflowSourceGit(t, repo, "commit", "-m", "base commit")
+		baseHead := strings.TrimSpace(runWorkflowSourceGit(t, repo, "rev-parse", "HEAD"))
+		runWorkflowSourceGit(t, repo, "checkout", "-b", "newer-setup")
+		if err := os.WriteFile(filepath.Join(repo, "WORKFLOW.md"), []byte("---\ntracker:\n  kind: hub_native\nhooks:\n  runner_setup: setup.sh\n  shell: sh\n---\nRun work.\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(repo, "setup.sh"), []byte("#!/bin/sh\necho ok\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		runWorkflowSourceGit(t, repo, "add", "WORKFLOW.md", "setup.sh")
+		runWorkflowSourceGit(t, repo, "commit", "-m", "newer setup revision")
+		runWorkflowSourceGit(t, repo, "checkout", baseHead)
+
+		activeBase, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		activeDir := filepath.Join(activeBase, "active-worktree")
+		runWorkflowSourceGit(t, repo, "worktree", "add", "--detach", activeDir, "HEAD")
+		activeSentinel := filepath.Join(activeDir, "dirty-active.txt")
+		if err := os.WriteFile(activeSentinel, []byte("keep-active\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		commonDir, err := runnerSetupGitCommonDir(t.Context(), repo)
+		if err != nil {
+			t.Fatal(err)
+		}
+		managedDir := runnerSetupManagedWorktreeDir(commonDir, "runner-symlink-target", "project-symlink-target")
+		if err := os.Symlink(activeDir, managedDir); err != nil {
+			t.Fatal(err)
+		}
+
+		setup := NewRunnerSetup("runner-symlink-target", nil, nil)
+		cfg := globalconfig.Project{
+			ID:          "project-symlink-target",
+			Workdir:     repo,
+			Workflow:    "WORKFLOW.md",
+			WorkflowRef: "refs/heads/newer-setup",
+		}
+		if err := setup.Prepare(t.Context(), cfg); err != nil {
+			t.Fatalf("Prepare() error = %v", err)
+		}
+
+		worktrees := runWorkflowSourceGit(t, repo, "worktree", "list", "--porcelain")
+		if !strings.Contains(worktrees, "worktree "+activeDir) {
+			t.Fatalf("active worktree registration was deleted through managed path symlink:\n%s", worktrees)
+		}
+		if got, err := os.ReadFile(activeSentinel); err != nil || string(got) != "keep-active\n" {
+			t.Fatalf("active worktree sentinel = %q, err = %v; want keep-active", got, err)
+		}
+		if gotHead := strings.TrimSpace(runWorkflowSourceGit(t, activeDir, "rev-parse", "HEAD")); gotHead != baseHead {
+			t.Fatalf("active worktree HEAD = %q, want %q", gotHead, baseHead)
+		}
+		runWorkflowSourceGit(t, repo, "worktree", "remove", "--force", activeDir)
+	})
+
+	t.Run("worktree registration lookup stays scoped to managed checkout owner", func(t *testing.T) {
+		repo := initWorkflowSourceRepo(t)
+		commonDir, err := runnerSetupGitCommonDir(t.Context(), repo)
+		if err != nil {
+			t.Fatal(err)
+		}
+		managedDir := runnerSetupManagedWorktreeDir(commonDir, "runner-scoped-lookup", "project-scoped-lookup")
+		unrelatedAdmin := filepath.Join(commonDir, "worktrees", "unrelated-attempt")
+		if err := os.MkdirAll(unrelatedAdmin, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(unrelatedAdmin, "gitdir"), []byte(filepath.Join(managedDir, ".git")+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if got := runnerSetupFindWorktreeAdminDir(t.Context(), managedDir, commonDir, nil); got != "" {
+			t.Fatalf("runnerSetupFindWorktreeAdminDir() = %q, want empty when only unrelated registration exists", got)
+		}
+
+		ownerAdmin := filepath.Join(commonDir, "worktrees", filepath.Base(managedDir))
+		if err := os.MkdirAll(ownerAdmin, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(ownerAdmin, "gitdir"), []byte(filepath.Join(managedDir, ".git")+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if got := runnerSetupFindWorktreeAdminDir(t.Context(), managedDir, commonDir, nil); got != ownerAdmin {
+			t.Fatalf("runnerSetupFindWorktreeAdminDir() = %q, want %q", got, ownerAdmin)
+		}
+	})
+
+	t.Run("separate runners sharing linked checkouts preserve installed tools", func(t *testing.T) {
+		repo := initWorkflowSourceRepo(t)
+		outDir := t.TempDir()
+		traceOne := filepath.Join(outDir, "trace-one")
+		traceTwo := filepath.Join(outDir, "trace-two")
+		cliPathOneFile := filepath.Join(outDir, "cli-one")
+		cliPathTwoFile := filepath.Join(outDir, "cli-two")
+
+		writeFile := func(dir, rel, content string) {
+			t.Helper()
+			full := filepath.Join(dir, rel)
+			if err := os.MkdirAll(filepath.Dir(full), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		writeFile(repo, "package.json", `{"name":"example","version":"1.0.0"}`)
+		runWorkflowSourceGit(t, repo, "add", "package.json")
+		runWorkflowSourceGit(t, repo, "commit", "-m", "base commit")
+		baseHead := strings.TrimSpace(runWorkflowSourceGit(t, repo, "rev-parse", "HEAD"))
+
+		runWorkflowSourceGit(t, repo, "checkout", "-b", "newer-setup")
+		writeFile(repo, "WORKFLOW.md", "---\ntracker:\n  kind: hub_native\nhooks:\n  runner_setup: tools/scripts/runner-setup.sh\n  shell: sh\n---\nRun work.\n")
+		writeFile(repo, "package.json", `{"name":"example","version":"2.0.0"}`)
+		setupScript := "#!/bin/sh\nset -eu\nmkdir -p tools/bin\nprintf '#!/bin/sh\\nprintf cli-ready' > tools/bin/setup-cli\nchmod +x tools/bin/setup-cli\nif [ ! -f " + cliPathOneFile + " ]; then\n  printf '%s/tools/bin/setup-cli' \"$PWD\" > " + cliPathOneFile + "\n  printf 'run\\n' >> " + traceOne + "\nelse\n  printf '%s/tools/bin/setup-cli' \"$PWD\" > " + cliPathTwoFile + "\n  printf 'run\\n' >> " + traceTwo + "\nfi\n"
+		writeFile(repo, "tools/scripts/runner-setup.sh", setupScript)
+		runWorkflowSourceGit(t, repo, "add", "WORKFLOW.md", "package.json", "tools/scripts/runner-setup.sh")
+		runWorkflowSourceGit(t, repo, "commit", "-m", "newer setup revision")
+		runWorkflowSourceGit(t, repo, "checkout", baseHead)
+
+		linkedDir := filepath.Join(t.TempDir(), "linked-checkout")
+		runWorkflowSourceGit(t, repo, "worktree", "add", "--detach", linkedDir, baseHead)
+
+		localStore := &memoryRunnerSetupStore{}
+		first := NewRunnerSetup("runner-one", localStore, nil)
+		second := NewRunnerSetup("runner-two", localStore, nil)
+
+		cfgOne := globalconfig.Project{ID: "project-shared", Workdir: repo, Workflow: "WORKFLOW.md", WorkflowRef: "refs/heads/newer-setup"}
+		cfgTwo := globalconfig.Project{ID: "project-shared", Workdir: linkedDir, Workflow: "WORKFLOW.md", WorkflowRef: "refs/heads/newer-setup"}
+
+		if err := first.Prepare(t.Context(), cfgOne); err != nil {
+			t.Fatalf("first runner Prepare failed: %v", err)
+		}
+		cliOneBytes, err := os.ReadFile(cliPathOneFile)
+		if err != nil {
+			t.Fatalf("read first runner CLI path: %v", err)
+		}
+		cliOne := strings.TrimSpace(string(cliOneBytes))
+
+		if err := second.Prepare(t.Context(), cfgTwo); err != nil {
+			t.Fatalf("second runner Prepare failed: %v", err)
+		}
+		cliTwoBytes, err := os.ReadFile(cliPathTwoFile)
+		if err != nil {
+			t.Fatalf("read second runner CLI path: %v", err)
+		}
+		cliTwo := strings.TrimSpace(string(cliTwoBytes))
+
+		if cliOne == cliTwo {
+			t.Fatalf("distinct runners shared managed setup checkout path %q", cliOne)
+		}
+		if out, err := exec.CommandContext(t.Context(), cliOne).Output(); err != nil || string(out) != "cli-ready" {
+			t.Fatalf("first runner CLI after second runner Prepare = %q, err = %v", out, err)
+		}
+		if out, err := exec.CommandContext(t.Context(), cliTwo).Output(); err != nil || string(out) != "cli-ready" {
+			t.Fatalf("second runner CLI = %q, err = %v", out, err)
+		}
+
+		if err := first.Prepare(t.Context(), cfgOne); err != nil {
+			t.Fatalf("first runner cached Prepare failed: %v", err)
+		}
+		if err := second.Prepare(t.Context(), cfgTwo); err != nil {
+			t.Fatalf("second runner cached Prepare failed: %v", err)
+		}
+		if raw, err := os.ReadFile(traceOne); err != nil || strings.Count(string(raw), "\n") != 1 {
+			t.Fatalf("first runner runs = %q, err = %v; want 1", raw, err)
+		}
+		if raw, err := os.ReadFile(traceTwo); err != nil || strings.Count(string(raw), "\n") != 1 {
+			t.Fatalf("second runner runs = %q, err = %v; want 1", raw, err)
+		}
+		runWorkflowSourceGit(t, repo, "worktree", "remove", "--force", linkedDir)
+	})
+}
+
+func TestRunnerSetupRetainsBoundedRedactedDiagnostics(t *testing.T) {
+	githubToken := "ghp_" + strings.Repeat("1234567890abcdef", 2)
+	const boundarySecret = "short999"
+	const boundaryTailErr = "Error: MODULE_NOT_FOUND\n"
+	padLen := runnerSetupOutputLimit - len(boundarySecret) - 1 - len(boundaryTailErr)
+	boundaryPadding := strings.Repeat("pad ", (padLen-1)/4)
+	boundaryPadding += strings.Repeat(" ", padLen-1-len(boundaryPadding)) + "\n"
+	boundaryPayload := strings.Repeat("p", 200) + "\nAPI_KEY=" + boundarySecret + "\n" + boundaryPadding + boundaryTailErr
+
+	t.Run("complete credential lines", func(t *testing.T) {
+		root := t.TempDir()
+		cfg := globalconfig.Project{ID: "project-diag", Workdir: root, Workflow: filepath.Join(root, "WORKFLOW.md")}
+		if err := os.WriteFile(cfg.Workflow, []byte("---\ntracker:\n  kind: hub_native\nhooks:\n  runner_setup: setup.sh\n  shell: sh\n---\nRun work.\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		script := strings.Join([]string{
+			"i=0; while [ $i -lt 200 ]; do printf 'noise line %04d padding padding padding\\n' \"$i\"; i=$((i+1)); done",
+			"echo 'Authorization: Bearer top-secret-bearer-value' >&2",
+			"echo 'GITHUB_TOKEN=" + githubToken + "' >&2",
+			"echo 'PASSWORD=,sample' >&2",
+			"echo 'PASSWORD=part1,part2' >&2",
+			`printf '%s\n' "+ PASSWORD='pa'\''ss9'" >&2`,
+			`printf '%s\n' "+ API_KEY='trace1'\''trace2 trace3'" >&2`,
+			`printf '%s\n' "+ export 'DB_PASSWORD=exp1'\''exp2 exp3'" >&2`,
+			`printf '%s\n' "+ cli --password 'arg1'\''arg2 arg3'" >&2`,
+			`printf '%s\n' "+ TOKEN='bs\\'\''tail1 tail2'" >&2`,
+			"echo \"ARTIFACTORY_DEPLOYMENT_ACCESS_TOKEN='short-secret-val'\" >&2",
+			"echo \"cli --password 'first second'\" >&2",
+			`printf '%s\n' 'cli --password "quoted\"escaped-secret"' >&2`,
+			"echo 'cli --token \"alpha beta\"' >&2",
+			"echo 'clone https://alice:superpass@example.com/org/repo.git' >&2",
+			`echo "clone https://alice:pa'ss9@example.com/org/repo.git" >&2`,
+			"echo 'clone https://tokenonlysecret@example.com/org/repo.git' >&2",
+			"echo 'DATABASE_URL=postgres://app:dbpass9@db.example.com:5432/detent?sslmode=require' >&2",
+			"echo 'postgresql://admin:shortpw@localhost:5432/app' >&2",
+			"echo 'redis://:rdpw7@cache.example.com:6379/0' >&2",
+			`printf "+ PASSWORD='ml1\nmltail1'\n" >&2`,
+			`printf 'PASSWORD="ml2\nmltail2"\n' >&2`,
+			"echo '+ curl --user alice:cu1pass https://example.com/pkg' >&2",
+			"echo '+ curl --user=alice:cu2pass https://example.com/pkg' >&2",
+			"echo '+ curl -u alice:cu3pass https://example.com/pkg' >&2",
+			`echo "+ curl -u 'alice:cu4pass' https://example.com/pkg" >&2`,
+			"echo '+ curl -ualice:cu5pass https://example.com/pkg' >&2",
+			`printf '%s\n' "PASSWORD='example phrase',suffix9" >&2`,
+			`printf '%s\n' 'cli --password "quoted phrase",flagsuffix9' >&2`,
+			`printf '%s\n' '{"access_token":"json-secret-val","error":"json-diag-kept"}' >&2`,
+			`printf '%s\n' '{"headers":{"Cookie":"session=json-cookie-9","Set-Cookie":["sid=json-setcookie-9"],"Authorization":"Basic anNvbjoxMjM="},"error":"json-header-diag-kept"}' >&2`,
+			`printf '{\n  "headers": {\n    "Cookie": [\n      "session=ml-cookie-1",\n      "other=ml-cookie-2"\n    ]\n  }\n}\n' >&2`,
+			`printf '%s\n' '{"headers":[{"name":"Cookie","value":"session=nv-cookie-9"},{"value":"session=rev-cookie-9","name":"Cookie"},["Cookie","session=tup-cookie-9"]],"error":"nv-header-diag-kept"}' >&2`,
+			`printf '{\n  "headers": [\n    {\n      "name": "Cookie",\n      "value":\n        "session=nv-nl-cookie-9"\n    }\n  ]\n}\n' >&2`,
+			`echo "+ curl --cookie 'session=short123' https://example.com/pkg" >&2`,
+			"echo '+ curl --cookie=session=ckeq123 https://example.com/pkg' >&2",
+			`echo "+ curl -b 'session=ckshort456' https://example.com/pkg" >&2`,
+			"echo '//registry.example.org/:_auth=dXNlcjpwdw==' >&2",
+			"echo 'machine registry.example.org login build password fixture-pass' >&2",
+			`printf 'password: |\n  yml-pw-1\nauth:\n  token: >-\n    yml-tok-1\n    yml-tok-2\n  user: yml-user-kept\n' >&2`,
+			"echo 'Error: MODULE_NOT_FOUND tools/scripts/runner-setup.ts' >&2",
+			"exit 1",
+		}, "\n") + "\n"
+		if err := os.WriteFile(filepath.Join(root, "setup.sh"), []byte(script), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var logs bytes.Buffer
+		logger := slog.New(slog.NewJSONHandler(&logs, nil))
+		setup := NewRunnerSetup("runner-diag", nil, logger)
+
+		err := setup.Prepare(t.Context(), cfg)
+		if err == nil {
+			t.Fatal("expected setup failure")
+		}
+		msg := err.Error()
+		if !strings.Contains(msg, "MODULE_NOT_FOUND") || !strings.Contains(msg, "json-diag-kept") || !strings.Contains(msg, "json-header-diag-kept") || !strings.Contains(msg, "nv-header-diag-kept") || !strings.Contains(msg, "yml-user-kept") {
+			t.Fatalf("error missing diagnostic tail: %q", msg)
+		}
+		if len(msg) > 2500 {
+			t.Fatalf("error output not bounded: len=%d", len(msg))
+		}
+		for _, secret := range []string{"top-secret-bearer-value", githubToken, "sample", "part1", "part2", "ss9", "trace1", "trace2", "trace3", "exp1", "exp2", "exp3", "arg1", "arg2", "arg3", "tail1", "tail2", "short-secret-val", "first", "second", "quoted", "escaped-secret", "alpha", "beta", "superpass", "pa'ss9", "tokenonlysecret", "dbpass9", "shortpw", "rdpw7", "mltail1", "mltail2", "cu1pass", "cu2pass", "cu3pass", "cu4pass", "cu5pass", "suffix9", "flagsuffix9", "json-secret-val", "json-cookie-9", "json-setcookie-9", "anNvbjoxMjM=", "ml-cookie-1", "ml-cookie-2", "nv-cookie-9", "rev-cookie-9", "tup-cookie-9", "nv-nl-cookie-9", "short123", "ckeq123", "ckshort456", "dXNlcjpwdw==", "fixture-pass", "yml-pw-1", "yml-tok-1", "yml-tok-2"} {
+			if strings.Contains(msg, secret) {
+				t.Fatalf("error leaked secret %q: %q", secret, msg)
+			}
+			if strings.Contains(logs.String(), secret) {
+				t.Fatalf("log leaked secret %q: %s", secret, logs.String())
+			}
+		}
+		if !strings.Contains(logs.String(), "MODULE_NOT_FOUND") || !strings.Contains(logs.String(), `"attribution":"instance"`) {
+			t.Fatalf("log missing instance diagnostic: %s", logs.String())
+		}
+	})
+
+	t.Run("truncation boundary after credential field name", func(t *testing.T) {
+		root := t.TempDir()
+		cfg := globalconfig.Project{ID: "project-diag-boundary", Workdir: root, Workflow: filepath.Join(root, "WORKFLOW.md")}
+		if err := os.WriteFile(cfg.Workflow, []byte("---\ntracker:\n  kind: hub_native\nhooks:\n  runner_setup: setup.sh\n  shell: sh\n---\nRun work.\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		payloadPath := filepath.Join(root, "stderr.txt")
+		if err := os.WriteFile(payloadPath, []byte(boundaryPayload), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, "setup.sh"), []byte("cat stderr.txt >&2\nexit 1\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var logs bytes.Buffer
+		logger := slog.New(slog.NewJSONHandler(&logs, nil))
+		setup := NewRunnerSetup("runner-diag", nil, logger)
+
+		err := setup.Prepare(t.Context(), cfg)
+		if err == nil {
+			t.Fatal("expected setup failure")
+		}
+		msg := err.Error()
+		if !strings.Contains(msg, "Error: MODULE_NOT_FOUND") {
+			t.Fatalf("error missing later complete line: %q", msg)
+		}
+		if !strings.Contains(logs.String(), "Error: MODULE_NOT_FOUND") {
+			t.Fatalf("log missing later complete line: %s", logs.String())
+		}
+		if strings.Contains(msg, boundarySecret) {
+			t.Fatalf("error leaked boundary secret %q: %q", boundarySecret, msg)
+		}
+		if strings.Contains(logs.String(), boundarySecret) {
+			t.Fatalf("log leaked boundary secret %q: %s", boundarySecret, logs.String())
+		}
+	})
+
+	t.Run("multiline private key spanning truncation boundary", func(t *testing.T) {
+		root := t.TempDir()
+		cfg := globalconfig.Project{ID: "project-diag-pem", Workdir: root, Workflow: filepath.Join(root, "WORKFLOW.md")}
+		if err := os.WriteFile(cfg.Workflow, []byte("---\ntracker:\n  kind: hub_native\nhooks:\n  runner_setup: setup.sh\n  shell: sh\n---\nRun work.\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		const shortPEMTail = "shortPem99=="
+		pemBodyLine := strings.Repeat("MIIEowIBAAKCAQEA1234567890abcdef", 2) + "\n"
+		pemTail := shortPEMTail + "\n-----END RSA PRIVATE KEY-----\n"
+		tailPadLen := runnerSetupOutputLimit - len(pemTail) - len(boundaryTailErr) - 20
+		tailPad := strings.Repeat("pad ", (tailPadLen-1)/4)
+		tailPad += strings.Repeat(" ", tailPadLen-1-len(tailPad)) + "\n"
+		pemPayload := strings.Repeat("p", 200) + "\n-----BEGIN RSA PRIVATE KEY-----\n" +
+			strings.Repeat(pemBodyLine, 3) + pemTail + tailPad + boundaryTailErr
+		payloadPath := filepath.Join(root, "pem-stderr.txt")
+		if err := os.WriteFile(payloadPath, []byte(pemPayload), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, "setup.sh"), []byte("cat pem-stderr.txt >&2\nexit 1\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var logs bytes.Buffer
+		logger := slog.New(slog.NewJSONHandler(&logs, nil))
+		setup := NewRunnerSetup("runner-diag", nil, logger)
+
+		err := setup.Prepare(t.Context(), cfg)
+		if err == nil {
+			t.Fatal("expected setup failure")
+		}
+		msg := err.Error()
+		if !strings.Contains(msg, "Error: MODULE_NOT_FOUND") {
+			t.Fatalf("error missing later diagnostic: %q", msg)
+		}
+		if !strings.Contains(logs.String(), "Error: MODULE_NOT_FOUND") {
+			t.Fatalf("log missing later diagnostic: %s", logs.String())
+		}
+		for _, leaked := range []string{shortPEMTail, "END RSA PRIVATE KEY"} {
+			if strings.Contains(msg, leaked) {
+				t.Fatalf("error leaked multiline PEM fragment %q: %q", leaked, msg)
+			}
+			if strings.Contains(logs.String(), leaked) {
+				t.Fatalf("log leaked multiline PEM fragment %q: %s", leaked, logs.String())
+			}
+		}
+	})
+
+	t.Run("multiline quoted password spanning truncation boundary", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			opening   string
+			shortTail string
+			closing   string
+		}{
+			{
+				name:      "double quoted",
+				opening:   `PASSWORD="first-line` + "\n" + strings.Repeat("middle-secret-line\n", 4),
+				shortTail: "shortPass99",
+				closing:   "\"\n",
+			},
+			{
+				name:      "single quoted",
+				opening:   "+ PASSWORD='first-line\n" + strings.Repeat("middle-secret-line\n", 4),
+				shortTail: "shortSingle99",
+				closing:   "'\n",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				root := t.TempDir()
+				cfg := globalconfig.Project{ID: "project-diag-quoted-ml", Workdir: root, Workflow: filepath.Join(root, "WORKFLOW.md")}
+				if err := os.WriteFile(cfg.Workflow, []byte("---\ntracker:\n  kind: hub_native\nhooks:\n  runner_setup: setup.sh\n  shell: sh\n---\nRun work.\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				secretTail := tc.shortTail + tc.closing
+				tailPadLen := runnerSetupOutputLimit - len(secretTail) - len(boundaryTailErr) - 20
+				tailPad := strings.Repeat("pad ", (tailPadLen-1)/4)
+				tailPad += strings.Repeat(" ", tailPadLen-1-len(tailPad)) + "\n"
+				payload := strings.Repeat("p", 200) + "\n" + tc.opening + secretTail + tailPad + boundaryTailErr
+				if err := os.WriteFile(filepath.Join(root, "quoted-stderr.txt"), []byte(payload), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(root, "setup.sh"), []byte("cat quoted-stderr.txt >&2\nexit 1\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				var logs bytes.Buffer
+				logger := slog.New(slog.NewJSONHandler(&logs, nil))
+				setup := NewRunnerSetup("runner-diag", nil, logger)
+
+				err := setup.Prepare(t.Context(), cfg)
+				if err == nil {
+					t.Fatal("expected setup failure")
+				}
+				msg := err.Error()
+				if !strings.Contains(msg, "Error: MODULE_NOT_FOUND") {
+					t.Fatalf("error missing later diagnostic: %q", msg)
+				}
+				if !strings.Contains(logs.String(), "Error: MODULE_NOT_FOUND") {
+					t.Fatalf("log missing later diagnostic: %s", logs.String())
+				}
+				if strings.Contains(msg, tc.shortTail) {
+					t.Fatalf("error leaked multiline quoted secret continuation %q: %q", tc.shortTail, msg)
+				}
+				if strings.Contains(logs.String(), tc.shortTail) {
+					t.Fatalf("log leaked multiline quoted secret continuation %q: %s", tc.shortTail, logs.String())
+				}
+			})
+		}
+	})
+
+	t.Run("multiline netrc password spanning truncation boundary", func(t *testing.T) {
+		root := t.TempDir()
+		cfg := globalconfig.Project{ID: "project-diag-netrc-trunc", Workdir: root, Workflow: filepath.Join(root, "WORKFLOW.md")}
+		if err := os.WriteFile(cfg.Workflow, []byte("---\ntracker:\n  kind: hub_native\nhooks:\n  runner_setup: setup.sh\n  shell: sh\n---\nRun work.\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		const netrcPassword = "netrc99"
+		machineLine := "machine registry.example.org\n"
+		netrcRest := "  login build\n  password " + netrcPassword + "\n"
+		tailPadLen := runnerSetupOutputLimit - len(netrcRest) - len(boundaryTailErr) - 10
+		tailPad := strings.Repeat("pad ", (tailPadLen-1)/4)
+		tailPad += strings.Repeat(" ", tailPadLen-1-len(tailPad)) + "\n"
+		payload := strings.Repeat("p", 200) + "\n" + machineLine + netrcRest + tailPad + boundaryTailErr
+		if err := os.WriteFile(filepath.Join(root, "netrc-stderr.txt"), []byte(payload), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, "setup.sh"), []byte("cat netrc-stderr.txt >&2\nexit 1\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var logs bytes.Buffer
+		logger := slog.New(slog.NewJSONHandler(&logs, nil))
+		setup := NewRunnerSetup("runner-diag", nil, logger)
+
+		err := setup.Prepare(t.Context(), cfg)
+		if err == nil {
+			t.Fatal("expected setup failure")
+		}
+		msg := err.Error()
+		if !strings.Contains(msg, "Error: MODULE_NOT_FOUND") {
+			t.Fatalf("error missing later diagnostic: %q", msg)
+		}
+		if !strings.Contains(logs.String(), "Error: MODULE_NOT_FOUND") {
+			t.Fatalf("log missing later diagnostic: %s", logs.String())
+		}
+		if strings.Contains(msg, netrcPassword) {
+			t.Fatalf("error leaked truncated netrc password %q: %q", netrcPassword, msg)
+		}
+		if strings.Contains(logs.String(), netrcPassword) {
+			t.Fatalf("log leaked truncated netrc password %q: %s", netrcPassword, logs.String())
+		}
+	})
+
+	t.Run("multiline JSON cookie array spanning truncation boundary", func(t *testing.T) {
+		root := t.TempDir()
+		cfg := globalconfig.Project{ID: "project-diag-json-array-trunc", Workdir: root, Workflow: filepath.Join(root, "WORKFLOW.md")}
+		if err := os.WriteFile(cfg.Workflow, []byte("---\ntracker:\n  kind: hub_native\nhooks:\n  runner_setup: setup.sh\n  shell: sh\n---\nRun work.\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		const cookieTail = "short123"
+		arrayHead := "{\n  \"headers\": {\n    \"Cookie\": [\n" + strings.Repeat("      \"pad=cookie-line\",\n", 6)
+		arrayTail := "      \"session=" + cookieTail + "\"\n    ]\n  }\n}\n"
+		tailPadLen := runnerSetupOutputLimit - len(arrayTail) - len(boundaryTailErr) - 10
+		tailPad := strings.Repeat("pad ", (tailPadLen-1)/4)
+		tailPad += strings.Repeat(" ", tailPadLen-1-len(tailPad)) + "\n"
+		payload := strings.Repeat("p", 200) + "\n" + arrayHead + arrayTail + tailPad + boundaryTailErr
+		if err := os.WriteFile(filepath.Join(root, "cookie-array-stderr.txt"), []byte(payload), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, "setup.sh"), []byte("cat cookie-array-stderr.txt >&2\nexit 1\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var logs bytes.Buffer
+		logger := slog.New(slog.NewJSONHandler(&logs, nil))
+		setup := NewRunnerSetup("runner-diag", nil, logger)
+
+		err := setup.Prepare(t.Context(), cfg)
+		if err == nil {
+			t.Fatal("expected setup failure")
+		}
+		msg := err.Error()
+		if !strings.Contains(msg, "Error: MODULE_NOT_FOUND") {
+			t.Fatalf("error missing later diagnostic: %q", msg)
+		}
+		if !strings.Contains(logs.String(), "Error: MODULE_NOT_FOUND") {
+			t.Fatalf("log missing later diagnostic: %s", logs.String())
+		}
+		if strings.Contains(msg, cookieTail) {
+			t.Fatalf("error leaked truncated JSON cookie array element %q: %q", cookieTail, msg)
+		}
+		if strings.Contains(logs.String(), cookieTail) {
+			t.Fatalf("log leaked truncated JSON cookie array element %q: %s", cookieTail, logs.String())
+		}
+	})
+
+	t.Run("multiline JSON header name/value cookie record spanning truncation boundary", func(t *testing.T) {
+		for _, tc := range []struct {
+			name       string
+			recordTail string
+		}{
+			{
+				name:       "same line value",
+				recordTail: "      \"value\": \"session=nvtrunc99\"\n    }\n  ]\n}\n",
+			},
+			{
+				name:       "next line value",
+				recordTail: "      \"value\":\n        \"session=nvtrunc99\"\n    }\n  ]\n}\n",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				root := t.TempDir()
+				cfg := globalconfig.Project{ID: "project-diag-header-nv-trunc", Workdir: root, Workflow: filepath.Join(root, "WORKFLOW.md")}
+				if err := os.WriteFile(cfg.Workflow, []byte("---\ntracker:\n  kind: hub_native\nhooks:\n  runner_setup: setup.sh\n  shell: sh\n---\nRun work.\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				const cookieTail = "nvtrunc99"
+				recordHead := "{\n  \"headers\": [\n    {\n      \"name\": \"Cookie\",\n"
+				tailPadLen := runnerSetupOutputLimit - len(tc.recordTail) - len(boundaryTailErr) - 10
+				tailPad := strings.Repeat("pad ", (tailPadLen-1)/4)
+				tailPad += strings.Repeat(" ", tailPadLen-1-len(tailPad)) + "\n"
+				payload := strings.Repeat("p", 200) + "\n" + recordHead + tc.recordTail + tailPad + boundaryTailErr
+				if err := os.WriteFile(filepath.Join(root, "header-nv-stderr.txt"), []byte(payload), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(root, "setup.sh"), []byte("cat header-nv-stderr.txt >&2\nexit 1\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				var logs bytes.Buffer
+				logger := slog.New(slog.NewJSONHandler(&logs, nil))
+				setup := NewRunnerSetup("runner-diag", nil, logger)
+
+				err := setup.Prepare(t.Context(), cfg)
+				if err == nil {
+					t.Fatal("expected setup failure")
+				}
+				msg := err.Error()
+				if !strings.Contains(msg, "Error: MODULE_NOT_FOUND") {
+					t.Fatalf("error missing later diagnostic: %q", msg)
+				}
+				if !strings.Contains(logs.String(), "Error: MODULE_NOT_FOUND") {
+					t.Fatalf("log missing later diagnostic: %s", logs.String())
+				}
+				if strings.Contains(msg, cookieTail) {
+					t.Fatalf("error leaked truncated JSON header name/value cookie %q: %q", cookieTail, msg)
+				}
+				if strings.Contains(logs.String(), cookieTail) {
+					t.Fatalf("log leaked truncated JSON header name/value cookie %q: %s", cookieTail, logs.String())
+				}
+			})
+		}
+	})
+
+	t.Run("multiline JSON password field spanning truncation boundary", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			fieldHead string
+			fieldTail string
+		}{
+			{
+				name:      "quoted next line value",
+				fieldHead: "{\n  \"password\":\n",
+				fieldTail: "    \"pwtrunc99\"\n}\n",
+			},
+			{
+				name:      "array next line value",
+				fieldHead: "{\n  \"password\":\n",
+				fieldTail: "    [\n      \"pwtrunc99\"\n    ]\n}\n",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				root := t.TempDir()
+				cfg := globalconfig.Project{ID: "project-diag-password-nl-trunc", Workdir: root, Workflow: filepath.Join(root, "WORKFLOW.md")}
+				if err := os.WriteFile(cfg.Workflow, []byte("---\ntracker:\n  kind: hub_native\nhooks:\n  runner_setup: setup.sh\n  shell: sh\n---\nRun work.\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				const passwordTail = "pwtrunc99"
+				tailPadLen := runnerSetupOutputLimit - len(tc.fieldTail) - len(boundaryTailErr) - 10
+				tailPad := strings.Repeat("pad ", (tailPadLen-1)/4)
+				tailPad += strings.Repeat(" ", tailPadLen-1-len(tailPad)) + "\n"
+				payload := strings.Repeat("p", 200) + "\n" + tc.fieldHead + tc.fieldTail + tailPad + boundaryTailErr
+				if err := os.WriteFile(filepath.Join(root, "password-nl-stderr.txt"), []byte(payload), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(root, "setup.sh"), []byte("cat password-nl-stderr.txt >&2\nexit 1\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				var logs bytes.Buffer
+				logger := slog.New(slog.NewJSONHandler(&logs, nil))
+				setup := NewRunnerSetup("runner-diag", nil, logger)
+
+				err := setup.Prepare(t.Context(), cfg)
+				if err == nil {
+					t.Fatal("expected setup failure")
+				}
+				msg := err.Error()
+				if !strings.Contains(msg, "Error: MODULE_NOT_FOUND") {
+					t.Fatalf("error missing later diagnostic: %q", msg)
+				}
+				if !strings.Contains(logs.String(), "Error: MODULE_NOT_FOUND") {
+					t.Fatalf("log missing later diagnostic: %s", logs.String())
+				}
+				if strings.Contains(msg, passwordTail) {
+					t.Fatalf("error leaked truncated JSON password %q: %q", passwordTail, msg)
+				}
+				if strings.Contains(logs.String(), passwordTail) {
+					t.Fatalf("log leaked truncated JSON password %q: %s", passwordTail, logs.String())
+				}
+			})
+		}
+	})
+
+	t.Run("multiline JSON header tuple cookie spanning truncation boundary", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			tupleHead string
+			tupleTail string
+		}{
+			{
+				name:      "same line header name",
+				tupleHead: "{\n  \"headers\": [\n    [\"Cookie\",\n",
+				tupleTail: "      \"session=tupletrunc99\"\n    ]\n  ]\n}\n",
+			},
+			{
+				name:      "next line header name",
+				tupleHead: "{\n  \"headers\": [\n    [\n      \"Cookie\",\n",
+				tupleTail: "      \"session=tupletrunc99\"\n    ]\n  ]\n}\n",
+			},
+			{
+				name:      "next line comma and array value",
+				tupleHead: "{\n  \"headers\": [\n    [\n      \"Cookie\"\n      ,\n",
+				tupleTail: "      [\n        \"session=tupletrunc99\"\n      ]\n    ]\n  ]\n}\n",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				root := t.TempDir()
+				cfg := globalconfig.Project{ID: "project-diag-header-tuple-trunc", Workdir: root, Workflow: filepath.Join(root, "WORKFLOW.md")}
+				if err := os.WriteFile(cfg.Workflow, []byte("---\ntracker:\n  kind: hub_native\nhooks:\n  runner_setup: setup.sh\n  shell: sh\n---\nRun work.\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				const cookieTail = "tupletrunc99"
+				tailPadLen := runnerSetupOutputLimit - len(tc.tupleTail) - len(boundaryTailErr) - 10
+				tailPad := strings.Repeat("pad ", (tailPadLen-1)/4)
+				tailPad += strings.Repeat(" ", tailPadLen-1-len(tailPad)) + "\n"
+				payload := strings.Repeat("p", 200) + "\n" + tc.tupleHead + tc.tupleTail + tailPad + boundaryTailErr
+				if err := os.WriteFile(filepath.Join(root, "header-tuple-stderr.txt"), []byte(payload), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(root, "setup.sh"), []byte("cat header-tuple-stderr.txt >&2\nexit 1\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				var logs bytes.Buffer
+				logger := slog.New(slog.NewJSONHandler(&logs, nil))
+				setup := NewRunnerSetup("runner-diag", nil, logger)
+
+				err := setup.Prepare(t.Context(), cfg)
+				if err == nil {
+					t.Fatal("expected setup failure")
+				}
+				msg := err.Error()
+				if !strings.Contains(msg, "Error: MODULE_NOT_FOUND") {
+					t.Fatalf("error missing later diagnostic: %q", msg)
+				}
+				if !strings.Contains(logs.String(), "Error: MODULE_NOT_FOUND") {
+					t.Fatalf("log missing later diagnostic: %s", logs.String())
+				}
+				if strings.Contains(msg, cookieTail) {
+					t.Fatalf("error leaked truncated JSON header tuple cookie %q: %q", cookieTail, msg)
+				}
+				if strings.Contains(logs.String(), cookieTail) {
+					t.Fatalf("log leaked truncated JSON header tuple cookie %q: %s", cookieTail, logs.String())
+				}
+			})
+		}
+	})
+
+	t.Run("YAML block scalar password spanning truncation boundary", func(t *testing.T) {
+		root := t.TempDir()
+		cfg := globalconfig.Project{ID: "project-diag-yaml-block", Workdir: root, Workflow: filepath.Join(root, "WORKFLOW.md")}
+		if err := os.WriteFile(cfg.Workflow, []byte("---\ntracker:\n  kind: hub_native\nhooks:\n  runner_setup: setup.sh\n  shell: sh\n---\nRun work.\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		const yamlSecretTail = "yml-trunc-pw9"
+		prefix := strings.Repeat("noise line padding padding padding\n", 50)
+		blockBody := strings.Repeat("  indented secret line padding\n", 60) + "\n  " + yamlSecretTail + "\n"
+		payload := prefix + "password: |\n" + blockBody + "Error: MODULE_NOT_FOUND\n"
+		if err := os.WriteFile(filepath.Join(root, "stderr.txt"), []byte(payload), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, "setup.sh"), []byte("cat stderr.txt >&2\nexit 1\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var logs bytes.Buffer
+		logger := slog.New(slog.NewJSONHandler(&logs, nil))
+		setup := NewRunnerSetup("runner-diag", nil, logger)
+
+		err := setup.Prepare(t.Context(), cfg)
+		if err == nil {
+			t.Fatal("expected setup failure")
+		}
+		msg := err.Error()
+		if !strings.Contains(msg, "Error: MODULE_NOT_FOUND") {
+			t.Fatalf("error missing later diagnostic: %q", msg)
+		}
+		if !strings.Contains(logs.String(), "Error: MODULE_NOT_FOUND") {
+			t.Fatalf("log missing later diagnostic: %s", logs.String())
+		}
+		if strings.Contains(msg, yamlSecretTail) {
+			t.Fatalf("error leaked YAML block password %q: %q", yamlSecretTail, msg)
+		}
+		if strings.Contains(logs.String(), yamlSecretTail) {
+			t.Fatalf("log leaked YAML block password %q: %s", yamlSecretTail, logs.String())
+		}
+		problems := runnerauth.WorkflowLoadProblems(cfg.ID, err)
+		if len(problems) != 1 || !strings.Contains(problems[0].ErrorOutput, "Error: MODULE_NOT_FOUND") || strings.Contains(problems[0].ErrorOutput, yamlSecretTail) {
+			t.Fatalf("reported problem diagnostics = %+v", problems)
+		}
+	})
+
+	t.Run("YAML inline comment before indented password", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			payload string
+		}{
+			{
+				name:    "inline comment",
+				payload: "password: # configured by CI\n  samplepass\nError: MODULE_NOT_FOUND\n",
+			},
+			{
+				name:    "comment spanning truncation boundary",
+				payload: strings.Repeat("noise line padding padding padding\n", 50) + "password: # " + strings.Repeat("c", 1800) + "\n  # rotated weekly\n  samplepass\nError: MODULE_NOT_FOUND\n",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				root := t.TempDir()
+				cfg := globalconfig.Project{
+					ID:       "prj_yaml_comment_diag",
+					Workdir:  root,
+					Workflow: filepath.Join(root, "WORKFLOW.md"),
+				}
+				if err := os.WriteFile(cfg.Workflow, []byte("---\ntracker:\n  kind: hub_native\nhooks:\n  runner_setup: setup.sh\n  shell: sh\n---\nRun work.\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(root, "stderr.txt"), []byte(tc.payload), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(root, "setup.sh"), []byte("cat stderr.txt >&2\nexit 1\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				var logs bytes.Buffer
+				logger := slog.New(slog.NewJSONHandler(&logs, nil))
+				setup := NewRunnerSetup("runner-diag", nil, logger)
+
+				err := setup.Prepare(t.Context(), cfg)
+				if err == nil {
+					t.Fatal("expected setup failure")
+				}
+				msg := err.Error()
+				if !strings.Contains(msg, "MODULE_NOT_FOUND") {
+					t.Fatalf("error missing diagnostic: %q", msg)
+				}
+				if !strings.Contains(logs.String(), "MODULE_NOT_FOUND") {
+					t.Fatalf("log missing diagnostic: %s", logs.String())
+				}
+				if strings.Contains(msg, "samplepass") {
+					t.Fatalf("error leaked YAML password: %q", msg)
+				}
+				if strings.Contains(logs.String(), "samplepass") {
+					t.Fatalf("log leaked YAML password: %s", logs.String())
+				}
+				problems := runnerauth.WorkflowLoadProblems(cfg.ID, err)
+				if len(problems) != 1 || !strings.Contains(problems[0].ErrorOutput, "MODULE_NOT_FOUND") || strings.Contains(problems[0].ErrorOutput, "samplepass") {
+					t.Fatalf("reported problem diagnostics = %+v", problems)
+				}
+			})
+		}
+	})
+
+	t.Run("YAML multiword plain scalar password", func(t *testing.T) {
+		words := []string{"correct", "horse", "battery", "staple"}
+		for _, tc := range []struct {
+			name    string
+			payload string
+		}{
+			{
+				name:    "same line",
+				payload: "password: correct horse battery staple\nError: MODULE_NOT_FOUND\n",
+			},
+			{
+				name:    "indented next line",
+				payload: "password:\n  correct horse battery staple\nError: MODULE_NOT_FOUND\n",
+			},
+			{
+				name:    "inline comment before indented next line",
+				payload: "password: # configured by CI\n  correct horse battery staple\nError: MODULE_NOT_FOUND\n",
+			},
+			{
+				name:    "comment spanning truncation boundary before indented next line",
+				payload: strings.Repeat("noise line padding padding padding\n", 50) + "password: # " + strings.Repeat("c", 1800) + "\n  correct horse battery staple\nError: MODULE_NOT_FOUND\n",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				root := t.TempDir()
+				cfg := globalconfig.Project{
+					ID:       "prj_yaml_multiword_diag",
+					Workdir:  root,
+					Workflow: filepath.Join(root, "WORKFLOW.md"),
+				}
+				if err := os.WriteFile(cfg.Workflow, []byte("---\ntracker:\n  kind: hub_native\nhooks:\n  runner_setup: setup.sh\n  shell: sh\n---\nRun work.\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(root, "stderr.txt"), []byte(tc.payload), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(root, "setup.sh"), []byte("cat stderr.txt >&2\nexit 1\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				var logs bytes.Buffer
+				logger := slog.New(slog.NewJSONHandler(&logs, nil))
+				setup := NewRunnerSetup("runner-diag", nil, logger)
+
+				err := setup.Prepare(t.Context(), cfg)
+				if err == nil {
+					t.Fatal("expected setup failure")
+				}
+				msg := err.Error()
+				logOutput := logs.String()
+				problems := runnerauth.WorkflowLoadProblems(cfg.ID, err)
+				if !strings.Contains(msg, "Error: MODULE_NOT_FOUND") {
+					t.Fatalf("error missing diagnostic: %q", msg)
+				}
+				if !strings.Contains(logOutput, "Error: MODULE_NOT_FOUND") {
+					t.Fatalf("log missing diagnostic: %s", logOutput)
+				}
+				if len(problems) != 1 || !strings.Contains(problems[0].ErrorOutput, "Error: MODULE_NOT_FOUND") {
+					t.Fatalf("reported problem missing diagnostic: %+v", problems)
+				}
+				for _, word := range words {
+					if strings.Contains(msg, word) {
+						t.Fatalf("error leaked YAML password word %q: %q", word, msg)
+					}
+					if strings.Contains(logOutput, word) {
+						t.Fatalf("log leaked YAML password word %q: %s", word, logOutput)
+					}
+					if strings.Contains(problems[0].ErrorOutput, word) {
+						t.Fatalf("reported problem leaked YAML password word %q: %+v", word, problems)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("failing git worktree checkout filter", func(t *testing.T) {
+		for _, entry := range os.Environ() {
+			key, _, _ := strings.Cut(entry, "=")
+			if strings.HasPrefix(key, "GIT_") {
+				t.Setenv(key, "")
+				if err := os.Unsetenv(key); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		gitConfig := filepath.Join(t.TempDir(), "gitconfig")
+		if err := os.WriteFile(gitConfig, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("GIT_CONFIG_GLOBAL", gitConfig)
+		t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+		repo := initWorkflowSourceRepo(t)
+		if err := os.WriteFile(filepath.Join(repo, "base.txt"), []byte("base\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		runWorkflowSourceGit(t, repo, "add", "base.txt")
+		runWorkflowSourceGit(t, repo, "commit", "-m", "base commit")
+		baseHead := strings.TrimSpace(runWorkflowSourceGit(t, repo, "rev-parse", "HEAD"))
+		runWorkflowSourceGit(t, repo, "checkout", "-b", "newer-setup")
+		if err := os.WriteFile(filepath.Join(repo, "WORKFLOW.md"), []byte("---\ntracker:\n  kind: hub_native\nhooks:\n  runner_setup: setup.sh\n  shell: sh\n---\nRun work.\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(repo, "setup.sh"), []byte("echo ok\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(repo, ".gitattributes"), []byte("filtered.txt filter=failsetup\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(repo, "filtered.txt"), []byte("hello\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		runWorkflowSourceGit(t, repo, "add", "WORKFLOW.md", "setup.sh", ".gitattributes", "filtered.txt")
+		runWorkflowSourceGit(t, repo, "commit", "-m", "add filtered checkout fixture")
+		runWorkflowSourceGit(t, repo, "checkout", baseHead)
+
+		filterScript := filepath.Join(t.TempDir(), "fail-filter.sh")
+		filterBody := strings.Join([]string{
+			"#!/bin/sh",
+			"i=0; while [ $i -lt 200 ]; do printf 'filter noise %04d padding padding padding\\n' \"$i\" >&2; i=$((i+1)); done",
+			"echo 'API_KEY=filter-secret-val' >&2",
+			"echo 'Authorization: Bearer filter-bearer-val' >&2",
+			"echo 'clone https://alice:filterpass@example.com/org/repo.git' >&2",
+			"echo 'Error: FILTER_CHECKOUT_BOOM' >&2",
+			"exit 1",
+		}, "\n") + "\n"
+		if err := os.WriteFile(filterScript, []byte(filterBody), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		runWorkflowSourceGit(t, repo, "config", "filter.failsetup.smudge", filterScript)
+		runWorkflowSourceGit(t, repo, "config", "filter.failsetup.required", "true")
+
+		var logs bytes.Buffer
+		logger := slog.New(slog.NewJSONHandler(&logs, nil))
+		setup := NewRunnerSetup("runner-diag", nil, logger)
+		cfg := globalconfig.Project{
+			ID:          "project-git-fail",
+			Workdir:     repo,
+			Workflow:    "WORKFLOW.md",
+			WorkflowRef: "refs/heads/newer-setup",
+		}
+
+		err := setup.Prepare(t.Context(), cfg)
+		if err == nil {
+			t.Fatal("expected checkout failure")
+		}
+		msg := err.Error()
+		if !strings.Contains(msg, "FILTER_CHECKOUT_BOOM") {
+			t.Fatalf("error missing checkout diagnostic tail: %q", msg)
+		}
+		if len(msg) > 2500 {
+			t.Fatalf("checkout error output not bounded: len=%d", len(msg))
+		}
+		for _, secret := range []string{"filter-secret-val", "filter-bearer-val", "filterpass"} {
+			if strings.Contains(msg, secret) {
+				t.Fatalf("checkout error leaked secret %q: %q", secret, msg)
+			}
+			if strings.Contains(logs.String(), secret) {
+				t.Fatalf("checkout log leaked secret %q: %s", secret, logs.String())
+			}
+		}
+		if !strings.Contains(logs.String(), "FILTER_CHECKOUT_BOOM") || !strings.Contains(logs.String(), `"attribution":"instance"`) {
+			t.Fatalf("log missing bounded checkout diagnostic: %s", logs.String())
+		}
+		if worktrees := runWorkflowSourceGit(t, repo, "worktree", "list", "--porcelain"); strings.Contains(worktrees, "detent-runner-setup-") {
+			t.Fatalf("temporary setup worktree leaked after failed checkout: %s", worktrees)
+		}
+	})
+
+	t.Run("failing git transport during workflow ref resolution", func(t *testing.T) {
+		for _, entry := range os.Environ() {
+			key, _, _ := strings.Cut(entry, "=")
+			if strings.HasPrefix(key, "GIT_") {
+				t.Setenv(key, "")
+				if err := os.Unsetenv(key); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		gitConfig := filepath.Join(t.TempDir(), "gitconfig")
+		if err := os.WriteFile(gitConfig, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("GIT_CONFIG_GLOBAL", gitConfig)
+		t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+		remoteRepo := initWorkflowSourceRepo(t)
+		repo := initWorkflowSourceRepo(t)
+		runWorkflowSourceGit(t, repo, "remote", "add", "origin", remoteRepo)
+
+		uploadPackScript := filepath.Join(t.TempDir(), "fail-upload-pack.sh")
+		uploadPackBody := strings.Join([]string{
+			"#!/bin/sh",
+			"i=0; while [ $i -lt 200 ]; do printf 'remote noise %04d padding padding padding\\n' \"$i\" >&2; i=$((i+1)); done",
+			"echo 'API_KEY=remote-secret-val' >&2",
+			"echo 'Authorization: Bearer remote-bearer-val' >&2",
+			"echo 'remote https://alice:remotepass@example.com/org/repo.git' >&2",
+			"echo 'Error: REMOTE_TRANSPORT_BOOM' >&2",
+			"exit 1",
+		}, "\n") + "\n"
+		if err := os.WriteFile(uploadPackScript, []byte(uploadPackBody), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		runWorkflowSourceGit(t, repo, "config", "remote.origin.uploadpack", uploadPackScript)
+
+		var logs bytes.Buffer
+		logger := slog.New(slog.NewJSONHandler(&logs, nil))
+		setup := NewRunnerSetup("runner-diag", nil, logger)
+		cfg := globalconfig.Project{
+			ID:          "project-remote-fail",
+			Workdir:     repo,
+			Workflow:    "WORKFLOW.md",
+			WorkflowRef: "origin/HEAD",
+		}
+
+		err := setup.Prepare(t.Context(), cfg)
+		if err == nil {
+			t.Fatal("expected workflow resolution failure")
+		}
+		msg := err.Error()
+		if !strings.Contains(msg, "REMOTE_TRANSPORT_BOOM") {
+			t.Fatalf("error missing remote diagnostic tail: %q", msg)
+		}
+		if len(msg) > 2500 {
+			t.Fatalf("remote error output not bounded: len=%d", len(msg))
+		}
+		for _, secret := range []string{"remote-secret-val", "remote-bearer-val", "remotepass"} {
+			if strings.Contains(msg, secret) {
+				t.Fatalf("remote error leaked secret %q: %q", secret, msg)
+			}
+			if strings.Contains(logs.String(), secret) {
+				t.Fatalf("remote log leaked secret %q: %s", secret, logs.String())
+			}
+		}
+		if !strings.Contains(logs.String(), "REMOTE_TRANSPORT_BOOM") || !strings.Contains(logs.String(), `"attribution":"instance"`) {
+			t.Fatalf("log missing bounded remote diagnostic: %s", logs.String())
+		}
+	})
+}
+
+func TestRunnerSetupSerializesWithWorkspaceSourceOperationLock(t *testing.T) {
+	for _, entry := range os.Environ() {
+		key, _, _ := strings.Cut(entry, "=")
+		if strings.HasPrefix(key, "GIT_") {
+			t.Setenv(key, "")
+			if err := os.Unsetenv(key); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	gitConfig := filepath.Join(t.TempDir(), "gitconfig")
+	if err := os.WriteFile(gitConfig, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GIT_CONFIG_GLOBAL", gitConfig)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+	repo := initWorkflowSourceRepo(t)
+	if err := os.WriteFile(filepath.Join(repo, "base.txt"), []byte("base\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runWorkflowSourceGit(t, repo, "add", "base.txt")
+	runWorkflowSourceGit(t, repo, "commit", "-m", "base commit")
+	baseHead := strings.TrimSpace(runWorkflowSourceGit(t, repo, "rev-parse", "HEAD"))
+	runWorkflowSourceGit(t, repo, "checkout", "-b", "newer-setup")
+	if err := os.WriteFile(filepath.Join(repo, "WORKFLOW.md"), []byte("---\ntracker:\n  kind: hub_native\nhooks:\n  runner_setup: setup.sh\n  shell: sh\n---\nRun work.\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "setup.sh"), []byte("echo ok\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runWorkflowSourceGit(t, repo, "add", "WORKFLOW.md", "setup.sh")
+	runWorkflowSourceGit(t, repo, "commit", "-m", "add setup hook")
+	runWorkflowSourceGit(t, repo, "checkout", baseHead)
+
+	rawReleaseWorkspaceLock, err := workspace.AcquireGitCommonDirLock(t.Context(), repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var releaseLockOnce sync.Once
+	releaseWorkspaceLock := func() {
+		releaseLockOnce.Do(rawReleaseWorkspaceLock)
+	}
+	t.Cleanup(releaseWorkspaceLock)
+
+	prevLock := runnerSetupSourceLock
+	t.Cleanup(func() { runnerSetupSourceLock = prevLock })
+
+	waiting := make(chan struct{})
+	acquired := make(chan struct{})
+	var waitOnce sync.Once
+	var acquireOnce sync.Once
+	runnerSetupSourceLock = func(ctx context.Context, dir string) (func(), error) {
+		waitOnce.Do(func() { close(waiting) })
+		unlock, lockErr := prevLock(ctx, dir)
+		if lockErr == nil {
+			acquireOnce.Do(func() { close(acquired) })
+		}
+		return unlock, lockErr
+	}
+
+	setup := NewRunnerSetup("runner-lock", nil, nil)
+	cfg := globalconfig.Project{
+		ID:          "project-lock",
+		Workdir:     repo,
+		Workflow:    "WORKFLOW.md",
+		WorkflowRef: "refs/heads/newer-setup",
+	}
+
+	cancelCtx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- setup.Prepare(cancelCtx, cfg)
+	}()
+
+	select {
+	case <-waiting:
+	case err := <-done:
+		t.Fatalf("Prepare finished before waiting on shared lock: %v", err)
+	case <-t.Context().Done():
+		t.Fatal(t.Context().Err())
+	}
+
+	canceledCtx, cancelImmediate := context.WithCancel(t.Context())
+	cancelImmediate()
+	if _, lockErr := workspace.AcquireGitCommonDirLock(canceledCtx, repo); !errors.Is(lockErr, context.Canceled) {
+		t.Fatalf("expected held shared lock to reject canceled acquisition, got %v", lockErr)
+	}
+
+	select {
+	case <-acquired:
+		t.Fatal("Prepare acquired source lock while workspace.AcquireGitCommonDirLock held it")
+	default:
+	}
+
+	releaseWorkspaceLock()
+
+	select {
+	case <-acquired:
+	case <-t.Context().Done():
+		t.Fatal(t.Context().Err())
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("Prepare failed after workspace lock release: %v", err)
 	}
 }

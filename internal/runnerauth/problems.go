@@ -145,37 +145,116 @@ func sameProblem(a, b Problem) bool {
 	return a.Code == b.Code && a.ProjectID == b.ProjectID && a.Subject == b.Subject && a.Check == b.Check
 }
 
+const (
+	problemSecretKeyName           = `(?:[a-z0-9_]*(?:token|secret|password|api[_-]?key|credential)[a-z0-9_]*|[a-z0-9_]*_auth|(?:proxy[_-])?authorization|(?:set[_-])?cookie)`
+	problemSecretHeaderField       = `(?:name|key|header)`
+	problemSecretHeaderName        = `(?:(?:proxy[_-])?authorization|(?:set[_-])?cookie|[a-z0-9_-]*(?:token|secret|password|api[_-]?key|credential)[a-z0-9_-]*)`
+	problemSecretHeaderValue       = `(?:"` + problemSecretHeaderName + `"|'` + problemSecretHeaderName + `'|` + problemSecretHeaderName + `\b)`
+	problemSecretHeaderRecordValue = `(?:` + problemSecretStructuredArray + `|` + problemSecretDoubleQuoted + `|` + problemSecretSingleQuoted + `|[^\s"'\\,}\]]+)`
+	problemSecretFlagName          = `(?:[a-z_-]*(?:token|secret|password|api[_-]?key|credential)[a-z_-]*|[a-z_-]*_auth)`
+	problemSecretSingleQuoted      = `(?:'[^']*'|'[^'\r\n]*)`
+	problemSecretDoubleQuoted      = `(?:"(?:\\[\s\S]|[^"\\])*"|"(?:\\[^\r\n]|[^"\\\r\n])*)`
+	problemSecretShellTail         = `(?:\\[^\r\n]|` + problemSecretSingleQuoted + `|` + problemSecretDoubleQuoted + `|[^\s"'\\]+)*`
+	problemSecretShellValue        = `(?:` + problemSecretDoubleQuoted + `|` + problemSecretSingleQuoted + `|\\[^\r\n]|[^\s"'\\]+)` + problemSecretShellTail
+	problemSecretStructuredArray   = `(?:\[(?:` + problemSecretDoubleQuoted + `|` + problemSecretSingleQuoted + `|[^\]])*\]|\[(?:[\s,]*(?:` + problemSecretDoubleQuoted + `|` + problemSecretSingleQuoted + `))*[ \t,]*[^\]\r\n]*)`
+	problemSecretStructuredValue   = `(?:` + problemSecretStructuredArray + `|(?:` + problemSecretDoubleQuoted + `|` + problemSecretSingleQuoted + `|\\[^\r\n])(?:` + problemSecretDoubleQuoted + `|` + problemSecretSingleQuoted + `|\\[^\r\n]|[^\s"'\\,}\]]+)*|[^\s"'\\,}\]][^\r\n,}\]]*)`
+	problemSecretYAMLCommentLines  = `(?:[ \t]*(?:#[^\r\n]*)?\r?\n)*[ \t]*`
+	problemSecretColonSep          = `[ \t]*:(?:[ \t]+#[^\r\n]*\r?\n` + problemSecretYAMLCommentLines + `|[ \t]*\r?\n` + problemSecretYAMLCommentLines + `|[ \t]*)`
+	problemBasicAuthSingleQuoted   = `(?:'[^'\r\n:]*:[^']*'|'[^'\r\n:]*:[^'\r\n]*)`
+	problemBasicAuthDoubleQuoted   = `(?:"(?:\\[^\r\n]|[^"\\\r\n:])*:(?:\\[\s\S]|[^"\\])*"|"(?:\\[^\r\n]|[^"\\\r\n:])*:(?:\\[^\r\n]|[^"\\\r\n])*)`
+	problemBasicAuthPair           = `(?:(?:` + problemBasicAuthDoubleQuoted + `|` + problemBasicAuthSingleQuoted + `)` + problemSecretShellTail + `|[^\s"'\\:]*:` + problemSecretShellTail + `)`
+	problemCookieSingleQuoted      = `(?:'[^'\r\n=]*=[^']*'|'[^'\r\n=]*=[^'\r\n]*)`
+	problemCookieDoubleQuoted      = `(?:"(?:\\[^\r\n]|[^"\\\r\n=])*=(?:\\[\s\S]|[^"\\])*"|"(?:\\[^\r\n]|[^"\\\r\n=])*=(?:\\[^\r\n]|[^"\\\r\n])*)`
+	problemCookiePair              = `(?:(?:` + problemCookieDoubleQuoted + `|` + problemCookieSingleQuoted + `)` + problemSecretShellTail + `|[^\s"'\\=]+=` + problemSecretShellTail + `)`
+)
+
 var problemSecrets = []*regexp.Regexp{
 	regexp.MustCompile(`(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)`),
-	regexp.MustCompile(`(?i)(?:authorization|cookie|set-cookie)\s*:[^\r\n]*`),
-	regexp.MustCompile(`(?i)["']?(?:[a-z0-9_]*(?:token|secret|password|api[_-]?key|credential)[a-z0-9_]*)["']?\s*[:=]\s*(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;}]+)`),
-	regexp.MustCompile(`(?i)--[a-z_-]*(?:token|secret|password|api-key|credential)[a-z_-]*\s+[^\s]+`),
+	regexp.MustCompile(`(?i)["']?` + problemSecretHeaderField + `["']?\s*[:=]\s*` + problemSecretHeaderValue + `(?:[\s,;][^{}]*?)?["']?values?["']?\s*[:=]\s*` + problemSecretHeaderRecordValue),
+	regexp.MustCompile(`(?i)["']?values?["']?\s*[:=]\s*` + problemSecretHeaderRecordValue + `[^{}]*?["']?` + problemSecretHeaderField + `["']?\s*[:=]\s*` + problemSecretHeaderValue),
+	regexp.MustCompile(`(?i)\[\s*["']` + problemSecretHeaderName + `["']\s*,\s*` + problemSecretHeaderRecordValue + `(?:\s*\])?`),
+	regexp.MustCompile(`(?i)["']?` + problemSecretKeyName + `["']?` + problemSecretColonSep + problemSecretStructuredArray),
+	regexp.MustCompile(`(?i)["']?` + problemSecretKeyName + `["']?[ \t]*:(?:[ \t]+#[^\r\n]*\r?\n|[ \t]*\r?\n)` + problemSecretYAMLCommentLines + problemSecretStructuredValue),
+	regexp.MustCompile(`(?i)(?:(?:proxy-)?authorization|(?:set-)?cookie)\s*:[^\r\n]*`),
+	regexp.MustCompile(`(?i)'` + problemSecretKeyName + `=(?:[^']*'|[^'\r\n]*)` + problemSecretShellTail),
+	regexp.MustCompile(`(?i)"` + problemSecretKeyName + `=(?:(?:\\[\s\S]|[^"\\])*"|(?:\\[^\r\n]|[^"\\\r\n])*)` + problemSecretShellTail),
+	regexp.MustCompile(`(?i)["']?` + problemSecretKeyName + `["']?\s*=\s*` + problemSecretShellValue),
+	regexp.MustCompile(`(?i)["']?` + problemSecretKeyName + `["']?` + problemSecretColonSep + problemSecretStructuredValue),
+	regexp.MustCompile(`(?i)--` + problemSecretFlagName + `\s+` + problemSecretShellValue),
+	regexp.MustCompile(`(?i)'(?:--(?:proxy-)?user=|-[uU][ \t]*)[^'\r\n:]*:(?:[^']*'|[^'\r\n]*)` + problemSecretShellTail),
+	regexp.MustCompile(`(?i)"(?:--(?:proxy-)?user=|-[uU][ \t]*)(?:\\[^\r\n]|[^"\\\r\n:])*:(?:(?:\\[\s\S]|[^"\\])*"|(?:\\[^\r\n]|[^"\\\r\n])*)` + problemSecretShellTail),
+	regexp.MustCompile(`(?i)\B--(?:proxy-)?user(?:=|[ \t]+)` + problemBasicAuthPair),
+	regexp.MustCompile(`\B-[uU][ \t]*` + problemBasicAuthPair),
+	regexp.MustCompile(`(?i)'--cookie=(?:[^']*'|[^'\r\n]*)` + problemSecretShellTail),
+	regexp.MustCompile(`(?i)"--cookie=(?:(?:\\[\s\S]|[^"\\])*"|(?:\\[^\r\n]|[^"\\\r\n])*)` + problemSecretShellTail),
+	regexp.MustCompile(`'-b[ \t]*[^'\r\n=]*=(?:[^']*'|[^'\r\n]*)` + problemSecretShellTail),
+	regexp.MustCompile(`"-b[ \t]*(?:\\[^\r\n]|[^"\\\r\n=])*=(?:(?:\\[\s\S]|[^"\\])*"|(?:\\[^\r\n]|[^"\\\r\n])*)` + problemSecretShellTail),
+	regexp.MustCompile(`(?i)\B--cookie(?:=|[ \t]+)` + problemSecretShellValue),
+	regexp.MustCompile(`\B-b[ \t]*` + problemCookiePair),
+	regexp.MustCompile(`(?i)\b(?:machine[ \t]+\S+|default)(?:\s+(?:login|account)[ \t]+\S+)*\s+password[ \t]+` + problemSecretShellValue),
+	regexp.MustCompile(`(?im)^[ \t]*(?:(?:login|account)[ \t]+\S+\s+)*password[ \t]+` + problemSecretShellValue),
 	regexp.MustCompile(`(?i)bearer\s+[^\s"']+`),
-	regexp.MustCompile(`https?://[^\s/@]+:[^\s/@]+@`),
+	regexp.MustCompile(`[a-zA-Z][a-zA-Z0-9+.-]*://[^\s/?#"]+@`),
 	regexp.MustCompile(`(?:sk-[a-zA-Z0-9_-]+|gh[pousr]_[a-zA-Z0-9_]+|eyJ[a-zA-Z0-9_.=-]+)`),
 }
 
 var problemOpaqueSecret = regexp.MustCompile(`[a-zA-Z0-9_./+=-]{32,}`)
+var problemYAMLSecretBlockStart = regexp.MustCompile(`(?i)^([ \t]*)(?:-[ \t]+)?["']?` + problemSecretKeyName + `["']?[ \t]*:[ \t]*[|>](?:[+-][1-9]?|[1-9][+-]?)?[ \t]*(?:#[^\r\n]*)?\r?$`)
 
 func SanitizeProblem(p Problem) Problem {
-	p.Subject = boundedProblemText(p.Subject)
-	p.Check = boundedProblemText(p.Check)
-	p.ErrorOutput = boundedProblemText(problemOpaqueSecret.ReplaceAllString(p.ErrorOutput, "[redacted]"))
-	p.FixCommand = boundedProblemText(p.FixCommand)
-	p.Message = boundedProblemText(p.Message)
-	p.FixHint = boundedProblemText(p.FixHint)
+	p.Subject = boundedProblemText(p.Subject, false)
+	p.Check = boundedProblemText(p.Check, false)
+	p.ErrorOutput = boundedProblemText(p.ErrorOutput, true)
+	p.FixCommand = boundedProblemText(p.FixCommand, false)
+	p.Message = boundedProblemText(p.Message, false)
+	p.FixHint = boundedProblemText(p.FixHint, false)
 	return p
 }
 
-func boundedProblemText(value string) string {
+func redactYAMLSecretBlocks(value string) string {
+	if !strings.ContainsAny(value, "|>") {
+		return value
+	}
+	lines := strings.Split(value, "\n")
+	out := make([]string, 0, len(lines))
+	inBlock := false
+	blockIndent := 0
+	for _, line := range lines {
+		if inBlock {
+			trimmed := strings.TrimSuffix(line, "\r")
+			indent := 0
+			for indent < len(trimmed) && (trimmed[indent] == ' ' || trimmed[indent] == '\t') {
+				indent++
+			}
+			if indent == len(trimmed) || indent > blockIndent {
+				continue
+			}
+			inBlock = false
+		}
+		if match := problemYAMLSecretBlockStart.FindStringSubmatchIndex(line); match != nil {
+			blockIndent = match[3] - match[2]
+			out = append(out, line[:match[3]]+"[redacted]")
+			inBlock = true
+			continue
+		}
+		out = append(out, line)
+	}
+	return strings.Join(out, "\n")
+}
+
+func boundedProblemText(value string, redactOpaque bool) string {
 	value = strings.Map(func(r rune) rune {
 		if r < 32 && r != '\n' && r != '\t' {
 			return -1
 		}
 		return r
 	}, value)
+	value = redactYAMLSecretBlocks(value)
 	for _, pattern := range problemSecrets {
 		value = pattern.ReplaceAllString(value, "[redacted]")
+	}
+	if redactOpaque {
+		value = problemOpaqueSecret.ReplaceAllString(value, "[redacted]")
 	}
 	if len(value) > 2000 {
 		value = value[:1997]
