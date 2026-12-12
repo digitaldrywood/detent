@@ -13,6 +13,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/labstack/echo/v4"
+
 	"github.com/digitaldrywood/detent/internal/apikey"
 	"github.com/digitaldrywood/detent/internal/cloudassert"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
@@ -21,19 +23,24 @@ import (
 
 type spyReadCloser struct {
 	io.ReadCloser
-	readBytes  *atomic.Int64
-	started    chan struct{}
-	startOnce  sync.Once
-	blockAfter int64
-	release    <-chan struct{}
+	readBytes         *atomic.Int64
+	started           chan struct{}
+	startOnce         sync.Once
+	blockAfter        int64
+	release           <-chan struct{}
+	completeOnRelease bool
+	unblocked         bool
 }
 
 func (r *spyReadCloser) Read(p []byte) (int, error) {
-	if r.blockAfter >= 0 && r.readBytes.Load() >= r.blockAfter && r.release != nil {
+	if r.blockAfter >= 0 && r.readBytes.Load() >= r.blockAfter && r.release != nil && !r.unblocked {
 		<-r.release
-		return 0, io.ErrUnexpectedEOF
+		r.unblocked = true
+		if !r.completeOnRelease {
+			return 0, io.ErrUnexpectedEOF
+		}
 	}
-	if r.blockAfter > 0 && int64(len(p)) > r.blockAfter {
+	if r.blockAfter > 0 && !r.unblocked && int64(len(p)) > r.blockAfter {
 		p = p[:r.blockAfter]
 	}
 	n, err := r.ReadCloser.Read(p)
@@ -192,7 +199,11 @@ func TestLargeBodyWorkerAdmissionBoundsConcurrentRequests(t *testing.T) {
 				<-firstDone
 			})
 
-			<-firstStarted
+			select {
+			case <-firstStarted:
+			case <-firstDone:
+				t.Fatal("first worker request exited before reading body")
+			}
 
 			secondReq, err := http.NewRequestWithContext(t.Context(), http.MethodPost, server.URL+requestPath, bytes.NewReader(bytes.Repeat([]byte("b"), 1<<16)))
 			if err != nil {
@@ -324,12 +335,15 @@ func TestLargeBodyAdmissionServiceCapAndHostedSharedEntry(t *testing.T) {
 	client := newTestHTTPClient(t)
 	stallCtx, cancelStalls := context.WithCancel(t.Context())
 	t.Cleanup(cancelStalls)
-	done := make(chan struct{}, 4)
+	done := make([]chan struct{}, 4)
+	for i := range done {
+		done[i] = make(chan struct{})
+	}
 	payload := bytes.Repeat([]byte("z"), 1<<16)
 
 	for i := range 4 {
 		go func(idx int) {
-			defer func() { done <- struct{}{} }()
+			defer close(done[idx])
 			req, err := http.NewRequestWithContext(stallCtx, http.MethodPost, server.URL+path, bytes.NewReader(payload))
 			if err != nil {
 				return
@@ -347,15 +361,15 @@ func TestLargeBodyAdmissionServiceCapAndHostedSharedEntry(t *testing.T) {
 	t.Cleanup(func() {
 		cancelStalls()
 		unblock()
-		for range 4 {
-			<-done
+		for _, ch := range done {
+			<-ch
 		}
 	})
 
 	for i := range 4 {
 		select {
 		case <-started[i]:
-		case <-done:
+		case <-done[i]:
 			t.Fatalf("slot %d request exited before reading body", i)
 		}
 	}
@@ -557,4 +571,127 @@ func TestLargeBodyHostedSharedAuthenticatesBeforeAdmissionAndSeparatesEntryKeys(
 	unblockFirstKey()
 	<-firstDone
 	<-firstKeyServed
+}
+
+func TestLargeBodyHostedSharedRejectsAssertionExpiredDuringBodyRead(t *testing.T) {
+	t.Parallel()
+	var (
+		clockMu sync.Mutex
+		now     = time.Date(2026, 11, 2, 12, 0, 0, 0, time.UTC)
+	)
+	clock := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	f := newHostedSharedFixture(t, func(cfg *Config) { cfg.Clock = clock })
+	f.service.config.Hosted.SharedEntry.Verifier().Now = clock
+	path := f.base + "/work-items/wi_example/changes/chg_example/versions"
+
+	var handlerCalled atomic.Bool
+	e := echo.New()
+	e.Use(f.service.hostedSharedEntry)
+	e.POST(path, func(c echo.Context) error {
+		handlerCalled.Store(true)
+		return c.NoContent(http.StatusOK)
+	})
+
+	readStarted := make(chan struct{})
+	releaseRead := make(chan struct{})
+	var releaseOnce sync.Once
+	unblockRead := func() { releaseOnce.Do(func() { close(releaseRead) }) }
+	t.Cleanup(unblockRead)
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Test-Case") == "expire-mid-body" {
+			var counter atomic.Int64
+			r.Body = &spyReadCloser{
+				ReadCloser:        r.Body,
+				readBytes:         &counter,
+				started:           readStarted,
+				blockAfter:        16,
+				release:           releaseRead,
+				completeOnRelease: true,
+			}
+		}
+		e.ServeHTTP(w, r)
+	}))
+	t.Cleanup(server.Close)
+
+	payload := bytes.Repeat([]byte("e"), 1<<16)
+	id, err := cloudassert.NewID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	issuedAt := clock()
+	assertion, err := cloudassert.Sign(f.key, cloudassert.Claims{
+		Issuer:     "entry",
+		Audience:   "org_security",
+		Generation: 1,
+		Kind:       cloudassert.KindMachine,
+		Method:     http.MethodPost,
+		Path:       path,
+		BodyDigest: cloudassert.BodyDigest(payload),
+		IssuedAt:   issuedAt,
+		ExpiresAt:  issuedAt.Add(15 * time.Second),
+		ID:         id,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	client := newTestHTTPClient(t)
+	type result struct {
+		status int
+		body   []byte
+		err    error
+	}
+	done := make(chan struct{})
+	var res result
+	go func() {
+		defer close(done)
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, server.URL+path, bytes.NewReader(payload))
+		if err != nil {
+			res.err = err
+			return
+		}
+		req.Header.Set("Authorization", "Bearer worker-expiring")
+		req.Header.Set(cloudassert.Header, assertion)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Test-Case", "expire-mid-body")
+		resp, err := client.Do(req)
+		if err != nil {
+			res.err = err
+			return
+		}
+		defer func() { _ = resp.Body.Close() }()
+		res.status = resp.StatusCode
+		res.body, _ = io.ReadAll(resp.Body)
+	}()
+	t.Cleanup(func() {
+		unblockRead()
+		<-done
+	})
+
+	select {
+	case <-readStarted:
+	case <-done:
+		t.Fatalf("request exited before reading body: status=%d err=%v body=%s", res.status, res.err, res.body)
+	}
+
+	clockMu.Lock()
+	now = issuedAt.Add(20 * time.Second)
+	clockMu.Unlock()
+	unblockRead()
+	<-done
+
+	if res.err != nil {
+		t.Fatalf("request failed: %v", res.err)
+	}
+	if res.status != http.StatusUnauthorized {
+		t.Fatalf("expired-during-read status=%d want=%d body=%s", res.status, http.StatusUnauthorized, res.body)
+	}
+	if handlerCalled.Load() {
+		t.Fatal("downstream handler ran for an assertion that expired before body completion")
+	}
 }

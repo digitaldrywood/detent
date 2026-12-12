@@ -122,6 +122,20 @@ func (v *Verifier) VerifyHeader(value, method, path string) (Claims, error) {
 	return claims, nil
 }
 
+func (v *Verifier) VerifyBody(claims Claims, body []byte) error {
+	if v == nil || !claims.ExpiresAt.After(v.now()) || !VerifyBodyDigest(claims.BodyDigest, body) {
+		return ErrInvalid
+	}
+	return nil
+}
+
+func (v *Verifier) now() time.Time {
+	if v != nil && v.Now != nil {
+		return v.Now()
+	}
+	return time.Now()
+}
+
 func VerifyBodyDigest(expected string, body []byte) bool {
 	return subtle.ConstantTimeCompare([]byte(expected), []byte(BodyDigest(body))) == 1
 }
@@ -158,10 +172,7 @@ func (v *Verifier) verifyClaims(value, method, path string) (Claims, time.Time, 
 	if err := decoder.Decode(&claims); err != nil {
 		return Claims{}, time.Time{}, ErrInvalid
 	}
-	now := time.Now()
-	if v.Now != nil {
-		now = v.Now()
-	}
+	now := v.now()
 	if claims.Issuer != v.Issuer || claims.Audience != v.Audience || claims.Generation != v.Generation || claims.Method != method || claims.Path != path || claims.ID == "" || len(claims.ID) > 64 {
 		return Claims{}, time.Time{}, ErrInvalid
 	}

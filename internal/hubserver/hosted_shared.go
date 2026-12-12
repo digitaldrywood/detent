@@ -132,7 +132,7 @@ func (s *Service) hostedSharedEntry(next echo.HandlerFunc) echo.HandlerFunc {
 		if int64(len(body)) > limit {
 			return s.RefusedAPIError(c, http.StatusRequestEntityTooLarge, "payload_too_large", "Request body is too large", hubapi.APIErrorResponse{Code: "payload_too_large", Message: "Request body is too large"})
 		}
-		if !cloudassert.VerifyBodyDigest(claims.BodyDigest, body) {
+		if err := entry.Verifier().VerifyBody(claims, body); err != nil {
 			return c.JSON(http.StatusUnauthorized, hubapi.APIErrorResponse{Code: "entry_assertion_required", Message: "Requests must arrive through the authenticated shared entry"})
 		}
 		request.Body = io.NopCloser(bytes.NewReader(body))

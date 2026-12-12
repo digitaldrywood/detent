@@ -251,11 +251,15 @@ func TestVerifyHeaderAndBodyDigest(t *testing.T) {
 	if err != nil {
 		t.Fatalf("VerifyHeader failed: %v", err)
 	}
-	if !cloudassert.VerifyBodyDigest(got.BodyDigest, []byte("name=x")) {
-		t.Fatal("VerifyBodyDigest rejected matching body")
+	if err := verifier.VerifyBody(got, []byte("name=x")); err != nil {
+		t.Fatalf("VerifyBody rejected matching unexpired body: %v", err)
 	}
-	if cloudassert.VerifyBodyDigest(got.BodyDigest, []byte("name=y")) {
-		t.Fatal("VerifyBodyDigest accepted mismatched body")
+	if err := verifier.VerifyBody(got, []byte("name=y")); err == nil {
+		t.Fatal("VerifyBody accepted mismatched body")
+	}
+	now = got.ExpiresAt
+	if err := verifier.VerifyBody(got, []byte("name=x")); err == nil {
+		t.Fatal("VerifyBody accepted assertion after expiry")
 	}
 	if _, err := verifier.VerifyHeader(value, "POST", "/organizations/org_a/projects"); err == nil {
 		t.Fatal("VerifyHeader accepted replayed assertion")

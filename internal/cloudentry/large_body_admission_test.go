@@ -23,19 +23,24 @@ import (
 
 type entrySpyReadCloser struct {
 	io.ReadCloser
-	readBytes  *atomic.Int64
-	started    chan struct{}
-	startOnce  sync.Once
-	blockAfter int64
-	release    <-chan struct{}
+	readBytes         *atomic.Int64
+	started           chan struct{}
+	startOnce         sync.Once
+	blockAfter        int64
+	release           <-chan struct{}
+	completeOnRelease bool
+	unblocked         bool
 }
 
 func (r *entrySpyReadCloser) Read(p []byte) (int, error) {
-	if r.blockAfter >= 0 && r.readBytes.Load() >= r.blockAfter && r.release != nil {
+	if r.blockAfter >= 0 && r.readBytes.Load() >= r.blockAfter && r.release != nil && !r.unblocked {
 		<-r.release
-		return 0, io.ErrUnexpectedEOF
+		r.unblocked = true
+		if !r.completeOnRelease {
+			return 0, io.ErrUnexpectedEOF
+		}
 	}
-	if r.blockAfter > 0 && int64(len(p)) > r.blockAfter {
+	if r.blockAfter > 0 && !r.unblocked && int64(len(p)) > r.blockAfter {
 		p = p[:r.blockAfter]
 	}
 	n, err := r.ReadCloser.Read(p)
@@ -210,7 +215,11 @@ func TestSharedEntryProxyBoundsConcurrentLargeBodies(t *testing.T) {
 		<-firstDone
 	})
 
-	<-firstStarted
+	select {
+	case <-firstStarted:
+	case <-firstDone:
+		t.Fatal("first worker request exited before reading body")
+	}
 
 	secondReq, err := http.NewRequestWithContext(t.Context(), http.MethodPost, server.URL+path, bytes.NewReader(bytes.Repeat([]byte("b"), 1<<16)))
 	if err != nil {
@@ -317,5 +326,127 @@ func TestSharedEntryPreflightPreservesSingleRunnerBudgetCharge(t *testing.T) {
 	f.service.Handler().ServeHTTP(exhaustedRec, exhaustedReq)
 	if exhaustedRec.Code != http.StatusTooManyRequests {
 		t.Fatalf("request after consuming final budget unit status=%d want=%d body=%s", exhaustedRec.Code, http.StatusTooManyRequests, exhaustedRec.Body.String())
+	}
+}
+
+type entryRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (fn entryRoundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return fn(req)
+}
+
+func TestSharedEntryProxyRejectsKeyRevokedDuringLargeBodyRead(t *testing.T) {
+	t.Parallel()
+	f := newEntryFixture(t)
+	alice := newBrowser(t, f.service.Handler())
+	if location := alice.Login("/organizations/org_alpha/organization", "user_alice:porg_alpha"); location != "/organizations/org_alpha/organization" {
+		t.Fatalf("post-login location = %q", location)
+	}
+	_, orgPage := alice.Get("/organizations/org_alpha/organization")
+	csrf := csrfFrom(t, orgPage)
+	projectID := createEntryTestProject(t, alice, "Revoked Key Body Project", csrf)
+	key := createTestAccessKey(t, alice, "global", nil, "")
+	path := "/api/v2/organizations/org_alpha/projects/" + projectID + "/work-items/wi_1/changes/chg_1/versions"
+
+	var forwarded atomic.Bool
+	baseTransport := f.service.config.Transport
+	f.service.config.Transport = func(org Organization) (http.RoundTripper, error) {
+		inner, err := baseTransport(org)
+		if err != nil {
+			return nil, err
+		}
+		return entryRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if req.Method == http.MethodPost && req.URL.Path == path {
+				forwarded.Store(true)
+			}
+			return inner.RoundTrip(req)
+		}), nil
+	}
+
+	readStarted := make(chan struct{})
+	releaseRead := make(chan struct{})
+	var releaseOnce sync.Once
+	unblockRead := func() { releaseOnce.Do(func() { close(releaseRead) }) }
+	t.Cleanup(unblockRead)
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Test-Case") == "revoke-mid-body" {
+			var counter atomic.Int64
+			r.Body = &entrySpyReadCloser{
+				ReadCloser:        r.Body,
+				readBytes:         &counter,
+				started:           readStarted,
+				blockAfter:        16,
+				release:           releaseRead,
+				completeOnRelease: true,
+			}
+		}
+		f.service.Handler().ServeHTTP(w, r)
+	}))
+	t.Cleanup(server.Close)
+
+	transport := &http.Transport{}
+	t.Cleanup(transport.CloseIdleConnections)
+	client := &http.Client{Transport: transport}
+
+	type result struct {
+		status int
+		body   []byte
+		err    error
+	}
+	done := make(chan struct{})
+	var res result
+	go func() {
+		defer close(done)
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, server.URL+path, bytes.NewReader(bytes.Repeat([]byte("r"), 1<<16)))
+		if err != nil {
+			res.err = err
+			return
+		}
+		req.Header.Set("Authorization", "Bearer "+key.Token)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Test-Case", "revoke-mid-body")
+		resp, err := client.Do(req)
+		if err != nil {
+			res.err = err
+			return
+		}
+		defer func() { _ = resp.Body.Close() }()
+		res.status = resp.StatusCode
+		res.body, _ = io.ReadAll(resp.Body)
+	}()
+	t.Cleanup(func() {
+		unblockRead()
+		<-done
+	})
+
+	select {
+	case <-readStarted:
+	case <-done:
+		t.Fatalf("key request exited before reading body: status=%d err=%v body=%s", res.status, res.err, res.body)
+	}
+
+	revoked := attachmentRequest(t, alice, http.MethodDelete, "/api/cloud/account/api-keys/"+key.ID, nil, nil)
+	if revoked.Code != http.StatusNoContent {
+		t.Fatalf("revoke key status=%d body=%s", revoked.Code, revoked.Body.String())
+	}
+
+	unblockRead()
+	<-done
+
+	if res.err != nil {
+		t.Fatalf("key request failed: %v", res.err)
+	}
+	if res.status != http.StatusForbidden {
+		t.Fatalf("revoked-during-read status=%d want=%d body=%s", res.status, http.StatusForbidden, res.body)
+	}
+	var errResp struct {
+		Code string `json:"code"`
+	}
+	if err := json.Unmarshal(res.body, &errResp); err != nil || errResp.Code != "key_inactive" {
+		t.Fatalf("revoked-during-read body=%q err=%v want code key_inactive", res.body, err)
+	}
+	if forwarded.Load() {
+		t.Fatal("proxy forwarded a large-body request whose key was revoked before body completion")
 	}
 }
