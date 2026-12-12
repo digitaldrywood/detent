@@ -173,8 +173,8 @@ func runNoChangeRequiredGates(t *testing.T, factories scenariotest.Constructors)
 		{name: "review and validation"},
 		{name: "base advances during implementation", advance: true},
 		{name: "base advances during review", advanceDuringReview: true},
-		{name: "security audit", audit: true},
-		{name: "SSH security audit", audit: true, ssh: true},
+		{name: "legacy security audit config ignored", audit: true},
+		{name: "SSH review and validation", audit: true, ssh: true},
 		{name: "restart deferred completion", audit: true, restart: true},
 		{name: "SSH base moves after exit", ssh: true, advanceAfterRun: true},
 		{name: "base moves during restart", restart: true, advanceAfterRun: true},
@@ -277,7 +277,7 @@ func runNoChangeRequiredGates(t *testing.T, factories scenariotest.Constructors)
 			}
 			owner := execution.(*scenariotest.OwnedExecution)
 			change := result.NativeChange
-			wantCalls := 3 + boolCount(test.audit)
+			wantCalls := 3
 			if test.advanceDuringReview {
 				wantCalls *= reviewAdvances + 1
 			}
@@ -294,8 +294,8 @@ func runNoChangeRequiredGates(t *testing.T, factories scenariotest.Constructors)
 				}
 				seen[result.SessionID] = true
 			}
-			if test.audit && (change.SecurityAudit == nil || seen[change.SecurityAudit.SessionID]) {
-				t.Fatalf("audit did not have an independent session: %+v", change.SecurityAudit)
+			if change.SecurityAudit != nil {
+				t.Fatalf("retired security audit unexpectedly ran: %+v", change.SecurityAudit)
 			}
 			if len(owner.CompletionData().Steps) < 4 {
 				t.Fatalf("gate receipts were not retained: %+v", owner.CompletionData().Steps)
@@ -382,7 +382,7 @@ func runNoChangeRequiredGates(t *testing.T, factories scenariotest.Constructors)
 				if err := owner.Validate(t.Context()); !errors.Is(err, runner.ErrExecutionAuthorityUnavailable) {
 					t.Fatalf("restored completion retained execution authority: %v", err)
 				}
-				if state := h.State(t, issue.ID); state != "Done" || provider.Calls != 3+boolCount(test.audit) {
+				if state := h.State(t, issue.ID); state != "Done" || provider.Calls != 3 {
 					t.Fatalf("restored completion did not finish without another worker turn: state=%s calls=%d", state, provider.Calls)
 				}
 			} else {
@@ -394,11 +394,4 @@ func runNoChangeRequiredGates(t *testing.T, factories scenariotest.Constructors)
 			}
 		})
 	}
-}
-
-func boolCount(value bool) int {
-	if value {
-		return 1
-	}
-	return 0
 }
