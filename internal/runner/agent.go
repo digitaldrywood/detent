@@ -2023,7 +2023,9 @@ func (s *runnerRun) mustScheduleImplementation(ctx context.Context) (bool, error
 	if err != nil {
 		return false, err
 	}
-	landingNeedsWork := s.req.NativeLandingRework != nil || phaserecovery.LandingNeedsRework(recovery) || NativeReviewConversationRefusal(recovery) != ""
+	landingNeedsWork := s.req.NativeLandingRework != nil ||
+		(phaserecovery.CurrentBaseRework(recovery) && (s.phaseSource == nil || !phaserecovery.PhaseAfterCurrentBaseRefusal(recovery, *s.phaseSource))) ||
+		NativeReviewConversationRefusal(recovery) != ""
 	since, reusedHead, reusedAttemptID := s.reusedSourceBinding(recovery)
 	criteriaChanged, err := s.reusedSourceCriteriaChanged(ctx, recovery, reusedHead, reusedAttemptID)
 	if err != nil {
@@ -2073,7 +2075,9 @@ func (s *runnerRun) mustScheduleImplementationForContinuation(ctx context.Contex
 		}
 		recovery = refreshed
 	}
-	landingNeedsWork := s.req.NativeLandingRework != nil || phaserecovery.LandingNeedsRework(recovery) || NativeReviewConversationRefusal(recovery) != ""
+	landingNeedsWork := s.req.NativeLandingRework != nil ||
+		(phaserecovery.CurrentBaseRework(recovery) && (s.phaseSource == nil || !phaserecovery.PhaseAfterCurrentBaseRefusal(recovery, *s.phaseSource))) ||
+		NativeReviewConversationRefusal(recovery) != ""
 	var since time.Time
 	var attemptID string
 	versionFound := false
