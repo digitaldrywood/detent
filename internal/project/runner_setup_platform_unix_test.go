@@ -1823,6 +1823,11 @@ func TestRunnerSetupRetainsBoundedRedactedDiagnostics(t *testing.T) {
 				forbidden: []string{"short-pass"},
 			},
 			{
+				name:      "ODBC connection string trailing multiword password",
+				payload:   "DSN=example;UID=runner;PWD=alpha beta\nError: MODULE_NOT_FOUND\n",
+				forbidden: []string{"alpha beta", "alpha", "beta"},
+			},
+			{
 				name:      "ODBC connection string braced password",
 				payload:   "Driver={ODBC Driver 18};Server=db.example.com;UID=runner;PWD={short;pass};Encrypt=yes\nError: MODULE_NOT_FOUND\n",
 				forbidden: []string{"short;pass", "short", "pass"},

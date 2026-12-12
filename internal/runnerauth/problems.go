@@ -170,6 +170,7 @@ const (
 	problemConnStringKey           = `(?:dsn|filedsn|driver|server|host|data[ \t]+source|database|initial[ \t]+catalog|catalog|provider|uid|user(?:[ \t]+id)?|port|service|encrypt|trustservercertificate|sslmode|trusted_connection|integrated[ \t]+security|persist[ \t]+security[ \t]+info|attachdbfilename|address|addr|network[ \t]+address)`
 	problemConnStringBracedValue   = `\{(?:[^}]|\}\})*(?:\}|$)`
 	problemConnStringEscQuoted     = `\\"(?:\\[^"]|[^"\\])*(?:\\"|$)`
+	problemConnStringUnquoted      = `(?:\\[^"\r\n]|[^;\r\n"'\\}\],])+`
 )
 
 var problemSecrets = []*regexp.Regexp{
@@ -211,8 +212,8 @@ var problemSecrets = []*regexp.Regexp{
 var problemOpaqueSecret = regexp.MustCompile(`[a-zA-Z0-9_./+=-]{32,}`)
 var problemYAMLSecretBlockStart = regexp.MustCompile(`(?i)^([ \t]*)(?:-[ \t]+)?(?:["']?` + problemSecretKeyName + `["']?[ \t]*:(?:[ \t]*(?:#[^\r\n]*)?|[ \t]*[^\s"'{\[\\][^\r\n]*)|["']?` + problemAuthScalarKeyName + `["']?[ \t]*:[ \t]*[^\s"'#{\[\\][^\r\n]*)\r?$`)
 var problemStructuredSecretObjectStart = regexp.MustCompile(`(?i)["']?` + problemSecretKeyName + `["']?` + problemSecretColonSep + `\{`)
-var problemConnStringPwdBeforeKey = regexp.MustCompile(`(?i)\bpwd[ \t]*=(?:` + problemConnStringBracedValue + `|` + problemConnStringEscQuoted + `|` + problemSecretDoubleQuoted + `|` + problemSecretSingleQuoted + `|[^;\r\n"'\\}\],]+)([ \t]*;[ \t]*` + problemConnStringKey + `[ \t]*=)`)
-var problemConnStringPwdAfterKey = regexp.MustCompile(`(?i)(\b` + problemConnStringKey + `[ \t]*=[^\r\n]*?;[ \t]*)pwd[ \t]*=(?:` + problemConnStringBracedValue + `|` + problemConnStringEscQuoted + `|` + problemSecretDoubleQuoted + `|` + problemSecretSingleQuoted + `|[^;\r\n"'\\}\],]+(;)|[^\s;"'\\}\],]+)`)
+var problemConnStringPwdBeforeKey = regexp.MustCompile(`(?i)\bpwd[ \t]*=[ \t]*(?:` + problemConnStringBracedValue + `|` + problemConnStringEscQuoted + `|` + problemSecretDoubleQuoted + `|` + problemSecretSingleQuoted + `|` + problemConnStringUnquoted + `)([ \t]*;[ \t]*` + problemConnStringKey + `[ \t]*=)`)
+var problemConnStringPwdAfterKey = regexp.MustCompile(`(?i)(\b` + problemConnStringKey + `[ \t]*=[^\r\n]*?;[ \t]*)pwd[ \t]*=[ \t]*(?:` + problemConnStringBracedValue + `|` + problemConnStringEscQuoted + `|` + problemSecretDoubleQuoted + `|` + problemSecretSingleQuoted + `|` + problemConnStringUnquoted + `)`)
 
 func SanitizeProblem(p Problem) Problem {
 	p.Subject = boundedProblemText(p.Subject, false)
@@ -318,7 +319,7 @@ func redactConnStringPasswords(value string) string {
 	}
 	value = problemConnStringPwdBeforeKey.ReplaceAllString(value, "[redacted]${1}")
 	for {
-		next := problemConnStringPwdAfterKey.ReplaceAllString(value, "${1}[redacted]${2}")
+		next := problemConnStringPwdAfterKey.ReplaceAllString(value, "${1}[redacted]")
 		if next == value {
 			return value
 		}

@@ -292,6 +292,12 @@ func TestProblemDetails(t *testing.T) {
 			required:  "MODULE_NOT_FOUND",
 		},
 		{
+			name:      "ODBC connection string trailing multiword password",
+			input:     "DSN=example;UID=runner;PWD=alpha beta\nError: MODULE_NOT_FOUND",
+			forbidden: []string{"alpha beta", "alpha", "beta"},
+			required:  "MODULE_NOT_FOUND",
+		},
+		{
 			name:      "ODBC connection string braced and leading password",
 			input:     "PWD=lead-pass;UID=runner;DSN=example\nDriver={ODBC Driver 18};Server=db.example.com;PWD={brace;pass};Encrypt=yes\nError: MODULE_NOT_FOUND",
 			forbidden: []string{"lead-pass", "brace;pass", "brace", "pass"},
