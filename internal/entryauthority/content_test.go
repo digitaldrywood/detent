@@ -110,7 +110,7 @@ func TestHostedContentUsesCallerDeadline(t *testing.T) {
 					store := deadlineObjectStore{read: func(ctx context.Context) ([]byte, error) {
 						return plain, waitForRead(ctx)
 					}}
-					authority := newAuthorityServer(serverCtx, binding, budget, nil, []Archives{{
+					authority := newAuthorityServer(serverCtx, binding, budget, DefaultTenantRequestBudget, nil, []Archives{{
 						Contents: store, Details: store,
 						Content: func(ctx context.Context, _ ContentRequest) ([]byte, error) {
 							return compressed, waitForRead(ctx)
