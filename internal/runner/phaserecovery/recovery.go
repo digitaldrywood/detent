@@ -303,7 +303,7 @@ func TurnAttempt(recovery tracker.NativeRecovery, repairResume, landingNeedsWork
 }
 
 func PhaseTurnAttempt(recovery tracker.NativeRecovery, phase tracker.NativePhaseReceipt, completed func(string) bool) *tracker.NativeAttempt {
-	landingNeedsWork := LandingNeedsRework(recovery) || NativeReviewConversationRefusal(recovery) != ""
+	landingNeedsWork := (CurrentBaseRework(recovery) && !PhaseAfterCurrentBaseRefusal(recovery, phase)) || NativeReviewConversationRefusal(recovery) != ""
 	if landingNeedsWork || reviewRequiresImplementation(recovery, false) {
 		return nil
 	}
