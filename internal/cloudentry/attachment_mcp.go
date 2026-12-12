@@ -230,7 +230,7 @@ func (s *Service) readAttachmentContent(c echo.Context, input operatortool.Attac
 }
 
 func (s *Service) finishAttachmentMCPDeletion(c echo.Context, input operatortool.AttachmentOperationArguments) bool {
-	unlock := s.attachmentLocks.lock(c.Param("organization"), false)
+	unlock := s.attachmentLocks.lockNamespace(c.Param("organization"), attachmentNamespaceAttachments, false)
 	defer unlock()
 	if s.attachments == nil {
 		return false
