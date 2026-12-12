@@ -66,9 +66,14 @@ gh api -X POST "repos/$repository/statuses/$sha" -f context="$context" -f state=
 
 run_lane() {
   local mode="$1" log_file="$2"
-  ssh "$host" env DETENT_BRANCH="$branch" DETENT_SHA="$sha" DETENT_MODE="$mode" DETENT_REPO="$remote_repo" bash -lc '
+  ssh "$host" bash -s -- "$branch" "$sha" "$mode" "$remote_repo" <<'REMOTE' > "$log_file" 2>&1
     set -euo pipefail
+    DETENT_BRANCH="$1"
+    DETENT_SHA="$2"
+    DETENT_MODE="$3"
+    DETENT_REPO="$4"
     umask 0022
+    export TZ=UTC
     export PATH="$HOME/.local/bin:/usr/local/go/bin:/usr/lib/postgresql/17/bin:$HOME/.local/share/mise/shims:/usr/local/bin:$PATH"
     export PLAYWRIGHT_BROWSERS_PATH="$HOME/.cache/ms-playwright"
     export DETENT_TOOLS_CACHE="$HOME/.cache/detent-validate/tools"
@@ -76,7 +81,7 @@ run_lane() {
     repo_dir="$(eval echo "$DETENT_REPO")"
     cd "$repo_dir"
     git fetch origin "+refs/heads/$DETENT_BRANCH:refs/remotes/origin/$DETENT_BRANCH" --quiet
-    out="$(mktemp -d "${TMPDIR:-/tmp}/detent-prom-${DETENT_MODE}.XXXXXX")"
+    out="$(mktemp -d "/dev/shm/detent-prom-${DETENT_MODE}.XXXXXX")"
     chmod 700 "$out"
     wt="$out/source"
     export TMPDIR="$out/tmp"
@@ -95,8 +100,8 @@ run_lane() {
         DETENT_HUBSERVER_SHARD=1/3 TEST_PARALLEL=6 HUBSERVER_TEST_TIMEOUT=5m nice -n 10 bash scripts/check-release.sh 6 hubserver-shard
         ;;
       app-browser)
-        nice -n 10 make assets
-        DETENT_ONLY_STEPS=assets,app,browser,subprocess-lifecycle nice -n 10 make check-release TEST_PROCS=6 ASSETS_PREPARED=true
+        make assets
+        DETENT_ONLY_STEPS=assets,app,browser,subprocess-lifecycle make check-release TEST_PROCS=6 ASSETS_PREPARED=true
         DETENT_HUBSERVER_SHARD=2/3 TEST_PARALLEL=6 HUBSERVER_TEST_TIMEOUT=5m nice -n 10 bash scripts/check-release.sh 6 hubserver-shard
         ;;
       race-1)
@@ -119,7 +124,7 @@ run_lane() {
       echo "Validation modified checkout at $DETENT_SHA" >&2
       exit 1
     fi
-  ' > "$log_file" 2>&1
+REMOTE
 }
 
 started=$SECONDS
