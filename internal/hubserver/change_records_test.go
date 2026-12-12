@@ -1173,6 +1173,7 @@ func testChangeVersionRecordPublication(t *testing.T, running bool, repository t
 	}
 	nextInput := changeTestInput()
 	nextInput.AttemptID, nextInput.RunID = start.Data.AttemptID, start.Data.RunID
+	nextInput.HeadSHA = strings.Repeat("c", 40)
 	nextBundle := changeTestSource(t, &nextInput)
 	nextRequest := tracker.PublishChangeVersion{Mutation: tracker.Mutation{IdempotencyKey: "publish-next-version", LeaseID: tracker.LeaseID(lease.LeaseID), FencingToken: tracker.FencingToken(lease.FencingToken)}, ExpectedVersionID: version.ID, ChangeVersionInput: nextInput, SourceBundle: nextBundle}
 	nextResponse := performHubAPIRequest(t, service, http.MethodPost, changePath+"/versions", workerToken, nextRequest)
@@ -1711,6 +1712,7 @@ func testChangeVersionRecordPublication(t *testing.T, running bool, repository t
 	}
 	laterInput := changeTestInput()
 	laterInput.AttemptID, laterInput.RunID = landingStart.Data.AttemptID, landingStart.Data.RunID
+	laterInput.HeadSHA = strings.Repeat("d", 40)
 	laterBundle := changeTestSource(t, &laterInput)
 	laterRequest := tracker.PublishChangeVersion{Mutation: tracker.Mutation{IdempotencyKey: "publish-after-landing", LeaseID: tracker.LeaseID(lease.LeaseID), FencingToken: tracker.FencingToken(lease.FencingToken)}, ExpectedVersionID: nextVersion.ID, ChangeVersionInput: laterInput, SourceBundle: laterBundle}
 	laterDiff := tracker.AttemptDiffRequest{Producer: tracker.DiffProducer{Kind: tracker.DiffSourceAttempt, ID: landingStart.Data.AttemptID, RunnerID: runnerID, LeaseID: tracker.LeaseID(lease.LeaseID), FencingToken: tracker.FencingToken(lease.FencingToken)}, Generation: tracker.DiffGeneration{Source: tracker.DiffSourceAttempt, Seq: 1}, BaseSHA: laterInput.BaseSHA, HeadSHA: laterInput.HeadSHA}
