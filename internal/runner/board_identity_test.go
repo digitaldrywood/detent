@@ -26,8 +26,15 @@ func TestConfiguredBoardIdentity(t *testing.T) {
 			cfg := config.Default()
 			cfg.Agents.Backends = []config.AgentBackend{{ID: "codex", Kind: config.AgentBackendCodex}}
 			cfg.Agents.Routes = []config.AgentRoute{{Name: "default", Backend: "codex", Default: true, Model: tt.routeModel}}
-			cfg.Agents.ModelSelection = config.ModelSelection{Enabled: new(true), BackendKinds: &[]string{config.AgentBackendCodex}, DefaultLevel: new("normal"), Levels: map[string]config.ModelSelectionDefaults{"normal": {Model: new("fleet-model"), Effort: new("low")}}}
-			cfg.Agents.ModelSelection.Stages = map[string]config.ModelSelectionStage{RolePlan: {Model: new("plan-model"), Effort: new("low")}, RoleValidator: {Model: new("validator-model"), Effort: new("medium")}}
+			cfg.Agents.ModelSelection = config.ModelSelection{
+				Enabled: new(true),
+				Stages: map[string]config.ModelSelectionStage{
+					RoleCode:      {Model: new("fleet-model"), Effort: new("low")},
+					RoleRework:    {Model: new("fleet-model"), Effort: new("low")},
+					RolePlan:      {Model: new("plan-model"), Effort: new("low")},
+					RoleValidator: {Model: new("validator-model"), Effort: new("medium")},
+				},
+			}
 			cfg.Gate.Validator = gate.ValidatorConfig{Model: tt.validatorModel}
 			resolver, err := NewBoardIdentityResolver(cfg, selector.Context{})
 			if err != nil {
@@ -54,14 +61,11 @@ func TestConfiguredBoardIdentity(t *testing.T) {
 func TestBoardIdentitySelectionActivation(t *testing.T) {
 	for _, tt := range []struct {
 		name, kind, routeModel, body, model, effort string
-		disabled                                    bool
-		kinds                                       *[]string
+		disabled, clearStages                       bool
 	}{
 		{name: "disabled policy", kind: config.AgentBackendCodex, disabled: true, routeModel: "route-model", model: "route-model", effort: "medium"},
-		{name: "excluded backend", kind: config.AgentBackendClaudeCode, routeModel: "claude-model", model: "claude-model", effort: "medium"},
-		{name: "empty eligible backends", kind: config.AgentBackendCodex, kinds: &[]string{}, routeModel: "route-model", model: "route-model", effort: "medium"},
+		{name: "empty stages", kind: config.AgentBackendCodex, clearStages: true, routeModel: "route-model", model: "route-model", effort: "medium"},
 		{name: "disabled issue override", kind: config.AgentBackendCodex, disabled: true, body: "model: issue-model\neffort: high", model: "issue-model", effort: "high"},
-		{name: "unknown backend default", kind: config.AgentBackendClaudeCode, effort: "medium"},
 		{name: "active policy", kind: config.AgentBackendCodex, model: "fleet-model", effort: "low"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -69,10 +73,11 @@ func TestBoardIdentitySelectionActivation(t *testing.T) {
 			cfg.Agent.Effort.Code = "medium"
 			cfg.Agents.Backends = []config.AgentBackend{{ID: "backend", Kind: tt.kind}}
 			cfg.Agents.Routes = []config.AgentRoute{{Name: "default", Backend: "backend", Default: true, Model: tt.routeModel}}
-			if tt.kinds == nil {
-				tt.kinds = &[]string{config.AgentBackendCodex}
+			stages := map[string]config.ModelSelectionStage{RoleCode: {Model: new("fleet-model"), Effort: new("low")}}
+			if tt.clearStages {
+				stages = map[string]config.ModelSelectionStage{}
 			}
-			cfg.Agents.ModelSelection = config.ModelSelection{Enabled: new(!tt.disabled), BackendKinds: tt.kinds, DefaultLevel: new("normal"), Levels: map[string]config.ModelSelectionDefaults{"normal": {Model: new("fleet-model"), Effort: new("low")}}}
+			cfg.Agents.ModelSelection = config.ModelSelection{Enabled: new(!tt.disabled), Stages: stages}
 			resolver, err := NewBoardIdentityResolver(cfg, selector.Context{})
 			if err != nil {
 				t.Fatal(err)
@@ -106,7 +111,13 @@ func TestBoardIdentityPlanRole(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			cfg := config.Default()
 			cfg.Plan.Enabled = tt.enabled
-			cfg.Agents.ModelSelection = config.ModelSelection{Enabled: new(true), BackendKinds: &[]string{config.AgentBackendCodex}, DefaultLevel: new("normal"), Levels: map[string]config.ModelSelectionDefaults{"normal": {Effort: new("high")}}, Stages: map[string]config.ModelSelectionStage{"plan": {Effort: new("high")}, "code": {Effort: new("low")}}}
+			cfg.Agents.ModelSelection = config.ModelSelection{
+				Enabled: new(true),
+				Stages: map[string]config.ModelSelectionStage{
+					"plan": {Effort: new("high")},
+					"code": {Effort: new("low")},
+				},
+			}
 			cfg.Agents.Backends = []config.AgentBackend{{ID: "codex", Kind: config.AgentBackendCodex}}
 			cfg.Agents.Routes = []config.AgentRoute{{Name: "code", Backend: "codex", Default: true, Model: "code-model"}}
 			if tt.planRoute {
@@ -160,19 +171,19 @@ func TestBoardIdentityDispatchParity(t *testing.T) {
 			{ID: "antigravity", Kind: config.AgentBackendAntigravity, Protocol: "stream-json", Command: "agy"},
 			{ID: "claude", Kind: config.AgentBackendClaudeCode, Protocol: "headless", Command: "claude"},
 		}
-		selection := config.SolFirstModelSelection()
-		selection.Enabled = new(true)
-		selection.Stages = map[string]config.ModelSelectionStage{
-			RoleCode:          {Backend: new("antigravity"), Model: new("gemini-4-neon-medium"), Effort: new("medium"), IssueComplexity: new(false)},
-			RoleRework:        {Backend: new("antigravity"), Model: new("gemini-4-neon-medium"), Effort: new("medium"), IssueComplexity: new(false)},
-			RoleMerge:         {Backend: new("antigravity"), Model: new("gemini-4-neon-medium"), Effort: new("medium"), IssueComplexity: new(false)},
-			RolePlan:          {Backend: new("claude_code"), Model: new("claude-fable-5-2"), Effort: new("high"), IssueComplexity: new(false)},
-			RoleReview:        {Backend: new("claude_code"), Model: new("claude-fable-5-2"), Effort: new("high"), IssueComplexity: new(false)},
-			RoleValidator:     {Backend: new("claude_code"), Model: new("claude-fable-5-2"), Effort: new("high"), IssueComplexity: new(false)},
-			RoleSecurityAudit: {Backend: new("claude_code"), Model: new("claude-fable-5-2"), Effort: new("high"), IssueComplexity: new(false)},
-			RoleRoutine:       {Backend: new("claude_code"), Model: new("claude-fable-5-2"), Effort: new("medium"), IssueComplexity: new(false)},
+		cfg.Agents.ModelSelection = config.ModelSelection{
+			Enabled: new(true),
+			Stages: map[string]config.ModelSelectionStage{
+				RoleCode:          {Backend: new("antigravity"), Model: new("gemini-4-neon-medium"), Effort: new("medium")},
+				RoleRework:        {Backend: new("antigravity"), Model: new("gemini-4-neon-medium"), Effort: new("medium")},
+				RoleMerge:         {Backend: new("antigravity"), Model: new("gemini-4-neon-medium"), Effort: new("medium")},
+				RolePlan:          {Backend: new("claude_code"), Model: new("claude-fable-5-2"), Effort: new("high")},
+				RoleReview:        {Backend: new("claude_code"), Model: new("claude-fable-5-2"), Effort: new("high")},
+				RoleValidator:     {Backend: new("claude_code"), Model: new("claude-fable-5-2"), Effort: new("high")},
+				RoleSecurityAudit: {Backend: new("claude_code"), Model: new("claude-fable-5-2"), Effort: new("high")},
+				RoleRoutine:       {Backend: new("claude_code"), Model: new("claude-fable-5-2"), Effort: new("medium")},
+			},
 		}
-		cfg.Agents.ModelSelection = selection
 		resolver, r, reports := newFixture(t, cfg)
 		_, rt, _, _ := r.runtimeSnapshot()
 
@@ -237,12 +248,12 @@ func TestBoardIdentityDispatchParity(t *testing.T) {
 			{ID: "claude", Kind: config.AgentBackendClaudeCode, Protocol: "headless", Command: "claude"},
 			{ID: "antigravity", Kind: config.AgentBackendAntigravity, Protocol: "stream-json", Command: "agy"},
 		}
-		selection := config.SolFirstModelSelection()
-		selection.Enabled = new(true)
-		selection.Stages = map[string]config.ModelSelectionStage{
-			RoleCode: {Backend: new("antigravity"), Model: new("gemini-4-neon-medium"), Effort: new("medium"), IssueComplexity: new(false)},
+		cfg.Agents.ModelSelection = config.ModelSelection{
+			Enabled: new(true),
+			Stages: map[string]config.ModelSelectionStage{
+				RoleCode: {Backend: new("antigravity"), Model: new("gemini-4-neon-medium"), Effort: new("medium")},
+			},
 		}
-		cfg.Agents.ModelSelection = selection
 		resolver, r, reports := newFixture(t, cfg)
 		_, rt, _, _ := r.runtimeSnapshot()
 

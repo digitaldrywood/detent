@@ -242,7 +242,6 @@ func TestNativeSecurityAuditRetainsProviderReservation(t *testing.T) {
 	backend := &reservedAuditBackend{check: check}
 	cfg := config.Default()
 	cfg.Agents.ModelSelection.Enabled = new(false)
-	cfg.Agents.ModelSelection.ComplexModel = new("complex-model")
 	cfg.Agents.Backends = []config.AgentBackend{{ID: "audit", Kind: config.AgentBackendCodex, Protocol: "app-server", Command: "test-audit"}}
 	cfg.Agents.Routes = []config.AgentRoute{{Name: "audit", Role: runner.RoleSecurityAudit, Backend: "audit", Model: "audit-model", Default: true}}
 	sessions := api.NewRunnerSessions(h.native)
