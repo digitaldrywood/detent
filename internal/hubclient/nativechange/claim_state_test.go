@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/gate"
 	executioncontract "github.com/digitaldrywood/detent/internal/hubclient/execution"
 	"github.com/digitaldrywood/detent/internal/procgroup"
 	"github.com/digitaldrywood/detent/internal/runner"
@@ -249,6 +250,22 @@ func TestObserveRuntimeUpdatesLocalHeartbeatBeforeHubPublishWindow(t *testing.T)
 	if state.Override != 1 || ctx.Err() != nil {
 		t.Fatalf("live worker waiting on remote check was reaped: override=%d cause=%v", state.Override, context.Cause(ctx))
 	}
+
+	validationFinished := t0.Add(8 * time.Minute)
+	if err := e.ObserveRuntime(t.Context(), tracker.NativeRuntimeObservation{
+		Validation: &gate.CommandResult{
+			Command:    "make check-landing",
+			FinishedAt: validationFinished,
+		},
+	}); err != nil {
+		t.Fatalf("validation ObserveRuntime() error = %v", err)
+	}
+	if e.data.Runtime.Phase != "validation" {
+		t.Fatalf("Runtime.Phase = %q, want %q", e.data.Runtime.Phase, "validation")
+	}
+	if !e.data.Runtime.HeartbeatAt.Equal(validationFinished) {
+		t.Fatalf("Runtime.HeartbeatAt = %v, want %v", e.data.Runtime.HeartbeatAt, validationFinished)
+	}
 }
 
 func TestClaimStateGhostLeaseRenewalBounds(t *testing.T) {
@@ -269,6 +286,7 @@ func TestClaimStateGhostLeaseRenewalBounds(t *testing.T) {
 		workerExited     bool
 		callWorkerExited bool
 		preparedOutcome  string
+		preparedAt       time.Time
 		outageDeadline   time.Time
 		phase            string
 		heartbeatAt      time.Time
@@ -302,6 +320,29 @@ func TestClaimStateGhostLeaseRenewalBounds(t *testing.T) {
 			now:             base.Add(10 * time.Minute),
 			controller:      true,
 			preparedOutcome: "succeeded",
+			phase:           "implementation",
+			heartbeatAt:     base,
+			wantOverride:    -1,
+			wantCanceled:    true,
+		},
+		{
+			name:            "prepared outcome with newer preparedAt than stale heartbeat stays renewable",
+			leaseTTL:        10 * time.Minute,
+			now:             base.Add(15*time.Minute + 59*time.Second),
+			controller:      true,
+			preparedOutcome: "succeeded",
+			preparedAt:      base.Add(6 * time.Minute),
+			phase:           "implementation",
+			heartbeatAt:     base,
+			wantOverride:    1,
+		},
+		{
+			name:            "prepared outcome with newer preparedAt past preparedAt plus leaseTTL stops renewal and cancels",
+			leaseTTL:        10 * time.Minute,
+			now:             base.Add(16 * time.Minute),
+			controller:      true,
+			preparedOutcome: "succeeded",
+			preparedAt:      base.Add(6 * time.Minute),
 			phase:           "implementation",
 			heartbeatAt:     base,
 			wantOverride:    -1,
@@ -466,6 +507,7 @@ func TestClaimStateGhostLeaseRenewalBounds(t *testing.T) {
 				},
 				completionOutageDeadline: tc.outageDeadline,
 				preparedOutcome:          tc.preparedOutcome,
+				preparedAt:               tc.preparedAt,
 				workerExited:             tc.workerExited,
 				diagnostic: runnerauth.DiagnosticAttempt{
 					OperationPending:   tc.opPending,

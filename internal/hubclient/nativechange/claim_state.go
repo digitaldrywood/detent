@@ -66,11 +66,15 @@ func (e *nativeExecution) completionDeadline(observation *tracker.NativeRuntimeO
 	if !e.completionOutageDeadline.IsZero() {
 		return e.completionOutageDeadline
 	}
+	var latest time.Time
 	if observation != nil && !observation.HeartbeatAt.IsZero() {
-		return observation.HeartbeatAt.Add(e.scheduler.leaseTTL)
+		latest = observation.HeartbeatAt
 	}
-	if !e.preparedAt.IsZero() {
-		return e.preparedAt.Add(e.scheduler.leaseTTL)
+	if e.preparedAt.After(latest) {
+		latest = e.preparedAt
+	}
+	if !latest.IsZero() {
+		return latest.Add(e.scheduler.leaseTTL)
 	}
 	if !e.claim.lease.ExpiresAt.IsZero() {
 		return e.claim.lease.ExpiresAt
