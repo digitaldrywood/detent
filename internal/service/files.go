@@ -181,34 +181,8 @@ func openRegularServiceLogWithHooks(path string, beforeOpenRoot, beforeOpenFile 
 		if readErr != nil {
 			return nil, fail(fmt.Errorf("verify service log identity: %w", readErr))
 		}
-		if exists {
-			if !valid {
-				return nil, fail(fmt.Errorf("verify service log identity: active log marker %s is not a valid marker", ActiveLogMarkerName(base)))
-			}
-			if recorded.InstallID != installID || recorded.FileID != fileID {
-				return nil, fail(fmt.Errorf("verify service log identity: %s does not match active log identity", base))
-			}
-			if !sameOwnedRegularFileInRoot(dir, dirBefore, root, base, opened) {
-				return nil, fail(fmt.Errorf("verify service log identity: %s changed during open", base))
-			}
-			return file, nil
-		}
-	}
-	written, markerErr := WriteActiveLogMarkerInRoot(dir, dirBefore, root, base, installID, fileID, opened, created)
-	if markerErr != nil {
-		return nil, fail(fmt.Errorf("record service log identity: %w", markerErr))
-	}
-	if created {
-		if !written {
-			return nil, fail(fmt.Errorf("record service log identity: %s changed during open", base))
-		}
-	} else if !written {
-		recorded, exists, valid, readErr := ReadActiveLogMarkerInRoot(root, base)
-		if readErr != nil {
-			return nil, fail(fmt.Errorf("verify service log identity: %w", readErr))
-		}
 		if !exists {
-			return nil, fail(fmt.Errorf("verify service log identity: %s changed during open", base))
+			return nil, fail(fmt.Errorf("verify service log identity: active log marker %s is missing", ActiveLogMarkerName(base)))
 		}
 		if !valid {
 			return nil, fail(fmt.Errorf("verify service log identity: active log marker %s is not a valid marker", ActiveLogMarkerName(base)))
@@ -219,6 +193,14 @@ func openRegularServiceLogWithHooks(path string, beforeOpenRoot, beforeOpenFile 
 		if !sameOwnedRegularFileInRoot(dir, dirBefore, root, base, opened) {
 			return nil, fail(fmt.Errorf("verify service log identity: %s changed during open", base))
 		}
+		return file, nil
+	}
+	written, markerErr := WriteActiveLogMarkerInRoot(dir, dirBefore, root, base, installID, fileID, opened, true)
+	if markerErr != nil {
+		return nil, fail(fmt.Errorf("record service log identity: %w", markerErr))
+	}
+	if !written {
+		return nil, fail(fmt.Errorf("record service log identity: %s changed during open", base))
 	}
 	return file, nil
 }

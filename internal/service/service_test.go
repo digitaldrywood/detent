@@ -1053,41 +1053,30 @@ func TestOpenRegularServiceLogActiveMarkerOwnership(t *testing.T) {
 	if err := os.WriteFile(existingLog, []byte("existing-content"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	existingBeforeInfo, err := os.Lstat(existingLog)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for i := range 257 {
 		if err := os.WriteFile(filepath.Join(existingDir, fmt.Sprintf("unrelated-%03d.log", i)), []byte("x"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
-	existingFile, err := OpenRegularServiceLog(existingLog)
-	if err != nil {
-		t.Fatalf("OpenRegularServiceLog(existing) error = %v", err)
-	}
-	existingInfo, err := existingFile.Stat()
-	if err != nil {
+	if existingFile, err := OpenRegularServiceLog(existingLog); err == nil {
 		_ = existingFile.Close()
-		t.Fatal(err)
+		t.Fatal("OpenRegularServiceLog(existing unmarked) succeeded, want error")
 	}
-	existingFileID, ok := FileIdentity(existingFile, existingInfo)
-	if !ok || existingFileID == "" {
-		_ = existingFile.Close()
-		t.Fatal("FileIdentity(existing) returned empty")
+	existingAfterInfo, err := os.Lstat(existingLog)
+	if err != nil || !os.SameFile(existingBeforeInfo, existingAfterInfo) {
+		t.Fatalf("existing unmarked log identity changed after refusal: err=%v", err)
 	}
-	if err := existingFile.Close(); err != nil {
-		t.Fatal(err)
+	existingData, err := os.ReadFile(existingLog)
+	if err != nil || string(existingData) != "existing-content" {
+		t.Fatalf("existing unmarked log contents = %q, %v; want existing-content", existingData, err)
 	}
-	existingInstallID, err := ActiveLogInstallIdentity(existingDir, "service.err.log")
-	if err != nil {
-		t.Fatal(err)
-	}
-	existingRoot, err := os.OpenRoot(existingDir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer existingRoot.Close()
-	gotExistingMarker, exists, valid, err := ReadActiveLogMarkerInRoot(existingRoot, "service.err.log")
-	wantExistingMarker := ActiveLogMarker{InstallID: existingInstallID, FileID: existingFileID}
-	if err != nil || !exists || !valid || gotExistingMarker != wantExistingMarker {
-		t.Fatalf("existing marker = (%+v, %v, %v, %v); want %+v", gotExistingMarker, exists, valid, err, wantExistingMarker)
+	existingMarkerPath := filepath.Join(existingDir, ActiveLogMarkerName("service.err.log"))
+	if _, err := os.Lstat(existingMarkerPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("active marker lstat after refusing unmarked existing log = %v, want os.ErrNotExist", err)
 	}
 
 	for _, tc := range []struct {

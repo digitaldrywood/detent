@@ -30,8 +30,14 @@ func TestServiceLogRetention(t *testing.T) {
 				outPath, errPath := service.LogPaths(service.Config{ConfigPath: configPath})
 				stdout := openServiceLogFixture(t, outPath)
 				defer stdout.Close()
+				if err := os.Chmod(outPath, 0o640); err != nil {
+					t.Fatal(err)
+				}
 				stderr := openServiceLogFixture(t, errPath)
 				defer stderr.Close()
+				if err := os.Chmod(errPath, 0o640); err != nil {
+					t.Fatal(err)
+				}
 				inherited := openServiceLogFixture(t, errPath)
 				defer inherited.Close()
 				for _, path := range []string{configPath, filepath.Join(root, "identity.json"), filepath.Join(root, "source.go"), filepath.Join(root, "worker-artifact"), filepath.Join(root, "logs", "unrelated.log")} {
@@ -1048,10 +1054,7 @@ func createAbandonedSnapshotFixture(t *testing.T, logPath string, stream *os.Fil
 
 func openServiceLogFixture(t *testing.T, path string) *os.File {
 	t.Helper()
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	stream, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o640)
+	stream, err := service.OpenRegularServiceLog(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1515,12 +1518,8 @@ func TestEnrolledRunnerServiceLogRetention(t *testing.T) {
 			for _, slotIdx := range []int{1, 2} {
 				markerPath := filepath.Join(filepath.Dir(errPath), serviceLogSlotMarkerName(filepath.Base(errPath), slotIdx))
 				if _, err := os.Lstat(markerPath); err != nil {
-					t.Fatalf("expected owned slot marker %s before active marker removal: %v", filepath.Base(markerPath), err)
+					t.Fatalf("expected owned slot marker %s before restart: %v", filepath.Base(markerPath), err)
 				}
-			}
-			activeErrMarkerPath := filepath.Join(filepath.Dir(errPath), service.ActiveLogMarkerName(filepath.Base(errPath)))
-			if err := os.Remove(activeErrMarkerPath); err != nil {
-				t.Fatalf("remove active marker %s: %v", filepath.Base(activeErrMarkerPath), err)
 			}
 			if _, err := stderr2.WriteString(strings.Repeat("r", 64) + "RESTART-TAIL-016"); err != nil {
 				t.Fatal(err)
@@ -2438,10 +2437,6 @@ func TestEnrolledRunnerServiceLogRetention(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			preRotOneActiveMarker := filepath.Join(filepath.Dir(preRotOneErrPath), service.ActiveLogMarkerName(filepath.Base(preRotOneErrPath)))
-			if err := os.Remove(preRotOneActiveMarker); err != nil {
-				t.Fatalf("remove pre-rot-one active marker: %v", err)
-			}
 
 			preRotOneStdout2, err := service.OpenRegularServiceLog(preRotOneOutPath)
 			if err != nil {
@@ -3159,6 +3154,59 @@ func TestEnrolledRunnerServiceLogRetention(t *testing.T) {
 			}
 			assertUnmarkedBackupsPreserved("after multi-chunk partial-overwrite interrupted compact recovery")
 
+			// Replacing only the active ownership marker after compaction truncates the stream
+			// must prevent the empty-stream restore branch from writing back into the active file
+			// and must preserve the replacement active marker.
+			compactMarkerSwapStderr := openServiceLogFixture(t, upgradeErrPath)
+			if err := compactMarkerSwapStderr.Truncate(0); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := compactMarkerSwapStderr.Seek(0, io.SeekEnd); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := compactMarkerSwapStderr.WriteString(strings.Repeat("m", 64) + "MARKER-SWAP-0016"); err != nil {
+				t.Fatal(err)
+			}
+			upgradeActiveMarkerPath := filepath.Join(upgradeLogDir, service.ActiveLogMarkerName(filepath.Base(upgradeErrPath)))
+			replacementActiveMarkerBody := "active other-install-id other-stream-id\n"
+			var replacementActiveMarkerInfo os.FileInfo
+			var compactMarkerSwapSnapshot string
+			compactMarkerSwapLog := &serviceLog{
+				path:   upgradeErrPath,
+				stream: compactMarkerSwapStderr,
+				onCompactAfterTruncate: func(snapshotName string) error {
+					compactMarkerSwapSnapshot = snapshotName
+					if err := os.Remove(upgradeActiveMarkerPath); err != nil {
+						return err
+					}
+					if err := os.WriteFile(upgradeActiveMarkerPath, []byte(replacementActiveMarkerBody), 0o600); err != nil {
+						return err
+					}
+					info, err := os.Lstat(upgradeActiveMarkerPath)
+					if err != nil {
+						return err
+					}
+					replacementActiveMarkerInfo = info
+					return nil
+				},
+			}
+			if err := compactMarkerSwapLog.retain(logRotation{MaxSizeBytes: int64(upgradeMaxSize), MaxBackups: upgradeMaxBackups}); err != nil {
+				t.Fatalf("compact retain() after active marker replacement error = %v", err)
+			}
+			if err := errors.Join(compactMarkerSwapLog.close(), compactMarkerSwapStderr.Close()); err != nil {
+				t.Fatal(err)
+			}
+			if compactMarkerSwapSnapshot == "" || replacementActiveMarkerInfo == nil {
+				t.Fatal("expected onCompactAfterTruncate to replace active ownership marker")
+			}
+			assertServiceLogText(t, upgradeErrPath, "")
+			gotReplacementMarkerInfo, err := os.Lstat(upgradeActiveMarkerPath)
+			if err != nil || !os.SameFile(replacementActiveMarkerInfo, gotReplacementMarkerInfo) {
+				t.Fatalf("replacement active marker identity changed after compact refusal: err=%v", err)
+			}
+			assertServiceLogText(t, upgradeActiveMarkerPath, replacementActiveMarkerBody)
+			assertUnmarkedBackupsPreserved("after compact active marker replacement refusal")
+
 			preRotRoot := t.TempDir()
 			preRotConfigPath := filepath.Join(preRotRoot, "global.yaml")
 			preRotMaxSize := 32
@@ -3261,11 +3309,6 @@ func TestEnrolledRunnerServiceLogRetention(t *testing.T) {
 			}
 			if err := errors.Join(preRotStdout.Close(), preRotStderr.Close()); err != nil {
 				t.Fatal(err)
-			}
-
-			preRotActiveMarker := filepath.Join(filepath.Dir(preRotErrPath), service.ActiveLogMarkerName(filepath.Base(preRotErrPath)))
-			if err := os.Remove(preRotActiveMarker); err != nil {
-				t.Fatalf("remove pre-rotation active marker: %v", err)
 			}
 
 			preRotStdout2, err := service.OpenRegularServiceLog(preRotOutPath)
@@ -3412,7 +3455,10 @@ func TestEnrolledRunnerServiceLogRetention(t *testing.T) {
 
 			stoppedStdout1 := openServiceLogFixture(t, stoppedOutPath)
 			defer stoppedStdout1.Close()
-			stoppedStderr1 := openServiceLogFixture(t, stoppedErrPath)
+			stoppedStderr1, err := os.OpenFile(stoppedErrPath, os.O_WRONLY|os.O_APPEND, 0o600)
+			if err != nil {
+				t.Fatal(err)
+			}
 			defer stoppedStderr1.Close()
 			sCtx1, sCancel1 := context.WithCancel(t.Context())
 			_, sDone1 := startStoppedEnrolled(sCtx1, stoppedStdout1, stoppedStderr1)
@@ -3450,7 +3496,10 @@ func TestEnrolledRunnerServiceLogRetention(t *testing.T) {
 
 			stoppedStdout2 := openServiceLogFixture(t, stoppedOutPath)
 			defer stoppedStdout2.Close()
-			stoppedStderr2 := openServiceLogFixture(t, stoppedErrPath)
+			stoppedStderr2, err := os.OpenFile(stoppedErrPath, os.O_WRONLY|os.O_APPEND, 0o600)
+			if err != nil {
+				t.Fatal(err)
+			}
 			defer stoppedStderr2.Close()
 			sCtx2, sCancel2 := context.WithCancel(t.Context())
 			_, sDone2 := startStoppedEnrolled(sCtx2, stoppedStdout2, stoppedStderr2)
@@ -3465,6 +3514,60 @@ func TestEnrolledRunnerServiceLogRetention(t *testing.T) {
 				t.Fatalf("stopped run 2 exit = %v, want context.Canceled", err)
 			}
 			if err := errors.Join(stoppedStdout2.Close(), stoppedStderr2.Close()); err != nil {
+				t.Fatal(err)
+			}
+
+			// Also replace the active file while the runner is stopped with the active marker absent:
+			// both OpenRegularServiceLog and enrolled runner retention must refuse to adopt or truncate it.
+			stoppedActiveMarkerPath := filepath.Join(filepath.Dir(stoppedErrPath), service.ActiveLogMarkerName(filepath.Base(stoppedErrPath)))
+			if err := os.Remove(stoppedActiveMarkerPath); err != nil {
+				t.Fatalf("remove stopped active marker: %v", err)
+			}
+			if err := os.Rename(stoppedErrPath, filepath.Join(t.TempDir(), "first-foreign-err-aside.log")); err != nil {
+				t.Fatal(err)
+			}
+			unmarkedForeignBody := strings.Repeat("U", 80) + "UNMARKED-STOP-16"
+			if err := os.WriteFile(stoppedErrPath, []byte(unmarkedForeignBody), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			unmarkedForeignInfo, err := os.Lstat(stoppedErrPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if f, err := service.OpenRegularServiceLog(stoppedErrPath); err == nil {
+				_ = f.Close()
+				t.Fatal("OpenRegularServiceLog(unmarked foreign replacement) succeeded, want error")
+			}
+			stoppedStdoutUnmarked := openServiceLogFixture(t, stoppedOutPath)
+			defer stoppedStdoutUnmarked.Close()
+			stoppedStderrUnmarked, err := os.OpenFile(stoppedErrPath, os.O_WRONLY|os.O_APPEND, 0o600)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer stoppedStderrUnmarked.Close()
+			sCtxUnmarked, sCancelUnmarked := context.WithCancel(t.Context())
+			_, sDoneUnmarked := startStoppedEnrolled(sCtxUnmarked, stoppedStdoutUnmarked, stoppedStderrUnmarked)
+			t.Cleanup(func() {
+				sCancelUnmarked()
+				<-sDoneUnmarked
+			})
+			driveStoppedOutTicks(sCtxUnmarked, stoppedStdoutUnmarked, "STOP-U1-OUT-0016", "STOP-U2-OUT-0016")
+			assertServiceLogText(t, stoppedErrPath, unmarkedForeignBody)
+			gotUnmarkedInfo, err := os.Lstat(stoppedErrPath)
+			if err != nil || !os.SameFile(unmarkedForeignInfo, gotUnmarkedInfo) {
+				t.Fatalf("unmarked foreign replacement inode changed after restart: err=%v", err)
+			}
+			if _, err := os.Lstat(stoppedActiveMarkerPath); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("unexpected active marker created for unmarked foreign replacement: %v", err)
+			}
+			if _, err := os.Lstat(rotatedLogPath(stoppedErrPath, 1)); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("unexpected err.1 backup created from unmarked foreign replacement: %v", err)
+			}
+			sCancelUnmarked()
+			if err := <-sDoneUnmarked; !errors.Is(err, context.Canceled) {
+				t.Fatalf("stopped unmarked run exit = %v, want context.Canceled", err)
+			}
+			if err := errors.Join(stoppedStdoutUnmarked.Close(), stoppedStderrUnmarked.Close()); err != nil {
 				t.Fatal(err)
 			}
 
@@ -4103,10 +4206,14 @@ func TestServiceLogRetentionResetsOffsetWithoutAppend(t *testing.T) {
 	t.Parallel()
 	configPath := filepath.Join(t.TempDir(), "global.yaml")
 	_, errPath := service.LogPaths(service.Config{ConfigPath: configPath})
-	if err := os.MkdirAll(filepath.Dir(errPath), 0o700); err != nil {
+	created, err := service.OpenRegularServiceLog(errPath)
+	if err != nil {
 		t.Fatal(err)
 	}
-	stream, err := os.OpenFile(errPath, os.O_CREATE|os.O_WRONLY, 0o600)
+	if err := created.Close(); err != nil {
+		t.Fatal(err)
+	}
+	stream, err := os.OpenFile(errPath, os.O_WRONLY, 0o600)
 	if err != nil {
 		t.Fatal(err)
 	}
