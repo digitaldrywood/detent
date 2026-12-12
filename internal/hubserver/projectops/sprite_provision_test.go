@@ -924,7 +924,7 @@ func TestSpriteProblemStepsAuthorizedCheckouts(t *testing.T) {
 			want:   []SpriteLoginStep{{Check: "provider", Command: "claude auth login"}},
 		},
 		{
-			name: "aggregate-only provider failure with missing executable withholds login command",
+			name: "aggregate-only provider failure with missing executable emits install command and withholds login command",
 			runner: runnerauth.Runner{
 				Routing: runnerauth.Routing{Scope: "project", ProjectIDs: []tracker.ProjectID{"prj_granted"}},
 				Problems: []runnerauth.Problem{{
@@ -937,6 +937,37 @@ func TestSpriteProblemStepsAuthorizedCheckouts(t *testing.T) {
 				}},
 			},
 			checks: map[tracker.ProjectID]runnerauth.LocalChecks{"prj_granted": {Checkout: "passed", Provider: "failed", ProviderKinds: []string{"claude_code"}}},
+			want:   []SpriteLoginStep{{Check: "provider_cli", Command: "npm install -g @anthropic-ai/claude-code"}},
+		},
+		{
+			name: "unauthorized project missing executable is ignored",
+			runner: runnerauth.Runner{
+				Routing: runnerauth.Routing{Scope: "project", ProjectIDs: []tracker.ProjectID{"prj_granted"}},
+				Problems: []runnerauth.Problem{{
+					Code:       "backend_missing",
+					ProjectID:  "prj_revoked",
+					Subject:    "prj_revoked/claude",
+					Check:      "claude --version",
+					Message:    "executable not found",
+					FixCommand: "npm install -g @anthropic-ai/claude-code",
+				}},
+			},
+			checks: map[tracker.ProjectID]runnerauth.LocalChecks{"prj_revoked": {Checkout: "passed", Provider: "failed", ProviderKinds: []string{"claude_code"}}, "prj_granted": {Checkout: "passed", Provider: "passed", ProviderKinds: []string{"claude_code"}}},
+		},
+		{
+			name: "passing provider clears missing executable install command",
+			runner: runnerauth.Runner{
+				Routing: runnerauth.Routing{Scope: "project", ProjectIDs: []tracker.ProjectID{"prj_granted"}},
+				Problems: []runnerauth.Problem{{
+					Code:       "backend_missing",
+					ProjectID:  "prj_granted",
+					Subject:    "prj_granted/claude",
+					Check:      "claude --version",
+					Message:    "executable not found",
+					FixCommand: "npm install -g @anthropic-ai/claude-code",
+				}},
+			},
+			checks: map[tracker.ProjectID]runnerauth.LocalChecks{"prj_granted": {Checkout: "passed", Provider: "passed", ProviderKinds: []string{"claude_code"}}},
 		},
 		{
 			name:   "aggregate-only provider failure on unauthorized project is ignored",

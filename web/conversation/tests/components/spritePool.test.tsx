@@ -562,6 +562,82 @@ describe("Sprite pool setup and attention", () => {
     expect(dialog.queryByText("sprite console -o example-org-one -s sprite-ready")).toBeNull();
   });
 
+  it("shows console and Claude CLI installation in the pool dialog, withholds Claude login, and clears installation once the executable is present", async () => {
+    let phase: "missing_cli" | "needs_login" | "ready" = "missing_cli";
+    const makePoolResponse = () => ({
+      ...emptyPool,
+      max_runners: 1,
+      members: [
+        {
+          ...member,
+          name: "sprite-claude-cli",
+          organization: "example-org-one",
+          runner_id: "rnr_sprite_claude_cli",
+          status: phase === "missing_cli" ? "awaiting_setup" : phase === "needs_login" ? "awaiting_login" : "ready",
+          waiting_for:
+            phase === "missing_cli"
+              ? [{ check: "provider_cli", command: "npm install -g @anthropic-ai/claude-code" }]
+              : phase === "needs_login"
+                ? [{ check: "provider", command: "claude auth login" }]
+                : [],
+        },
+      ],
+    });
+
+    vi.stubGlobal("fetch", vi.fn(async (input: string) => {
+      if (String(input).endsWith("/sprite-pool")) return new Response(JSON.stringify(makePoolResponse()));
+      if (String(input).endsWith("/secrets/fly_sprites_token")) {
+        return new Response(JSON.stringify({ kind: "fly_sprites_token", present: true, organization_slug: "example-org-one" }));
+      }
+      if (String(input).endsWith("/fleet")) {
+        return new Response(JSON.stringify({ ...fleet, runners: [] }));
+      }
+      throw new Error(`Unexpected request ${input}`);
+    }));
+
+    const client = {
+      account: {
+        organization: { id: "org_example", name: "Example organization" },
+        actor: { can_manage: true, can_manage_runners: false },
+        projects: [{ id: "project_example", name: "Example project", can_write: true }],
+        base_path: "/organizations/org_example",
+      },
+      http: { origin: "", apiBase: "/api/v2/organizations/org_example", csrfToken: "csrf" },
+    } as unknown as ConversationClient;
+
+    const router = createRouter({
+      routeTree: createRootRoute({ component: RunnersSettings }),
+      history: createMemoryHistory({ initialEntries: ["/"] }),
+    });
+    render(<ClientContext.Provider value={client}><RouterProvider router={router as never} /></ClientContext.Provider>);
+
+    fireEvent.click(await screen.findByRole("button", { name: "Configure pool" }));
+    const dialog = within(await screen.findByRole("dialog", { name: "Organization Sprite pool" }));
+
+    expect(await dialog.findByText("sprite console -o example-org-one -s sprite-claude-cli")).toBeDefined();
+    expect(dialog.getByText("Provider CLI missing")).toBeDefined();
+    expect(dialog.getByText("npm install -g @anthropic-ai/claude-code")).toBeDefined();
+    expect(dialog.queryByText("claude auth login")).toBeNull();
+
+    phase = "needs_login";
+    fireEvent.click(dialog.getByRole("button", { name: "Reload pool" }));
+
+    await waitFor(() => {
+      expect(dialog.queryByText("npm install -g @anthropic-ai/claude-code")).toBeNull();
+    });
+    expect(dialog.queryByText("Provider CLI missing")).toBeNull();
+    expect(dialog.getByText("sprite console -o example-org-one -s sprite-claude-cli")).toBeDefined();
+    expect(dialog.getByText("claude auth login")).toBeDefined();
+
+    phase = "ready";
+    fireEvent.click(dialog.getByRole("button", { name: "Reload pool" }));
+
+    await waitFor(() => {
+      expect(dialog.queryByText("claude auth login")).toBeNull();
+    });
+    expect(dialog.queryByText("sprite console -o example-org-one -s sprite-claude-cli")).toBeNull();
+  });
+
   it("refreshes fleet readiness on Reload pool so a cleared Codex login disappears from both the dialog and the runner card", async () => {
     let codexReady = false;
     const baseRunner = fleet.runners[0]!;

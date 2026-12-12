@@ -226,6 +226,36 @@ export function reconcileSpriteRunner(
   };
 }
 
+function spriteSetupCommandFromWaitingStep(
+  step: { readonly check: string; readonly command: string },
+  idPrefix = "",
+): SpriteSetupCommand {
+  const id = idPrefix ? `${idPrefix}:${step.check}:${step.command}` : `${step.check}:${step.command}`;
+  if (step.check === "github") {
+    return {
+      id,
+      category: "github",
+      label: "GitHub",
+      command: step.command,
+    };
+  }
+  if (step.check === "provider_cli") {
+    return {
+      id,
+      category: "provider",
+      label: "Provider CLI missing",
+      command: step.command,
+      detail: "Executable missing on this Sprite — install the CLI instead of signing in.",
+    };
+  }
+  return {
+    id,
+    category: "provider",
+    label: "Provider sign-in",
+    command: step.command,
+  };
+}
+
 export function spriteSetupPlanFromRunner(
   runner: FleetRunner,
   spriteMember?: SpritePoolMember,
@@ -310,12 +340,7 @@ export function spriteSetupPlanFromRunner(
       needsCommitSigning = true;
       continue;
     }
-    addCommand({
-      id: `member:${step.check}:${step.command}`,
-      category: step.check === "github" ? "github" : "provider",
-      label: step.check === "github" ? "GitHub" : "Provider sign-in",
-      command: step.command,
-    });
+    addCommand(spriteSetupCommandFromWaitingStep(step, "member"));
   }
 
   if (commands.length === 0 && !needsCommitSigning) return null;
@@ -349,12 +374,7 @@ export function spriteSetupPlanFromPoolMember(
     }
     if (!step.command || seen.has(step.command)) continue;
     seen.add(step.command);
-    commands.push({
-      id: `${step.check}:${step.command}`,
-      category: step.check === "github" ? "github" : "provider",
-      label: step.check === "github" ? "GitHub" : "Provider sign-in",
-      command: step.command,
-    });
+    commands.push(spriteSetupCommandFromWaitingStep(step));
   }
 
   if (commands.length === 0 && !needsCommitSigning) return null;
