@@ -960,15 +960,38 @@ func (log *serviceLog) finishCompactInRoot(
 			return true, err
 		}
 	}
-	snapLen := min(snapInfo.Size(), maxSizeBytes)
-	snapSkip := snapInfo.Size() - snapLen
-	if snapLen > 0 {
-		stillOwned, err = log.restoreCompactSnapshotInRoot(dir, dirInfo, dirRoot, base, snapName, snapInfo, snapSkip, snapLen)
+	const maxCompactRestoreAttempts = 4
+	for attempt := range maxCompactRestoreAttempts {
+		curInfo, err = log.stream.Stat()
+		if err != nil {
+			return true, err
+		}
+		if !service.SingleLinkFile(log.stream, curInfo) || !os.SameFile(curInfo, streamInfo) || !sameOwnedRegularFileInRoot(dir, dirInfo, dirRoot, base, streamInfo) {
+			return false, log.close()
+		}
+		if curInfo.Size() == 0 {
+			snapLen := min(snapInfo.Size(), maxSizeBytes)
+			snapSkip := snapInfo.Size() - snapLen
+			if snapLen > 0 {
+				stillOwned, err = log.restoreCompactSnapshotInRoot(dir, dirInfo, dirRoot, base, snapName, snapInfo, snapSkip, snapLen)
+				if err != nil || !stillOwned {
+					return stillOwned, err
+				}
+			}
+			return true, cleanupCompact(snapName, snapInfo)
+		}
+		if attempt+1 == maxCompactRestoreAttempts {
+			return true, nil
+		}
+		if _, _, stillOwned, err = publishUnconsumed(0); err != nil || !stillOwned {
+			return stillOwned, err
+		}
+		stillOwned, err = log.truncateActiveInRoot(dir, dirInfo, dirRoot, base, installID, streamID, streamInfo)
 		if err != nil || !stillOwned {
 			return stillOwned, err
 		}
 	}
-	return true, cleanupCompact(snapName, snapInfo)
+	return true, nil
 }
 
 func stageCombinedCompactSnapshotInRoot(

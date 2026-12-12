@@ -2930,6 +2930,63 @@ func TestEnrolledRunnerServiceLogRetention(t *testing.T) {
 			assertServiceLogText(t, upgradeErrPath, "FO!-next")
 			assertUnmarkedBackupsPreserved("after 8-byte second-truncate interrupted compact recovery")
 
+			postSecondTruncateStderr := openServiceLogFixture(t, upgradeErrPath)
+			if _, err := postSecondTruncateStderr.WriteString("prefix-INFO:old"); err != nil {
+				t.Fatal(err)
+			}
+			postSecondTruncateLog := &serviceLog{
+				path:   upgradeErrPath,
+				stream: postSecondTruncateStderr,
+				onCompactAfterTruncate: func(string) error {
+					_, err := postSecondTruncateStderr.WriteString("INFO")
+					return err
+				},
+				onCompactAfterPublish: func(string) error {
+					_, err := postSecondTruncateStderr.WriteString("!")
+					return err
+				},
+				onCompactAfterSecondTruncate: func(string) error {
+					_, err := postSecondTruncateStderr.WriteString("?")
+					return err
+				},
+			}
+			if err := postSecondTruncateLog.retain(logRotation{MaxSizeBytes: 8, MaxBackups: upgradeMaxBackups}); err != nil {
+				t.Fatalf("post-second-truncate append compact retain() error = %v", err)
+			}
+			assertServiceLogText(t, upgradeErrPath, "ldINFO!?")
+			if _, err := os.Lstat(compactMarkerPath); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("compact marker lstat after post-second-truncate append = %v, want os.ErrNotExist", err)
+			}
+			if err := postSecondTruncateLog.retain(logRotation{MaxSizeBytes: 8, MaxBackups: upgradeMaxBackups}); err != nil {
+				t.Fatalf("post-second-truncate append maintenance retain() error = %v", err)
+			}
+			if err := errors.Join(postSecondTruncateLog.close(), postSecondTruncateStderr.Close()); err != nil {
+				t.Fatal(err)
+			}
+			assertServiceLogText(t, upgradeErrPath, "ldINFO!?")
+
+			postSecondTruncateRestartStderr := openServiceLogFixture(t, upgradeErrPath)
+			postSecondTruncateRestartLog := &serviceLog{
+				path:   upgradeErrPath,
+				stream: postSecondTruncateRestartStderr,
+			}
+			if err := postSecondTruncateRestartLog.retain(logRotation{MaxSizeBytes: 8, MaxBackups: upgradeMaxBackups}); err != nil {
+				t.Fatalf("post-second-truncate append restart retain() error = %v", err)
+			}
+			assertServiceLogText(t, upgradeErrPath, "ldINFO!?")
+			if _, err := postSecondTruncateRestartStderr.WriteString("-next"); err != nil {
+				t.Fatal(err)
+			}
+			assertServiceLogText(t, upgradeErrPath, "ldINFO!?-next")
+			if err := postSecondTruncateRestartLog.retain(logRotation{MaxSizeBytes: 8, MaxBackups: upgradeMaxBackups}); err != nil {
+				t.Fatalf("post-second-truncate append follow-up retain() error = %v", err)
+			}
+			if err := errors.Join(postSecondTruncateRestartLog.close(), postSecondTruncateRestartStderr.Close()); err != nil {
+				t.Fatal(err)
+			}
+			assertServiceLogText(t, upgradeErrPath, "O!?-next")
+			assertUnmarkedBackupsPreserved("after 8-byte post-second-truncate append compact recovery")
+
 			preRotRoot := t.TempDir()
 			preRotConfigPath := filepath.Join(preRotRoot, "global.yaml")
 			preRotMaxSize := 32
