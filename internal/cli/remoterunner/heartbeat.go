@@ -15,6 +15,10 @@ type Heartbeater interface {
 	HeartbeatInterval() time.Duration
 }
 
+type heartbeatBackoffObserver interface {
+	SetHeartbeatBackoff(time.Duration)
+}
+
 type Ticker func(time.Duration) (<-chan time.Time, func())
 
 func RunHeartbeats(ctx context.Context, source Heartbeater, newTicker Ticker, logger *slog.Logger) {
@@ -68,6 +72,9 @@ func runHeartbeatWithBackoff(
 	logger *slog.Logger,
 ) bool {
 	if err := source.Heartbeat(ctx); err == nil {
+		if observer, ok := source.(heartbeatBackoffObserver); ok {
+			observer.SetHeartbeatBackoff(0)
+		}
 		return true
 	} else if ctx.Err() != nil {
 		return false
@@ -81,11 +88,17 @@ func runHeartbeatWithBackoff(
 		}
 		ceiling := max(base, tracker.DefaultMaxRetryBackoff)
 		delay := tracker.JitteredFailureRetryDelay(tracker.FailureRetryDelay(attempt, base, ceiling), jitter)
+		if observer, ok := source.(heartbeatBackoffObserver); ok {
+			observer.SetHeartbeatBackoff(delay)
+		}
 		if !wait(ctx, delay) {
 			return false
 		}
 		err := source.Heartbeat(ctx)
 		if err == nil {
+			if observer, ok := source.(heartbeatBackoffObserver); ok {
+				observer.SetHeartbeatBackoff(0)
+			}
 			return true
 		}
 		if ctx.Err() != nil {

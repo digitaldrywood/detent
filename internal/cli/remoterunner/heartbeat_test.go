@@ -287,6 +287,12 @@ func TestRunHeartbeatsAllowsActiveClaimRenewalDuringProbeBackoff(t *testing.T) {
 
 		var mu sync.Mutex
 		renewals := 0
+		claims := 0
+		type heartbeatBody struct {
+			BackendIsolation isolation.Report     `json:"backend_isolation"`
+			Problems         []runnerauth.Problem `json:"problems"`
+		}
+		var published []heartbeatBody
 		transport := heartbeatRoundTrip(func(r *http.Request) (*http.Response, error) {
 			w := httptest.NewRecorder()
 			w.Header().Set("Content-Type", "application/json")
@@ -302,6 +308,13 @@ func TestRunHeartbeatsAllowsActiveClaimRenewalDuringProbeBackoff(t *testing.T) {
 			case strings.HasSuffix(r.URL.Path, "/projects/prj_test"):
 				_ = json.NewEncoder(w).Encode(tracker.NativeProject{ID: "prj_test", Profile: "native"})
 			case strings.HasSuffix(r.URL.Path, "/heartbeat"):
+				var body heartbeatBody
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+					t.Errorf("decode heartbeat body: %v", err)
+				}
+				mu.Lock()
+				published = append(published, body)
+				mu.Unlock()
 				_ = json.NewEncoder(w).Encode(runnerauth.RoutingSnapshot{
 					RunnerID: file.Identity.RunnerID,
 					Revision: 1,
@@ -328,19 +341,33 @@ func TestRunHeartbeatsAllowsActiveClaimRenewalDuringProbeBackoff(t *testing.T) {
 					}.Normalized(),
 				})
 			case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/claims"):
+				mu.Lock()
+				claims++
+				claimNum := claims
+				mu.Unlock()
+				workItemID := tracker.NativeWorkItemID("wi_active")
+				leaseID := tracker.LeaseID("lease_1")
+				if claimNum > 1 {
+					workItemID = tracker.NativeWorkItemID("wi_recovered")
+					leaseID = tracker.LeaseID("lease_2")
+				}
 				_ = json.NewEncoder(w).Encode(tracker.NativeLease{
-					ID:              "lease_1",
-					WorkItemID:      "wi_active",
+					ID:              leaseID,
+					WorkItemID:      workItemID,
 					PolicyID:        approved.ID,
-					FencingToken:    1,
+					FencingToken:    tracker.FencingToken(claimNum),
 					IsolationPolicy: &isolation.Policy{Tier: isolation.NativeTrusted},
 					ServerTime:      now,
 					ExpiresAt:       now.Add(5 * time.Minute),
 				})
-			case strings.HasSuffix(r.URL.Path, "/work-items/wi_active"):
+			case strings.HasSuffix(r.URL.Path, "/work-items/wi_active"), strings.HasSuffix(r.URL.Path, "/work-items/wi_recovered"):
+				workItemID := tracker.NativeWorkItemID("wi_active")
+				if strings.HasSuffix(r.URL.Path, "/work-items/wi_recovered") {
+					workItemID = tracker.NativeWorkItemID("wi_recovered")
+				}
 				_ = json.NewEncoder(w).Encode(tracker.NativeRecovery{
 					Issue: tracker.NativeIssue{
-						NativeReference:    tracker.NativeReference{OrganizationID: "org_test", ProjectID: "prj_test", WorkItemID: "wi_active", Number: 1957},
+						NativeReference:    tracker.NativeReference{OrganizationID: "org_test", ProjectID: "prj_test", WorkItemID: workItemID, Number: 1957},
 						Title:              "Active issue",
 						State:              "In Progress",
 						SchedulingEligible: new(true),
@@ -450,12 +477,27 @@ func TestRunHeartbeatsAllowsActiveClaimRenewalDuringProbeBackoff(t *testing.T) {
 		if _, err := scheduler.RenewClaim(ctx, issues[0].ID, time.Now()); err != nil {
 			t.Fatalf("RenewClaim() during probe backoff error = %v, want Hub renewal", err)
 		}
+		if err := scheduler.CheckProjectPolicyWithSource(ctx, "native", "", approved, nil); !errors.Is(err, orchestrator.ErrSchedulingUnavailable) {
+			t.Fatalf("CheckProjectPolicyWithSource() during probe backoff error = %v, want ErrSchedulingUnavailable", err)
+		}
+		if _, err := scheduler.FetchCandidateIssues(ctx, orchestrator.SchedulingRequest{
+			ProjectID:      "native",
+			Policy:         approved,
+			AdmissionLimit: 1,
+			WorkflowStates: []string{"Todo", "In Progress"},
+		}); !errors.Is(err, orchestrator.ErrSchedulingUnavailable) {
+			t.Fatalf("FetchCandidateIssues() during probe backoff error = %v, want ErrSchedulingUnavailable", err)
+		}
 
 		mu.Lock()
 		gotRenewals := renewals
+		gotClaimsDuringBackoff := claims
 		mu.Unlock()
 		if gotRenewals != 1 {
 			t.Fatalf("Hub renewals during probe backoff = %d, want 1", gotRenewals)
+		}
+		if gotClaimsDuringBackoff != 1 {
+			t.Fatalf("Hub claims during probe backoff = %d, want 1 (no claim while probe is backing off)", gotClaimsDuringBackoff)
 		}
 
 		probeMu.Lock()
@@ -467,8 +509,32 @@ func TestRunHeartbeatsAllowsActiveClaimRenewalDuringProbeBackoff(t *testing.T) {
 		}
 
 		<-recovered
+		synctest.Wait()
+		if err := scheduler.CheckProjectPolicyWithSource(ctx, "native", "", approved, nil); err != nil {
+			t.Fatalf("CheckProjectPolicyWithSource() after recovery error = %v", err)
+		}
+		recoveredIssues, err := scheduler.FetchCandidateIssues(ctx, orchestrator.SchedulingRequest{
+			ProjectID:      "native",
+			Policy:         approved,
+			AdmissionLimit: 1,
+			WorkflowStates: []string{"Todo", "In Progress"},
+		})
+		if err != nil || len(recoveredIssues) != 1 || recoveredIssues[0].ID != "wi_recovered" {
+			t.Fatalf("FetchCandidateIssues() after recovery = (%+v, %v), want wi_recovered", recoveredIssues, err)
+		}
 		cancel()
 		<-done
+
+		mu.Lock()
+		gotClaimsAfterRecovery := claims
+		latestHeartbeat := published[len(published)-1]
+		mu.Unlock()
+		if gotClaimsAfterRecovery != 2 {
+			t.Fatalf("Hub claims after recovery = %d, want 2", gotClaimsAfterRecovery)
+		}
+		if !latestHeartbeat.BackendIsolation.Supports(isolation.NativeTrusted) || len(latestHeartbeat.Problems) != 0 {
+			t.Fatalf("recovered heartbeat did not restore isolation tier: %+v", latestHeartbeat)
+		}
 
 		probeMu.Lock()
 		defer probeMu.Unlock()

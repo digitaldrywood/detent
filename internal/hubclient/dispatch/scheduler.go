@@ -101,6 +101,8 @@ type Scheduler struct {
 	nativeProjects        map[string]*NativeConnector
 	nativeClaims          map[string]nativeClaim
 	nativeHeartbeats      map[tracker.ProjectID]time.Time
+	nativeHeartbeatErrors map[tracker.ProjectID]error
+	heartbeatRetryAfter   time.Time
 	configHeartbeats      map[tracker.ProjectID]time.Time
 	checkoutRepository    func(project string) string
 	reportedPolicies      map[string]string
@@ -176,6 +178,7 @@ func NewScheduler(client *Client, config SchedulerConfig) (*Scheduler, error) {
 		client:                client, machine: config.Machine, heartbeatInterval: config.HeartbeatInterval,
 		leaseTTL: config.LeaseTTL, now: now, sessionID: sessionID, claims: make(map[string]tracker.Lease),
 		nativeProjects: make(map[string]*NativeConnector), nativeClaims: make(map[string]nativeClaim), nativeHeartbeats: make(map[tracker.ProjectID]time.Time),
+		nativeHeartbeatErrors: make(map[tracker.ProjectID]error),
 		checkoutRepository: config.CheckoutRepository,
 		leaseHold:          config.LeaseHold,
 	}
@@ -519,6 +522,7 @@ func (s *Scheduler) SetNativeProjects(organization tracker.OrganizationID, proje
 			}
 			s.localChecks[name] = value
 			delete(s.nativeHeartbeats, projects[name])
+			delete(s.nativeHeartbeatErrors, projects[name])
 			delete(s.configHeartbeats, projects[name])
 		}
 	}

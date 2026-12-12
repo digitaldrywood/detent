@@ -97,14 +97,47 @@ func (s *Scheduler) Heartbeat(ctx context.Context) error {
 		_, err := s.reconnectNativeClaims(ctx, nil, source, 0)
 		result = errors.Join(result, err)
 	}
+	if result == nil {
+		s.mu.Lock()
+		s.heartbeatRetryAfter = time.Time{}
+		s.mu.Unlock()
+	}
 	return result
+}
+
+func (s *Scheduler) SetHeartbeatBackoff(delay time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if delay <= 0 {
+		s.heartbeatRetryAfter = time.Time{}
+		return
+	}
+	s.heartbeatRetryAfter = s.now().Add(delay)
+}
+
+func (s *Scheduler) recordNativeHeartbeatFailure(project tracker.ProjectID, err error) {
+	if err == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.nativeHeartbeatErrors == nil {
+		s.nativeHeartbeatErrors = make(map[tracker.ProjectID]error)
+	}
+	s.nativeHeartbeatErrors[project] = err
+	if s.heartbeatInterval > 0 {
+		provisional := s.now().Add(s.heartbeatInterval)
+		if s.heartbeatRetryAfter.Before(provisional) {
+			s.heartbeatRetryAfter = provisional
+		}
+	}
 }
 
 func (s *Scheduler) ensureNativeMachine(ctx context.Context, source *NativeConnector) error {
 	return s.heartbeatNativeMachine(ctx, source, nil, false)
 }
 
-func (s *Scheduler) heartbeatNativeMachine(ctx context.Context, source *NativeConnector, projectOwner func(context.Context, string, *runnerauth.ProjectConfigurationRequest) runnerauth.ProjectConfiguration, runtimeHeartbeat bool) error {
+func (s *Scheduler) heartbeatNativeMachine(ctx context.Context, source *NativeConnector, projectOwner func(context.Context, string, *runnerauth.ProjectConfigurationRequest) runnerauth.ProjectConfiguration, runtimeHeartbeat bool) (retErr error) {
 	if s.controlPaused.Load() {
 		return nil
 	}
@@ -139,8 +172,11 @@ func (s *Scheduler) heartbeatNativeMachine(ctx context.Context, source *NativeCo
 			heartbeat.Unlock()
 		}
 	}()
+	now = s.now()
 	s.mu.Lock()
 	last := s.nativeHeartbeats[project]
+	retryAfter := s.heartbeatRetryAfter
+	retryErr := s.nativeHeartbeatErrors[project]
 	owner := s.updateOwner
 	runtimeHeartbeatOnly := s.updateOnHeartbeat
 	s.mu.Unlock()
@@ -154,6 +190,19 @@ func (s *Scheduler) heartbeatNativeMachine(ctx context.Context, source *NativeCo
 		}
 		return nil
 	}
+	if !runtimeHeartbeat && !retryAfter.IsZero() && now.Before(retryAfter) {
+		heartbeat.Unlock()
+		locked = false
+		if retryErr != nil {
+			return retryErr
+		}
+		return orchestrator.ErrSchedulingUnavailable
+	}
+	defer func() {
+		if retErr != nil && !errors.Is(ctx.Err(), context.Canceled) {
+			s.recordNativeHeartbeatFailure(project, retErr)
+		}
+	}()
 	var update *runnerauth.UpdateObservation
 	var updateSupported bool
 	if owner != nil && s.client.Enrolled() {
@@ -330,6 +379,7 @@ func (s *Scheduler) heartbeatNativeMachine(ctx context.Context, source *NativeCo
 				s.machine.ProviderReports = providercapacity.ApplyDeclarations(s.machine.ProviderReports, declarations)
 			}
 		}
+		delete(s.nativeHeartbeatErrors, project)
 		s.nativeHeartbeats[project] = s.now()
 		if projectConfig != nil {
 			if s.configHeartbeats == nil {
@@ -338,6 +388,8 @@ func (s *Scheduler) heartbeatNativeMachine(ctx context.Context, source *NativeCo
 			s.configHeartbeats[project] = s.now()
 		}
 		s.mu.Unlock()
+	} else if !errors.Is(ctx.Err(), context.Canceled) {
+		s.recordNativeHeartbeatFailure(project, reportErr)
 	}
 	heartbeat.Unlock()
 	locked = false
