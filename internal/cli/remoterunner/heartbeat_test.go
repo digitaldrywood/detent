@@ -137,6 +137,7 @@ func TestRunHeartbeatsRecoversIsolationProbeTimeoutWithBackoff(t *testing.T) {
 
 		var mu sync.Mutex
 		var published []heartbeatBody
+		var publishedAt []time.Time
 		recoveredCh := make(chan struct{})
 		var recoveredOnce sync.Once
 		transport := heartbeatRoundTrip(func(r *http.Request) (*http.Response, error) {
@@ -159,6 +160,7 @@ func TestRunHeartbeatsRecoversIsolationProbeTimeoutWithBackoff(t *testing.T) {
 				}
 				mu.Lock()
 				published = append(published, body)
+				publishedAt = append(publishedAt, time.Now())
 				mu.Unlock()
 				if body.BackendIsolation.Supports(isolation.NativeTrusted) {
 					recoveredOnce.Do(func() { close(recoveredCh) })
@@ -231,8 +233,14 @@ func TestRunHeartbeatsRecoversIsolationProbeTimeoutWithBackoff(t *testing.T) {
 		cancel()
 		<-done
 
-		if len(probeStarts) != 4 || len(published) < 4 {
-			t.Fatalf("probeStarts=%d published=%d, want 4", len(probeStarts), len(published))
+		if len(probeStarts) != 4 || len(published) <= len(probeStarts) {
+			t.Fatalf("probeStarts=%d published=%d, want 4 probes with continuing liveness heartbeats during backoff", len(probeStarts), len(published))
+		}
+		const hubHeartbeatFreshnessLimit = 2 * time.Minute
+		for i := 1; i < len(publishedAt); i++ {
+			if gap := publishedAt[i].Sub(publishedAt[i-1]); gap >= hubHeartbeatFreshnessLimit {
+				t.Fatalf("heartbeat gap %d->%d = %s, want < %s to preserve Hub heartbeat freshness", i, i+1, gap, hubHeartbeatFreshnessLimit)
+			}
 		}
 		gap12 := probeStarts[1].Sub(probeStarts[0])
 		gap23 := probeStarts[2].Sub(probeStarts[1])

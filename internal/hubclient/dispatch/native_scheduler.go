@@ -177,10 +177,24 @@ func (s *Scheduler) heartbeatNativeMachine(ctx context.Context, source *NativeCo
 	last := s.nativeHeartbeats[project]
 	retryAfter := s.heartbeatRetryAfter
 	retryErr := s.nativeHeartbeatErrors[project]
+	cachedIsolationErr := s.isolationProbeErr
+	isolationRetryAfter := s.isolationProbeRetryAfter
+	isolationVerified := reportHasVerifiedTier(s.isolationProbeReport)
 	owner := s.updateOwner
 	runtimeHeartbeatOnly := s.updateOnHeartbeat
 	s.mu.Unlock()
-	if ownerView == nil && retryErr == nil && !last.IsZero() && now.Before(last.Add(s.heartbeatInterval)) {
+	if !runtimeHeartbeat && retryErr != nil && !retryAfter.IsZero() && now.Before(retryAfter) {
+		heartbeat.Unlock()
+		locked = false
+		return retryErr
+	}
+	if !runtimeHeartbeat && cachedIsolationErr != nil && !isolationVerified && !isolationRetryAfter.IsZero() && now.Before(isolationRetryAfter) {
+		heartbeat.Unlock()
+		locked = false
+		return errors.Join(orchestrator.ErrSchedulingUnavailable, cachedIsolationErr)
+	}
+	isolationDue := cachedIsolationErr != nil && (isolationRetryAfter.IsZero() || !now.Before(isolationRetryAfter))
+	if ownerView == nil && retryErr == nil && !isolationDue && !last.IsZero() && now.Before(last.Add(s.heartbeatInterval)) {
 		heartbeat.Unlock()
 		locked = false
 		if runtimeHeartbeat && runtimeHeartbeatOnly && owner != nil {
@@ -190,13 +204,10 @@ func (s *Scheduler) heartbeatNativeMachine(ctx context.Context, source *NativeCo
 		}
 		return nil
 	}
-	if !runtimeHeartbeat && retryErr != nil && !retryAfter.IsZero() && now.Before(retryAfter) {
-		heartbeat.Unlock()
-		locked = false
-		return retryErr
-	}
+	var reportErr error
+	var heartbeatAccepted bool
 	defer func() {
-		if retErr != nil && !errors.Is(ctx.Err(), context.Canceled) {
+		if retErr != nil && (!heartbeatAccepted || reportErr != nil) && !errors.Is(ctx.Err(), context.Canceled) {
 			s.recordNativeHeartbeatFailure(project, retErr)
 		}
 	}()
@@ -237,15 +248,11 @@ func (s *Scheduler) heartbeatNativeMachine(ctx context.Context, source *NativeCo
 	if s.problems != nil {
 		problems = s.problems()
 	}
-	var reportErr error
+	var isolationErr error
 	if s.isolationReport != nil {
 		var isolationProblems []runnerauth.Problem
-		var isolationErr error
 		report, isolationProblems, isolationErr = s.probeIsolation(ctx)
 		problems = append(problems, isolationProblems...)
-		if isolationErr != nil {
-			reportErr = errors.Join(orchestrator.ErrSchedulingUnavailable, isolationErr)
-		}
 	}
 	if last.IsZero() {
 		var required []string
@@ -367,6 +374,7 @@ func (s *Scheduler) heartbeatNativeMachine(ctx context.Context, source *NativeCo
 	if err := s.sendNativeMachineHeartbeat(ctx, source, machine, register); err != nil {
 		return err
 	}
+	heartbeatAccepted = true
 
 	machine.HostMetrics = nil
 	if reportErr == nil {
@@ -441,6 +449,9 @@ func (s *Scheduler) heartbeatNativeMachine(ctx context.Context, source *NativeCo
 		s.machine.Capacity = min(appliedCapacity.RuntimeLimit, appliedCapacity.ClientLimit, appliedCapacity.LocalLimit)
 	}
 	s.nativeHeartbeats[project] = s.now()
+	if !runtimeHeartbeat && isolationErr != nil && !reportHasVerifiedTier(report) {
+		return errors.Join(orchestrator.ErrSchedulingUnavailable, isolationErr)
+	}
 	return reportErr
 }
 
@@ -454,6 +465,15 @@ func providerCapacityProblem(subject, output string, reportedAt time.Time) runne
 }
 
 func (s *Scheduler) probeIsolation(ctx context.Context) (isolation.Report, []runnerauth.Problem, error) {
+	s.mu.Lock()
+	if s.isolationProbeErr != nil && !s.isolationProbeRetryAfter.IsZero() && s.now().Before(s.isolationProbeRetryAfter) {
+		report := cloneIsolationReport(s.isolationProbeReport)
+		problems := slices.Clone(s.isolationProbeProblems)
+		err := s.isolationProbeErr
+		s.mu.Unlock()
+		return report, problems, err
+	}
+	s.mu.Unlock()
 	probeCtx := ctx
 	if _, hasDeadline := ctx.Deadline(); !hasDeadline && s.leaseTTL > 0 {
 		var cancel context.CancelFunc
@@ -490,7 +510,7 @@ func (s *Scheduler) probeIsolation(ctx context.Context) (isolation.Report, []run
 		problem.ReportedAt = s.now().UTC()
 		if s.lastIsolation != nil {
 			report = reuseIncompleteIsolation(report, s.lastIsolation, problems, probeErr != nil)
-			s.lastIsolation = report
+			s.lastIsolation = cloneIsolationReport(report)
 			problem.CachedCapabilities = true
 			problems = slices.DeleteFunc(problems, func(p runnerauth.Problem) bool {
 				return p.Code == "backend_probe_failed"
@@ -500,17 +520,58 @@ func (s *Scheduler) probeIsolation(ctx context.Context) (isolation.Report, []run
 			problem.Message += " No completed runner isolation probe is cached; reported capabilities contain only completed backend checks."
 		}
 		problems = append(problems, problem)
-		if probeErr != nil {
-			return report, problems, fmt.Errorf("runner isolation probe: %w", probeErr)
+		var err error
+		switch {
+		case probeErr != nil:
+			err = fmt.Errorf("runner isolation probe: %w", probeErr)
+		case problem.ErrorOutput != "":
+			err = fmt.Errorf("runner isolation probe incomplete: %s", problem.ErrorOutput)
+		default:
+			err = errors.New("runner isolation probe incomplete")
 		}
-		if problem.ErrorOutput != "" {
-			return report, problems, fmt.Errorf("runner isolation probe incomplete: %s", problem.ErrorOutput)
+		if !errors.Is(ctx.Err(), context.Canceled) {
+			s.isolationProbeAttempts++
+			base := s.heartbeatInterval
+			if base <= 0 {
+				base = tracker.DefaultFailureRetryBaseDelay
+			}
+			ceiling := max(base, tracker.DefaultMaxRetryBackoff)
+			delay := tracker.JitteredFailureRetryDelay(tracker.FailureRetryDelay(s.isolationProbeAttempts, base, ceiling), s.isolationProbeJitter)
+			s.isolationProbeRetryAfter = s.now().Add(delay)
+			s.isolationProbeReport = cloneIsolationReport(report)
+			s.isolationProbeProblems = slices.Clone(problems)
+			s.isolationProbeErr = err
 		}
-		return report, problems, errors.New("runner isolation probe incomplete")
+		return report, problems, err
 	}
-	s.lastIsolation = report
+	s.lastIsolation = cloneIsolationReport(report)
 	s.lastIsolationAt = s.now().UTC()
+	s.isolationProbeAttempts = 0
+	s.isolationProbeRetryAfter = time.Time{}
+	s.isolationProbeReport = nil
+	s.isolationProbeProblems = nil
+	s.isolationProbeErr = nil
 	return report, problems, nil
+}
+
+func cloneIsolationReport(report isolation.Report) isolation.Report {
+	if report == nil {
+		return nil
+	}
+	cloned := make(isolation.Report, len(report))
+	for backend, tiers := range report {
+		cloned[backend] = slices.Clone(tiers)
+	}
+	return cloned
+}
+
+func reportHasVerifiedTier(report isolation.Report) bool {
+	for _, tiers := range report {
+		if len(tiers) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func reuseIncompleteIsolation(current, cached isolation.Report, problems []runnerauth.Problem, interrupted bool) isolation.Report {
