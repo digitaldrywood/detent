@@ -33,6 +33,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/cloudentry/tenantcall"
 	"github.com/digitaldrywood/detent/internal/cloudentry/webhooks"
 	"github.com/digitaldrywood/detent/internal/connector/github"
+	"github.com/digitaldrywood/detent/internal/httpratelimit"
 	"github.com/digitaldrywood/detent/internal/hubsecrets"
 	"github.com/digitaldrywood/detent/internal/hubserver/hostedplans"
 	"github.com/digitaldrywood/detent/internal/hubserver/requestmetrics"
@@ -147,6 +148,7 @@ type Service struct {
 	attachmentSweepAt time.Time
 	diffSweepCursor   string
 	githubWebhooks    *webhooks.Service
+	deviceCodeLimiter *httpratelimit.Limiter
 
 	stopAuthReseal    context.CancelFunc
 	authResealDone    chan struct{}

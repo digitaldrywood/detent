@@ -18,7 +18,6 @@ import (
 	"github.com/digitaldrywood/detent/internal/cloudassert"
 	"github.com/digitaldrywood/detent/internal/cloudentry/oauth"
 	"github.com/digitaldrywood/detent/internal/cloudentry/platformstore"
-	"github.com/digitaldrywood/detent/internal/httpratelimit"
 	"github.com/digitaldrywood/detent/internal/tenantauth"
 	"github.com/digitaldrywood/detent/internal/web/templates"
 )
@@ -191,43 +190,41 @@ func (s *Service) renderOAuthDeviceEntry(c echo.Context, status int, session acc
 	})
 }
 
-func (s *Service) oauthDeviceCodeEntry(limiter *httpratelimit.Limiter) echo.HandlerFunc {
-	return func(c echo.Context) error {
-		oauthNoStore(c)
-		session, err := s.oauthDevicePostSession(c)
-		if err != nil {
-			return s.oauthConsentError(c, entryAuthStatus(oauthCredentialError(err), http.StatusForbidden))
-		}
-		now := s.config.Now()
-		if allowed, _ := limiter.Allow("device-account:"+session.Subject, now); !allowed {
-			c.Response().Header().Set("Retry-After", "60")
-			return s.renderOAuthDeviceEntry(c, http.StatusTooManyRequests, session, "", "Too many attempts. Try again in a minute.")
-		}
-		code := normalizeDeviceUserCode(c.FormValue("user_code"))
-		if code == "" {
-			return s.renderOAuthDeviceEntry(c, http.StatusBadRequest, session, "", invalidDeviceCode)
-		}
-		ctx := c.Request().Context()
-		var hash string
-		err = s.auth.store.reader.QueryRowContext(ctx, `SELECT device_hash FROM platform.oauth_device_requests
-			WHERE user_code=$1 AND expires_at>$2 AND grant_id IS NULL AND NOT denied`, code, now).Scan(&hash)
-		if err != nil {
-			return s.oauthDeviceBrowserError(c, session, err)
-		}
-		request, err := s.pendingOAuthDevice(ctx, hash)
-		if err != nil {
-			return s.oauthDeviceBrowserError(c, session, err)
-		}
-		ticket := deviceBrowserTicket{ID: rand.Text(), DeviceHash: hash, SessionHash: session.Hash}
-		if err := s.setOAuthDeviceTicket(c, ticket, request.ExpiresAt); err != nil {
-			return s.oauthConsentError(c, http.StatusServiceUnavailable)
-		}
-		return s.render(c, http.StatusOK, templates.HostedPageData{
-			Mode: "oauth-device-confirm", Title: "Confirm this computer", Email: session.Email,
-			CSRF: cloudassert.CSRFToken(session.CSRFSecret, ""), OAuthClient: request.Registration.Name,
-			OAuthConsentPath: devicePath + "/confirm/" + ticket.ID, DeviceUserCode: formatDeviceUserCode(code),
-		})
+func (s *Service) oauthDeviceCodeEntry(c echo.Context) error {
+	oauthNoStore(c)
+	session, err := s.oauthDevicePostSession(c)
+	if err != nil {
+		return s.oauthConsentError(c, entryAuthStatus(oauthCredentialError(err), http.StatusForbidden))
 	}
+	now := s.config.Now()
+	if allowed, _ := s.deviceCodeLimiter.Allow("device-account:"+session.Subject, now); !allowed {
+		c.Response().Header().Set("Retry-After", "60")
+		return s.renderOAuthDeviceEntry(c, http.StatusTooManyRequests, session, "", "Too many attempts. Try again in a minute.")
+	}
+	code := normalizeDeviceUserCode(c.FormValue("user_code"))
+	if code == "" {
+		return s.renderOAuthDeviceEntry(c, http.StatusBadRequest, session, "", invalidDeviceCode)
+	}
+	ctx := c.Request().Context()
+	var hash string
+	err = s.auth.store.reader.QueryRowContext(ctx, `SELECT device_hash FROM platform.oauth_device_requests
+		WHERE user_code=$1 AND expires_at>$2 AND grant_id IS NULL AND NOT denied`, code, now).Scan(&hash)
+	if err != nil {
+		return s.oauthDeviceBrowserError(c, session, err)
+	}
+	request, err := s.pendingOAuthDevice(ctx, hash)
+	if err != nil {
+		return s.oauthDeviceBrowserError(c, session, err)
+	}
+	ticket := deviceBrowserTicket{ID: rand.Text(), DeviceHash: hash, SessionHash: session.Hash}
+	if err := s.setOAuthDeviceTicket(c, ticket, request.ExpiresAt); err != nil {
+		return s.oauthConsentError(c, http.StatusServiceUnavailable)
+	}
+	return s.render(c, http.StatusOK, templates.HostedPageData{
+		Mode: "oauth-device-confirm", Title: "Confirm this computer", Email: session.Email,
+		CSRF: cloudassert.CSRFToken(session.CSRFSecret, ""), OAuthClient: request.Registration.Name,
+		OAuthConsentPath: devicePath + "/confirm/" + ticket.ID, DeviceUserCode: formatDeviceUserCode(code),
+	})
 }
 
 func (s *Service) pendingOAuthDevice(ctx context.Context, hash string) (oauthRequest, error) {
