@@ -35,8 +35,12 @@ func TestRunnerRequestBudgetHTTP(t *testing.T) {
 			response := httptest.NewRecorder()
 			c := echo.New().NewContext(httptest.NewRequest(method, path, nil), response)
 			c.SetPath(path)
-			if err := service.AdmitRunnerRequest(c, credential); err != nil {
+			release, err := service.AdmitRunnerRequest(c, credential)
+			if err != nil {
 				t.Fatal(err)
+			}
+			if release != nil {
+				release()
 			}
 			return response
 		}
@@ -55,5 +59,38 @@ func TestRunnerRequestBudgetHTTP(t *testing.T) {
 		if response := request(http.MethodPost, "/api/v2/runner/heartbeat"); response.Code != http.StatusOK {
 			t.Fatal("heartbeat throttled")
 		}
+	}
+}
+
+func TestLargeBodyAdmissionBoundsCallerAndService(t *testing.T) {
+	t.Parallel()
+	var admission LargeBodyAdmission
+	releases := make([]func(), 0, MaxInFlightLargeBodiesPerService)
+	for i := range MaxInFlightLargeBodiesPerService {
+		caller := "runner:" + string(rune('a'+i))
+		release, ok := admission.Acquire(caller)
+		if !ok || release == nil {
+			t.Fatalf("slot %d for %s was unexpectedly rejected", i, caller)
+		}
+		if dupRelease, ok := admission.Acquire(caller); ok || dupRelease != nil {
+			t.Fatalf("second concurrent large body for %s was unexpectedly admitted", caller)
+		}
+		releases = append(releases, release)
+	}
+	if extra, ok := admission.Acquire("runner:overflow"); ok || extra != nil {
+		t.Fatal("service-wide large-body bound did not reject overflow caller")
+	}
+	releases[0]()
+	releases[0]()
+	if release, ok := admission.Acquire("runner:overflow"); !ok || release == nil {
+		t.Fatal("overflow caller was not admitted after a slot was released")
+	} else {
+		releases[0] = release
+	}
+	for _, release := range releases {
+		release()
+	}
+	if admission.inFlight != 0 || len(admission.callers) != 0 {
+		t.Fatalf("admission state leaked after releases: inFlight=%d callers=%v", admission.inFlight, admission.callers)
 	}
 }
