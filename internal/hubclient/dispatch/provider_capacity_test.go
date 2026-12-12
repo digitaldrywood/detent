@@ -1485,7 +1485,7 @@ func TestPreviewRefusalSkipsToNextCandidate(t *testing.T) {
 						FencingToken: tracker.FencingToken(claimCount),
 						ExpiresAt:    now.Add(time.Minute),
 					}
-							if providerMode {
+					if providerMode {
 						lease.ProviderReservation = &providercapacity.Reservation{Requirement: requirement}
 					}
 					held[lease.ID] = lease
