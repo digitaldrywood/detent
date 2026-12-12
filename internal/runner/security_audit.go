@@ -219,7 +219,7 @@ func (r *Runner) auditSession(ctx context.Context, req SecurityAuditRequest, ver
 		}
 	}
 	if err := r.agentPreflightError(resolvedSelection.Err, cleanupPreflight()); err != nil {
-		return execution, err
+		return execution, classifyAgentCapacityError(backend, selection, backendConfig, agentidentity.Identity{}, err, nil, startedAt)
 	}
 	selectedModel := resolvedSelection.Model
 	sessionModel := selectedModel
@@ -425,6 +425,7 @@ func (r *Runner) auditSession(ctx context.Context, req SecurityAuditRequest, ver
 
 	finishErr := r.finishSession(context.WithoutCancel(ctx), sessionID, sessionStarted, 0, req.Issue, startedAt, execution.CompletedAt, runResult, sessionModel, backendConfig.Kind, turns, turnResult, 0)
 	if err != nil {
+		err = classifyAgentCapacityError(backend, selection, backendConfig, runResult.RuntimeIdentity, err, runResult.RateLimits, startedAt)
 		return execution, errors.Join(err, finishErr)
 	}
 	return execution, finishErr

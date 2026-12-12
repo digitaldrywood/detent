@@ -3484,3 +3484,131 @@ func TestAccountBillingBasis(t *testing.T) {
 		})
 	}
 }
+
+type delayedAppServerTransport struct {
+	delay     time.Duration
+	responses []Message
+	index     int
+}
+
+func (t *delayedAppServerTransport) Send(ctx context.Context, _ Message) error {
+	return ctx.Err()
+}
+
+func (t *delayedAppServerTransport) Receive(ctx context.Context) (Message, error) {
+	if t.index >= len(t.responses) {
+		<-ctx.Done()
+		return Message{}, ctx.Err()
+	}
+	if t.delay > 0 {
+		timer := time.NewTimer(t.delay)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return Message{}, ctx.Err()
+		case <-timer.C:
+		}
+	}
+	msg := t.responses[t.index]
+	t.index++
+	return msg, nil
+}
+
+func (t *delayedAppServerTransport) Close(context.Context) error { return nil }
+
+func TestAppServerStartupDerivesDeadlineFromCallerContext(t *testing.T) {
+	t.Parallel()
+
+	t.Run("slow startup beyond one minute succeeds under caller context", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			transport := &delayedAppServerTransport{
+				delay: 90 * time.Second,
+				responses: []Message{
+					responseMessage(t, initializeRequestID, `{"userAgent":"codex-cli/test"}`),
+					responseMessage(t, threadStartRequestID, `{"thread":{"id":"thread-slow"}}`),
+					responseMessage(t, turnStartRequestID, `{"turn":{"id":"turn-slow"}}`),
+					{Method: "turn/completed", Params: json.RawMessage(`{"threadId":"thread-slow","turn":{"id":"turn-slow","status":"completed"}}`)},
+				},
+			}
+			server, err := NewAppServer(staticTransportFactory{transport: transport})
+			if err != nil {
+				t.Fatalf("NewAppServer() error = %v", err)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Minute)
+			defer cancel()
+
+			result, err := server.RunTurn(ctx, RunTurnRequest{
+				Workspace:    "/worktree",
+				Model:        "gpt-test",
+				Prompt:       "complete task",
+				StallTimeout: 5 * time.Minute,
+			}, nil)
+			if err != nil {
+				t.Fatalf("RunTurn() error = %v, want slow startup to succeed under caller context", err)
+			}
+			if result.ThreadID != "thread-slow" || result.TurnID != "turn-slow" {
+				t.Fatalf("result = %+v, want thread-slow/turn-slow", result)
+			}
+		})
+	})
+
+	t.Run("slow model list beyond one minute succeeds under caller context", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			transport := &delayedAppServerTransport{
+				delay: 90 * time.Second,
+				responses: []Message{
+					responseMessage(t, initializeRequestID, `{"userAgent":"codex-cli/test"}`),
+					responseMessage(t, modelListRequestID, `{"data":[{"id":"m1","model":"gpt-test","isDefault":true}]}`),
+				},
+			}
+			server, err := NewAppServer(staticTransportFactory{transport: transport})
+			if err != nil {
+				t.Fatalf("NewAppServer() error = %v", err)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
+			defer cancel()
+
+			models, err := server.ListModels(ctx)
+			if err != nil {
+				t.Fatalf("ListModels() error = %v, want slow catalog read to succeed under caller context", err)
+			}
+			if len(models) != 1 || models[0].Model != "gpt-test" {
+				t.Fatalf("models = %+v, want gpt-test", models)
+			}
+		})
+	})
+
+	t.Run("caller deadline expiry records caller deadline and classifies as startup timeout", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			transport := &delayedAppServerTransport{}
+			server, err := NewAppServer(staticTransportFactory{transport: transport})
+			if err != nil {
+				t.Fatalf("NewAppServer() error = %v", err)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
+			defer cancel()
+
+			_, err = server.RunTurn(ctx, RunTurnRequest{
+				Workspace: "/worktree",
+				Prompt:    "complete task",
+			}, nil)
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("RunTurn() error = %v, want context.DeadlineExceeded", err)
+			}
+			evidence, ok := startupEvidence(err)
+			if !ok || evidence.Stage != "initialize" {
+				t.Fatalf("startup evidence = %+v, %v", evidence, ok)
+			}
+			if evidence.DeadlineMS != (90 * time.Second).Milliseconds() {
+				t.Fatalf("startup evidence DeadlineMS = %d, want %d", evidence.DeadlineMS, (90 * time.Second).Milliseconds())
+			}
+			details, ok := ClassifyCapacityError(err, nil, time.Now())
+			if !ok || details.Type != backendcapacity.ErrorTypeTransientOverload || details.Kind != backendcapacity.StartupTimeoutKind {
+				t.Fatalf("ClassifyCapacityError() = %+v, %v, want transient startup timeout", details, ok)
+			}
+		})
+	})
+}

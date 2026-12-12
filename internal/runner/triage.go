@@ -71,7 +71,7 @@ func (s *runnerRun) runTriage(ctx context.Context) (result RunResult, err error)
 	}
 	resolved := agentselect.Resolve(ctx, agentselect.ResolveRequest[AgentProcessRequest]{SelectionRequest: req.selectionRequest(), Process: process, BaseModel: model, Role: role, Config: workflow.Config, BackendConfig: backendConfig, Backend: backend, CacheAttempt: true})
 	if err := r.agentPreflightError(resolved.Err, cleanup()); err != nil {
-		return result, err
+		return result, classifyAgentCapacityError(backend, selection, backendConfig, agentidentity.Identity{}, err, nil, startedAt)
 	}
 	workflow.Config.Agent = workflow.Config.EffectiveModelSelection().SessionAgent(workflow.Config.Agent, resolved.Selection.Level)
 	model = agentselect.EffectiveModel("", resolved.Model, agentselect.DefaultModelForSelection(s.agentRuntime.router, role, selection))

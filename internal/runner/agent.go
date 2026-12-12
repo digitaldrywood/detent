@@ -2828,7 +2828,7 @@ func (s *runnerRun) selectBackendAndIdentity(ctx context.Context) error {
 		}
 	}
 	if resolvedOverride.Err != nil {
-		return resolvedOverride.Err
+		return classifyAgentCapacityError(s.backend, s.selection, s.backendConfig, agentidentity.Identity{}, resolvedOverride.Err, nil, s.runStartedAt)
 	}
 	s.planWorkflow = s.workflow
 	s.workflow.Config.Agent = s.workflow.Config.EffectiveModelSelection().SessionAgent(s.workflow.Config.Agent, resolvedOverride.Selection.Level)
@@ -5121,7 +5121,7 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 	}
 	resolvedSelection := agentselect.Resolve(ctx, agentselect.ResolveRequest[AgentProcessRequest]{SelectionRequest: agentselect.SelectionRequest{Issue: req.Issue}, Process: processRequest, BaseModel: baseModel, Role: role, Config: workflow.Config, BackendConfig: backendConfig, Backend: backend})
 	if err := r.agentPreflightError(resolvedSelection.Err, cleanupPreflight()); err != nil {
-		return gate.ValidatorResult{}, err
+		return gate.ValidatorResult{}, classifyAgentCapacityError(backend, selection, backendConfig, agentidentity.Identity{}, err, nil, r.now())
 	}
 	workflow.Config.Agent = workflow.Config.EffectiveModelSelection().SessionAgent(workflow.Config.Agent, resolvedSelection.Selection.Level)
 	selectedModel = resolvedSelection.Model

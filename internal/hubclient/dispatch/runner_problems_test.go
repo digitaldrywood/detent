@@ -77,7 +77,7 @@ func TestIsolationProbeCancellation(t *testing.T) {
 					parent, cancel = context.WithTimeout(t.Context(), time.Second)
 				}
 				defer cancel()
-				scheduler := &Scheduler{now: func() time.Time { return now }, leaseHold: func(context.Context) (func(), error) {
+				scheduler := &Scheduler{now: func() time.Time { return now }, leaseTTL: time.Minute, leaseHold: func(context.Context) (func(), error) {
 					holds++
 					return func() { releases++ }, nil
 				}, isolationReport: func(ctx context.Context) (isolation.Report, []runnerauth.Problem) {
@@ -219,7 +219,7 @@ func TestIsolationProbeCancellation(t *testing.T) {
 func TestIsolationProbeRecoversAfterTimeouts(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		calls := 0
-		scheduler := &Scheduler{now: time.Now, isolationReport: func(ctx context.Context) (isolation.Report, []runnerauth.Problem) {
+		scheduler := &Scheduler{now: time.Now, leaseTTL: time.Minute, isolationReport: func(ctx context.Context) (isolation.Report, []runnerauth.Problem) {
 			calls++
 			if calls <= 3 {
 				<-ctx.Done()
@@ -249,5 +249,54 @@ func TestIsolationProbeRecoversAfterTimeouts(t *testing.T) {
 				t.Fatalf("recovered runner still refuses its tier: %+v", problems)
 			}
 		}
+	})
+}
+
+func TestIsolationProbeSlowHostDerivesFromCallerOrLeaseContext(t *testing.T) {
+	t.Run("lease TTL allows slow probe past one minute", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			scheduler := &Scheduler{
+				now:      time.Now,
+				leaseTTL: 2 * time.Minute,
+				isolationReport: func(ctx context.Context) (isolation.Report, []runnerauth.Problem) {
+					timer := time.NewTimer(90 * time.Second)
+					defer timer.Stop()
+					select {
+					case <-ctx.Done():
+						return isolation.Report{"example-project/codex": {}}, nil
+					case <-timer.C:
+						return isolation.Report{"example-project/codex": {isolation.NativeTrusted}}, nil
+					}
+				},
+			}
+			report, problems := scheduler.probeIsolation(t.Context())
+			if !report.Supports(isolation.NativeTrusted) || len(problems) != 0 {
+				t.Fatalf("slow probe under lease TTL failed: report=%+v problems=%+v", report, problems)
+			}
+		})
+	})
+
+	t.Run("caller deadline allows slow probe past one minute", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			scheduler := &Scheduler{
+				now: time.Now,
+				isolationReport: func(ctx context.Context) (isolation.Report, []runnerauth.Problem) {
+					timer := time.NewTimer(90 * time.Second)
+					defer timer.Stop()
+					select {
+					case <-ctx.Done():
+						return isolation.Report{"example-project/codex": {}}, nil
+					case <-timer.C:
+						return isolation.Report{"example-project/codex": {isolation.NativeTrusted}}, nil
+					}
+				},
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
+			defer cancel()
+			report, problems := scheduler.probeIsolation(ctx)
+			if !report.Supports(isolation.NativeTrusted) || len(problems) != 0 {
+				t.Fatalf("slow probe under caller deadline failed: report=%+v problems=%+v", report, problems)
+			}
+		})
 	})
 }

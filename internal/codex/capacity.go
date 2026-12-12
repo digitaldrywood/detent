@@ -11,6 +11,7 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/backendcapacity"
 	"github.com/digitaldrywood/detent/internal/runner"
+	"github.com/digitaldrywood/detent/internal/sessiontimeout"
 	"github.com/digitaldrywood/detent/internal/telemetry"
 )
 
@@ -65,7 +66,7 @@ func ClassifyCapacityError(err error, limits *telemetry.RateLimits, now time.Tim
 	if err == nil {
 		return backendcapacity.Details{}, false
 	}
-	if errors.Is(err, context.Canceled) {
+	if errors.Is(err, context.Canceled) && !errors.Is(err, sessiontimeout.ErrIdle) {
 		return backendcapacity.Details{}, false
 	}
 	var refused *TurnFailedError
@@ -97,7 +98,7 @@ func ClassifyCapacityError(err error, limits *telemetry.RateLimits, now time.Tim
 	}
 	if hasStartupEvidence || codexStartupOperation(text) {
 		switch {
-		case errors.Is(startupCause, context.DeadlineExceeded):
+		case errors.Is(startupCause, context.DeadlineExceeded), errors.Is(err, sessiontimeout.ErrIdle):
 			return backendcapacity.Details{
 				Type:    backendcapacity.ErrorTypeTransientOverload,
 				Kind:    backendcapacity.StartupTimeoutKind,
@@ -231,7 +232,7 @@ func codexStartupOperation(text string) bool {
 	if strings.Contains(text, "start codex app-server transport") {
 		return true
 	}
-	for _, operation := range []string{"initialize", "thread/start", "thread/resume", "turn/start"} {
+	for _, operation := range []string{"initialize", "thread/start", "thread/resume", "turn/start", "model/list", "config/read", "thread/read", "account/read"} {
 		if strings.Contains(text, "wait for "+operation+" response") {
 			return true
 		}

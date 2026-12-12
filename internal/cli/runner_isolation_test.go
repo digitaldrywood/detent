@@ -94,6 +94,23 @@ func TestProbeBackendRejectsUnsupportedCommand(t *testing.T) {
 	}
 }
 
+func TestProbeBackendIsolationCallerDeadlineExpiryReportsIncompleteProbe(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	backend := workflowconfig.AgentBackend{
+		Kind:    workflowconfig.AgentBackendClaudeCode,
+		Command: "sh -c 'sleep 30 & wait'",
+	}
+	err := probeBackendIsolation(ctx, backend, isolation.Policy{Tier: isolation.NativeTrusted})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("probeBackendIsolation() error = %v, want context.DeadlineExceeded", err)
+	}
+	problem := backendReadinessProblem("example-project/claude", backend.Kind, isolation.NativeTrusted, "linux", err)
+	if problem.Code != "backend_probe_failed" {
+		t.Fatalf("problem.Code = %q, want backend_probe_failed", problem.Code)
+	}
+}
+
 func TestBackendProbeReapsDescendantPipes(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
 	defer cancel()

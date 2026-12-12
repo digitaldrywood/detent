@@ -3,11 +3,19 @@
 package claudecode
 
 import (
+	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
+	"io"
+	"os/exec"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
+	"github.com/digitaldrywood/detent/internal/backendcapacity"
 	"github.com/digitaldrywood/detent/internal/isolation"
 )
 
@@ -75,4 +83,121 @@ func TestAgentBackendToolConnectionSandbox(t *testing.T) {
 	for _, test := range []toolConnectionCase{{"sandbox", false, false, isolation.Sandbox}, {"sandbox-read-only", true, false, isolation.Sandbox}, {"sandbox-text-only", true, true, isolation.Sandbox}} {
 		t.Run(test.name, func(t *testing.T) { testAgentBackendToolConnection(t, test) })
 	}
+}
+
+func TestSandboxHandshakeSlowProcessDerivesFromCallerContext(t *testing.T) {
+	settings := sandboxSettings(t)
+
+	t.Run("slow handshake beyond 15s succeeds under caller context", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			inReader, inWriter := io.Pipe()
+			outReader, outWriter := io.Pipe()
+			defer inReader.Close()
+			defer inWriter.Close()
+			defer outReader.Close()
+			defer outWriter.Close()
+
+			reply, err := json.Marshal(map[string]any{
+				"type": "control_response",
+				"response": map[string]any{
+					"subtype":    "success",
+					"request_id": "get_settings",
+					"response":   map[string]any{"effective": settings},
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+			defer cancel()
+
+			go func() {
+				defer outWriter.Close()
+				scanner := bufio.NewScanner(inReader)
+				for _, line := range []string{
+					`{"type":"control_response","response":{"subtype":"success","request_id":"initialize","response":{}}}`,
+					string(reply),
+				} {
+					if !scanner.Scan() {
+						return
+					}
+					timer := time.NewTimer(20 * time.Second)
+					select {
+					case <-ctx.Done():
+						timer.Stop()
+						return
+					case <-timer.C:
+					}
+					if _, err := io.WriteString(outWriter, line+"\n"); err != nil {
+						return
+					}
+				}
+			}()
+
+			if _, err := verifySandboxProcess(ctx, inWriter, outReader, settings); err != nil {
+				t.Fatalf("verifySandboxProcess() error = %v, want slow handshake to succeed under caller context", err)
+			}
+		})
+	})
+
+	t.Run("caller deadline expiry classifies as startup timeout", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			inReader, inWriter := io.Pipe()
+			outReader, outWriter := io.Pipe()
+			defer inReader.Close()
+			defer inWriter.Close()
+			defer outReader.Close()
+			defer outWriter.Close()
+
+			go func() {
+				_, _ = io.Copy(io.Discard, inReader)
+			}()
+
+			ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
+			defer cancel()
+			_, err := verifySandboxProcess(ctx, inWriter, outReader, settings)
+			_ = outWriter.Close()
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("verifySandboxProcess() error = %v, want context.DeadlineExceeded", err)
+			}
+			details, ok := ClassifyCapacityError(err, nil, time.Now())
+			if !ok || details.Type != backendcapacity.ErrorTypeTransientOverload || details.Kind != backendcapacity.StartupTimeoutKind {
+				t.Fatalf("ClassifyCapacityError() = %+v, %v, want transient startup timeout", details, ok)
+			}
+		})
+	})
+
+	t.Run("genuine misisolation is not classified as startup timeout", func(t *testing.T) {
+		init := `{"type":"control_response","response":{"subtype":"success","request_id":"initialize","response":{}}}`
+		reply, err := json.Marshal(map[string]any{
+			"type": "control_response",
+			"response": map[string]any{
+				"subtype":    "success",
+				"request_id": "get_settings",
+				"response":   map[string]any{"effective": map[string]any{"sandbox": map[string]any{"enabled": false}}},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var input bytes.Buffer
+		_, err = verifySandboxProcess(t.Context(), &input, strings.NewReader(init+"\n"+string(reply)+"\n"), settings)
+		if err == nil {
+			t.Fatal("verifySandboxProcess() = nil, want misisolation error")
+		}
+		if details, ok := ClassifyCapacityError(err, nil, time.Now()); ok {
+			t.Fatalf("ClassifyCapacityError() = %+v, want false for genuine misisolation", details)
+		}
+	})
+
+	t.Run("VerifySandboxCommand cleans up process group on caller deadline", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, "sh", "-c", "sleep 30 & wait")
+		err := VerifySandboxCommand(ctx, cmd, settings)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("VerifySandboxCommand() error = %v, want context.DeadlineExceeded", err)
+		}
+	})
 }

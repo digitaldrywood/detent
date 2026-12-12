@@ -401,8 +401,12 @@ func providerCapacityProblem(subject, output string, reportedAt time.Time) runne
 }
 
 func (s *Scheduler) probeIsolation(ctx context.Context) (isolation.Report, []runnerauth.Problem) {
-	probeCtx, cancel := context.WithTimeout(ctx, time.Minute)
-	defer cancel()
+	probeCtx := ctx
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline && s.leaseTTL > 0 {
+		var cancel context.CancelFunc
+		probeCtx, cancel = context.WithTimeout(ctx, s.leaseTTL)
+		defer cancel()
+	}
 	if s.leaseHold != nil {
 		release, err := s.leaseHold(probeCtx)
 		if err != nil {

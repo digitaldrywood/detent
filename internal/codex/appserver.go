@@ -38,8 +38,8 @@ const (
 	defaultClientTitle   = "Detent Orchestrator"
 	defaultClientVersion = "0.1.0"
 
-	defaultReadTimeout = time.Minute
-	defaultTurnTimeout = sessiontimeout.DefaultTurn
+	defaultCloseTimeout = time.Minute
+	defaultTurnTimeout  = sessiontimeout.DefaultTurn
 
 	maxToolFailureDiagnosticBytes = 2048
 )
@@ -403,7 +403,6 @@ func NewAppServer(factory TransportFactory, opts ...AppServerOption) (*AppServer
 			Version: defaultClientVersion,
 		},
 		logger:      slog.Default(),
-		readTimeout: defaultReadTimeout,
 		turnTimeout: defaultTurnTimeout,
 		now:         time.Now,
 		timeoutContext: func(ctx context.Context, timeout time.Duration, cause error) (context.Context, context.CancelFunc) {
@@ -426,8 +425,8 @@ func NewAppServer(factory TransportFactory, opts ...AppServerOption) (*AppServer
 	if server.logger == nil {
 		server.logger = slog.Default()
 	}
-	if server.readTimeout <= 0 {
-		server.readTimeout = defaultReadTimeout
+	if server.readTimeout < 0 {
+		server.readTimeout = 0
 	}
 	if server.turnTimeout <= 0 {
 		server.turnTimeout = defaultTurnTimeout
@@ -515,7 +514,7 @@ func (s *AppServer) RunTurn(ctx context.Context, req RunTurnRequest, onUpdate Up
 	}
 	defer func() {
 		attachStartupProcessEvidenceBeforeCleanup(err, transport)
-		closeErr := closeTransport(ctx, transport, s.readTimeout)
+		closeErr := closeTransport(ctx, transport, s.closeTimeout())
 		if closeErr != nil {
 			err = errors.Join(err, closeErr)
 		}
@@ -676,7 +675,7 @@ func (s *AppServer) CheckHealth(ctx context.Context) (err error) {
 		return fmt.Errorf("start codex app-server transport: %w", err)
 	}
 	defer func() {
-		closeErr := closeTransport(ctx, transport, s.readTimeout)
+		closeErr := closeTransport(ctx, transport, s.closeTimeout())
 		if closeErr != nil {
 			err = errors.Join(err, closeErr)
 		}
@@ -691,7 +690,7 @@ func (s *AppServer) Account(ctx context.Context) (account Account, err error) {
 		return Account{}, fmt.Errorf("start codex app-server transport: %w", err)
 	}
 	defer func() {
-		closeErr := closeTransport(ctx, transport, s.readTimeout)
+		closeErr := closeTransport(ctx, transport, s.closeTimeout())
 		if closeErr != nil {
 			err = errors.Join(err, closeErr)
 		}
@@ -710,7 +709,7 @@ func (s *AppServer) ReadCapacity(ctx context.Context) (observation runner.Capaci
 		return observation, fmt.Errorf("start codex app-server transport: %w", err)
 	}
 	defer func() {
-		err = errors.Join(err, closeTransport(ctx, transport, s.readTimeout))
+		err = errors.Join(err, closeTransport(ctx, transport, s.closeTimeout()))
 	}()
 	if err := s.initialize(ctx, transport, nil); err != nil {
 		return observation, err
@@ -793,7 +792,7 @@ func (s *AppServer) ListModels(ctx context.Context) (models []Model, err error) 
 		return nil, fmt.Errorf("start codex app-server transport: %w", err)
 	}
 	defer func() {
-		closeErr := closeTransport(ctx, transport, s.readTimeout)
+		closeErr := closeTransport(ctx, transport, s.closeTimeout())
 		err = errors.Join(err, ctx.Err())
 		reaped, verified := errors.Unwrap(closeErr).(interface {
 			cleanupEvidence() backendcapacity.StartupProcessEvidence
@@ -876,7 +875,7 @@ func (s *AppServer) DefaultModel(ctx context.Context, workspace string) (model s
 		return "", fmt.Errorf("start codex app-server transport: %w", err)
 	}
 	defer func() {
-		closeErr := closeTransport(ctx, transport, s.readTimeout)
+		closeErr := closeTransport(ctx, transport, s.closeTimeout())
 		if closeErr != nil {
 			err = errors.Join(err, closeErr)
 		}
@@ -904,7 +903,7 @@ func (s *AppServer) VerifyThread(ctx context.Context, threadID string) (err erro
 		return fmt.Errorf("start codex app-server transport: %w", err)
 	}
 	defer func() {
-		closeErr := closeTransport(ctx, transport, s.readTimeout)
+		closeErr := closeTransport(ctx, transport, s.closeTimeout())
 		if closeErr != nil {
 			err = errors.Join(err, closeErr)
 		}
@@ -937,7 +936,7 @@ func (s *AppServer) VerifyThread(ctx context.Context, threadID string) (err erro
 func (s *AppServer) initialize(ctx context.Context, transport Transport, onUpdate UpdateHandler) (err error) {
 	startedAt := s.now()
 	defer func() {
-		err = startupStageError(err, "initialize", startedAt, s.now(), s.readTimeout)
+		err = startupStageError(err, "initialize", startedAt, s.now(), s.startupDeadline(ctx, startedAt))
 	}()
 	params := map[string]any{
 		"capabilities": map[string]any{
@@ -1023,7 +1022,7 @@ func (s *AppServer) startThread(
 	startupComplete := false
 	defer func() {
 		if !startupComplete {
-			err = startupStageError(err, "thread/start", startedAt, s.now(), s.readTimeout)
+			err = startupStageError(err, "thread/start", startedAt, s.now(), s.startupDeadline(ctx, startedAt))
 		}
 	}()
 	params := map[string]any{
@@ -1094,7 +1093,7 @@ func (s *AppServer) resumeThread(
 	startupComplete := false
 	defer func() {
 		if !startupComplete {
-			err = startupStageError(err, "thread/resume", startedAt, s.now(), s.readTimeout)
+			err = startupStageError(err, "thread/resume", startedAt, s.now(), s.startupDeadline(ctx, startedAt))
 		}
 	}()
 	params := map[string]any{
@@ -1177,7 +1176,7 @@ func (s *AppServer) startTurn(
 ) (turn startTurnResult, err error) {
 	startedAt := s.now()
 	defer func() {
-		err = startupStageError(err, "turn/start", startedAt, s.now(), s.readTimeout)
+		err = startupStageError(err, "turn/start", startedAt, s.now(), s.startupDeadline(ctx, startedAt))
 	}()
 	input, cleanupInput := turnInputItems(req.Prompt, req.Attachments, req.TempDir)
 	defer cleanupInput()
@@ -2843,6 +2842,23 @@ func firstNonBlank(values ...string) string {
 		}
 	}
 	return ""
+}
+
+func (s *AppServer) closeTimeout() time.Duration {
+	if s.readTimeout > 0 {
+		return s.readTimeout
+	}
+	return defaultCloseTimeout
+}
+
+func (s *AppServer) startupDeadline(ctx context.Context, startedAt time.Time) time.Duration {
+	if s.readTimeout > 0 {
+		return s.readTimeout
+	}
+	if deadline, ok := ctx.Deadline(); ok {
+		return max(deadline.Sub(startedAt), 0)
+	}
+	return 0
 }
 
 func closeTransport(ctx context.Context, transport Transport, timeout time.Duration) error {

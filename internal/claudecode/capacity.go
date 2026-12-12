@@ -1,11 +1,14 @@
 package claudecode
 
 import (
+	"context"
+	"errors"
 	"strings"
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/backendcapacity"
 	"github.com/digitaldrywood/detent/internal/runner"
+	"github.com/digitaldrywood/detent/internal/sessiontimeout"
 	"github.com/digitaldrywood/detent/internal/telemetry"
 )
 
@@ -52,6 +55,18 @@ func (b *AgentBackend) ClassifyCapacityError(err error, limits *telemetry.RateLi
 func ClassifyCapacityError(err error, limits *telemetry.RateLimits, now time.Time) (backendcapacity.Details, bool) {
 	if err == nil {
 		return backendcapacity.Details{}, false
+	}
+	if errors.Is(err, context.Canceled) && !errors.Is(err, sessiontimeout.ErrIdle) {
+		return backendcapacity.Details{}, false
+	}
+	var handshakeErr *sandboxHandshakeError
+	if errors.As(err, &handshakeErr) && (errors.Is(handshakeErr.err, context.DeadlineExceeded) || errors.Is(err, sessiontimeout.ErrIdle)) {
+		return backendcapacity.Details{
+			Type:    backendcapacity.ErrorTypeTransientOverload,
+			Kind:    backendcapacity.StartupTimeoutKind,
+			Reason:  "claude isolation handshake timed out",
+			Trigger: strings.TrimSpace(err.Error()),
+		}, true
 	}
 	if details, ok := backendcapacity.ClassifyTransientOverload(err.Error(), claudeOverloadRules); ok {
 		return details, true

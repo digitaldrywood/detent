@@ -816,7 +816,7 @@ func TestIsolationProbeDoesNotHoldSchedulerMutex(t *testing.T) {
 	release := make(chan struct{})
 	defer close(release)
 	var held atomic.Bool
-	scheduler := &Scheduler{client: client, now: time.Now, heartbeatInterval: time.Second, machine: Machine{ID: "machine", Capacity: 1}, nativeHeartbeats: map[tracker.ProjectID]time.Time{"prj_test": time.Now().Add(-time.Minute)}, leaseHold: func(context.Context) (func(), error) {
+	scheduler := &Scheduler{client: client, now: time.Now, heartbeatInterval: time.Second, leaseTTL: 2 * time.Minute, machine: Machine{ID: "machine", Capacity: 1}, nativeHeartbeats: map[tracker.ProjectID]time.Time{"prj_test": time.Now().Add(-time.Minute)}, leaseHold: func(context.Context) (func(), error) {
 		held.Store(true)
 		return func() { held.Store(false) }, nil
 	}, isolationReport: func(ctx context.Context) (isolation.Report, []runnerauth.Problem) {
@@ -825,8 +825,8 @@ func TestIsolationProbeDoesNotHoldSchedulerMutex(t *testing.T) {
 		}
 		close(entered)
 		deadline, ok := ctx.Deadline()
-		if !ok || time.Until(deadline) > time.Minute {
-			t.Error("probe has no bounded aggregate deadline")
+		if !ok || time.Until(deadline) > 2*time.Minute {
+			t.Error("probe deadline was not derived from lease TTL")
 		}
 		select {
 		case <-release:

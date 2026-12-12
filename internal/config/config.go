@@ -1537,7 +1537,7 @@ func Default() Config {
 			}),
 			ThreadSandbox:  "workspace-write",
 			TurnTimeoutMS:  3600000,
-			ReadTimeoutMS:  60000,
+			ReadTimeoutMS:  0,
 			StallTimeoutMS: 300000,
 		},
 		Gate: gate.DefaultConfig(),
@@ -2732,7 +2732,9 @@ func (c *Codex) validate(problems *[]string) {
 		*problems = append(*problems, "codex.command is required")
 	}
 	validatePositive("codex.turn_timeout_ms", c.TurnTimeoutMS, problems)
-	validatePositive("codex.read_timeout_ms", c.ReadTimeoutMS, problems)
+	if c.ReadTimeoutMS < 0 {
+		*problems = append(*problems, "codex.read_timeout_ms must be greater than or equal to 0")
+	}
 	if c.StallTimeoutMS < 0 {
 		*problems = append(*problems, "codex.stall_timeout_ms must be greater than or equal to 0")
 	}

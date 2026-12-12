@@ -108,9 +108,20 @@ func VerifySandboxCommand(ctx context.Context, cmd *exec.Cmd, settings map[strin
 
 const maxControlHandshakeLineBytes = 1 << 20
 
+type sandboxHandshakeError struct {
+	err error
+}
+
+func (e *sandboxHandshakeError) Error() string {
+	return "claude isolation handshake: " + e.err.Error()
+}
+
+func (e *sandboxHandshakeError) Unwrap() error {
+	return e.err
+}
+
 func verifySandboxProcess(ctx context.Context, input io.Writer, output io.Reader, settings map[string]any) (*bufio.Reader, error) {
-	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
+	ctx = contextOrBackground(ctx)
 	reader := bufio.NewReaderSize(output, maxControlHandshakeLineBytes)
 	done := make(chan error, 1)
 	go func() {
@@ -120,7 +131,7 @@ func verifySandboxProcess(ctx context.Context, input io.Writer, output io.Reader
 	case err := <-done:
 		return reader, err
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		return nil, &sandboxHandshakeError{err: ctx.Err()}
 	}
 }
 

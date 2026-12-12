@@ -50,14 +50,14 @@ func terminalTurnSnapshot(raw json.RawMessage, thread, turn string) (Update, boo
 }
 
 func (s *AppServer) reconcileTerminalTurn(ctx context.Context, thread, turn string) (result Update, confirmed bool) {
-	ctx, cancel := context.WithTimeout(ctx, min(s.readTimeout, 5*time.Second))
+	ctx, cancel := context.WithTimeout(ctx, min(s.closeTimeout(), 5*time.Second))
 	defer cancel()
 	transport, err := s.transportFactory.NewTransport(ctx)
 	if err != nil {
 		return Update{}, false
 	}
 	defer func() {
-		if err := closeTransport(ctx, transport, s.readTimeout); err != nil {
+		if err := closeTransport(ctx, transport, s.closeTimeout()); err != nil {
 			s.logger.WarnContext(ctx, "close provider terminal reconciliation transport", "error", err)
 		}
 	}()
