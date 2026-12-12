@@ -642,6 +642,10 @@ var (
 )
 
 func (s *Service) scheduleLegacySourceClassify(organization tracker.OrganizationID, project tracker.ProjectID, item corestore.WorkItem) {
+	s.scheduleCheckpointClassification(organization, project, item, nil)
+}
+
+func (s *Service) scheduleCheckpointClassification(organization tracker.OrganizationID, project tracker.ProjectID, item corestore.WorkItem, facts []leasestore.CheckpointSourceFact) {
 	if s == nil || s.config.TenantRepository == nil || s.RunDetailStore() == nil || item.ID <= 0 {
 		return
 	}
@@ -662,11 +666,17 @@ func (s *Service) scheduleLegacySourceClassify(organization tracker.Organization
 		}()
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		if _, _, err := claimsource.ClassifyLegacyCheckpoints(ctx, claimsource.Deps{
-			Repository: s.config.TenantRepository,
-			Details:    s.RunDetailStore(),
-			Checkpoint: s.readNativeAttemptCheckpointTenant,
-		}, organization, project, item, 50); err != nil && s.config.Logger != nil {
+		var err error
+		if len(facts) > 0 {
+			err = claimsource.SaveCheckpointSources(ctx, s.config.TenantRepository, organization, facts)
+		} else {
+			err = claimsource.ClassifyLegacyCheckpoints(ctx, claimsource.Deps{
+				Repository: s.config.TenantRepository,
+				Details:    s.RunDetailStore(),
+				Checkpoint: s.readNativeAttemptCheckpointTenant,
+			}, organization, project, item)
+		}
+		if err != nil && s.config.Logger != nil {
 			s.config.Logger.WarnContext(ctx, "classify legacy checkpoints", "organization_id", string(organization), "project_id", string(project), "work_item_id", string(item.NativeID), "error", err)
 		}
 	})

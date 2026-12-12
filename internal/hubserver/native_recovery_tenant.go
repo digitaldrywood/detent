@@ -16,6 +16,7 @@ import (
 	"github.com/labstack/echo/v4"
 
 	"github.com/digitaldrywood/detent/internal/artifact"
+	"github.com/digitaldrywood/detent/internal/hubserver/claimsource"
 	"github.com/digitaldrywood/detent/internal/hubserver/claimstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
@@ -107,7 +108,7 @@ func (s *Service) readNativeRecoveryFactsTenant(ctx context.Context, scope hubsc
 	var attemptPage leasestore.AttemptPage
 	var progressAttempts []leasestore.Attempt
 	var checkpointCandidates []checkpointAttemptCandidate
-	var unresolvedCheckpoints bool
+	var moreCheckpoints bool
 	var landingReceipt eventstore.LandingReceipt
 	var latestAttemptID string
 	var events []eventstore.Event
@@ -267,17 +268,24 @@ func (s *Service) readNativeRecoveryFactsTenant(ctx context.Context, scope hubsc
 		if err != nil {
 			return err
 		}
-		sources, more, err := checkpointReader.RecoverySourceAttempts(ctx, row.ID)
-		if err != nil {
-			return err
-		}
-		unresolvedCheckpoints = more
 		orderedAttempts := latestPage.Items
-		for _, attempt := range sources {
-			if len(orderedAttempts) == 0 || orderedAttempts[0].ID != attempt.ID {
-				orderedAttempts = append(orderedAttempts, attempt)
+		var cursor leasestore.AttemptCursor
+		for range 2 {
+			page, err := checkpointReader.SourceCheckpointAttemptPage(ctx, row.ID, cursor, corestore.MaxPageSize)
+			if err != nil {
+				return err
+			}
+			cursor = page.Next
+			for _, attempt := range page.Items {
+				if len(orderedAttempts) == 0 || orderedAttempts[0].ID != attempt.ID {
+					orderedAttempts = append(orderedAttempts, attempt)
+				}
+			}
+			if cursor == (leasestore.AttemptCursor{}) {
+				break
 			}
 		}
+		moreCheckpoints = cursor != (leasestore.AttemptCursor{})
 		for start := 0; start < len(orderedAttempts); start += corestore.MaxPageSize {
 			batch := orderedAttempts[start:min(start+corestore.MaxPageSize, len(orderedAttempts))]
 			attemptIDs := make([]string, 0, len(batch))
@@ -511,8 +519,25 @@ func (s *Service) readNativeRecoveryFactsTenant(ctx context.Context, scope hubsc
 			break
 		}
 	}
-	if sourceAttemptID == "" && unresolvedCheckpoints {
-		return result, hubapi.NativeRunEventStorageUnavailable()
+	if sourceAttemptID == "" && moreCheckpoints {
+		var facts []leasestore.CheckpointSourceFact
+		for _, candidate := range checkpointCandidates {
+			attempt := candidate.attempt
+			if attempt.CheckpointPreservesSource != nil {
+				continue
+			}
+			facts = append(facts, leasestore.CheckpointSourceFact{
+				AttemptID: attempt.ID, IssueID: row.ID, Sequence: attempt.Sequence,
+				CheckpointObjectKey: *attempt.CheckpointObjectKey, PreservesSource: false,
+			})
+			if len(facts) == claimsource.LegacyCheckpointBatch {
+				break
+			}
+		}
+		if len(facts) > 0 {
+			s.scheduleCheckpointClassification(scope.Organization, scope.Project, row, facts)
+			return result, hubapi.NativeRunEventStorageUnavailable()
+		}
 	}
 	if result.ChangeDetail != nil && len(result.ChangeDetail.Versions) == 1 {
 		changeAttemptID = result.ChangeDetail.Versions[0].AttemptID

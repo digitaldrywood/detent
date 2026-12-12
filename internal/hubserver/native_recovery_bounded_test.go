@@ -28,6 +28,7 @@ func TestNativeRecoveryBoundedNonSourceCheckpoints(t *testing.T) {
 		pendingPush    bool
 		unprojected    int
 		newerEffect    string
+		lostNewer      bool
 		outage         bool
 		wrongFence     bool
 		wantError      int
@@ -38,15 +39,17 @@ func TestNativeRecoveryBoundedNonSourceCheckpoints(t *testing.T) {
 	}{
 		{name: "newer push with lost event takes precedence", prependSource: true, newerEffect: "git_push", skipCleanAfter: true, wantSourceID: "attempt_pending"},
 		{name: "newer PR creation with lost event takes precedence", prependSource: true, newerEffect: "pr_create", skipCleanAfter: true, wantSourceID: "attempt_pending"},
+		{name: "lost newer source does not hide pending push", prependSource: true, pendingPush: true, lostNewer: true, skipCleanAfter: true, wantSourceID: "attempt_source_0000"},
 		{name: "only non-source checkpoints", prependSource: false, wantSourceID: ""},
 		{name: "missing run payload uses matching event", prependSource: true, missingRun: true, wantSourceID: "attempt_source_0000"},
 		{name: "missing run and checkpoint history allows fresh start", prependSource: true, missingRun: true, corruptSource: true, skipCleanAfter: true},
 		{name: "checkpoint event without handoff allows fresh start", prependSource: true, noHandoff: true},
 		{name: "temporary storage outage retries", prependSource: true, outage: true, skipCleanAfter: true, wantError: http.StatusServiceUnavailable},
 		{name: "surviving run preserves pending push without event handoff", prependSource: true, pendingPush: true, noHandoff: true, skipCleanAfter: true, wantSourceID: "attempt_source_0000"},
+		{name: "surviving run behind legacy checkpoints retains pending push", prependSource: true, pendingPush: true, noHandoff: true, nullCleanFlags: true, beyondBudget: true, wantSourceID: "attempt_source_0000"},
 		{name: "pending push beyond optional history is recovered", prependSource: true, pendingPush: true, nullCleanFlags: true, beyondBudget: true, wantSourceID: "attempt_source_0000"},
 		{name: "unprojected pending push behind clean legacy checkpoints", prependSource: true, pendingPush: true, nullCleanFlags: true, beyondBudget: true, unprojected: 2, wantSourceID: "attempt_source_0000"},
-		{name: "unprojected push backlog retries until projection catches up", prependSource: true, pendingPush: true, nullCleanFlags: true, beyondBudget: true, unprojected: corestore.MaxPageSize + 1, wantSourceID: "attempt_source_0000"},
+		{name: "unprojected push backlog behind lost newer source retries after classification", prependSource: true, lostNewer: true, pendingPush: true, nullCleanFlags: true, beyondBudget: true, unprojected: corestore.MaxPageSize + 1, wantSourceID: "attempt_source_0000"},
 		{name: "lost pending push requires reconciliation", prependSource: true, pendingPush: true, missingRun: true, corruptSource: true, skipCleanAfter: true, wantError: http.StatusServiceUnavailable},
 		{name: "wrong fence cannot supply a missing run", prependSource: true, missingRun: true, wrongFence: true, skipCleanAfter: true, wantError: http.StatusInternalServerError},
 		{name: "older source checkpoint behind 205 non-source checkpoints", prependSource: true, wantSourceID: "attempt_source_0000"},
@@ -57,7 +60,9 @@ func TestNativeRecoveryBoundedNonSourceCheckpoints(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
+			if !tc.beyondBudget {
+				t.Parallel()
+			}
 			details := &memoryRunDetails{}
 			var unavailable, olderCleanEvent string
 			store := collaborationReadProbe{DetailStore: details, beforeRead: func(_ context.Context, ref attachment.ArchiveReference) error {
@@ -241,7 +246,7 @@ func TestNativeRecoveryBoundedNonSourceCheckpoints(t *testing.T) {
 						now.Add(time.Duration(i+1)*time.Second),
 						cleanCP,
 					)
-					if i == max(1, tc.unprojected) && tc.beyondBudget {
+					if i == 1 && tc.beyondBudget {
 						olderCleanEvent = eventKey
 					}
 				}
@@ -252,6 +257,15 @@ func TestNativeRecoveryBoundedNonSourceCheckpoints(t *testing.T) {
 				}
 			}
 
+			if tc.lostNewer {
+				newer := nativeTestCheckpoint()
+				eventKey, checkpointKey, runKey := recordCheckpoint("attempt_newer", "lease_newer", "evt_newer", now.Add(2*time.Second), newer)
+				details.mu.Lock()
+				delete(details.data, eventKey)
+				delete(details.data, checkpointKey)
+				delete(details.data, runKey)
+				details.mu.Unlock()
+			}
 			if tc.pendingPush && tc.beyondBudget {
 				if _, err := admin.ExecContext(t.Context(), "UPDATE native_attempts SET checkpoint_preserves_source=NULL WHERE organization_id=$1 AND issue_id=$2 AND id='attempt_source_0000'", f.project.OrganizationID, issueRowID); err != nil {
 					t.Fatal(err)
@@ -262,11 +276,10 @@ func TestNativeRecoveryBoundedNonSourceCheckpoints(t *testing.T) {
 				url += "&projection=bounded"
 			}
 			resp := performHubAPIRequest(t, f.service, http.MethodGet, url, worker, nil)
-			if tc.unprojected > corestore.MaxPageSize {
+			if tc.beyondBudget {
 				requireNativeStatus(t, resp, http.StatusServiceUnavailable)
-				if err := f.service.populateClaimRecoveryProjections(t.Context()); err != nil {
-					t.Fatal(err)
-				}
+				f.service.tokenUseWork.Wait()
+				olderCleanEvent = ""
 				resp = performHubAPIRequest(t, f.service, http.MethodGet, url, worker, nil)
 			}
 			if tc.wantError != 0 {
