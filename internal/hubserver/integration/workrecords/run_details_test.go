@@ -45,7 +45,7 @@ func TestNativeRunDetailUploadFailures(t *testing.T) {
 	} {
 		t.Run(fmt.Sprintf("%s/sequence=%d", test.failure, test.sequence), func(t *testing.T) {
 			store := &memoryRunDetails{}
-			f := hubfixture.NewDefaultNative(t, hubfixture.Config{RunDetails: store})
+			f := hubfixture.NewDefaultNative(t, hubfixture.WithoutBackgroundMaintenance(hubfixture.Config{RunDetails: store}))
 			hubfixture.ApprovePolicy(t, f.Hub, f.Base+"/policy", hubfixture.Policy())
 			issue := f.Create(t, "upload failure")
 			worker := f.Worker(t, "worker")
@@ -168,7 +168,7 @@ func TestNativeRunDetailAdmission(t *testing.T) {
 				defer clockMu.Unlock()
 				now = next
 			}
-			f := hubfixture.NewDefaultNative(t, hubfixture.Config{RunDetails: store, Clock: clock})
+			f := hubfixture.NewDefaultNative(t, hubfixture.WithoutBackgroundMaintenance(hubfixture.Config{RunDetails: store, Clock: clock}))
 			hubfixture.ApprovePolicy(t, f.Hub, f.Base+"/policy", hubfixture.Policy())
 			issue := f.Create(t, "work")
 			worker := f.Worker(t, "worker")
@@ -304,7 +304,7 @@ func TestNativeRunFirstFinishValidatesUsageBeforeUpload(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			store := &memoryRunDetails{}
 			now := time.Date(2026, 10, 21, 12, 0, 0, 0, time.UTC)
-			f := hubfixture.NewDefaultNative(t, hubfixture.Config{RunDetails: store, Clock: func() time.Time { return now }})
+			f := hubfixture.NewDefaultNative(t, hubfixture.WithoutBackgroundMaintenance(hubfixture.Config{RunDetails: store, Clock: func() time.Time { return now }}))
 			hubfixture.ApprovePolicy(t, f.Hub, f.Base+"/policy", hubfixture.Policy())
 			issue := f.Create(t, "work")
 			worker := f.Worker(t, "worker")
@@ -350,7 +350,7 @@ func TestNativeRunFirstFinishValidatesUsageBeforeUpload(t *testing.T) {
 func TestNativeRunDetailIsolation(t *testing.T) {
 	t.Parallel()
 	store := &memoryRunDetails{}
-	f := hubfixture.NewDefaultNative(t, hubfixture.Config{RunDetails: store})
+	f := hubfixture.NewDefaultNative(t, hubfixture.WithoutBackgroundMaintenance(hubfixture.Config{RunDetails: store}))
 	otherOrg := f.Hub.CreateOrganization(t, "Other organization")
 	other := hubfixture.NewNative(t, f.Hub, otherOrg, "other-project")
 	refs := map[string]bool{}
@@ -460,7 +460,7 @@ func TestNativeLeaseCancellationPreparation(t *testing.T) {
 		for _, failure := range []string{"", "upload", "source changed"} {
 			t.Run(fmt.Sprintf("human=%v/failure=%s", human, failure), func(t *testing.T) {
 				store := &memoryRunDetails{}
-				f := hubfixture.NewDefaultNative(t, hubfixture.Config{RunDetails: store})
+				f := hubfixture.NewDefaultNative(t, hubfixture.WithoutBackgroundMaintenance(hubfixture.Config{RunDetails: store}))
 				if human {
 					states := hubfixture.States()
 					states[0].Transitions = append(states[0].Transitions, "Blocked")
@@ -521,7 +521,7 @@ func TestNativeBoardRefreshReadsRunDetailReferences(t *testing.T) {
 	t.Parallel()
 	store := &memoryRunDetails{}
 	now := time.Now().UTC().Truncate(time.Microsecond)
-	f := hubfixture.NewDefaultNative(t, hubfixture.Config{RunDetails: store, Clock: func() time.Time { return now }})
+	f := hubfixture.NewDefaultNative(t, hubfixture.WithoutBackgroundMaintenance(hubfixture.Config{RunDetails: store, Clock: func() time.Time { return now }}))
 	hubfixture.ApprovePolicy(t, f.Hub, f.Base+"/policy", hubfixture.Policy())
 	issue := f.Create(t, "running work")
 	worker := f.Worker(t, "worker")
