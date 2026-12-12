@@ -1475,11 +1475,13 @@ func TestWorkRunsPaginatesAttemptsWithOver200EvidenceReferences(t *testing.T) {
 
 func TestNativeLeaseLossTerminalizesAttempts(t *testing.T) {
 	t.Parallel()
-	for _, mode := range []string{"superseded", "superseded imported", "released", "expired repair", "released repair", "superseded repair", "revoked", "release rollback"} {
+	for _, mode := range []string{"superseded", "superseded missing event blob", "superseded missing both blobs", "superseded imported", "released", "expired repair", "released repair", "superseded repair", "revoked", "release rollback"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx := t.Context()
+			lostEvent := mode == "superseded missing event blob" || mode == "superseded missing both blobs"
 			clock := &leaseTestClock{value: time.Now().UTC().Add(-95 * time.Second).Truncate(time.Microsecond)}
-			f := newDefaultNativeFixture(t, Config{Clock: clock.Now})
+			details := &memoryRunDetails{}
+			f := newDefaultNativeFixture(t, Config{Clock: clock.Now, RunDetails: details})
 			approveHubTestPolicy(t, f.service, f.base+"/policy", hubTestPolicy())
 			enroll := func() runnerFixture {
 				t.Helper()
@@ -1538,6 +1540,11 @@ func TestNativeLeaseLossTerminalizesAttempts(t *testing.T) {
 			events := make([]tracker.NativeRunEvent, len(items))
 			for i, item := range items {
 				events[i] = nativeStartedEvent(leases[i])
+				if i == 0 && lostEvent {
+					events[i].Data.Runtime = &tracker.NativeRuntimeObservation{Phase: "implementation", WorkerLaunch: &tracker.NativeWorkerLaunch{
+						PID: 123, ProcessStart: clock.Now(), ExecutionVersion: "example", ExecutionCommit: strings.Repeat("a", 40), ExecutionSHA256: strings.Repeat("b", 64), ControlVersion: "example", PolicyID: lease.PolicyID, Protocol: 1, SelectedAt: clock.Now(),
+					}}
+				}
 				requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/work-items/"+string(item.WorkItemID)+"/events", owner.redemption.Credential, events[i]), http.StatusOK)
 			}
 			if err := f.service.maintainBoardRecords(ctx); err != nil {
@@ -1601,7 +1608,31 @@ func TestNativeLeaseLossTerminalizesAttempts(t *testing.T) {
 						t.Fatalf("seed one released lease: rows=%d error=%v", n, err)
 					}
 				}
-				if mode == "superseded" || mode == "superseded imported" || mode == "superseded repair" {
+				if lostEvent {
+					if err := repository.ReadTenant(ctx, organization, corestore.Serving, func(r tenantstore.Reader) error {
+						event, err := r.LatestRunEvent(ctx, project, events[0].Data.AttemptID)
+						if err != nil {
+							return err
+						}
+						attempt, err := r.Attempt(ctx, event.AttemptID)
+						if err != nil {
+							return err
+						}
+						details.mu.Lock()
+						defer details.mu.Unlock()
+						if mode == "superseded missing both blobs" {
+							delete(details.data, attempt.PayloadObjectKey)
+						}
+						if _, exists := details.data[event.PayloadObjectKey]; !exists {
+							return errors.New("expected stored run event")
+						}
+						delete(details.data, event.PayloadObjectKey)
+						return nil
+					}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if strings.HasPrefix(mode, "superseded") {
 					replacement := enroll()
 					current := claim(replacement, items[0].WorkItemID, "replacement-session", 90)
 					if current.FencingToken <= lease.FencingToken || int64(current.FencingToken) <= newerAttempt.FencingToken {
@@ -1612,7 +1643,7 @@ func TestNativeLeaseLossTerminalizesAttempts(t *testing.T) {
 					late.Data.Outcome = "succeeded"
 					requireNativeError(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/work-items/"+string(items[0].WorkItemID)+"/events", owner.redemption.Credential, late), http.StatusConflict, "stale_fencing_token")
 				}
-				if mode != "superseded" && mode != "superseded imported" {
+				if !strings.HasPrefix(mode, "superseded") || mode == "superseded repair" {
 					if err := repository.ReadTenant(ctx, organization, corestore.Serving, func(r tenantstore.Reader) error {
 						now := clock.Now()
 						usage, err := r.ClaimCapacityUsage(ctx, string(owner.binding.MachineID), owner.binding.RunnerID, project, now)
@@ -1726,6 +1757,9 @@ func TestNativeLeaseLossTerminalizesAttempts(t *testing.T) {
 					if err != nil {
 						return err
 					}
+					if i == 0 && lostEvent && (attempt.WorkerCleanupRequired == nil || !*attempt.WorkerCleanupRequired) {
+						t.Error("lost the former worker's cleanup requirement")
+					}
 					want := "running"
 					if mode != "release rollback" && (i == 0 || mode == "revoked") {
 						want = "cancelled"
@@ -1747,6 +1781,9 @@ func TestNativeLeaseLossTerminalizesAttempts(t *testing.T) {
 				if err != nil {
 					t.Errorf("read item %d retained attempt: %v", i, err)
 					continue
+				}
+				if mode == "superseded missing event blob" && (attempt.Runtime == nil || attempt.Runtime.WorkerLaunch == nil || attempt.Runtime.WorkerLaunch.PID != 123 || !attempt.Runtime.WorkerLaunch.ProcessStart.Equal(event.Data.Runtime.WorkerLaunch.ProcessStart)) {
+					t.Error("cancellation lost the former worker's launch identity")
 				}
 				if attempt.Outcome != "cancelled" || attempt.TerminalFailure == nil || attempt.TerminalFailure.ErrorClass != "lease_released" {
 					t.Errorf("item %d missing typed lease cancellation: sequence=%d outcome=%q failure=%+v", i, attempt.Sequence, attempt.Outcome, attempt.TerminalFailure)
