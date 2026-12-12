@@ -356,13 +356,9 @@ func (log *serviceLog) rotateActiveInRoot(
 				log.resetRotateState()
 				return true, 0, 0, false, err
 			}
-			if !info.Mode().IsRegular() {
-				log.resetRotateState()
-				return true, 0, 0, false, fmt.Errorf("log backup %s is not a regular file", name)
-			}
-			if !service.SingleLinkInRoot(dirRoot, name, info) {
-				log.resetRotateState()
-				return true, 0, 0, false, fmt.Errorf("log backup %s has multiple links", name)
+			if !info.Mode().IsRegular() || !service.SingleLinkInRoot(dirRoot, name, info) {
+				owned, err := log.compactActiveInRoot(dir, dirInfo, dirRoot, base, installID, streamID, streamInfo, rotation.MaxSizeBytes, copySnapshot)
+				return owned, 0, 0, false, err
 			}
 			mismatched, needsOwnedRecord, err := inspectBackupSlotMarkerInRoot(dirRoot, base, installID, index, name, info, false)
 			if err != nil {
@@ -901,8 +897,9 @@ func (log *serviceLog) finishCompactInRoot(
 			return true, cleanupCompact(snapName, snapInfo)
 		}
 	}
+	hasConsumed := consumedEnd > 0 && consumedLen > 0 && consumedSHA256 != ""
 	startOffset := int64(0)
-	if consumedEnd > 0 && consumedLen > 0 && consumedSHA256 != "" {
+	if hasConsumed {
 		matches, stillOwned, err := log.activeMatchesPublishedTailInRoot(dir, dirInfo, dirRoot, base, streamInfo, consumedEnd, consumedLen, consumedSHA256)
 		if err != nil || !stillOwned {
 			return stillOwned, err
@@ -910,6 +907,20 @@ func (log *serviceLog) finishCompactInRoot(
 		if matches {
 			startOffset = consumedEnd
 		}
+	}
+	clearConsumed := func() (bool, error) {
+		if !hasConsumed {
+			return true, nil
+		}
+		recorded, err := writeServiceLogCompactMarkerInRoot(dir, dirInfo, dirRoot, base, installID, streamID, streamInfo, snapName, snapInfo, 0, 0, "")
+		if err != nil {
+			return true, err
+		}
+		if !recorded {
+			return false, log.close()
+		}
+		hasConsumed = false
+		return true, nil
 	}
 	publishUnconsumed := func(offset int64) (int64, bool, bool, error) {
 		unconsumed, activeEnd, windowLen, windowSHA256, owned, err := log.readAppendedTailWithDigestInRoot(dir, dirInfo, dirRoot, base, streamInfo, offset, maxSizeBytes)
@@ -930,6 +941,7 @@ func (log *serviceLog) finishCompactInRoot(
 		if !recorded {
 			return offset, false, false, errors.Join(removeOwnedSnapshotInRoot(dir, dirInfo, dirRoot, combinedName, combinedInfo), log.close())
 		}
+		hasConsumed = true
 		oldName, oldInfo := snapName, snapInfo
 		snapName, snapInfo = combinedName, combinedInfo
 		if err := removeOwnedSnapshotInRoot(dir, dirInfo, dirRoot, oldName, oldInfo); err != nil {
@@ -953,6 +965,9 @@ func (log *serviceLog) finishCompactInRoot(
 	}
 	stillOwned, err = log.truncateActiveInRoot(dir, dirInfo, dirRoot, base, installID, streamID, streamInfo)
 	if err != nil || !stillOwned {
+		return stillOwned, err
+	}
+	if stillOwned, err = clearConsumed(); err != nil || !stillOwned {
 		return stillOwned, err
 	}
 	if log.onCompactAfterSecondTruncate != nil {
@@ -988,6 +1003,9 @@ func (log *serviceLog) finishCompactInRoot(
 		}
 		stillOwned, err = log.truncateActiveInRoot(dir, dirInfo, dirRoot, base, installID, streamID, streamInfo)
 		if err != nil || !stillOwned {
+			return stillOwned, err
+		}
+		if stillOwned, err = clearConsumed(); err != nil || !stillOwned {
 			return stillOwned, err
 		}
 	}
