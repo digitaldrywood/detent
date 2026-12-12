@@ -1992,7 +1992,10 @@ describe("Sprite setup and attention commands", () => {
     const codexLoginPendingMember: SpritePoolMember = {
       ...claudeOnlyPendingMember,
       status: "awaiting_login",
-      waiting_for: [{ check: "provider", command: "codex login --device-auth" }],
+      waiting_for: [
+        { check: "provider", command: "codex login --device-auth" },
+        { check: "provider_cli", command: "npm install -g @anthropic-ai/claude-code" },
+      ],
     };
     detailView.rerender(
       <RunnerDetailPage
@@ -2009,8 +2012,42 @@ describe("Sprite setup and attention commands", () => {
     expect(screen.queryByText("npm install -g @openai/codex")).toBeNull();
     expect(codexLoginActions.getByText("npm install -g @anthropic-ai/claude-code")).toBeTruthy();
 
-    // Unallocated organization pool member with passing checkout and missing Claude CLI: Hub reports status "ready"
-    // with empty waiting_for (no login steps), so runner detail must preserve Claude installation without offering Claude login.
+    // Provider check passes while GitHub checkout still needs login: Hub omits provider_cli and returns
+    // awaiting_login with GitHub steps. Both GitHub commands stay visible and stale Claude install disappears on both surfaces.
+    const staleClaudeInstallGitHubPendingRunner = {
+      ...mixedReadinessRunner,
+      problems: [
+        { code: "backend_missing", project_id: "prj_known", subject: "claude", check: "claude --version", message: "A configured agent backend is unavailable.", fix_command: "npm install -g @anthropic-ai/claude-code", fix_hint: "Install Claude Code CLI.", first_seen: "2026-10-31T20:00:00Z" },
+      ],
+    };
+    const githubOnlyPendingMember: SpritePoolMember = {
+      ...claudeOnlyPendingMember,
+      status: "awaiting_login",
+      waiting_for: [
+        { check: "github", command: "gh auth login --hostname github.com --git-protocol https" },
+        { check: "github", command: "gh auth setup-git" },
+      ],
+    };
+    detailView.rerender(
+      <RunnerDetailPage
+        runner={staleClaudeInstallGitHubPendingRunner}
+        spriteMember={githubOnlyPendingMember}
+        projects={PROJECTS}
+        editable={false}
+        onClose={vi.fn()}
+      />,
+    );
+    const githubOnlyDetailActions = within(screen.getByTestId("sprite-setup-actions"));
+    expect(githubOnlyDetailActions.getByText("sprite console -o example-org-one -s sprite-mixed")).toBeTruthy();
+    expect(githubOnlyDetailActions.getByText("gh auth login --hostname github.com --git-protocol https")).toBeTruthy();
+    expect(githubOnlyDetailActions.getByText("gh auth setup-git")).toBeTruthy();
+    expect(githubOnlyDetailActions.queryByText("npm install -g @anthropic-ai/claude-code")).toBeNull();
+    expect(screen.queryByText("npm install -g @anthropic-ai/claude-code")).toBeNull();
+    expect(screen.queryByText("Provider CLI missing")).toBeNull();
+
+    // Unallocated organization pool member with passing checkout and missing Claude CLI: Hub reports status "awaiting_setup"
+    // with provider_cli waiting_for, so runner detail preserves Claude installation without offering Claude login,
+    // and clears it once the Hub reports status "ready" with empty waiting_for.
     const unallocatedMissingClaudeRunner = {
       ...mixedReadinessRunner,
       project_checkouts: { prj_known: { status: "ready" as const } },
@@ -2018,20 +2055,25 @@ describe("Sprite setup and attention commands", () => {
         { code: "backend_missing", project_id: "prj_known", subject: "claude", check: "claude --version", message: "A configured agent backend is unavailable.", fix_command: "npm install -g @anthropic-ai/claude-code", fix_hint: "Install Claude Code CLI.", first_seen: "2026-10-31T20:00:00Z" },
       ],
     };
-    const unallocatedReadyMember: SpritePoolMember = {
+    const unallocatedMissingClaudeMember: SpritePoolMember = {
       name: "sprite-mixed",
       organization: "example-org-one",
       state: "enrolled",
       bootstrap_log: "",
       runner_id: unallocatedMissingClaudeRunner.id,
       idle_since: "2026-10-31T20:00:00Z",
+      status: "awaiting_setup",
+      waiting_for: [{ check: "provider_cli", command: "npm install -g @anthropic-ai/claude-code" }],
+    };
+    const unallocatedReadyMember: SpritePoolMember = {
+      ...unallocatedMissingClaudeMember,
       status: "ready",
       waiting_for: [],
     };
     detailView.rerender(
       <RunnerDetailPage
         runner={unallocatedMissingClaudeRunner}
-        spriteMember={unallocatedReadyMember}
+        spriteMember={unallocatedMissingClaudeMember}
         projects={PROJECTS}
         editable={false}
         onClose={vi.fn()}
@@ -2041,6 +2083,18 @@ describe("Sprite setup and attention commands", () => {
     expect(unallocatedClaudeActions.getByText("sprite console -o example-org-one -s sprite-mixed")).toBeTruthy();
     expect(unallocatedClaudeActions.getByText("npm install -g @anthropic-ai/claude-code")).toBeTruthy();
     expect(screen.queryByText("claude auth login")).toBeNull();
+
+    detailView.rerender(
+      <RunnerDetailPage
+        runner={unallocatedMissingClaudeRunner}
+        spriteMember={unallocatedReadyMember}
+        projects={PROJECTS}
+        editable={false}
+        onClose={vi.fn()}
+      />,
+    );
+    expect(screen.queryByTestId("sprite-setup-actions")).toBeNull();
+    expect(screen.queryByText("npm install -g @anthropic-ai/claude-code")).toBeNull();
 
     // Allocated ready member proves scoped project WorkReady() passed, so stale scoped backend_missing clears.
     detailView.rerender(
@@ -2054,5 +2108,26 @@ describe("Sprite setup and attention commands", () => {
     );
     expect(screen.queryByTestId("sprite-setup-actions")).toBeNull();
     expect(screen.queryByText("npm install -g @anthropic-ai/claude-code")).toBeNull();
+    detailView.unmount();
+
+    // Verify HostCard attention disclosure also shows both GitHub commands and drops stale Claude install when provider passes.
+    const githubOnlyListView = render(
+      <RunnersList
+        fleet={{ ...FLEET, runners: [staleClaudeInstallGitHubPendingRunner] }}
+        projects={PROJECTS}
+        spritePoolMembers={[githubOnlyPendingMember]}
+        onOpenRunner={vi.fn()}
+      />,
+    );
+    const githubOnlyCard = screen.getByTestId("host-card");
+    expect(within(githubOnlyCard).queryByText("Provider CLI missing")).toBeNull();
+    fireEvent.click(within(githubOnlyCard).getByRole("button", { name: "Needs attention commands for sprite-mixed" }));
+    const githubOnlyListActions = await screen.findByTestId("sprite-setup-actions");
+    expect(within(githubOnlyListActions).getByText("sprite console -o example-org-one -s sprite-mixed")).toBeTruthy();
+    expect(within(githubOnlyListActions).getByText("gh auth login --hostname github.com --git-protocol https")).toBeTruthy();
+    expect(within(githubOnlyListActions).getByText("gh auth setup-git")).toBeTruthy();
+    expect(within(githubOnlyListActions).queryByText("npm install -g @anthropic-ai/claude-code")).toBeNull();
+    expect(screen.queryByText("npm install -g @anthropic-ai/claude-code")).toBeNull();
+    githubOnlyListView.unmount();
   });
 });

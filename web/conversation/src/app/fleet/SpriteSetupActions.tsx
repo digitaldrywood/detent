@@ -79,40 +79,6 @@ function matchesSpriteMemberScope(
   return projectId === memberProjectId;
 }
 
-function normalizeProviderBackendKey(value: string | undefined): string | undefined {
-  const trimmed = value?.trim().toLowerCase() ?? "";
-  if (!trimmed) return undefined;
-  const basename = trimmed.split("/").pop() ?? trimmed;
-  if (basename === "codex") return "codex";
-  if (basename === "claude" || basename === "claude-code" || basename === "claude_code") return "claude";
-  if (basename === "agy" || basename === "antigravity") return "antigravity";
-  return basename;
-}
-
-function providerBackendKeyFromCommand(command: string | undefined): string | undefined {
-  const trimmed = command?.trim() ?? "";
-  if (!trimmed) return undefined;
-  const tokens = trimmed.match(/(?:'[^']*'|"[^"]*"|\S)+/g) ?? [];
-  for (const token of tokens) {
-    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(token)) continue;
-    const unquoted = token.replace(/^['"]|['"]$/g, "");
-    return normalizeProviderBackendKey(unquoted);
-  }
-  return undefined;
-}
-
-function providerBackendKeyFromProblem(
-  problem: NonNullable<FleetRunner["problems"]>[number],
-): string | undefined {
-  const check = problem.check?.trim() ?? "";
-  if (check.endsWith(" --version")) {
-    const command = check.slice(0, -(" --version".length)).trim();
-    const fromCheck = providerBackendKeyFromCommand(command);
-    if (fromCheck) return fromCheck;
-  }
-  return normalizeProviderBackendKey(problem.subject);
-}
-
 export function filterReconciledSpriteProblems(
   problems: FleetRunner["problems"],
   spriteMember?: SpritePoolMember,
@@ -125,11 +91,10 @@ export function filterReconciledSpriteProblems(
       .filter((step) => step.check === "provider" && step.command)
       .map((step) => step.command),
   );
-  const presentProviderBackends = new Set(
+  const activeProviderCLICommands = new Set(
     waitingFor
-      .filter((step) => step.check === "provider" && step.command)
-      .map((step) => providerBackendKeyFromCommand(step.command))
-      .filter((key): key is string => Boolean(key)),
+      .filter((step) => step.check === "provider_cli" && step.command)
+      .map((step) => step.command),
   );
   const needsCommitSigning = waitingFor.some((step) => step.check === "commit_signing");
   return problems.filter((problem) => {
@@ -138,9 +103,7 @@ export function filterReconciledSpriteProblems(
       return Boolean(problem.fix_command && activeProviderCommands.has(problem.fix_command));
     }
     if (isBackendExecutableMissingProblem(problem)) {
-      if (isReadyForScopedProject(problem.project_id, spriteMember)) return false;
-      const backendKey = providerBackendKeyFromProblem(problem);
-      return !(backendKey && presentProviderBackends.has(backendKey));
+      return Boolean(problem.fix_command && activeProviderCLICommands.has(problem.fix_command));
     }
     if (isCommitSigningProblem(problem)) {
       return needsCommitSigning;
