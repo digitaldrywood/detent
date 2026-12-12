@@ -1,10 +1,12 @@
 package testsupport
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"testing"
 )
 
 func isolatedPostgresBinaries(scratch string) error {
@@ -21,6 +23,9 @@ func isolatedPostgresBinaries(scratch string) error {
 	} {
 		binary, err := exec.LookPath(name)
 		if err != nil {
+			if testing.Short() && errors.Is(err, exec.ErrNotFound) {
+				return nil
+			}
 			return err
 		}
 		quoted := "'" + strings.ReplaceAll(binary, "'", "'\"'\"'") + "'"
