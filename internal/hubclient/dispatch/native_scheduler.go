@@ -190,13 +190,10 @@ func (s *Scheduler) heartbeatNativeMachine(ctx context.Context, source *NativeCo
 		}
 		return nil
 	}
-	if !runtimeHeartbeat && !retryAfter.IsZero() && now.Before(retryAfter) {
+	if !runtimeHeartbeat && retryErr != nil && !retryAfter.IsZero() && now.Before(retryAfter) {
 		heartbeat.Unlock()
 		locked = false
-		if retryErr != nil {
-			return retryErr
-		}
-		return orchestrator.ErrSchedulingUnavailable
+		return retryErr
 	}
 	defer func() {
 		if retErr != nil && !errors.Is(ctx.Err(), context.Canceled) {

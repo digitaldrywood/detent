@@ -384,3 +384,87 @@ func TestIsolationProbeSlowHostDerivesFromCallerOrLeaseContext(t *testing.T) {
 		})
 	})
 }
+
+func TestHeartbeatBackoffIsolatesUnrelatedProject(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "private", "identity.json")
+		file, err := runnerauth.Initialize(path, "https://hub.test")
+		if err != nil {
+			t.Fatal(err)
+		}
+		file.Identity.OrganizationID = "org_test"
+		file.Identity.ProjectIDs = []tracker.ProjectID{"prj_a", "prj_b"}
+		file.Identity.ExpiresAt = time.Now().Add(24 * time.Hour)
+		if err := runnerauth.Save(path, file); err != nil {
+			t.Fatal(err)
+		}
+
+		heartbeats := map[string]int{}
+		transport := executionRoundTrip(func(r *http.Request) (*http.Response, error) {
+			w := httptest.NewRecorder()
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case strings.HasSuffix(r.URL.Path, "/capabilities"):
+				_ = json.NewEncoder(w).Encode(nativeCapabilities{Version: "test", ProtocolMajors: []int{2}, EventSchemas: []int{1}, Features: []string{"native_issues", "scoped_collaboration", "repository_policy"}})
+			case strings.HasSuffix(r.URL.Path, "/projects/prj_a"):
+				_ = json.NewEncoder(w).Encode(tracker.NativeProject{ID: "prj_a", Profile: "native"})
+			case strings.HasSuffix(r.URL.Path, "/projects/prj_b"):
+				_ = json.NewEncoder(w).Encode(tracker.NativeProject{ID: "prj_b", Profile: "native"})
+			case strings.Contains(r.URL.Path, "/projects/prj_a/") && strings.HasSuffix(r.URL.Path, "/heartbeat"):
+				heartbeats["prj_a"]++
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte(`{"error":"temporary project a failure"}`))
+			case strings.Contains(r.URL.Path, "/projects/prj_b/") && strings.HasSuffix(r.URL.Path, "/heartbeat"):
+				heartbeats["prj_b"]++
+				_ = json.NewEncoder(w).Encode(runnerauth.RoutingSnapshot{RunnerID: file.Identity.RunnerID, Revision: 1, Routing: runnerauth.Routing{DisplayName: "Runner", State: "active", CapacityLimit: 1, IsolationTier: isolation.NativeTrusted}.Normalized()})
+			case strings.HasSuffix(r.URL.Path, "/claims"):
+				_ = json.NewEncoder(w).Encode(tracker.Page[tracker.NativeLease]{})
+			default:
+				t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+			}
+			return w.Result(), nil
+		})
+		client, err := newTestClient(t, Config{Now: time.Now, URL: file.HubURL, IdentityFile: path, HTTPClient: &http.Client{Transport: transport}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		scheduler, err := newTestScheduler(client, SchedulerConfig{
+			OrganizationID:    "org_test",
+			NativeProjects:    map[string]tracker.ProjectID{"project-a": "prj_a", "project-b": "prj_b"},
+			Machine:           Machine{ID: file.Identity.MachineID, Hostname: "host", Capacity: 1, Version: "test"},
+			HeartbeatInterval: 30 * time.Second,
+			LeaseTTL:          time.Minute,
+			Now:               time.Now,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if hbErr := scheduler.Heartbeat(t.Context()); hbErr == nil {
+			t.Fatal("Heartbeat() = nil, want project-a failure")
+		}
+		scheduler.SetHeartbeatBackoff(90 * time.Second)
+		initialA := heartbeats["prj_a"]
+		initialB := heartbeats["prj_b"]
+		if initialA == 0 || initialB == 0 {
+			t.Fatalf("initial heartbeats = %+v, want at least 1 for each project", heartbeats)
+		}
+
+		time.Sleep(35 * time.Second)
+
+		sourceA := scheduler.nativeProject("project-a")
+		sourceB := scheduler.nativeProject("project-b")
+		if err := scheduler.ensureNativeMachine(t.Context(), sourceA); err == nil {
+			t.Fatal("ensureNativeMachine(project-a) during backoff = nil, want recorded failure")
+		}
+		if heartbeats["prj_a"] != initialA {
+			t.Fatalf("project-a heartbeats during backoff = %d, want %d", heartbeats["prj_a"], initialA)
+		}
+		if err := scheduler.ensureNativeMachine(t.Context(), sourceB); err != nil {
+			t.Fatalf("ensureNativeMachine(project-b) during project-a backoff error = %v, want nil", err)
+		}
+		if heartbeats["prj_b"] != initialB+1 {
+			t.Fatalf("project-b heartbeats after refresh = %d, want %d", heartbeats["prj_b"], initialB+1)
+		}
+	})
+}
