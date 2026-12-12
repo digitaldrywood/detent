@@ -300,9 +300,12 @@ func Allowed(facts hubrecords.ClaimSourceFacts, machine, runner string) (bool, s
 		return true, "Verified Change source is stored on the Hub; any eligible runner restores it"
 	}
 	if facts.CheckpointUnreadable {
-		return false, fmt.Sprintf("Checkpoint %s on source runner %s is unreadable; restore and verify source before recovery", facts.AttemptID, facts.CheckpointMachine)
+		return true, "No usable local checkpoint; any eligible runner resumes from durable source"
 	}
-	if checkpoint != nil && (checkpoint.Availability == "missing" || checkpoint.Availability == "inaccessible" || checkpoint.Availability == "unclassified" || checkpoint.Storage == "customer_store") {
+	if checkpoint != nil && (checkpoint.Availability == "missing" || checkpoint.Availability == "inaccessible") {
+		return true, "No usable local checkpoint; any eligible runner resumes from durable source"
+	}
+	if checkpoint != nil && (checkpoint.Availability == "unclassified" || checkpoint.Storage == "customer_store") {
 		return false, fmt.Sprintf("Checkpoint %s on source runner %s is %s; restore and verify source before recovery", facts.AttemptID, facts.CheckpointMachine, checkpoint.Availability)
 	}
 	if facts.VersionID != "" {

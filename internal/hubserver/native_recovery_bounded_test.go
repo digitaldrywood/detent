@@ -19,12 +19,16 @@ func TestNativeRecoveryBoundedNonSourceCheckpoints(t *testing.T) {
 	cases := []struct {
 		name           string
 		prependSource  bool
+		corruptSource  bool
+		skipCleanAfter bool
 		nullCleanFlags bool
 		wantSourceID   string
 	}{
 		{name: "only non-source checkpoints", prependSource: false, wantSourceID: ""},
 		{name: "older source checkpoint behind 205 non-source checkpoints", prependSource: true, wantSourceID: "attempt_source_0000"},
 		{name: "older source checkpoint behind 205 legacy null non-source checkpoints", prependSource: true, nullCleanFlags: true, wantSourceID: "attempt_source_0000"},
+		{name: "missing source checkpoint blob is skipped and recovery succeeds", prependSource: true, corruptSource: true, wantSourceID: ""},
+		{name: "missing latest source checkpoint degrades during hydration", prependSource: true, corruptSource: true, skipCleanAfter: true, wantSourceID: ""},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -50,7 +54,7 @@ func TestNativeRecoveryBoundedNonSourceCheckpoints(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			recordCheckpoint := func(attemptID, leaseID, eventID string, ts time.Time, checkpoint *tracker.NativeCheckpoint) {
+			recordCheckpoint := func(attemptID, leaseID, eventID string, ts time.Time, checkpoint *tracker.NativeCheckpoint) (string, string) {
 				t.Helper()
 				cpRaw, err := json.Marshal(checkpoint)
 				if err != nil {
@@ -132,6 +136,7 @@ func TestNativeRecoveryBoundedNonSourceCheckpoints(t *testing.T) {
 				if _, err := admin.ExecContext(t.Context(), `UPDATE leases SET released_at=$1 WHERE organization_id=$2 AND lease_id=$3`, ts, f.project.OrganizationID, leaseID); err != nil {
 					t.Fatal(err)
 				}
+				return ev.PayloadObjectKey, cpRef.Key
 			}
 
 			if tc.prependSource {
@@ -139,30 +144,38 @@ func TestNativeRecoveryBoundedNonSourceCheckpoints(t *testing.T) {
 				if !sourceCP.PreservesSource() {
 					t.Fatal("source test checkpoint unexpectedly does not preserve source")
 				}
-				recordCheckpoint("attempt_source_0000", "lease_source_0000", "evt_source_0000", now.Add(time.Second), sourceCP)
+				evKey, cpKey := recordCheckpoint("attempt_source_0000", "lease_source_0000", "evt_source_0000", now.Add(time.Second), sourceCP)
+				if tc.corruptSource {
+					details.mu.Lock()
+					delete(details.data, evKey)
+					delete(details.data, cpKey)
+					details.mu.Unlock()
+				}
 			}
 
-			cleanCP := nativeTestCheckpoint()
-			cleanCP.WorktreeState = "clean"
-			cleanCP.Resume = "fresh_checkout"
-			cleanCP.ExternalEffect = ""
-			cleanCP.EffectState = ""
-			if cleanCP.PreservesSource() {
-				t.Fatal("clean test checkpoint unexpectedly preserves source")
-			}
-			total := claimPreparationLimit + 5
-			for i := 1; i <= total; i++ {
-				recordCheckpoint(
-					fmt.Sprintf("attempt_bounded_%04d", i),
-					fmt.Sprintf("lease_bounded_%04d", i),
-					fmt.Sprintf("evt_bounded_%04d", i),
-					now.Add(time.Duration(i+1)*time.Second),
-					cleanCP,
-				)
-			}
-			if tc.nullCleanFlags {
-				if _, err := admin.ExecContext(t.Context(), `UPDATE native_attempts SET checkpoint_preserves_source=NULL WHERE organization_id=$1 AND issue_id=$2 AND id LIKE 'attempt_bounded_%'`, f.project.OrganizationID, issueRowID); err != nil {
-					t.Fatal(err)
+			if !tc.skipCleanAfter {
+				cleanCP := nativeTestCheckpoint()
+				cleanCP.WorktreeState = "clean"
+				cleanCP.Resume = "fresh_checkout"
+				cleanCP.ExternalEffect = ""
+				cleanCP.EffectState = ""
+				if cleanCP.PreservesSource() {
+					t.Fatal("clean test checkpoint unexpectedly preserves source")
+				}
+				total := claimPreparationLimit + 5
+				for i := 1; i <= total; i++ {
+					recordCheckpoint(
+						fmt.Sprintf("attempt_bounded_%04d", i),
+						fmt.Sprintf("lease_bounded_%04d", i),
+						fmt.Sprintf("evt_bounded_%04d", i),
+						now.Add(time.Duration(i+1)*time.Second),
+						cleanCP,
+					)
+				}
+				if tc.nullCleanFlags {
+					if _, err := admin.ExecContext(t.Context(), `UPDATE native_attempts SET checkpoint_preserves_source=NULL WHERE organization_id=$1 AND issue_id=$2 AND id LIKE 'attempt_bounded_%'`, f.project.OrganizationID, issueRowID); err != nil {
+						t.Fatal(err)
+					}
 				}
 			}
 
@@ -172,6 +185,13 @@ func TestNativeRecoveryBoundedNonSourceCheckpoints(t *testing.T) {
 			decodeHubResponse(t, resp, &recovery)
 			if recovery.SourceAttemptID != tc.wantSourceID {
 				t.Fatalf("SourceAttemptID = %q, want %q", recovery.SourceAttemptID, tc.wantSourceID)
+			}
+			if tc.skipCleanAfter {
+				for _, att := range recovery.Attempts {
+					if att.AttemptID == "attempt_source_0000" && att.Checkpoint != nil {
+						t.Fatalf("attempt_source_0000 Checkpoint = %+v, want nil", att.Checkpoint)
+					}
+				}
 			}
 		})
 	}

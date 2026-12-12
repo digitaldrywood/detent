@@ -510,6 +510,9 @@ func (s *Service) readNativeRecoveryFactsTenant(ctx context.Context, scope hubsc
 		for _, candidate := range candidates {
 			value, err := eventstore.NewContent(s.RunDetailStore()).Event(ctx, candidate.event)
 			if err != nil {
+				if hubrecords.IsPermanentArtifactCorruption(err) {
+					continue
+				}
 				return fmt.Errorf("read recovery checkpoint event: %w", err)
 			}
 			if value.Data.Run == nil {
@@ -638,7 +641,16 @@ func (s *Service) readNativeRecoveryFactsTenant(ctx context.Context, scope hubsc
 		if _, ok := selected[snapshot.Attempt.ID]; !ok {
 			continue
 		}
+		if _, ok := checkpointsByAttempt[snapshot.Attempt.ID]; ok {
+			snapshot.Attempt.CheckpointObjectKey = nil
+			snapshot.CheckpointPayload = nil
+		}
 		attempt, err := s.hydrateNativeAttemptTenant(ctx, snapshot, s.config.Clock())
+		if err != nil && snapshot.Attempt.CheckpointObjectKey != nil && hubrecords.IsPermanentArtifactCorruption(err) {
+			snapshot.Attempt.CheckpointObjectKey = nil
+			snapshot.CheckpointPayload = nil
+			attempt, err = s.hydrateNativeAttemptTenant(ctx, snapshot, s.config.Clock())
+		}
 		if err != nil {
 			return result, fmt.Errorf("hydrate selected recovery attempt: %w", err)
 		}
