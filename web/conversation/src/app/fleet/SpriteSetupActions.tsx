@@ -88,17 +88,38 @@ export function filterReconciledSpriteProblems(
   });
 }
 
-function hasClearedScopedCheckout(
-  runner: FleetRunner,
+function isClearedScopedGitHubCheckout(
+  projectId: string,
+  checkout: NonNullable<FleetRunner["project_checkouts"]>[string],
   spriteMember?: SpritePoolMember,
 ): boolean {
   if (!hasReconciledMemberReadiness(spriteMember)) return false;
-  return Object.entries(runner.project_checkouts ?? {}).some(
-    ([projectId, checkout]) =>
-      (checkout.status === "missing" || checkout.status === "setup_failed") &&
-      Boolean(checkout.fix_command?.includes("gh auth")) &&
-      matchesSpriteMemberScope(projectId, spriteMember),
+  if ((spriteMember?.waiting_for ?? []).some((step) => step.check === "github")) return false;
+  return (
+    (checkout.status === "missing" || checkout.status === "setup_failed") &&
+    Boolean(checkout.fix_command?.includes("gh auth")) &&
+    matchesSpriteMemberScope(projectId, spriteMember)
   );
+}
+
+export function reconcileSpriteProjectCheckouts(
+  projectCheckouts: FleetRunner["project_checkouts"],
+  spriteMember?: SpritePoolMember,
+): { readonly projectCheckouts: FleetRunner["project_checkouts"]; readonly changed: boolean } {
+  if (!projectCheckouts || !hasReconciledMemberReadiness(spriteMember)) {
+    return { projectCheckouts, changed: false };
+  }
+  let changed = false;
+  const next: Record<string, NonNullable<FleetRunner["project_checkouts"]>[string]> = {};
+  for (const [projectId, checkout] of Object.entries(projectCheckouts)) {
+    if (isClearedScopedGitHubCheckout(projectId, checkout, spriteMember)) {
+      next[projectId] = { status: "ready" };
+      changed = true;
+    } else {
+      next[projectId] = checkout;
+    }
+  }
+  return { projectCheckouts: changed ? next : projectCheckouts, changed };
 }
 
 export function reconcileSpriteRunner(
@@ -108,7 +129,9 @@ export function reconcileSpriteRunner(
   if (!hasReconciledMemberReadiness(spriteMember)) return runner;
   const reconciledProblems = filterReconciledSpriteProblems(runner.problems, spriteMember);
   const droppedProblems = (runner.problems?.length ?? 0) > reconciledProblems.length;
-  const droppedSetupState = droppedProblems || hasClearedScopedCheckout(runner, spriteMember);
+  const { projectCheckouts: reconciledProjectCheckouts, changed: clearedCheckouts } =
+    reconcileSpriteProjectCheckouts(runner.project_checkouts, spriteMember);
+  const droppedSetupState = droppedProblems || clearedCheckouts;
   const hasWaitingSteps = (spriteMember?.waiting_for?.length ?? 0) > 0;
   const remainingSetupPlan = spriteSetupPlanFromRunner(runner, spriteMember);
   const shouldClearNeedsAttentionHealth =
@@ -123,11 +146,12 @@ export function reconcileSpriteRunner(
     !runner.sprite?.wake_failed &&
     runner.sprite?.can_wake !== false;
 
-  if (!droppedProblems && !shouldClearNeedsAttentionHealth) return runner;
+  if (!droppedProblems && !clearedCheckouts && !shouldClearNeedsAttentionHealth) return runner;
 
   return {
     ...runner,
     problems: reconciledProblems,
+    ...(clearedCheckouts ? { project_checkouts: reconciledProjectCheckouts } : {}),
     ...(shouldClearNeedsAttentionHealth
       ? {
           health: runner.connection_health === "online" ? "online" : "healthy",

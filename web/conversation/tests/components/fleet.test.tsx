@@ -1805,6 +1805,9 @@ describe("Sprite setup and attention commands", () => {
     expect(screen.queryByText("codex login --device-auth")).toBeNull();
     expect(screen.queryByText("gh auth login --hostname github.com --git-protocol https")).toBeNull();
     expect(screen.queryByText("gh auth setup-git")).toBeNull();
+    expect(screen.queryByText("gh auth login")).toBeNull();
+    expect(screen.queryByText("Checkout unavailable")).toBeNull();
+    expect(within(screen.getByRole("region", { name: "Allowed projects" })).getByText("Checkout ready")).toBeTruthy();
     expect(screen.queryByTestId("sprite-commit-signing-guidance")).toBeNull();
 
     // Signing-only member clears earlier failed checkout and Codex login on RunnerDetailPage.
@@ -1824,6 +1827,9 @@ describe("Sprite setup and attention commands", () => {
     expect(signingDetailActions.queryByText("claude auth login")).toBeNull();
     expect(signingDetailActions.queryByText("gh auth login --hostname github.com --git-protocol https")).toBeNull();
     expect(signingDetailActions.queryByText("gh auth setup-git")).toBeNull();
+    expect(screen.queryByText("gh auth login")).toBeNull();
+    expect(screen.queryByText("Checkout unavailable")).toBeNull();
+    expect(within(screen.getByRole("region", { name: "Allowed projects" })).getByText("Checkout ready")).toBeTruthy();
 
     // Ready member clears all setup actions and retained signing/provider problems on RunnerDetailPage.
     detailView.rerender(
@@ -1841,7 +1847,58 @@ describe("Sprite setup and attention commands", () => {
     expect(screen.queryByText("codex login --device-auth")).toBeNull();
     expect(screen.queryByText("gh auth login --hostname github.com --git-protocol https")).toBeNull();
     expect(screen.queryByText("gh auth setup-git")).toBeNull();
+    expect(screen.queryByText("gh auth login")).toBeNull();
+    expect(screen.queryByText("Checkout unavailable")).toBeNull();
+    expect(within(screen.getByRole("region", { name: "Allowed projects" })).getByText("Checkout ready")).toBeTruthy();
     expect(screen.queryByText("Commit signing unavailable")).toBeNull();
     expect(screen.queryByText("Provider sign-in needed")).toBeNull();
+
+    // Unresolved GitHub member keeps Checkout unavailable and gh auth login in the affected project row.
+    const githubPendingMember: SpritePoolMember = {
+      ...claudeOnlyPendingMember,
+      status: "awaiting_login",
+      waiting_for: [{ check: "github", command: "gh auth login --hostname github.com --git-protocol https" }],
+    };
+    detailView.rerender(
+      <RunnerDetailPage
+        runner={mixedReadinessRunner}
+        spriteMember={githubPendingMember}
+        projects={PROJECTS}
+        editable={false}
+        onClose={vi.fn()}
+      />,
+    );
+    const githubPendingProjects = within(screen.getByRole("region", { name: "Allowed projects" }));
+    expect(githubPendingProjects.getByText("Checkout unavailable")).toBeTruthy();
+    expect(githubPendingProjects.getByText("gh auth login")).toBeTruthy();
+
+    // Multi-project runner: scoped member readiness clears only its own project row while another project's checkout failure stays visible.
+    const multiProjectRunner = {
+      ...mixedReadinessRunner,
+      routing: { ...ROUTING, project_ids: ["prj_known", "prj_second"] },
+      project_checkouts: {
+        prj_known: { status: "missing" as const, message: "Cannot clone https://github.com/example-org/example-project.git", fix_command: "gh auth login" },
+        prj_second: { status: "missing" as const, message: "Cannot clone https://github.com/example-org/second-project.git", fix_command: "gh auth login" },
+      },
+    };
+    detailView.rerender(
+      <RunnerDetailPage
+        runner={multiProjectRunner}
+        spriteMember={readyMember}
+        projects={PROJECTS}
+        editable={false}
+        onClose={vi.fn()}
+      />,
+    );
+    const allowedProjects = screen.getByRole("region", { name: "Allowed projects" });
+    const knownRow = within(allowedProjects).getByText("Known project").closest("div");
+    const secondRow = within(allowedProjects).getByText("Second project").closest("div");
+    expect(knownRow).not.toBeNull();
+    expect(secondRow).not.toBeNull();
+    expect(within(knownRow!).getByText("Checkout ready")).toBeTruthy();
+    expect(within(knownRow!).queryByText("Checkout unavailable")).toBeNull();
+    expect(within(knownRow!).queryByText("gh auth login")).toBeNull();
+    expect(within(secondRow!).getByText("Checkout unavailable")).toBeTruthy();
+    expect(within(secondRow!).getByText("gh auth login")).toBeTruthy();
   });
 });
