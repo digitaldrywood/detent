@@ -28,6 +28,16 @@ import (
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
+type countingDetailStore struct {
+	attachment.DetailStore
+	uploads int
+}
+
+func (s *countingDetailStore) StoreDetail(ctx context.Context, organization string, data []byte) (attachment.ArchiveReference, error) {
+	s.uploads++
+	return s.DetailStore.StoreDetail(ctx, organization, data)
+}
+
 func TestAttachmentReceiptSharedContentBilling(t *testing.T) {
 	t.Parallel()
 	repository := hubtest.Repository(t)
@@ -46,6 +56,8 @@ func TestAttachmentReceiptSharedContentBilling(t *testing.T) {
 		{name: "detail store shared", billable: []bool{false, true, false}, allowance: 10000, detailStore: true},
 		{name: "API refusal", billable: []bool{true}, allowance: 10000, wantLimit: "api_mutations"},
 		{name: "quota refusal", billable: []bool{true}, wantLimit: "collaboration_bytes"},
+		{name: "detail store API refusal", billable: []bool{true}, allowance: 10000, detailStore: true, wantLimit: "api_mutations"},
+		{name: "detail store quota refusal", billable: []bool{true}, detailStore: true, wantLimit: "collaboration_bytes"},
 		{name: "completion while exhausted", billable: []bool{true, false, true}, completion: true},
 		{name: "customer owned", billable: []bool{false, true, false}, customerOwned: true},
 	} {
@@ -69,9 +81,11 @@ func TestAttachmentReceiptSharedContentBilling(t *testing.T) {
 					}
 					service := changefiles.NewContent(changefiles.ContentDeps{Repository: repository, Clock: time.Now, Plans: billing.Plans, EntitlementRecord: billing.EntitlementRecord})
 					var stored []byte
+					var detailCounter *countingDetailStore
 					owner := &hubcontent.ChangeContent{Register: service.RegisterChangeContent, Completion: test.completion}
 					if test.detailStore {
-						owner.Store = hubtest.NewDetails()
+						detailCounter = &countingDetailStore{DetailStore: hubtest.NewDetails()}
+						owner.Store = detailCounter
 					} else {
 						owner.Call = func(_ context.Context, request entryauthority.ContentRequest) ([]byte, error) {
 							if request.Write {
@@ -140,6 +154,9 @@ func TestAttachmentReceiptSharedContentBilling(t *testing.T) {
 					if test.wantLimit != "" {
 						if len(stored) != 0 {
 							t.Fatal("quota refusal retained object bytes")
+						}
+						if detailCounter != nil && detailCounter.uploads != 0 {
+							t.Fatalf("detail store consumption refusal uploaded %d objects; want 0", detailCounter.uploads)
 						}
 						return
 					}

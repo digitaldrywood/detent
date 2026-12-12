@@ -38,6 +38,7 @@ func CommandCatalog() []Definition {
 type FileIssueArguments struct {
 	ChallengeToken string                 `json:"challenge_token,omitempty"`
 	NotDuplicateOf []int                  `json:"not_duplicate_of,omitempty"`
+	RelatedTo      []int                  `json:"related_to,omitempty"`
 	ProjectID      string                 `json:"project_id"`
 	GitHubIssueURL string                 `json:"github_issue_url,omitempty"`
 	Type           string                 `json:"type,omitempty"`
@@ -46,11 +47,12 @@ type FileIssueArguments struct {
 	Description    string                 `json:"description,omitempty"`
 	State          string                 `json:"state,omitempty"`
 	Labels         []string               `json:"labels,omitempty"`
+	Assignees      []string               `json:"assignees,omitempty"`
 	Priority       *int                   `json:"priority,omitempty"`
 }
 
 func fileIssueDefinition() Definition {
-	return Definition{Name: FileIssue, Description: "Create an issue through the dashboard command. Native filing may return possible_duplicates and a challenge_token without creating an issue. Review the returned candidates, using supported reads such as work_item and work_comments when needed, and explicitly decide whether they concern the same problem. If filing is already authorized and the evidence clearly establishes a distinct problem, repeat file_issue without another human question with the same request_id and content, the challenge_token, and not_duplicate_of containing the challenged issue numbers to link as related. For the same problem, use the existing issue and call add_comment with occurrence details and any screenshot attachment references within the caller's authorization; do not create a duplicate. Ask the human only when overlap is genuinely ambiguous, a product decision is needed, or the proposed action exceeds authorization. Do not automatically dismiss candidates. Challenge tokens expire after one hour; after expiry, begin a new filing with a new request_id. A completed request replay returns its original result. Native descriptions may be empty for non-Reporters. Type is bug or change_request and is required for Reporters, who file into Triage. Reporter descriptions require nonempty sections. Bug template: ## Steps to reproduce, ## Expected, ## Actual, ## Where (screen or URL), ## Environment (browser/OS and app build; use available context). Change request template: ## Current behavior, ## Desired behavior, ## Why. Call work_config for effective reporter_templates; a project WORKFLOW Reporter Contract may override headings. Engineering issue sections are required when promoted from Triage into executable work. Native projects may link a permitted github_issue_url without title or description. Priority ranks 1–4 map to native priorities 0–3. Embed upload_attachment reference in description to attach a file. When filing a bug from a browser, fill report_context with the page url, app_build, browser, os, viewport and captured_at the tester can see; browser and app_build satisfy the bug Environment section. When the tester has a network HAR export (.har), upload it with detent attach or the REST attachment upload API, since upload_attachment accepts only about 44 KB; use upload_attachment only for small console log exports (.log). Embed each attachment reference in the description.", InputSchema: json.RawMessage(`{"type":"object","required":["project_id","request_id"],"anyOf":[{"required":["title"],"properties":{"title":{"minLength":1}}},{"required":["github_issue_url"]}],"properties":{"project_id":{"type":"string","minLength":1,"maxLength":256},"request_id":{"type":"string","minLength":1,"maxLength":128},"github_issue_url":{"type":"string","minLength":1,"maxLength":2048},"type":{"type":"string","enum":["bug","change_request"]},"report_context":{"type":"object","properties":{"url":{"type":"string","maxLength":2048},"app_build":{"type":"string","maxLength":256},"browser":{"type":"string","maxLength":256},"os":{"type":"string","maxLength":256},"viewport":{"type":"string","maxLength":256},"captured_at":{"type":"string","maxLength":256}},"additionalProperties":false},"title":{"type":"string","maxLength":500},"description":{"type":"string","maxLength":32768},"state":{"type":"string","maxLength":256},"labels":{"type":"array","maxItems":64,"items":{"type":"string","minLength":1,"maxLength":200}},"priority":{"type":"integer","minimum":1,"maximum":4},"challenge_token":{"type":"string","minLength":1,"maxLength":128},"not_duplicate_of":{"type":"array","minItems":1,"maxItems":5,"uniqueItems":true,"items":{"type":"integer","minimum":1}}},"additionalProperties":false}`), Annotations: Annotations{Idempotent: true, OpenWorld: true}, Meta: toolset(FileIssue)}
+	return Definition{Name: FileIssue, Description: "Create an issue through the dashboard command. Native filing may return possible_duplicates and a challenge_token without creating an issue. Review the returned candidates, using supported reads such as work_item and work_comments when needed, and explicitly decide whether they concern the same problem. If filing is already authorized and the evidence clearly establishes a distinct problem, repeat file_issue without another human question with the same request_id and content and the challenge_token, optionally passing not_duplicate_of for dismissed candidate numbers (dismissing candidates creates no link) and related_to only for specific challenged candidates to link as related. For the same problem, use the existing issue and call add_comment with occurrence details and any screenshot attachment references within the caller's authorization; do not create a duplicate. Ask the human only when overlap is genuinely ambiguous, a product decision is needed, or the proposed action exceeds authorization. Do not automatically dismiss candidates. Challenge tokens expire after one hour; after expiry, begin a new filing with a new request_id. A completed request replay returns its original result. Native descriptions may be empty for non-Reporters. Type is bug or change_request and is required for Reporters, who file into Triage. Reporter descriptions require nonempty sections. Bug template: ## Steps to reproduce, ## Expected, ## Actual, ## Where (screen or URL), ## Environment (browser/OS and app build; use available context). Change request template: ## Current behavior, ## Desired behavior, ## Why. Call work_config for effective reporter_templates; a project WORKFLOW Reporter Contract may override headings. Engineering issue sections are required when promoted from Triage into executable work. Native projects may link a permitted github_issue_url without title or description. Priority ranks 1–4 map to native priorities 0–3. Embed upload_attachment reference in description to attach a file. When filing a bug from a browser, fill report_context with the page url, app_build, browser, os, viewport and captured_at the tester can see; browser and app_build satisfy the bug Environment section. When the tester has a network HAR export (.har), upload it with detent attach or the REST attachment upload API, since upload_attachment accepts only about 44 KB; use upload_attachment only for small console log exports (.log). Embed each attachment reference in the description.", InputSchema: json.RawMessage(`{"type":"object","required":["project_id","request_id"],"anyOf":[{"required":["title"],"properties":{"title":{"minLength":1}}},{"required":["github_issue_url"]}],"properties":{"project_id":{"type":"string","minLength":1,"maxLength":256},"request_id":{"type":"string","minLength":1,"maxLength":128},"github_issue_url":{"type":"string","minLength":1,"maxLength":2048},"type":{"type":"string","enum":["bug","change_request"]},"report_context":{"type":"object","properties":{"url":{"type":"string","maxLength":2048},"app_build":{"type":"string","maxLength":256},"browser":{"type":"string","maxLength":256},"os":{"type":"string","maxLength":256},"viewport":{"type":"string","maxLength":256},"captured_at":{"type":"string","maxLength":256}},"additionalProperties":false},"title":{"type":"string","maxLength":500},"description":{"type":"string","maxLength":32768},"state":{"type":"string","maxLength":256},"labels":{"type":"array","maxItems":64,"items":{"type":"string","minLength":1,"maxLength":200}},"assignees":{"type":"array","maxItems":100,"items":{"type":"string","minLength":1,"maxLength":200}},"priority":{"type":"integer","minimum":1,"maximum":4},"challenge_token":{"type":"string","minLength":1,"maxLength":128},"not_duplicate_of":{"type":"array","maxItems":5,"uniqueItems":true,"items":{"type":"integer","minimum":1}},"related_to":{"type":"array","maxItems":5,"uniqueItems":true,"items":{"type":"integer","minimum":1}}},"additionalProperties":false}`), Annotations: Annotations{Idempotent: true, OpenWorld: true}, Meta: toolset(FileIssue)}
 }
 
 func DecodeFileIssue(raw json.RawMessage) (FileIssueArguments, error) {
@@ -72,7 +74,7 @@ func DecodeFileIssue(raw json.RawMessage) (FileIssueArguments, error) {
 			return request, ErrInvalidArguments
 		}
 	}
-	if strings.TrimSpace(request.ProjectID) == "" || len(request.ProjectID) > 256 || len(request.GitHubIssueURL) > 2048 || len(request.Title) > 500 || len(request.Description) > 32768 || len(request.State) > 256 || len(request.Labels) > 64 {
+	if strings.TrimSpace(request.ProjectID) == "" || len(request.ProjectID) > 256 || len(request.GitHubIssueURL) > 2048 || len(request.Title) > 500 || len(request.Description) > 32768 || len(request.State) > 256 || len(request.Labels) > 64 || len(request.Assignees) > 100 {
 		return request, ErrInvalidArguments
 	}
 	if strings.TrimSpace(request.GitHubIssueURL) == "" && strings.TrimSpace(request.Title) == "" {
@@ -89,7 +91,10 @@ func DecodeFileIssue(raw json.RawMessage) (FileIssueArguments, error) {
 			return request, ErrInvalidArguments
 		}
 	}
-	if len(request.ChallengeToken) > 128 || len(request.NotDuplicateOf) > 5 || (request.ChallengeToken == "") != (len(request.NotDuplicateOf) == 0) {
+	if len(request.ChallengeToken) > 128 || len(request.NotDuplicateOf) > 5 || len(request.RelatedTo) > 5 {
+		return request, ErrInvalidArguments
+	}
+	if request.ChallengeToken == "" && (len(request.NotDuplicateOf) > 0 || len(request.RelatedTo) > 0) {
 		return request, ErrInvalidArguments
 	}
 	for _, number := range request.NotDuplicateOf {
@@ -97,8 +102,18 @@ func DecodeFileIssue(raw json.RawMessage) (FileIssueArguments, error) {
 			return request, ErrInvalidArguments
 		}
 	}
+	for _, number := range request.RelatedTo {
+		if number <= 0 {
+			return request, ErrInvalidArguments
+		}
+	}
 	for _, label := range request.Labels {
 		if strings.TrimSpace(label) == "" || len(label) > 200 {
+			return request, ErrInvalidArguments
+		}
+	}
+	for _, assignee := range request.Assignees {
+		if strings.TrimSpace(assignee) == "" || len(assignee) > 200 {
 			return request, ErrInvalidArguments
 		}
 	}

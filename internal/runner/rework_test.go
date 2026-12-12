@@ -25,6 +25,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/isolation"
 	"github.com/digitaldrywood/detent/internal/policy"
 	"github.com/digitaldrywood/detent/internal/procgroup"
+	"github.com/digitaldrywood/detent/internal/progresscheck"
 	"github.com/digitaldrywood/detent/internal/runner/internal/gitfixture"
 	"github.com/digitaldrywood/detent/internal/runner/runnertest"
 	"github.com/digitaldrywood/detent/internal/store"
@@ -273,6 +274,15 @@ type reworkReviewExecution struct {
 	failure         *tracker.NativeTerminalFailure
 	activitySession int64
 	repairTree      string
+	latestVerdict   *progresscheck.RoundVerdict
+}
+
+func (e *reworkReviewExecution) LatestRoundVerdict(context.Context) (*progresscheck.RoundVerdict, error) {
+	return e.latestVerdict, nil
+}
+
+func (e *reworkReviewExecution) RecordRoundVerdict(context.Context, progresscheck.RoundInput) error {
+	return nil
 }
 
 func (e *reworkReviewExecution) NativeChange() *NativeChange {
@@ -341,7 +351,13 @@ func (e *reworkReviewExecution) ReviewVersion(ctx context.Context) (NativeValida
 	if !ok {
 		return NativeValidation{}, errors.New("source diff unavailable")
 	}
-	return NativeValidation{Version: &e.Source.Version, Diff: &connector.ValidationDiff{Repository: e.Source.Version.Repository, BaseSHA: diff.BaseSHA, HeadSHA: diff.HeadSHA, Digest: "fixture-diff"}}, nil
+	version := e.Source.Version
+	if diff.HeadSHA != "" && diff.HeadSHA != version.HeadSHA {
+		version.ID = "version_amended"
+		version.HeadSHA = diff.HeadSHA
+		version.BaseSHA = diff.BaseSHA
+	}
+	return NativeValidation{Version: &version, Diff: &connector.ValidationDiff{Repository: version.Repository, BaseSHA: diff.BaseSHA, HeadSHA: diff.HeadSHA, Digest: "fixture-diff"}}, nil
 }
 func (e *reworkReviewExecution) RecordReview(_ context.Context, result gate.ValidatorResult) error {
 	if e.recordError != nil {
@@ -539,9 +555,9 @@ func TestNativeReworkFinalizesBeforeImmutableEvidence(t *testing.T) {
 		{name: "human requested current changes retain writable code lane", reviewResume: "pass", staged: true, normal: true, reviewEvidence: "complete_pair", humanChanges: true, writableResume: true},
 		{name: "completed current reviews retain comment driven Rework", reviewResume: "pass", staged: true, reviewEvidence: "complete_pair", writableResume: true},
 		{name: "completed current reviews retain comment driven code lane", reviewResume: "pass", staged: true, normal: true, reviewEvidence: "complete_pair", writableResume: true},
-		{name: "completed current reviews refresh newer technical change feedback without coding", reviewResume: "pass", staged: true, reviewEvidence: "complete_pair", feedback: "change"},
-		{name: "completed current reviews independently reject newer issue feedback without coding", reviewResume: "rework", staged: true, reviewEvidence: "complete_pair", feedback: "issue"},
-		{name: "optional completed source refreshes newer technical feedback without coding", reviewResume: "pass", staged: true, reviewEvidence: "source_pass", optionalAcceptance: true, feedback: "change"},
+		{name: "completed current reviews schedule implementation on newer technical change feedback", reviewResume: "pass", staged: true, reviewEvidence: "complete_pair", feedback: "change", writableResume: true},
+		{name: "completed current reviews schedule implementation on newer issue feedback", reviewResume: "rework", staged: true, reviewEvidence: "complete_pair", feedback: "issue", writableResume: true},
+		{name: "optional completed source schedules implementation on newer technical feedback", reviewResume: "pass", staged: true, reviewEvidence: "source_pass", optionalAcceptance: true, feedback: "change", writableResume: true},
 		{name: "completed current review pair ignores older failed finalization", reviewResume: "pass", staged: true, reviewEvidence: "complete_pair", summaryFailure: true, laterFinalizationSuccess: true, writableResume: true},
 		{name: "optional acceptance completed source review retains writable Rework", reviewResume: "pass", staged: true, reviewEvidence: "source_pass", optionalAcceptance: true, writableResume: true},
 		{name: "optional acceptance summary refresh failure only resumes evidence", reviewResume: "pass", staged: true, reviewEvidence: "source_pass", optionalAcceptance: true, summaryFailure: true},
@@ -802,7 +818,6 @@ func TestNativeReworkFinalizesBeforeImmutableEvidence(t *testing.T) {
 					failed := &gate.ValidatorResult{Verdict: "rework", BaseSHA: base, HeadSHA: original, Findings: []gate.Finding{{Severity: "p1", Body: diagnostic, CheckCommand: command.Command, CheckDiagnostic: diagnostic}}, Commands: []gate.CommandResult{command}}
 					gate.NormalizeAttribution(failed)
 					owner.recovery.ChangeDetail.Reviews = append(owner.recovery.ChangeDetail.Reviews, tracker.ChangeReview{VersionID: version.ID, Decision: "changes_requested", Validator: failed, RepairDependencies: []tracker.NativeWorkItemID{"wi_repair"}})
-					owner.recovery.ChangeDetail.Summary.NativeReview = "changes_requested"
 					owner.recovery.Issue.DependencyReady = true
 					owner.recovery.Issue.Blockers = []tracker.NativeDependency{{ID: "wi_repair", State: "Done", Terminal: true}}
 					owner.repairTree = strings.TrimSpace(runRunnerGit(t, info.Path, "merge-tree", "--write-tree", original, target))
@@ -889,7 +904,19 @@ func TestNativeReworkFinalizesBeforeImmutableEvidence(t *testing.T) {
 				}
 				request.Execution = owner
 				request.Issue.Description = "## Acceptance criteria\n- Preserve current source"
-				if test.landingRepair != nil {
+				contract, contractErr := cfg.PolicyIssueContract()
+				if contractErr != nil {
+					t.Fatal(contractErr)
+				}
+				criteriaRev, revErr := progresscheck.CriteriaRevision(contract.AcceptanceCriteria(request.Issue.Description))
+				if revErr != nil {
+					t.Fatal(revErr)
+				}
+				owner.latestVerdict = &progresscheck.RoundVerdict{
+					RoundInput: progresscheck.RoundInput{CriteriaRevision: criteriaRev, HeadSHA: original},
+					AttemptID:  "attempt_source",
+				}
+				if test.landingRepair != nil || test.feedback != "" {
 					agent.afterStage = func() {
 						owner.repairTree = strings.TrimSpace(runRunnerGit(t, agent.request.Workspace, "write-tree"))
 					}
@@ -899,16 +926,21 @@ func TestNativeReworkFinalizesBeforeImmutableEvidence(t *testing.T) {
 					if agent.calls == 0 {
 						t.Fatalf("partial or genuine rework skipped coding: %v", err)
 					}
-					if test.landingRepair != nil {
+					if test.landingRepair != nil || test.feedback != "" {
 						if err != nil || result.NativeChange == nil || result.NativeChange.ReusedDispositionAttemptID != "" || owner.head == "" || owner.head == original || owner.validation == nil || owner.validation.HeadSHA != owner.head || owner.diffHead != owner.head {
-							t.Fatalf("landing repair lost finalized source: head=%s original=%s validation=%+v result=%+v error=%v", owner.head, original, owner.validation, result, err)
+							t.Fatalf("amended work lost finalized source: head=%s original=%s validation=%+v result=%+v error=%v", owner.head, original, owner.validation, result, err)
 						}
-						repaired := false
-						for _, file := range owner.files {
-							repaired = repaired || file.Path == "repair.md"
+						if test.feedback != "" && (len(owner.reviews) == 0 || owner.reviews[0].HeadSHA != owner.head) {
+							t.Fatalf("amended feedback work did not record immutable review on new head %s: reviews=%+v", owner.head, owner.reviews)
 						}
-						if !repaired {
-							t.Fatalf("finalized diff omitted repair: %+v", owner.files)
+						if test.landingRepair != nil {
+							repaired := false
+							for _, file := range owner.files {
+								repaired = repaired || file.Path == "repair.md"
+							}
+							if !repaired {
+								t.Fatalf("finalized diff omitted repair: %+v", owner.files)
+							}
 						}
 					}
 					return

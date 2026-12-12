@@ -154,6 +154,9 @@ func (r *Repository) ImportCoreWorkItem(ctx context.Context, record CoreWorkItem
 			return err
 		}
 		for _, queue := range record.Queues {
+			if queue.DispatchWaitSince == nil {
+				queue.DispatchWaitSince = record.Facts.DispatchWaitSince
+			}
 			if err := s.PutQueueEntry(ctx, queue); err != nil {
 				return err
 			}

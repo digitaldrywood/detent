@@ -11,6 +11,7 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/attachment"
 	"github.com/digitaldrywood/detent/internal/conversation"
+	"github.com/digitaldrywood/detent/internal/hubserver/conversationstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventbroker"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
@@ -116,14 +117,15 @@ type ConversationService struct {
 	// conversation. It is woken after a control committed.
 	Controls ConversationControlRouter
 	// settle stops the settle sweep; settled waits for it to exit.
-	Settle           chan struct{}
-	Settled          chan struct{}
-	SettleCancel     context.CancelFunc
-	SettleTicks      <-chan time.Time
-	StopSettleTicker func()
-	lifecycleMu      sync.Mutex
-	lifecycleCursors map[string]string
-	once             sync.Once
+	Settle                  chan struct{}
+	Settled                 chan struct{}
+	SettleCancel            context.CancelFunc
+	SettleTicks             <-chan time.Time
+	StopSettleTicker        func()
+	lifecycleMu             sync.Mutex
+	lifecycleCursors        map[string]string
+	attachmentReclaimCursor conversationstore.AttachmentReclaimCursor
+	once                    sync.Once
 }
 
 // conversationCoordinator runs model turns for unlinked conversations. The
@@ -165,6 +167,7 @@ func NewConversationService(server *Server, cfg ConversationConfig) *Conversatio
 		StopSettleTicker: ticker.Stop,
 	}
 	service.Store.ResolveWorkItems = server.deps.ResolveWorkItems
+	service.Store.Register = server.registerConversationContent
 	service.Store.Contents = server.deps.Contents(cfg.ArchiveContents)
 	service.Coordinator = server.deps.NewCoordinator(service)
 	service.Controls = server.deps.NewControls(service)
@@ -390,6 +393,9 @@ func TranslateConversationError(err error) error {
 	}
 	var revision *ErrConversationRevision
 	if errors.As(err, &revision) {
+		return &hubapi.Error{Code: "revision_conflict", Message: "The conversation changed; reload and retry", Status: http.StatusConflict, Public: true}
+	}
+	if errors.Is(err, corestore.ErrRevisionConflict) {
 		return &hubapi.Error{Code: "revision_conflict", Message: "The conversation changed; reload and retry", Status: http.StatusConflict, Public: true}
 	}
 	if errors.Is(err, conversation.ErrStaleExecution) {

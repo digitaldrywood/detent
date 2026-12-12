@@ -16,6 +16,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubcontent"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubrecords"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
 	"github.com/digitaldrywood/detent/internal/hubserver/leasestore"
@@ -312,7 +313,11 @@ func (d AttemptDeps) HydrateNativeAttemptTenant(ctx context.Context, snapshot hu
 	}
 	checkpoint, err := d.ReadNativeAttemptCheckpointTenant(ctx, snapshot)
 	if err != nil {
-		return tracker.NativeAttempt{}, err
+		if hubcontent.ExplanationRead(ctx) && hubrecords.IsPermanentArtifactCorruption(err) {
+			checkpoint = nil
+		} else {
+			return tracker.NativeAttempt{}, err
+		}
 	}
 	if err := hubrecords.NativeAttemptRunMismatch(snapshot, run); err != nil {
 		return tracker.NativeAttempt{}, fmt.Errorf("hydrate attempt identity: %w", err)
@@ -330,10 +335,20 @@ func (d AttemptDeps) HydrateNativeAttemptTenant(ctx context.Context, snapshot hu
 		ref := *snapshot.ArtifactsPayload
 		raw, err := d.DetailsFor(ctx).ReadDetail(ctx, string(attempt.OrganizationID), ref)
 		if err != nil {
-			return tracker.NativeAttempt{}, NativeAttemptArchiveReadError(&ref, err)
-		}
-		if int64(len(raw)) != ref.UncompressedSize || json.Unmarshal(raw, &result.ArtifactIDs) != nil {
-			return tracker.NativeAttempt{}, NativeAttemptArchiveReadError(&ref, artifact.ErrIntegrity)
+			err = NativeAttemptArchiveReadError(&ref, err)
+			if !hubcontent.ExplanationRead(ctx) || !hubrecords.IsPermanentArtifactCorruption(err) {
+				return tracker.NativeAttempt{}, err
+			}
+		} else {
+			var artifactIDs []string
+			if int64(len(raw)) != ref.UncompressedSize || json.Unmarshal(raw, &artifactIDs) != nil {
+				err = NativeAttemptArchiveReadError(&ref, artifact.ErrIntegrity)
+				if !hubcontent.ExplanationRead(ctx) || !hubrecords.IsPermanentArtifactCorruption(err) {
+					return tracker.NativeAttempt{}, err
+				}
+			} else {
+				result.ArtifactIDs = artifactIDs
+			}
 		}
 	}
 	result.CleanupAcknowledgedAt = attempt.CleanupAcknowledgedAt
@@ -475,7 +490,7 @@ func NativeAttemptArchiveReadError(ref *attachment.ArchiveReference, err error) 
 	case errors.Is(err, artifact.ErrStorage), errors.Is(err, artifact.ErrMissing):
 		availability = "unavailable"
 	default:
-		return errors.Join(artifact.ErrIntegrity, err)
+		return errors.Join(artifact.ErrStorage, err)
 	}
 	descriptor := &tracker.ArchiveDescriptor{Availability: availability, SectionIDs: []string{}}
 	if ref != nil {

@@ -15,6 +15,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/artifact"
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/claimapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/claimstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
@@ -267,7 +268,7 @@ func TestClaimMergingHydrationPreservesSnapshotFacts(t *testing.T) {
 					{"missing required disposition", func(p *hubrecords.NativeClaimPlan) {
 						p.Candidate.State, p.LandingPending = "Todo", false
 						p.LatestAttempt.ClaimDisposition = nil
-					}, nil, true},
+					}, claimapi.ErrNoClaimableWork, false},
 					{"loaded required disposition", func(p *hubrecords.NativeClaimPlan) {
 						p.Candidate.State, p.LandingPending = "Todo", false
 					}, nil, false},

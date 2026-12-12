@@ -1,6 +1,8 @@
 package checkpoint
 
 import (
+	"time"
+
 	"github.com/digitaldrywood/detent/internal/progresscheck"
 	"github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/tracker"
@@ -11,11 +13,18 @@ type DeferredRunCheckpoint struct {
 	Diff    *tracker.AttemptDiffRequest `json:"diff,omitempty"`
 }
 
+type PendingVersionPublish struct {
+	ChangeID string                       `json:"change_id"`
+	Request  tracker.PublishChangeVersion `json:"request"`
+}
+
 type State struct {
 	Settled                  bool                           `json:"-"`
 	MergeResolution          bool                           `json:"merge_resolution,omitempty"`
 	Observations             []tracker.NativeRunEvent       `json:"observations,omitempty"`
 	Publication              *tracker.NativePRPublication   `json:"publication,omitempty"`
+	PendingVersionPublish    *PendingVersionPublish         `json:"pending_version_publish,omitempty"`
+	PublicationGeneration    int64                          `json:"publication_generation,omitempty"`
 	Lease                    tracker.NativeLease            `json:"lease"`
 	Data                     tracker.NativeRunData          `json:"data"`
 	Rejected                 *tracker.NativeRunEvent        `json:"rejected,omitempty"`
@@ -32,6 +41,8 @@ type State struct {
 	RetainedSource           *tracker.ChangeSourceCapture   `json:"retained_source,omitempty"`
 	RecoveredSource          *tracker.NativeChangeReference `json:"recovered_source,omitempty"`
 	ConversationContinuation bool                           `json:"conversation_continuation"`
+	PreparedAt               time.Time                      `json:"prepared_at,omitempty"`
+	CompletionOutageDeadline time.Time                      `json:"completion_outage_deadline,omitempty"`
 	PreparedOutcome          string                         `json:"prepared_outcome"`
 	PreparedMessage          string                         `json:"prepared_message"`
 	PreparedDisposition      *tracker.NativeDisposition     `json:"prepared_disposition,omitempty"`

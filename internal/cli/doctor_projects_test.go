@@ -126,7 +126,7 @@ func TestCheckDoctorProjects(t *testing.T) {
 			}, RuntimeSecret{}, false)
 			checks := got[:0]
 			for _, check := range got {
-				if check.Name != "Project alpha Human Review policy" && check.Name != "Project alpha native workflow instructions" && check.Name != "Project alpha harness_hygiene" {
+				if check.Name != "Project alpha Human Review policy" && check.Name != "Project alpha native workflow instructions" && check.Name != "Project alpha harness_hygiene" && check.Name != "Project alpha idiom_alignment" {
 					checks = append(checks, check)
 				}
 			}

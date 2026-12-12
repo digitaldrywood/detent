@@ -8,7 +8,9 @@ import (
 	"github.com/labstack/echo/v4"
 
 	"github.com/digitaldrywood/detent/internal/hubserver/changefiles"
+	"github.com/digitaldrywood/detent/internal/hubserver/claimsource"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubcontent"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
@@ -35,6 +37,14 @@ func (s *Service) changeFilesService(caller hubscope.NativeScope) *changefiles.S
 		},
 		RecordError: hubapi.ProjectRecordError, Scope: func(c echo.Context) hubapi.Scope { return s.authorization().Scope(hubscope.NativeRequestScope(c)) },
 		Error: func(c echo.Context, err error) error { return s.NativeAPIError(c, hubapi.FromFeatureError(err)) }, InvalidRequest: s.InvalidAPIRequest,
+		OnSourceMissing: func(ctx context.Context, org tracker.OrganizationID, row eventstore.Version) {
+			if _, err := claimsource.VerifyAndReconcileVersionSource(ctx, claimsource.Deps{
+				Repository: s.config.TenantRepository,
+				Details:    s.RunDetailStore(),
+			}, org, row, s.config.Clock().UTC()); err != nil && s.config.Logger != nil {
+				s.config.Logger.WarnContext(ctx, "verify and reconcile version source", "change_id", row.ChangeID, "version_id", row.ID, "error", err)
+			}
+		},
 	})
 }
 

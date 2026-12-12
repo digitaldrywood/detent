@@ -30,8 +30,11 @@ const (
 
 var retryAtPattern = regexp.MustCompile(`(?i)(?:try again|resets?)\s+(?:at\s+)?([0-9]{1,2}:[0-9]{2}\s*(?:am|pm))(?:\s*\(([A-Za-z0-9._+-]+(?:/[A-Za-z0-9._+-]+)*)\))?`)
 var retryDatePattern = regexp.MustCompile(`(?i)(?:try again|resets?)\s+(?:at\s+)?([A-Za-z]{3,9})\s+([0-9]{1,2})(?:st|nd|rd|th)?,?\s+([0-9]{4})\s+([0-9]{1,2}:[0-9]{2}\s*(?:am|pm))(?:\s*\(([A-Za-z0-9._+-]+(?:/[A-Za-z0-9._+-]+)*)\))?`)
+var retryInDurationPattern = regexp.MustCompile(`(?i)(?:try again|resets?)\s+in\s+((?:[0-9]+(?:\.[0-9]+)?(?:ns|us|µs|μs|ms|[smh]))+)\b`)
 var http5xxPattern = regexp.MustCompile(`(?i)(?:http(?:/[0-9.]+)?\s+|status(?:[\s_-]*code)?["']?\s*[:=]?\s*)(5[0-9]{2})\b`)
 var http429Pattern = regexp.MustCompile(`(?i)(?:http(?:/[0-9.]+)?\s+|status(?:[\s_-]*code)?["']?\s*[:=]?\s*)(429)\b`)
+
+const maxRetryInDuration = 30 * 24 * time.Hour
 
 type Scope struct {
 	BackendID   string
@@ -297,6 +300,9 @@ func resetFromText(text string, now time.Time) *time.Time {
 	if resetAt := resetFromDatedText(text, now); resetAt != nil {
 		return resetAt
 	}
+	if resetAt := resetFromDurationText(text, now); resetAt != nil {
+		return resetAt
+	}
 	match := retryAtPattern.FindStringSubmatch(text)
 	if len(match) != 3 {
 		return nil
@@ -352,6 +358,23 @@ func resetFromDatedText(text string, now time.Time) *time.Time {
 		return nil
 	}
 	resetAt = resetAt.UTC()
+	return &resetAt
+}
+
+func resetFromDurationText(text string, now time.Time) *time.Time {
+	if now.IsZero() {
+		return nil
+	}
+	match := retryInDurationPattern.FindStringSubmatch(text)
+	if len(match) != 2 {
+		return nil
+	}
+	duration, err := time.ParseDuration(strings.ToLower(strings.TrimSpace(match[1])))
+	if err != nil || duration <= 0 {
+		return nil
+	}
+	duration = min(duration, maxRetryInDuration)
+	resetAt := now.Add(duration).UTC()
 	return &resetAt
 }
 

@@ -68,6 +68,7 @@ func (d AdmissionDeps) ReadRuntimeAdmissionTenant(ctx context.Context, scope hub
 	var observations map[string]tracker.NativeAdmissionObservation
 	var revision policystore.Revision
 	var runnerRetries map[string]leasestore.PreProviderRetryRecord
+	var crossProjectCompeting map[string]bool
 	var candidates claimstore.CandidatePage
 	var sourceCandidate claimstore.Candidate
 	var unresolved []tracker.NativeDependency
@@ -169,7 +170,7 @@ func (d AdmissionDeps) ReadRuntimeAdmissionTenant(ctx context.Context, scope hub
 				states = append(states, state.Name)
 			}
 		}
-		candidates, err = r.CandidatePage(ctx, claimstore.CandidateQuery{ProjectID: scope.Project, Scope: string(scope.Project), WorkItemID: issue.WorkItemID, States: states, AvailableAt: now, Limit: 1, RunnerSelection: true})
+		candidates, err = r.CandidatePage(ctx, claimstore.CandidateQuery{ProjectID: scope.Project, Scope: string(scope.Project), WorkItemID: issue.WorkItemID, States: states, AvailableAt: now, Limit: 1, RunnerSelection: true, IncludeAssigned: true})
 		if err != nil {
 			return err
 		}
@@ -198,6 +199,44 @@ func (d AdmissionDeps) ReadRuntimeAdmissionTenant(ctx context.Context, scope hub
 					}
 					if found && record.RetryEligibleAt.After(now) {
 						runnerRetries[id] = record
+					}
+				}
+			}
+			if evidence.CurrentLease == nil && len(records) > 0 {
+				crossProjectCompeting = make(map[string]bool, len(records))
+				target := candidates.Items[0]
+				for _, record := range records {
+					runnerID := record.Runner.RunnerID
+					observation, found := observations[runnerID]
+					selected := observation.Context
+					if len(supplied) == 1 && scope.Credential.Runner.RunnerID == runnerID {
+						selected, found = supplied[0], true
+					} else {
+						found = found && observation.RunnerRevision == record.Runner.Revision && !now.Before(observation.ReceivedAt) && now.Before(observation.ReceivedAt.Add(runnerauth.HeartbeatTimeout))
+					}
+					found = found && selected.Validate() == nil && !now.Before(selected.ObservedAt) && now.Before(selected.ObservedAt.Add(runnerauth.HeartbeatTimeout))
+					if !found {
+						continue
+					}
+					shortlist, err := r.RankedCandidateShortlist(ctx, claimstore.RankedShortlistQuery{
+						RunnerID:                runnerID,
+						TargetCandidate:         &target,
+						ExcludeTargetProject:    true,
+						RankCutoffOnly:          true,
+						States:                  selected.WorkflowStates,
+						Authors:                 selected.Authors,
+						Assignees:               selected.Assignees,
+						IncludeLabels:           selected.LabelInclude,
+						ExcludeLabels:           selected.LabelExclude,
+						AvailableAt:             now,
+						IncludeRecordedRecovery: true,
+						Limit:                   1,
+					})
+					if err != nil {
+						return err
+					}
+					if len(shortlist.Items) > 0 {
+						crossProjectCompeting[runnerID] = true
 					}
 				}
 			}
@@ -343,6 +382,29 @@ func (d AdmissionDeps) ReadRuntimeAdmissionTenant(ctx context.Context, scope hub
 				RetryEligibleAt: &eligibleAt,
 			}
 		}
+		landingClaimable := d.LandingClaimable("Merging", evidence.Change)
+		evalPlan := plan
+		if answeredPlan.SnapshotLoaded {
+			evalPlan.Candidate = answeredPlan.Candidate
+			evalPlan.Item = answeredPlan.Item
+			evalPlan.LatestAttempt = answeredPlan.LatestAttempt
+			evalPlan.LatestAttemptFound = answeredPlan.LatestAttemptFound
+			evalPlan.LandingPending = answeredPlan.LandingPending
+		}
+		sharedDecision := EvaluateCandidateEligibility(CandidateEligibilityInput{
+			Plan:                     evalPlan,
+			Contract:                 contract,
+			RunnerID:                 runner.RunnerID,
+			MachineID:                string(runner.MachineID),
+			Source:                   source,
+			CheckSource:              source.Loaded && len(candidates.Items) > 0 && answered == nil,
+			LandingRequired:          landingRequired,
+			LandingReadyKnown:        true,
+			LandingReady:             landingClaimable,
+			LandingCapacityChecked:   landingRequired && !landingReady && landingLimit != d.LandingCapacityUnknown,
+			LandingCapacityAvailable: landingReady,
+			SkipDispositionCheck:     !answeredPlan.SnapshotLoaded,
+		})
 		switch {
 		case nonExecutable != "":
 			entry.Outcome, entry.ReasonCode, entry.Reason = "skipped", "inactive_state", nonExecutable
@@ -354,12 +416,12 @@ func (d AdmissionDeps) ReadRuntimeAdmissionTenant(ctx context.Context, scope hub
 			entry.Unavailable = append(entry.Unavailable, "capacity_projection_truncated")
 		case !contract.Allowed:
 			entry.Outcome, entry.ReasonCode, entry.Reason = "skipped", contract.ReasonCode, contract.Reason
-		case landingRequired && !d.LandingClaimable("Merging", evidence.Change) && slices.Contains(evidence.Unavailable, "change_gate_history_truncated"):
+		case landingRequired && !landingClaimable && slices.Contains(evidence.Unavailable, "change_gate_history_truncated"):
 			entry.Unavailable = append(entry.Unavailable, "current_change_landing_readiness")
-		case landingRequired && !d.LandingClaimable("Merging", evidence.Change):
-			entry.Outcome, entry.ReasonCode, entry.Reason = "skipped", "no_claimable_work", "Current Change version is not ready for native landing"
+		case landingRequired && !landingClaimable:
+			entry.Outcome, entry.ReasonCode, entry.Reason = "skipped", sharedDecision.ReasonCode, sharedDecision.Reason
 		case landingRequired && !landingReady && landingLimit != d.LandingCapacityUnknown:
-			entry.Outcome, entry.ReasonCode, entry.Reason = "skipped", "landing_capacity", "Project landing capacity is full"
+			entry.Outcome, entry.ReasonCode, entry.Reason = "skipped", sharedDecision.ReasonCode, sharedDecision.Reason
 		case len(candidates.Items) == 0:
 			entry.Outcome, entry.ReasonCode, entry.Reason = "skipped", "no_claimable_work", "Current native candidate facts exclude this item"
 			entry.UnresolvedDependencies = unresolved
@@ -371,15 +433,20 @@ func (d AdmissionDeps) ReadRuntimeAdmissionTenant(ctx context.Context, scope hub
 			if dependencyPartial {
 				entry.Unavailable = append(entry.Unavailable, "unresolved_dependencies")
 			}
+		case !sharedDecision.Eligible && sharedDecision.ReasonCode == "missing_claim_disposition":
+			entry.Outcome, entry.ReasonCode, entry.Reason = "skipped", sharedDecision.ReasonCode, sharedDecision.Reason
 		case answered != nil:
 			entry.Outcome, entry.ReasonCode, entry.Reason, entry.AnsweredExclusion = "skipped", "no_claimable_work", nativeAnsweredExclusionReason(*answered), answered
 			entry.Unavailable = append(entry.Unavailable, "other_native_candidate_exclusions")
-		case source.Loaded && claimSourceRefusal(source, runner) != "":
-			entry.Outcome, entry.ReasonCode, entry.Reason = "skipped", "no_claimable_work", claimSourceRefusal(source, runner)
+		case !sharedDecision.Eligible && sharedDecision.ReasonCode == "source_unavailable":
+			entry.Outcome, entry.ReasonCode, entry.Reason = "skipped", "no_claimable_work", sharedDecision.Reason
 		case runnerRetry != nil:
 			entry.Outcome, entry.ReasonCode, entry.Reason, entry.AnsweredExclusion = "skipped", "retry_backoff", "Waiting for pre-provider retry deadline", runnerRetry
 		case !found:
 			entry.Unavailable = append(entry.Unavailable, "runner_specific_candidate_selection")
+		case len(selected.Assignees) == 0 && len(candidates.Items[0].Assignees) > 0:
+			entry.SelectorObservedAt = &selected.ObservedAt
+			entry.Outcome, entry.ReasonCode, entry.Reason = "skipped", "human_assigned", "Item is assigned to a human owner; clear assignees to return it to automated dispatch"
 		case !runtimeAdmissionSelects(selected, candidates.Items[0], historicalLanding):
 			entry.SelectorObservedAt = &selected.ObservedAt
 			entry.Outcome, entry.ReasonCode, entry.Reason = "skipped", "no_claimable_work", "Current claim selectors do not select this item"
@@ -392,6 +459,9 @@ func (d AdmissionDeps) ReadRuntimeAdmissionTenant(ctx context.Context, scope hub
 		case len(runner.ProviderCapacity) > 0:
 			entry.SelectorObservedAt = &selected.ObservedAt
 			entry.Unavailable = append(entry.Unavailable, "provider_candidate_requirement")
+		case crossProjectCompeting[runner.RunnerID]:
+			entry.SelectorObservedAt = &selected.ObservedAt
+			entry.Unavailable = append(entry.Unavailable, "cross_project_priority_competition")
 		default:
 			entry.SelectorObservedAt = &selected.ObservedAt
 			entry.Outcome, entry.Reason = "ready", "Current runner admission facts select this item"
@@ -417,7 +487,11 @@ func runtimeAdmissionSelects(selected tracker.NativeAdmissionContext, item claim
 	if !historicalLanding && !contains(selected.WorkflowStates, item.State) || len(selected.Authors) > 0 && !contains(selected.Authors, item.Author) {
 		return false
 	}
-	if len(selected.Assignees) > 0 && !slices.ContainsFunc(item.Assignees, func(value string) bool { return contains(selected.Assignees, value) }) {
+	if len(selected.Assignees) > 0 {
+		if !slices.ContainsFunc(item.Assignees, func(value string) bool { return contains(selected.Assignees, value) }) {
+			return false
+		}
+	} else if len(item.Assignees) > 0 {
 		return false
 	}
 	for _, label := range selected.LabelInclude {
@@ -557,13 +631,6 @@ func nativeRuntimeStateExclusion(project projectstore.Record, state string) stri
 		if !candidate.Dispatchable {
 			return fmt.Sprintf("Native workflow state %s is not dispatchable", state)
 		}
-	}
-	return ""
-}
-
-func claimSourceRefusal(source hubrecords.ClaimSourceFacts, runner runnerauth.Runner) string {
-	if allowed, reason := claimsource.Allowed(source, string(runner.MachineID), runner.RunnerID); !allowed {
-		return reason
 	}
 	return ""
 }

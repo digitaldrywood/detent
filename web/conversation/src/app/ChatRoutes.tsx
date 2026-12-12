@@ -230,8 +230,8 @@ export function NewChat({ projectId }: { projectId?: string }): React.ReactEleme
       onNewThreadInProject={() => void navigate({ to: "/chat" })}
     >
 
-      <div className="dc-hero dc-chat-composer flex min-h-0 flex-1 flex-col items-center justify-end px-3 pt-8 pb-3 md:justify-center md:overflow-y-auto md:px-5 md:py-8">
-        <div className="flex min-h-0 w-full max-w-3xl flex-1 flex-col md:flex-none">
+      <div className="dc-hero dc-chat-composer flex min-h-0 flex-1 flex-col items-center justify-end px-3 pt-8 pb-3 md:justify-start md:overflow-y-auto md:px-5 md:py-8">
+        <div className="flex min-h-0 w-full max-w-3xl flex-1 flex-col md:my-auto md:flex-none">
           <div className="min-h-0 flex-1 overflow-y-auto pb-8 md:flex-none md:overflow-visible">
             <DraftHeroHeadline
               projects={client.bootstrap.projects}
@@ -262,6 +262,7 @@ export function NewChat({ projectId }: { projectId?: string }): React.ReactEleme
             autoFocus
             label="Message"
             placeholder="Ask for changes, send follow-ups, or describe the work"
+            promptClassName="max-h-[max(12.5rem,calc(100dvh-24rem))]"
             promptContext={removedContext || project === undefined || (subjectId !== null && subject === null) ? undefined : (
               <ComposerContextAttachment
                 label={subject === null ? project.name : `#${subject.number}`}

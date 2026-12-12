@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 
+	"github.com/digitaldrywood/detent/internal/hubclient/api/validationclient"
 	"github.com/digitaldrywood/detent/internal/runner/remotecheck"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
@@ -37,7 +38,7 @@ func (s schedulerRemoteCheckClient) SubmitRemoteCheckJob(ctx context.Context, re
 	if err != nil {
 		return tracker.RemoteCheckJob{}, err
 	}
-	return native.SubmitRemoteCheckJob(ctx, req)
+	return validationclient.New(native).SubmitRemoteCheckJob(ctx, req)
 }
 
 func (s schedulerRemoteCheckClient) GetRemoteCheckJob(ctx context.Context, jobID string) (tracker.RemoteCheckJob, error) {
@@ -45,7 +46,7 @@ func (s schedulerRemoteCheckClient) GetRemoteCheckJob(ctx context.Context, jobID
 	if err != nil {
 		return tracker.RemoteCheckJob{}, err
 	}
-	return native.GetRemoteCheckJob(ctx, jobID)
+	return validationclient.New(native).GetRemoteCheckJob(ctx, jobID)
 }
 
 func (s schedulerRemoteCheckClient) ClaimNextRemoteCheckJob(ctx context.Context, req tracker.RemoteCheckJobClaimRequest) (tracker.RemoteCheckJob, bool, error) {
@@ -53,7 +54,7 @@ func (s schedulerRemoteCheckClient) ClaimNextRemoteCheckJob(ctx context.Context,
 	if err != nil {
 		return tracker.RemoteCheckJob{}, false, err
 	}
-	return native.ClaimNextRemoteCheckJob(ctx, req)
+	return validationclient.New(native).ClaimNextRemoteCheckJob(ctx, req)
 }
 
 func (s schedulerRemoteCheckClient) RenewRemoteCheckJobLease(ctx context.Context, jobID string, req tracker.RemoteCheckJobRenewRequest) (tracker.RemoteCheckJobRenewResponse, error) {
@@ -61,7 +62,7 @@ func (s schedulerRemoteCheckClient) RenewRemoteCheckJobLease(ctx context.Context
 	if err != nil {
 		return tracker.RemoteCheckJobRenewResponse{}, err
 	}
-	return native.RenewRemoteCheckJobLease(ctx, jobID, req)
+	return validationclient.New(native).RenewRemoteCheckJobLease(ctx, jobID, req)
 }
 
 func (s schedulerRemoteCheckClient) CompleteRemoteCheckJob(ctx context.Context, jobID string, req tracker.RemoteCheckJobCompleteRequest) (tracker.RemoteCheckJob, error) {
@@ -69,7 +70,7 @@ func (s schedulerRemoteCheckClient) CompleteRemoteCheckJob(ctx context.Context, 
 	if err != nil {
 		return tracker.RemoteCheckJob{}, err
 	}
-	return native.CompleteRemoteCheckJob(ctx, jobID, req)
+	return validationclient.New(native).CompleteRemoteCheckJob(ctx, jobID, req)
 }
 
 func (s schedulerRemoteCheckClient) CancelRemoteCheckJob(ctx context.Context, jobID string) (tracker.RemoteCheckJob, error) {
@@ -77,5 +78,5 @@ func (s schedulerRemoteCheckClient) CancelRemoteCheckJob(ctx context.Context, jo
 	if err != nil {
 		return tracker.RemoteCheckJob{}, err
 	}
-	return native.CancelRemoteCheckJob(ctx, jobID)
+	return validationclient.New(native).CancelRemoteCheckJob(ctx, jobID)
 }

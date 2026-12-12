@@ -14,6 +14,8 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/digitaldrywood/detent/internal/artifact"
+	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/artifactstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres/pgquery"
@@ -38,8 +40,13 @@ func TestArtifactReferencesAreImmutableAndTenantScoped(t *testing.T) {
 			if _, err := w.CreateProject(t.Context(), corestore.Project{OrganizationID: organization, ID: project, Name: "Example project", Slug: "example-project", Profile: "native", WorkflowSource: "example", WorkflowSourceRevision: "revision", WorkflowObjectKey: new("example/workflow"), StatesObjectKey: new("example/states"), ModelSelectionObjectKey: new("example/models")}); err != nil {
 				return err
 			}
-			_, err := w.CreateWorkItem(t.Context(), corestore.WorkItem{OrganizationID: organization, NativeID: item, ProjectID: project, Number: 1, NativeSourceKey: new("source_" + suffix), Title: "Example item", BodyObjectKey: new("example/body"), IssueContractObjectKey: new("example/contract"), ReportContextObjectKey: new("example/report"), ActorKind: new("human"), ActorPrincipalID: new("example"), ProvenanceProvider: new("example"), ProvenanceExternalID: new("external")})
-			return err
+			if _, err := w.CreateWorkItem(t.Context(), corestore.WorkItem{OrganizationID: organization, NativeID: item, ProjectID: project, Number: 1, NativeSourceKey: new("source_" + suffix), Title: "Example item", BodyObjectKey: new("example/body"), IssueContractObjectKey: new("example/contract"), ReportContextObjectKey: new("example/report"), ActorKind: new("human"), ActorPrincipalID: new("example"), ProvenanceProvider: new("example"), ProvenanceExternalID: new("external")}); err != nil {
+				return err
+			}
+			if err := w.CreateAccessTokenGrant(t.Context(), accessstore.TokenGrant{OrganizationID: organization, TokenID: "first", ProjectID: project}); err != nil {
+				return err
+			}
+			return w.BindArtifactService(t.Context(), project, artifact.Binding{ServiceID: "service_" + suffix, Origin: "https://artifacts.example.invalid", Mode: "customer", PublisherTokenID: "first"})
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -64,7 +71,71 @@ func TestArtifactReferencesAreImmutableAndTenantScoped(t *testing.T) {
 				t.Fatalf("created reference = %+v, want %+v", created, reference)
 			}
 			_, err = w.AppendArtifactReference(t.Context(), reference)
-			return err
+			if err != nil {
+				return err
+			}
+			for i := range 64 {
+				versionScoped := reference
+				versionScoped.VersionID = artifact.NewID("version")
+				versionScoped.ArtifactID = fmt.Sprintf("artifact_0000000000000000000000000001%04x", i+1)
+				versionScoped.ManifestID = artifact.NewID("manifest")
+				versionScoped.SHA256 = artifact.Digest([]byte(fmt.Sprintf("version-%d-%d", index, i)))
+				versionScoped.Kind = "screenshot"
+				if _, err := w.AppendArtifactReference(t.Context(), versionScoped); err != nil {
+					return err
+				}
+			}
+			if err := w.AuthorizeArtifactUpload(t.Context(), artifact.Reservation{
+				Scope:        reference.Scope,
+				ServiceID:    reference.ServiceID,
+				Mode:         "customer",
+				Key:          reference.AttemptID + ":log",
+				Kind:         "log",
+				Bytes:        1024,
+				LeaseID:      fmt.Sprintf("lease_%d", index),
+				FencingToken: 1,
+			}, now); err != nil {
+				return err
+			}
+			if err := w.AuthorizeArtifactUpload(t.Context(), artifact.Reservation{
+				Scope:        reference.Scope,
+				ServiceID:    reference.ServiceID,
+				Mode:         "customer",
+				Key:          reference.AttemptID + ":screenshot",
+				Kind:         "screenshot",
+				Bytes:        1024,
+				LeaseID:      fmt.Sprintf("lease_%d", index),
+				FencingToken: 1,
+			}, now); err != nil {
+				return err
+			}
+			versionScope := reference.Scope
+			versionScope.VersionID = artifact.NewID("version")
+			if err := w.AuthorizeArtifactUpload(t.Context(), artifact.Reservation{
+				Scope:        versionScope,
+				ServiceID:    reference.ServiceID,
+				Mode:         "customer",
+				Key:          versionScope.VersionID + ":diff",
+				Kind:         "diff",
+				Bytes:        1024,
+				LeaseID:      fmt.Sprintf("lease_%d", index),
+				FencingToken: 1,
+			}, now); err != nil {
+				return err
+			}
+			if err := w.AuthorizeArtifactUpload(t.Context(), artifact.Reservation{
+				Scope:        versionScope,
+				ServiceID:    reference.ServiceID,
+				Mode:         "customer",
+				Key:          versionScope.VersionID + ":log",
+				Kind:         "log",
+				Bytes:        1024,
+				LeaseID:      fmt.Sprintf("lease_%d", index),
+				FencingToken: 1,
+			}, now); err != nil {
+				return err
+			}
+			return nil
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -80,6 +151,39 @@ func TestArtifactReferencesAreImmutableAndTenantScoped(t *testing.T) {
 			got.ObservedAt = got.ObservedAt.UTC()
 			if !reflect.DeepEqual(got, reference) {
 				t.Fatalf("stored reference = %+v, want %+v", got, reference)
+			}
+			byAttempt, err := r.ArtifactReferencesByAttempt(t.Context(), tracker.ProjectID(reference.ProjectID), tracker.NativeWorkItemID(reference.WorkItemID), reference.AttemptID, 64)
+			if err != nil {
+				return err
+			}
+			if len(byAttempt) != 1 {
+				t.Fatalf("by-attempt references len = %d, want 1", len(byAttempt))
+			}
+			byAttempt[0].ExpiresAt = byAttempt[0].ExpiresAt.UTC()
+			byAttempt[0].ObservedAt = byAttempt[0].ObservedAt.UTC()
+			if !reflect.DeepEqual(byAttempt[0], reference) {
+				t.Fatalf("by-attempt reference = %+v, want %+v", byAttempt[0], reference)
+			}
+			otherAttempt, err := r.ArtifactReferencesByAttempt(t.Context(), tracker.ProjectID(reference.ProjectID), tracker.NativeWorkItemID(reference.WorkItemID), artifact.NewID("attempt"), 64)
+			if err != nil {
+				return err
+			}
+			if len(otherAttempt) != 0 {
+				t.Fatalf("unrelated attempt references = %+v, want empty", otherAttempt)
+			}
+			pending, err := r.ArtifactPendingUploadsByAttempt(t.Context(), tracker.ProjectID(reference.ProjectID), tracker.NativeWorkItemID(reference.WorkItemID), reference.AttemptID, now, 64)
+			if err != nil {
+				return err
+			}
+			if len(pending) != 1 || pending[0].Kind != "log" || pending[0].ServiceID != reference.ServiceID || pending[0].Scope != reference.Scope {
+				t.Fatalf("pending uploads = %+v, want single log upload for %s", pending, reference.ServiceID)
+			}
+			expiredPending, err := r.ArtifactPendingUploadsByAttempt(t.Context(), tracker.ProjectID(reference.ProjectID), tracker.NativeWorkItemID(reference.WorkItemID), reference.AttemptID, now.Add(artifactstore.UploadAuthorizationLifetime+time.Second), 64)
+			if err != nil {
+				return err
+			}
+			if len(expiredPending) != 0 {
+				t.Fatalf("expired pending uploads = %+v, want empty", expiredPending)
 			}
 			return nil
 		}); err != nil {
@@ -99,6 +203,20 @@ func TestArtifactReferencesAreImmutableAndTenantScoped(t *testing.T) {
 		got, err := r.ArtifactReference(t.Context(), "prj_first", "wi_first_1", references[0].ArtifactID, 1)
 		if !errors.Is(err, corestore.ErrNotFound) {
 			t.Fatalf("cross-tenant reference lookup = %+v, %v", got, err)
+		}
+		crossAttempt, err := r.ArtifactReferencesByAttempt(t.Context(), tracker.ProjectID(references[0].ProjectID), tracker.NativeWorkItemID(references[0].WorkItemID), references[0].AttemptID, 64)
+		if err != nil {
+			return err
+		}
+		if len(crossAttempt) != 0 {
+			t.Fatalf("cross-tenant by-attempt lookup = %+v, want empty", crossAttempt)
+		}
+		crossPending, err := r.ArtifactPendingUploadsByAttempt(t.Context(), tracker.ProjectID(references[0].ProjectID), tracker.NativeWorkItemID(references[0].WorkItemID), references[0].AttemptID, now, 64)
+		if err != nil {
+			return err
+		}
+		if len(crossPending) != 0 {
+			t.Fatalf("cross-tenant pending uploads = %+v, want empty", crossPending)
 		}
 		return nil
 	}); err != nil {

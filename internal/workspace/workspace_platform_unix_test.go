@@ -2064,7 +2064,7 @@ func newHookDaemonFixture(t *testing.T) *hookDaemonFixture {
 	tmpPath := pidPath + ".tmp"
 	f := &hookDaemonFixture{
 		pidPath: pidPath,
-		command: "mkfifo " + shellQuote(hold) + " && { cat 0<>" + shellQuote(hold) + " & echo $! > " + shellQuote(tmpPath) + " && mv " + shellQuote(tmpPath) + " " + shellQuote(pidPath) + "; }",
+		command: "mkfifo " + shellQuote(hold) + " && { cat 0<>" + shellQuote(hold) + " >/dev/null 2>&1 & echo $! > " + shellQuote(tmpPath) + " && mv " + shellQuote(tmpPath) + " " + shellQuote(pidPath) + "; }",
 	}
 	t.Cleanup(func() {
 		data, err := os.ReadFile(f.pidPath)
@@ -2416,15 +2416,14 @@ func TestValidationUsesFreshManagedGoCache(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			t.Setenv("HOME", t.TempDir())
+			t.Setenv("HOME", privateTempDir(t))
 			t.Setenv(toolcache.BuildCacheNamespaceEnvironment, namespace)
 			pinRoot, err := PrepareExecutionScratchRoot()
 			if err != nil {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() {
-				cleanup, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), time.Minute)
-				defer cancel()
+				cleanup := testenv.WaitContext(t, context.WithoutCancel(t.Context()))
 				if err := CleanupScratchVolumes(cleanup, pinRoot); err != nil {
 					t.Error(err)
 				}

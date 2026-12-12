@@ -11,6 +11,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/leasestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres/runnerfleet"
+	"github.com/digitaldrywood/detent/internal/hubserver/postgres/runnerrecords"
 	"github.com/digitaldrywood/detent/internal/hubserver/reportstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/runnerstore"
 	"github.com/digitaldrywood/detent/internal/isolation"
@@ -147,44 +148,92 @@ func (s *session) PruneHostValidationSessions(ctx context.Context, cutoff time.T
 	return runnerfleet.PruneHostValidationSessions(ctx, s.transactionHandle(), cutoff, limit)
 }
 
+func (s *session) runnerRecords() *runnerrecords.Store {
+	return runnerrecords.New(runnerrecords.Deps{Organization: s.organization, DB: s.db, Identity: s.RunnerIdentity, CheckOrganization: s.checkOrganization, MapError: mapError, UpdateOwned: updateOwned})
+}
+
 func (s *session) RunnerUpdateRequest(ctx context.Context, requestID string) (runnerstore.UpdateRequestRecord, error) {
-	return runnerfleet.RunnerUpdateRequest(ctx, s.transactionHandle(), requestID)
+	return s.runnerRecords().RunnerUpdateRequest(ctx, requestID)
 }
 
 func (s *session) RunnerUpdateState(ctx context.Context, runnerID string) (runnerstore.UpdateState, error) {
-	return runnerfleet.RunnerUpdateState(ctx, s.transactionHandle(), runnerID)
+	return s.runnerRecords().RunnerUpdateState(ctx, runnerID)
 }
 
 func (s *session) LockRunnerUpdate(ctx context.Context, runnerID string) error {
-	return runnerfleet.LockRunnerUpdate(ctx, s.transactionHandle(), runnerID)
+	return s.runnerRecords().LockRunnerUpdate(ctx, runnerID)
 }
 
 func (s *session) RunnerUrgentUpdate(ctx context.Context) (runnerstore.UrgentUpdate, error) {
-	return runnerfleet.RunnerUrgentUpdate(ctx, s.transactionHandle())
+	return s.runnerRecords().RunnerUrgentUpdate(ctx)
 }
 
 func (s *session) CreateRunnerUpdateRequest(ctx context.Context, record runnerstore.UpdateRequestRecord) error {
-	return runnerfleet.CreateRunnerUpdateRequest(ctx, s.transactionHandle(), record)
+	return s.runnerRecords().CreateRunnerUpdateRequest(ctx, record)
+}
+
+func (s *session) EnsureAutomaticRunnerOffer(ctx context.Context, record runnerstore.UpdateRequestRecord, policy runnerstore.AutomaticOfferPolicy) (string, error) {
+	return s.runnerRecords().EnsureAutomaticRunnerOffer(ctx, record, policy)
+}
+
+func (s *session) InvalidateAutomaticRunnerOffer(ctx context.Context, id, requestID string) error {
+	return s.runnerRecords().InvalidateAutomaticRunnerOffer(ctx, id, requestID)
 }
 
 func (s *session) SetRunnerUpdateDesired(ctx context.Context, runnerID string, expectedRevision int64, requestID string) error {
-	identity, err := s.RunnerIdentity(ctx, runnerID)
-	if err != nil {
-		return err
-	}
-	return runnerfleet.SetRunnerUpdateDesired(ctx, s.transactionHandle(), identity, runnerID, expectedRevision, requestID)
+	return s.runnerRecords().SetRunnerUpdateDesired(ctx, runnerID, expectedRevision, requestID)
 }
 
 func (s *session) ReplaceRunnerUpdateObservation(ctx context.Context, runnerID string, observation *runnerauth.UpdateObservation) error {
-	identity, err := s.RunnerIdentity(ctx, runnerID)
-	if err != nil {
-		return err
-	}
-	return runnerfleet.ReplaceRunnerUpdateObservation(ctx, s.transactionHandle(), identity, runnerID, observation)
+	return s.runnerRecords().ReplaceRunnerUpdateObservation(ctx, runnerID, observation)
 }
 
 func (s *session) SetRunnerUrgentUpdate(ctx context.Context, expectedRevision int64, requestID string, now time.Time) error {
-	return runnerfleet.SetRunnerUrgentUpdate(ctx, s.transactionHandle(), expectedRevision, requestID, now)
+	return s.runnerRecords().SetRunnerUrgentUpdate(ctx, expectedRevision, requestID, now)
+}
+
+func (s *session) RunnerLifecycle(ctx context.Context, id string) (*runnerauth.Lifecycle, error) {
+	return s.runnerRecords().RunnerLifecycle(ctx, id)
+}
+
+func (s *session) RunnerLifecycleHistory(ctx context.Context, id string, limit int) ([]runnerstore.LifecycleTransition, error) {
+	return s.runnerRecords().RunnerLifecycleHistory(ctx, id, limit)
+}
+
+func (s *session) RunnerLifecycleReceipt(ctx context.Context, id string, r runnerauth.LifecycleReport, digest, coalescedDigest string) (runnerstore.LifecycleRefusal, bool, error) {
+	return s.runnerRecords().RunnerLifecycleReceipt(ctx, id, r, digest, coalescedDigest)
+}
+
+func (s *session) RefuseRunnerLifecycle(ctx context.Context, id string, r runnerauth.LifecycleReport, digest string, refusal runnerstore.LifecycleRefusal, now time.Time) error {
+	return s.runnerRecords().RefuseRunnerLifecycle(ctx, id, r, digest, refusal, now)
+}
+
+func (s *session) ReportRunnerLifecycle(ctx context.Context, id string, r runnerauth.LifecycleReport, previousGeneration int64, digest, coalescedDigest string, rollout runnerstore.Rollout, now time.Time) error {
+	return s.runnerRecords().ReportRunnerLifecycle(ctx, id, r, previousGeneration, digest, coalescedDigest, rollout, now)
+}
+
+func (s *session) RunnerStartDeadlines(ctx context.Context, now time.Time, limit int) ([]string, error) {
+	return s.runnerRecords().RunnerStartDeadlines(ctx, now, limit)
+}
+
+func (s *session) ExpireRunnerStart(ctx context.Context, id string, now time.Time) error {
+	return s.runnerRecords().ExpireRunnerStart(ctx, id, now)
+}
+
+func (s *session) RunnerUpdateTarget(ctx context.Context, id string) (runnerstore.UpdateTarget, error) {
+	return s.runnerRecords().RunnerUpdateTarget(ctx, id)
+}
+
+func (s *session) SetRunnerUpdateTarget(ctx context.Context, id string, target runnerstore.UpdateTarget) error {
+	return s.runnerRecords().SetRunnerUpdateTarget(ctx, id, target)
+}
+
+func (s *session) RunnerVersionFailed(ctx context.Context, version string) (bool, error) {
+	return s.runnerRecords().RunnerVersionFailed(ctx, version)
+}
+
+func (s *session) LockOrganizationUpdateTarget(ctx context.Context, exclusive bool) error {
+	return s.runnerRecords().LockOrganizationUpdateTarget(ctx, exclusive)
 }
 
 func (s *session) RunnerProjectSkills(ctx context.Context, project tracker.ProjectID, runnerID string, now time.Time, limit int) ([]runnerstore.ProjectSkill, bool, error) {
@@ -518,5 +567,15 @@ func (s *session) RunnerHasUnreleasedProjectLease(ctx context.Context, runnerID 
 	return runnerfleet.RunnerHasUnreleasedProjectLease(ctx, s.transactionHandle(), runnerID, project)
 }
 
+func (s *session) ProviderCapacityDeclarations(ctx context.Context) ([]providercapacity.Declaration, error) {
+	return runnerfleet.ProviderCapacityDeclarations(ctx, s.transactionHandle())
+}
+
+func (s *session) ReplaceProviderCapacityDeclarations(ctx context.Context, declarations []providercapacity.Declaration, now time.Time) error {
+	return runnerfleet.ReplaceProviderCapacityDeclarations(ctx, s.transactionHandle(), declarations, now)
+}
+
 var _ runnerstore.Reader = (*session)(nil)
 var _ runnerstore.Writer = (*session)(nil)
+var _ runnerstore.ProviderDeclarationReader = (*session)(nil)
+var _ runnerstore.ProviderDeclarationWriter = (*session)(nil)

@@ -34,6 +34,16 @@ func (o *Orchestrator) dispatchPlanner() dispatchPlanner {
 	})
 	_, targetBound := o.connector.(connector.PullRequestMerger)
 	planner.headOnlyMerge = headOnly && !targetBound
+	if o.capacityController != nil {
+		planner.capacityScope = func(_ *State, issue connector.Issue) backendcapacity.Scope {
+			mode := o.issueDispatchMode(issue)
+			scope, ok := o.backendCapacityScope(runpkg.RunRequest{Issue: issue, Mode: mode, SelectorContext: o.selectorContext()})
+			if !ok {
+				return backendcapacity.Scope{}
+			}
+			return scope
+		}
+	}
 	return planner
 }
 
@@ -703,9 +713,6 @@ func (o *Orchestrator) dispatchIssueWithGlobalGrant(
 		}
 	}
 	pressureConstraint, pressureConstrained := activeHostPressureConstraint(state)
-	if reason := dispatchRecoveryBlockReason(state, now); reason != "" {
-		return dispatchIssueOutcome{reason: reason}
-	}
 	runMode := o.dispatchMode(ctx, state, issue)
 	capacityRequest := runpkg.RunRequest{Issue: issue, Mode: runMode, SelectorContext: o.selectorContext()}
 	capacityScope, capacityProbeKey, capacityPaused := o.backendCapacityDispatch(state, capacityRequest, now)
@@ -728,6 +735,9 @@ func (o *Orchestrator) dispatchIssueWithGlobalGrant(
 			capacityProbeKey = key
 			capacityPaused = false
 		}
+	}
+	if reason := dispatchRecoveryBlockReasonForScope(state, capacityScope, now); reason != "" {
+		return dispatchIssueOutcome{reason: reason}
 	}
 	if o.scheduling == nil && !githubLookupBackoffAllowsDispatch(state, capacityProbeKey) {
 		return dispatchIssueOutcome{reason: dispatchIssueFailureGitHubLookupPaused}
@@ -833,7 +843,7 @@ func (o *Orchestrator) dispatchIssueWithGlobalGrant(
 		"attempt", attempt,
 		"worker_host", strings.TrimSpace(workerHost),
 	)
-	recovery, allowed, recoveryReason := tryReserveDispatchRecovery(state, issue.ID, now)
+	recovery, allowed, recoveryReason := tryReserveDispatchRecoveryForScope(state, issue.ID, capacityScope, now)
 	if !allowed {
 		o.releaseGlobalDispatchSlot(globalSlot)
 		if recoveryReason == "" {
@@ -1220,6 +1230,10 @@ func dispatchStartTransitionState(issue connector.Issue, mode string, activeStat
 }
 
 func (o *Orchestrator) dispatchMode(ctx context.Context, state *State, issue connector.Issue) string {
+	return o.issueDispatchMode(issue)
+}
+
+func (o *Orchestrator) issueDispatchMode(issue connector.Issue) string {
 	if o.nativeWorkflow() {
 		if issue.NativeLandingHeadSHA != "" {
 			return runpkg.RunModeMerge
@@ -1229,8 +1243,6 @@ func (o *Orchestrator) dispatchMode(ctx context.Context, state *State, issue con
 	if normalizeState(issue.State) == normalizeState(autoPromoteMergingState) && o.cfg.MergeFastPathEnabled {
 		return runpkg.RunModeMerge
 	}
-	// Conflict repair uses the merge precheck and verified fallback even before
-	// the card is ready for Merging, independently of programmatic merge policy.
 	switch normalizeState(issue.State) {
 	case "in progress":
 		if issue.PullRequest != nil && !issue.PullRequest.Draft && connector.PullRequestConflicts(issue.PullRequest.MergeableState) {

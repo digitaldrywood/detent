@@ -13,22 +13,16 @@ sprites=(
   "${DETENT_RELEASE_SPRITE_2:-detent-release-ci-2}"
   "${DETENT_RELEASE_SPRITE_3:-detent-release-ci-3}"
   "${DETENT_RELEASE_SPRITE_4:-detent-release-ci-4}"
-  "${DETENT_RELEASE_SPRITE_5:-detent-release-ci-5}"
-  "${DETENT_RELEASE_SPRITE_6:-detent-release-ci-6}"
-  "${DETENT_RELEASE_SPRITE_7:-detent-release-ci-7}"
-  "${DETENT_RELEASE_SPRITE_8:-detent-release-ci-8}"
-  "${DETENT_RELEASE_SPRITE_9:-detent-release-ci-9}"
+  "${DETENT_RELEASE_SPRITE_5:-detent-release-ci-7}"
+  "${DETENT_RELEASE_SPRITE_6:-detent-release-ci-8}"
 )
 modes=(
   "lint-build"
   "app-browser"
   "race-1"
   "race-2"
-  "hubserver-1"
-  "hubserver-2"
-  "hubserver-3"
-  "full-1"
   "full-2"
+  "full-1"
 )
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
@@ -42,8 +36,28 @@ context=scheduled-full-ci
 if [ "$branch" = develop ]; then context=develop-full-ci; fi
 
 log_dir="$(mktemp -d "${TMPDIR:-/tmp}/detent-sprite-fanout.XXXXXX")"
-passed_lanes="$(gh api "repos/$repository/commits/$sha/status" --jq '[.statuses[] | select(.state == "success") | .context] | .[]' 2>/dev/null || true)"
-echo "Fan-out validating $branch @ $sha across 9 Sprites:"
+now="$(date -u +%s)"
+status_json="$(gh api "repos/$repository/commits/$sha/status" 2>/dev/null || true)"
+passed_lanes=""
+if [ -n "$status_json" ]; then
+  passed_lanes="$(jq -r --argjson now "$now" '
+    (.statuses // [])[]
+    | select(
+        .state == "success"
+        and ((.created_at | strings | fromdateiso8601?) as $ts
+             | $ts != null and $ts <= $now and $ts >= ($now - 86400))
+      )
+    | .context
+  ' <<< "$status_json" 2>/dev/null || true)"
+fi
+platform_fresh=0
+if printf '%s\n' "$passed_lanes" | grep -Fxq "platform-full-ci"; then
+  platform_fresh=1
+fi
+if [ "$platform_fresh" -eq 0 ]; then
+  passed_lanes=""
+fi
+echo "Fan-out validating $branch @ $sha across 6 Sprites:"
 for idx in "${!sprites[@]}"; do
   lane_ctx="sprite-ci/${modes[$idx]}"
   if printf '%s\n' "$passed_lanes" | grep -Fxq "$lane_ctx"; then
@@ -61,11 +75,19 @@ run_on_sprite() {
   local remote_cmd
   remote_cmd=$(cat <<'EOF'
 set -euo pipefail
-sudo mkdir -p /mnt/cgroup2
+sudo mkdir -p /mnt/cgroup2 /mnt/ci-tmp
 if ! mountpoint -q /mnt/cgroup2; then
   sudo mount -t cgroup2 none /mnt/cgroup2
 fi
+if ! mountpoint -q /mnt/ci-tmp; then
+  sudo mount -t tmpfs -o size=12G,mode=1777 tmpfs /mnt/ci-tmp
+else
+  sudo rm -rf /mnt/ci-tmp/* 2>/dev/null || true
+  sudo mount -o remount,size=12G /mnt/ci-tmp 2>/dev/null || true
+fi
+sudo rmdir /mnt/cgroup2/sprite-system/detent-release-ci/detent-validation-* 2>/dev/null || true
 sudo mkdir -p /mnt/cgroup2/sprite-system/detent-release-ci/detent-runner
+python3 -c 'b = bytes([1]) * (6 * 1024 * 1024 * 1024); del b' 2>/dev/null || true
 echo "+memory +pids" | sudo tee /mnt/cgroup2/cgroup.subtree_control >/dev/null || true
 echo "+memory +pids" | sudo tee /mnt/cgroup2/sprite-system/cgroup.subtree_control >/dev/null || true
 echo "+memory +pids" | sudo tee /mnt/cgroup2/sprite-system/detent-release-ci/cgroup.subtree_control >/dev/null
@@ -85,25 +107,31 @@ exec sudo --preserve-env=ORIG_PATH,DETENT_BRANCH,DETENT_SHA,DETENT_MODE unshare 
 set -euo pipefail
 umask 0022
 export PATH="/usr/local/go/bin:/usr/lib/postgresql/17/bin:$ORIG_PATH"
-export PLAYWRIGHT_BROWSERS_PATH=/home/sprite/.cache/ms-playwright
-export GOCACHE=/home/sprite/.cache/detent-validate/go-build
-export GOLANGCI_LINT_CACHE=/home/sprite/.cache/detent-validate/golangci-lint
-export DETENT_TOOLS_CACHE=/home/sprite/.cache/detent-validate/tools
-export XDG_CACHE_HOME=/home/sprite/.cache/detent-validate/xdg
-gocache_mb=$(du -sm "$GOCACHE" 2>/dev/null | awk "{print \$1}" || echo 0)
-lintcache_mb=$(du -sm "$GOLANGCI_LINT_CACHE" 2>/dev/null | awk "{print \$1}" || echo 0)
-if [ "${gocache_mb:-0}" -gt 4096 ]; then
-  rm -rf "$GOCACHE"
+export PLAYWRIGHT_BROWSERS_PATH=/tmp/detent-cache/ms-playwright
+export GOMODCACHE=/tmp/detent-cache/gomod
+export GOCACHE=/tmp/detent-cache/go-build
+export GOLANGCI_LINT_CACHE=/tmp/detent-cache/golangci-lint
+export DETENT_TOOLS_CACHE=/tmp/detent-cache/tools
+export XDG_CACHE_HOME=/tmp/detent-cache/xdg
+rm -rf /home/sprite/detent/tmp/fanout.* /mnt/ci-tmp/detent-fanout.* 2>/dev/null || true
+mkdir -p -m 700 "$GOMODCACHE" "$GOCACHE" "$GOLANGCI_LINT_CACHE" "$DETENT_TOOLS_CACHE" "$XDG_CACHE_HOME" "$PLAYWRIGHT_BROWSERS_PATH" /home/sprite/detent/tmp
+if command -v ci-cache >/dev/null 2>&1; then
+  cache_pids=()
+  ci-cache pull shared/gomod.tar.zst "$GOMODCACHE" & cache_pids+=($!)
+  ci-cache pull detent/tools.tar.zst "$DETENT_TOOLS_CACHE" & cache_pids+=($!)
+  ci-cache pull detent/go-build.tar.zst "$GOCACHE" & cache_pids+=($!)
+  if [ "$DETENT_MODE" = "lint-build" ]; then
+    ci-cache pull detent/golangci-lint.tar.zst "$GOLANGCI_LINT_CACHE" & cache_pids+=($!)
+  fi
+  if [ "$DETENT_MODE" = "app-browser" ]; then
+    ci-cache pull shared/ms-playwright.tar.zst "$PLAYWRIGHT_BROWSERS_PATH" & cache_pids+=($!)
+  fi
+  for cp in "${cache_pids[@]}"; do wait "$cp" || true; done
 fi
-if [ "${lintcache_mb:-0}" -gt 2048 ]; then
-  rm -rf "$GOLANGCI_LINT_CACHE"
-fi
-rm -rf /home/sprite/detent/tmp/fanout.* 2>/dev/null || true
-mkdir -p -m 700 "$GOCACHE" "$GOLANGCI_LINT_CACHE" "$DETENT_TOOLS_CACHE" "$XDG_CACHE_HOME" /home/sprite/detent/tmp
 cd /home/sprite/detent
 git gc --auto --quiet || true
 git fetch origin "+refs/heads/$DETENT_BRANCH:refs/remotes/origin/$DETENT_BRANCH"
-out=$(mktemp -d /home/sprite/detent/tmp/fanout.XXXXXX)
+out=$(mktemp -d /mnt/ci-tmp/detent-fanout.XXXXXX)
 chmod 700 "$out"
 wt="$out/source"
 export TMPDIR="$out/tmp"
@@ -111,6 +139,8 @@ mkdir -p -m 700 "$TMPDIR"
 cleanup() {
   git -C /home/sprite/detent worktree remove --force "$wt" >/dev/null 2>&1 || true
   rm -rf "$out"
+  chmod -R u+w /tmp/detent-cache 2>/dev/null || true
+  rm -rf /tmp/detent-cache 2>/dev/null || true
 }
 trap cleanup EXIT
 git worktree add --detach "$wt" "$DETENT_SHA"
@@ -119,32 +149,43 @@ case "$DETENT_MODE" in
   lint-build)
     make build TEST_PROCS=12
     DETENT_ONLY_STEPS=assets,generated,migrations,build,vet,lint,windows-build-amd64,windows-build-arm64,windows-vet make check-release TEST_PROCS=12 ASSETS_PREPARED=true
+    DETENT_HUBSERVER_SHARD=1/3 TEST_PARALLEL=12 HUBSERVER_TEST_TIMEOUT=5m bash scripts/check-release.sh 12 hubserver-shard
+    if command -v ci-cache >/dev/null 2>&1; then
+      ci-cache push shared/gomod.tar.zst "$GOMODCACHE" 4096 || true
+      ci-cache push detent/tools.tar.zst "$DETENT_TOOLS_CACHE" 1024 || true
+      ci-cache push detent/golangci-lint.tar.zst "$GOLANGCI_LINT_CACHE" 2048 || true
+      ci-cache push detent/go-build.tar.zst "$GOCACHE" 3072 || true
+    fi
     ;;
   app-browser)
     make assets
     DETENT_ONLY_STEPS=assets,app,browser,subprocess-lifecycle make check-release TEST_PROCS=12 ASSETS_PREPARED=true
+    DETENT_HUBSERVER_SHARD=2/3 TEST_PARALLEL=12 HUBSERVER_TEST_TIMEOUT=5m bash scripts/check-release.sh 12 hubserver-shard
     ;;
   race-1)
-    DETENT_RACE_SHARD=1/2 TEST_PARALLEL=4 bash scripts/check-release.sh 8 race
+    DETENT_RACE_SHARD=1/2 TEST_PARALLEL=4 RACE_TEST_TIMEOUT=14m bash scripts/check-release.sh 8 race
+    DETENT_HUBSERVER_SHARD=3/3 TEST_PARALLEL=12 HUBSERVER_TEST_TIMEOUT=5m bash scripts/check-release.sh 12 hubserver-shard
     ;;
   race-2)
-    DETENT_RACE_SHARD=2/2 TEST_PARALLEL=4 bash scripts/check-release.sh 8 race
-    ;;
-  hubserver-1)
-    DETENT_HUBSERVER_SHARD=1/3 TEST_PARALLEL=12 bash scripts/check-release.sh 12 hubserver-shard
-    ;;
-  hubserver-2)
-    DETENT_HUBSERVER_SHARD=2/3 TEST_PARALLEL=12 bash scripts/check-release.sh 12 hubserver-shard
-    ;;
-  hubserver-3)
-    DETENT_HUBSERVER_SHARD=3/3 TEST_PARALLEL=12 bash scripts/check-release.sh 12 hubserver-shard
+    DETENT_RACE_SHARD=2/2 TEST_PARALLEL=4 RACE_TEST_TIMEOUT=14m bash scripts/check-release.sh 8 race
     ;;
   full-1)
-    DETENT_FULL_EXCLUDE_HUBSERVER=true DETENT_FULL_EXCLUDE_WORKSPACE=true DETENT_FULL_SHARD=1/2 TEST_PARALLEL=2 bash scripts/check-release.sh 4 full
-    env -u DETENT_API_TOKEN go test -p 1 -parallel 1 -timeout=15m ./internal/workspace
+    DETENT_FULL_EXCLUDE_HUBSERVER=true DETENT_FULL_EXCLUDE_WORKSPACE=true DETENT_FULL_SHARD=1/2 TEST_PARALLEL=2 TEST_TIMEOUT=14m bash scripts/check-release.sh 4 full
+    python3 -c "b = bytes([1]) * (6 * 1024 * 1024 * 1024); del b" 2>/dev/null || true
+    (while sleep 15; do python3 -c "b = bytes([1]) * (4 * 1024 * 1024 * 1024); del b" 2>/dev/null || true; done) &
+    keep_pid=$!
+    trap "kill $keep_pid 2>/dev/null || true; cleanup" EXIT
+    env -u DETENT_API_TOKEN DETENT_TEST_POSTGRES=binary go test -p 1 -parallel 1 -timeout=5m ./internal/workspace/validationcmd ./internal/workspace/landing ./internal/workspace
+    kill "$keep_pid" 2>/dev/null || true
     ;;
   full-2)
-    DETENT_FULL_EXCLUDE_HUBSERVER=true DETENT_FULL_EXCLUDE_WORKSPACE=true DETENT_FULL_SHARD=2/2 TEST_PARALLEL=2 bash scripts/check-release.sh 4 full
+    DETENT_FULL_EXCLUDE_HUBSERVER=true DETENT_FULL_EXCLUDE_WORKSPACE=true DETENT_FULL_SHARD=2/2 TEST_PARALLEL=2 TEST_TIMEOUT=14m bash scripts/check-release.sh 4 full
+    python3 -c "b = bytes([1]) * (6 * 1024 * 1024 * 1024); del b" 2>/dev/null || true
+    (while sleep 15; do python3 -c "b = bytes([1]) * (4 * 1024 * 1024 * 1024); del b" 2>/dev/null || true; done) &
+    keep_pid=$!
+    trap "kill $keep_pid 2>/dev/null || true; cleanup" EXIT
+    env -u DETENT_API_TOKEN DETENT_TEST_POSTGRES=binary go test -p 1 -parallel 1 -timeout=6m ./internal/cli
+    kill "$keep_pid" 2>/dev/null || true
     ;;
 esac
 if [ "$(git rev-parse HEAD)" != "$DETENT_SHA" ] || [ -n "$(git status --porcelain)" ]; then
@@ -162,12 +203,14 @@ started=$SECONDS
 pids=()
 logs=()
 skipped=()
+skipped_count=0
 for idx in "${!sprites[@]}"; do
   lane_ctx="sprite-ci/${modes[$idx]}"
   log_file="$log_dir/${modes[$idx]}.log"
   logs+=("$log_file")
   if printf '%s\n' "$passed_lanes" | grep -Fxq "$lane_ctx"; then
     skipped+=(1)
+    skipped_count=$((skipped_count + 1))
     pids+=("")
     : > "$log_file"
   else
@@ -202,12 +245,19 @@ elapsed=$((SECONDS - started))
 minutes=$(((elapsed + 59) / 60))
 state=success
 description="Sprite 9-way fan-out on $org in ${minutes}m (${elapsed}s)"
+platform_description="Linux Sprites success, Windows cross-build/vet success on $org in ${minutes}m"
 if [ "$failed" -ne 0 ]; then
   state=failure
   description="Sprite 9-way fan-out failed after ${minutes}m (${summary[*]})"
+  platform_description="Linux Sprites failure after ${minutes}m (${summary[*]})"
 fi
 gh api -X POST "repos/$repository/statuses/$sha" -f context="$context" -f state="$state" -f description="${description:0:140}" >/dev/null
-echo "Posted $context=$state on $sha in ${minutes}m (${elapsed}s). Logs: $log_dir"
+if [ "$state" = failure ] || [ "$platform_fresh" -eq 0 ] || [ "$skipped_count" -eq 0 ]; then
+  gh api -X POST "repos/$repository/statuses/$sha" -f context=platform-full-ci -f state="$state" -f description="${platform_description:0:140}" >/dev/null
+  echo "Posted $context=$state and platform-full-ci=$state on $sha in ${minutes}m (${elapsed}s). Logs: $log_dir"
+else
+  echo "Posted $context=$state (preserved existing platform-full-ci) on $sha in ${minutes}m (${elapsed}s). Logs: $log_dir"
+fi
 
 if [ "$state" = failure ]; then
   for idx in "${!logs[@]}"; do

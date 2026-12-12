@@ -257,3 +257,26 @@ func TestRunnerEnrollmentIsolationSelection(t *testing.T) {
 		})
 	}
 }
+
+func TestEnrollmentWithinGrant(t *testing.T) {
+	t.Parallel()
+	limited := &apikey.KeyAuthority{RunnerProjects: []string{"prj_first", "prj_second"}}
+	for _, test := range []struct {
+		name    string
+		key     *apikey.KeyAuthority
+		request runnerauth.EnrollmentRequest
+		want    bool
+	}{
+		{"no entry key", nil, runnerauth.EnrollmentRequest{Scope: "organization"}, true},
+		{"grant for every project", &apikey.KeyAuthority{}, runnerauth.EnrollmentRequest{Scope: "organization"}, true},
+		{"limited grant within its projects", limited, runnerauth.EnrollmentRequest{Scope: "projects", ProjectIDs: []tracker.ProjectID{"prj_second"}}, true},
+		{"limited grant with default scope", limited, runnerauth.EnrollmentRequest{ProjectIDs: []tracker.ProjectID{"prj_first"}}, true},
+		{"limited grant for the organization", limited, runnerauth.EnrollmentRequest{Scope: "organization"}, false},
+		{"limited grant with no projects", limited, runnerauth.EnrollmentRequest{Scope: "projects"}, false},
+		{"limited grant outside its projects", limited, runnerauth.EnrollmentRequest{Scope: "projects", ProjectIDs: []tracker.ProjectID{"prj_first", "prj_other"}}, false},
+	} {
+		if got := enrollmentWithinGrant(test.key, test.request); got != test.want {
+			t.Errorf("%s: enrollmentWithinGrant = %t, want %t", test.name, got, test.want)
+		}
+	}
+}

@@ -771,6 +771,63 @@ func TestWaitForDispatchQuiescedHonorsContext(t *testing.T) {
 	close(runner.release)
 }
 
+func TestInterruptRunningCancelsActiveSessionWithoutDraining(t *testing.T) {
+	t.Parallel()
+
+	issue := testIssue("issue-interrupt", "example-org/example-project#42", "In Progress")
+	tracker := newFakeConnector(issue)
+	runner := newBlockingRunner()
+
+	orch, err := orchestrator.New(orchestrator.Config{
+		PollInterval:        5 * time.Millisecond,
+		MaxConcurrentAgents: 1,
+		ActiveStates:        []string{"In Progress"},
+		TerminalStates:      []string{"Done", "Cancelled", "Canceled", "Closed"},
+	}, orchestrator.Dependencies{
+		Connector: tracker,
+		Runner:    runner,
+	})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	stop := runOrchestrator(t, orch)
+
+	receiveRunRequest(t, runner.started)
+	waitForState(t, orch, func(state orchestrator.State) bool {
+		_, running := state.Running[issue.ID]
+		return running
+	})
+
+	canceledCtx, cancelNow := context.WithCancel(context.Background())
+	cancelNow()
+	if err := orch.InterruptRunning(canceledCtx, "runner.update_drain"); !errors.Is(err, context.Canceled) {
+		stop()
+		t.Fatalf("InterruptRunning(canceled) error = %v, want context.Canceled", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := orch.InterruptRunning(ctx, "runner.update_drain"); err != nil {
+		stop()
+		t.Fatalf("InterruptRunning() error = %v", err)
+	}
+
+	state, err := orch.State(context.Background())
+	if err != nil {
+		stop()
+		t.Fatalf("State() error = %v", err)
+	}
+	if state.Draining {
+		stop()
+		t.Fatal("State().Draining = true, want false")
+	}
+
+	stop()
+	if err := orch.InterruptRunning(context.Background(), "runner.update_drain"); !errors.Is(err, orchestrator.ErrStopped) {
+		t.Fatalf("InterruptRunning(stopped) error = %v, want ErrStopped", err)
+	}
+}
+
 func TestForceQuitInterruptsRunningSessionAndAbandonsClaim(t *testing.T) {
 	t.Parallel()
 

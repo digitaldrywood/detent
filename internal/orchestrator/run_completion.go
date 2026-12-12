@@ -470,7 +470,7 @@ func (o *Orchestrator) handleRunResult(ctx context.Context, state *State, event 
 				o.recordMergeFailed(state, running.Issue, event.CompletedAt, "runner_failed", event.Err)
 			}
 			if mergeWorkerIssue(running.Issue) && attempt > maxMergeWorkerRunnerFailures {
-				if o.blockExhaustedMergeWorker(ctx, state, running, event, mergeWorkerRetryExhaustedReason, attempt, event.Err) {
+				if o.retryMachineCompletion(ctx, state, event, running, attempt, errorString(event.Err)) {
 					return
 				}
 			}
@@ -1250,7 +1250,7 @@ func (o *Orchestrator) pollMergeWorkerCurrentHeadCI(
 			WorkerHost: retry.WorkerHost,
 			DiffStats:  state.DiffStats[issue.ID],
 		}
-		if o.blockExhaustedMergeWorker(ctx, state, running, runpkg.Completion{IssueID: running.Issue.ID, CompletedAt: now, Err: err}, mergeWorkerCurrentHeadCIWaitExceededReason, retry.Attempt, err) {
+		if o.retryMachineCompletion(ctx, state, runpkg.Completion{IssueID: running.Issue.ID, CompletedAt: now, Err: err}, running, retry.Attempt, errorString(err)) {
 			return retry, true, mergeWorkerCurrentHeadCIWaitExceededReason
 		}
 	}
@@ -1466,7 +1466,7 @@ func (o *Orchestrator) failProgrammaticMergeWorkerResult(
 	o.recordMergeFailed(state, running.Issue, event.CompletedAt, reason, err)
 	attempt := nextAttempt(running.Attempt)
 	if attempt > maxMergeWorkerRunnerFailures {
-		if o.blockExhaustedMergeWorker(ctx, state, running, event, mergeWorkerRetryExhaustedReason, attempt, err) {
+		if o.retryMachineCompletion(ctx, state, event, running, attempt, errorString(err)) {
 			return
 		}
 	}
@@ -1872,7 +1872,7 @@ func (o *Orchestrator) handleIncompleteMergeWorkerResult(
 	o.recordMergeFailed(state, running.Issue, event.CompletedAt, "terminal_state_missing", err)
 	attempt := nextAttempt(running.Attempt)
 	if attempt > maxMergeWorkerRunnerFailures {
-		if o.blockExhaustedMergeWorker(ctx, state, running, event, mergeWorkerRetryExhaustedReason, attempt, err) {
+		if o.retryMachineCompletion(ctx, state, event, running, attempt, errorString(err)) {
 			return
 		}
 	}
@@ -1882,18 +1882,6 @@ func (o *Orchestrator) handleIncompleteMergeWorkerResult(
 		Event:   "merge_worker_terminal_state_missing",
 		Message: "merge worker completed without terminal state for " + issueLabel(running.Issue),
 	})
-}
-
-func (o *Orchestrator) blockExhaustedMergeWorker(
-	ctx context.Context,
-	state *State,
-	running Running,
-	event runpkg.Completion,
-	reasonCode string,
-	attempt int,
-	err error,
-) bool {
-	return o.retryMachineCompletion(ctx, state, event, running, attempt, errorString(err))
 }
 
 func errorString(err error) string {

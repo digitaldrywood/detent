@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -31,7 +32,9 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/hubrecords"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
 	"github.com/digitaldrywood/detent/internal/hubserver/leasestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/postgres"
 	"github.com/digitaldrywood/detent/internal/hubserver/projectstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/runnerfleet"
 	"github.com/digitaldrywood/detent/internal/hubserver/runnerstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/viewstore"
@@ -666,20 +669,28 @@ func TestNativeClaimTenantPersistsProviderReservationAtomicallyAndReplaysIt(t *t
 		return nil
 	}
 	for _, test := range []struct {
-		name      string
-		breakFn   func(context.Context) error
-		restoreFn func(context.Context) error
-		wantItems int
+		name           string
+		breakFn        func(context.Context) error
+		restoreFn      func(context.Context) error
+		wantItems      int
+		wantIncomplete bool
 	}{
-		{"linked_source", func(ctx context.Context) error { return seedMissingLinkedSource(ctx, items[:1], 50) }, func(ctx context.Context) error { return restoreIssueRevisions(ctx, items[:1]) }, 1},
-		{"all_linked_sources", func(ctx context.Context) error { return seedMissingLinkedSource(ctx, items[:2], 51) }, func(ctx context.Context) error { return restoreIssueRevisions(ctx, items[:2]) }, 0},
+		{"linked_source", func(ctx context.Context) error { return seedMissingLinkedSource(ctx, items[:1], 50) }, func(ctx context.Context) error { return restoreIssueRevisions(ctx, items[:1]) }, 2, false},
+		{"all_linked_sources", func(ctx context.Context) error { return seedMissingLinkedSource(ctx, items[:2], 51) }, func(ctx context.Context) error { return restoreIssueRevisions(ctx, items[:2]) }, 2, false},
 		{"item_version", func(ctx context.Context) error {
 			_, err := admin.ExecContext(ctx, "UPDATE issues SET revision=revision+100 WHERE organization_id=$1 AND native_id=$2", organization.ID, items[0].WorkItemID)
 			return err
 		}, func(ctx context.Context) error {
 			_, err := admin.ExecContext(ctx, "UPDATE issues SET revision=revision-100 WHERE organization_id=$1 AND native_id=$2", organization.ID, items[0].WorkItemID)
 			return err
-		}, 1},
+		}, 1, true},
+		{"all_item_versions", func(ctx context.Context) error {
+			_, err := admin.ExecContext(ctx, "UPDATE issues SET revision=revision+100 WHERE organization_id=$1 AND project_id=(SELECT project_id FROM issues WHERE organization_id=$1 AND native_id=$2)", organization.ID, items[0].WorkItemID)
+			return err
+		}, func(ctx context.Context) error {
+			_, err := admin.ExecContext(ctx, "UPDATE issues SET revision=revision-100 WHERE organization_id=$1 AND project_id=(SELECT project_id FROM issues WHERE organization_id=$1 AND native_id=$2)", organization.ID, items[0].WorkItemID)
+			return err
+		}, 0, true},
 	} {
 		t.Run("preview_missing_"+test.name, func(t *testing.T) {
 			if err := test.breakFn(t.Context()); err != nil {
@@ -704,12 +715,27 @@ func TestNativeClaimTenantPersistsProviderReservationAtomicallyAndReplaysIt(t *t
 				if len(page.Items) != test.wantItems || test.wantItems == 1 && page.Items[0].WorkItemID != items[1].WorkItemID || page.Next == 0 {
 					t.Fatalf("incomplete candidate affected valid results or cursor: %+v", page)
 				}
-				if !strings.Contains(logs.String(), "skip incomplete preview candidate") || !strings.Contains(logs.String(), string(items[0].WorkItemID)) {
-					t.Fatalf("missing candidate diagnostic: %s", logs.String())
+				if test.wantIncomplete {
+					if !strings.Contains(logs.String(), "skip incomplete preview candidate") || !strings.Contains(logs.String(), string(items[0].WorkItemID)) {
+						t.Fatalf("missing candidate diagnostic: %s", logs.String())
+					}
+				} else {
+					for _, item := range page.Items {
+						if item.LinkedSource != nil {
+							t.Fatalf("missing linked_issue_sources row left LinkedSource populated on %s: %+v", item.WorkItemID, item.LinkedSource)
+						}
+					}
 				}
 			}
-			if _, err := service.readNativeClaimPlan(t.Context(), scope, request, now); !errors.Is(err, corestore.ErrNotFound) {
-				t.Fatalf("claim plan accepted missing related data: %v", err)
+			plan, err := service.readNativeClaimPlan(t.Context(), scope, request, now)
+			if test.wantIncomplete {
+				if !errors.Is(err, corestore.ErrNotFound) {
+					t.Fatalf("claim plan accepted missing related data: %v", err)
+				}
+			} else if err != nil {
+				t.Fatalf("claim plan rejected missing optional linked source: %v", err)
+			} else if plan.Linked != nil || plan.Issue.LinkedSource != nil {
+				t.Fatalf("claim plan kept stale linked source: linked=%+v issue=%+v", plan.Linked, plan.Issue.LinkedSource)
 			}
 		})
 	}
@@ -949,21 +975,6 @@ func TestNativeClaimTenantPersistsProviderReservationAtomicallyAndReplaysIt(t *t
 		t.Fatal(err)
 	}
 	unqualifiedRequest := tracker.NativeClaim{PolicyID: descriptor.ID, MachineID: binding.MachineID, SessionID: "session_unqualified", TTLSeconds: 300, ProtocolMajor: tracker.NativeProtocolMajor, Capabilities: []string{"native_issues", "scoped_collaboration", tracker.NativeExecutionCapability}}
-	_, err = service.claimNativeIssueTenant(t.Context(), scope, unqualifiedRequest, 5*time.Minute)
-	if !errors.Is(err, ErrNoClaimableWork) {
-		t.Fatalf("first bounded claim scan error=%v, want no claimable work after advancing cursor", err)
-	}
-	var cursor claimstore.SelectionCursor
-	if err := repository.ReadTenant(t.Context(), organization.ID, corestore.Serving, func(r tenantstore.Reader) error {
-		var err error
-		cursor, err = r.SelectionCursor(t.Context(), binding.RunnerID, project.ID)
-		return err
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if cursor.Position.WorkItemID == "" {
-		t.Fatal("first bounded claim scan did not persist its position")
-	}
 	unqualified, err := service.claimNativeIssueTenant(t.Context(), scope, unqualifiedRequest, 5*time.Minute)
 	if err != nil {
 		t.Fatalf("unqualified claim did not advance past the first 100 ineligible candidates: %v", err)
@@ -985,35 +996,32 @@ func TestNativeClaimTenantPersistsProviderReservationAtomicallyAndReplaysIt(t *t
 	wrapRequest := unqualifiedRequest
 	wrapRequest.SessionID = "session_wrap"
 	if _, err := service.claimNativeIssueTenant(t.Context(), scope, wrapRequest, 5*time.Minute); !errors.Is(err, ErrNoClaimableWork) {
-		t.Fatalf("claim after cursor end error=%v, want no claimable work", err)
+		t.Fatalf("claim after exhausting eligible candidates error=%v, want no claimable work", err)
 	}
 	if err := repository.ReadTenant(t.Context(), organization.ID, corestore.Serving, func(r tenantstore.Reader) error {
-		var err error
-		cursor, err = r.SelectionCursor(t.Context(), binding.RunnerID, project.ID)
-		return err
+		if _, err := r.SelectionCursor(t.Context(), binding.RunnerID, project.ID); !errors.Is(err, corestore.ErrNotFound) {
+			return fmt.Errorf("claim scan persisted selection cursor unexpectedly: %v", err)
+		}
+		return nil
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if cursor.Position.WorkItemID != "" {
-		t.Fatalf("exhausted claim cursor did not wrap: %+v", cursor.Position)
+	cursor := claimstore.SelectionCursor{
+		OrganizationID: organization.ID,
+		RunnerID:       binding.RunnerID,
+		ProjectID:      project.ID,
+		SourceRevision: strings.Repeat("a", 64),
+		Position:       claimstore.CandidateCursor{WorkItemID: items[1].WorkItemID, SourceRevision: 1, Created: now},
 	}
-	originalSourceRevision := cursor.SourceRevision
-	changedSourceRequest := unqualifiedRequest
-	changedSourceRequest.SessionID = "session_changed_query"
-	changedSourceRequest.WorkflowStates = []string{"Todo"}
-	_, err = service.claimNativeIssueTenant(t.Context(), scope, changedSourceRequest, 5*time.Minute)
-	if !errors.Is(err, ErrNoClaimableWork) {
-		t.Fatalf("claim after query source change error=%v, want no claimable work", err)
-	}
-	if err := repository.ReadTenant(t.Context(), organization.ID, corestore.Serving, func(r tenantstore.Reader) error {
-		var err error
-		cursor, err = r.SelectionCursor(t.Context(), binding.RunnerID, project.ID)
+	if err := repository.WriteTenant(t.Context(), organization.ID, corestore.Serving, func(w tenantstore.Writer) error {
+		written, err := w.PutSelectionCursor(t.Context(), cursor, 0)
+		if err != nil || !written {
+			return fmt.Errorf("seed selection cursor written=%v err=%v", written, err)
+		}
+		cursor, err = w.SelectionCursor(t.Context(), binding.RunnerID, project.ID)
 		return err
 	}); err != nil {
 		t.Fatal(err)
-	}
-	if cursor.SourceRevision == originalSourceRevision || cursor.Position.WorkItemID == "" {
-		t.Fatalf("claim cursor did not reset and advance for changed query: %+v", cursor)
 	}
 	results := make(chan bool, 2)
 	errorsFound := make(chan error, 2)
@@ -1333,6 +1341,7 @@ func TestNativeClaimContractRefusalDoesNotFailCandidateScan(t *testing.T) {
 		var issue tracker.NativeIssue
 		decodeHubResponse(t, response, &issue)
 		request := providerClaim(runner, issue, "compatible-source")
+		request.Assignees = []string{"worker-a"}
 		preview := tracker.NativeCapacityPreview{NativeClaim: request, Limit: 10}
 		preview.SessionID = ""
 		response = performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/claims/preview", runner.redemption.Credential, preview)
@@ -1744,5 +1753,132 @@ func storeClaimPreviewRevision(t *testing.T, f nativeFixture, issue tracker.Nati
 		return err
 	}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+type providerLockHookRepository struct {
+	*postgres.Repository
+	beforeLock func(runnerstore.ProviderAccountKey) error
+}
+
+func (r *providerLockHookRepository) WriteRunnerCommand(ctx context.Context, organization tracker.OrganizationID, credentialID, runnerID string, write func(context.Context, tenantstore.Writer) error) error {
+	return r.Repository.WriteRunnerCommand(ctx, organization, credentialID, runnerID, func(ctx context.Context, w tenantstore.Writer) error {
+		return write(ctx, &providerLockHookWriter{
+			Writer:                    w,
+			ProviderDeclarationWriter: w.(runnerstore.ProviderDeclarationWriter),
+			CheckpointAttemptReader:   w.(leasestore.CheckpointAttemptReader),
+			SpriteReader:              w.(postgres.SpriteReader),
+			beforeLock:                r.beforeLock,
+		})
+	})
+}
+
+type providerLockHookWriter struct {
+	tenantstore.Writer
+	runnerstore.ProviderDeclarationWriter
+	leasestore.CheckpointAttemptReader
+	postgres.SpriteReader
+	beforeLock func(runnerstore.ProviderAccountKey) error
+}
+
+func (w *providerLockHookWriter) LockRunnerProviderAccount(ctx context.Context, key runnerstore.ProviderAccountKey, now time.Time) (runnerstore.ProviderAccountCapacity, error) {
+	if w.beforeLock != nil {
+		if err := w.beforeLock(key); err != nil {
+			return runnerstore.ProviderAccountCapacity{}, err
+		}
+	}
+	return w.Writer.LockRunnerProviderAccount(ctx, key, now)
+}
+
+func TestNativeClaimEmptyToSharedProviderTransitionRefusesStaleClaim(t *testing.T) {
+	t.Parallel()
+	f := newNativeFixture(t, nil, "", "Empty to shared transition")
+	service := f.service
+	now := service.config.Clock()
+
+	enroll := func(name string, report providercapacity.Report) runnerFixture {
+		t.Helper()
+		r := prepareRunner(t, f, runnerauth.Read, runnerauth.Claim, runnerauth.Heartbeat, runnerauth.Events)
+		r.redemption.Hostname = name
+		r.redemption.Capacity = 2
+		r.enroll(t)
+		publishCapacity(t, f, r, report)
+		return r
+	}
+
+	runnerA := enroll("runner-a", providercapacity.Report{
+		Provider: "openai", Backend: "codex", AccountAlias: "acct-a", SharedAccountAlias: "shared-pool",
+		MaxConcurrent: 1, Availability: "available", ObservedAt: now, Models: []string{"test-model", "provider_default"},
+	})
+	runnerB := enroll("runner-b", providercapacity.Report{
+		Provider: "openai", Backend: "codex", AccountAlias: "acct-b", SharedAccountAlias: "",
+		MaxConcurrent: 1, Availability: "available", ObservedAt: now, Models: []string{"test-model", "provider_default"},
+	})
+
+	issue1 := f.create(t, "alpha-1")
+	issue2 := f.create(t, "alpha-2")
+
+	claimA := performHubAPIRequest(t, service, http.MethodPost, f.base+"/claims", runnerA.redemption.Credential, providerClaim(runnerA, issue1, "alpha-1"))
+	requireNativeStatus(t, claimA, http.StatusOK)
+
+	declPath := "/api/v2/organizations/" + string(f.project.OrganizationID) + "/provider-capacity"
+	originalRepo := service.config.TenantRepository.(*postgres.Repository)
+	var transitioned atomic.Bool
+	service.config.TenantRepository = &providerLockHookRepository{
+		Repository: originalRepo,
+		beforeLock: func(key runnerstore.ProviderAccountKey) error {
+			if key.RunnerID != runnerB.binding.RunnerID || key.SharedAccountAlias != "" {
+				return nil
+			}
+			if !transitioned.CompareAndSwap(false, true) {
+				return nil
+			}
+			resp := performHubAPIRequest(t, service, http.MethodPut, declPath, testHubAdminToken, runnerfleet.ProviderCapacityDeclarationSet{
+				Declarations: []providercapacity.Declaration{{
+					Provider:           "openai",
+					Backend:            "codex",
+					SharedAccountAlias: "shared-pool",
+					MaxConcurrent:      1,
+				}},
+			})
+			if resp.Code != http.StatusOK {
+				return fmt.Errorf("PUT provider-capacity status = %d body = %s", resp.Code, resp.Body.String())
+			}
+			return nil
+		},
+	}
+	t.Cleanup(func() { service.config.TenantRepository = originalRepo })
+
+	staleResp := performHubAPIRequest(t, service, http.MethodPost, f.base+"/claims", runnerB.redemption.Credential, providerClaim(runnerB, issue2, "alpha-2"))
+	service.config.TenantRepository = originalRepo
+
+	if !transitioned.Load() {
+		t.Fatalf("expected empty-to-shared declaration transition hook to fire before account lock (status=%d body=%s)", staleResp.Code, staleResp.Body.String())
+	}
+	requireNativeStatus(t, staleResp, http.StatusConflict)
+	var staleErr hubapi.NativeError
+	decodeHubResponse(t, staleResp, &staleErr)
+	if staleErr.Code != "provider_incompatible" {
+		t.Fatalf("stale empty-to-shared claim error = %+v, want provider_incompatible", staleErr)
+	}
+
+	var hasLease bool
+	if err := originalRepo.ReadTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(r tenantstore.Reader) error {
+		var err error
+		hasLease, err = r.RunnerHasActiveLease(t.Context(), runnerB.binding.RunnerID, now)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if hasLease {
+		t.Fatal("runnerB received an active lease despite empty-to-shared transition into a full pool")
+	}
+
+	retryResp := performHubAPIRequest(t, service, http.MethodPost, f.base+"/claims", runnerB.redemption.Credential, providerClaim(runnerB, issue2, "alpha-2"))
+	requireNativeStatus(t, retryResp, http.StatusConflict)
+	var retryErr hubapi.NativeError
+	decodeHubResponse(t, retryResp, &retryErr)
+	if retryErr.Code != "provider_capacity" {
+		t.Fatalf("post-transition claim error = %+v, want provider_capacity", retryErr)
 	}
 }

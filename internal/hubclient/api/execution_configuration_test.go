@@ -136,3 +136,72 @@ func TestExecutionConfigurationProtocol(t *testing.T) {
 		})
 	}
 }
+
+func TestReplacementClientResolvesApprovedInputPaths(t *testing.T) {
+	t.Parallel()
+	sources := config.ProjectDefinitionSources{
+		Workflow:  []byte("Run the approved work.\n"),
+		Config:    []byte("schema: 1\ntracker:\n  kind: hub_native\n  repository: example-org/example-project\nbudget:\n  pricing_path: config/approved.yaml\n"),
+		HasConfig: true, WorkflowPath: "WORKFLOW.md", ConfigPath: "detent.yaml",
+	}
+	shared, err := config.ParseProjectDefinition(sources)
+	if err != nil {
+		t.Fatal(err)
+	}
+	revision := strings.Repeat("a", 40)
+	shared.Definition.Revision = revision
+	descriptor, err := config.ResolvePolicy(shared)
+	if err != nil {
+		t.Fatal(err)
+	}
+	selection := config.ResolveCloudModelSelection(config.ModelSelection{}, config.ModelSelection{})
+	execution, err := config.NewExecutionConfiguration(shared, descriptor, selection)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, overlay string
+	}{
+		{name: "original client"},
+		{name: "replacement client", overlay: "schema: 1\nbudget:\n  pricing_path: config/conflicting.yaml\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			localSources := sources
+			localSources.LocalConfig, localSources.HasLocalConfig = []byte(tc.overlay), tc.overlay != ""
+			local, err := config.ParseProjectDefinition(localSources)
+			if err != nil {
+				t.Fatal(err)
+			}
+			client, err := New(Config{
+				URL: "https://execution.example.test", TokenSource: func() string { return "worker" },
+				HTTPClient: &http.Client{Transport: executionRoundTrip(func(req *http.Request) (*http.Response, error) {
+					w := httptest.NewRecorder()
+					switch req.URL.Path {
+					case "/api/v2/organizations/org_example/projects/prj_example":
+						_ = json.NewEncoder(w).Encode(tracker.NativeProject{})
+					case "/api/v2/organizations/org_example/projects/prj_example/policy":
+						_ = json.NewEncoder(w).Encode(policy.Approval{Policy: descriptor, ExecutionConfiguration: execution})
+					default:
+						t.Errorf("unexpected request %s", req.URL.Path)
+						w.WriteHeader(http.StatusNotFound)
+					}
+					return w.Result(), nil
+				})},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			native, err := client.Native("org_example", "prj_example")
+			if err != nil {
+				t.Fatal(err)
+			}
+			resolved, err := native.ResolveProjectWorkflow(t.Context(), local, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if resolved.Config.Budget.PricingPath != "config/approved.yaml" || resolved.Definition.Revision != revision || resolved.Config.Policy.ID != descriptor.ID {
+				t.Fatalf("resolved pricing path %q, revision %q, policy %q", resolved.Config.Budget.PricingPath, resolved.Definition.Revision, resolved.Config.Policy.ID)
+			}
+		})
+	}
+}

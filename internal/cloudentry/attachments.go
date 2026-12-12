@@ -13,6 +13,7 @@ import (
 	"mime"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -562,6 +563,10 @@ func (s *Service) removeAttachment(ctx context.Context, organization Organizatio
 	return nil
 }
 
+const supersededDiffFleetBudget = 500
+const supersededDiffOrgLimit = 50
+const supersededDiffMaxOrgsPerTick = 50
+
 func (s *Service) sweepAttachments(ctx context.Context) {
 	if (s.attachments == nil && s.config.ArchiveCredentials == nil) || s.config.Now().Before(s.attachmentSweepAt) {
 		return
@@ -572,6 +577,7 @@ func (s *Service) sweepAttachments(ctx context.Context) {
 		s.config.Logger.Warn("attachment retention registry unavailable")
 		return
 	}
+	s.pruneSupersededDiffs(ctx, organizations)
 	for _, organization := range organizations {
 		if organization.State != "ready" {
 			continue
@@ -580,6 +586,59 @@ func (s *Service) sweepAttachments(ctx context.Context) {
 			s.config.Logger.Warn("attachment retention failed", "organization", organization.ID)
 		}
 	}
+}
+
+func (s *Service) pruneSupersededDiffs(ctx context.Context, organizations []Organization) {
+	if len(organizations) == 0 {
+		return
+	}
+	start := 0
+	if s.diffSweepCursor != "" {
+		idx, found := slices.BinarySearchFunc(organizations, s.diffSweepCursor, func(o Organization, target string) int {
+			return strings.Compare(o.ID, target)
+		})
+		if found {
+			idx++
+		}
+		if idx < len(organizations) {
+			start = idx
+		}
+	}
+	remaining := supersededDiffFleetBudget
+	visited := 0
+	for offset := 0; offset < len(organizations) && remaining > 0 && visited < supersededDiffMaxOrgsPerTick; offset++ {
+		organization := organizations[(start+offset)%len(organizations)]
+		s.diffSweepCursor = organization.ID
+		visited++
+		if organization.State != "ready" {
+			continue
+		}
+		limit := min(supersededDiffOrgLimit, remaining)
+		pruned, err := s.pruneOrganizationSupersededDiffs(ctx, organization, limit)
+		if err != nil {
+			s.config.Logger.Warn("superseded diff retention failed", "organization", organization.ID)
+			remaining -= limit
+			continue
+		}
+		remaining -= pruned
+	}
+}
+
+func (s *Service) pruneOrganizationSupersededDiffs(ctx context.Context, organization Organization, limit int) (int, error) {
+	status, raw, err := s.serviceCall(ctx, organization, "/internal/v1/diff-bodies/prune", map[string]int{"limit": limit}, nil)
+	if err != nil {
+		return 0, err
+	}
+	if status != http.StatusOK {
+		return 0, errors.New("superseded diff retention unavailable")
+	}
+	var result struct {
+		Pruned int `json:"pruned"`
+	}
+	if err := json.Unmarshal(raw, &result); err != nil {
+		return 0, err
+	}
+	return result.Pruned, nil
 }
 
 func (s *Service) sweepOrganizationAttachments(ctx context.Context, organization Organization) error {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -11,11 +12,13 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 
+	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres/pgcore"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres/pgstoretest"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres/reportrecords"
 	"github.com/digitaldrywood/detent/internal/hubserver/reportstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
@@ -151,8 +154,8 @@ func TestAnalyticsResidenceIssuesShortCircuitsCreationLookup(t *testing.T) {
 	for rows.Next() {
 		var id, principal, initial string
 		var created, updated time.Time
-		var archived, terminal bool
-		if err := rows.Scan(&id, &created, &updated, &archived, &principal, &terminal, &initial); err != nil {
+		var archived, terminal, humanAssigned bool
+		if err := rows.Scan(&id, &created, &updated, &archived, &principal, &terminal, &initial, &humanAssigned); err != nil {
 			t.Fatal(err)
 		}
 		got[id] = initial
@@ -418,5 +421,190 @@ func TestCostSourcesReportAttemptCoveringPlanGuard(t *testing.T) {
 	}
 	if !foundIndexOnly || !strings.Contains(raw, "cost_sources_report_attempt_cov_idx") {
 		t.Fatalf("expected Index Only Scan on cost_sources_report_attempt_cov_idx:\n%s", raw)
+	}
+}
+
+func TestReadHistoryTransitionsOnlyUsesPartialIndexAndFiltersState(t *testing.T) {
+	t.Parallel()
+	admin := pgstoretest.Template.Database(t)
+	repository, _ := pgstoretest.RepositoryFor(t, admin, pgstoretest.SmallPool())
+	ctx := t.Context()
+	now := time.Date(2026, 12, 9, 19, 0, 0, 0, time.UTC)
+
+	orgs := []struct {
+		org     tracker.OrganizationID
+		project tracker.ProjectID
+	}{
+		{org: "org_rh_trans_first", project: "prj_rh_trans_first"},
+		{org: "org_rh_trans_second", project: "prj_rh_trans_second"},
+	}
+	for idx, tc := range orgs {
+		if _, err := admin.ExecContext(ctx, `INSERT INTO organizations(organization_id,name,local,created_at) VALUES($1,$2,false,$3)`, tc.org, fmt.Sprintf("Example History %d", idx), now); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := admin.ExecContext(ctx, `INSERT INTO projects(organization_id,id,name,profile) VALUES($1,$2,'Example Project','native')`, tc.org, tc.project); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := admin.ExecContext(ctx, `INSERT INTO project_workflow_states(organization_id,project_id,name,terminal,dispatchable,operator_only,board_rank)
+			VALUES($1,$2,'Todo',false,true,false,1),($1,$2,'Rework',false,true,false,2),($1,$2,'Done',true,false,false,3)`, tc.org, tc.project); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := admin.ExecContext(ctx, `INSERT INTO issues(organization_id,native_id,project_id,number,title,workflow_state_name,archived,created_at,native_updated_at)
+			VALUES($1,'wi_1',$2,1,'Example','Done',false,$3,$3)`, tc.org, tc.project, now.Add(-2*time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := admin.ExecContext(ctx, `INSERT INTO collaboration_events(organization_id,project_id,work_item_id,id,sequence,type,schema_version,actor_kind,actor_principal_id,from_state,to_state,recorded_at,payload_object_key,payload_sha256,payload_bytes,payload_content_bytes,payload_format_version)
+			SELECT $1,$2,'wi_1','ev_'||n,n,
+			       CASE WHEN n=1 THEN 'workflow.transitioned' WHEN n=2 THEN 'workflow.transitioned' WHEN n=3 THEN 'workflow.transitioned' ELSE 'scheduler.decision' END,
+			       1,'runner','run_1',
+			       CASE WHEN n=1 THEN 'Todo' WHEN n=2 THEN 'In Progress' WHEN n=3 THEN 'Rework' ELSE '' END,
+			       CASE WHEN n=1 THEN 'In Progress' WHEN n=2 THEN 'Rework' WHEN n=3 THEN 'Done' ELSE '' END,
+			       $3::timestamptz - ((400-n) || ' seconds')::interval,
+			       'orgs/'||$1||'/blobs/sha256/'||substr(lpad(to_hex(n),64,'0'),1,2)||'/'||lpad(to_hex(n),64,'0'),lpad(to_hex(n),64,'0'),2,2,1
+			FROM generate_series(1,300) n`, tc.org, tc.project, now); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := admin.ExecContext(ctx, `INSERT INTO report_event_facts(organization_id,event_id,rework_class,rework_kind)
+			SELECT $1,'ev_'||n,CASE WHEN n=2 THEN 'review_feedback' ELSE '' END,CASE WHEN n=2 THEN 'product' ELSE '' END
+			FROM generate_series(1,300) n`, tc.org); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := admin.ExecContext(ctx, `VACUUM ANALYZE collaboration_events, report_event_facts`); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range orgs {
+		t.Run(string(tc.org)+"/functional", func(t *testing.T) {
+			err := repository.ReadTenant(ctx, tc.org, corestore.Background, func(r tenantstore.Reader) error {
+				hr := r.(reportstore.HistoryReader)
+				base := reportstore.OverviewQuery{
+					Projects: []tracker.ProjectID{tc.project},
+					From:     now.Add(-3 * time.Hour),
+					Split:    now.Add(-3 * time.Hour),
+					To:       now.Add(time.Minute),
+					Limit:    100,
+				}
+				allHist, err := hr.ReadHistory(ctx, base)
+				if err != nil {
+					return err
+				}
+				if got := len(allHist[0].Issues[0].Events); got != 300 {
+					t.Fatalf("all events = %d, want 300", got)
+				}
+
+				transQ := base
+				transQ.TransitionsOnly = true
+				transHist, err := hr.ReadHistory(ctx, transQ)
+				if err != nil {
+					return err
+				}
+				if got := len(transHist[0].Issues[0].Events); got != 3 {
+					t.Fatalf("transitions-only events = %d, want 3", got)
+				}
+				for _, ev := range transHist[0].Issues[0].Events {
+					if ev.Type != "workflow.transitioned" {
+						t.Fatalf("unexpected event type %q in TransitionsOnly query", ev.Type)
+					}
+				}
+
+				reworkQ := transQ
+				reworkQ.ToState = "Rework"
+				reworkHist, err := hr.ReadHistory(ctx, reworkQ)
+				if err != nil {
+					return err
+				}
+				events := reworkHist[0].Issues[0].Events
+				if len(events) != 1 || events[0].ID != "ev_2" || events[0].ToState != "Rework" || events[0].Class.Name != "review_feedback" || events[0].Class.Kind != "product" {
+					t.Fatalf("rework events = %+v, want single ev_2 with rework metadata", events)
+				}
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+		})
+
+		for _, mode := range []string{"force_custom_plan", "force_generic_plan"} {
+			t.Run(string(tc.org)+"/plan/"+mode, func(t *testing.T) {
+				conn, err := admin.Conn(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer conn.Close()
+				stmtName := fmt.Sprintf("rh_trans_plan_%s_%s", tc.org, mode)
+				defer func() {
+					_, _ = conn.ExecContext(context.WithoutCancel(ctx), "DEALLOCATE "+stmtName)
+				}()
+				tx, err := conn.BeginTx(ctx, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() { _ = tx.Rollback() }()
+				if _, err := tx.ExecContext(ctx, `SET LOCAL ROLE detent_runtime_v2`); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := tx.ExecContext(ctx, `SELECT set_config('detent.organization_id', $1, true)`, string(tc.org)); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := tx.ExecContext(ctx, `SET LOCAL plan_cache_mode = `+mode); err != nil {
+					t.Fatal(err)
+				}
+				const planSQL = `SELECT e.work_item_id,e.id,e.version_id,e.recorded_at,e.type,e.from_state,e.to_state,coalesce(f.rework_class,''),coalesce(f.rework_kind,'')
+FROM unnest($2::text[],$3::text[]) AS item(project_id,work_item_id)
+CROSS JOIN LATERAL (SELECT e.organization_id,e.project_id,e.work_item_id,e.sequence,e.id,e.version_id,e.recorded_at,e.type,e.from_state,e.to_state FROM collaboration_events e
+ WHERE e.organization_id=$1 AND e.project_id=item.project_id AND e.work_item_id=item.work_item_id AND e.recorded_at<$4 AND e.type='workflow.transitioned' AND e.to_state=$6
+ ORDER BY e.sequence LIMIT $5) e
+LEFT JOIN LATERAL (SELECT f.rework_class,f.rework_kind FROM report_event_facts f WHERE f.organization_id=e.organization_id AND f.event_id=e.id AND (f.rework_class<>'' OR f.rework_kind<>'') LIMIT 1) f ON true
+ORDER BY e.project_id,e.work_item_id,e.sequence LIMIT $5`
+				if _, err := tx.ExecContext(ctx, `PREPARE `+stmtName+`(text,text[],text[],timestamptz,int,text) AS `+planSQL); err != nil {
+					t.Fatal(err)
+				}
+				var raw string
+				execSQL := fmt.Sprintf(`EXPLAIN (FORMAT JSON) EXECUTE %s('%s',ARRAY['%s']::text[],ARRAY['wi_1']::text[],'%s',10001,'Rework')`,
+					stmtName, tc.org, tc.project, now.Add(time.Minute).UTC().Format(time.RFC3339Nano))
+				if err := tx.QueryRowContext(ctx, execSQL).Scan(&raw); err != nil {
+					t.Fatal(err)
+				}
+				var plans []struct {
+					Plan map[string]any `json:"Plan"`
+				}
+				if err := json.Unmarshal([]byte(raw), &plans); err != nil {
+					t.Fatal(err)
+				}
+				var sawTransitionIdx, sawReworkIdx bool
+				var walk func(map[string]any)
+				walk = func(node map[string]any) {
+					nodeType, _ := node["Node Type"].(string)
+					relation, _ := node["Relation Name"].(string)
+					indexName, _ := node["Index Name"].(string)
+					if nodeType == "Seq Scan" && (relation == "collaboration_events" || relation == "report_event_facts") {
+						t.Fatalf("%s: unexpected Seq Scan on %s:\n%s", mode, relation, raw)
+					}
+					if relation == "collaboration_events" && indexName == "collaboration_events_report_first_transition" {
+						sawTransitionIdx = true
+					}
+					if relation == "report_event_facts" && indexName == "report_event_facts_rework_idx" {
+						sawReworkIdx = true
+					}
+					if children, ok := node["Plans"].([]any); ok {
+						for _, child := range children {
+							if m, ok := child.(map[string]any); ok {
+								walk(m)
+							}
+						}
+					}
+				}
+				for _, p := range plans {
+					walk(p.Plan)
+				}
+				if !sawTransitionIdx {
+					t.Fatalf("%s: expected collaboration_events_report_first_transition:\n%s", mode, raw)
+				}
+				if !sawReworkIdx {
+					t.Fatalf("%s: expected report_event_facts_rework_idx:\n%s", mode, raw)
+				}
+			})
+		}
 	}
 }

@@ -136,11 +136,25 @@ export function initialsOf(value: string): string {
  */
 export function AssigneeAvatar({
   name,
+  src,
   className,
 }: {
   readonly name: string;
+  readonly src?: string | null;
   readonly className?: string;
 }): React.ReactElement {
+  if (src) {
+    return (
+      <img
+        aria-hidden
+        alt=""
+        src={src}
+        loading="lazy"
+        data-testid="assignee-avatar"
+        className={cn("size-3.5 shrink-0 rounded-full object-cover", className)}
+      />
+    );
+  }
   return (
     <span
       aria-hidden

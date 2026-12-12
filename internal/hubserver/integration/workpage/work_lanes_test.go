@@ -48,7 +48,9 @@ func TestWorkListLaneSummariesCountTheFilteredPopulation(t *testing.T) {
 	}
 	leases := make([]tracker.NativeLease, 2)
 	for i := range leases {
-		response := f.Hub.Request(t, http.MethodPost, f.Base+"/claims", r.Redemption.Credential, hubfixture.ProviderClaim(r, items[i], fmt.Sprintf("session-%d", i)))
+		claim := hubfixture.ProviderClaim(r, items[i], fmt.Sprintf("session-%d", i))
+		claim.Assignees = []string{"lane-owner-0"}
+		response := f.Hub.Request(t, http.MethodPost, f.Base+"/claims", r.Redemption.Credential, claim)
 		hubfixture.RequireStatus(t, response, http.StatusOK)
 		hubfixture.Decode(t, response, &leases[i])
 		event := hubfixture.StartedEvent(leases[i])

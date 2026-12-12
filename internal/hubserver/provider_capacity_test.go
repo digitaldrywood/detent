@@ -163,6 +163,9 @@ func TestProviderQueueOrderAndSelectors(t *testing.T) {
 					if _, err := usagePostgresAdmin(t, f.service).ExecContext(t.Context(), "UPDATE issues SET native_created_at=$1 WHERE organization_id=$2 AND project_id=$3 AND native_id=$4", issue.CreatedAt, f.project.OrganizationID, f.project.ID, issue.WorkItemID); err != nil {
 						t.Fatal(err)
 					}
+					if _, err := usagePostgresAdmin(t, f.service).ExecContext(t.Context(), "UPDATE queue_entries SET created_at=$1 WHERE organization_id=$2 AND project_id=$3 AND work_item_id=$4", issue.CreatedAt, f.project.OrganizationID, f.project.ID, issue.WorkItemID); err != nil {
+						t.Fatal(err)
+					}
 				}
 				if test.states[i] == "Merging" && test.unavailable != "review" {
 					path := f.base + "/work-items/" + string(issue.WorkItemID) + "/changes"

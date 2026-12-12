@@ -93,11 +93,36 @@ func (scope EvaluationScope) CoversRecord(ctx context.Context, reader postgres.H
 		}
 		switch row.SubjectKind {
 		case "work_item":
-			_, err := owner.WorkItemByNativeID(ctx, tracker.NativeWorkItemID(row.SubjectID))
+			item, err := owner.WorkItemByNativeID(ctx, tracker.NativeWorkItemID(row.SubjectID))
 			if errors.Is(err, corestore.ErrNotFound) {
 				return true, nil
 			}
-			return false, err
+			if err != nil {
+				return false, err
+			}
+			if row.Signal != "unproductive_attempts" && row.Signal != "retry_storm" && row.Signal != "recovery_loop" && row.Signal != "stalled_active_item" {
+				return false, nil
+			}
+			if item.Archived {
+				return true, nil
+			}
+			project, err := owner.ProjectRecord(ctx, item.ProjectID)
+			if errors.Is(err, corestore.ErrNotFound) {
+				return true, nil
+			}
+			if err != nil {
+				return false, err
+			}
+			if project.Core.DeletedAt != nil || project.Core.Profile != "native" {
+				return true, nil
+			}
+			stateName := hubapi.ValueOrEmpty(item.WorkflowStateName)
+			for _, state := range project.States {
+				if state.Name == stateName {
+					return state.Terminal, nil
+				}
+			}
+			return false, nil
 		case "project":
 			project, err := owner.Project(ctx, tracker.ProjectID(row.SubjectID))
 			if errors.Is(err, corestore.ErrNotFound) {

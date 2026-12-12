@@ -21,25 +21,38 @@ import (
 func TestNativeRecoveredSourceRequiresCurrentVersion(t *testing.T) {
 	t.Parallel()
 	for _, test := range []struct {
-		name      string
-		change    string
-		version   string
-		attempt   string
-		base      string
-		policy    string
-		wantError bool
+		name         string
+		change       string
+		version      string
+		attempt      string
+		base         string
+		policy       string
+		diffBase     string
+		priorVersion *tracker.ChangeVersion
+		wantError    bool
 	}{
 		{name: "original version", change: "change", version: "original"},
 		{name: "new operator version at same head", change: "change", version: "new", wantError: true},
 		{name: "own publication acknowledgement lost", change: "change", version: "new", attempt: "attempt", base: "base", policy: "policy"},
+		{name: "own clean continuation acknowledgement lost", change: "change", version: "new", attempt: "attempt", base: "base", policy: "policy", diffBase: "head", priorVersion: &tracker.ChangeVersion{ID: "original", ChangeVersionInput: tracker.ChangeVersionInput{BaseSHA: "base", HeadSHA: "head"}}},
+		{name: "clean continuation unrelated replacement", change: "change", version: "new", attempt: "other", base: "base", policy: "policy", diffBase: "head", priorVersion: &tracker.ChangeVersion{ID: "original", ChangeVersionInput: tracker.ChangeVersionInput{BaseSHA: "base", HeadSHA: "head"}}, wantError: true},
+		{name: "clean continuation wrong base", change: "change", version: "new", attempt: "attempt", base: "other", policy: "policy", diffBase: "head", priorVersion: &tracker.ChangeVersion{ID: "original", ChangeVersionInput: tracker.ChangeVersionInput{BaseSHA: "base", HeadSHA: "head"}}, wantError: true},
 		{name: "own publication wrong base", change: "change", version: "new", attempt: "attempt", base: "other", policy: "policy", wantError: true},
 		{name: "own publication wrong policy", change: "change", version: "new", attempt: "attempt", base: "base", policy: "other", wantError: true},
 		{name: "another Change", change: "other", version: "new", attempt: "attempt", base: "base", policy: "policy", wantError: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			execution := &nativeExecution{data: tracker.NativeRunData{RunID: "run", AttemptID: "attempt", PolicyID: "policy"}, recoveredSource: &tracker.NativeChangeReference{ChangeID: "change", VersionID: "original", HeadSHA: "head"}}
-			detail := tracker.ChangeDetail{Change: tracker.ChangeRequest{ID: test.change, CurrentVersion: test.version}, Versions: []tracker.ChangeVersion{{ID: test.version, ChangeVersionInput: tracker.ChangeVersionInput{RunID: "run", AttemptID: test.attempt, BaseSHA: test.base, HeadSHA: "head", PolicyID: test.policy}}}}
-			if err := execution.requireRecoveredSource(detail, tracker.AttemptDiffRequest{BaseSHA: "base", HeadSHA: "head"}); (err != nil) != test.wantError {
+			versions := []tracker.ChangeVersion{{ID: test.version, ChangeVersionInput: tracker.ChangeVersionInput{RunID: "run", AttemptID: test.attempt, BaseSHA: test.base, HeadSHA: "head", PolicyID: test.policy}}}
+			if test.priorVersion != nil {
+				versions = append([]tracker.ChangeVersion{*test.priorVersion}, versions...)
+			}
+			diffBase := test.diffBase
+			if diffBase == "" {
+				diffBase = "base"
+			}
+			detail := tracker.ChangeDetail{Change: tracker.ChangeRequest{ID: test.change, CurrentVersion: test.version}, Versions: versions}
+			if err := execution.requireRecoveredSource(detail, tracker.AttemptDiffRequest{BaseSHA: diffBase, HeadSHA: "head"}); (err != nil) != test.wantError {
 				t.Fatalf("recovered source publication authority: %v", err)
 			}
 		})

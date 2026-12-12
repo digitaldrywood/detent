@@ -22,31 +22,38 @@ type AIHarnessAuditResult struct {
 	Findings []AIHarnessFinding `json:"findings"`
 }
 
-var loopProneInstructionPhrases = []struct {
+var deprecatedHarnessInstructionPhrases = []struct {
 	phrase         string
 	recommendation string
 }{
 	{
-		phrase:         "every machine failure retries in a dispatchable lane",
-		recommendation: "Allow repeated non-converging failures to move to Blocked via the AI round verdict instead of retrying indefinitely.",
+		phrase:         "ai round verdict",
+		recommendation: "Remove in-band AI round-verdict parking; Blocked is a closed list (explicit human_action or operator stop) and machine failures retry in a dispatchable lane with raw failure evidence.",
 	},
 	{
-		phrase:         "machine failures require a continuation",
-		recommendation: "Remove continuation-only rules so the AI can return blocked on repeated non-convergence.",
+		phrase:         "roundblocked",
+		recommendation: "Remove deprecated RoundBlocked parking expectations; machine failures retry in a dispatchable lane and non-convergence diagnosis is async and observational only.",
 	},
 	{
-		phrase:         "never by caps, attempt limits",
-		recommendation: "Document evidence-based loop stopping (AI round verdict returning blocked after inspecting attempt history).",
+		phrase:         "non-convergence judged by",
+		recommendation: "Remove in-band non-convergence parking; route source failures directly to rework with bounded raw evidence.",
+	},
+	{
+		phrase:         "go test receipts",
+		recommendation: "Remove stale Hub go test receipt instructions; rely on Go's build/test cache and immutable Hub ChangeVersion validation records.",
+	},
+	{
+		phrase:         "go_test_receipts",
+		recommendation: "Remove deprecated go_test_receipts references; rely on Go's build/test cache and Hub ChangeVersion validation records.",
 	},
 }
 
 func CheckHarnessHygiene(id string, cfg workflowconfig.Config, files []InstructionFile) Check {
 	var findings []string
 	for _, file := range files {
-		lower := strings.ToLower(file.text)
-		for _, rule := range loopProneInstructionPhrases {
-			if strings.Contains(lower, rule.phrase) {
-				findings = append(findings, fmt.Sprintf("%s contains loop-prone directive %q — %s", file.path, rule.phrase, rule.recommendation))
+		for _, rule := range deprecatedHarnessInstructionPhrases {
+			if containsActiveDeprecatedPhrase(file.text, rule.phrase) {
+				findings = append(findings, fmt.Sprintf("%s contains deprecated harness directive %q — %s", file.path, rule.phrase, rule.recommendation))
 			}
 		}
 	}
@@ -63,14 +70,14 @@ func CheckHarnessHygiene(id string, cfg workflowconfig.Config, files []Instructi
 		return Check{
 			Name:   "Project " + id + " harness_hygiene",
 			Status: OK,
-			Detail: "No loop-prone instruction directives or broken stage backend overrides detected.",
+			Detail: "No deprecated harness directives or broken stage backend overrides detected.",
 		}
 	}
 	return Check{
 		Name:   "Project " + id + " harness_hygiene",
 		Status: Warn,
 		Detail: strings.Join(findings, "; "),
-		Hint:   "Update AGENTS.md / WORKFLOW.md / model selection so the AI can stop non-converging loops cleanly and review stages resolve to configured backends. Run `detent doctor --ai` for deeper AI-assisted recommendations.",
+		Hint:   "Update AGENTS.md / WORKFLOW.md / model selection to remove deprecated in-band round-verdict or go_test_receipts directives and ensure review stages resolve to configured backends. Run `detent doctor --ai` for deeper AI-assisted recommendations.",
 	}
 }
 
@@ -129,9 +136,9 @@ func CheckAIHarnessAudit(ctx context.Context, id string, cfg workflowconfig.Conf
 func BuildAIHarnessAuditPrompt(cfg workflowconfig.Config, files []InstructionFile) string {
 	var b strings.Builder
 	b.WriteString("Audit this Detent project's agent instructions, workflow, and model/backend configuration for:\n")
-	b.WriteString("1. Loop-prone rules (unbounded retries, gagging the AI from blocking, conflicting gate/finalization instructions).\n")
-	b.WriteString("2. Over-engineered harness rules that should be delegated to the AI.\n")
-	b.WriteString("3. Broken or inconsistent cross-model review / stage backend routing (Org defaults vs project overrides).\n")
+	b.WriteString("1. Deprecated harness rules (in-band AI round-verdict / RoundBlocked parking, go_test_receipts, legacy planphase gates, or GitHub working-state polling loops).\n")
+	b.WriteString("2. Over-engineered harness rules or conflicting gate/finalization instructions that should be delegated to the AI with direct raw failure evidence.\n")
+	b.WriteString("3. Broken or inconsistent cross-model review / stage backend routing (Org defaults vs project overrides) or stale file/script references.\n")
 	b.WriteString("Return ONLY one JSON object: {\"status\":\"ok\"|\"warn\",\"findings\":[{\"severity\":\"p1\"|\"p2\",\"file\":\"...\",\"issue\":\"...\",\"recommendation\":\"...\"}]}.\n\n")
 
 	policy := cfg.EffectiveModelSelection()

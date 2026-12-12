@@ -15,8 +15,50 @@ type ArchiveContentStore interface {
 	ReadContent(context.Context, string, ArchiveReference) ([]byte, error)
 }
 
+type ArchiveContentReferencePublisher interface {
+	PublishContentReference(context.Context, string, ArchiveReference, []byte) error
+}
+
+var ErrDeleteFenced = errors.New("archive content delete fenced")
+
+type deleteGuardKey struct{}
+
+func WithDeleteGuard(ctx context.Context, guard func(context.Context) error) context.Context {
+	if guard == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, deleteGuardKey{}, guard)
+}
+
+func CheckDeleteGuard(ctx context.Context) error {
+	if ctx == nil {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if guard, ok := ctx.Value(deleteGuardKey{}).(func(context.Context) error); ok && guard != nil {
+		return guard(ctx)
+	}
+	return nil
+}
+
+type ArchiveContentDeleter interface {
+	DeleteContent(context.Context, string, ArchiveReference) error
+}
+
 type ArchiveContents struct {
 	Storage ArchiveStorage
+}
+
+func (s ArchiveContents) DeleteContent(ctx context.Context, organization string, ref ArchiveReference) error {
+	if s.Storage == nil || ref.Validate(organization) != nil {
+		return ErrInvalid
+	}
+	if err := CheckDeleteGuard(ctx); err != nil {
+		return err
+	}
+	return s.Storage.Delete(ctx, ref.Key)
 }
 
 func (s ArchiveContents) PublishContent(ctx context.Context, organization string, content []byte) (ArchiveReference, error) {
@@ -31,6 +73,23 @@ func (s ArchiveContents) PublishContent(ctx context.Context, organization string
 		return ArchiveReference{}, err
 	}
 	return ref, nil
+}
+
+func (s ArchiveContents) PublishContentReference(ctx context.Context, organization string, ref ArchiveReference, content []byte) error {
+	if s.Storage == nil {
+		return artifact.ErrStorage
+	}
+	if ref.Validate(organization) != nil {
+		return ErrInvalid
+	}
+	prepared, data, err := PrepareArchive(organization, ref.SchemaVersion, bytes.NewReader(content))
+	if err != nil {
+		return err
+	}
+	if prepared.SHA256 != ref.SHA256 || prepared.CompressedSize != ref.CompressedSize || prepared.UncompressedSize != ref.UncompressedSize || prepared.Codec != ref.Codec || prepared.Kind != ref.Kind || prepared.Retention != ref.Retention {
+		return ErrInvalid
+	}
+	return StoreArchive(ctx, s.Storage, organization, ref, data)
 }
 
 func (s ArchiveContents) ReadContent(ctx context.Context, organization string, ref ArchiveReference) ([]byte, error) {

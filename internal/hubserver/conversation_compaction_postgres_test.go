@@ -67,6 +67,8 @@ func checkCompactionReplaySnapshot(t *testing.T) {
 	fixture := conversationFixture{nativeFixture: f.nativeFixture, store: f.service.conversations.Store, organization: f.project.OrganizationID}
 	chatServer := fixture.recordServer(f.project.OrganizationID)
 	chat := chatServer.conversations
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
 	triggered := false
 	chatServer.config.TenantRepository = compactionInterleaveRepository{
 		Repository: f.service.config.TenantRepository, SnapshotRepository: f.service.config.TenantRepository.(tenantstore.SnapshotRepository),
@@ -75,7 +77,7 @@ func checkCompactionReplaySnapshot(t *testing.T) {
 				return nil
 			}
 			triggered = true
-			removed, err := f.service.conversations.CompactEventsPG(t.Context(), f.project.OrganizationID, now)
+			removed, err := f.service.conversations.CompactEventsPG(ctx, f.project.OrganizationID, now)
 			if err == nil && removed != 1 {
 				return fmt.Errorf("interleaved compaction removed %d events, want 1", removed)
 			}
@@ -84,7 +86,7 @@ func checkCompactionReplaySnapshot(t *testing.T) {
 	}
 	response := httptest.NewRecorder()
 	stream := newConversationStream(echo.New().NewContext(httptest.NewRequest(http.MethodGet, "/", nil), response))
-	cursor, err := chat.Server.ReplayPGConversationEvents(t.Context(), conversationInput(scope), stream, record.ID, 0, record.EventSequence)
+	cursor, err := chat.Server.ReplayPGConversationEvents(ctx, conversationInput(scope), stream, record.ID, 0, record.EventSequence)
 	if !triggered || err != nil && !errors.Is(err, errConversationCursorExpired) {
 		t.Fatalf("compaction interleave: triggered=%t error=%v", triggered, err)
 	}

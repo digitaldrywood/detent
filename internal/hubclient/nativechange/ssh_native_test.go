@@ -319,7 +319,23 @@ func TestSSHNativePublication(t *testing.T) {
 					_ = json.NewEncoder(w).Encode(artifact.Object{})
 					return
 				}
-				_ = json.NewEncoder(w).Encode(artifact.Reference{})
+				var body struct {
+					State string `json:"state"`
+				}
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+					t.Error(err)
+					return
+				}
+				var total int64
+				for _, part := range parts[id] {
+					total += int64(len(part.Data))
+				}
+				_ = json.NewEncoder(w).Encode(artifact.Reference{
+					ArtifactID: id,
+					State:      body.State,
+					Objects:    len(parts[id]),
+					Bytes:      total,
+				})
 			}))
 			defer store.Close()
 			publisherID, _ := testsupport.NativeChangePublisher(t, h.config, h.project)
@@ -328,8 +344,12 @@ func TestSSHNativePublication(t *testing.T) {
 				t.Fatal(err)
 			}
 			fixtureArtifactConfiguration(t, h.scheduler, binding.ServiceID, 4<<20)
-			remote, disconnect := nativeSSHExecution(t, ctx, e, root)
-			remote.(runner.RepositoryExecution).SetRepository(nativeChangeRepository)
+			connect := func() (runner.Execution, func()) {
+				remote, disconnect := nativeSSHExecution(t, ctx, e, root)
+				remote.(runner.RepositoryExecution).SetRepository(nativeChangeRepository)
+				return remote, disconnect
+			}
+			remote, disconnect := connect()
 			if err := remote.Start(ctx, tracker.NativeExecutionIdentity{Role: runner.RoleCode, Backend: "codex", Model: "test"}); err != nil {
 				t.Fatal(err)
 			}
@@ -383,7 +403,7 @@ func TestSSHNativePublication(t *testing.T) {
 				if _, err := os.Stat(filepath.Join(checkout, ".detent", "artifacts")); !errors.Is(err, os.ErrNotExist) {
 					t.Fatal("central journal written remotely")
 				}
-				remote, _ = nativeSSHExecution(t, ctx, e, root)
+				remote, _ = connect()
 				setCommitDiff(remote)
 				artifacts = remote.(runner.ArtifactExecution)
 				if err := artifacts.PrepareArtifacts(ctx, checkout); err != nil {
@@ -413,6 +433,10 @@ func TestSSHNativePublication(t *testing.T) {
 				disconnect()
 				// Frozen captures can finish centrally with no SSH connection.
 				err = e.FinalizeArtifacts(ctx, "unavailable remote checkout")
+				if err == nil {
+					remote, _ = connect()
+					setCommitDiff(remote)
+				}
 			}
 			if err != nil {
 				t.Fatal(err)

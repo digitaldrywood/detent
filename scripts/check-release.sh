@@ -36,13 +36,13 @@ if [ "$#" -gt 1 ]; then
                 race_pkgs=()
                 while IFS= read -r pkg; do race_pkgs+=("$pkg"); done <<< "$ordered"
             fi
-            make -o generate-docs test-race TEST_PROCS="$procs" TEST_PARALLEL="${TEST_PARALLEL:-$procs}" RACE_TEST_TIMEOUT=15m RACE_PKGS="${race_pkgs[*]}"
+            make -o generate-docs test-race TEST_PROCS="$procs" TEST_PARALLEL="${TEST_PARALLEL:-$procs}" RACE_TEST_TIMEOUT="${RACE_TEST_TIMEOUT:-14m}" RACE_PKGS="${race_pkgs[*]}"
             ;;
         hubserver-shard)
             trap cleanup_disposable_postgres EXIT
             start_disposable_postgres hubserver 2048
             pattern=$(python3 scripts/check-release.py hubserver-shard "${DETENT_HUBSERVER_SHARD:?DETENT_HUBSERVER_SHARD required}")
-            env -u DETENT_API_TOKEN go test -p 1 -parallel "${TEST_PARALLEL:-12}" -timeout=20m -run "$pattern" ./internal/hubserver
+            env -u DETENT_API_TOKEN go test -p 1 -parallel "${TEST_PARALLEL:-12}" -timeout="${HUBSERVER_TEST_TIMEOUT:-5m}" -run "$pattern" ./internal/hubserver
             ;;
         subprocess-lifecycle) env -u DETENT_API_TOKEN go test -race ./internal/claudecode ./internal/codex -run '^(TestRunTurnCancellationKillsChildProcessGroup|TestRunTurnDetectsExitedParentWithInheritedStdout|TestLocalTransportCloseKillsChildProcessGroup|TestLocalTransportReapsChildAfterParentExits)$' -count=20 -timeout=5m ;;
         full)
@@ -54,7 +54,7 @@ if [ "$#" -gt 1 ]; then
             else
                 pkgs=(./...)
             fi
-            make -o generate-docs test TEST_PROCS="$procs" TEST_PARALLEL="${TEST_PARALLEL:-$procs}" TEST_TIMEOUT=35m TEST_PKGS="${pkgs[*]}"
+            make -o generate-docs test TEST_PROCS="$procs" TEST_PARALLEL="${TEST_PARALLEL:-$procs}" TEST_TIMEOUT="${TEST_TIMEOUT:-14m}" TEST_PKGS="${pkgs[*]}"
             ;;
         security) make security ;;
         browser)

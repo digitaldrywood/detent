@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -16,6 +17,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/digitaldrywood/detent/internal/pgtransport"
+	"github.com/digitaldrywood/detent/internal/testenv"
 
 	"github.com/google/uuid"
 
@@ -269,5 +271,216 @@ func TestSchemaRequiresMigrationSourcesBeforeDatabase(t *testing.T) {
 		if err := validateNativeSchema(t.Context(), nil, source); !errors.Is(err, ErrSchema) {
 			t.Fatalf("missing migration sources=%v", err)
 		}
+	}
+}
+
+func TestConcurrentIndexesInMigrationUp(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name string
+		sql  string
+		want []invalidMigrationIndex
+	}{
+		{
+			name: "plain and unique concurrent indexes",
+			sql: `-- +goose NO TRANSACTION
+-- +goose Up
+CREATE INDEX CONCURRENTLY runner_audit_dispositions_review_lookup
+ON runner_audit_dispositions(organization_id, id);
+CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS Some_Unique_Idx ON public.items (id);
+-- +goose Down
+DROP INDEX CONCURRENTLY runner_audit_dispositions_review_lookup;
+CREATE INDEX CONCURRENTLY down_only_idx ON items (id);
+`,
+			want: []invalidMigrationIndex{
+				{schema: "public", table: "runner_audit_dispositions", name: "runner_audit_dispositions_review_lookup"},
+				{schema: "public", table: "items", name: "some_unique_idx"},
+			},
+		},
+		{
+			name: "schema qualified and quoted identifiers",
+			sql: `-- +goose Up
+CREATE INDEX CONCURRENTLY "MixedCase_Idx" ON ONLY platform."Items" (id);
+`,
+			want: []invalidMigrationIndex{
+				{schema: "platform", table: "Items", name: "MixedCase_Idx"},
+			},
+		},
+		{
+			name: "ignores comments strings escape strings dollar quotes non-concurrent and unnamed",
+			sql: `-- +goose Up
+-- CREATE INDEX CONCURRENTLY line_comment_idx ON items (id);
+/* CREATE INDEX CONCURRENTLY /* nested */ block_comment_idx ON items (id); */
+SELECT 'CREATE INDEX CONCURRENTLY single_quoted_idx ON items (id)';
+SELECT E'escaped quote \' CREATE INDEX CONCURRENTLY escape_upper_idx ON items (id)';
+SELECT e'escaped quote \' CREATE INDEX CONCURRENTLY escape_lower_idx ON items (id)';
+SELECT E'escaped backslash \\'; CREATE INDEX CONCURRENTLY after_escape_backslash_idx ON items (id);
+DO $$ BEGIN PERFORM 'CREATE INDEX CONCURRENTLY dollar_quoted_idx ON items (id)'; END $$;
+SELECT $msg$ CREATE INDEX CONCURRENTLY named_dollar_quoted_idx ON items (id) $msg$;
+CREATE INDEX non_concurrent_idx ON items (id);
+CREATE INDEX CONCURRENTLY ON items (id);
+`,
+			want: []invalidMigrationIndex{
+				{schema: "public", table: "items", name: "after_escape_backslash_idx"},
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got := concurrentIndexesInMigrationUp(tc.sql)
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("concurrentIndexesInMigrationUp() = %+v, want %+v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestMigrateAbortsRecoveryWhenLockSessionIsLostBeforeCleanup(t *testing.T) {
+	t.Parallel()
+	const targetVersion int64 = 20261106233046
+	const targetIndex = "runner_audit_dispositions_review_lookup"
+
+	source := os.DirFS("migrations")
+	files, err := fs.Glob(source, "*.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := fstest.MapFS{}
+	through := fstest.MapFS{}
+	for _, name := range files {
+		version, err := strconv.ParseInt(strings.SplitN(name, "_", 2)[0], 10, 64)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if version > targetVersion {
+			continue
+		}
+		data, err := fs.ReadFile(source, name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		file := &fstest.MapFile{Data: data}
+		through[name] = file
+		if version < targetVersion {
+			before[name] = file
+		}
+	}
+
+	fixture := migratedTemplate(t, before, nil)
+	db := fixture.Database(t)
+	db.SetMaxOpenConns(3)
+	config := migrationTestLogin(t, db, MigrationRoleName)
+
+	blocker, err := db.BeginTx(t.Context(), &sql.TxOptions{Isolation: sql.LevelRepeatableRead})
+	if err != nil {
+		t.Fatal(err)
+	}
+	released := false
+	releaseBlocker := func() {
+		if released {
+			return
+		}
+		released = true
+		_ = blocker.Rollback()
+	}
+	var rowCount int
+	if err := blocker.QueryRowContext(t.Context(), "SELECT count(*) FROM runner_audit_dispositions").Scan(&rowCount); err != nil {
+		releaseBlocker()
+		t.Fatal(err)
+	}
+
+	runCtx, cancelRun := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() {
+		done <- Migrate(runCtx, config, through)
+	}()
+	joined := false
+	t.Cleanup(func() {
+		releaseBlocker()
+		cancelRun()
+		if !joined {
+			<-done
+		}
+	})
+
+	var buildPID int
+	testenv.WaitUntil(t, t.Context(), func() error {
+		var pid int
+		var phase string
+		err := db.QueryRowContext(t.Context(), `SELECT pid, phase
+			FROM pg_stat_progress_create_index
+			WHERE datname = current_database()
+			  AND index_relid = to_regclass('public.' || $1)
+			  AND phase LIKE 'waiting for%'`, targetIndex).Scan(&pid, &phase)
+		if err != nil {
+			return err
+		}
+		buildPID = pid
+		return nil
+	})
+	if _, err := db.ExecContext(t.Context(), "SELECT pg_terminate_backend($1)", buildPID); err != nil {
+		t.Fatal(err)
+	}
+	releaseBlocker()
+	err = <-done
+	joined = true
+	cancelRun()
+	var terminated *pgconn.PgError
+	if !errors.As(err, &terminated) || terminated.Code != "57P01" {
+		t.Fatalf("interrupted migration error = %v, want 57P01", err)
+	}
+
+	hookRan := false
+	err = migrate(t.Context(), config, through, func(ctx context.Context) error {
+		hookRan = true
+		var holderPID int
+		if err := db.QueryRowContext(ctx, `SELECT pid
+			FROM pg_catalog.pg_locks
+			WHERE locktype = 'advisory'
+			  AND granted
+			  AND database = (SELECT oid FROM pg_catalog.pg_database WHERE datname = current_database())
+			LIMIT 1`).Scan(&holderPID); err != nil {
+			return err
+		}
+		if _, err := db.ExecContext(ctx, "SELECT pg_terminate_backend($1)", holderPID); err != nil {
+			return err
+		}
+		testenv.WaitUntil(t, ctx, func() error {
+			var alive bool
+			if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_stat_activity WHERE pid = $1)`, holderPID).Scan(&alive); err != nil {
+				return err
+			}
+			if alive {
+				return errors.New("waiting for terminated migration session to exit")
+			}
+			return nil
+		})
+		return Migrate(ctx, config, through)
+	})
+	if !hookRan {
+		t.Fatal("beforeDrop hook did not execute")
+	}
+	if err == nil {
+		t.Fatal("migrate succeeded after losing lock-owning session before cleanup")
+	}
+
+	var valid, ready bool
+	if err := db.QueryRowContext(t.Context(), `SELECT i.indisvalid, i.indisready
+		FROM pg_index i
+		JOIN pg_class c ON c.oid = i.indexrelid
+		JOIN pg_namespace n ON n.oid = c.relnamespace
+		WHERE n.nspname = 'public' AND c.relname = $1`, targetIndex).Scan(&valid, &ready); err != nil {
+		t.Fatalf("finished index %s missing after lost-session abort: %v", targetIndex, err)
+	}
+	if !valid || !ready {
+		t.Fatalf("finished index %s: valid=%t ready=%t, want valid=true ready=true", targetIndex, valid, ready)
+	}
+	var applied bool
+	if err := db.QueryRowContext(t.Context(), "SELECT EXISTS(SELECT 1 FROM goose_db_version WHERE version_id = $1 AND is_applied)", targetVersion).Scan(&applied); err != nil {
+		t.Fatal(err)
+	}
+	if !applied {
+		t.Fatalf("migration %d not recorded as applied", targetVersion)
 	}
 }

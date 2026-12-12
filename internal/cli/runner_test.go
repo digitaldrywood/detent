@@ -441,17 +441,28 @@ func TestBuildAgentBackendUnsupportedKindNamesSupportedKinds(t *testing.T) {
 func TestBuildRunnerUsesTopLevelPricingPath(t *testing.T) {
 	t.Parallel()
 
-	cfg := workflowconfig.Default()
-	cfg.Tracker.Kind = workflowconfig.TrackerHubNative
-	cfg.Workspace.Root = t.TempDir()
-	cfg.Budget.PricingPath = filepath.Join(t.TempDir(), "missing-models.yaml")
+	for _, tt := range []struct {
+		name, tracker string
+		wantLoadError bool
+	}{
+		{name: "native defers approved pricing", tracker: workflowconfig.TrackerHubNative},
+		{name: "non-native loads local pricing", tracker: workflowconfig.TrackerGitHub, wantLoadError: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := workflowconfig.Default()
+			cfg.Tracker.Kind = tt.tracker
+			cfg.Workspace.Root = t.TempDir()
+			cfg.Budget.PricingPath = filepath.Join(t.TempDir(), "missing-models.yaml")
 
-	_, err := buildRunner(workflowconfig.Workflow{Config: cfg}, "alpha", "", globalconfig.Memory{}, gobudget.Budget{}, nil, nil, serviceapi.Connection{})
-	if err == nil {
-		t.Fatal("buildRunner() error = nil, want pricing load error")
-	}
-	if !strings.Contains(err.Error(), "load pricing") {
-		t.Fatalf("buildRunner() error = %v, want load pricing error", err)
+			_, err := buildRunner(workflowconfig.Workflow{Config: cfg}, "alpha", "", globalconfig.Memory{}, gobudget.Budget{}, nil, nil, serviceapi.Connection{})
+			if tt.wantLoadError {
+				if err == nil || !strings.Contains(err.Error(), "load pricing") {
+					t.Fatalf("buildRunner() error = %v, want load pricing error", err)
+				}
+			} else if err != nil {
+				t.Fatalf("buildRunner() error = %v, want startup success", err)
+			}
+		})
 	}
 }
 

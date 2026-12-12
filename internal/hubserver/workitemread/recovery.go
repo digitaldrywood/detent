@@ -44,6 +44,30 @@ func RecoveryRecordFragment(page *tracker.NativeRecoveryPage, content []byte, of
 	return nil
 }
 
+func IssueBodyRead(revision tracker.Revision, changeID, versionID, body string, readCursor func() (workpage.Cursor, []byte, error)) (*tracker.NativeRecoveryBodyRead, error) {
+	cursor, key, err := readCursor()
+	if err != nil {
+		return nil, err
+	}
+	encodedBody, err := json.Marshal(body)
+	if err != nil {
+		return nil, err
+	}
+	digest := sha256.Sum256(encodedBody)
+	sha := hex.EncodeToString(digest[:])
+	selection := RecoveryEvidenceCursor{Section: 7, IssueRevision: revision, Change: changeID, Version: versionID, Digest: sha}
+	position, err := json.Marshal(selection)
+	if err != nil {
+		return nil, err
+	}
+	cursor.After = string(position)
+	encoded, err := workpage.Encode(cursor, key)
+	if err != nil {
+		return nil, err
+	}
+	return &tracker.NativeRecoveryBodyRead{Cursor: encoded, SHA256: sha, TotalBytes: int64(len(encodedBody))}, nil
+}
+
 func FitRecovery(path string, result *tracker.NativeRecovery, bodyFragments bool, deps RecoveryFitDeps) error {
 	encoded, err := json.Marshal(result)
 	if err != nil || len(encoded)+1 <= 1<<20 {
@@ -68,33 +92,18 @@ func FitRecovery(path string, result *tracker.NativeRecovery, bodyFragments bool
 		return err
 	}
 	if bodyFragments && result.Issue.Body != "" {
-		cursor, key, err := deps.ReadBodyCursor()
-		if err != nil {
-			return err
-		}
-		body, err := json.Marshal(result.Issue.Body)
-		if err != nil {
-			return err
-		}
-		digest := sha256.Sum256(body)
-		sha := hex.EncodeToString(digest[:])
-		selection := RecoveryEvidenceCursor{Section: 7, IssueRevision: result.Issue.Revision, Digest: sha}
+		var changeID, versionID string
 		if result.ChangeDetail != nil {
-			selection.Change, selection.Version = result.ChangeDetail.Change.ID, result.ChangeDetail.Change.CurrentVersion
+			changeID, versionID = result.ChangeDetail.Change.ID, result.ChangeDetail.Change.CurrentVersion
 		}
 		if result.Change != nil {
-			selection.Change, selection.Version = result.Change.ChangeID, result.Change.VersionID
+			changeID, versionID = result.Change.ChangeID, result.Change.VersionID
 		}
-		position, err := json.Marshal(selection)
+		bodyRead, err := IssueBodyRead(result.Issue.Revision, changeID, versionID, result.Issue.Body, deps.ReadBodyCursor)
 		if err != nil {
 			return err
 		}
-		cursor.After = string(position)
-		encoded, err := workpage.Encode(cursor, key)
-		if err != nil {
-			return err
-		}
-		result.Read.IssueBody = &tracker.NativeRecoveryBodyRead{Cursor: encoded, SHA256: sha, TotalBytes: int64(len(body))}
+		result.Read.IssueBody = bodyRead
 		result.Issue.Body = ""
 		result.Read.Omitted = append(result.Read.Omitted, "issue.body")
 	}

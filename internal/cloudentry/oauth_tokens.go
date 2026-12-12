@@ -49,6 +49,11 @@ func (s *Service) exchangeOAuthToken(ctx context.Context, client string, form ur
 			return oauth.TokenResponse{}, ErrNoSession
 		}
 	}
+	return s.issueOAuthToken(ctx, client, grant, hash, form.Get("resource"), form)
+}
+
+func (s *Service) issueOAuthToken(ctx context.Context, client, grant, hash, resource string, form url.Values) (oauth.TokenResponse, error) {
+	now := s.config.Now()
 	key, err := s.oauthKey(ctx, "id", grant, false)
 	if err != nil {
 		return oauth.TokenResponse{}, err
@@ -59,6 +64,13 @@ func (s *Service) exchangeOAuthToken(ctx context.Context, client string, form ur
 	}
 	if _, err := s.keyClaims(ctx, key, organization, "POST", "/internal/v1/keys/catalog", nil); err != nil {
 		return oauth.TokenResponse{}, oauthCredentialError(err)
+	}
+	var runnerScope string
+	var runnerProjects []string
+	if resource == s.config.PublicURL+"/cli" {
+		if err := s.auth.store.reader.QueryRowContext(ctx, `SELECT runner_scope,runner_project_ids FROM platform.oauth_grants WHERE organization_id=$1 AND id=$2`, organization.ID, grant).Scan(&runnerScope, &runnerProjects); err != nil {
+			return oauth.TokenResponse{}, err
+		}
 	}
 	access, err := s.config.GenerateToken()
 	if err != nil {
@@ -74,10 +86,13 @@ func (s *Service) exchangeOAuthToken(ctx context.Context, client string, form ur
 
 	tokens := platformstore.OAuthTokens{AccessHash: apikey.HashToken(access), RefreshHash: apikey.HashToken(refresh), AccessExpiresAt: now.Add(oauth.AccessLifetime), RefreshExpiresAt: refreshExpires}
 	repository := s.auth.store.db.postgres
-	if form.Get("grant_type") == "authorization_code" {
-		err = repository.ExchangeOAuthCode(ctx, tracker.OrganizationID(organization.ID), hash, client, form.Get("resource"), form.Get("redirect_uri"), form.Get("code_verifier"), tokens)
-	} else {
-		err = repository.RotateOAuthRefresh(ctx, tracker.OrganizationID(organization.ID), hash, client, form.Get("resource"), tokens)
+	switch form.Get("grant_type") {
+	case "authorization_code":
+		err = repository.ExchangeOAuthCode(ctx, tracker.OrganizationID(organization.ID), hash, client, resource, form.Get("redirect_uri"), form.Get("code_verifier"), tokens)
+	case oauth.DeviceGrantType:
+		err = repository.ExchangeOAuthDevice(ctx, tracker.OrganizationID(organization.ID), grant, hash, client, resource, tokens)
+	default:
+		err = repository.RotateOAuthRefresh(ctx, tracker.OrganizationID(organization.ID), hash, client, resource, tokens)
 	}
 	if err != nil {
 		return oauth.TokenResponse{}, entryAuthError(err)
@@ -87,10 +102,12 @@ func (s *Service) exchangeOAuthToken(ctx context.Context, client string, form ur
 		TokenType:        "Bearer",
 		ExpiresIn:        int(oauth.AccessLifetime / time.Second),
 		RefreshToken:     refresh,
-		Scope:            s.oauthScopeForResource(form.Get("resource")),
+		Scope:            s.oauthScopeForResource(resource),
 		OrganizationID:   organization.ID,
 		OrganizationName: organization.Name,
 		OrganizationURL:  s.config.PublicURL + "/organizations/" + organization.ID,
+		RunnerScope:      runnerScope,
+		RunnerProjectIDs: runnerProjects,
 	}, nil
 }
 

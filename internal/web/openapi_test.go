@@ -13,7 +13,6 @@ import (
 
 	"github.com/getkin/kin-openapi/openapi3"
 
-	globalconfig "github.com/digitaldrywood/detent/internal/config/global"
 	"github.com/digitaldrywood/detent/internal/explain"
 	"github.com/digitaldrywood/detent/internal/web"
 )
@@ -125,20 +124,6 @@ func assertOpenAPISchemaVersion(t *testing.T, values []any) {
 	if len(values) != 1 || fmt.Sprint(values[0]) != want {
 		t.Fatalf("OpenAPI issue explanation schema versions = %v, want [%s]", values, want)
 	}
-}
-
-func TestServerOpenAPIBypassesPrivateDashboardToken(t *testing.T) {
-	t.Parallel()
-
-	cfg := openAPITestConfig()
-	cfg.GlobalConfig.DashboardAccess = globalconfig.DashboardAccess{
-		Mode:  globalconfig.DashboardAccessModePrivateToken,
-		Token: "private-dashboard-token",
-	}
-	server := newConfiguredOpenAPITestServer(t, cfg)
-	httpServer := httptest.NewServer(server.Handler())
-	t.Cleanup(httpServer.Close)
-	parseOpenAPI(t, requestOpenAPI(t, httpServer.URL))
 }
 
 func openAPITestConfig() web.Config {

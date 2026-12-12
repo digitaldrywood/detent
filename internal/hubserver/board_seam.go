@@ -41,6 +41,7 @@ func (s *Service) boardOps() *boardops.Service {
 		RunDetailStore:                     s.RunDetailStore,
 		RunDetailStoreFor:                  s.runDetailStoreFor,
 		RunDetailContext:                   s.runDetailContext,
+		RequestDetails:                     s.withRequestDetails,
 		PrefetchDetails:                    s.prefetchDetails,
 		NativeAPIError:                     func(c echo.Context, err error) error { return s.NativeAPIError(c, err) },
 		NativeReadQuery:                    nativeReadQuery,

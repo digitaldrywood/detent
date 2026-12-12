@@ -917,8 +917,8 @@ func TestBuildValidatorPromptSeedsDiffContext(t *testing.T) {
 				{ReceiptID: "timing_failed", Command: "make check-landing", HeadSHA: "head", TreeSHA: "tree", ExitCode: 2, Output: "[earlier output truncated]", OutputTruncated: true},
 				{ReceiptID: "timing_passed", Command: "make check-landing", HeadSHA: "head", TreeSHA: "tree", ExitCode: 0, Output: "check-landing finished: exit=0"},
 			}},
-			want:      []string{`receipt_id="timing_failed"`, `receipt_id="timing_passed"`, "unless a later receipt of the same command passed on the same head and tree", "flaky result", "names both receipt_ids", "the project's workflow sets its severity"},
-			forbidden: []string{"prevents a passing review, even if omitted from criteria_evidence. Use", "p3 finding", "INV-19", "report it at p1", "report it at p2"},
+			want:      []string{`receipt_id="timing_failed"`, `receipt_id="timing_passed"`, "Assess failed validation commands, baseline failures, and acceptance criteria directly under the project's WORKFLOW.md", "later receipt of the same command passes on the same head and tree", "flaky result", "names both receipt_ids", "the project's workflow sets its severity"},
+			forbidden: []string{"prevents a passing review", "p3 finding", "INV-19", "report it at p1", "report it at p2"},
 		},
 		{
 			name:      "native omitted patch reads pinned source",

@@ -452,7 +452,7 @@ func (l *LocalGit) sweepLanding(ctx context.Context, root *os.Root, request Rete
 		return err
 	}
 	defer release()
-	output, err := l.runGit(ctx, "worktree", "list", "--porcelain", "-z")
+	output, err := readGitAt(ctx, l.sourceRoot, "worktree", "list", "--porcelain", "-z")
 	if err != nil {
 		return err
 	}

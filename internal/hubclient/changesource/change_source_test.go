@@ -33,7 +33,11 @@ import (
 func runNativeReworkRecoversReviewedSourceAcrossMachines(t *testing.T, factories scenariotest.Constructors) {
 	scenariotest.RepositoryRootOnce.Do(func() { scenariotest.NativeChangeFixtureRoot = os.Getenv("TMPDIR") })
 	newNativeChangeHubWithStates := func(t *testing.T, review string, states []tracker.NativeState, details *scenariotest.ArchivedRunDetails, maintenance time.Duration) *scenariotest.NativeChangeHub {
-		return scenariotest.NewNativeChangeHubConfigured(t, review, states, false, false, hubserver.Config{InitialAdminToken: []byte(scenariotest.NativeChangeAdminToken), Conversation: &hubserver.ConversationConfig{Enabled: true}, RunDetails: details, WebhookMaintenanceInterval: maintenance}, factories)
+		fixedNow := time.Now().UTC().Truncate(time.Second)
+		if maintenance == 0 {
+			maintenance = time.Hour
+		}
+		return scenariotest.NewNativeChangeHubConfigured(t, review, states, true, false, hubserver.Config{InitialAdminToken: []byte(scenariotest.NativeChangeAdminToken), Clock: func() time.Time { return fixedNow }, RunDetails: details, WebhookMaintenanceInterval: maintenance}, factories)
 	}
 	t.Setenv("TMPDIR", t.TempDir())
 	scenariotest.IsolateNativeChangeGit(t)
@@ -314,6 +318,9 @@ func runNativeReworkRecoversReviewedSourceAcrossMachines(t *testing.T, factories
 						t.Fatal("same-runner recovery replaced the source object fault")
 					}
 				} else {
+					if !test.checkpointOnly {
+						_, _ = h.Admin.ChangeSource(t.Context(), item, change.ID, version.ID)
+					}
 					sourceIdentity, err := h.Native.Transport().RunnerIdentity(t.Context())
 					if err != nil {
 						t.Fatal(err)
@@ -342,7 +349,7 @@ func runNativeReworkRecoversReviewedSourceAcrossMachines(t *testing.T, factories
 				}
 				machine := scenariotest.FixtureSchedulerMachine(h.Scheduler)
 				machine.ID = identity.MachineID
-				h.Scheduler, err = scenariotest.NewTestScheduler(h.Native.Transport(), scenariotest.SchedulerConfig{OrganizationID: h.Organization, NativeProjects: map[string]tracker.ProjectID{"local": h.Project}, Machine: machine, HeartbeatInterval: time.Second, LeaseTTL: 90 * time.Second})
+				h.Scheduler, err = scenariotest.NewTestScheduler(h.Native.Transport(), scenariotest.SchedulerConfig{OrganizationID: h.Organization, NativeProjects: map[string]tracker.ProjectID{"local": h.Project}, Machine: machine, HeartbeatInterval: time.Second, LeaseTTL: 90 * time.Second, Now: h.Clock})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -389,7 +396,7 @@ func runNativeReworkRecoversReviewedSourceAcrossMachines(t *testing.T, factories
 						t.Errorf("provider source head=%s want=%s error=%v", got, sourceHead, err)
 					}
 				}
-				agent, err := runner.NewRunner(runner.Dependencies{ProcessSource: scenariotest.EmptyProcessSource, Store: api.NewRunnerSessions(h.Native), ProjectID: "local", Workflow: config.Workflow{Config: config.Config{Gate: gate.Config{Run: "test -f CHANGE.md", Validator: gate.ValidatorConfig{Enabled: true}}}, Prompt: "Complete the issue"}, Workspace: destination, AgentBackend: provider})
+				agent, err := runner.NewRunner(runner.Dependencies{ProcessSource: scenariotest.EmptyProcessSource, Store: api.NewRunnerSessions(h.Native), ProjectID: "local", Workflow: config.Workflow{Config: config.Config{Gate: gate.Config{Run: "test -f CHANGE.md", Validator: gate.ValidatorConfig{Enabled: true}}}, Prompt: "Complete the issue"}, Workspace: destination, AgentBackend: provider, FinalizationContext: scenariotest.TestDeadlineFinalizationContext(t)})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -445,7 +452,7 @@ func runNativeReworkRecoversReviewedSourceAcrossMachines(t *testing.T, factories
 						}
 					}
 				}
-				agent, err := runner.NewRunner(runner.Dependencies{ProcessSource: scenariotest.EmptyProcessSource, Store: api.NewRunnerSessions(h.Native), ProjectID: "local", Workflow: config.Workflow{Config: config.Config{Plan: plan, Gate: gate.Config{Run: "test -f CHANGE.md", Validator: gate.ValidatorConfig{Enabled: true}}}, Prompt: "Complete the issue"}, Workspace: backend, AgentBackend: provider})
+				agent, err := runner.NewRunner(runner.Dependencies{ProcessSource: scenariotest.EmptyProcessSource, Store: api.NewRunnerSessions(h.Native), ProjectID: "local", Workflow: config.Workflow{Config: config.Config{Plan: plan, Gate: gate.Config{Run: "test -f CHANGE.md", Validator: gate.ValidatorConfig{Enabled: true}}}, Prompt: "Complete the issue"}, Workspace: backend, AgentBackend: provider, FinalizationContext: scenariotest.TestDeadlineFinalizationContext(t)})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -554,7 +561,7 @@ func runNativeReworkRecoversReviewedSourceAcrossMachines(t *testing.T, factories
 					t.Fatal(err)
 				}
 				input := old.Versions[0].ChangeVersionInput
-				input.HeadSHA, input.RunID, input.AttemptID, input.Validation = currentHead, "", "", nil
+				input.HeadSHA, input.RunID, input.AttemptID, input.Outcome, input.Validation = currentHead, "", "", "", nil
 				input.Code.URI, input.Code.SHA256 = scenariotest.NativeChangeRepository+"/commit/"+currentHead, policy.Digest([]byte(currentHead))
 				input.Source = &capture.Source
 				if _, err := h.Admin.PublishChangeVersion(t.Context(), item, first.NativeChange.ChangeID, tracker.PublishChangeVersion{Mutation: api.NativeMutationKey(), ExpectedVersionID: first.NativeChange.VersionID, ChangeVersionInput: input, SourceBundle: capture.Bundle}); err != nil {
@@ -674,7 +681,7 @@ func runNativeReworkRecoversReviewedSourceAcrossMachines(t *testing.T, factories
 			}
 			machine := scenariotest.FixtureSchedulerMachine(h.Scheduler)
 			machine.ID = identity.MachineID
-			h.Scheduler, err = scenariotest.NewTestScheduler(h.Native.Transport(), scenariotest.SchedulerConfig{OrganizationID: h.Organization, NativeProjects: map[string]tracker.ProjectID{"local": h.Project}, Machine: machine, HeartbeatInterval: time.Second, LeaseTTL: 90 * time.Second})
+			h.Scheduler, err = scenariotest.NewTestScheduler(h.Native.Transport(), scenariotest.SchedulerConfig{OrganizationID: h.Organization, NativeProjects: map[string]tracker.ProjectID{"local": h.Project}, Machine: machine, HeartbeatInterval: time.Second, LeaseTTL: 90 * time.Second, Now: h.Clock})
 			if err != nil {
 				t.Fatal(err)
 			}

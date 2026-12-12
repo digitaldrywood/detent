@@ -40,12 +40,14 @@ import { WorkList } from "./components/WorkList.tsx";
 import { WorkToolbar } from "./components/WorkToolbar.tsx";
 import { WorkTopBar } from "./components/WorkTopBar.tsx";
 import { useShell } from "../App.tsx";
-import { usePublishProjectCounts, useWorkSidebarSearch } from "../adapters/sidebarData.tsx";
+import { useWorkSidebarSearch } from "../adapters/sidebarData.tsx";
 import { boardConnectionChip } from "./lib/freshness.ts";
 import { allProjectsLabel } from "../lib/projectScope.ts";
 import { useUiStateStore } from "../../uiStateStore.ts";
 import { sidebarProjectScopeKey } from "../adapters/shell.ts";
 import { prefetchIssue } from "./lib/issueQuery.ts";
+import { useQuery } from "../lib/queryCache.ts";
+import { actorToMemberOption, memberToMemberOption, mergeMemberOptions, type MemberOption } from "./lib/issuePickers.ts";
 
 const HOVER_INTENT_MS = 150;
 
@@ -113,7 +115,6 @@ export function WorkBoard({ projectId, savedView }: { projectId: string | null; 
     setCurrentSetup?.({ project_id: projectId, project_ids: workingIds ?? (projectId === null ? [] : [projectId]), state: view });
   }, [setCurrentSetup, projectId, workingIds, view]);
   React.useEffect(() => () => setCurrentSetup?.(null), [setCurrentSetup]);
-  usePublishProjectCounts(board.projectCounts);
   const currentView = React.useRef(view);
   currentView.current = view;
   const setQuery = React.useCallback((q: string) => setView({ ...currentView.current, q }), [setView]);
@@ -284,6 +285,22 @@ export function WorkBoard({ projectId, savedView }: { projectId: string | null; 
       : (board.project?.name ?? projects.get(projectId) ?? projectId);
   const laneNames = board.lanes.map((lane) => lane.name);
   const visible = board.lanes.filter((lane) => laneVisible(view, lane));
+  const viewerMember = React.useMemo(
+    () => actorToMemberOption(accountBootstrap?.actor),
+    [accountBootstrap?.actor],
+  );
+  const membersQuery = useQuery<readonly MemberOption[]>(
+    accountBootstrap?.organization.id ? ["work-members", accountBootstrap.organization.id] : null,
+    async () =>
+      (await accountApi.members()).members
+        .filter((member) => member.status === "active" && member.email.trim().length > 0)
+        .map(memberToMemberOption),
+    { staleTime: 60_000 },
+  );
+  const members = React.useMemo(
+    () => mergeMemberOptions(viewerMember, membersQuery.data ?? []),
+    [viewerMember, membersQuery.data],
+  );
   const noProjects = client.bootstrap.projects.length === 0;
   // A project board creates into its own project only; the all-projects board
   // into any project the reader can write to.
@@ -488,6 +505,7 @@ export function WorkBoard({ projectId, savedView }: { projectId: string | null; 
             loading={board.loading}
             onLoadMore={board.loadMore}
             showProject={projectId === null}
+            members={members}
             onOpen={open}
             onIntent={intent}
             onIntentEnd={intentEnd}
@@ -510,6 +528,7 @@ export function WorkBoard({ projectId, savedView }: { projectId: string | null; 
                   items={items.filter((item) => item.state === lane.name)}
                   total={lane.name.toLowerCase() === "backlog" ? board.backlogTotal : board.totals?.lanes[lane.name] ?? (board.totals === null ? undefined : 0)}
                   showProject={projectId === null}
+                  members={members}
                   onOpen={open}
                   onIntent={intent}
                   onIntentEnd={intentEnd}

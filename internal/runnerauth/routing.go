@@ -1,6 +1,7 @@
 package runnerauth
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -19,6 +20,8 @@ import (
 )
 
 const HeartbeatTimeout = 2 * time.Minute
+
+const MaxHostServicesEncodedBytes = 16 << 10
 
 type Routing struct {
 	ProjectRankOverrides        map[tracker.ProjectID]int    `json:"-"`
@@ -108,17 +111,18 @@ type AttemptWorkerInventory struct {
 }
 
 type RoutingSnapshot struct {
-	ProjectConfiguration        *ProjectConfiguration        `json:"project_configuration,omitempty"`
-	RepositoryListRequest       string                       `json:"repository_list_request,omitempty"`
-	HostMetricsAcknowledged     []hostmetrics.Acknowledgment `json:"host_metrics_acknowledged,omitempty"`
-	Changes                     *HeartbeatChanges            `json:"changes,omitempty"`
-	TargetRunnerVersion         string                       `json:"target_runner_version,omitempty"`
-	ClaimState                  *ClaimState                  `json:"claim_state,omitempty"`
-	ProjectConfigurationRequest *ProjectConfigurationRequest `json:"project_configuration_request,omitempty"`
-	GitHubIntake                *tracker.GitHubBatchTask     `json:"github_intake,omitempty"`
-	RunnerID                    string                       `json:"runner_id"`
-	Revision                    int64                        `json:"revision"`
-	Routing                     Routing                      `json:"routing"`
+	ProviderCapacityDeclarations []providercapacity.Declaration `json:"provider_capacity_declarations,omitempty"`
+	ProjectConfiguration         *ProjectConfiguration          `json:"project_configuration,omitempty"`
+	RepositoryListRequest        string                         `json:"repository_list_request,omitempty"`
+	HostMetricsAcknowledged      []hostmetrics.Acknowledgment   `json:"host_metrics_acknowledged,omitempty"`
+	Changes                      *HeartbeatChanges              `json:"changes,omitempty"`
+	TargetRunnerVersion          string                         `json:"target_runner_version,omitempty"`
+	ClaimState                   *ClaimState                    `json:"claim_state,omitempty"`
+	ProjectConfigurationRequest  *ProjectConfigurationRequest   `json:"project_configuration_request,omitempty"`
+	GitHubIntake                 *tracker.GitHubBatchTask       `json:"github_intake,omitempty"`
+	RunnerID                     string                         `json:"runner_id"`
+	Revision                     int64                          `json:"revision"`
+	Routing                      Routing                        `json:"routing"`
 }
 
 type HeartbeatChanges struct {
@@ -148,12 +152,15 @@ type HostChange struct {
 }
 
 type Runner struct {
-	BackendIsolation map[string][]string       `json:"backend_isolation,omitempty"`
-	Update           *UpdateObservation        `json:"update,omitempty"`
-	CapacityConfig   *CapacityConfig           `json:"capacity_configuration,omitempty"`
-	ProjectUsed      map[tracker.ProjectID]int `json:"project_used,omitempty"`
-	Problems         []Problem                 `json:"problems"`
-	ProviderCapacity []providercapacity.View   `json:"provider_capacity,omitempty"`
+	UpdateTargetVersion string                    `json:"-"`
+	UpdateTargetHeld    bool                      `json:"-"`
+	Lifecycle           *Lifecycle                `json:"lifecycle,omitempty"`
+	BackendIsolation    map[string][]string       `json:"backend_isolation,omitempty"`
+	Update              *UpdateObservation        `json:"update,omitempty"`
+	CapacityConfig      *CapacityConfig           `json:"capacity_configuration,omitempty"`
+	ProjectUsed         map[tracker.ProjectID]int `json:"project_used,omitempty"`
+	Problems            []Problem                 `json:"problems"`
+	ProviderCapacity    []providercapacity.View   `json:"provider_capacity,omitempty"`
 	Binding
 	Routing
 	OrganizationID   tracker.OrganizationID `json:"organization_id"`
@@ -322,6 +329,9 @@ func (r Routing) Validate() error {
 			return err
 		}
 	}
+	if err := ValidateHostServicesBudget(r.HostServices); err != nil {
+		return err
+	}
 	if len(r.Availability.Windows) > 64 {
 		return errors.New("runner availability is limited to 64 windows")
 	}
@@ -361,6 +371,30 @@ func validateHostService(service string) error {
 		if strings.Contains(name, privileged) {
 			return fmt.Errorf("host service %q grants host administration", service)
 		}
+	}
+	return nil
+}
+
+func ValidateHostServicesBudget(services []string) error {
+	if len(services) == 0 {
+		return nil
+	}
+	minBytes := len(`,"host_services":[]`) + len(services) - 1
+	if minBytes > MaxHostServicesEncodedBytes {
+		return errors.New("runner host services exceed the encoded lease response budget")
+	}
+	for _, service := range services {
+		if len(service) > MaxHostServicesEncodedBytes-minBytes-2 {
+			return errors.New("runner host services exceed the encoded lease response budget")
+		}
+		minBytes += len(service) + 2
+	}
+	encoded, err := json.Marshal(services)
+	if err != nil {
+		return err
+	}
+	if len(`,"host_services":`)+len(encoded) > MaxHostServicesEncodedBytes {
+		return errors.New("runner host services exceed the encoded lease response budget")
 	}
 	return nil
 }

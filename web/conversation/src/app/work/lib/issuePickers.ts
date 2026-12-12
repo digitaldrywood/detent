@@ -119,6 +119,106 @@ export interface MemberOption {
   /** What goes in the issue's `assignees` list. The member's email. */
   readonly id: string;
   readonly label: string;
+  readonly userId?: string;
+  readonly email?: string;
+  readonly avatarUrl?: string;
+}
+
+export interface ResolvedAssignee {
+  readonly raw: string;
+  readonly label: string;
+  readonly email?: string;
+  readonly avatarUrl?: string;
+}
+
+export function actorToMemberOption(actor: {
+  readonly subject?: string;
+  readonly email?: string;
+  readonly first_name?: string;
+  readonly last_name?: string;
+  readonly profile_picture_url?: string;
+} | null | undefined): MemberOption | null {
+  const email = actor?.email?.trim() ?? "";
+  if (email.length === 0) return null;
+  const fullName = [actor?.first_name, actor?.last_name]
+    .map((part) => part?.trim() ?? "")
+    .filter((part) => part.length > 0)
+    .join(" ");
+  const userId = actor?.subject?.trim() ?? "";
+  const avatarUrl = actor?.profile_picture_url?.trim() ?? "";
+  return {
+    id: email,
+    label: fullName || email,
+    email,
+    ...(userId.length > 0 ? { userId } : {}),
+    ...(avatarUrl.length > 0 ? { avatarUrl } : {}),
+  };
+}
+
+export function memberToMemberOption(member: {
+  readonly user_id: string;
+  readonly email: string;
+  readonly name?: string;
+  readonly profile_picture_url?: string;
+}): MemberOption {
+  const email = member.email.trim();
+  const name = member.name?.trim() ?? "";
+  const userId = member.user_id.trim();
+  const avatarUrl = member.profile_picture_url?.trim() ?? "";
+  return {
+    id: email,
+    label: name || email,
+    email,
+    ...(userId.length > 0 ? { userId } : {}),
+    ...(avatarUrl.length > 0 ? { avatarUrl } : {}),
+  };
+}
+
+export function mergeMemberOptions(
+  viewer: MemberOption | null,
+  members: readonly MemberOption[],
+): readonly MemberOption[] {
+  const merged = new Map<string, MemberOption>();
+  for (const member of members) {
+    merged.set(member.id.toLowerCase(), member);
+  }
+  if (viewer !== null) {
+    const key = viewer.id.toLowerCase();
+    const existing = merged.get(key);
+    merged.set(key, existing === undefined ? viewer : {
+      ...existing,
+      label: viewer.label !== viewer.id ? viewer.label : existing.label,
+      userId: viewer.userId ?? existing.userId,
+      avatarUrl: viewer.avatarUrl ?? existing.avatarUrl,
+    });
+  }
+  return [...merged.values()];
+}
+
+function memberMatchesAssignee(member: MemberOption, raw: string): boolean {
+  const target = raw.trim().toLowerCase();
+  if (target.length === 0) return false;
+  if (member.id.trim().toLowerCase() === target) return true;
+  if (member.email !== undefined && member.email.trim().toLowerCase() === target) return true;
+  if (member.userId !== undefined && member.userId.trim().toLowerCase() === target) return true;
+  return false;
+}
+
+export function resolveAssignee(
+  raw: string,
+  members: readonly MemberOption[],
+  viewer: MemberOption | null = null,
+): ResolvedAssignee {
+  const candidate = viewer !== null && memberMatchesAssignee(viewer, raw)
+    ? viewer
+    : members.find((member) => memberMatchesAssignee(member, raw));
+  if (candidate === undefined) return { raw, label: raw };
+  return {
+    raw,
+    label: candidate.label,
+    ...(candidate.email === undefined ? {} : { email: candidate.email }),
+    ...(candidate.avatarUrl === undefined ? {} : { avatarUrl: candidate.avatarUrl }),
+  };
 }
 
 export type AssigneeAction =
@@ -144,11 +244,14 @@ export function assigneeSections(input: {
   readonly inviteReason: string;
   readonly query: string;
 }): readonly PickerSection<AssigneeAction>[] {
-  const assigned = new Set(input.assignees);
-  const toggle = (id: string): AssigneeAction => ({
+  const isAssigned = (member: MemberOption): boolean =>
+    input.assignees.some((assignee) => memberMatchesAssignee(member, assignee));
+  const toggle = (member: MemberOption): AssigneeAction => ({
     kind: "assign",
-    assignees: assigned.has(id) ? [] : [id],
+    assignees: isAssigned(member) ? [] : [member.id],
   });
+  const detailFor = (member: MemberOption): string | undefined =>
+    member.email !== undefined && member.email !== member.label ? member.email : undefined;
 
   const first: PickerOption<AssigneeAction>[] = [];
   if (matchesQuery(input.query, "No assignee", "Unassigned")) {
@@ -161,25 +264,31 @@ export function assigneeSections(input: {
     });
   }
   const viewer = input.viewer;
-  if (viewer !== null && matchesQuery(input.query, viewer.label, viewer.id)) {
+  if (viewer !== null && matchesQuery(input.query, viewer.label, viewer.id, viewer.email ?? "", viewer.userId ?? "")) {
+    const detail = detailFor(viewer);
     first.push({
       key: viewer.id,
       label: viewer.label,
+      ...(detail === undefined ? {} : { detail }),
       digit: "1",
-      selected: assigned.has(viewer.id),
-      action: toggle(viewer.id),
+      selected: isAssigned(viewer),
+      action: toggle(viewer),
     });
   }
 
   const team = input.members
-    .filter((member) => member.id !== viewer?.id)
-    .filter((member) => matchesQuery(input.query, member.label, member.id))
-    .map((member) => ({
-      key: member.id,
-      label: member.label,
-      selected: assigned.has(member.id),
-      action: toggle(member.id),
-    }));
+    .filter((member) => viewer === null || !memberMatchesAssignee(member, viewer.id))
+    .filter((member) => matchesQuery(input.query, member.label, member.id, member.email ?? "", member.userId ?? ""))
+    .map((member) => {
+      const detail = detailFor(member);
+      return {
+        key: member.id,
+        label: member.label,
+        ...(detail === undefined ? {} : { detail }),
+        selected: isAssigned(member),
+        action: toggle(member),
+      };
+    });
 
   return [
     { label: "", options: first },

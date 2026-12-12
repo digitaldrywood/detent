@@ -31,14 +31,19 @@ type ChangeReviewReader interface {
 }
 
 type ChangeReview struct {
-	RepairPending    bool
-	Current          bool
-	Reviewed         bool
-	ChangesRequested bool
+	RepairPending         bool
+	Current               bool
+	Reviewed              bool
+	ChangesRequested      bool
+	UnsatisfiableCriteria []string
+}
+
+func (r ChangeReview) CriteriaWait() bool {
+	return len(r.UnsatisfiableCriteria) > 0
 }
 
 func (r ChangeReview) AwaitingEvidence() bool {
-	return r.Current && !r.Reviewed && !r.ChangesRequested
+	return r.Current && !r.Reviewed && !r.ChangesRequested && !r.CriteriaWait()
 }
 
 // CompletionLane is the lane a successful run moves an item to, chosen only

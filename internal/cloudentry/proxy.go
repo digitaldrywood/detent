@@ -282,16 +282,16 @@ func (s *Service) proxy(c echo.Context) error {
 	if strings.Contains(request.URL.Path, "/attachment-metadata") {
 		return c.JSON(http.StatusNotFound, map[string]string{"code": "not_found", "message": "Resource was not found"})
 	}
-	organization, err := s.readyOrganization(ctx, c.Param("organization"))
-	if err != nil {
-		if entryAuthStatus(err, http.StatusNotFound) == http.StatusServiceUnavailable {
+	organization, err := s.registry.Organization(ctx, c.Param("organization"))
+	if err != nil || organization.State != "ready" {
+		if err != nil && entryAuthStatus(err, http.StatusNotFound) == http.StatusServiceUnavailable {
 			return c.NoContent(http.StatusServiceUnavailable)
 		}
 		if c.Get("readable_url") == true {
 			return readableNotFound(c)
 		}
-		if pending, lookupErr := s.registry.Organization(ctx, c.Param("organization")); lookupErr == nil && pending.Managed && (pending.State == "requested" || pending.State == "allocating" || pending.State == "failed") && request.Method == http.MethodGet && !strings.HasPrefix(request.URL.Path, "/api/") {
-			return c.Redirect(http.StatusSeeOther, "/organizations/"+pending.ID+"/provisioning")
+		if err == nil && organization.Managed && (organization.State == "requested" || organization.State == "allocating" || organization.State == "failed") && request.Method == http.MethodGet && !strings.HasPrefix(request.URL.Path, "/api/") {
+			return c.Redirect(http.StatusSeeOther, "/organizations/"+organization.ID+"/provisioning")
 		}
 		return c.JSON(http.StatusNotFound, map[string]string{"code": "not_found", "message": "Resource was not found"})
 	}

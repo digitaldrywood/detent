@@ -97,11 +97,11 @@ func TestBoardIdentityPlanRole(t *testing.T) {
 		name, state, model, effort string
 		enabled, planRoute         bool
 	}{
-		{"planning enabled", "Todo", "plan-model", "high", true, true},
-		{"normalized todo", "  tOdO ", "plan-model", "high", true, true},
+		{"planning enabled uses code role", "Todo", "code-model", "low", true, true},
+		{"normalized todo uses code role", "  tOdO ", "code-model", "low", true, true},
 		{"planning disabled", "Todo", "code-model", "low", false, true},
 		{"already implementing", "In Progress", "code-model", "low", true, true},
-		{"plan route fallback", "Todo", "code-model", "high", true, false},
+		{"plan route fallback", "Todo", "code-model", "low", true, false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			cfg := config.Default()

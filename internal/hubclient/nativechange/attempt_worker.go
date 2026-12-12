@@ -160,9 +160,15 @@ func (e *nativeExecution) reconcileAttemptWorker(ctx context.Context) error {
 
 func (e *nativeExecution) AttemptWorkerExited(worker tracker.NativeAttemptWorker) {
 	e.workerLaunchMu.Lock()
-	defer e.workerLaunchMu.Unlock()
-	if e.worker != nil && *e.worker == worker {
+	exited := e.worker != nil && *e.worker == worker
+	if exited {
 		e.workerExited = true
+	}
+	e.workerLaunchMu.Unlock()
+	if exited {
+		e.diagnosticMu.Lock()
+		e.diagnostic.OperationPending = false
+		e.diagnosticMu.Unlock()
 	}
 }
 

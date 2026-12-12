@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/subtle"
 	"errors"
+	"time"
 
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres/pgquery"
 
@@ -100,12 +101,47 @@ func (r *Repository) ExchangeOAuthCode(ctx context.Context, organization tracker
 		if n != 1 {
 			return ErrNoSession
 		}
-		if _, err := tx.Exec(ctx, `INSERT INTO platform.oauth_refresh_tokens(organization_id,token_hash,grant_id,expires_at) VALUES($1,$2,$3,$4)`, organization, tokens.RefreshHash, id, tokens.RefreshExpiresAt); err != nil {
+		return storeOAuthTokens(ctx, tx, organization, id, tokens)
+	})
+}
+
+var ErrOAuthDeviceExpired = errors.New("device authorization expired")
+
+func (r *Repository) ExchangeOAuthDevice(ctx context.Context, organization tracker.OrganizationID, grant, hash, client, resource string, tokens OAuthTokens) error {
+	if tokens.AccessHash == "" || tokens.RefreshHash == "" || !tokens.AccessExpiresAt.After(r.now()) || !tokens.RefreshExpiresAt.After(r.now()) {
+		return ErrInvalid
+	}
+	return r.transaction(ctx, corestore.Serving, func(tx pgx.Tx) error {
+		if _, err := r.lockGrant(ctx, tx, organization, grant, client, resource); err != nil {
 			return err
 		}
-		_, err = tx.Exec(ctx, `UPDATE platform.oauth_grants SET access_hash=$1,access_expires_at=$2 WHERE organization_id=$3 AND id=$4`, tokens.AccessHash, tokens.AccessExpiresAt, organization, id)
-		return err
+		var expires time.Time
+		err := tx.QueryRow(ctx, `SELECT expires_at FROM platform.oauth_device_requests
+			WHERE device_hash=$1 AND client_id=$2 AND organization_id=$3 AND grant_id=$4 AND consumed_at IS NULL FOR UPDATE`,
+			hash, client, organization, grant).Scan(&expires)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNoSession
+		}
+		if err != nil {
+			return err
+		}
+		now := r.now()
+		if !expires.After(now) {
+			return ErrOAuthDeviceExpired
+		}
+		if _, err := tx.Exec(ctx, `UPDATE platform.oauth_device_requests SET consumed_at=$1 WHERE device_hash=$2`, now, hash); err != nil {
+			return err
+		}
+		return storeOAuthTokens(ctx, tx, organization, grant, tokens)
 	})
+}
+
+func storeOAuthTokens(ctx context.Context, tx pgx.Tx, organization tracker.OrganizationID, grant string, tokens OAuthTokens) error {
+	if _, err := tx.Exec(ctx, `INSERT INTO platform.oauth_refresh_tokens(organization_id,token_hash,grant_id,expires_at) VALUES($1,$2,$3,$4)`, organization, tokens.RefreshHash, grant, tokens.RefreshExpiresAt); err != nil {
+		return err
+	}
+	_, err := tx.Exec(ctx, `UPDATE platform.oauth_grants SET access_hash=$1,access_expires_at=$2 WHERE organization_id=$3 AND id=$4`, tokens.AccessHash, tokens.AccessExpiresAt, organization, grant)
+	return err
 }
 
 func (r *Repository) RotateOAuthRefresh(ctx context.Context, organization tracker.OrganizationID, hash, client, resource string, tokens OAuthTokens) error {

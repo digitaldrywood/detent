@@ -44,14 +44,26 @@ func PrepareMeteredContent(ctx context.Context, organization string, data []byte
 	if found {
 		return cached, nil
 	}
-	var ref attachment.ArchiveReference
+	if content.Call == nil && content.Store == nil {
+		return attachment.ArchiveReference{}, hubcontent.ErrContentStorageUnconfigured
+	}
+	encode := attachment.PrepareArchive
+	if content.Encoder != nil {
+		encode = content.Encoder.Prepare
+	}
+	ref, compressed, err := encode(organization, 1, bytes.NewReader(data))
+	if err != nil {
+		return ref, err
+	}
+	if err := content.Register(ctx, organization, ref, billable); err != nil {
+		return ref, err
+	}
 	if content.Call == nil {
-		var err error
-		ref, err = content.Store.StoreDetail(ctx, organization, data)
+		stored, err := content.Store.StoreDetail(ctx, organization, data)
 		if err != nil {
 			return ref, hubcontent.ImmutableContentStorageError(err)
 		}
-		if ref.Validate(organization) != nil || ref.UncompressedSize != int64(len(data)) {
+		if stored != ref || stored.Validate(organization) != nil || stored.UncompressedSize != int64(len(data)) {
 			return ref, artifact.ErrIntegrity
 		}
 		verified, err := content.Store.ReadDetail(ctx, organization, ref)
@@ -61,22 +73,7 @@ func PrepareMeteredContent(ctx context.Context, organization string, data []byte
 		if !bytes.Equal(data, verified) {
 			return ref, artifact.ErrIntegrity
 		}
-		if err := content.Register(ctx, organization, ref, billable); err != nil {
-			return ref, err
-		}
 	} else {
-		encode := attachment.PrepareArchive
-		if content.Encoder != nil {
-			encode = content.Encoder.Prepare
-		}
-		prepared, compressed, err := encode(organization, 1, bytes.NewReader(data))
-		if err != nil {
-			return prepared, err
-		}
-		ref = prepared
-		if err := content.Register(ctx, organization, ref, billable); err != nil {
-			return ref, err
-		}
 		if _, err := content.Call(ctx, entryauthority.ContentRequest{Organization: organization, Reference: ref, Data: compressed, Write: true}); err != nil {
 			return ref, hubcontent.ImmutableContentStorageError(err)
 		}

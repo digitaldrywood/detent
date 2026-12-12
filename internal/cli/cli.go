@@ -132,6 +132,7 @@ const (
 )
 
 type BootConfig struct {
+	lifecycle        *remoterunner.Lifecycle
 	serviceStdout    *os.File
 	serviceStderr    *os.File
 	Mode             BootMode
@@ -378,7 +379,20 @@ detent --format json config path`),
 				LogLevel: runtimeStringFlag{Value: logLevel, Set: flagChanged(cmd, "log-level")},
 				Port:     runtimeIntFlag{Value: port, Set: flagChanged(cmd, "port")},
 			}
-			boot, err := resolveBootConfigWithRuntimeDeps(cmd.Context(), configPath, host, flags, opts, bootRuntimeDeps(opts), true)
+			var lifecycle *remoterunner.Lifecycle
+			defer func() { lifecycle.ReportStartupFailure(cmd.Context()) }()
+			startup := opts
+			startup.resolveProjects = func(ctx context.Context, cfg globalconfig.Config) (globalconfig.Config, error) {
+				if cfg.Client.IdentityFile != "" {
+					var err error
+					lifecycle, err = remoterunner.StartLifecycle(ctx, cfg.Client, opts.build, opts.version)
+					if err != nil {
+						return cfg, err
+					}
+				}
+				return resolveRunnerProjects(ctx, cfg)
+			}
+			boot, err := resolveBootConfigWithRuntimeDeps(cmd.Context(), configPath, host, flags, startup, bootRuntimeDeps(opts), true)
 			if err != nil {
 				return err
 			}
@@ -408,11 +422,9 @@ detent --format json config path`),
 			if !boot.Global.Client.Configured() {
 				slog.Warn(standaloneDeprecation, "hint", hubMigrationHint)
 			}
-			if !shouldLaunchTerminalDashboard(boot) {
-				slog.Info("resolved global config", "path", boot.Global.Path, "rule", boot.ConfigPathRule)
-				for _, warning := range boot.Runtime.Warnings {
-					slog.Warn(warning.Detail, "check", warning.Name, "hint", warning.Hint)
-				}
+			slog.Info("resolved global config", "path", boot.Global.Path, "rule", boot.ConfigPathRule)
+			for _, warning := range boot.Runtime.Warnings {
+				slog.Warn(warning.Detail, "check", warning.Name, "hint", warning.Hint)
 			}
 			var recovery StartupRecovery
 			if opts.startupRecovery != nil && boot.Mode == BootModeRunning && !supervisesControllers(boot) {
@@ -422,6 +434,7 @@ detent --format json config path`),
 				}
 				boot.StartupRecovery = recovery
 			}
+			boot.lifecycle, lifecycle = lifecycle, nil
 			bootErr := opts.boot(cmd.Context(), boot)
 			if bootErr != nil && recovery != nil && (boot.Restart == nil || boot.Restart.control == nil || !boot.Restart.control.retired.Load()) {
 				recovery.HandleFailure(cmd.Context(), bootErr)
@@ -438,7 +451,7 @@ detent --format json config path`),
 	cmd.PersistentFlags().StringVar(&logLevel, "log-level", "", "log level")
 	cmd.PersistentFlags().StringVar(&host, "host", "", "web server host")
 	cmd.PersistentFlags().IntVar(&port, "port", -1, "web server port, or 0 for an ephemeral port")
-	cmd.PersistentFlags().BoolVar(&headless, "headless", false, "stream logs instead of launching the terminal dashboard")
+	cmd.PersistentFlags().BoolVar(&headless, "headless", false, "stream logs without an interactive terminal UI")
 	AddFormatFlag(cmd, &format)
 	cmd.AddCommand(
 		newConnectCommand(opts.version, opts.lookupEnv, runnerServiceStarterFor(opts)),
@@ -670,17 +683,6 @@ func writeErrorHint(out io.Writer, err error) error {
 }
 
 type projectEdit func(*globalconfig.Project) error
-
-func clearProjectPause(project *globalconfig.Project) {
-	if project == nil {
-		return
-	}
-	project.Paused = false
-	project.PausedReason = ""
-	project.PausedAt = ""
-	project.PausedUntilIssue = ""
-	project.PausedUntil = ""
-}
 
 func newConfigCommand(configPath *string, opts options) *cobra.Command {
 	cmd := &cobra.Command{

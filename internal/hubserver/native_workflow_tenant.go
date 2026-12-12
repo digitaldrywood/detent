@@ -192,21 +192,34 @@ func (s *Service) prepareOrTransitionNativeIssue(ctx context.Context, scope hubs
 		if human && issue.LinkedSource != nil {
 			if err := s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
 				current, err := r.LinkedSource(ctx, scope.Project, issue.WorkItemID)
+				if errors.Is(err, corestore.ErrNotFound) || errors.Is(err, sql.ErrNoRows) {
+					return nil
+				}
+				if err != nil {
+					return err
+				}
+				if current.OrganizationID != scope.Organization || current.ProjectID != scope.Project || current.WorkItemID != issue.WorkItemID {
+					return artifact.ErrIntegrity
+				}
 				linkedSource = &current
-				return err
+				return nil
 			}); err != nil {
 				return nil, err
 			}
-			issue.LinkedSource = &tracker.LinkedIssueSource{URL: linkedSource.URL, Status: "pending"}
-			if linkedSource.SnapshotObjectKey != "" {
-				snapshot, err := content.LinkedIssueSnapshot(ctx, scope.Organization, eventstore.Reference(linkedSource.SnapshotObjectKey, linkedSource.SnapshotSHA256, linkedSource.SnapshotBytes, linkedSource.SnapshotContentBytes))
-				if err != nil {
-					return nil, err
+			if linkedSource == nil {
+				issue.LinkedSource = nil
+			} else {
+				issue.LinkedSource = &tracker.LinkedIssueSource{URL: linkedSource.URL, Status: "pending"}
+				if linkedSource.SnapshotObjectKey != "" {
+					snapshot, err := content.LinkedIssueSnapshot(ctx, scope.Organization, eventstore.Reference(linkedSource.SnapshotObjectKey, linkedSource.SnapshotSHA256, linkedSource.SnapshotBytes, linkedSource.SnapshotContentBytes))
+					if err != nil {
+						return nil, err
+					}
+					if snapshot.URL != linkedSource.URL {
+						return nil, artifact.ErrIntegrity
+					}
+					issue.LinkedSource.Status, issue.LinkedSource.Snapshot = "complete", &snapshot
 				}
-				if snapshot.URL != linkedSource.URL {
-					return nil, artifact.ErrIntegrity
-				}
-				issue.LinkedSource.Status, issue.LinkedSource.Snapshot = "complete", &snapshot
 			}
 		}
 		project, err := s.ReadProjectRecord(ctx, scope)
@@ -391,13 +404,6 @@ func (s *Service) prepareOrTransitionNativeIssue(ctx context.Context, scope hubs
 		if err != nil {
 			return nil, err
 		}
-		var answerComment *coordinatorAnswerComment
-		if conversationID != "" && !unchanged && strings.TrimSpace(request.ReasonDetail) != "" {
-			answerComment, err = s.prepareCoordinatorAnswerComment(ctx, scope, row, conversationID, request, now)
-			if err != nil {
-				return nil, err
-			}
-		}
 		preparedReceipt, err := content.PrepareReceipt(ctx, eventstore.Receipt{OrganizationID: scope.Organization, ActorID: scope.Credential.ID, Operation: options.OperationID, CommandKey: request.IdempotencyKey, RequestHash: hash, CreatedAt: now, ResponseReplayUntilNs: now.Add(receiptstore.ReplayRetention).UnixNano()}, responseRaw)
 		if err != nil {
 			return nil, err
@@ -449,6 +455,17 @@ func (s *Service) prepareOrTransitionNativeIssue(ctx context.Context, scope hubs
 			}
 			workflowOutbound, err = s.prepareCompatibilityWorkflowLabel(ctx, scope, issue, project, workflowLabel, "workflow:"+key, now)
 			if err != nil {
+				return nil, err
+			}
+		}
+		var answerComment *coordinatorAnswerComment
+		var answerProtector *runEventArchiveProtector
+		if conversationID != "" && !unchanged && strings.TrimSpace(request.ReasonDetail) != "" {
+			store := s.RunDetailStore()
+			answerProtector = newRunEventArchiveProtector(store, store, s.config.TenantRepository, scope.Organization, s.config.Clock, s.config.Logger)
+			answerComment, err = s.prepareCoordinatorAnswerComment(ctx, scope, row, conversationID, request, now, answerProtector)
+			if err != nil {
+				answerProtector.Release(ctx)
 				return nil, err
 			}
 		}
@@ -538,6 +555,9 @@ func (s *Service) prepareOrTransitionNativeIssue(ctx context.Context, scope hubs
 			activeLease := false
 			if human {
 				currentSource, sourceErr := w.LinkedSource(ctx, scope.Project, issue.WorkItemID)
+				if sourceErr == nil && (currentSource.OrganizationID != scope.Organization || currentSource.ProjectID != scope.Project || currentSource.WorkItemID != issue.WorkItemID) {
+					return artifact.ErrIntegrity
+				}
 				if sourceErr == nil && (linkedSource == nil || !sameNativeClaimLinkedSource(currentSource, *linkedSource)) || (errors.Is(sourceErr, corestore.ErrNotFound) || errors.Is(sourceErr, sql.ErrNoRows)) && linkedSource != nil {
 					return corestore.ErrSerializationFailure
 				}
@@ -678,8 +698,24 @@ func (s *Service) prepareOrTransitionNativeIssue(ctx context.Context, scope hubs
 				return err
 			}
 			if answerComment != nil {
+				if answerProtector != nil && len(answerProtector.staged) > 0 {
+					if err := w.LockArchiveAccounting(ctx); err != nil {
+						return err
+					}
+					if err := answerProtector.RequireStaged(ctx, w); err != nil {
+						if errors.Is(err, corestore.ErrRevisionConflict) {
+							return corestore.ErrSerializationFailure
+						}
+						return err
+					}
+				}
 				if err := answerComment.write(ctx, w); err != nil {
 					return err
+				}
+				if answerProtector != nil && len(answerProtector.staged) > 0 {
+					if err := answerProtector.ReleaseCommitted(ctx, w); err != nil {
+						return err
+					}
 				}
 			}
 			if _, err := w.AppendEvent(ctx, event); err != nil {
@@ -717,6 +753,13 @@ func (s *Service) prepareOrTransitionNativeIssue(ctx context.Context, scope hubs
 			err = s.writeNativeClaimCommand(ctx, scope, write)
 		} else {
 			err = s.config.TenantRepository.WriteTenant(ctx, scope.Organization, corestore.Serving, func(w tenantstore.Writer) error { return write(ctx, w) })
+		}
+		if err == nil {
+			if answerProtector != nil {
+				answerProtector.MarkCommitted()
+			}
+		} else if answerProtector != nil {
+			answerProtector.Release(ctx)
 		}
 		if errors.Is(err, corestore.ErrSerializationFailure) || errors.Is(err, corestore.ErrUniqueViolation) {
 			continue

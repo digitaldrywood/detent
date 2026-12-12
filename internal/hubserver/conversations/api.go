@@ -437,6 +437,10 @@ func (s *Server) CommandCreateConversation(ctx context.Context, scope hubauth.In
 		return nil, err
 	}
 
+	hash, err := hubapi.CommandHash(request)
+	if err != nil {
+		return nil, err
+	}
 	title := request.Title
 	if title == "" {
 		title = ConversationDefaultTitle
@@ -444,20 +448,39 @@ func (s *Server) CommandCreateConversation(ctx context.Context, scope hubauth.In
 			title = DeriveConversationTitle(request.FirstMessage.Text)
 		}
 	}
-	if request.SubjectWorkItemID != "" {
-
-		err := s.config().TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(reader tenantstore.Reader) error {
+	var existingRecord ConversationRecord
+	var existingReceipt *conversation.Receipt
+	existingFound := false
+	err = s.config().TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(reader tenantstore.Reader) error {
+		stored, receipt, found, err := lookupConversationCreationReplayPG(ctx, reader, scope, request, command.Key, hash)
+		if err != nil {
+			return err
+		}
+		if found {
+			existingRecord = stored
+			existingReceipt = receipt
+			existingFound = true
+			return nil
+		}
+		if request.SubjectWorkItemID != "" {
 			item, err := reader.WorkItem(ctx, scope.Project, tracker.NativeWorkItemID(request.SubjectWorkItemID))
 			if err != nil {
 				return err
 			}
 			title = BoundRunes(fmt.Sprintf("#%d · %s", item.Number, title), conversationTitleMaxRunes)
-			return nil
-		})
-		if err != nil {
-			return nil, TranslateConversationError(err)
 		}
-
+		return nil
+	})
+	if err != nil {
+		return nil, TranslateConversationError(err)
+	}
+	if existingFound {
+		resource := ProjectConversation(existingRecord)
+		resource.WebURL, err = s.canonicalBrowserLink(ctx, conversationCursorURL(existingRecord))
+		if err != nil {
+			return nil, err
+		}
+		return json.Marshal(ConversationCreatedResponse{Conversation: resource, Receipt: existingReceipt})
 	}
 
 	if command.Key != "" {
@@ -474,6 +497,7 @@ func (s *Server) CommandCreateConversation(ctx context.Context, scope hubauth.In
 		freshRecord.OwnerSubject = scope.Credential.Hosted.Subject
 	}
 	plan := &ConversationPublicationPlan{Service: service, Record: freshRecord, Now: now}
+	defer plan.ReleaseStaged(ctx)
 	if err := plan.prepareRecord(ctx, freshRecord); err != nil {
 		return nil, err
 	}

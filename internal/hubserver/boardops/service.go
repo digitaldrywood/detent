@@ -69,6 +69,7 @@ type Deps struct {
 	RunDetailStore                     func() attachment.DetailStore
 	RunDetailStoreFor                  func(ctx context.Context) attachment.DetailStore
 	RunDetailContext                   func(ctx context.Context) context.Context
+	RequestDetails                     func(ctx context.Context) context.Context
 	PrefetchDetails                    func(ctx context.Context, org string, refs []attachment.ArchiveReference)
 	NativeAPIError                     func(c echo.Context, err error) error
 	NativeReadQuery                    func(c echo.Context) (url.Values, error)

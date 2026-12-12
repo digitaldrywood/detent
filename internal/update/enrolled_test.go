@@ -7,10 +7,12 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -114,11 +116,12 @@ func enrolledSignedReleaseFixture(t *testing.T) (SchedulerConfig, *workerRelease
 
 func TestSchedulerEnrolledLegacyReleaseAdvance(t *testing.T) {
 	t.Parallel()
-	for _, owner := range []string{"enrolled", "automatic", "worker scheduler"} {
+	for _, owner := range []string{"enrolled", "automatic", "worker scheduler", "lifecycle worker scheduler"} {
 		automatic := owner == "automatic"
 		workerDiscovery := owner == "worker scheduler"
+		lifecycleWorker := owner == "lifecycle worker scheduler"
 		for _, failure := range []string{"", "signature", "source outage", "checksum", "provenance", "platform", "digest", "commit", "binary identity", "private source", "unverified", "pinned request", "older applied release", "conflicting target", "invalid receipt", "missing verifier", "running drift"} {
-			if (automatic || workerDiscovery) && failure != "" && failure != "signature" && failure != "source outage" {
+			if (automatic || workerDiscovery || lifecycleWorker) && failure != "" && failure != "signature" && failure != "source outage" {
 				continue
 			}
 			name := owner + "/" + failure
@@ -135,10 +138,18 @@ func TestSchedulerEnrolledLegacyReleaseAdvance(t *testing.T) {
 				now := config.RunningBuild.ObservedAt
 				config.Now = func() time.Time { return now }
 				config.Enabled = automatic
-				if workerDiscovery {
+				restarts := 0
+				if workerDiscovery || lifecycleWorker {
 					config.WorkerArtifacts, err = NewWorkerArtifacts(service, t.TempDir())
 					if err != nil {
 						t.Fatal(err)
+					}
+				}
+				if lifecycleWorker {
+					config.ReserveDrain = schedulerDrainReservation
+					config.RequestRestart = func(string) bool {
+						restarts++
+						return true
 					}
 				}
 				request := runnerauth.UpdateRequest{ID: "legacy-follow", Service: "detent", Release: true, FollowHub: true, Version: "1.0.1", ExpectedBuildRevision: strings.Repeat("b", 64), RequestedAt: now}
@@ -208,6 +219,18 @@ func TestSchedulerEnrolledLegacyReleaseAdvance(t *testing.T) {
 					t.Fatal("scheduler construction downloaded legacy release evidence")
 				}
 				fixture.list = nil
+				var lifecycleStates []runnerauth.LifecycleState
+				if lifecycleWorker {
+					scheduler.SetLifecycleReporter(func(_ context.Context, state runnerauth.LifecycleState, _, _, _ string) error {
+						lifecycleStates = append(lifecycleStates, state)
+						return nil
+					})
+					prepErr := scheduler.PrepareWorkers(t.Context())
+					if (prepErr != nil) != (failure != "") {
+						t.Fatalf("PrepareWorkers() error = %v, wantErr=%t", prepErr, failure != "")
+					}
+					scheduler.Run(t.Context())
+				}
 				observed := scheduler.EnrolledUpdate(t.Context(), config.RunningBuild, nil)
 				if automatic || workerDiscovery {
 					if observed.Supported || observed.Receipt != nil {
@@ -266,6 +289,22 @@ func TestSchedulerEnrolledLegacyReleaseAdvance(t *testing.T) {
 				now = now.Add(config.CheckInterval)
 				if report := scheduler.EnrolledUpdate(t.Context(), config.RunningBuild, nil); !report.Supported || report.Receipt.Status != "running" {
 					t.Fatalf("verified legacy receipt was not retained: %+v", report)
+				}
+				if lifecycleWorker {
+					fixture.list = nil
+					publish("1.0.3")
+					nextOffer := runnerauth.UpdateRequest{ID: "hub-offer-1.0.3", Service: "detent", Release: true, Version: "1.0.3", ExpectedBuildRevision: observed.Revision, RequestedAt: now}
+					result := scheduler.EnrolledUpdate(t.Context(), config.RunningBuild, &nextOffer)
+					if result == nil || result.Receipt == nil || result.Receipt.Status != "restart_requested" || result.Receipt.Applied == nil || result.Receipt.Applied.Version != "1.0.3" || restarts != 1 {
+						t.Fatalf("later Hub offer ignored after legacy receipt recovery: restarts=%d result=%+v", restarts, result)
+					}
+					if !slices.Equal(lifecycleStates, []runnerauth.LifecycleState{runnerauth.LifecycleDraining, runnerauth.LifecycleUpdating, runnerauth.LifecycleUpdating, runnerauth.LifecycleShuttingDown}) {
+						t.Fatalf("later Hub offer lifecycle transitions = %v", lifecycleStates)
+					}
+					upgraded, err := os.ReadFile(service.cfg.ExecutablePath)
+					if err != nil || string(upgraded) != "version: v1.0.3\ncommit: "+testUpdatedCommit+"\n" {
+						t.Fatalf("later Hub offer did not install 1.0.3: %q %v", upgraded, err)
+					}
 				}
 			})
 		}
@@ -618,6 +657,139 @@ func TestSchedulerDevelopmentBuildSkipsDiscovery(t *testing.T) {
 			}
 			if updater.applyCalls != 1 || reservations != 1 || restarts != 1 || !updater.applyOptions[0].FromRelease {
 				t.Fatalf("explicit release owner changed: applies=%d reservations=%d restarts=%d options=%+v", updater.applyCalls, reservations, restarts, updater.applyOptions)
+			}
+		})
+	}
+}
+
+func TestSchedulerHubOwnedTarget(t *testing.T) {
+	for _, allow := range []bool{false, true} {
+		t.Run(fmt.Sprintf("authorized=%t", allow), func(t *testing.T) {
+			now := time.Now().UTC()
+			running := runnerauth.BuildEvidence{Version: "1.2.3", Commit: strings.Repeat("a", 40), Source: "release", SHA256: strings.Repeat("b", 64), OS: "linux", Architecture: "amd64", ObservedAt: now}
+			updater := &schedulerUpdaterStub{checkStatus: Status{LatestVersion: "1.2.9", UpdateAvailable: true}, applyStatus: Status{Action: ActionUpdated, LatestVersion: "1.2.2", LatestCommit: strings.Repeat("c", 40), BinarySHA256: strings.Repeat("d", 64), VerifiedRelease: true}}
+			scheduler, err := NewScheduler(SchedulerConfig{CheckInterval: time.Hour, Updater: updater, RunningBuild: running, StatePath: filepath.Join(t.TempDir(), "state.json"), Now: func() time.Time { return now }, ReserveIdle: func(context.Context) (func(), bool) { return func() {}, true }, ReserveDrain: schedulerDrainReservation, RequestRestart: func(string) bool { return true }})
+			if err != nil {
+				t.Fatal(err)
+			}
+			states := []runnerauth.LifecycleState{}
+			scheduler.SetLifecycleReporter(func(_ context.Context, state runnerauth.LifecycleState, reason, target, requestID string) error {
+				states = append(states, state)
+				if state == runnerauth.LifecycleUpdating && !allow {
+					return ErrRefused
+				}
+				if state == runnerauth.LifecycleUpdating && (target != "1.2.2" || requestID != "hub-selected") {
+					t.Errorf("authorized target=%s", target)
+				}
+				if state == runnerauth.LifecycleShuttingDown && (reason != "update" || target != "1.2.2") {
+					t.Errorf("shutdown reason=%s target=%s", reason, target)
+				}
+				return nil
+			})
+			observation := scheduler.EnrolledUpdate(t.Context(), running, nil)
+			request := runnerauth.UpdateRequest{ID: "hub-selected", Service: "detent", Version: "1.2.2", ExpectedBuildRevision: observation.Revision, Release: true, RequestedAt: now}
+			observation = scheduler.EnrolledUpdate(t.Context(), running, &request)
+			if !allow {
+				if updater.applyCalls != 1 || observation.Receipt == nil || observation.Receipt.Status != "refused" || !slices.Equal(states, []runnerauth.LifecycleState{runnerauth.LifecycleDraining, runnerauth.LifecycleUpdating, runnerauth.LifecycleReady}) {
+					t.Fatalf("rejected offer applied: calls=%d states=%v", updater.applyCalls, states)
+				}
+				redelivered := scheduler.EnrolledUpdate(t.Context(), running, &request)
+				if updater.applyCalls != 1 || redelivered.Receipt == nil || redelivered.Receipt.Status != "refused" || !slices.Equal(states, []runnerauth.LifecycleState{runnerauth.LifecycleDraining, runnerauth.LifecycleUpdating, runnerauth.LifecycleReady}) {
+					t.Fatalf("refused offer redelivered: calls=%d states=%v receipt=%+v", updater.applyCalls, states, redelivered.Receipt)
+				}
+				retryRequest := request
+				retryRequest.ID = "hub-retry"
+				retryRequest.RequestedAt = now.Add(time.Second)
+				retried := scheduler.EnrolledUpdate(t.Context(), running, &retryRequest)
+				if updater.applyCalls != 2 || retried.Receipt == nil || retried.Receipt.Status != "refused" || retried.Receipt.Request.ID != "hub-retry" || len(states) != 6 {
+					t.Fatalf("hub-authorized retry ignored: calls=%d states=%v receipt=%+v", updater.applyCalls, states, retried.Receipt)
+				}
+				return
+			}
+			if updater.applyCalls != 1 || updater.applyOptions[0].ExpectedVersion != "1.2.2" || updater.applyOptions[0].FollowHub || !updater.applyOptions[0].ExactRelease || observation.Receipt == nil || observation.Receipt.Status != "restart_requested" {
+				t.Fatalf("Hub target ignored: calls=%d observation=%+v", updater.applyCalls, observation)
+			}
+			if !slices.Equal(states, []runnerauth.LifecycleState{runnerauth.LifecycleDraining, runnerauth.LifecycleUpdating, runnerauth.LifecycleShuttingDown}) {
+				t.Fatalf("update transitions=%v", states)
+			}
+			scheduler.EnrolledUpdate(t.Context(), running, &request)
+			if updater.applyCalls != 1 {
+				t.Fatal("settled Hub request applied again")
+			}
+		})
+	}
+}
+
+func TestSchedulerDeferredRestartReportsInstalledVersion(t *testing.T) {
+	for _, offer := range []string{"1.2.4", "1.2.5"} {
+		t.Run("offer="+offer, func(t *testing.T) {
+			now := time.Now().UTC()
+			running := runnerauth.BuildEvidence{Version: "1.2.3", Commit: strings.Repeat("a", 40), Source: "release", SHA256: strings.Repeat("b", 64), OS: "linux", Architecture: "amd64", ObservedAt: now}
+			updater := &schedulerUpdaterStub{applyStatus: Status{Action: ActionUpdated, LatestVersion: "1.2.4", LatestCommit: strings.Repeat("c", 40), BinarySHA256: strings.Repeat("d", 64), VerifiedRelease: true, Binary: "installed-controller"}}
+			var restarts []string
+			restartAvailable := false
+			scheduler, err := NewScheduler(SchedulerConfig{
+				CheckInterval: time.Hour, Updater: updater, RunningBuild: running, StatePath: filepath.Join(t.TempDir(), "state.json"),
+				Now:          func() time.Time { return now },
+				ReserveIdle:  func(context.Context) (func(), bool) { return func() {}, true },
+				ReserveDrain: schedulerDrainReservation,
+				RequestRestart: func(binary string) bool {
+					restarts = append(restarts, binary)
+					return restartAvailable
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var shutdownTargets []string
+			hubState := runnerauth.LifecycleReady
+			hubTransitionAt := now
+			expireHub := func(at time.Time) {
+				if hubState == runnerauth.LifecycleShuttingDown && !at.Before(hubTransitionAt.Add(runnerauth.RunnerReadyTimeout)) {
+					hubState = runnerauth.LifecycleStopped
+					hubTransitionAt = at
+				}
+			}
+			scheduler.SetLifecycleReporter(func(_ context.Context, state runnerauth.LifecycleState, _, target, _ string) error {
+				expireHub(now)
+				if hubState == runnerauth.LifecycleStopped {
+					return errors.New("lifecycle transition refused: stopped")
+				}
+				hubState = state
+				hubTransitionAt = now
+				if state == runnerauth.LifecycleShuttingDown {
+					shutdownTargets = append(shutdownTargets, target)
+				}
+				return nil
+			})
+			observation := scheduler.EnrolledUpdate(t.Context(), running, nil)
+			request := runnerauth.UpdateRequest{ID: "first", Service: "detent", Version: "1.2.4", ExpectedBuildRevision: observation.Revision, Release: true, RequestedAt: now}
+			scheduler.EnrolledUpdate(t.Context(), running, &request)
+			if status := scheduler.Status(); status.State != "applied_restart_deferred" {
+				t.Fatalf("expected installed release with deferred restart, got %+v", status)
+			}
+			if hubState != runnerauth.LifecycleReady {
+				t.Fatalf("hub state after declined restart = %s, want %s", hubState, runnerauth.LifecycleReady)
+			}
+			now = now.Add(runnerauth.RunnerReadyTimeout + time.Second)
+			expireHub(now)
+			if hubState != runnerauth.LifecycleReady {
+				t.Fatalf("hub state after ready timeout = %s, want %s", hubState, runnerauth.LifecycleReady)
+			}
+			updater.applyStatus = Status{}
+			updater.applyErr = errors.New("release unavailable")
+			request.ID, request.Version = "next", offer
+			restartAvailable = true
+			scheduler.EnrolledUpdate(t.Context(), running, &request)
+			if hubState != runnerauth.LifecycleShuttingDown {
+				t.Fatalf("hub state after retry restart = %s, want %s", hubState, runnerauth.LifecycleShuttingDown)
+			}
+			if !slices.Equal(shutdownTargets, []string{"1.2.4", "1.2.4"}) {
+				t.Errorf("shutdown targets = %v, want the installed version on both attempts", shutdownTargets)
+			}
+			wantRestarts := []string{"installed-controller", "installed-controller"}
+			if updater.applyCalls != 1 || !slices.Equal(restarts, wantRestarts) {
+				t.Errorf("restart calls = %v, want %v", restarts, wantRestarts)
 			}
 		})
 	}
@@ -1056,6 +1228,97 @@ func TestSchedulerEnrolledAlreadyOnTarget(t *testing.T) {
 				if view := fleet.UpdateView(now); view.Status != "running" {
 					t.Fatalf("second request UpdateView.Status=%q, want running", view.Status)
 				}
+			}
+		})
+	}
+}
+
+func TestApplyHubRequestAlreadyRunningSkipsDrain(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 11, 17, 0, 0, 0, time.UTC)
+	running := runnerauth.BuildEvidence{
+		Version:         "0.217.0",
+		Commit:          "aeeb54c00e7d301a774f68e95ff8fb033e406204",
+		OS:              "linux",
+		Architecture:    "amd64",
+		SHA256:          "5e0ad4ebbfa8a6cd5c81fb1deee9316f4e8b959928d330dfd0e3deb536969c0a",
+		Source:          "release",
+		VerifiedRelease: true,
+		ObservedAt:      now,
+	}
+	request := runnerauth.UpdateRequest{
+		ID:                    "update_already_running",
+		Service:               "detent",
+		Version:               "0.217.0",
+		Release:               true,
+		FromRelease:           true,
+		ExpectedBuildRevision: strings.Repeat("b", 64),
+		RequestedAt:           now,
+	}
+
+	tests := []struct {
+		name           string
+		initialReceipt *runnerauth.UpdateReceipt
+	}{
+		{name: "fresh request skips drain"},
+		{
+			name: "prior refused receipt transitions to running without drain",
+			initialReceipt: &runnerauth.UpdateReceipt{
+				Request:       request,
+				Status:        "refused",
+				FailureReason: "Update drain failed",
+				ObservedAt:    now.Add(-time.Minute),
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			var lifecycleCalls int
+			var drainCalls int
+			updater := &schedulerUpdaterStub{}
+			scheduler, err := NewScheduler(SchedulerConfig{
+				CheckInterval: time.Hour,
+				Updater:       updater,
+				RunningBuild:  running,
+				StatePath:     filepath.Join(t.TempDir(), "state.json"),
+				Now:           func() time.Time { return now },
+				ReserveIdle:   func(context.Context) (func(), bool) { return func() {}, true },
+				ReserveDrain: func(context.Context) (func(), error) {
+					drainCalls++
+					return func() {}, nil
+				},
+				RequestRestart: func(string) bool { return true },
+			})
+			if err != nil {
+				t.Fatalf("NewScheduler() error = %v", err)
+			}
+			if tt.initialReceipt != nil {
+				scheduler.setEnrolledReceipt(tt.initialReceipt)
+			}
+			scheduler.SetLifecycleReporter(func(_ context.Context, _ runnerauth.LifecycleState, _ string, _ string, _ string) error {
+				lifecycleCalls++
+				return nil
+			})
+
+			obs := scheduler.EnrolledUpdate(t.Context(), running, &request)
+			if obs == nil || obs.Receipt == nil {
+				t.Fatalf("EnrolledUpdate() = %+v, want receipt", obs)
+			}
+			if obs.Receipt.Status != "running" {
+				t.Fatalf("Receipt.Status = %q, want running", obs.Receipt.Status)
+			}
+			if lifecycleCalls != 0 {
+				t.Fatalf("ReportLifecycle calls = %d, want 0", lifecycleCalls)
+			}
+			if drainCalls != 0 {
+				t.Fatalf("ReserveDrain calls = %d, want 0", drainCalls)
+			}
+			if updater.applyCalls != 0 {
+				t.Fatalf("Updater.Apply calls = %d, want 0", updater.applyCalls)
 			}
 		})
 	}

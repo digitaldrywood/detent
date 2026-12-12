@@ -2,6 +2,7 @@ package schemaupgrade_test
 
 import (
 	"errors"
+	"fmt"
 	"io/fs"
 	"strings"
 	"testing"
@@ -17,26 +18,34 @@ import (
 
 func TestAttemptWorkerIdentityMigration(t *testing.T) {
 	t.Parallel()
-	db := pgstoretest.Template.Database(t)
-	repository, _ := pgstoretest.RepositoryFor(t, db, pgstoretest.SmallPool())
+	const previous = 20261118085855
+	const version = 20261119025159
+	db, fixture := pgstoretest.MigrationDatabaseAtVersion(t, previous)
+	pgstoretest.SeedCore(t, db)
 	const org = tracker.OrganizationID("org_first")
 	tenants := []tracker.OrganizationID{org, "org_second"}
-	var attempts [2]string
+	first, second := "attempt_1", "attempt_2"
+	ctx := t.Context()
 	for _, tenant := range tenants {
-		pgstoretest.SeedLeaseFamily(t, repository, tenant)
-		for i := range attempts {
-			event := pgstoretest.AttemptEvent(pgstoretest.ClaimLease(t, repository, tenant, pgstoretest.LeaseClaim(int64(i+1))))
-			pgstoretest.RecordLeaseAttempt(t, repository, tenant, event)
-			attempts[i] = event.ID
+		if _, err := db.ExecContext(ctx, `INSERT INTO machines(organization_id,id,hostname,capacity,version,last_heartbeat_at,registered_at,updated_at) VALUES($1,'machine_1','example',1,'example',$2,$2,$2)`, string(tenant), pgstoretest.HistoryAt()); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.ExecContext(ctx, `INSERT INTO native_attempt_runs(organization_id,run_id,issue_id) VALUES($1,'run_1',41)`, string(tenant)); err != nil {
+			t.Fatal(err)
+		}
+		for i, id := range []string{first, second} {
+			leaseID := fmt.Sprintf("lease_%d", i+1)
+			var fence int64
+			if err := db.QueryRowContext(ctx, `INSERT INTO leases(organization_id,lease_id,issue_id,project_id,machine_id,session_id,work_item_revision,acquired_at,renewed_at,expires_at,released_at) VALUES($1,$2,41,'prj_shared','machine_1',$3,1,$4,$4,$4::timestamptz+interval '1 hour',$4) RETURNING fencing_token`, string(tenant), leaseID, fmt.Sprintf("session_%d", i+1), pgstoretest.HistoryAt()).Scan(&fence); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO native_attempts(organization_id,project_id,id,issue_id,lease_id,fencing_token,run_id,sequence,status,work_item_revision,dispatch_generation,payload_object_key,started_at,updated_at) VALUES($1,'prj_shared',$2,41,$3,$4,'run_1',$5,'running',1,1,'fixture/attempt',$6,$6)`, string(tenant), id, leaseID, fence, i+1, pgstoretest.HistoryAt()); err != nil {
+				t.Fatal(err)
+			}
 		}
 	}
-	first, second := attempts[0], attempts[1]
-	ctx := t.Context()
-	if err := repository.Close(); err != nil {
-		t.Fatal(err)
-	}
-	migration := roleConnection(t, pgstoretest.Template.Template, db, postgres.MigrationRoleName)
-	runtime := roleConnection(t, pgstoretest.Template.Template, db, postgres.RuntimeRoleName)
+	migration := roleConnection(t, fixture, db, postgres.MigrationRoleName)
+	runtime := roleConnection(t, fixture, db, postgres.RuntimeRoleName)
 	cfg, err := migration.PoolConfig()
 	if err != nil {
 		t.Fatal(err)
@@ -89,11 +98,6 @@ func TestAttemptWorkerIdentityMigration(t *testing.T) {
 		if !errors.Is(err, want) || (hub == nil) != (want != nil) {
 			t.Fatalf("cold start = %v, want %v", err, want)
 		}
-	}
-	const previous = 20261118085855
-	const version = 20261119025159
-	if _, err := provider.DownTo(ctx, previous); err != nil {
-		t.Fatal(err)
 	}
 	coldStart(compatibility, nil)
 	coldStart(feature, postgres.ErrSchema)

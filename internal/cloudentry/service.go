@@ -143,6 +143,7 @@ type Service struct {
 	attachments       attachment.Storage
 	attachmentLocks   attachmentLocks
 	attachmentSweepAt time.Time
+	diffSweepCursor   string
 	githubWebhooks    *webhooks.Service
 
 	stopAuthReseal    context.CancelFunc

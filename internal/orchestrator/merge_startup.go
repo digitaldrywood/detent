@@ -50,7 +50,7 @@ func (o *Orchestrator) handleMergeWorkerStartupTimeout(
 	)
 	attempt := nextAttempt(running.Attempt)
 	if attempt > maxMergeWorkerRunnerFailures &&
-		o.blockExhaustedMergeWorker(ctx, state, running, event, mergeWorkerRetryExhaustedReason, attempt, err) {
+		o.retryMachineCompletion(ctx, state, event, running, attempt, errorString(err)) {
 		return true
 	}
 	o.retryMachineCompletion(ctx, state, event, running, attempt, err.Error())

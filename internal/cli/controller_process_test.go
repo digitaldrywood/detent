@@ -25,14 +25,12 @@ import (
 	globalconfig "github.com/digitaldrywood/detent/internal/config/global"
 	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/gobudget"
-	"github.com/digitaldrywood/detent/internal/hub"
 	"github.com/digitaldrywood/detent/internal/hubclient"
 	"github.com/digitaldrywood/detent/internal/orchestrator"
 	"github.com/digitaldrywood/detent/internal/policy"
 	runnerpkg "github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/scheduler"
 	"github.com/digitaldrywood/detent/internal/serviceapi"
-	"github.com/digitaldrywood/detent/internal/telemetry"
 	"github.com/digitaldrywood/detent/internal/testenv"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
@@ -152,43 +150,6 @@ func TestControllerSupervisorExitProcess(t *testing.T) {
 	case <-shutdown.Requests():
 	case <-t.Context().Done():
 		t.Fatal("controller was not drained")
-	}
-}
-
-func TestControllerTerminalViewKeepsRetiredAttemptsVisible(t *testing.T) {
-	t.Parallel()
-	view := &controllerView{snapshots: hub.New[telemetry.Snapshot]()}
-	old, current := &controllerProcess{}, &controllerProcess{}
-	owners := map[*controllerProcess]*telemetry.Snapshot{
-		old:     {Running: []telemetry.Running{{Issue: telemetry.Issue{ID: "old-attempt"}}}},
-		current: {Running: []telemetry.Running{{Issue: telemetry.Issue{ID: "new-attempt"}}}},
-	}
-	base := telemetry.Snapshot{Counts: telemetry.Counts{Queue: 3}, Instance: telemetry.Instance{Name: "new-controller"}}
-	for _, test := range []struct {
-		name            string
-		retiredFinished bool
-		stopping        bool
-		wantRunning     int
-	}{
-		{name: "new controller serves while old attempt runs", wantRunning: 2},
-		{name: "operator drain includes both owners", stopping: true, wantRunning: 2},
-		{name: "retired owner exits after completion", retiredFinished: true, wantRunning: 1},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			if test.retiredFinished {
-				delete(owners, old)
-			}
-			if err := view.publish(base, owners, test.stopping); err != nil {
-				t.Fatal(err)
-			}
-			got, _ := view.snapshots.Latest()
-			if len(got.Running) != test.wantRunning || got.Counts.Running != test.wantRunning || got.Instance.Name != "new-controller" || got.Counts.Queue != 3 {
-				t.Fatalf("terminal lost current ownership: %+v", got)
-			}
-			if test.stopping && (!got.Shutdown.Draining || got.Shutdown.SessionsRemaining != 2) {
-				t.Fatalf("operator drain lost retired attempts: %+v", got.Shutdown)
-			}
-		})
 	}
 }
 

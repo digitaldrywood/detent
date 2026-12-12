@@ -22,6 +22,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/pgtransport"
+	"github.com/digitaldrywood/detent/internal/testenv"
 	"github.com/digitaldrywood/detent/internal/testenv/pgtest"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
@@ -188,6 +189,411 @@ func TestRecoveryInterruptedMigration(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRecoveryInterruptedConcurrentIndexMigration(t *testing.T) {
+	t.Parallel()
+	const earliestTarget int64 = 20261105191146
+	allFiles := hubMigrationFiles(t)
+	base := migrationsBeforeVersion(t, allFiles, earliestTarget)
+	template := pgtest.NewTemplate(func(ctx context.Context, db *sql.DB) error {
+		if _, err := db.ExecContext(ctx, postgres.RolesSQL()); err != nil {
+			return err
+		}
+		return nil
+	})
+	t.Cleanup(func() {
+		deadline, ok := t.Deadline()
+		if !ok {
+			t.Error("PostgreSQL recovery tests require a process deadline")
+			return
+		}
+		ctx, cancel := context.WithDeadline(context.WithoutCancel(t.Context()), deadline)
+		defer cancel()
+		if err := template.Close(ctx); err != nil {
+			t.Error(err)
+		}
+	})
+	for _, tc := range []struct {
+		name    string
+		version int64
+		index   string
+		overlap bool
+	}{
+		{
+			name:    "20261106233046 claim audit snapshot lookup",
+			version: 20261106233046,
+			index:   "runner_audit_dispositions_review_lookup",
+		},
+		{
+			name:    "20261106233046 overlapping recovery reruns",
+			version: 20261106233046,
+			index:   "runner_audit_dispositions_review_lookup",
+			overlap: true,
+		},
+		{
+			name:    "20261105191146 audit disposition session lookup",
+			version: 20261105191146,
+			index:   "runner_audit_dispositions_session_idx",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			admin := template.Database(t)
+			migration := roleConnection(t, template, admin, postgres.MigrationRoleName)
+			before := base
+			if tc.version > earliestTarget {
+				before = migrationsBeforeVersion(t, allFiles, tc.version)
+			}
+			through := migrationsThroughVersion(t, allFiles, tc.version)
+			if err := postgres.Migrate(t.Context(), migration, before); err != nil {
+				t.Fatal(err)
+			}
+
+			admin.SetMaxOpenConns(3)
+			const unrelatedIndex = "unrelated_invalid_migration_idx"
+			interruptConcurrentIndexBuild(t, admin, unrelatedIndex, func(ctx context.Context) error {
+				conn, err := admin.Conn(ctx)
+				if err != nil {
+					return err
+				}
+				defer func() { _ = conn.Close() }()
+				if _, err := conn.ExecContext(ctx, "SET ROLE "+postgres.MigrationRoleName); err != nil {
+					return err
+				}
+				_, err = conn.ExecContext(ctx, "CREATE INDEX CONCURRENTLY "+unrelatedIndex+" ON public.runner_audit_dispositions (id)")
+				return err
+			})
+			assertInvalidMigrationIndex(t, admin, unrelatedIndex)
+
+			interruptConcurrentIndexBuild(t, admin, tc.index, func(ctx context.Context) error {
+				return postgres.Migrate(ctx, migration, through)
+			})
+			assertInvalidMigrationIndex(t, admin, tc.index)
+
+			var applied bool
+			if err := admin.QueryRowContext(t.Context(), "SELECT EXISTS(SELECT 1 FROM goose_db_version WHERE version_id = $1 AND is_applied)", tc.version).Scan(&applied); err != nil {
+				t.Fatal(err)
+			}
+			if applied {
+				t.Fatalf("interrupted migration %d should not be recorded as applied", tc.version)
+			}
+
+			if tc.overlap {
+				runOverlappingMigrate(t, admin, migration, through)
+			} else if err := postgres.Migrate(t.Context(), migration, through); err != nil {
+				t.Fatalf("rerun after interrupted concurrent index build failed: %v", err)
+			}
+
+			var valid, ready bool
+			if err := admin.QueryRowContext(t.Context(), `SELECT i.indisvalid, i.indisready
+				FROM pg_index i
+				JOIN pg_class c ON c.oid = i.indexrelid
+				JOIN pg_namespace n ON n.oid = c.relnamespace
+				WHERE n.nspname = 'public' AND c.relname = $1`, tc.index).Scan(&valid, &ready); err != nil {
+				t.Fatalf("inspect recovered index %s: %v", tc.index, err)
+			}
+			if !valid || !ready {
+				t.Fatalf("recovered index %s: valid=%t ready=%t, want valid=true ready=true", tc.index, valid, ready)
+			}
+			assertInvalidMigrationIndex(t, admin, unrelatedIndex)
+			if err := admin.QueryRowContext(t.Context(), "SELECT EXISTS(SELECT 1 FROM goose_db_version WHERE version_id = $1 AND is_applied)", tc.version).Scan(&applied); err != nil {
+				t.Fatal(err)
+			}
+			if !applied {
+				t.Fatalf("recovered migration %d not recorded as applied", tc.version)
+			}
+
+			ledger := hubPostgresMigrationLedger(t, admin)
+			if err := postgres.Migrate(t.Context(), migration, through); err != nil {
+				t.Fatalf("subsequent idempotent rerun failed: %v", err)
+			}
+			if got := hubPostgresMigrationLedger(t, admin); !reflect.DeepEqual(got, ledger) {
+				t.Fatalf("subsequent rerun changed migration ledger: got=%+v want=%+v", got, ledger)
+			}
+			if err := admin.QueryRowContext(t.Context(), `SELECT i.indisvalid, i.indisready
+				FROM pg_index i
+				JOIN pg_class c ON c.oid = i.indexrelid
+				JOIN pg_namespace n ON n.oid = c.relnamespace
+				WHERE n.nspname = 'public' AND c.relname = $1`, tc.index).Scan(&valid, &ready); err != nil {
+				t.Fatalf("inspect index %s after second rerun: %v", tc.index, err)
+			}
+			if !valid || !ready {
+				t.Fatalf("index %s after second rerun: valid=%t ready=%t, want valid=true ready=true", tc.index, valid, ready)
+			}
+			assertInvalidMigrationIndex(t, admin, unrelatedIndex)
+
+			runtime := roleConnection(t, template, admin, postgres.RuntimeRoleName)
+			repository, err := postgres.Open(t.Context(), postgres.Config{
+				Connection: runtime,
+				Pool:       postgres.PoolConfig{MaxConnections: 3, ServingConnections: 1, BackgroundConnections: 1},
+			}, through)
+			if err != nil {
+				t.Fatalf("open schema after recovery: %v", err)
+			}
+			if err := repository.Close(); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+	t.Run("20261106233046 same name invalid index on another table", func(t *testing.T) {
+		t.Parallel()
+		const targetVersion int64 = 20261106233046
+		const targetIndex = "runner_audit_dispositions_review_lookup"
+		admin := template.Database(t)
+		migration := roleConnection(t, template, admin, postgres.MigrationRoleName)
+		before := migrationsBeforeVersion(t, allFiles, targetVersion)
+		through := migrationsThroughVersion(t, allFiles, targetVersion)
+		if err := postgres.Migrate(t.Context(), migration, before); err != nil {
+			t.Fatal(err)
+		}
+
+		admin.SetMaxOpenConns(3)
+		interruptConcurrentIndexBuild(t, admin, targetIndex, func(ctx context.Context) error {
+			conn, err := admin.Conn(ctx)
+			if err != nil {
+				return err
+			}
+			defer func() { _ = conn.Close() }()
+			if _, err := conn.ExecContext(ctx, "SET ROLE "+postgres.MigrationRoleName); err != nil {
+				return err
+			}
+			_, err = conn.ExecContext(ctx, "CREATE INDEX CONCURRENTLY "+targetIndex+" ON public.organizations (organization_id)")
+			return err
+		})
+		assertInvalidMigrationIndex(t, admin, targetIndex)
+
+		err := postgres.Migrate(t.Context(), migration, through)
+		var pgerr *pgconn.PgError
+		if !errors.As(err, &pgerr) || pgerr.Code != "42P07" {
+			t.Fatalf("migrate with same-name invalid index on another table = %v, want duplicate_table (42P07)", err)
+		}
+
+		var tableName string
+		var valid bool
+		if err := admin.QueryRowContext(t.Context(), `SELECT t.relname, i.indisvalid
+			FROM pg_index i
+			JOIN pg_class c ON c.oid = i.indexrelid
+			JOIN pg_class t ON t.oid = i.indrelid
+			JOIN pg_namespace n ON n.oid = c.relnamespace
+			WHERE n.nspname = 'public' AND c.relname = $1`, targetIndex).Scan(&tableName, &valid); err != nil {
+			t.Fatalf("inspect surviving same-name index %s: %v", targetIndex, err)
+		}
+		if tableName != "organizations" || valid {
+			t.Fatalf("same-name index %s: table=%q valid=%t, want table=organizations valid=false", targetIndex, tableName, valid)
+		}
+
+		var applied bool
+		if err := admin.QueryRowContext(t.Context(), "SELECT EXISTS(SELECT 1 FROM goose_db_version WHERE version_id = $1 AND is_applied)", targetVersion).Scan(&applied); err != nil {
+			t.Fatal(err)
+		}
+		if applied {
+			t.Fatalf("migration %d should not be recorded as applied when another table owns the colliding index", targetVersion)
+		}
+	})
+}
+
+func interruptConcurrentIndexBuild(t *testing.T, admin *sql.DB, index string, run func(context.Context) error) {
+	t.Helper()
+	blocker, err := admin.BeginTx(t.Context(), &sql.TxOptions{Isolation: sql.LevelRepeatableRead})
+	if err != nil {
+		t.Fatal(err)
+	}
+	released := false
+	releaseBlocker := func() {
+		if released {
+			return
+		}
+		released = true
+		_ = blocker.Rollback()
+	}
+	var rowCount int
+	if err := blocker.QueryRowContext(t.Context(), "SELECT count(*) FROM runner_audit_dispositions").Scan(&rowCount); err != nil {
+		releaseBlocker()
+		t.Fatal(err)
+	}
+
+	runCtx, cancelRun := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() {
+		done <- run(runCtx)
+	}()
+	joined := false
+	t.Cleanup(func() {
+		releaseBlocker()
+		cancelRun()
+		if !joined {
+			<-done
+		}
+	})
+
+	var buildPID int
+	testenv.WaitUntil(t, t.Context(), func() error {
+		var pid int
+		var phase string
+		err := admin.QueryRowContext(t.Context(), `SELECT pid, phase
+			FROM pg_stat_progress_create_index
+			WHERE datname = current_database()
+			  AND index_relid = to_regclass('public.' || $1)
+			  AND phase LIKE 'waiting for%'`, index).Scan(&pid, &phase)
+		if err != nil {
+			return err
+		}
+		buildPID = pid
+		return nil
+	})
+
+	if _, err := admin.ExecContext(t.Context(), "SELECT pg_terminate_backend($1)", buildPID); err != nil {
+		t.Fatal(err)
+	}
+	releaseBlocker()
+	err = <-done
+	joined = true
+	cancelRun()
+	var terminated *pgconn.PgError
+	if !errors.As(err, &terminated) || terminated.Code != "57P01" {
+		t.Fatalf("interrupted concurrent index build %s: expected terminated session (57P01), got %v", index, err)
+	}
+}
+
+func runOverlappingMigrate(t *testing.T, admin *sql.DB, migration pgtransport.Connection, files fstest.MapFS) {
+	t.Helper()
+	blocker, err := admin.BeginTx(t.Context(), &sql.TxOptions{Isolation: sql.LevelRepeatableRead})
+	if err != nil {
+		t.Fatal(err)
+	}
+	released := false
+	releaseBlocker := func() {
+		if released {
+			return
+		}
+		released = true
+		_ = blocker.Rollback()
+	}
+	var rowCount int
+	if err := blocker.QueryRowContext(t.Context(), "SELECT count(*) FROM runner_audit_dispositions").Scan(&rowCount); err != nil {
+		releaseBlocker()
+		t.Fatal(err)
+	}
+
+	runCtx, cancelRun := context.WithCancel(t.Context())
+	done1 := make(chan error, 1)
+	done2 := make(chan error, 1)
+	started2 := false
+	joined1 := false
+	joined2 := false
+	t.Cleanup(func() {
+		releaseBlocker()
+		cancelRun()
+		if !joined1 {
+			<-done1
+		}
+		if started2 && !joined2 {
+			<-done2
+		}
+	})
+
+	go func() {
+		done1 <- postgres.Migrate(runCtx, migration, files)
+	}()
+
+	var holderPID int
+	testenv.WaitUntil(t, t.Context(), func() error {
+		var pid int
+		err := admin.QueryRowContext(t.Context(), `SELECT pid
+			FROM pg_catalog.pg_locks
+			WHERE locktype = 'advisory'
+			  AND granted
+			  AND database = (SELECT oid FROM pg_catalog.pg_database WHERE datname = current_database())
+			LIMIT 1`).Scan(&pid)
+		if err != nil {
+			return err
+		}
+		holderPID = pid
+		return nil
+	})
+
+	started2 = true
+	go func() {
+		done2 <- postgres.Migrate(runCtx, migration, files)
+	}()
+
+	testenv.WaitUntil(t, t.Context(), func() error {
+		var waiting bool
+		err := admin.QueryRowContext(t.Context(), `SELECT EXISTS(
+			SELECT 1 FROM pg_catalog.pg_stat_activity
+			WHERE datname = current_database()
+			  AND usename = $1
+			  AND pid <> $2
+			  AND query LIKE '%pg_try_advisory_lock%'
+		)`, migration.User, holderPID).Scan(&waiting)
+		if err != nil {
+			return err
+		}
+		if !waiting {
+			return errors.New("waiting for second migration to contend on advisory lock")
+		}
+		return nil
+	})
+
+	releaseBlocker()
+	err1 := <-done1
+	joined1 = true
+	err2 := <-done2
+	joined2 = true
+	cancelRun()
+	if err1 != nil {
+		t.Fatalf("first overlapping migrate failed: %v", err1)
+	}
+	if err2 != nil {
+		t.Fatalf("second overlapping migrate failed: %v", err2)
+	}
+}
+
+func assertInvalidMigrationIndex(t *testing.T, admin *sql.DB, index string) {
+	t.Helper()
+	var valid, ready bool
+	var owner string
+	if err := admin.QueryRowContext(t.Context(), `SELECT i.indisvalid, i.indisready, pg_get_userbyid(c.relowner)
+		FROM pg_index i
+		JOIN pg_class c ON c.oid = i.indexrelid
+		JOIN pg_namespace n ON n.oid = c.relnamespace
+		WHERE n.nspname = 'public' AND c.relname = $1`, index).Scan(&valid, &ready, &owner); err != nil {
+		t.Fatalf("expected invalid index %s: %v", index, err)
+	}
+	if valid || owner != postgres.MigrationRoleName {
+		t.Fatalf("index %s: valid=%t ready=%t owner=%q, want valid=false owner=%q", index, valid, ready, owner, postgres.MigrationRoleName)
+	}
+}
+
+func migrationsBeforeVersion(t *testing.T, all fstest.MapFS, limit int64) fstest.MapFS {
+	t.Helper()
+	subset := fstest.MapFS{}
+	for name, file := range all {
+		version, err := strconv.ParseInt(strings.SplitN(name, "_", 2)[0], 10, 64)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if version < limit {
+			subset[name] = file
+		}
+	}
+	return subset
+}
+
+func migrationsThroughVersion(t *testing.T, all fstest.MapFS, limit int64) fstest.MapFS {
+	t.Helper()
+	subset := fstest.MapFS{}
+	for name, file := range all {
+		version, err := strconv.ParseInt(strings.SplitN(name, "_", 2)[0], 10, 64)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if version <= limit {
+			subset[name] = file
+		}
+	}
+	return subset
 }
 
 func recoveryPostgresVersion(t *testing.T, admin *sql.DB) int64 {

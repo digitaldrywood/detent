@@ -9,12 +9,8 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/digitaldrywood/detent/internal/runner/agentselect"
-	"github.com/digitaldrywood/detent/internal/runner/runworkspace"
-
 	"github.com/digitaldrywood/detent/internal/backendcapacity"
 	"github.com/digitaldrywood/detent/internal/connector"
-	"github.com/digitaldrywood/detent/internal/progresscheck"
 	"github.com/digitaldrywood/detent/internal/sessiontimeout"
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workspace"
@@ -116,28 +112,10 @@ func (r *Runner) attributeFailure(ctx context.Context, req RunRequest, err error
 		return RestoreFailureDecision(err, tracker.FailureAttribution{Outcome: "instance", Reason: "provider refused turn start"})
 	}
 	evidence := r.collectFailureEvidence(ctx, req, err).Public()
-	decision := tracker.FailureAttribution{Evidence: evidence, Outcome: "unknown", Reason: "failure decision backend unavailable"}
-	workflow, runtime, _, _ := r.runtimeSnapshot()
-	role, selection, backend, config, selectErr := agentselect.SelectReadOnlyBackend(runtime.backendSet(), req.Issue, runworkspace.SelectorContext(req.SelectorContext, workflow), req.executionRole())
-	target, known := req.workspaceTarget(ctx, r.projectID)
-	if selectErr == nil && known {
-		ctx = workspace.WithAttemptWorkspace(ctx, target.AttemptWorkspace)
-		modelProvider, tier, effort := agentselect.AgentTurnIdentityOptions(config)
-		request := AgentTurnRequest{Model: agentselect.EffectiveModel("", selection.Model, agentselect.DefaultModelForSelection(runtime.router, role, selection)), ModelProvider: modelProvider, ServiceTier: tier, ReasoningEffort: effort, MaxDuration: progresscheck.MaxDuration, MaxRSSBytes: r.maxAgentRSSBytes, RSSPollInterval: r.rssPollInterval, processRSS: r.processRSS}
-		if reserved, ok := req.Execution.(ProviderCapacityExecution); ok {
-			if reservation := reserved.ProviderCapacity(); reservation != nil && reservation.Backend == selection.BackendID && reservation.Role == role && reservation.Model != "provider_default" {
-				request.Model = reservation.Model
-			}
-		}
-		checkCtx, cancel := context.WithTimeout(ctx, progresscheck.MaxDuration)
-		defer cancel()
-		generate := r.textGenerator(backend, request, req.Execution, config.Kind, progresscheck.MaxOutputBytes, "Return only JSON. Do not call tools or read files.")
-		answer, decisionErr := (progresscheck.AI{Backend: progressTextBackend{generate: generate}}).AttributeFailure(checkCtx, evidence)
-		decision = answer
-		if decisionErr != nil {
-			decision.Outcome = "unknown"
-			decision.Reason = "failure decision call or response unavailable"
-		}
+	decision := tracker.FailureAttribution{
+		Evidence: evidence,
+		Outcome:  "unknown",
+		Reason:   "unclassified failure; retrying with backoff",
 	}
 	return &attributedFailure{err: err, decision: decision}
 }
@@ -237,12 +215,4 @@ func infrastructureFailureDecision(err error) *tracker.FailureAttribution {
 		return &tracker.FailureAttribution{Outcome: "instance", Reason: "backend startup or service unavailable"}
 	}
 	return nil
-}
-
-type progressTextBackend struct {
-	generate DependencyReasonGenerator
-}
-
-func (b progressTextBackend) Generate(ctx context.Context, instructions, input string) (string, error) {
-	return b.generate(ctx, instructions+"\n\nEvidence:\n"+input)
 }

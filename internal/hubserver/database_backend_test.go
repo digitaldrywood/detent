@@ -42,17 +42,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
-type shortSkippingTemplate struct{ *pgtest.Template }
-
-func (p shortSkippingTemplate) Database(t *testing.T) *sql.DB {
-	t.Helper()
-	if testing.Short() {
-		t.Skip("skipping Postgres hubserver test in -short mode")
-	}
-	return p.Template.Database(t)
-}
-
-var postgresStartupTemplate = shortSkippingTemplate{pgtest.NewPooledTemplate(func(ctx context.Context, db *sql.DB) error {
+var postgresStartupTemplate = pgtest.NewPooledTemplate(func(ctx context.Context, db *sql.DB) error {
 	if _, err := db.ExecContext(ctx, postgres.RolesSQL()); err != nil {
 		return err
 	}
@@ -66,7 +56,7 @@ var postgresStartupTemplate = shortSkippingTemplate{pgtest.NewPooledTemplate(fun
 	}
 	_, err = provider.Up(ctx)
 	return err
-})}
+})
 
 func startupMigrationProvider(pool *sql.DB) (*goose.Provider, error) {
 	migrations, err := postgres.MigrationFiles()

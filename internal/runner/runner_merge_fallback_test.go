@@ -695,6 +695,7 @@ func TestRunnerClassifiesReportedCredentialBlocker(t *testing.T) {
 
 	tests := []struct {
 		name        string
+		trackerKind string
 		priorOutput string
 		output      string
 		wantError   bool
@@ -703,6 +704,7 @@ func TestRunnerClassifiesReportedCredentialBlocker(t *testing.T) {
 		{name: "credential detail after generic blocker heading", output: "Blocked.\n\nGitHub authentication is unavailable, so `gh issue view` fails.", wantError: true},
 		{name: "completed credential fix", output: "Fixed the path that previously reported Blocked by missing GitHub authentication."},
 		{name: "earlier blocker followed by success", priorOutput: "Blocked by missing GitHub authentication.", output: "Configured the worker credential and completed the requested change."},
+		{name: "native project skips pull request credential blocker", trackerKind: config.TrackerHubNative, output: "Blocked by missing GitHub authentication.\n\n`gh auth login` fails."},
 	}
 
 	for _, tt := range tests {
@@ -723,8 +725,12 @@ func TestRunnerClassifiesReportedCredentialBlocker(t *testing.T) {
 				Delta:  tt.output,
 			})
 			agentBackend := &fakeCodexClient{updates: updates}
+			cfg := config.Default()
+			if tt.trackerKind != "" {
+				cfg.Tracker.Kind = tt.trackerKind
+			}
 			runner, err := NewRunner(Dependencies{ProcessSource: emptyProcessSource,
-				Workflow:     config.Workflow{Config: config.Default()},
+				Workflow:     config.Workflow{Config: cfg},
 				Workspace:    workspaceBackend,
 				AgentBackend: agentBackend,
 			})

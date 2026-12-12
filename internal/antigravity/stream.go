@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/agentidentity"
@@ -147,8 +148,8 @@ func (b *AgentBackend) exchange(ctx context.Context, records <-chan scanResult, 
 				if started {
 					return &infrastructureError{err: errors.New("antigravity stream repeated init")}
 				}
-				if r.ConversationID == "" {
-					return &infrastructureError{err: errors.New("antigravity init omitted conversation identity"), startup: true}
+				if strings.TrimSpace(r.ConversationID) == "" {
+					return &infrastructureError{err: errors.New("antigravity init omitted conversation identity"), startup: true, emptyConversationID: true}
 				}
 				started = true
 				if err := s.start(r.ConversationID); err != nil {
@@ -166,7 +167,12 @@ func (b *AgentBackend) exchange(ctx context.Context, records <-chan scanResult, 
 					return &infrastructureError{err: errors.New("antigravity result omitted its payload"), startup: !started}
 				}
 				if r.Result.Status != "SUCCESS" {
-					return &infrastructureError{err: fmt.Errorf("antigravity turn %s: %s", r.Result.Status, r.Result.Error), startup: !started}
+					return &infrastructureError{
+						err:                 fmt.Errorf("antigravity turn %s: %s", r.Result.Status, r.Result.Error),
+						startup:             !started,
+						provider:            true,
+						emptyConversationID: !started && isEmptyConversationIDMessage(r.Result.Error),
+					}
 				}
 				if !started {
 					return &infrastructureError{err: errors.New("antigravity succeeded without a conversation"), startup: true}
@@ -264,4 +270,8 @@ func (s *turnState) reportUsage(u usage) error {
 	}
 	total := s.tokens
 	return s.update(runner.AgentUpdate{Type: runner.AgentUpdateTokenUsage, Tokens: runner.AgentTokenUsage{InputTokens: total.InputTokens, CachedInputTokens: total.CachedInputTokens, OutputTokens: total.OutputTokens, ReasoningOutputTokens: total.ReasoningOutputTokens, TotalTokens: total.TotalTokens, ThreadTotal: &total, Last: &last}})
+}
+
+func isEmptyConversationIDMessage(message string) bool {
+	return strings.Contains(strings.ToLower(message), "empty conversation id")
 }

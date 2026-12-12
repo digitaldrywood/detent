@@ -597,7 +597,8 @@ export function makeAccountApi(options: AccountApiOptions) {
         project_ids: input.projectIds,
         ...(input.scope !== undefined ? { scope: input.scope } : {}),
         ...(input.projectRanks !== undefined ? { project_ranks: input.projectRanks } : {}),
-        ...(input.projectCapacityLimits != null ? { project_capacity_limits: input.projectCapacityLimits, idempotency_key: input.idempotencyKey ?? crypto.randomUUID() } : {}),
+        ...(input.projectCapacityLimits != null ? { project_capacity_limits: input.projectCapacityLimits } : {}),
+        ...(input.idempotencyKey !== undefined ? { idempotency_key: input.idempotencyKey } : input.projectCapacityLimits != null ? { idempotency_key: crypto.randomUUID() } : {}),
         ...(input.isolationTier !== undefined ? { isolation_tier: input.isolationTier } : {}),
         ...(input.hostServices !== undefined ? { host_services: input.hostServices } : {}),
         ...(input.availability !== undefined ? { availability: input.availability } : {}),
@@ -681,10 +682,11 @@ export function makeAccountApi(options: AccountApiOptions) {
         } while (cursor);
         return { items, last_tick_at: lastTick };
       }));
-      const ticks = reads.map((read) => read.last_tick_at).filter((tick): tick is string => tick !== null);
+      const ticked = reads.filter((read) => read.last_tick_at !== null);
+      const ticks = ticked.map((read) => read.last_tick_at!);
       return {
-        items: [...new Map(reads.flatMap((read) => read.items).map((finding) => [finding.id, finding])).values()],
-        last_tick_at: ticks.length > 0 && ticks.length === reads.length
+        items: [...new Map(ticked.flatMap((read) => read.items).map((finding) => [finding.id, finding])).values()],
+        last_tick_at: ticks.length > 0
           ? ticks.toSorted((left, right) => Date.parse(left) - Date.parse(right))[0]!
           : null,
       };

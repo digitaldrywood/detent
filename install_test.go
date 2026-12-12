@@ -680,6 +680,7 @@ func TestFreshInstallExposesRunnerEnrollment(t *testing.T) {
 	installDir := filepath.Join(tmp, "bin")
 	stateDir := filepath.Join(tmp, "state")
 	env := append(os.Environ(),
+		"DETENT_INSTALL_MODE=local",
 		"DETENT_INSTALL_DIR="+installDir,
 		"DETENT_STATE_DIR="+stateDir,
 		"DETENT_INSTALL_LOCK="+filepath.Join(stateDir, "install.lock"),

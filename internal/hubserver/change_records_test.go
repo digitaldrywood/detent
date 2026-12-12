@@ -975,20 +975,14 @@ func testChangeVersionRecordPublication(t *testing.T, running bool, repository t
 			requireNativeStatus(t, observed, http.StatusNoContent)
 		}
 		published := performHubAPIRequest(t, service, http.MethodPost, changePath+"/versions", workerToken, request)
+		requireNativeStatus(t, published, http.StatusOK)
+		var version tracker.ChangeVersion
+		decodeHubResponse(t, published, &version)
 		if reviewMode == "pinned" {
-			requireNativeStatus(t, published, http.StatusConflict)
-			var refusal struct {
-				Code    string `json:"code"`
-				Message string `json:"message"`
-			}
-			decodeHubResponse(t, published, &refusal)
-			if refusal.Code != "policy_mismatch" || !strings.Contains(refusal.Message, "read the current policy and retry") {
-				t.Fatalf("stale pinned policy refusal=%q", refusal.Code)
+			if version.Policy.ID != descriptor.ID || version.PolicyID != descriptor.ID {
+				t.Fatalf("pinned worker publish policy=%+v policyID=%q, want %q", version.Policy, version.PolicyID, descriptor.ID)
 			}
 		} else {
-			requireNativeStatus(t, published, http.StatusOK)
-			var version tracker.ChangeVersion
-			decodeHubResponse(t, published, &version)
 			if version.ReviewPolicy.ID != reviewPolicy.ID || version.Policy.ID != descriptor.ID {
 				t.Fatalf("published policy=%+v review=%+v", version.Policy, version.ReviewPolicy)
 			}
@@ -1009,12 +1003,8 @@ func testChangeVersionRecordPublication(t *testing.T, running bool, repository t
 			if err != nil {
 				return err
 			}
-			expectedVersions := 1
-			if reviewMode == "pinned" {
-				expectedVersions = 0
-			}
-			if len(versions) != expectedVersions {
-				t.Fatalf("published version rows=%d want=%d", len(versions), expectedVersions)
+			if len(versions) != 1 {
+				t.Fatalf("published version rows=%d want=1", len(versions))
 			}
 			if reviewMode == "pinned" {
 				if !reflect.DeepEqual(current, originalReview) {
@@ -1048,12 +1038,15 @@ func testChangeVersionRecordPublication(t *testing.T, running bool, repository t
 			rules.PolicyID = descriptor.ID
 			rebound := f.request(t, owner, http.MethodPut, f.base+"/change-review-policy", tracker.ApproveChangeReviewPolicy{Mutation: tracker.Mutation{IdempotencyKey: "rebind-pinned"}, ExpectedID: originalReview.ReviewPolicyID, Policy: rules})
 			requireNativeStatus(t, rebound, http.StatusOK)
-			accepted := performHubAPIRequest(t, service, http.MethodPost, changePath+"/versions", workerToken, request)
+			nextRequest := request
+			nextRequest.IdempotencyKey = "publish-version-rebound"
+			nextRequest.ExpectedVersionID = version.ID
+			accepted := performHubAPIRequest(t, service, http.MethodPost, changePath+"/versions", workerToken, nextRequest)
 			requireNativeStatus(t, accepted, http.StatusOK)
-			var version tracker.ChangeVersion
-			decodeHubResponse(t, accepted, &version)
-			if version.PolicyID != descriptor.ID || version.ReviewPolicy.ID == originalReview.ReviewPolicyID || !reflect.DeepEqual(version.ReviewPolicy.RequiredChecks, rules.RequiredChecks) {
-				t.Fatalf("rebound pinned publication changed review checks: %+v", version.ReviewPolicy)
+			var reboundVersion tracker.ChangeVersion
+			decodeHubResponse(t, accepted, &reboundVersion)
+			if reboundVersion.PolicyID != descriptor.ID || reboundVersion.ReviewPolicy.ID == originalReview.ReviewPolicyID || !reflect.DeepEqual(reboundVersion.ReviewPolicy.RequiredChecks, rules.RequiredChecks) {
+				t.Fatalf("rebound pinned publication changed review checks: %+v", reboundVersion.ReviewPolicy)
 			}
 		}
 		return
@@ -1263,8 +1256,8 @@ func testChangeVersionRecordPublication(t *testing.T, running bool, repository t
 			t.Fatal(err)
 		}
 		activeLease := tracker.NativeLease{ID: tracker.LeaseID(lease.LeaseID), WorkItemID: item.WorkItemID, FencingToken: tracker.FencingToken(lease.FencingToken), PolicyID: descriptor.ID}
-		activeClaim := executioncontract.ExecutionClaim{Source: connector, Lease: activeLease, Deadline: time.Now().Add(time.Hour)}
-		execution, err := nativechange.NewRecoveredExecution(reviewExecutionHost{client: client, claim: activeClaim}, ctx, activeClaim, checkpoint.State{Data: observation.Data, Diff: &tracker.AttemptDiffRequest{BaseSHA: version.BaseSHA, HeadSHA: version.HeadSHA}, PreparedFinalization: &tracker.NativeFinalization{Changed: true, ChangeID: change.ID, VersionID: version.ID, BaseSHA: version.BaseSHA, HeadSHA: version.HeadSHA}})
+		claim := executioncontract.ExecutionClaim{Source: connector, Lease: activeLease, Deadline: lease.ExpiresAt}
+		execution, err := nativechange.NewRecoveredExecution(reviewExecutionHost{client: client, claim: claim}, ctx, claim, checkpoint.State{Data: observation.Data, Diff: &tracker.AttemptDiffRequest{BaseSHA: version.BaseSHA, HeadSHA: version.HeadSHA}, PreparedFinalization: &tracker.NativeFinalization{Changed: true, ChangeID: change.ID, VersionID: version.ID, BaseSHA: version.BaseSHA, HeadSHA: version.HeadSHA}})
 		if err != nil {
 			t.Fatal(err)
 		}

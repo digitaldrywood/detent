@@ -29,11 +29,15 @@ type conversationContentFixture struct {
 	objects      map[string][]byte
 	publishErr   error
 	readErr      error
+	deleteErr    error
 	fail         bool
 	publications int
 	reads        int
+	deletions    int
 	onIO         func() error
 	beforeWrite  func(string, []byte) error
+	afterPublish func(string)
+	onDelete     func(string) error
 }
 
 func (f *conversationContentFixture) setFail(fail bool) {
@@ -42,10 +46,38 @@ func (f *conversationContentFixture) setFail(fail bool) {
 	f.fail = fail
 }
 
-func (f *conversationContentFixture) PublishContent(_ context.Context, organization string, content []byte) (attachment.ArchiveReference, error) {
+func (f *conversationContentFixture) setOnDelete(fn func(string) error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.onDelete = fn
+}
+
+func (f *conversationContentFixture) setBeforeWrite(fn func(string, []byte) error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.beforeWrite = fn
+}
+
+func (f *conversationContentFixture) setAfterPublish(fn func(string)) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.afterPublish = fn
+}
+
+func (f *conversationContentFixture) PublishContent(ctx context.Context, organization string, content []byte) (attachment.ArchiveReference, error) {
 	ref, _, err := attachment.PrepareArchive(organization, 1, bytes.NewReader(content))
 	if err != nil {
 		return ref, err
+	}
+	if err := f.PublishContentReference(ctx, organization, ref, content); err != nil {
+		return attachment.ArchiveReference{}, err
+	}
+	return ref, nil
+}
+
+func (f *conversationContentFixture) PublishContentReference(_ context.Context, organization string, ref attachment.ArchiveReference, content []byte) error {
+	if err := ref.Validate(organization); err != nil {
+		return err
 	}
 	f.mu.Lock()
 	before := f.beforeWrite
@@ -55,28 +87,32 @@ func (f *conversationContentFixture) PublishContent(_ context.Context, organizat
 	f.mu.Unlock()
 	if onIO != nil {
 		if err := onIO(); err != nil {
-			return attachment.ArchiveReference{}, err
+			return err
 		}
 	}
 	if before != nil {
 		if err := before(ref.Key, content); err != nil {
-			return attachment.ArchiveReference{}, err
+			return err
 		}
 	}
 	if publishErr != nil {
-		return attachment.ArchiveReference{}, publishErr
+		return publishErr
 	}
 	if fail {
-		return attachment.ArchiveReference{}, errors.New("conversation content publish failed")
+		return errors.New("conversation content publish failed")
 	}
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	if f.objects == nil {
 		f.objects = map[string][]byte{}
 	}
 	f.objects[ref.Key] = bytes.Clone(content)
 	f.publications++
-	return ref, nil
+	after := f.afterPublish
+	f.mu.Unlock()
+	if after != nil {
+		after(ref.Key)
+	}
+	return nil
 }
 
 func (f *conversationContentFixture) ReadContent(_ context.Context, organization string, ref attachment.ArchiveReference) ([]byte, error) {
@@ -109,9 +145,53 @@ func (f *conversationContentFixture) ReadContent(_ context.Context, organization
 	return bytes.Clone(content), nil
 }
 
+func (f *conversationContentFixture) DeleteContent(ctx context.Context, organization string, ref attachment.ArchiveReference) error {
+	if err := ref.Validate(organization); err != nil {
+		return err
+	}
+	f.mu.Lock()
+	onIO := f.onIO
+	onDelete := f.onDelete
+	deleteErr := f.deleteErr
+	fail := f.fail
+	f.mu.Unlock()
+	if onIO != nil {
+		if err := onIO(); err != nil {
+			return err
+		}
+	}
+	if onDelete != nil {
+		if err := onDelete(ref.Key); err != nil {
+			return err
+		}
+	}
+	if deleteErr != nil {
+		return deleteErr
+	}
+	if fail {
+		return errors.New("conversation content delete failed")
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := attachment.CheckDeleteGuard(ctx); err != nil {
+		return err
+	}
+	delete(f.objects, ref.Key)
+	f.deletions++
+	return nil
+}
+
 func newConversationSweeper(repository tenantstore.Repository, organization tracker.OrganizationID, clock func() time.Time) *conversations.ConversationService {
+	return newConversationSweeperWithContents(repository, organization, clock, nil)
+}
+
+func newConversationSweeperWithContents(repository tenantstore.Repository, organization tracker.OrganizationID, clock func() time.Time, contents attachment.ArchiveContentStore) *conversations.ConversationService {
 	broker := eventbroker.New("sweeper")
-	service := &conversations.ConversationService{Broker: broker, Coordinator: quietPublicationCoordinator{}}
+	var store *conversations.ConversationStore
+	if contents != nil {
+		store = &conversations.ConversationStore{Contents: contents}
+	}
+	service := &conversations.ConversationService{Store: store, Broker: broker, Coordinator: quietPublicationCoordinator{}}
 	service.Server = conversations.NewServer(conversations.Deps{
 		Config: func() conversations.Config {
 			return conversations.Config{TenantRepository: repository, Now: clock}

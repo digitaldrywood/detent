@@ -59,7 +59,7 @@ GOLANGCI_LINT_RUN := $(if $(wildcard .custom-gcl.yml),$(GOLANGCI_LINT_CUSTOM),$(
 GOSEC_EXCLUDES ?= G115,G301,G304,G306,G703,G704
 GOSEC_EXCLUDE_DIRS ?= .detent
 GOSEC_EXCLUDE_DIR_FLAGS := $(addprefix -exclude-dir=,$(GOSEC_EXCLUDE_DIRS))
-.PHONY: dev generate check-migrations check-generated css css-watch app app-dev app-test app-test-run app-contract board-contract-run check-app build test test-fast test-race coverage-check test-cover soak visual-e2e lint vet gosec-build security check check-landing check-release modernize-check source-metadata release-snapshot sqlc db-create db-migrate setup clean help
+.PHONY: dev generate check-migrations check-generated css css-watch app app-dev app-test app-test-run app-contract board-contract-run check-app build macos-menu-build macos-menu-test test test-fast test-race coverage-check test-cover soak visual-e2e lint vet gosec-build security check check-landing check-release modernize-check source-metadata release-snapshot sqlc db-create db-migrate setup clean help
 
 dev:
 	@mkdir -p tmp
@@ -279,7 +279,13 @@ setup:
 	@bash scripts/runner-setup.sh node-deps "$(APP_DIR)"
 
 clean:
-	rm -rf tmp
+	rm -rf tmp macos/DetentRunnerMenu/.build
+
+macos-menu-build:
+	@bash macos/DetentRunnerMenu/build.sh tmp/macos
+
+macos-menu-test:
+	@(cd macos/DetentRunnerMenu && swift test)
 
 help:
 	@echo "Available targets:"

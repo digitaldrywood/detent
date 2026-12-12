@@ -1342,30 +1342,8 @@ func runNativeDeadlineRounds(t *testing.T, scenario deadlineRoundScenario) {
 		return
 	}
 	if scenario.expireSession {
-		if !scenario.judgeBlocked && scenario.humanAction == "" {
-			if !errors.Is(err, ErrSessionDurationExceeded) || impl != 1 || judgments != 1 || len(execution.verdicts) != 1 || execution.verdicts[0].Action != progresscheck.RoundContinue || source.finalizationCalls != 0 {
-				t.Fatalf("continue crossed the expired session: provider calls=%d judge calls=%d verdicts=%+v finalizations=%d error=%v", impl, judgments, execution.verdicts, source.finalizationCalls, err)
-			}
-			return
-		}
-		want := progresscheck.RoundBlocked
-		detail := "provider is looping without progress"
-		if scenario.humanAction != "" {
-			want = progresscheck.RoundHumanAction
-			detail = scenario.humanAction
-		}
-		disposition := NativeDispositionFromMessage(result.FinalMessage)
-		if err != nil || impl != 1 || judgments != 1 || len(execution.verdicts) != 1 || execution.verdicts[0].Action != want || disposition == nil || disposition.Status != "blocked" || !disposition.HumanAction || !strings.Contains(result.FinalMessage, detail) || source.finalizationCalls != 0 {
-			t.Fatalf("expired implementation: provider calls=%d judge calls=%d verdicts=%+v disposition=%+v finalizations=%d error=%v", impl, judgments, execution.verdicts, disposition, source.finalizationCalls, err)
-		}
-		return
-	}
-	if scenario.judgeBlocked {
-		if err != nil {
-			t.Fatalf("blocked verdict returned error: %v", err)
-		}
-		if impl != 1 || result.FinalState != FinalStateCompleted || !strings.Contains(result.FinalMessage, "provider is looping without progress") {
-			t.Fatalf("blocked verdict did not stop loop: impl=%d state=%q message=%q", impl, result.FinalState, result.FinalMessage)
+		if !errors.Is(err, ErrSessionDurationExceeded) || impl != 1 || judgments != 1 || len(execution.verdicts) != 1 || execution.verdicts[0].Action != progresscheck.RoundContinue || NativeDispositionFromMessage(result.FinalMessage) != nil || source.finalizationCalls != 0 {
+			t.Fatalf("expired implementation: provider calls=%d judge calls=%d verdicts=%+v message=%q finalizations=%d error=%v", impl, judgments, execution.verdicts, result.FinalMessage, source.finalizationCalls, err)
 		}
 		return
 	}
@@ -1374,6 +1352,9 @@ func runNativeDeadlineRounds(t *testing.T, scenario deadlineRoundScenario) {
 	}
 	if impl != 2 || source.checkouts != 1 || sessions.finishCalls != 1 || source.finalizationCalls != 1 || execution.finish != "succeeded" {
 		t.Fatalf("implementation turns=%d checkouts=%d finished sessions=%d finalizations=%d outcome=%q", impl, source.checkouts, sessions.finishCalls, source.finalizationCalls, execution.finish)
+	}
+	if scenario.judgeBlocked && (execution.verdicts[0].Action != progresscheck.RoundContinue || NativeDispositionFromMessage(result.FinalMessage) != nil) {
+		t.Fatalf("blocked verdict was not normalized to continue: verdicts=%+v message=%q", execution.verdicts, result.FinalMessage)
 	}
 	if len(execution.verdicts) == 0 || !timeoutRecordedBeforeJudge {
 		t.Fatalf("missing typed deadline before judgment (judge scratch %q): diagnostics=%+v verdicts=%+v", judgeScratch, execution.timeouts, execution.verdicts)
@@ -1390,7 +1371,7 @@ func TestResultAwareReworkUsesProviderDeadline(t *testing.T) {
 	})
 }
 
-func TestResultAwareReworkHonorsBlockedVerdict(t *testing.T) {
+func TestResultAwareReworkRejectsBlockedVerdict(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		runNativeDeadlineRounds(t, deadlineRoundScenario{judgeBlocked: true})
 	})
@@ -1481,7 +1462,7 @@ func TestNativeImplementationSessionCeilingOutcomes(t *testing.T) {
 		name     string
 		scenario deadlineRoundScenario
 	}{
-		{"blocked", deadlineRoundScenario{expireSession: true, judgeBlocked: true}},
+		{"blocked verdict normalizes to continue and retires expired session", deadlineRoundScenario{expireSession: true, judgeBlocked: true}},
 		{"continue retires the expired session", deadlineRoundScenario{expireSession: true}},
 		{"memory ceiling stays instance owned", deadlineRoundScenario{memoryCeiling: true}},
 		{"human action", deadlineRoundScenario{expireSession: true, humanAction: "Which requirement should take precedence?"}},

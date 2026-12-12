@@ -2,10 +2,12 @@ package antigravity
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math/big"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -18,9 +20,63 @@ import (
 	"github.com/digitaldrywood/detent/internal/sessiontimeout"
 )
 
+const (
+	defaultEmptyConversationIDAttempts = 4
+	defaultEmptyConversationIDBaseWait = time.Second
+	defaultEmptyConversationIDMaxWait  = 4 * time.Second
+)
+
+func (b *AgentBackend) emptyConversationIDMaxAttempts() int {
+	if b == nil || b.emptyConversationIDAttempts <= 0 {
+		return defaultEmptyConversationIDAttempts
+	}
+	return b.emptyConversationIDAttempts
+}
+
+func isRetryableEmptyConversationID(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, runner.ErrAgentTurnCleanup) {
+		return false
+	}
+	var failure *infrastructureError
+	return errors.As(err, &failure) && failure.startup && failure.emptyConversationID
+}
+
+func emptyConversationIDBackoff(retryIndex int) time.Duration {
+	delay := defaultEmptyConversationIDBaseWait << min(max(retryIndex, 0), 4)
+	if delay > defaultEmptyConversationIDMaxWait {
+		delay = defaultEmptyConversationIDMaxWait
+	}
+	half := delay / 2
+	if half <= 0 {
+		return delay
+	}
+	jitter, err := rand.Int(rand.Reader, big.NewInt(int64(half)+1))
+	if err != nil {
+		return delay
+	}
+	return half + time.Duration(jitter.Int64())
+}
+
+func (b *AgentBackend) waitForRetry(ctx context.Context, delay time.Duration) error {
+	if b != nil && b.retryWait != nil {
+		return b.retryWait(ctx, delay)
+	}
+	if delay <= 0 {
+		return ctx.Err()
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
 func (b *AgentBackend) RunTurn(ctx context.Context, req runner.AgentTurnRequest, onUpdate runner.AgentUpdateHandler) (result runner.AgentTurnResult, turnErr error) {
 	defer func() {
-		if details, ok := b.ClassifyCapacityError(turnErr, nil, time.Time{}); ok {
+		if details, ok := b.ClassifyCapacityError(turnErr, nil, b.now()); ok {
 			turnErr = backendcapacity.NewError(backendcapacity.Scope{BackendID: b.options.BackendID, BackendKind: BackendKind, Provider: b.provider(req)}, details, turnErr)
 		}
 	}()
@@ -72,41 +128,75 @@ func (b *AgentBackend) RunTurn(ctx context.Context, req runner.AgentTurnRequest,
 		}()
 		args = append(args[:len(args)-1], "--add-dir", attachmentDir, args[len(args)-1])
 	}
+	emit := func(update runner.AgentUpdate) error {
+		if onUpdate != nil {
+			return onUpdate(update)
+		}
+		return nil
+	}
+	maxAttempts := b.emptyConversationIDMaxAttempts()
+	for attempt := range maxAttempts {
+		var attemptState *turnState
+		attemptState, result, turnErr = b.runAttempt(ctx, req, args, imagePaths, lifetime, emit)
+		if attemptState != nil {
+			state = attemptState
+		}
+		if turnErr == nil || attempt+1 >= maxAttempts || ctx.Err() != nil || !isRetryableEmptyConversationID(turnErr) {
+			return result, turnErr
+		}
+		if waitErr := b.waitForRetry(ctx, emptyConversationIDBackoff(attempt)); waitErr != nil {
+			if errors.Is(waitErr, context.Canceled) {
+				return result, waitErr
+			}
+			return result, &infrastructureError{err: waitErr, startup: true}
+		}
+	}
+	return result, turnErr
+}
+
+func (b *AgentBackend) runAttempt(
+	ctx context.Context,
+	req runner.AgentTurnRequest,
+	args []string,
+	imagePaths []string,
+	lifetime *sessiontimeout.Session,
+	emit runner.AgentUpdateHandler,
+) (state *turnState, result runner.AgentTurnResult, turnErr error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	cmd := b.options.CommandFactory(ctx, args)
 	if cmd == nil {
-		return result, &infrastructureError{err: errors.New("antigravity command factory returned nil"), startup: true}
+		return nil, result, &infrastructureError{err: errors.New("antigravity command factory returned nil"), startup: true}
 	}
 	cmd.Dir = req.Workspace
 	procgroup.SetEnvironment(cmd, req.Environment)
 	if err := b.applyHomeEnvironment(cmd); err != nil {
-		return result, &infrastructureError{err: err, startup: true}
+		return nil, result, &infrastructureError{err: err, startup: true}
 	}
 	procgroup.SetTempDir(cmd, req.TempDir)
 
 	inputReader, input, err := os.Pipe()
 	if err != nil {
-		return result, &infrastructureError{err: err, startup: true}
+		return nil, result, &infrastructureError{err: err, startup: true}
 	}
 	defer closePipe(inputReader, &turnErr)
 	defer closePipe(input, &turnErr)
 	output, outputWriter, err := os.Pipe()
 	if err != nil {
-		return result, &infrastructureError{err: err, startup: true}
+		return nil, result, &infrastructureError{err: err, startup: true}
 	}
 	defer closePipe(output, &turnErr)
 	defer closePipe(outputWriter, &turnErr)
 	stderrReader, stderrWriter, err := os.Pipe()
 	if err != nil {
-		return result, &infrastructureError{err: err, startup: true}
+		return nil, result, &infrastructureError{err: err, startup: true}
 	}
 	defer closePipe(stderrReader, &turnErr)
 	defer closePipe(stderrWriter, &turnErr)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = inputReader, outputWriter, stderrWriter
 	procgroup.Configure(ctx, cmd)
 	if err := procgroup.StartAuthorized(ctx, cmd); err != nil {
-		return result, &infrastructureError{err: fmt.Errorf("start Antigravity: %w", err), startup: true}
+		return nil, result, &infrastructureError{err: fmt.Errorf("start Antigravity: %w", err), startup: true}
 	}
 	groupID := procgroup.GroupID(cmd)
 	waitDone := make(chan error, 1)
@@ -147,7 +237,7 @@ func (b *AgentBackend) RunTurn(ctx context.Context, req runner.AgentTurnRequest,
 				turnErr = errors.Join(turnErr, waitErr)
 			}
 		} else if waitErr != nil {
-			turnErr = errors.Join(turnErr, &infrastructureError{err: fmt.Errorf("antigravity process exit: %w", waitErr)})
+			turnErr = errors.Join(turnErr, &infrastructureError{err: fmt.Errorf("antigravity process exit: %w", waitErr), provider: true})
 		}
 		cancel()
 		closePipe(input, &turnErr)
@@ -167,23 +257,17 @@ func (b *AgentBackend) RunTurn(ctx context.Context, req runner.AgentTurnRequest,
 		}
 	}()
 	if err := errors.Join(inputReader.Close(), outputWriter.Close(), stderrWriter.Close()); err != nil {
-		return result, &infrastructureError{err: err, startup: true}
+		return nil, result, &infrastructureError{err: err, startup: true}
 	}
 	if err := procgroup.Deprioritize(cmd); err != nil {
-		return result, &infrastructureError{err: err, startup: true}
+		return nil, result, &infrastructureError{err: err, startup: true}
 	}
 	identity, err := procgroup.Inspect(cmd)
 	if err != nil {
-		return result, &infrastructureError{err: err, startup: true}
-	}
-	emit := func(update runner.AgentUpdate) error {
-		if onUpdate != nil {
-			return onUpdate(update)
-		}
-		return nil
+		return nil, result, &infrastructureError{err: err, startup: true}
 	}
 	if err := emit(runner.AgentUpdate{Type: runner.AgentUpdateProcessStarted, ProcessIdentity: "antigravity-" + strconv.Itoa(cmd.Process.Pid), WorkerProcess: identity}); err != nil {
-		return result, err
+		return nil, result, err
 	}
 
 	writeStarted = true
@@ -194,7 +278,7 @@ func (b *AgentBackend) RunTurn(ctx context.Context, req runner.AgentTurnRequest,
 	if err != nil {
 		err = errors.Join(ctx.Err(), err)
 	}
-	return result, err
+	return state, result, err
 }
 
 func writePrompt(input *os.File, req runner.AgentTurnRequest, imagePaths []string) error {

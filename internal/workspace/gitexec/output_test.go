@@ -185,3 +185,18 @@ func TestInitScratchRunsLocallyWithoutCommandStarter(t *testing.T) {
 		t.Fatal("InitScratch() invoked command owner instead of local inspection")
 	}
 }
+
+func TestReadPublicationSourcePreservesFailureDiagnostics(t *testing.T) {
+	t.Parallel()
+	readErr := errors.New("Git read failed")
+	ctx := commandshell.WithCommandStarter(t.Context(), func(_ context.Context, cmd *exec.Cmd) (func() error, error) {
+		if _, err := cmd.Stderr.Write([]byte("missing Git object\n")); err != nil {
+			return nil, err
+		}
+		return func() error { return readErr }, nil
+	})
+	got, err := ReadPublicationSource(ctx, t.TempDir(), "cat-file", "blob", "missing")
+	if got != "" || !errors.Is(err, readErr) || ErrorOutput(err) != "missing Git object" {
+		t.Fatalf("read output = %q, error = %v, diagnostics = %q", got, err, ErrorOutput(err))
+	}
+}

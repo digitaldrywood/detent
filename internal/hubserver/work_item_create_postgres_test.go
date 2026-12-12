@@ -410,6 +410,7 @@ func TestPostgresConfiguredCreateAndDuplicateChallenge(t *testing.T) {
 			}
 			request.ChallengeToken = challenge.ChallengeToken
 			request.NotDuplicateOf = []int{issue.Number}
+			request.RelatedTo = []int{issue.Number}
 			foreignOrg := org + "_foreign"
 			seedStartupOrganization(t, repository, foreignOrg)
 			foreignScope := hubscope.NativeScope{Organization: foreignOrg, Project: project, Credential: hubapi.APICredential{ID: credential, Scope: hubapi.APIScopeOperator}}
@@ -770,7 +771,7 @@ func TestPostgresConfiguredCreateAndDuplicateChallenge(t *testing.T) {
 			if entryChallenge.ChallengeToken == "" || len(entryChallenge.PossibleDuplicates) != 1 || entryChallenge.PossibleDuplicates[0].WorkItemID != entryIssue.WorkItemID {
 				t.Fatal("signed file_issue lost duplicate challenge")
 			}
-			entryArguments["challenge_token"], entryArguments["not_duplicate_of"] = entryChallenge.ChallengeToken, []int{entryIssue.Number}
+			entryArguments["challenge_token"], entryArguments["not_duplicate_of"], entryArguments["related_to"] = entryChallenge.ChallengeToken, []int{entryIssue.Number}, []int{entryIssue.Number}
 			service.config.TenantRepository = duplicateBoundedRepository{Repository: repository}
 			entryConfirmed := entryCall("/internal/v1/keys/call", entryPayload)
 			service.config.TenantRepository = repository
@@ -878,7 +879,7 @@ func TestPostgresConfiguredCreateAndDuplicateChallenge(t *testing.T) {
 					service.config.TenantRepository = proof
 					defer func() { service.config.TenantRepository = repository }()
 					fallback := request
-					fallback.ChallengeToken, fallback.NotDuplicateOf = "", nil
+					fallback.ChallengeToken, fallback.NotDuplicateOf, fallback.RelatedTo = "", nil, nil
 					fallback.IdempotencyKey = "fallback-create-" + test.name
 					created := call(fallback, http.StatusOK)
 					if !bytes.Equal(created, call(fallback, http.StatusOK)) {
@@ -906,7 +907,7 @@ func TestPostgresConfiguredCreateAndDuplicateChallenge(t *testing.T) {
 					t.Fatal(err)
 				}
 				fallback := request
-				fallback.ChallengeToken, fallback.NotDuplicateOf = "", nil
+				fallback.ChallengeToken, fallback.NotDuplicateOf, fallback.RelatedTo = "", nil, nil
 				fallback.IdempotencyKey = "actual-pending-create"
 				response := call(fallback, http.StatusOK)
 				before := accounting()
@@ -1282,4 +1283,211 @@ func (duplicateBoundedReader) CollaborationVersion(context.Context, string, int6
 
 func (duplicateBoundedReader) Relationships(context.Context, tracker.ProjectID, tracker.NativeWorkItemID, corestore.RelationshipCursor, int) (corestore.RelationshipPage, error) {
 	return corestore.RelationshipPage{}, errors.New("confirmation must not scan candidate relationships")
+}
+
+func TestPostgresDuplicateChallengeDismissalAndRelated(t *testing.T) {
+	t.Parallel()
+	repository, _ := projectRecordPostgresWithAdmin(t, 4)
+	now := time.Date(2026, 11, 12, 18, 0, 0, 0, time.UTC)
+	cases := []struct {
+		name           string
+		notDuplicateOf []int
+		relatedTo      []int
+		wantRelated    []int
+		wantRevision   tracker.Revision
+	}{
+		{
+			name:           "all dismissed with not_duplicate_of",
+			notDuplicateOf: []int{1, 2, 3},
+			wantRevision:   1,
+		},
+		{
+			name:         "all dismissed without naming candidates",
+			wantRevision: 1,
+		},
+		{
+			name:           "subset explicitly related with not_duplicate_of",
+			notDuplicateOf: []int{1, 2, 3},
+			relatedTo:      []int{2},
+			wantRelated:    []int{2},
+			wantRevision:   2,
+		},
+		{
+			name:         "subset explicitly related without not_duplicate_of",
+			relatedTo:    []int{1, 3},
+			wantRelated:  []int{1, 3},
+			wantRevision: 3,
+		},
+	}
+	for _, org := range []tracker.OrganizationID{"org_dismiss_first", "org_dismiss_second"} {
+		t.Run(string(org), func(t *testing.T) {
+			seedStartupOrganization(t, repository, org)
+			details := &memoryRunDetails{}
+			plans := hostedplans.PilotPlans()
+			provider := newHostedSecurityProvider()
+			user := "example-owner-" + string(org)
+			membership := auth.Membership{ID: "membership-" + string(org), UserID: user, OrganizationID: "provider_" + string(org), Status: "active"}
+			membership.Role.Slug = "owner"
+			provider.members[membership.ID] = membership
+			service := &Service{
+				echo:              echo.New(),
+				notifications:     newNotificationBroker(),
+				secretRewrapReady: make(chan struct{}),
+				database:          &database{postgres: repository, billingRepository: repository, billingAuditStore: details, hostedOrganization: org, now: func() time.Time { return now }, logger: discardLogger()},
+				config:            Config{Hosted: &hostedplans.HostedConfig{OrganizationID: string(org), WorkOSOrganizationID: "provider_" + string(org), Provider: provider, PublicURL: "http://example.test", Plans: &plans}, Logger: discardLogger(), TenantRepository: repository, AccessRepository: repository, RunDetails: hubmaintenance.LimitDetails(details), Clock: func() time.Time { return now }},
+			}
+			service.ready.Store(true)
+			service.registerNativeRoutes(service.echo)
+			if err := hubapi.FromFeatureError(service.database.plansService().ConfigurePlans(t.Context(), hostedplans.PlansInput(&hostedplans.HostedConfig{OrganizationID: string(org), Plans: &plans}))); err != nil {
+				t.Fatal(err)
+			}
+			token := "dismiss-token-" + string(org)
+			credential := "dismiss-operator-" + string(org)
+			if err := repository.WriteTenant(t.Context(), org, corestore.Serving, func(w tenantstore.Writer) error {
+				if err := w.CreateAccessCredential(t.Context(), accessstore.Credential{OrganizationID: org, ID: credential, Name: "Example operator", Hash: apikey.HashToken(token), Scope: "operator", NativeOnly: true, CreatedAt: now, UpdatedAt: now, KeyScope: "write", ProjectAccess: "selected", Kind: "personal", UserID: user, MembershipID: membership.ID}); err != nil {
+					return err
+				}
+				return w.CreateAccessMember(t.Context(), accessstore.Member{OrganizationID: org, UserID: user, Email: "owner@example.test", MembershipID: membership.ID, Role: "owner", Active: true, PrincipalID: credential, CreatedAt: now, UpdatedAt: now})
+			}); err != nil {
+				t.Fatal(err)
+			}
+			states := hubrecords.NativeTriageStates([]tracker.NativeState{{Name: "Todo", Dispatchable: true, Transitions: []string{"Verified"}}, {Name: "Verified", Terminal: true, Transitions: []string{"Todo"}}})
+			for caseIndex, tc := range cases {
+				t.Run(tc.name, func(t *testing.T) {
+					project := tracker.ProjectID(fmt.Sprintf("project_%s_%d", org, caseIndex))
+					if err := repository.WriteTenant(t.Context(), org, corestore.Serving, func(w tenantstore.Writer) error {
+						record := projectstore.Record{Core: corestore.Project{OrganizationID: org, ID: project, Name: fmt.Sprintf("Example %d", caseIndex), Slug: fmt.Sprintf("example-%d", caseIndex), Profile: "native", CreatedAt: now}, States: states}
+						record.Settings.DuplicateChallenge = false
+						if _, err := w.CreateProjectRecord(t.Context(), record); err != nil {
+							return err
+						}
+						if err := w.CreateAccessProjectGrant(t.Context(), accessstore.ProjectGrant{OrganizationID: org, UserID: user, ProjectID: project, CanWrite: true}); err != nil {
+							return err
+						}
+						return w.CreateAccessTokenGrant(t.Context(), accessstore.TokenGrant{OrganizationID: org, TokenID: credential, ProjectID: project})
+					}); err != nil {
+						t.Fatal(err)
+					}
+					call := func(body any, wantStatus int) []byte {
+						t.Helper()
+						raw, err := json.Marshal(body)
+						if err != nil {
+							t.Fatal(err)
+						}
+						req := httptest.NewRequest(http.MethodPost, fmt.Sprintf("/api/v2/organizations/%s/projects/%s/work-items", org, project), bytes.NewReader(raw))
+						req.Header.Set("Authorization", "Bearer "+token)
+						req.Header.Set("Content-Type", "application/json")
+						res := httptest.NewRecorder()
+						service.echo.ServeHTTP(res, req)
+						if res.Code != wantStatus {
+							t.Fatalf("status=%d want=%d body=%s", res.Code, wantStatus, res.Body.String())
+						}
+						return res.Body.Bytes()
+					}
+					readDetail := func(id tracker.NativeWorkItemID) tracker.NativeIssue {
+						t.Helper()
+						req := httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/v2/organizations/%s/projects/%s/work-items/%s", org, project, id), nil)
+						req.Header.Set("Authorization", "Bearer "+token)
+						res := httptest.NewRecorder()
+						service.echo.ServeHTTP(res, req)
+						if res.Code != http.StatusOK {
+							t.Fatalf("read %s status=%d body=%s", id, res.Code, res.Body.String())
+						}
+						var issue tracker.NativeIssue
+						if err := json.Unmarshal(res.Body.Bytes(), &issue); err != nil {
+							t.Fatal(err)
+						}
+						return issue
+					}
+					candidates := make([]tracker.NativeIssue, 3)
+					for i := range candidates {
+						raw := call(tracker.CreateIssue{
+							Mutation: tracker.Mutation{IdempotencyKey: fmt.Sprintf("seed-%d-%d", caseIndex, i)},
+							Title:    fmt.Sprintf("CLI command behavior divergence %d", i+1),
+							Body:     fmt.Sprintf("Current detent cli command behavior issue %d", i+1),
+							State:    "Verified",
+						}, http.StatusOK)
+						if err := json.Unmarshal(raw, &candidates[i]); err != nil {
+							t.Fatal(err)
+						}
+					}
+					if err := repository.WriteTenant(t.Context(), org, corestore.Serving, func(w tenantstore.Writer) error {
+						record, err := w.ProjectRecord(t.Context(), project)
+						if err != nil {
+							return err
+						}
+						record.Settings.DuplicateChallenge = true
+						_, err = w.UpdateProjectRecord(t.Context(), record)
+						return err
+					}); err != nil {
+						t.Fatal(err)
+					}
+					projectNativeItemPages(t, service, org)
+					request := tracker.CreateIssue{
+						Mutation: tracker.Mutation{IdempotencyKey: fmt.Sprintf("file-%d", caseIndex)},
+						Title:    "CLI command behavior regression in runner",
+						Body:     "Current detent cli command behavior report",
+						State:    "Verified",
+					}
+					challenged := call(request, http.StatusConflict)
+					var challenge duplicateChallenge
+					if err := json.Unmarshal(challenged, &challenge); err != nil {
+						t.Fatal(err)
+					}
+					if challenge.ChallengeToken == "" || len(challenge.PossibleDuplicates) != 3 {
+						t.Fatalf("expected 3 duplicate candidates, got %s", challenged)
+					}
+					request.ChallengeToken = challenge.ChallengeToken
+					request.NotDuplicateOf = tc.notDuplicateOf
+					request.RelatedTo = tc.relatedTo
+					confirmed := call(request, http.StatusOK)
+					var created tracker.NativeIssue
+					if err := json.Unmarshal(confirmed, &created); err != nil {
+						t.Fatal(err)
+					}
+					if created.Number != 4 || created.Revision != tc.wantRevision {
+						t.Fatalf("created number=%d revision=%d want number=4 revision=%d", created.Number, created.Revision, tc.wantRevision)
+					}
+					detail := readDetail(created.WorkItemID)
+					gotRelated := make([]int, 0, len(detail.Related))
+					for _, rel := range detail.Related {
+						gotRelated = append(gotRelated, rel.Number)
+					}
+					slices.Sort(gotRelated)
+					wantRelated := slices.Clone(tc.wantRelated)
+					slices.Sort(wantRelated)
+					if !slices.Equal(gotRelated, wantRelated) {
+						t.Fatalf("created related=%v want=%v", gotRelated, wantRelated)
+					}
+					for _, candidate := range candidates {
+						candDetail := readDetail(candidate.WorkItemID)
+						wantLinked := slices.Contains(tc.wantRelated, candidate.Number)
+						if wantLinked {
+							if len(candDetail.Related) != 1 || candDetail.Related[0].ID != created.WorkItemID {
+								t.Fatalf("candidate #%d related=%+v want [%s]", candidate.Number, candDetail.Related, created.WorkItemID)
+							}
+						} else if len(candDetail.Related) != 0 {
+							t.Fatalf("candidate #%d unexpectedly linked: %+v", candidate.Number, candDetail.Related)
+						}
+					}
+					replayed := call(request, http.StatusOK)
+					if !bytes.Equal(confirmed, replayed) {
+						t.Fatalf("replay changed response:\nfirst:  %s\nreplay: %s", confirmed, replayed)
+					}
+					if err := repository.ReadTenant(t.Context(), org, corestore.Serving, func(r tenantstore.Reader) error {
+						items, err := r.WorkItems(t.Context(), project, 0, 10)
+						if err != nil {
+							return err
+						}
+						if len(items) != 4 {
+							t.Fatalf("replay created duplicate issue: count=%d", len(items))
+						}
+						return nil
+					}); err != nil {
+						t.Fatal(err)
+					}
+				})
+			}
+		})
+	}
 }

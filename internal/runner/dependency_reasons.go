@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"time"
 
@@ -57,7 +58,9 @@ func (r *Runner) textGenerator(backend AgentBackend, template AgentTurnRequest, 
 		}
 		defer func() {
 			if !UnretiredProviderSession(returnErr) && !errors.Is(returnErr, ErrWorkerProcessReap) {
-				returnErr = errors.Join(returnErr, os.RemoveAll(scratch))
+				if removeErr := os.RemoveAll(scratch); removeErr != nil {
+					returnErr = errors.Join(returnErr, removeErr)
+				}
 			}
 		}()
 		request := template
@@ -89,7 +92,7 @@ func (r *Runner) generateTextTurn(ctx context.Context, backend AgentBackend, req
 		usage.Model = "provider_default"
 	}
 	normalizeUsage := NewTokenUsageNormalizer(false)
-	result, err, cleanupErr := runAgentBackendTurnWithTools(ctx, backend, request, nil, nil, func(_ context.Context, update AgentUpdate) error {
+	result, err, cleanupErr := runAgentBackendTurnWithTools(ctx, textGenerationBackend{AgentBackend: backend}, request, nil, nil, func(_ context.Context, update AgentUpdate) error {
 		if update.Type == AgentUpdateTokenUsage {
 			update.Tokens = normalizeUsage(update.Tokens)
 			usage.Tokens = TokenTotals{InputTokens: update.Tokens.InputTokens, CachedInputTokens: update.Tokens.CachedInputTokens, OutputTokens: update.Tokens.OutputTokens}
@@ -118,13 +121,46 @@ func (r *Runner) generateTextTurn(ctx context.Context, backend AgentBackend, req
 	})
 	usage.ReportedCostMicros, usage.CostSource = result.ReportedCostMicros, result.CostSource
 	usageCtx, cancelUsage := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-	usageErr := reportTurnUsage(usageCtx, execution, usage, request.Model, backendKind, r.usageCostUSD, r.logger)
+	usageErr := reportTurnUsage(usageCtx, execution, usage, request.Model, backendKind, r.usagePricerForContext(ctx), r.logger)
 	cancelUsage()
-	if err := errors.Join(finish(errors.Join(err, cleanupErr)), usageErr); err != nil {
-		return "", err
+	isolatedTextGen := reflect.TypeOf(err) == reflect.TypeFor[*textGenerationError]()
+	turnOutcome := err
+	if cleanupErr != nil {
+		turnOutcome = errors.Join(err, cleanupErr)
+	}
+	finishErr := finish(turnOutcome)
+	var ownership *providerLaunchOwnershipError
+	if isolatedTextGen && cleanupErr == nil && usageErr == nil && !errors.As(finishErr, &ownership) {
+		return "", &textGenerationError{err: finishErr}
+	}
+	if combined := errors.Join(finishErr, usageErr); combined != nil {
+		return "", combined
 	}
 	return strings.TrimSpace(text.String()), nil
 }
+
+type textGenerationBackend struct {
+	AgentBackend
+}
+
+func (b textGenerationBackend) RunTurn(ctx context.Context, request AgentTurnRequest, onUpdate AgentUpdateHandler) (AgentTurnResult, error) {
+	result, err := b.AgentBackend.RunTurn(ctx, request, onUpdate)
+	if err != nil {
+		var ownership *providerLaunchOwnershipError
+		if errors.As(err, &ownership) {
+			return result, err
+		}
+		return result, &textGenerationError{err: err}
+	}
+	return result, nil
+}
+
+type textGenerationError struct {
+	err error
+}
+
+func (e *textGenerationError) Error() string { return e.err.Error() }
+func (e *textGenerationError) Unwrap() error { return e.err }
 
 func (r *Runner) installDependencyReasonGenerator(ctx context.Context, req RunRequest) context.Context {
 	source, ok := req.Execution.(DependencyReasonExecution)
@@ -136,7 +172,11 @@ func (r *Runner) installDependencyReasonGenerator(ctx context.Context, req RunRe
 	generate := func(ctx context.Context, prompt string) (string, error) {
 		ctx = workspace.WithAttemptWorkspace(ctx, attempt)
 		ctx = workspace.WithValidationProcessOwner(ctx, owner)
-		workflow, runtime, _, _ := r.runtimeSnapshot()
+		workflow, runtime, _, _, source := r.runtimeSnapshotWithWorkspace()
+		ctx, err := withNativePricing(ctx, workflow, source, "")
+		if err != nil {
+			return "", err
+		}
 		role, selection, backend, backendConfig, err := agentselect.SelectReadOnlyBackend(runtime.backendSet(), req.Issue, runworkspace.SelectorContext(req.SelectorContext, workflow), req.executionRole())
 		if err != nil {
 			return "", err

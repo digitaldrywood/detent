@@ -2,9 +2,11 @@ package runnerenroll
 
 import (
 	"net/http"
+	"slices"
 
 	"github.com/labstack/echo/v4"
 
+	"github.com/digitaldrywood/detent/internal/apikey"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubauth"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
@@ -35,6 +37,21 @@ func (s *httpRoutes) scope(c echo.Context, credential hubauth.Credential) hubapi
 	return s.deps.Auth().Scope(hubauth.Input{Organization: tracker.OrganizationID(c.Param("organization")), Credential: credential, Admin: credential.Hosted == nil || !credential.ManageRunners})
 }
 
+func enrollmentWithinGrant(key *apikey.KeyAuthority, request runnerauth.EnrollmentRequest) bool {
+	if key == nil || len(key.RunnerProjects) == 0 {
+		return true
+	}
+	if request.Scope == "organization" || len(request.ProjectIDs) == 0 {
+		return false
+	}
+	for _, project := range request.ProjectIDs {
+		if !slices.Contains(key.RunnerProjects, string(project)) {
+			return false
+		}
+	}
+	return true
+}
+
 func (s *httpRoutes) createRunnerEnrollment(c echo.Context) error {
 	var request runnerauth.EnrollmentRequest
 	if err := hubapi.DecodeJSON(c, &request); err != nil {
@@ -43,6 +60,9 @@ func (s *httpRoutes) createRunnerEnrollment(c echo.Context) error {
 	credential, ok := s.deps.Credential(c)
 	if !ok {
 		return s.deps.Error(c, Unauthorized())
+	}
+	if !enrollmentWithinGrant(credential.EntryKey, request) {
+		return s.deps.Error(c, &hubapi.Error{Code: "forbidden", Message: "This sign-in was approved for selected projects and can enroll a runner only for those projects", Status: http.StatusForbidden, Public: true})
 	}
 	value, err := s.deps.Service().Create(c.Request().Context(), s.scope(c, credential), request)
 	if err != nil {

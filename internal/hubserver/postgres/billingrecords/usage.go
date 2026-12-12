@@ -64,6 +64,31 @@ func ApplyBillingUsage(ctx context.Context, tx pgcore.Transaction, receipt billi
 	return billingstore.UsageResult{Applied: true, Allowed: true, Used: used}, nil
 }
 
+func ChargeBillingUsageWindow(ctx context.Context, tx pgcore.Transaction, usage billingstore.Usage, limit int64) (billingstore.UsageResult, error) {
+	if err := tx.CheckOrganization(usage.OrganizationID); err != nil {
+		return billingstore.UsageResult{}, err
+	}
+	if usage.Metric == "" || usage.Amount <= 0 || limit < 0 || usage.WindowStart.IsZero() {
+		return billingstore.UsageResult{}, billingstore.ErrInvalidUsage
+	}
+	window := usage.WindowStart.UTC()
+	used, err := tx.Queries.ChargeBillingUsageWindow(ctx, pgquery.ChargeBillingUsageWindowParams{
+		OrganizationID: tx.Organization, WindowStart: window, Metric: usage.Metric,
+		Amount: usage.Amount, Allowance: min(limit, billingstore.MaxUsageWindow),
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		used, err := BillingUsage(ctx, tx, window, usage.Metric)
+		if errors.Is(err, corestore.ErrNotFound) {
+			err = nil
+		}
+		return billingstore.UsageResult{Used: used}, err
+	}
+	if err != nil {
+		return billingstore.UsageResult{}, pgcore.MapError(ctx, err)
+	}
+	return billingstore.UsageResult{Applied: true, Allowed: true, Used: used}, nil
+}
+
 func CollaborationBytes(ctx context.Context, tx pgcore.Transaction) (int64, error) {
 	var used int64
 	err := tx.DB.QueryRow(ctx, `SELECT value FROM hosted_usage_counters WHERE organization_id=$1 AND name='collaboration_bytes'`, tx.Organization).Scan(&used)
@@ -125,18 +150,30 @@ const (
 			(SELECT window_start,metric FROM hosted_usage_windows WHERE organization_id=$1 AND window_start <= $2 AND metric IN ('http_requests','http_duration_microseconds','http_response_bytes','http_request_bytes','http_request_bytes_known') ORDER BY window_start,metric LIMIT $3)
 			UNION ALL
 			(SELECT window_start,metric FROM hosted_usage_windows WHERE organization_id=$1 AND window_start <= $2 AND metric IN ('api_mutations','heartbeats','ingested_events') ORDER BY window_start,metric LIMIT $3)
+			UNION ALL
+			(SELECT window_start,metric FROM hosted_usage_windows WHERE organization_id=$1 AND window_start <= $2 AND (metric='scheduled-ci' OR starts_with(metric,'scheduled-ci/')) ORDER BY window_start,metric LIMIT $3)
 		) candidates ORDER BY window_start,metric LIMIT $3
 	)
 	DELETE FROM hosted_usage_windows t USING expired e WHERE t.organization_id=$1 AND t.window_start=e.window_start AND t.metric=e.metric`
+	PruneScheduledClaimsSQL = `WITH expired AS MATERIALIZED (
+		SELECT organization_id,project_id,job_key,receipt_id FROM scheduled_ci_classification_claims
+		WHERE organization_id=$1 AND expires_at <= $2
+		ORDER BY expires_at,project_id,job_key LIMIT $3
+	)
+	DELETE FROM scheduled_ci_classification_claims t USING expired e
+	WHERE t.organization_id=e.organization_id AND t.project_id=e.project_id AND t.job_key=e.job_key AND t.receipt_id=e.receipt_id AND t.expires_at <= $2`
 )
 
 func PruneRequestBillingUsage(ctx context.Context, tx pgcore.Transaction, cutoff time.Time, limit int) error {
-	if cutoff.IsZero() || limit < 1 || limit > 128 {
+	if cutoff.IsZero() || limit < 1 || limit > billingstore.RequestBillingPruneBatch {
 		return corestore.ErrInvalidPage
 	}
 	if _, err := tx.DB.Exec(ctx, PruneHostedUsageReceiptsSQL, tx.Organization, cutoff, limit); err != nil {
 		return pgcore.MapError(ctx, err)
 	}
-	_, err := tx.DB.Exec(ctx, PruneHostedUsageWindowsSQL, tx.Organization, cutoff, limit)
+	if _, err := tx.DB.Exec(ctx, PruneHostedUsageWindowsSQL, tx.Organization, cutoff, limit); err != nil {
+		return pgcore.MapError(ctx, err)
+	}
+	_, err := tx.DB.Exec(ctx, PruneScheduledClaimsSQL, tx.Organization, cutoff, limit)
 	return pgcore.MapError(ctx, err)
 }

@@ -327,6 +327,8 @@ type Service struct {
 }
 
 type ApplyOptions struct {
+	authorizeActivation   func(context.Context) error
+	ExactRelease          bool
 	ExpectedVersion       string
 	Urgent                bool
 	FollowHub             bool
@@ -415,13 +417,14 @@ func (s *Service) Check(ctx context.Context) (Status, error) {
 
 func (s *Service) Apply(ctx context.Context, opts ApplyOptions) (Status, error) {
 	target := ""
-	if opts.Urgent || opts.FollowHub {
+	exact := opts.FollowHub || opts.ExactRelease
+	if opts.Urgent || exact {
 		if opts.ExpectedVersion == "" {
 			return Status{Action: ActionRefused, FailureReason: "Update target resolution failed"}, ErrRefused
 		}
 		target = opts.ExpectedVersion
 	}
-	status, release, err := s.planForVersion(ctx, target, opts.FollowHub)
+	status, release, err := s.planForVersion(ctx, target, exact)
 	if err != nil {
 		status.FailureReason = "Update target resolution failed"
 		return status, err
@@ -439,7 +442,7 @@ func (s *Service) Apply(ctx context.Context, opts ApplyOptions) (Status, error) 
 
 	switch status.InstallSource {
 	case InstallSourceHomebrew:
-		if opts.FollowHub {
+		if exact {
 			return s.applyReleaseUpdate(ctx, status, release, opts, true, false)
 		}
 		status.Action = ActionDelegate
@@ -601,6 +604,27 @@ func (s *Service) applyReleaseUpdate(ctx context.Context, status Status, release
 		return writeReleaseInstallLock(s.cfg.GOOS, opts, target, status.LatestVersion, status.LatestCommit, key)
 	}
 
+	if opts.authorizeActivation != nil {
+		preflight := replacement.Preflight
+		replacement.Preflight = func(ctx context.Context, path string) error {
+			if err := opts.authorizeActivation(ctx); err != nil {
+				return fmt.Errorf("authorize candidate preflight: %w", err)
+			}
+			return preflight(ctx, path)
+		}
+		beforeReplace := replacement.BeforeReplace
+		replacement.BeforeReplace = func(ctx context.Context, target, previous string) error {
+			if beforeReplace != nil {
+				if err := beforeReplace(ctx, target, previous); err != nil {
+					return err
+				}
+			}
+			if err := opts.authorizeActivation(ctx); err != nil {
+				return fmt.Errorf("authorize release activation: %w", err)
+			}
+			return nil
+		}
+	}
 	if err := ReplaceBinary(ctx, replacement); err != nil {
 		status.Action = ActionRefused
 		status.Message = err.Error()
@@ -1165,20 +1189,9 @@ func stageWindowsReplacement(ctx context.Context, replacement Replacement) error
 		}
 	}
 	backupPath := strings.TrimSpace(replacement.BackupPath)
-	if replacement.BeforeReplace != nil {
-		if err := replacement.BeforeReplace(ctx, replacement.Target, backupPath); err != nil {
-			if replacement.AfterRevert != nil {
-				err = errors.Join(err, replacement.AfterRevert(ctx, replacement.Target))
-			}
-			return err
-		}
-	}
 
 	script, err := writeWindowsUpdateScript(dir, source, replacement.Target, backupPath)
 	if err != nil {
-		if replacement.AfterRevert != nil {
-			err = errors.Join(err, replacement.AfterRevert(ctx, replacement.Target))
-		}
 		return err
 	}
 	cleanupScript := true
@@ -1187,6 +1200,15 @@ func stageWindowsReplacement(ctx context.Context, replacement Replacement) error
 			removeFile(script)
 		}
 	}()
+
+	if replacement.BeforeReplace != nil {
+		if err := replacement.BeforeReplace(ctx, replacement.Target, backupPath); err != nil {
+			if replacement.AfterRevert != nil {
+				err = errors.Join(err, replacement.AfterRevert(ctx, replacement.Target))
+			}
+			return err
+		}
+	}
 
 	starter := replacement.StartProcess
 	if starter == nil {

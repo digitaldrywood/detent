@@ -6,8 +6,10 @@ import (
 	"testing"
 	"time"
 
+	executioncontract "github.com/digitaldrywood/detent/internal/hubclient/execution"
 	"github.com/digitaldrywood/detent/internal/procgroup"
 	"github.com/digitaldrywood/detent/internal/runner"
+	"github.com/digitaldrywood/detent/internal/runnerauth"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
@@ -58,13 +60,28 @@ func TestClaimStateDeadWorkerStopsLeaseRenewal(t *testing.T) {
 			wantCanceled: false,
 		},
 		{
-			name:        "stale heartbeat with zero children stops renewal and cancels",
-			now:         base.Add(5 * time.Minute),
+			name:        "silent live worker with zero children past 5m stays renewable",
+			now:         base.Add(30 * time.Minute),
 			phase:       "implementation",
 			heartbeatAt: base,
 			observed: procgroup.Observation{
 				GroupObserved: true,
 				Alive:         true,
+				ProcessCount:  1,
+				ChildCount:    0,
+			},
+			wantOverride: 1,
+			wantCanceled: false,
+		},
+		{
+			name:        "reused PID marked stale stops renewal and cancels",
+			now:         base.Add(30 * time.Second),
+			phase:       "implementation",
+			heartbeatAt: base,
+			observed: procgroup.Observation{
+				GroupObserved: true,
+				Alive:         true,
+				Stale:         true,
 				ProcessCount:  1,
 				ChildCount:    0,
 			},
@@ -232,4 +249,574 @@ func TestObserveRuntimeUpdatesLocalHeartbeatBeforeHubPublishWindow(t *testing.T)
 	if state.Override != 1 || ctx.Err() != nil {
 		t.Fatalf("live worker waiting on remote check was reaped: override=%d cause=%v", state.Override, context.Cause(ctx))
 	}
+}
+
+func TestClaimStateGhostLeaseRenewalBounds(t *testing.T) {
+	base := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	worker := tracker.NativeAttemptWorker{
+		PID:       5150,
+		PGID:      5150,
+		StartedAt: base,
+		StartKey:  "start-5150",
+	}
+
+	cases := []struct {
+		name             string
+		leaseTTL         time.Duration
+		now              time.Time
+		controller       bool
+		withWorker       bool
+		workerExited     bool
+		callWorkerExited bool
+		preparedOutcome  string
+		outageDeadline   time.Time
+		phase            string
+		heartbeatAt      time.Time
+		opPending        bool
+		opStartedAt      time.Time
+		observed         *procgroup.Observation
+		wantOverride     int
+		wantCanceled     bool
+	}{
+		{
+			name:            "prepared outcome without controller within leaseTTL stays renewable",
+			leaseTTL:        10 * time.Minute,
+			now:             base.Add(9*time.Minute + 59*time.Second),
+			preparedOutcome: "succeeded",
+			phase:           "implementation",
+			heartbeatAt:     base,
+			wantOverride:    1,
+		},
+		{
+			name:            "prepared outcome without controller and zero outage deadline past leaseTTL stops renewal",
+			leaseTTL:        10 * time.Minute,
+			now:             base.Add(10 * time.Minute),
+			preparedOutcome: "succeeded",
+			phase:           "implementation",
+			heartbeatAt:     base,
+			wantOverride:    -1,
+		},
+		{
+			name:            "prepared outcome with controller past finalization deadline stops renewal and cancels",
+			leaseTTL:        10 * time.Minute,
+			now:             base.Add(10 * time.Minute),
+			controller:      true,
+			preparedOutcome: "succeeded",
+			phase:           "implementation",
+			heartbeatAt:     base,
+			wantOverride:    -1,
+			wantCanceled:    true,
+		},
+		{
+			name:            "prepared outcome with controller and hung worker children past leaseTTL stops renewal and cancels",
+			leaseTTL:        10 * time.Minute,
+			now:             base.Add(10 * time.Minute),
+			controller:      true,
+			withWorker:      true,
+			preparedOutcome: "succeeded",
+			phase:           "validation",
+			heartbeatAt:     base,
+			observed: &procgroup.Observation{
+				GroupObserved: true,
+				Alive:         true,
+				ProcessCount:  1,
+				ChildCount:    1,
+			},
+			wantOverride: -1,
+			wantCanceled: true,
+		},
+		{
+			name:            "prepared outcome with controller and zero worker children past leaseTTL stops renewal and cancels",
+			leaseTTL:        10 * time.Minute,
+			now:             base.Add(10 * time.Minute),
+			controller:      true,
+			withWorker:      true,
+			preparedOutcome: "succeeded",
+			phase:           "validation",
+			heartbeatAt:     base,
+			observed: &procgroup.Observation{
+				GroupObserved: true,
+				Alive:         true,
+				ProcessCount:  1,
+				ChildCount:    0,
+			},
+			wantOverride: -1,
+			wantCanceled: true,
+		},
+		{
+			name:            "prepared outcome with controller within outage deadline stays renewable",
+			leaseTTL:        10 * time.Minute,
+			now:             base.Add(15 * time.Minute),
+			controller:      true,
+			preparedOutcome: "succeeded",
+			outageDeadline:  base.Add(20 * time.Minute),
+			phase:           "implementation",
+			heartbeatAt:     base,
+			wantOverride:    1,
+		},
+		{
+			name:         "workerExited within exit grace stays renewable",
+			leaseTTL:     90 * time.Minute,
+			now:          base.Add(29 * time.Second),
+			controller:   true,
+			withWorker:   true,
+			workerExited: true,
+			phase:        "implementation",
+			heartbeatAt:  base,
+			wantOverride: 1,
+		},
+		{
+			name:         "workerExited past exit grace stops renewal and cancels",
+			leaseTTL:     90 * time.Minute,
+			now:          base.Add(30 * time.Second),
+			controller:   true,
+			withWorker:   true,
+			workerExited: true,
+			phase:        "implementation",
+			heartbeatAt:  base,
+			wantOverride: -1,
+			wantCanceled: true,
+		},
+		{
+			name:         "nil worker with zero heartbeat stays renewable pre-start",
+			leaseTTL:     90 * time.Minute,
+			now:          base.Add(10 * time.Minute),
+			controller:   true,
+			phase:        "implementation",
+			wantOverride: 1,
+		},
+		{
+			name:         "nil worker with fresh heartbeat stays renewable",
+			leaseTTL:     90 * time.Minute,
+			now:          base.Add(4*time.Minute + 59*time.Second),
+			controller:   true,
+			phase:        "implementation",
+			heartbeatAt:  base,
+			wantOverride: 1,
+		},
+		{
+			name:         "nil worker with stale heartbeat past silent window stops renewal and cancels",
+			leaseTTL:     90 * time.Minute,
+			now:          base.Add(5 * time.Minute),
+			controller:   true,
+			phase:        "implementation",
+			heartbeatAt:  base,
+			wantOverride: -1,
+			wantCanceled: true,
+		},
+		{
+			name:         "fresh OperationPending stays renewable",
+			leaseTTL:     90 * time.Minute,
+			now:          base.Add(4*time.Minute + 59*time.Second),
+			controller:   true,
+			phase:        "implementation",
+			heartbeatAt:  base.Add(-10 * time.Minute),
+			opPending:    true,
+			opStartedAt:  base,
+			wantOverride: 1,
+		},
+		{
+			name:             "OperationPending cleared by AttemptWorkerExited does not override",
+			leaseTTL:         90 * time.Minute,
+			now:              base.Add(30 * time.Second),
+			controller:       true,
+			withWorker:       true,
+			callWorkerExited: true,
+			phase:            "implementation",
+			heartbeatAt:      base,
+			opPending:        true,
+			opStartedAt:      base,
+			wantOverride:     -1,
+			wantCanceled:     true,
+		},
+		{
+			name:         "OperationPending past silent window does not override",
+			leaseTTL:     90 * time.Minute,
+			now:          base.Add(5 * time.Minute),
+			controller:   true,
+			phase:        "implementation",
+			heartbeatAt:  base,
+			opPending:    true,
+			opStartedAt:  base,
+			wantOverride: -1,
+			wantCanceled: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.observed != nil {
+				origObserve := observeAttemptWorkers
+				t.Cleanup(func() { observeAttemptWorkers = origObserve })
+				obs := *tc.observed
+				observeAttemptWorkers = func(ids []procgroup.Identity) ([]procgroup.Observation, error) {
+					if len(ids) != 1 || ids[0].PID != int(worker.PID) || ids[0].GroupID != int(worker.PGID) {
+						t.Fatalf("unexpected worker identity %+v", ids)
+					}
+					return []procgroup.Observation{obs}, nil
+				}
+			}
+			ctx, cancel := context.WithCancelCause(t.Context())
+			defer cancel(nil)
+
+			e := &nativeExecution{
+				scheduler: &executionAuthority{
+					leaseTTL: tc.leaseTTL,
+					now:      func() time.Time { return tc.now },
+				},
+				completionOutageDeadline: tc.outageDeadline,
+				preparedOutcome:          tc.preparedOutcome,
+				workerExited:             tc.workerExited,
+				diagnostic: runnerauth.DiagnosticAttempt{
+					OperationPending:   tc.opPending,
+					OperationStartedAt: tc.opStartedAt,
+				},
+				data: tracker.NativeRunData{
+					Runtime: &tracker.NativeRuntimeObservation{
+						Phase:       tc.phase,
+						HeartbeatAt: tc.heartbeatAt,
+					},
+				},
+			}
+			if tc.withWorker {
+				workerCopy := worker
+				e.worker = &workerCopy
+			}
+			if tc.controller {
+				e.cancel = cancel
+				e.supervisorCause = func() error { return context.Cause(ctx) }
+			}
+			if tc.callWorkerExited {
+				e.AttemptWorkerExited(worker)
+				e.diagnosticMu.Lock()
+				stillPending := e.diagnostic.OperationPending
+				e.diagnosticMu.Unlock()
+				if stillPending {
+					t.Fatal("AttemptWorkerExited() did not clear OperationPending")
+				}
+			}
+
+			state, err := e.ClaimState(t.Context())
+			if err != nil {
+				t.Fatalf("ClaimState() error = %v", err)
+			}
+			if state.Override != tc.wantOverride {
+				t.Fatalf("ClaimState().Override = %d, want %d", state.Override, tc.wantOverride)
+			}
+			canceled := ctx.Err() != nil
+			if canceled != tc.wantCanceled {
+				t.Fatalf("canceled = %v (cause=%v), want %v", canceled, context.Cause(ctx), tc.wantCanceled)
+			}
+			if tc.wantCanceled && !errors.Is(context.Cause(ctx), runner.ErrWorkerProcessReap) {
+				t.Fatalf("cancel cause = %v, want ErrWorkerProcessReap", context.Cause(ctx))
+			}
+		})
+	}
+}
+
+func TestClaimStateLiveReviewHonorsExitAndDeadline(t *testing.T) {
+	base := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+	worker := tracker.NativeAttemptWorker{
+		PID:       6161,
+		PGID:      6161,
+		StartedAt: base,
+		StartKey:  "start-6161",
+	}
+	cases := []struct {
+		name         string
+		now          time.Time
+		workerExited bool
+		opPending    bool
+		opStartedAt  time.Time
+		observed     procgroup.Observation
+		wantOverride int
+		wantCanceled bool
+	}{
+		{
+			name:         "live review owner within deadline stays renewable",
+			now:          base.Add(5 * time.Minute),
+			observed:     procgroup.Observation{GroupObserved: true, Alive: true, ProcessCount: 1},
+			wantOverride: 1,
+		},
+		{
+			name:         "exited review owner before reviewDone closes stops renewal and cancels",
+			now:          base.Add(30 * time.Second),
+			workerExited: true,
+			observed:     procgroup.Observation{GroupObserved: true, Alive: true, ProcessCount: 1},
+			wantOverride: -1,
+			wantCanceled: true,
+		},
+		{
+			name:         "live review past finalization deadline stops renewal and cancels",
+			now:          base.Add(10 * time.Minute),
+			observed:     procgroup.Observation{GroupObserved: true, Alive: true, ProcessCount: 1},
+			wantOverride: -1,
+			wantCanceled: true,
+		},
+		{
+			name:         "live review past finalization deadline with pending operation stops renewal and cancels",
+			now:          base.Add(10 * time.Minute),
+			opPending:    true,
+			opStartedAt:  base.Add(9 * time.Minute),
+			observed:     procgroup.Observation{GroupObserved: true, Alive: true, ProcessCount: 1},
+			wantOverride: -1,
+			wantCanceled: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			origObserve := observeAttemptWorkers
+			t.Cleanup(func() { observeAttemptWorkers = origObserve })
+			observeAttemptWorkers = func(_ []procgroup.Identity) ([]procgroup.Observation, error) {
+				return []procgroup.Observation{tc.observed}, nil
+			}
+			ctx, cancel := context.WithCancelCause(t.Context())
+			defer cancel(nil)
+			reviewDone := make(chan struct{})
+			workerCopy := worker
+			e := &nativeExecution{
+				scheduler: &executionAuthority{
+					leaseTTL: 10 * time.Minute,
+					now:      func() time.Time { return tc.now },
+				},
+				worker:          &workerCopy,
+				workerExited:    tc.workerExited,
+				cancel:          cancel,
+				supervisorCause: func() error { return context.Cause(ctx) },
+				reviewDone:      reviewDone,
+				settled:         true,
+				change:          &runner.NativeChange{ChangeID: "chg_1", VersionID: "ver_1"},
+				diagnostic: runnerauth.DiagnosticAttempt{
+					OperationPending:   tc.opPending,
+					OperationStartedAt: tc.opStartedAt,
+				},
+				data: tracker.NativeRunData{
+					Runtime: &tracker.NativeRuntimeObservation{
+						Phase:       "review",
+						HeartbeatAt: base,
+					},
+				},
+			}
+			state, err := e.ClaimState(t.Context())
+			if err != nil {
+				t.Fatalf("ClaimState() error = %v", err)
+			}
+			if state.Override != tc.wantOverride {
+				t.Fatalf("ClaimState().Override = %d, want %d", state.Override, tc.wantOverride)
+			}
+			if canceled := ctx.Err() != nil; canceled != tc.wantCanceled {
+				t.Fatalf("canceled = %v (cause=%v), want %v", canceled, context.Cause(ctx), tc.wantCanceled)
+			}
+		})
+	}
+
+	t.Run("live review past finalization deadline with busy execution mutex stops renewal and cancels", func(t *testing.T) {
+		ctx, cancel := context.WithCancelCause(t.Context())
+		defer cancel(nil)
+		reviewDone := make(chan struct{})
+		workerCopy := worker
+		e := &nativeExecution{
+			scheduler: &executionAuthority{
+				leaseTTL: 10 * time.Minute,
+				now:      func() time.Time { return base.Add(10 * time.Minute) },
+			},
+			worker:          &workerCopy,
+			cancel:          cancel,
+			supervisorCause: func() error { return context.Cause(ctx) },
+			reviewDone:      reviewDone,
+			settled:         true,
+			change:          &runner.NativeChange{ChangeID: "chg_1", VersionID: "ver_1"},
+			diagnostic: runnerauth.DiagnosticAttempt{
+				OperationPending:   true,
+				OperationStartedAt: base.Add(9 * time.Minute),
+			},
+			data: tracker.NativeRunData{
+				Runtime: &tracker.NativeRuntimeObservation{
+					Phase:       "review",
+					HeartbeatAt: base,
+				},
+			},
+		}
+		e.mu.Lock()
+		e.syncDeadlineSnapshotLocked()
+		defer e.mu.Unlock()
+		state, err := e.ClaimState(t.Context())
+		if err != nil {
+			t.Fatalf("ClaimState() error = %v", err)
+		}
+		if state.Override != -1 {
+			t.Fatalf("ClaimState().Override = %d, want -1", state.Override)
+		}
+		if ctx.Err() == nil {
+			t.Fatal("expected execution to be canceled when finalization deadline expired under busy mutex")
+		}
+	})
+
+	t.Run("live review with expired outage deadline and review-phase runtime stops renewal and cancels", func(t *testing.T) {
+		ctx, cancel := context.WithCancelCause(t.Context())
+		defer cancel(nil)
+		reviewDone := make(chan struct{})
+		workerCopy := worker
+		e := &nativeExecution{
+			scheduler: &executionAuthority{
+				leaseTTL: 10 * time.Minute,
+				now:      func() time.Time { return base.Add(12 * time.Minute) },
+			},
+			worker:                   &workerCopy,
+			cancel:                   cancel,
+			supervisorCause:          func() error { return context.Cause(ctx) },
+			reviewDone:               reviewDone,
+			settled:                  true,
+			change:                   &runner.NativeChange{ChangeID: "chg_1", VersionID: "ver_1"},
+			completionOutageDeadline: base.Add(10 * time.Minute),
+			data: tracker.NativeRunData{
+				Runtime: &tracker.NativeRuntimeObservation{
+					Phase:       "review",
+					HeartbeatAt: base.Add(11 * time.Minute),
+				},
+			},
+		}
+		state, err := e.ClaimState(t.Context())
+		if err != nil {
+			t.Fatalf("ClaimState() error = %v", err)
+		}
+		if state.Override != -1 {
+			t.Fatalf("ClaimState().Override = %d, want -1", state.Override)
+		}
+		if ctx.Err() == nil {
+			t.Fatal("expected execution to be canceled when outage deadline expired during live review")
+		}
+	})
+
+	t.Run("recovered execution busy first poll stops renewal and cancels when expired", func(t *testing.T) {
+		h := newNativeChangeHub(t)
+		issue := h.createInProgress(t, "Recovered busy first poll")
+		h.claim(t, issue.ID)
+		e1 := h.scheduler.RunExecution(issue.ID).(*nativeExecution)
+		now := time.Now().UTC()
+		fixtureSetNow(h.scheduler, now)
+		e1.mu.Lock()
+		e1.settled = true
+		e1.change = &runner.NativeChange{ChangeID: "chg_1", VersionID: "ver_1"}
+		e1.preparedOutcome = "succeeded"
+		e1.data.Runtime = &tracker.NativeRuntimeObservation{
+			Phase:       "completed",
+			HeartbeatAt: now.Add(-10 * time.Minute),
+		}
+		view := executioncontract.ExecutionClaim{
+			Source:   e1.claim.source,
+			Lease:    e1.claim.lease,
+			Recovery: e1.claim.recovery,
+			Deadline: e1.claim.deadline,
+		}
+		e1.mu.Unlock()
+		state := e1.CompletionSnapshot()
+		recovered, err := NewRecoveredExecution(h.scheduler, t.Context(), view, state)
+		if err != nil {
+			t.Fatalf("NewRecoveredExecution failed: %v", err)
+		}
+		e2 := recovered.(*nativeExecution)
+		ctx, cancel := context.WithCancelCause(t.Context())
+		defer cancel(nil)
+		e2.cancelMu.Lock()
+		e2.cancel = cancel
+		e2.supervisorCause = func() error { return context.Cause(ctx) }
+		e2.cancelMu.Unlock()
+		e2.HostOperation("workspace.finalize_native_work", now.Add(-10*time.Second), nil, true)
+		e2.mu.Lock()
+		defer e2.mu.Unlock()
+		got, err := e2.ClaimState(t.Context())
+		if err != nil {
+			t.Fatalf("ClaimState() error = %v", err)
+		}
+		if got.Override != -1 {
+			t.Fatalf("ClaimState().Override = %d, want -1", got.Override)
+		}
+		if ctx.Err() == nil {
+			t.Fatal("expected recovered execution to be canceled on busy first poll past finalization deadline")
+		}
+	})
+
+	t.Run("prepared outcome with completed heartbeat and pending operation past deadline stops renewal and cancels", func(t *testing.T) {
+		ctx, cancel := context.WithCancelCause(t.Context())
+		defer cancel(nil)
+		workerCopy := worker
+		e := &nativeExecution{
+			scheduler: &executionAuthority{
+				leaseTTL: 10 * time.Minute,
+				now:      func() time.Time { return base.Add(10 * time.Minute) },
+			},
+			worker:          &workerCopy,
+			cancel:          cancel,
+			supervisorCause: func() error { return context.Cause(ctx) },
+			preparedOutcome: "succeeded",
+			pending:         &tracker.NativeRunEvent{Type: "run.finished"},
+			diagnostic: runnerauth.DiagnosticAttempt{
+				OperationPending:   true,
+				OperationStartedAt: base.Add(9 * time.Minute),
+			},
+			data: tracker.NativeRunData{
+				Runtime: &tracker.NativeRuntimeObservation{
+					Phase:       "completed",
+					HeartbeatAt: base,
+				},
+			},
+		}
+		state, err := e.ClaimState(t.Context())
+		if err != nil {
+			t.Fatalf("ClaimState() error = %v", err)
+		}
+		if state.Override != -1 {
+			t.Fatalf("ClaimState().Override = %d, want -1", state.Override)
+		}
+		if ctx.Err() == nil {
+			t.Fatal("expected execution to be canceled when ordinary finalization deadline expired despite pending operation")
+		}
+	})
+
+	t.Run("recovered execution without runtime heartbeat preserves expired outage deadline despite valid lease", func(t *testing.T) {
+		h := newNativeChangeHub(t)
+		issue := h.createInProgress(t, "Recovered outage deadline without heartbeat")
+		h.claim(t, issue.ID)
+		e1 := h.scheduler.RunExecution(issue.ID).(*nativeExecution)
+		now := time.Now().UTC()
+		fixtureSetNow(h.scheduler, now)
+		e1.mu.Lock()
+		e1.preparedOutcome = "succeeded"
+		e1.preparedAt = now.Add(-5 * time.Minute)
+		e1.completionOutageDeadline = now.Add(-time.Minute)
+		e1.data.Runtime = nil
+		view := executioncontract.ExecutionClaim{
+			Source:   e1.claim.source,
+			Lease:    e1.claim.lease,
+			Recovery: e1.claim.recovery,
+			Deadline: now.Add(90 * time.Second),
+		}
+		view.Lease.ExpiresAt = now.Add(90 * time.Second)
+		e1.mu.Unlock()
+		state := e1.CompletionSnapshot()
+		recovered, err := NewRecoveredExecution(h.scheduler, t.Context(), view, state)
+		if err != nil {
+			t.Fatalf("NewRecoveredExecution failed: %v", err)
+		}
+		e2 := recovered.(*nativeExecution)
+		ctx, cancel := context.WithCancelCause(t.Context())
+		defer cancel(nil)
+		e2.cancelMu.Lock()
+		e2.cancel = cancel
+		e2.supervisorCause = func() error { return context.Cause(ctx) }
+		e2.cancelMu.Unlock()
+		e2.mu.Lock()
+		defer e2.mu.Unlock()
+		got, err := e2.ClaimState(t.Context())
+		if err != nil {
+			t.Fatalf("ClaimState() error = %v", err)
+		}
+		if got.Override != -1 {
+			t.Fatalf("ClaimState().Override = %d, want -1", got.Override)
+		}
+		if ctx.Err() == nil {
+			t.Fatal("expected recovered execution to cancel against persisted outage deadline despite valid lease")
+		}
+	})
 }

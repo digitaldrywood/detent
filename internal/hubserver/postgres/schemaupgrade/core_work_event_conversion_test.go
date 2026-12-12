@@ -29,6 +29,7 @@ func TestCoreWorkEventObjectsConvertPopulatedUpgrade(t *testing.T) {
 	db, fixture := pgstoretest.MigrationDatabaseAtVersion(t, 20261109002731)
 	pgstoretest.SeedCore(t, db)
 	payloads := map[string][]byte{}
+	convertedRefs := map[tracker.OrganizationID][]string{}
 	for _, org := range []string{"org_first", "org_second"} {
 		for _, id := range []int64{7, 8} {
 			raw := []byte(fmt.Sprintf(" {\"tenant\":%q, \"event\":%d, \"detail\": [1, 2], \"text\": \"Café 世界\"} \n", org, id))
@@ -79,15 +80,14 @@ func TestCoreWorkEventObjectsConvertPopulatedUpgrade(t *testing.T) {
 			if err != nil || !bytes.Equal(got, payloads[fmt.Sprintf("%s/%d", org, id)]) || legacy != nil || issueID != 41 || kind != "progress" {
 				t.Fatalf("converted source changed: org=%s id=%d issue=%d kind=%s inline=%v error=%v", org, id, issueID, kind, legacy, err)
 			}
+			convertedRefs[org] = append(convertedRefs[org], ref.Key)
 			for _, tenant := range []tracker.OrganizationID{"org_first", "org_second"} {
-				if err := repository.ReadTenant(t.Context(), tenant, corestore.Serving, func(r tenantstore.Reader) error {
-					exists, err := r.AttachmentObjectExists(t.Context(), "", ref.Key)
-					if err == nil && exists != (tenant == org) {
-						t.Fatalf("work event reference lost tenant fence: owner=%s tenant=%s exists=%t", org, tenant, exists)
-					}
-					return err
-				}); err != nil {
+				var exists bool
+				if err := db.QueryRowContext(t.Context(), `SELECT EXISTS(SELECT 1 FROM core_work_events WHERE organization_id=$1 AND payload_object_key=$2)`, tenant, ref.Key).Scan(&exists); err != nil {
 					t.Fatal(err)
+				}
+				if exists != (tenant == org) {
+					t.Fatalf("work event reference lost tenant fence: owner=%s tenant=%s exists=%t", org, tenant, exists)
 				}
 			}
 		}
@@ -118,6 +118,24 @@ func TestCoreWorkEventObjectsConvertPopulatedUpgrade(t *testing.T) {
 	var retained int
 	if err := db.QueryRowContext(t.Context(), `SELECT count(*) FROM core_work_events WHERE payload_json IS NULL AND payload_object_key IS NOT NULL`).Scan(&retained); err != nil || retained != 4 {
 		t.Fatalf("rollback did not retain verified work event references: rows=%d error=%v", retained, err)
+	}
+	if _, err := provider.Up(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	for _, org := range []tracker.OrganizationID{"org_first", "org_second"} {
+		for _, key := range convertedRefs[org] {
+			for _, tenant := range []tracker.OrganizationID{"org_first", "org_second"} {
+				if err := repository.ReadTenant(t.Context(), tenant, corestore.Serving, func(r tenantstore.Reader) error {
+					exists, err := r.AttachmentObjectExists(t.Context(), "", key)
+					if err == nil && exists != (tenant == org) {
+						t.Fatalf("work event reference lost tenant fence after full upgrade: owner=%s tenant=%s exists=%t", org, tenant, exists)
+					}
+					return err
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
 	}
 
 }

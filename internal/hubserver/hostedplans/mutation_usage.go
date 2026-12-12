@@ -15,6 +15,51 @@ type mutationUsageWriter interface {
 	ApplyBillingUsage(context.Context, billingstore.UsageReceipt, int64) (billingstore.UsageResult, error)
 }
 
+type scheduledClassificationUsageWriter interface {
+	billingstore.Reader
+	ChargeBillingUsageWindow(context.Context, billingstore.Usage, int64) (billingstore.UsageResult, error)
+}
+
+const scheduledClassificationsPerProjectMinute = 2
+const scheduledClassificationsPerOrganizationMinute = 100
+
+func (d *Service) ChargeScheduledClassification(ctx context.Context, writer scheduledClassificationUsageWriter, organization tracker.OrganizationID, project tracker.ProjectID, now time.Time) error {
+	if project == "" || now.IsZero() {
+		return billingstore.ErrInvalidUsage
+	}
+	plans := d.Plans()
+	var limit int64
+	if plans == nil {
+		defaults := PilotPlans()
+		plans = &defaults
+		limit = defaults.Plans[0].Allowances["api_mutations"]
+	} else {
+		entitlement, err := d.EntitlementRecord(ctx, writer, now)
+		if err != nil {
+			return hubapi.FromFeatureError(err)
+		}
+		limit = entitlement.Allowances["api_mutations"]
+	}
+	window := time.Unix(now.Unix()/plans.WindowSeconds*plans.WindowSeconds, 0).UTC()
+	for _, charge := range []struct {
+		metric, resource string
+		limit            int64
+	}{
+		{"scheduled-ci/" + string(project), "scheduled_ci_classifications", scheduledClassificationsPerProjectMinute * (plans.WindowSeconds / 60)},
+		{billingstore.ScheduledClassificationMetric, "organization_scheduled_ci_classifications", scheduledClassificationsPerOrganizationMinute * (plans.WindowSeconds / 60)},
+		{"api_mutations", "api_mutations", limit},
+	} {
+		usage, err := writer.ChargeBillingUsageWindow(ctx, billingstore.Usage{OrganizationID: organization, WindowStart: window, Metric: charge.metric, Amount: 1}, charge.limit)
+		if err != nil {
+			return err
+		}
+		if !usage.Allowed {
+			return &LimitError{Resource: charge.resource, Allowance: charge.limit, Consumption: usage.Used}
+		}
+	}
+	return nil
+}
+
 func (d *Service) ChargeAttachmentAPIMutations(ctx context.Context, writer mutationUsageWriter, organization tracker.OrganizationID, receiptID string, now time.Time, runnerBudgeted bool, charges ...string) error {
 	if strings.TrimSpace(receiptID) == "" || now.IsZero() {
 		return billingstore.ErrInvalidUsage

@@ -28,6 +28,13 @@ func tryCacheLock(file *os.File, shared bool) error {
 	return err
 }
 
+func releaseCacheLock(file *os.File) error {
+	if file == nil {
+		return nil
+	}
+	return errors.Join(syscall.Flock(int(file.Fd()), syscall.LOCK_UN), file.Close())
+}
+
 func cacheEntryPinned(root *os.Root, name string) (bool, error) {
 	info, err := root.Lstat(name)
 	if err != nil {

@@ -26,11 +26,13 @@ func NewExecution(host executioncontract.ExecutionHost, view executioncontract.E
 		execution.workerBootstrapping = attempt.Runtime != nil && attempt.Runtime.WorkerLaunch != nil && attempt.Runtime.WorkerLaunch.Bootstrap
 		execution.reconnecting = true
 		execution.workerFromRecovery = true
+		execution.artifacts.reconnected = true
 		if attempt.Checkpoint != nil {
 			execution.worktreeState = attempt.Checkpoint.WorktreeState
 			execution.worktreeHead = attempt.Checkpoint.HeadSHA
 		}
 	}
+	execution.syncDeadlineSnapshotLocked()
 	return execution
 }
 
@@ -38,7 +40,7 @@ func NewRecoveredExecution(host executioncontract.ExecutionHost, ctx context.Con
 	s := authority(host)
 	claim := nativeClaim{source: view.Source, lease: view.Lease, recovery: view.Recovery, deadline: view.Deadline}
 	execution := &nativeExecution{
-		publication: state.Publication, observations: state.Observations,
+		publication: state.Publication, pendingVersionPublish: state.PendingVersionPublish, publicationGeneration: state.PublicationGeneration, observations: state.Observations,
 		scheduler: s, claim: claim, data: state.Data, pending: state.Pending, rejected: state.Rejected,
 		lastDiff: state.RestoredDiff(view.Lease), storedSeq: state.StoredSeq, pendingCheckpointDiff: state.PendingCheckpointDiff,
 		deferredCheckpoint: state.DeferredCheckpoint,
@@ -46,6 +48,7 @@ func NewRecoveredExecution(host executioncontract.ExecutionHost, ctx context.Con
 		sourceRequired: state.SourceRequired, retainedSource: state.RetainedSource,
 		recoveredSource: state.RecoveredSource, mergeResolution: state.MergeResolution,
 		repository: state.Repository, conversationContinuation: state.ConversationContinuation,
+		preparedAt: state.PreparedAt, completionOutageDeadline: state.CompletionOutageDeadline,
 		preparedOutcome: state.PreparedOutcome,
 		preparedMessage: state.PreparedMessage, preparedDisposition: state.PreparedDisposition,
 		preparedFailure: state.Data.TerminalFailure, preparedRoundVerdict: state.PreparedRoundVerdict,
@@ -82,5 +85,9 @@ func NewRecoveredExecution(host executioncontract.ExecutionHost, ctx context.Con
 			}
 		}
 	}
+	if err := execution.reconcileArtifacts(ctx); err != nil {
+		return nil, err
+	}
+	execution.syncDeadlineSnapshotLocked()
 	return execution, nil
 }

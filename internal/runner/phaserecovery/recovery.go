@@ -2,7 +2,9 @@ package phaserecovery
 
 import (
 	"encoding/json"
+	"slices"
 	"strings"
+	"time"
 
 	"github.com/digitaldrywood/detent/internal/changerequest"
 	"github.com/digitaldrywood/detent/internal/gate"
@@ -11,6 +13,150 @@ import (
 	"github.com/digitaldrywood/detent/internal/workpad"
 	"github.com/digitaldrywood/detent/internal/workspace"
 )
+
+func MustImplement(recovery tracker.NativeRecovery, since time.Time, repairResume, landingNeedsWork, criteriaChanged bool) bool {
+	if landingNeedsWork || criteriaChanged {
+		return true
+	}
+	if recoveryOmitsFeedback(recovery.Read) {
+		return true
+	}
+	if hasHumanCommentAfter(recovery, since) {
+		return true
+	}
+	return reviewRequiresImplementation(recovery, repairResume)
+}
+
+func recoveryOmitsFeedback(read *tracker.NativeRecoveryRead) bool {
+	if read == nil {
+		return false
+	}
+	for _, key := range []string{"discussion", "change_detail.discussion", "change_detail.reviews"} {
+		if slices.Contains(read.Omitted, key) {
+			return true
+		}
+	}
+	return false
+}
+
+func reviewRequiresImplementation(recovery tracker.NativeRecovery, repairResume bool) bool {
+	detail := recovery.ChangeDetail
+	if detail == nil {
+		return false
+	}
+	if detail.Summary.Status == "stale_policy" {
+		return true
+	}
+	if detail.Summary.NativeReview == "changes_requested" {
+		return true
+	}
+	return len(OutstandingRejections(recovery, repairResume)) > 0
+}
+
+func OutstandingRejections(recovery tracker.NativeRecovery, repairResume bool) []*tracker.ChangeReview {
+	detail := recovery.ChangeDetail
+	if detail == nil || detail.Change.CurrentVersion == "" {
+		return nil
+	}
+	var implReview, validatorReview, securityReview *tracker.ChangeReview
+	genericByPrincipal := make(map[string]*tracker.ChangeReview)
+	var principalOrder []string
+	for i := range detail.Reviews {
+		review := &detail.Reviews[i]
+		if review.VersionID != detail.Change.CurrentVersion {
+			continue
+		}
+		switch {
+		case review.ImplementationReview != nil:
+			implReview = review
+		case review.Validator != nil:
+			validatorReview = review
+		case review.SecurityAudit != nil:
+			securityReview = review
+		default:
+			if review.Decision == "commented" {
+				continue
+			}
+			key := review.Actor.PrincipalID
+			if _, seen := genericByPrincipal[key]; !seen {
+				principalOrder = append(principalOrder, key)
+			}
+			genericByPrincipal[key] = review
+		}
+	}
+	candidates := make([]*tracker.ChangeReview, 0, 3+len(principalOrder))
+	candidates = append(candidates, validatorReview, implReview, securityReview)
+	for _, key := range principalOrder {
+		candidates = append(candidates, genericByPrincipal[key])
+	}
+	var rejected []*tracker.ChangeReview
+	for _, review := range candidates {
+		if !reviewRejected(review) {
+			continue
+		}
+		if repairResume && len(review.RepairDependencies) > 0 && len(review.IndependentFailures()) > 0 &&
+			tracker.RepairDependenciesReady(recovery.Issue, review.RepairDependencies) {
+			continue
+		}
+		rejected = append(rejected, review)
+	}
+	return rejected
+}
+
+func reviewRejected(review *tracker.ChangeReview) bool {
+	if review == nil {
+		return false
+	}
+	switch {
+	case review.ImplementationReview != nil:
+		return review.ImplementationReview.Verdict == gate.ValidatorVerdictRework || review.Decision == "changes_requested"
+	case review.Validator != nil:
+		return review.Validator.Verdict == gate.ValidatorVerdictRework || review.Decision == "changes_requested"
+	case review.SecurityAudit != nil:
+		return review.SecurityAudit.Verdict != "pass" || review.Decision == "changes_requested"
+	default:
+		return review.Decision == "changes_requested"
+	}
+}
+
+func hasHumanCommentAfter(recovery tracker.NativeRecovery, since time.Time) bool {
+	for _, comment := range recovery.Discussion {
+		if comment.Deleted {
+			continue
+		}
+		human := comment.Actor.Kind == "human" || comment.EditedBy != nil && comment.EditedBy.Kind == "human"
+		if !human {
+			continue
+		}
+		if since.IsZero() || comment.CreatedAt.After(since) || comment.UpdatedAt.After(since) {
+			return true
+		}
+	}
+	if recovery.ChangeDetail != nil {
+		for _, comment := range recovery.ChangeDetail.Discussion {
+			if comment.Actor.Kind != "human" {
+				continue
+			}
+			if since.IsZero() || comment.CreatedAt.After(since) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func currentVersionCreatedAt(recovery tracker.NativeRecovery) time.Time {
+	detail := recovery.ChangeDetail
+	if detail == nil || detail.Change.CurrentVersion == "" {
+		return time.Time{}
+	}
+	for _, v := range detail.Versions {
+		if v.ID == detail.Change.CurrentVersion {
+			return v.CreatedAt
+		}
+	}
+	return time.Time{}
+}
 
 func ReviewAttempt(recovery tracker.NativeRecovery, command string, landingNeedsWork func() bool, completed func(string) bool) *tracker.NativeAttempt {
 	detail := recovery.ChangeDetail
@@ -114,18 +260,11 @@ func ReviewMatches(recovery tracker.NativeRecovery, local *workspace.RecoverySta
 }
 
 func TurnAttempt(recovery tracker.NativeRecovery, repairResume, landingNeedsWork bool, completed func(string) bool) *tracker.NativeAttempt {
-	if landingNeedsWork {
+	if landingNeedsWork || reviewRequiresImplementation(recovery, repairResume) {
 		return nil
 	}
-	if detail := recovery.ChangeDetail; detail != nil {
-		if detail.Change.CurrentLanding() != nil || detail.Summary.Status == "stale_policy" || detail.Summary.NativeReview == "changes_requested" {
-			return nil
-		}
-		for _, review := range detail.Reviews {
-			if review.VersionID == detail.Change.CurrentVersion && (review.Decision == "changes_requested" || review.SecurityAudit != nil && review.SecurityAudit.Verdict != "pass") {
-				return nil
-			}
-		}
+	if detail := recovery.ChangeDetail; detail != nil && detail.Change.CurrentLanding() != nil {
+		return nil
 	}
 	state := tracker.NativeStepReviewState(recovery)
 	for i := len(recovery.Attempts) - 1; i >= 0; i-- {
@@ -139,6 +278,13 @@ func TurnAttempt(recovery tracker.NativeRecovery, repairResume, landingNeedsWork
 		for _, receipt := range attempt.Steps {
 			if receipt.Step != "agent_turn" {
 				continue
+			}
+			since := receipt.CompletedAt
+			if since.IsZero() {
+				since = currentVersionCreatedAt(recovery)
+			}
+			if MustImplement(recovery, since, repairResume, landingNeedsWork, false) {
+				return nil
 			}
 			if receipt.PolicyID != recovery.Lease.PolicyID || receipt.ReviewState != state || receipt.ReviewEpoch != tracker.NativeStepReviewEpoch(recovery) && !repairResume {
 				return nil
@@ -156,15 +302,29 @@ func TurnAttempt(recovery tracker.NativeRecovery, repairResume, landingNeedsWork
 }
 
 func PhaseTurnAttempt(recovery tracker.NativeRecovery, phase tracker.NativePhaseReceipt, completed func(string) bool) *tracker.NativeAttempt {
+	landingNeedsWork := LandingNeedsRework(recovery) || NativeReviewConversationRefusal(recovery) != ""
+	if landingNeedsWork || reviewRequiresImplementation(recovery, false) {
+		return nil
+	}
 	for i := len(recovery.Attempts) - 1; i >= 0; i-- {
 		attempt := recovery.Attempts[i]
 		if attempt.AttemptID != phase.AttemptID {
 			continue
 		}
+		if attempt.Status == "succeeded" {
+			return nil
+		}
 		for _, receipt := range attempt.Steps {
 			if receipt.Step != "agent_turn" || receipt.PolicyID != recovery.Lease.PolicyID || receipt.Source.HeadSHA != phase.HeadSHA ||
 				receipt.ReviewState != tracker.NativeStepReviewState(recovery) || receipt.ReviewEpoch != tracker.NativeStepReviewEpoch(recovery) {
 				continue
+			}
+			since := receipt.CompletedAt
+			if since.IsZero() {
+				since = currentVersionCreatedAt(recovery)
+			}
+			if MustImplement(recovery, since, false, landingNeedsWork, false) {
+				return nil
 			}
 			if !completed(receipt.CompletionBody) {
 				return nil

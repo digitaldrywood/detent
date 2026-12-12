@@ -667,6 +667,7 @@ func (s *Service) ReadModelMaintenanceFeatures() []hubmaintenance.Feature {
 		s.IntegrationPageMaintenanceFeature(),
 		s.OnboardingPageMaintenanceFeature(),
 		s.HealthPageMaintenanceFeature(),
+		s.runnerUpdateService().MaintenanceFeature(),
 		s.ProjectPageMaintenanceFeature(),
 		s.UsageMaintenanceFeature(),
 		s.ReportRollupMaintenanceFeature(),

@@ -41,16 +41,16 @@ const (
 )
 
 type ShutdownController struct {
-	requestMu               sync.Mutex
-	updateCancel            context.CancelFunc
-	clearUpdateRestart      func()
-	requests                chan ShutdownRequest
-	active                  atomic.Bool
-	shutdownRequested       atomic.Bool
-	forceRequested          atomic.Bool
-	updateRestart           atomic.Bool
-	shutdownStatus          atomic.Pointer[telemetry.Shutdown]
-	signalNoticesSuppressed atomic.Bool
+	requestMu          sync.Mutex
+	updateCancel       context.CancelFunc
+	clearUpdateRestart func()
+	reason             string
+	requests           chan ShutdownRequest
+	active             atomic.Bool
+	shutdownRequested  atomic.Bool
+	forceRequested     atomic.Bool
+	updateRestart      atomic.Bool
+	shutdownStatus     atomic.Pointer[telemetry.Shutdown]
 }
 
 func NewShutdownController() *ShutdownController {
@@ -59,6 +59,9 @@ func NewShutdownController() *ShutdownController {
 
 func (c *ShutdownController) clearUpdateRestartLocked() {
 	c.updateRestart.Store(false)
+	if c.reason == "update" {
+		c.reason = ""
+	}
 	if c.clearUpdateRestart != nil {
 		c.clearUpdateRestart()
 		c.clearUpdateRestart = nil
@@ -73,6 +76,7 @@ func (c *ShutdownController) RequestDrain() {
 			c.updateCancel()
 		}
 		c.clearUpdateRestartLocked()
+		c.reason = "drain_complete"
 		c.shutdownRequested.Store(true)
 	}
 	c.request(ShutdownRequestDrain)
@@ -128,6 +132,7 @@ func (c *ShutdownController) RequestForce() {
 			c.updateCancel()
 		}
 		c.clearUpdateRestartLocked()
+		c.reason = "operator_stop"
 		c.shutdownRequested.Store(true)
 		c.forceRequested.Store(true)
 	}
@@ -146,7 +151,7 @@ func (c *ShutdownController) Active() bool {
 }
 
 func (c *ShutdownController) SignalNoticesSuppressed() bool {
-	return c != nil && c.signalNoticesSuppressed.Load()
+	return false
 }
 
 func (c *ShutdownController) ForceRequested() bool {
@@ -189,6 +194,7 @@ func (c *ShutdownController) RequestInterruptKind() (ShutdownRequest, bool) {
 	if c.updateCancel != nil {
 		c.updateCancel()
 	}
+	c.reason = "signal"
 	if c.shutdownRequested.CompareAndSwap(false, true) {
 		c.request(ShutdownRequestDrain)
 		return ShutdownRequestDrain, true
@@ -204,6 +210,7 @@ func (c *ShutdownController) activate() func() {
 	}
 	c.requestMu.Lock()
 	c.clearUpdateRestart = nil
+	c.reason = ""
 	c.shutdownRequested.Store(false)
 	c.forceRequested.Store(false)
 	c.updateRestart.Store(false)
@@ -212,6 +219,7 @@ func (c *ShutdownController) activate() func() {
 	c.requestMu.Unlock()
 	return func() {
 		c.requestMu.Lock()
+		c.reason = c.currentShutdownReasonLocked()
 		c.active.Store(false)
 		c.shutdownRequested.Store(false)
 		c.forceRequested.Store(false)
@@ -220,15 +228,28 @@ func (c *ShutdownController) activate() func() {
 	}
 }
 
-func (c *ShutdownController) suppressSignalNotices(suppress bool) func() {
+func (c *ShutdownController) currentShutdownReasonLocked() string {
+	switch {
+	case c.updateRestart.Load():
+		return "update"
+	case c.reason != "":
+		return c.reason
+	case c.forceRequested.Load():
+		return "operator_stop"
+	case c.shutdownRequested.Load():
+		return "drain_complete"
+	default:
+		return "signal"
+	}
+}
+
+func (c *ShutdownController) shutdownReason() string {
 	if c == nil {
-		return func() {}
+		return "signal"
 	}
-	previous := c.signalNoticesSuppressed.Load()
-	c.signalNoticesSuppressed.Store(suppress)
-	return func() {
-		c.signalNoticesSuppressed.Store(previous)
-	}
+	c.requestMu.Lock()
+	defer c.requestMu.Unlock()
+	return c.currentShutdownReasonLocked()
 }
 
 func (c *ShutdownController) request(request ShutdownRequest) {
@@ -250,7 +271,6 @@ type runningShutdownConfig struct {
 	SnapshotSeq        *atomic.Uint64
 	Output             io.Writer
 	Logger             *slog.Logger
-	TerminalDashboard  bool
 	DrainTimeout       time.Duration
 	DrainTimeoutSource func() time.Duration
 	ProgressInterval   time.Duration
@@ -259,6 +279,7 @@ type runningShutdownConfig struct {
 	ReapWorkerProcess  workerProcessReapFunc
 	WorkerReapGrace    time.Duration
 	Now                func() time.Time
+	OnDrain            func(context.Context)
 }
 
 func runWithShutdown(ctx context.Context, cfg runningShutdownConfig, serve shutdownServeFunc) error {
@@ -273,8 +294,6 @@ func runWithShutdown(ctx context.Context, cfg runningShutdownConfig, serve shutd
 	}
 	deactivate := cfg.Controller.activate()
 	defer deactivate()
-	restoreSignalNotices := cfg.Controller.suppressSignalNotices(cfg.TerminalDashboard)
-	defer restoreSignalNotices()
 
 	serveCtx, cancelServe := context.WithCancel(ctx)
 	defer cancelServe()
@@ -332,6 +351,9 @@ func runDrainShutdown(
 	updateRestart := cfg.Controller.updateRestart.Load()
 	if updateRestart {
 		drainTimeout = 0
+	}
+	if cfg.OnDrain != nil {
+		cfg.OnDrain(ctx)
 	}
 	if deadline, ok := ctx.Deadline(); ok {
 		remaining := time.Until(deadline)
@@ -1029,9 +1051,6 @@ func defaultShutdownString(value string, fallback string) string {
 }
 
 func shutdownOutput(cfg runningShutdownConfig) io.Writer {
-	if cfg.TerminalDashboard {
-		return io.Discard
-	}
 	if cfg.Output == nil {
 		return io.Discard
 	}

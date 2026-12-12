@@ -1,59 +1,24 @@
 package claimheld_test
 
 import (
-	"database/sql"
-	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/digitaldrywood/detent/internal/hubserver"
 	"github.com/digitaldrywood/detent/internal/hubserver/integration/hubfixture"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
-type cursorPosition struct {
-	lane, priority, aging   int64
-	created                 time.Time
-	state, label, unblocker int64
-	rank, item              string
-}
-
-func (a cursorPosition) after(b cursorPosition) bool {
-	for _, pair := range [][2]int64{{a.lane, b.lane}, {a.priority, b.priority}, {a.aging, b.aging}} {
-		if pair[0] != pair[1] {
-			return pair[0] > pair[1]
-		}
-	}
-	if !a.created.Equal(b.created) {
-		return a.created.After(b.created)
-	}
-	for _, pair := range [][2]int64{{a.state, b.state}, {a.label, b.label}, {a.unblocker, b.unblocker}} {
-		if pair[0] != pair[1] {
-			return pair[0] > pair[1]
-		}
-	}
-	if a.rank != b.rank {
-		return a.rank > b.rank
-	}
-	return a.item > b.item
-}
-
-func (f heldFixture) cursor(t *testing.T, r hubfixture.Runner) (cursorPosition, bool) {
+func (f heldFixture) cursorCount(t *testing.T, r hubfixture.Runner) int {
 	t.Helper()
-	var p cursorPosition
-	err := f.Hub.Admin.QueryRowContext(t.Context(), `SELECT lane_rank,priority,aging_boost,created_at,state_rank,label_rank,unblocker_rank,rank,work_item_id FROM runner_selection_cursors WHERE organization_id=$1 AND runner_id=$2 AND project_id=$3`, f.Organization(), r.Binding.RunnerID, f.Project.ID).
-		Scan(&p.lane, &p.priority, &p.aging, &p.created, &p.state, &p.label, &p.unblocker, &p.rank, &p.item)
-	if errors.Is(err, sql.ErrNoRows) {
-		return p, false
-	}
-	if err != nil {
+	var count int
+	if err := f.Hub.Admin.QueryRowContext(t.Context(), `SELECT count(*) FROM runner_selection_cursors WHERE organization_id=$1 AND runner_id=$2 AND project_id=$3`, f.Organization(), r.Binding.RunnerID, f.Project.ID).Scan(&count); err != nil {
 		t.Fatal(err)
 	}
-	return p, true
+	return count
 }
 
 func (f heldFixture) scanAs(t *testing.T, r hubfixture.Runner, session string) (tracker.NativeLease, *httptest.ResponseRecorder) {
@@ -96,7 +61,7 @@ func (f heldFixture) createNoDispatch(t *testing.T, title string) tracker.Native
 
 func TestScanCursorProgressesPastHydrationRefusals(t *testing.T) {
 	t.Parallel()
-	const refused = 230
+	const refused = 510
 	h := hubfixture.Open(t, hubfixture.Config{})
 	f := newHeldProject(t, h, "", hubserver.HostedProjectStates())
 	for index := range refused {
@@ -104,59 +69,34 @@ func TestScanCursorProgressesPastHydrationRefusals(t *testing.T) {
 	}
 	target := f.create(t, "Eligible after the landing prefix", 3)
 	other := f.enroll(t)
-	pages := (refused + 99) / 100
 
-	var previous cursorPosition
-	var claimed tracker.NativeLease
-	for attempt := 1; attempt <= pages+1; attempt++ {
-		if attempt == 2 {
-			reopened := h.Reopen(t)
-			f.Hub = reopened
-		}
-		lease, _ := f.scanAs(t, f.runner, fmt.Sprintf("progress-%d", attempt))
-		if lease.ID != "" {
-			claimed = lease
-			if attempt < pages {
-				t.Fatalf("claim %d reached the eligible item before scanning %d refused pages", attempt, pages-1)
-			}
-			break
-		}
-		position, found := f.cursor(t, f.runner)
-		if !found || attempt > 1 && !position.after(previous) {
-			t.Fatalf("claim %d cursor=%+v found=%v did not advance past %+v", attempt, position, found, previous)
-		}
-		previous = position
+	if lease, _ := f.scanAs(t, f.runner, "progress-1"); lease.ID != "" {
+		t.Fatalf("claim 1 reached the eligible item before exhausting the 5-page scan bound: %+v", lease)
 	}
+	if count := f.cursorCount(t, f.runner); count != 0 {
+		t.Fatalf("scan wrote %d hot-path cursor rows to runner_selection_cursors", count)
+	}
+	claimed, _ := f.scanAs(t, f.runner, "progress-2")
 	if claimed.WorkItemID != target.WorkItemID {
-		t.Fatalf("eligible item not reached within %d claims: %+v", pages+1, claimed)
-	}
-	if position, _ := f.cursor(t, f.runner); position.item == "" {
-		t.Fatal("successful claim lost the runner cursor")
+		t.Fatalf("eligible item not reached on continuation claim: %+v", claimed)
 	}
 
-	before, _ := f.cursor(t, f.runner)
 	if lease, _ := f.scanAs(t, other, "other-runner"); lease.ID != "" {
 		t.Fatalf("second runner skipped its own prefix: %+v", lease)
-	}
-	if after, _ := f.cursor(t, f.runner); after != before {
-		t.Fatalf("second runner moved the first runner's cursor: %+v -> %+v", before, after)
 	}
 	tenant := newHeldProject(t, h, hubfixture.Secondary, hubserver.HostedProjectStates())
 	for index := range 5 {
 		tenant.createNoDispatch(t, fmt.Sprintf("Tenant refused %d", index))
 	}
 	tenant.scanAs(t, tenant.runner, "tenant-runner")
-	if after, _ := f.cursor(t, f.runner); after != before {
-		t.Fatalf("another tenant moved the cursor: %+v -> %+v", before, after)
-	}
 
 	hubfixture.RequireStatus(t, f.Hub.Request(t, http.MethodPost, f.Base+"/leases/"+string(claimed.ID)+"/release", f.runner.Redemption.Credential, tracker.NativeLeaseMutation{FencingToken: claimed.FencingToken, Reason: "released"}), http.StatusNoContent)
 	var wrapped tracker.NativeLease
-	for attempt := 1; attempt <= pages+2 && wrapped.ID == ""; attempt++ {
+	for attempt := 1; attempt <= 3 && wrapped.ID == ""; attempt++ {
 		wrapped, _ = f.scanAs(t, f.runner, fmt.Sprintf("wrap-%d", attempt))
 	}
 	if wrapped.WorkItemID != target.WorkItemID || wrapped.ID == claimed.ID {
-		t.Fatalf("cursor did not wrap back to the eligible item: %+v", wrapped)
+		t.Fatalf("continuation did not wrap back to the eligible item: %+v", wrapped)
 	}
 	hubfixture.RequireStatus(t, f.Hub.Request(t, http.MethodPost, f.Base+"/leases/"+string(wrapped.ID)+"/release", f.runner.Redemption.Credential, tracker.NativeLeaseMutation{FencingToken: wrapped.FencingToken, Reason: "released"}), http.StatusNoContent)
 

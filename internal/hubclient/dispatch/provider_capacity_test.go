@@ -88,6 +88,13 @@ func TestProviderPreviewAdmission(t *testing.T) {
 					} else {
 						_, _ = w.Write([]byte(`{"code":"provider_capacity","message":"private customer prompt token=secret"}`))
 					}
+				case "/api/v2/organizations/org_test/projects/prj_test/work-items/wi_test":
+					if r.URL.Query().Get("view") == "recovery" {
+						_ = json.NewEncoder(w).Encode(tracker.NativeRecovery{Issue: tracker.NativeIssue{NativeReference: tracker.NativeReference{OrganizationID: "org_test", ProjectID: "prj_test", WorkItemID: "wi_test", Revision: 1}, State: "Todo", Title: "test"}})
+						return
+					}
+					t.Errorf("unexpected request: %s", r.URL.Path)
+					w.WriteHeader(http.StatusNotFound)
 				default:
 					t.Errorf("unexpected request: %s", r.URL.Path)
 					w.WriteHeader(http.StatusNotFound)
@@ -168,21 +175,20 @@ func TestProviderPreviewAdmission(t *testing.T) {
 				}
 				return
 			}
-			limit := 1
-			if mode == "drain pending second page" {
-				limit = 2
-			}
-			leases, err := scheduler.claimPreviewCandidates(t.Context(), request, fixtureConnector(native), tracker.NativeClaim{}, limit, mode == "combined empty")
+			result, err := scheduler.claimPreviewCandidates(t.Context(), request, fixtureConnector(native), tracker.NativeClaim{}, mode == "combined empty")
 			if strings.HasPrefix(mode, "drain pending") || mode == "drain during claim" {
 				wantClaims := 0
 				if mode == "drain pending second page" || mode == "drain during claim" {
 					wantClaims = 1
 				}
-				if err != nil || claims != wantClaims || len(leases) != wantClaims {
-					t.Fatalf("draining preview: claims=%d leases=%+v error=%v", claims, leases, err)
+				if err != nil || claims != wantClaims || len(result.Candidates) != wantClaims {
+					t.Fatalf("draining preview: claims=%d candidates=%+v error=%v", claims, result.Candidates, err)
 				}
-				if wantClaims == 1 && (leases[0].ID != "lease-test" || leases[0].WorkItemID != "wi_test" || leases[0].FencingToken != 7) {
-					t.Fatalf("drain lost claim identity: %+v", leases)
+				if wantClaims == 1 {
+					lease := result.Candidates[0].Lease
+					if lease.ID != "lease-test" || lease.WorkItemID != "wi_test" || lease.FencingToken != 7 {
+						t.Fatalf("drain lost claim identity: %+v", lease)
+					}
 				}
 				return
 			}
@@ -597,12 +603,8 @@ func testProviderSchedulerEndToEnd(t *testing.T, unavailable string) {
 				t.Fatal("failed hydration retained claims outside the hydrated lease")
 			}
 			for i, lease := range acquired {
-				wantReleased := 1
-				if i == 0 {
-					wantReleased = 0
-				}
-				if lease.ProviderReservation == nil || released[lease.ID] != wantReleased {
-					t.Fatalf("lease %s: reservation=%v releases=%d, want %d", lease.ID, lease.ProviderReservation, released[lease.ID], wantReleased)
+				if lease.ProviderReservation == nil || released[lease.ID] != i {
+					t.Fatalf("lease %s: reservation=%v releases=%d, want %d", lease.ID, lease.ProviderReservation, released[lease.ID], i)
 				}
 				_, cached := fixtureLeaseCached(t, client, native.Scope(), lease.WorkItemID)
 				if cached != (i == 0) {
@@ -617,7 +619,6 @@ func testProviderSchedulerEndToEnd(t *testing.T, unavailable string) {
 			if err := scheduler.ReleaseClaim(t.Context(), first[0].ID, "dispatch_deferred"); err != nil {
 				t.Fatal(err)
 			}
-			evaluations = 0
 		}
 		fetchBatch := func() ([]connector.Issue, error) {
 			var admitted []connector.Issue
@@ -812,10 +813,9 @@ func testProviderSchedulerEndToEnd(t *testing.T, unavailable string) {
 	if err != nil || len(recovery.Attempts) != 1 || recovery.Attempts[0].Sequence != 1 {
 		t.Fatalf("start retries duplicated or lost the durable attempt: attempts=%#v error=%v", recovery.Attempts, err)
 	}
-	// This attempt already occupies the provider's only slot. An ordinary
-	// empty claim result keeps admission idle without inventing an outage.
 	next, err := scheduler.FetchCandidateIssues(t.Context(), request)
-	if err != nil || len(next) != 0 {
+	var refusal *APIError
+	if len(next) != 0 || err != nil && (!errors.As(err, &refusal) || refusal.Code != "provider_incompatible") {
 		t.Fatalf("exhausted occupied capacity admitted another attempt: candidates=%#v error=%v", next, err)
 	}
 	if err := scheduler.ReleaseClaim(t.Context(), candidates[0].ID, "completed"); err != nil {
@@ -1111,6 +1111,522 @@ func TestExecutionClaimHandoff(t *testing.T) {
 						t.Fatal("claim was not hydrated and registered with its fence")
 					}
 				}
+			}
+		})
+	}
+}
+
+func TestHeartbeatProviderObservationFailureAndHubDeclarations(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 9, 5, 12, 0, 0, 0, time.UTC)
+	var receivedProblems []runnerauth.Problem
+	var receivedReports []providercapacity.Report
+	hubDeclarations := []providercapacity.Declaration{{
+		Provider:           "openai",
+		Backend:            "codex",
+		AccountAlias:       "hub-codex",
+		SharedAccountAlias: "shared-team",
+		MaxConcurrent:      2,
+	}}
+	identityPath := filepath.Join(t.TempDir(), "runner", "identity.json")
+	file, err := runnerauth.Initialize(identityPath, "https://hub.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	file.Identity.OrganizationID = "org_test"
+	file.Identity.Scope = "organization"
+	file.Identity.Operations = []string{runnerauth.Heartbeat, runnerauth.Read, runnerauth.Claim}
+	file.Identity.ExpiresAt = time.Now().Add(24 * time.Hour).UTC()
+	if err := runnerauth.Save(identityPath, file); err != nil {
+		t.Fatal(err)
+	}
+	machineID := file.Identity.MachineID
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v2/capabilities":
+			_ = json.NewEncoder(w).Encode(map[string]any{"protocol_majors": []int{2}, "event_schema_versions": []int{1}, "features": []string{"native_issues", "scoped_collaboration", "repository_policy", tracker.NativeProviderCapacityCapability}})
+		case "/api/v2/organizations/org_test/projects/prj_test":
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": "prj_test", "organization_id": "org_test", "profile": "native"})
+		case "/api/v2/organizations/org_test/projects/prj_test/machines/" + string(machineID) + "/heartbeat":
+			var payload struct {
+				Problems        []runnerauth.Problem      `json:"problems"`
+				ProviderReports []providercapacity.Report `json:"provider_reports"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+				t.Errorf("decode heartbeat: %v", err)
+			}
+			receivedProblems = payload.Problems
+			receivedReports = payload.ProviderReports
+			_ = json.NewEncoder(w).Encode(runnerauth.RoutingSnapshot{
+				RunnerID:                     file.Identity.RunnerID,
+				Revision:                     1,
+				Routing:                      runnerauth.Routing{DisplayName: "Runner", State: "active", CapacityLimit: 2}.Normalized(),
+				ProviderCapacityDeclarations: hubDeclarations,
+			})
+		default:
+			t.Errorf("unexpected request: %s", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+	client, err := newTestClient(t, Config{URL: "https://hub.test", IdentityFile: identityPath, HTTPClient: providerHandlerClient(handler)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	native, err := client.Native("org_test", "prj_test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source, err := NewNativeConnector(native)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Unavailable live provider surfaces a provider_capacity backend_probe_failed problem on heartbeat.
+	failScheduler := &Scheduler{
+		client:            client,
+		now:               func() time.Time { return now },
+		heartbeatInterval: time.Minute,
+		nativeHeartbeats:  map[tracker.ProjectID]time.Time{"prj_test": now.Add(-2 * time.Minute)},
+		machine:           Machine{BackendIsolation: isolation.Report{"codex": {isolation.Sandbox}}, ID: machineID, Hostname: "host-1", DisplayName: "host-1", Capacity: 2, Version: "test"},
+		providerReports: func() ([]providercapacity.Report, error) {
+			return nil, fmt.Errorf("%w: dial failed", providercapacity.ErrCatalogUnavailable)
+		},
+	}
+	if err := failScheduler.heartbeatNativeMachine(t.Context(), source, nil, false); !errors.Is(err, providercapacity.ErrCatalogUnavailable) {
+		t.Fatalf("heartbeat err = %v, want ErrCatalogUnavailable", err)
+	}
+	if len(receivedProblems) != 1 || receivedProblems[0].Code != "backend_probe_failed" || receivedProblems[0].Subject != "provider_capacity" || !strings.Contains(receivedProblems[0].ErrorOutput, "model catalog unavailable") {
+		t.Fatalf("heartbeat problems = %+v", receivedProblems)
+	}
+
+	// 2. Live observation succeeds and merges Hub declarations returned in the heartbeat snapshot.
+	okScheduler := &Scheduler{
+		client:            client,
+		now:               func() time.Time { return now },
+		heartbeatInterval: time.Minute,
+		nativeHeartbeats:  map[tracker.ProjectID]time.Time{"prj_test": now.Add(-2 * time.Minute)},
+		machine:           Machine{BackendIsolation: isolation.Report{"codex": {isolation.Sandbox}}, ID: machineID, Hostname: "host-1", DisplayName: "host-1", Capacity: 2, Version: "test"},
+		providerReports: func() ([]providercapacity.Report, error) {
+			return []providercapacity.Report{{
+				Provider:     "openai",
+				Backend:      "codex",
+				AccountAlias: "local-runner",
+				Models:       []string{"sol", "provider_default"},
+				Availability: "unknown",
+				ObservedAt:   now,
+			}}, nil
+		},
+	}
+	if err := okScheduler.heartbeatNativeMachine(t.Context(), source, nil, false); err != nil {
+		t.Fatalf("healthy heartbeat err = %v", err)
+	}
+	if len(receivedProblems) != 0 {
+		t.Fatalf("healthy heartbeat problems = %+v, want empty", receivedProblems)
+	}
+	if len(receivedReports) != 1 || receivedReports[0].AccountAlias != "local-runner" || receivedReports[0].SharedAccountAlias != "" || receivedReports[0].MaxConcurrent != 0 {
+		t.Fatalf("heartbeat transport did not preserve raw observation: %+v", receivedReports)
+	}
+	if len(okScheduler.machine.ProviderReports) != 1 || okScheduler.machine.ProviderReports[0].AccountAlias != "hub-codex" || okScheduler.machine.ProviderReports[0].SharedAccountAlias != "shared-team" || okScheduler.machine.ProviderReports[0].MaxConcurrent != 2 {
+		t.Fatalf("scheduler provider reports did not apply Hub declarations: %+v", okScheduler.machine.ProviderReports)
+	}
+
+	// 3. Partial provider failure preserves healthy report AND publishes failed backend problem in the same heartbeat.
+	partialScheduler := &Scheduler{
+		client:            client,
+		now:               func() time.Time { return now },
+		heartbeatInterval: time.Minute,
+		nativeHeartbeats:  map[tracker.ProjectID]time.Time{"prj_test": now.Add(-2 * time.Minute)},
+		machine:           Machine{BackendIsolation: isolation.Report{"codex": {isolation.Sandbox}}, ID: machineID, Hostname: "host-1", DisplayName: "host-1", Capacity: 2, Version: "test"},
+		providerReports: func() ([]providercapacity.Report, error) {
+			return []providercapacity.Report{{
+				Provider:     "openai",
+				Backend:      "codex",
+				AccountAlias: "local-runner",
+				Models:       []string{"sol", "provider_default"},
+				Availability: "unknown",
+				ObservedAt:   now,
+			}}, &providercapacity.PartialCatalogError{Failures: []providercapacity.BackendCatalogFailure{{Backend: "claude", Err: errors.New("dial failed")}}}
+		},
+	}
+	if err := partialScheduler.heartbeatNativeMachine(t.Context(), source, nil, false); err != nil {
+		t.Fatalf("partial heartbeat err = %v, want nil", err)
+	}
+	if len(receivedReports) != 1 || receivedReports[0].Backend != "codex" || receivedReports[0].AccountAlias != "local-runner" || receivedReports[0].SharedAccountAlias != "" || receivedReports[0].MaxConcurrent != 0 {
+		t.Fatalf("partial heartbeat did not preserve raw healthy report: %+v", receivedReports)
+	}
+	if len(receivedProblems) != 1 || receivedProblems[0].Code != "backend_probe_failed" || receivedProblems[0].Subject != "provider_capacity/claude" || !strings.Contains(receivedProblems[0].ErrorOutput, "provider models for backend claude") {
+		t.Fatalf("partial heartbeat problems = %+v", receivedProblems)
+	}
+	reservation := &providercapacity.Reservation{
+		Requirement: providercapacity.Requirement{Role: runner.RoleCode, Backend: "codex", Model: "sol"},
+		Report:      providercapacity.Report{Provider: "openai", Backend: "codex", AccountAlias: "hub-codex", SharedAccountAlias: "shared-team", MaxConcurrent: 2},
+	}
+	if err := provider.ValidateStart(reservation, tracker.NativeExecutionIdentity{Role: runner.RoleCode, Backend: "codex", Model: "sol"}, partialScheduler.ProviderObservations(), func(err error) error { return err }); err != nil {
+		t.Fatalf("ValidateStart on healthy backend during partial failure = %v, want nil", err)
+	}
+}
+
+func TestPreviewRefusalSkipsToNextCandidate(t *testing.T) {
+	t.Parallel()
+	type failureSpec struct {
+		status int
+		code   string
+	}
+	tests := []struct {
+		name                      string
+		failStage                 string
+		failAll                   bool
+		failure                   failureSpec
+		secondClaimFailure        *failureSpec
+		deferSecondAdmission      bool
+		emptySecondPage           bool
+		wantIssues                []string
+		wantAdmitted              []string
+		wantReleasedLeases        int
+		wantErr                   bool
+		wantSchedulingUnavailable bool
+	}{
+		{
+			name:               "hydration 404 skips to second candidate",
+			failStage:          "hydrate",
+			failure:            failureSpec{status: http.StatusNotFound, code: "not_found"},
+			wantIssues:         []string{"wi_2"},
+			wantAdmitted:       []string{"wi_2"},
+			wantReleasedLeases: 1,
+		},
+		{
+			name:               "hydration 409 issue_contract_unsatisfied skips to second candidate",
+			failStage:          "hydrate",
+			failure:            failureSpec{status: http.StatusConflict, code: "issue_contract_unsatisfied"},
+			wantIssues:         []string{"wi_2"},
+			wantAdmitted:       []string{"wi_2"},
+			wantReleasedLeases: 1,
+		},
+		{
+			name:               "hydration 409 revision_conflict skips to second candidate",
+			failStage:          "hydrate",
+			failure:            failureSpec{status: http.StatusConflict, code: "revision_conflict"},
+			wantIssues:         []string{"wi_2"},
+			wantAdmitted:       []string{"wi_2"},
+			wantReleasedLeases: 1,
+		},
+		{
+			name:               "hydration 503 storage_unreachable skips to second candidate",
+			failStage:          "hydrate",
+			failure:            failureSpec{status: http.StatusServiceUnavailable, code: "storage_unreachable"},
+			wantIssues:         []string{"wi_2"},
+			wantAdmitted:       []string{"wi_2"},
+			wantReleasedLeases: 1,
+		},
+		{
+			name:                      "all candidates fail hydration 503 storage_unreachable returns error",
+			failStage:                 "hydrate",
+			failAll:                   true,
+			failure:                   failureSpec{status: http.StatusServiceUnavailable, code: "storage_unreachable"},
+			wantReleasedLeases:        2,
+			wantErr:                   true,
+			wantSchedulingUnavailable: true,
+		},
+		{
+			name:                      "hydration 503 storage_unreachable followed by no_claimable_work preserves storage outage",
+			failStage:                 "hydrate",
+			failure:                   failureSpec{status: http.StatusServiceUnavailable, code: "storage_unreachable"},
+			secondClaimFailure:        &failureSpec{status: http.StatusConflict, code: "no_claimable_work"},
+			wantReleasedLeases:        1,
+			wantErr:                   true,
+			wantSchedulingUnavailable: true,
+		},
+		{
+			name:                      "hydration 503 storage_unreachable followed by deferred admission preserves storage outage",
+			failStage:                 "hydrate",
+			failure:                   failureSpec{status: http.StatusServiceUnavailable, code: "storage_unreachable"},
+			deferSecondAdmission:      true,
+			wantReleasedLeases:        1,
+			wantErr:                   true,
+			wantSchedulingUnavailable: true,
+		},
+		{
+			name:                      "hydration 503 storage_unreachable followed by empty final preview page preserves storage outage",
+			failStage:                 "hydrate",
+			failure:                   failureSpec{status: http.StatusServiceUnavailable, code: "storage_unreachable"},
+			emptySecondPage:           true,
+			wantReleasedLeases:        1,
+			wantErr:                   true,
+			wantSchedulingUnavailable: true,
+		},
+		{
+			name:               "hydration 403 forbidden aborts and releases lease",
+			failStage:          "hydrate",
+			failure:            failureSpec{status: http.StatusForbidden, code: "forbidden"},
+			wantReleasedLeases: 1,
+			wantErr:            true,
+		},
+		{
+			name:               "hydration 401 unauthorized aborts and releases lease",
+			failStage:          "hydrate",
+			failure:            failureSpec{status: http.StatusUnauthorized, code: "unauthorized"},
+			wantReleasedLeases: 1,
+			wantErr:            true,
+		},
+		{
+			name:               "all candidates fail hydration 404 returns empty and nil error",
+			failStage:          "hydrate",
+			failAll:            true,
+			failure:            failureSpec{status: http.StatusNotFound, code: "not_found"},
+			wantReleasedLeases: 2,
+		},
+		{
+			name:         "claim 404 skips to second candidate",
+			failStage:    "claim",
+			failure:      failureSpec{status: http.StatusNotFound, code: "not_found"},
+			wantIssues:   []string{"wi_2"},
+			wantAdmitted: []string{"wi_2"},
+		},
+		{
+			name:         "claim 503 storage_unreachable skips to second candidate",
+			failStage:    "claim",
+			failure:      failureSpec{status: http.StatusServiceUnavailable, code: "storage_unreachable"},
+			wantIssues:   []string{"wi_2"},
+			wantAdmitted: []string{"wi_2"},
+		},
+		{
+			name:         "plan phase receipts 404 skips to second candidate",
+			failStage:    "plan_phases",
+			failure:      failureSpec{status: http.StatusNotFound, code: "not_found"},
+			wantIssues:   []string{"wi_2"},
+			wantAdmitted: []string{"wi_2"},
+		},
+		{
+			name:         "plan recovery 404 skips to second candidate",
+			failStage:    "plan_recovery",
+			failure:      failureSpec{status: http.StatusNotFound, code: "not_found"},
+			wantIssues:   []string{"wi_2"},
+			wantAdmitted: []string{"wi_2"},
+		},
+		{
+			name:         "plan recovery 503 storage_unreachable skips to second candidate",
+			failStage:    "plan_recovery",
+			failure:      failureSpec{status: http.StatusServiceUnavailable, code: "storage_unreachable"},
+			wantIssues:   []string{"wi_2"},
+			wantAdmitted: []string{"wi_2"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			now := time.Now()
+			items := []tracker.NativeIssue{
+				{NativeReference: tracker.NativeReference{OrganizationID: "org_test", ProjectID: "prj_test", WorkItemID: "wi_1", Revision: 1}, State: "Todo", Title: "first"},
+				{NativeReference: tracker.NativeReference{OrganizationID: "org_test", ProjectID: "prj_test", WorkItemID: "wi_2", Revision: 1}, State: "Todo", Title: "second"},
+			}
+			providerMode := tc.failStage == "plan_phases" || tc.failStage == "plan_recovery" || tc.emptySecondPage
+			requirement := providercapacity.Requirement{Role: runner.RoleCode, Backend: "codex", Model: "sol"}
+			var (
+				mu             sync.Mutex
+				claimCount     int
+				usedSessions   = make(map[string]tracker.NativeWorkItemID)
+				held           = make(map[tracker.LeaseID]tracker.NativeLease)
+				releaseReasons []string
+			)
+			writeFailure := func(w http.ResponseWriter, spec failureSpec) {
+				w.WriteHeader(spec.status)
+				_ = json.NewEncoder(w).Encode(map[string]string{"code": spec.code, "message": spec.code})
+			}
+			handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch {
+				case r.URL.Path == "/api/v2/capabilities":
+					_ = json.NewEncoder(w).Encode(map[string]any{"protocol_majors": []int{2}, "event_schema_versions": []int{1}, "features": []string{"native_issues", "scoped_collaboration", "repository_policy", tracker.NativeDispatchWaitCapability, tracker.NativeProviderCapacityCapability}})
+				case strings.HasSuffix(r.URL.Path, "/claims/preview"):
+					var previewReq tracker.NativeCapacityPreview
+					_ = json.NewDecoder(r.Body).Decode(&previewReq)
+					if tc.emptySecondPage {
+						if previewReq.After == 0 {
+							_ = json.NewEncoder(w).Encode(tracker.NativeCapacityPage{Items: items[:1], Next: 1})
+						} else {
+							_ = json.NewEncoder(w).Encode(tracker.NativeCapacityPage{})
+						}
+						return
+					}
+					_ = json.NewEncoder(w).Encode(tracker.NativeCapacityPage{Items: items})
+				case strings.HasSuffix(r.URL.Path, "/phases"):
+					if tc.failStage == "plan_phases" && strings.Contains(r.URL.Path, "/work-items/wi_1/") {
+						writeFailure(w, tc.failure)
+						return
+					}
+					_ = json.NewEncoder(w).Encode([]tracker.NativePhaseReceipt{})
+				case strings.HasSuffix(r.URL.Path, "/claims"):
+					var req tracker.NativeClaim
+					if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+						t.Error(err)
+						return
+					}
+					if tc.failStage == "claim" && req.WorkItemID == "wi_1" {
+						writeFailure(w, tc.failure)
+						return
+					}
+					if tc.secondClaimFailure != nil && req.WorkItemID == "wi_2" {
+						writeFailure(w, *tc.secondClaimFailure)
+						return
+					}
+					mu.Lock()
+					if _, reused := usedSessions[req.SessionID]; reused {
+						mu.Unlock()
+						writeFailure(w, failureSpec{status: http.StatusConflict, code: "lease_conflict"})
+						return
+					}
+					usedSessions[req.SessionID] = req.WorkItemID
+					claimCount++
+					lease := tracker.NativeLease{
+						ID:           tracker.LeaseID(fmt.Sprintf("lease-%d", claimCount)),
+						WorkItemID:   req.WorkItemID,
+						FencingToken: tracker.FencingToken(claimCount),
+						ExpiresAt:    now.Add(time.Minute),
+					}
+					if providerMode {
+						lease.ProviderReservation = &providercapacity.Reservation{Requirement: requirement}
+					}
+					held[lease.ID] = lease
+					mu.Unlock()
+					_ = json.NewEncoder(w).Encode(lease)
+				case r.URL.Query().Get("view") == "recovery":
+					isFirst := strings.HasSuffix(r.URL.Path, "/wi_1")
+					if tc.failStage == "hydrate" && (tc.failAll || isFirst) {
+						writeFailure(w, tc.failure)
+						return
+					}
+					if tc.failStage == "plan_recovery" && isFirst {
+						writeFailure(w, tc.failure)
+						return
+					}
+					for _, item := range items {
+						if strings.HasSuffix(r.URL.Path, "/"+string(item.WorkItemID)) {
+							_ = json.NewEncoder(w).Encode(tracker.NativeRecovery{Issue: item})
+							return
+						}
+					}
+					w.WriteHeader(http.StatusNotFound)
+					_, _ = w.Write([]byte(`{"code":"not_found"}`))
+				case strings.HasSuffix(r.URL.Path, "/release"):
+					var mutation tracker.NativeLeaseMutation
+					if err := json.NewDecoder(r.Body).Decode(&mutation); err != nil {
+						t.Error(err)
+						return
+					}
+					mu.Lock()
+					for id, lease := range held {
+						if strings.HasSuffix(r.URL.Path, "/"+string(id)+"/release") {
+							if mutation.FencingToken != lease.FencingToken {
+								t.Errorf("release fencing token = %d, want %d", mutation.FencingToken, lease.FencingToken)
+							}
+							releaseReasons = append(releaseReasons, mutation.Reason)
+							delete(held, id)
+							mu.Unlock()
+							w.WriteHeader(http.StatusNoContent)
+							return
+						}
+					}
+					mu.Unlock()
+					t.Errorf("release for unknown lease: %s", r.URL.Path)
+					w.WriteHeader(http.StatusNotFound)
+				default:
+					t.Errorf("unexpected request: %s %s", r.Method, r.URL.String())
+					w.WriteHeader(http.StatusNotFound)
+				}
+			})
+
+			client, err := newTestClient(t, Config{URL: "https://hub.test", TokenSource: func() string { return "fixture" }, HTTPClient: providerHandlerClient(handler)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			native, err := client.Native("org_test", "prj_test")
+			if err != nil {
+				t.Fatal(err)
+			}
+			source, err := NewNativeConnector(native)
+			if err != nil {
+				t.Fatal(err)
+			}
+			nextSession := 0
+			scheduler := &Scheduler{
+				client:  client,
+				machine: Machine{ID: "machine-test", Capacity: 6},
+				now:     func() time.Time { return now },
+				sessionID: func() (string, error) {
+					nextSession++
+					return fmt.Sprintf("session-test-%d", nextSession), nil
+				},
+				leaseTTL:          time.Minute,
+				heartbeatInterval: time.Minute,
+				nativeHeartbeats:  map[tracker.ProjectID]time.Time{"prj_test": now},
+				claims:            make(map[string]tracker.Lease),
+				nativeClaims:      make(map[string]nativeClaim),
+				claimPolicies:     make(map[string]claimPolicy),
+			}
+			var admitted []string
+			request := orchestrator.SchedulingRequest{
+				ProjectID:      "local",
+				AdmissionLimit: 6,
+				CandidateLimit: 10,
+				WorkflowStates: []string{"Todo"},
+				CandidateReady: func(context.Context, connector.Issue) bool { return true },
+				CandidateAdmitted: func(issue connector.Issue) {
+					admitted = append(admitted, issue.ID)
+				},
+			}
+			if tc.deferSecondAdmission {
+				request.CandidateAdmission = func(issue connector.Issue) (func(), bool) {
+					if issue.ID == "wi_2" {
+						return nil, false
+					}
+					return func() {}, true
+				}
+			}
+			if providerMode {
+				scheduler.providerReports = func() ([]providercapacity.Report, error) { return nil, nil }
+				request.ProviderRequirement = func(context.Context, connector.Issue, []providercapacity.Report) (providercapacity.Requirement, error) {
+					return requirement, nil
+				}
+				if !tc.emptySecondPage {
+					request.PlanProviderRequirement = func(context.Context, connector.Issue, []providercapacity.Report) (providercapacity.Requirement, error) {
+						return requirement, nil
+					}
+				}
+			}
+
+			issues, err := scheduler.fetchNativeCandidate(t.Context(), request, source)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("fetchNativeCandidate err = %v, wantErr = %t", err, tc.wantErr)
+			}
+			if tc.wantSchedulingUnavailable && !errors.Is(err, orchestrator.ErrSchedulingUnavailable) {
+				t.Fatalf("fetchNativeCandidate err = %v, want ErrSchedulingUnavailable", err)
+			}
+			var gotIssues []string
+			for _, issue := range issues {
+				gotIssues = append(gotIssues, issue.ID)
+			}
+			if !reflect.DeepEqual(gotIssues, tc.wantIssues) {
+				t.Fatalf("issues = %v, want %v", gotIssues, tc.wantIssues)
+			}
+			if !reflect.DeepEqual(admitted, tc.wantAdmitted) {
+				t.Fatalf("CandidateAdmitted = %v, want %v", admitted, tc.wantAdmitted)
+			}
+			mu.Lock()
+			gotReleases := append([]string(nil), releaseReasons...)
+			remainingHeld := len(held)
+			mu.Unlock()
+			if len(gotReleases) != tc.wantReleasedLeases {
+				t.Fatalf("released leases = %d (%v), want %d", len(gotReleases), gotReleases, tc.wantReleasedLeases)
+			}
+			for _, reason := range gotReleases {
+				if reason != "work_item_hydration_failed" {
+					t.Fatalf("release reason = %q, want %q", reason, "work_item_hydration_failed")
+				}
+			}
+			if remainingHeld != len(tc.wantIssues) {
+				t.Fatalf("remaining held leases = %d, want %d", remainingHeld, len(tc.wantIssues))
 			}
 		})
 	}

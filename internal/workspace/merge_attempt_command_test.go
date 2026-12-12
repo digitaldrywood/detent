@@ -3,9 +3,13 @@ package workspace
 import (
 	"context"
 	"errors"
+	"os"
 	"os/exec"
+	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/procgroup"
@@ -132,6 +136,76 @@ func TestStartAttemptCommandLocalGitWriteBudget(t *testing.T) {
 		}
 		if got := counter.finished.Load(); got != 0 {
 			t.Fatalf("local read-only inspections recorded %d fenced finishes, want 0", got)
+		}
+	})
+
+	t.Run("isolated workspace inspections make zero fenced session writes", func(t *testing.T) {
+		base := strings.TrimSpace(gitfixture.Git(t, repo, "rev-parse", "HEAD"))
+		if err := os.WriteFile(filepath.Join(repo, "committed.txt"), []byte("committed\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		gitfixture.Git(t, repo, "add", "committed.txt")
+		gitfixture.Git(t, repo, "commit", "-m", "add committed file")
+		head := strings.TrimSpace(gitfixture.Git(t, repo, "rev-parse", "HEAD"))
+		if err := os.WriteFile(filepath.Join(repo, "untracked.txt"), []byte("untracked\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		counter := &countingFencedOwner{}
+		ctx := WithValidationProcessOwner(t.Context(), counter.owner)
+		ctx = WithAttemptWorkspace(ctx, attempt)
+
+		backend, err := NewLocalGit(LocalGitOptions{Root: filepath.Dir(repo), SourceRoot: repo})
+		if err != nil {
+			t.Fatal(err)
+		}
+		info := Info{Path: repo}
+		issue := Issue{ID: "wi_example", Identifier: "EXAMPLE-1", BaseRef: base, PullRequestHeadSHA: head}
+
+		if stat, err := backend.LiveDiffStat(ctx, info, issue); err != nil || stat.Files != 1 {
+			t.Fatalf("LiveDiffStat() = %+v, %v; want 1 changed file", stat, err)
+		}
+		if rec, err := backend.RecoveryState(ctx, info, issue); err != nil || rec.HeadSHA != head {
+			t.Fatalf("RecoveryState() = %+v, %v; want head %s", rec, err, head)
+		}
+		if prog, err := backend.LocalProgress(ctx, info, issue); err != nil || prog.HeadSHA != head {
+			t.Fatalf("LocalProgress() = %+v, %v; want head %s", prog, err, head)
+		}
+		if diffs, err := GitFileDiffs(ctx, repo, base, 1<<20); err != nil || diffs.HeadSHA != head || len(diffs.Files) == 0 {
+			t.Fatalf("GitFileDiffs() = %+v, %v; want non-empty diffs", diffs, err)
+		}
+		if diffs, err := GitCommitFileDiffs(ctx, repo, base, head, 1<<20); err != nil || diffs.HeadSHA != head || len(diffs.Files) != 1 {
+			t.Fatalf("GitCommitFileDiffs() = %+v, %v; want 1 committed file", diffs, err)
+		}
+		if capture, err := CaptureChangeSource(ctx, repo, base, head); err != nil || capture.Source.HeadSHA != head {
+			t.Fatalf("CaptureChangeSource() = %+v, %v; want head %s", capture.Source, err, head)
+		}
+		if err := os.Remove(filepath.Join(repo, "untracked.txt")); err != nil {
+			t.Fatal(err)
+		}
+		readArgs := []string{"--no-pager", "--literal-pathspecs", "show", "--no-ext-diff", "--no-textconv", head + ":committed.txt"}
+		if receipt, err := backend.ReadReviewSource(ctx, info, issue, "git show", readArgs, ReviewOutputRange{Length: ReviewSourcePageBytes}); err != nil || receipt.ExitCode != 0 || !strings.Contains(receipt.Output, "committed\n") {
+			t.Fatalf("ReadReviewSource(show) = %+v, %v", receipt, err)
+		}
+		listArgs := []string{"--no-pager", "--literal-pathspecs", "ls-tree", "-r", "--name-only", head, "--", "."}
+		if receipt, err := backend.ReadReviewSource(ctx, info, issue, "git ls-tree", listArgs, ReviewOutputRange{Length: ReviewSourcePageBytes}); err != nil || receipt.ExitCode != 0 || !strings.Contains(receipt.Output, "committed.txt") {
+			t.Fatalf("ReadReviewSource(ls-tree) = %+v, %v", receipt, err)
+		}
+		if _, err := backend.ReadReviewSource(ctx, info, issue, "git checkout", []string{"--no-pager", "--literal-pathspecs", "checkout", "HEAD"}, ReviewOutputRange{Length: ReviewSourcePageBytes}); err == nil {
+			t.Fatal("ReadReviewSource() accepted disallowed git subcommand")
+		}
+		if _, err := ReapProcesses(ctx, repo, 50*time.Millisecond); err != nil {
+			t.Fatalf("ReapProcesses() = %v", err)
+		}
+
+		if got := counter.reserved.Load(); got != 0 {
+			t.Fatalf("isolated workspace inspections reserved %d fenced sessions, want 0", got)
+		}
+		if got := counter.started.Load(); got != 0 {
+			t.Fatalf("isolated workspace inspections recorded %d fenced starts, want 0", got)
+		}
+		if got := counter.finished.Load(); got != 0 {
+			t.Fatalf("isolated workspace inspections recorded %d fenced finishes, want 0", got)
 		}
 	})
 

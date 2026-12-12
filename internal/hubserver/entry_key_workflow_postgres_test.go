@@ -189,10 +189,12 @@ func TestPostgresEntryKeyMoveItem(t *testing.T) {
 	create := func(user, id, state string) tracker.NativeIssue {
 		t.Helper()
 		body := workItemRecordBody
+		assignees := []string{"example-user"}
 		if user == "reporter" {
 			body = reporterBugSections
+			assignees = nil
 		}
-		response := request(user, base, tracker.CreateIssue{Mutation: tracker.Mutation{IdempotencyKey: id}, Title: "Example " + id, Body: body, State: state, Type: "bug", Labels: []string{"example-label"}, Assignees: []string{"example-user"}, Priority: new(2)})
+		response := request(user, base, tracker.CreateIssue{Mutation: tracker.Mutation{IdempotencyKey: id}, Title: "Example " + id, Body: body, State: state, Type: "bug", Labels: []string{"example-label"}, Assignees: assignees, Priority: new(2)})
 		requireNativeStatus(t, response, http.StatusOK)
 		var issue tracker.NativeIssue
 		decodeHubResponse(t, response, &issue)

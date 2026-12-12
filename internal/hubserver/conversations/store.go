@@ -11,6 +11,7 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/attachment"
 	"github.com/digitaldrywood/detent/internal/conversation"
+	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
@@ -20,6 +21,7 @@ import (
 // and the events describing it commit together.
 type ConversationStore struct {
 	Contents         attachment.ArchiveContentStore
+	Register         func(context.Context, string, attachment.ArchiveReference, corestore.Workload) error
 	ResolveWorkItems func(context.Context, Queryer, []*ConversationRecord) error
 }
 

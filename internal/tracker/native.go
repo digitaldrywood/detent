@@ -114,40 +114,41 @@ type NativeIssue struct {
 	LinkedSource           *LinkedIssueSource   `json:"linked_source,omitempty"`
 	IgnoreDependencies     bool                 `json:"ignore_dependencies,omitempty"`
 	NativeReference
-	WebURL             string              `json:"web_url"`
-	PublicationReused  bool                `json:"publication_reused,omitempty"`
-	Type               string              `json:"type,omitempty"`
-	ReportContext      *ReportContext      `json:"report_context,omitempty"`
-	Verification       *NativeVerification `json:"verification,omitempty"`
-	Title              string              `json:"title"`
-	Body               string              `json:"body"`
-	Snippet            string              `json:"snippet,omitempty"`
-	SearchScore        float64             `json:"search_score,omitempty"`
-	State              string              `json:"state"`
-	ReporterStatus     string              `json:"reporter_status,omitempty"`
-	Archived           bool                `json:"archived"`
-	Terminal           bool                `json:"terminal"`
-	SchedulingEligible *bool               `json:"scheduling_eligible,omitempty"`
-	Priority           *int                `json:"priority,omitempty"`
-	Labels             []string            `json:"labels"`
-	Assignees          []string            `json:"assignees"`
-	Actor              Actor               `json:"actor"`
-	Provenance         *Provenance         `json:"provenance,omitempty"`
-	CreatedAt          time.Time           `json:"created_at"`
-	UpdatedAt          time.Time           `json:"updated_at"`
-	ClosedAt           *time.Time          `json:"closed_at,omitempty"`
-	ListChange         *NativeListChange   `json:"list_change,omitempty"`
-	PullRequest        *NativePullRequest  `json:"pull_request,omitempty"`
-	LastActivityAt     time.Time           `json:"last_activity_at"`
-	Dependencies       []NativeWorkItemID  `json:"dependencies"`
-	Blockers           []NativeDependency  `json:"blockers"`
-	BlockersTruncated  bool                `json:"blockers_truncated,omitempty"`
-	Dependents         []NativeDependency  `json:"dependents"`
-	Related            []NativeDependency  `json:"related,omitzero"`
-	DependencyReady    bool                `json:"dependency_ready"`
-	BlockedReason      DependencyReason    `json:"blocked_reason"`
-	UnblocksReason     DependencyReason    `json:"unblocks_reason"`
-	ExternalReferences []ExternalReference `json:"external_references"`
+	WebURL             string                  `json:"web_url"`
+	PublicationReused  bool                    `json:"publication_reused,omitempty"`
+	Type               string                  `json:"type,omitempty"`
+	ReportContext      *ReportContext          `json:"report_context,omitempty"`
+	Verification       *NativeVerification     `json:"verification,omitempty"`
+	Title              string                  `json:"title"`
+	Body               string                  `json:"body"`
+	BodyRead           *NativeRecoveryBodyRead `json:"body_read,omitempty"`
+	Snippet            string                  `json:"snippet,omitempty"`
+	SearchScore        float64                 `json:"search_score,omitempty"`
+	State              string                  `json:"state"`
+	ReporterStatus     string                  `json:"reporter_status,omitempty"`
+	Archived           bool                    `json:"archived"`
+	Terminal           bool                    `json:"terminal"`
+	SchedulingEligible *bool                   `json:"scheduling_eligible,omitempty"`
+	Priority           *int                    `json:"priority,omitempty"`
+	Labels             []string                `json:"labels"`
+	Assignees          []string                `json:"assignees"`
+	Actor              Actor                   `json:"actor"`
+	Provenance         *Provenance             `json:"provenance,omitempty"`
+	CreatedAt          time.Time               `json:"created_at"`
+	UpdatedAt          time.Time               `json:"updated_at"`
+	ClosedAt           *time.Time              `json:"closed_at,omitempty"`
+	ListChange         *NativeListChange       `json:"list_change,omitempty"`
+	PullRequest        *NativePullRequest      `json:"pull_request,omitempty"`
+	LastActivityAt     time.Time               `json:"last_activity_at"`
+	Dependencies       []NativeWorkItemID      `json:"dependencies"`
+	Blockers           []NativeDependency      `json:"blockers"`
+	BlockersTruncated  bool                    `json:"blockers_truncated,omitempty"`
+	Dependents         []NativeDependency      `json:"dependents"`
+	Related            []NativeDependency      `json:"related,omitzero"`
+	DependencyReady    bool                    `json:"dependency_ready"`
+	BlockedReason      DependencyReason        `json:"blocked_reason"`
+	UnblocksReason     DependencyReason        `json:"unblocks_reason"`
+	ExternalReferences []ExternalReference     `json:"external_references"`
 	// Change is the item's change review surface, present only on a resource
 	// the caller asked for it with (include=change). It is null everywhere
 	// else, so the default work item resource is what it always was.
@@ -282,6 +283,7 @@ type CreateIssue struct {
 	Mutation
 	ChallengeToken      string                          `json:"challenge_token,omitempty"`
 	NotDuplicateOf      []int                           `json:"not_duplicate_of,omitempty"`
+	RelatedTo           []int                           `json:"related_to,omitempty"`
 	ScheduledFailure    *ScheduledFailure               `json:"scheduled_failure,omitempty"`
 	ScheduledValidation *gate.ScheduledValidationReport `json:"scheduled_validation,omitempty"`
 	GitHubIssueURL      string                          `json:"github_issue_url,omitempty"`

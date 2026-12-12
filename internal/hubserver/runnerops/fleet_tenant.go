@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 	"slices"
 	"sync"
 	"time"
@@ -231,7 +230,7 @@ func (s *Service) ReadHostedFleetSnapshotTenant(ctx context.Context, credential 
 		canViewAccountLabels := hubscope.CanViewProviderAccountLabels(credential)
 		for _, record := range records {
 			identity, machine := record.Identity, record.Machine
-			runner := runnerFromFleetRecord(record, now, urgent, checkOnlyRunners[identity.RunnerID])
+			runner := s.runnerFromFleetRecord(record, now, urgent, checkOnlyRunners[identity.RunnerID])
 			if selectedProject != "" && !runner.AllowsProject(selectedProject) {
 				continue
 			}
@@ -248,7 +247,11 @@ func (s *Service) ReadHostedFleetSnapshotTenant(ctx context.Context, credential 
 				}
 			}
 
-			view := hostedFleetRunnerView(runner, machine.Version, visible, now)
+			version := machine.Version
+			if runner.Lifecycle != nil {
+				version = runner.Lifecycle.Version
+			}
+			view := hostedFleetRunnerView(runner, version, visible, now)
 			view.HasHeartbeat = identity.LastHeartbeatAt.After(identity.CreatedAt)
 			view.ClaimRefusalReason = runnerupdate.ClaimRefusal(runnerupdate.MinimumVersion(s.deps.Version), machine.Version)
 			view.Revision = identity.Revision
@@ -410,60 +413,11 @@ func untaggedSpriteServingAgentWork(record runnerstore.FleetRecord, hasActiveLea
 }
 
 func runnerFromFleetRecord(record runnerstore.FleetRecord, now time.Time, urgent runnerstore.UrgentUpdate, checkOnly bool) runnerauth.Runner {
-	identity, machine := record.Identity, record.Machine
-	runner := runnerauth.Runner{
-		Binding:          runnerauth.Binding{RunnerID: identity.RunnerID, MachineID: identity.MachineID},
-		CheckOnly:        checkOnly || runnerauth.HasCheckWorkerTag(identity.Tags),
-		OrganizationID:   identity.OrganizationID,
-		Revision:         identity.Revision,
-		LastHeartbeatAt:  identity.LastHeartbeatAt,
-		Hostname:         machine.Hostname,
-		HostDisplayName:  machine.DisplayName,
-		HostCapacity:     int(machine.Capacity),
-		HostRevision:     record.HostRevision,
-		ReportedCapacity: int(identity.ReportedCapacity),
-		CapacityConfig:   identity.CapacityConfig,
-		OS:               identity.OS,
-		Architecture:     identity.Architecture,
-		BackendIsolation: record.Isolation,
-		Update:           record.Update.Observation,
-		Problems:         slices.Clone(record.Problems),
-		Operations:       slices.Clone(identity.Operations),
-		Routing: runnerauth.Routing{
-			ProjectRankOverrides:  maps.Clone(identity.ProjectRanks),
-			UpdateRequest:         record.Update.Desired,
-			CapacityRequest:       identity.CapacityRequest,
-			Scope:                 identity.Scope,
-			State:                 identity.State,
-			DisplayName:           identity.DisplayName,
-			ProjectIDs:            slices.Clone(identity.ProjectIDs),
-			Tags:                  slices.Clone(identity.Tags),
-			CapacityLimit:         int(identity.CapacityLimit),
-			ProjectCapacityLimits: maps.Clone(identity.ProjectCapacityLimits),
-			ProjectRanks:          maps.Clone(identity.ProjectRanks),
-			MachineUse:            identity.MachineUse,
-			IsolationTier:         identity.IsolationTier,
-			HostServices:          slices.Clone(identity.HostServices),
-			Availability: runnerauth.Availability{
-				Timezone:     identity.Availability.Timezone,
-				Windows:      slices.Clone(identity.Availability.Windows),
-				WindowSlots:  maps.Clone(identity.Availability.WindowSlots),
-				HardDeadline: identity.Availability.HardDeadline,
-			},
-		},
-	}
-	runner.Health = "online"
-	if record.CredentialRevoked {
-		runner.Health = "revoked"
-	} else if !identity.ExpiresAt.After(now) || now.Before(record.CredentialCreatedAt) || record.CredentialExpiresAt != nil && !record.CredentialExpiresAt.After(now) {
-		runner.Health = "expired"
-	} else if now.Before(identity.LastHeartbeatAt) || !now.Before(identity.LastHeartbeatAt.Add(runnerauth.HeartbeatTimeout)) {
-		runner.Health = "offline"
-	}
-	runner.ConnectionHealth = runner.Health
-	runnerupdate.ApplyUrgentRouting(&runner, runnerupdate.UrgentUpdate{Revision: urgent.Revision, Request: urgent.Request}, machine.Version)
-	runnerfleet.ApplyProblemView(&runner, machine.SpriteName, now)
-	return runner
+	return runnerfleet.FromRecordWithCheckOnly(record, now, urgent, "", checkOnly)
+}
+
+func (s *Service) runnerFromFleetRecord(record runnerstore.FleetRecord, now time.Time, urgent runnerstore.UrgentUpdate, checkOnly bool) runnerauth.Runner {
+	return runnerfleet.FromRecordWithCheckOnly(record, now, urgent, s.deps.Version, checkOnly)
 }
 
 type tenantFleetAccount struct{ provider, shared, runner, alias string }

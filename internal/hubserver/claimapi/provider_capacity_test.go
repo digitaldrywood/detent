@@ -18,12 +18,15 @@ import (
 
 type fakeProviderStore struct {
 	tenantstore.Writer
-	checks      runnerauth.LocalChecks
-	checksErr   error
-	reports     []providercapacity.Report
-	capacity    runnerstore.ProviderAccountCapacity
-	used        int
-	reservation *claimstore.ProviderReservation
+	checks       runnerauth.LocalChecks
+	checksErr    error
+	reports      []providercapacity.Report
+	declarations []providercapacity.Declaration
+	capacity     runnerstore.ProviderAccountCapacity
+	onLock       func(runnerstore.ProviderAccountKey) runnerstore.ProviderAccountCapacity
+	used         int
+	usageCalls   int
+	reservation  *claimstore.ProviderReservation
 }
 
 func (f *fakeProviderStore) RunnerLocalChecks(context.Context, string, tracker.ProjectID) (runnerauth.LocalChecks, error) {
@@ -37,11 +40,19 @@ func (f *fakeProviderStore) RunnerProviderReports(context.Context, string) ([]pr
 	return f.reports, nil
 }
 
-func (f *fakeProviderStore) LockRunnerProviderAccount(context.Context, runnerstore.ProviderAccountKey, time.Time) (runnerstore.ProviderAccountCapacity, error) {
+func (f *fakeProviderStore) ProviderCapacityDeclarations(context.Context) ([]providercapacity.Declaration, error) {
+	return f.declarations, nil
+}
+
+func (f *fakeProviderStore) LockRunnerProviderAccount(_ context.Context, key runnerstore.ProviderAccountKey, _ time.Time) (runnerstore.ProviderAccountCapacity, error) {
+	if f.onLock != nil {
+		return f.onLock(key), nil
+	}
 	return f.capacity, nil
 }
 
 func (f *fakeProviderStore) ProviderReservationUsage(context.Context, providercapacity.Report, string, string, time.Time) (int, error) {
+	f.usageCalls++
 	return f.used, nil
 }
 
@@ -146,6 +157,39 @@ func TestSelectTenantProviderRequirement(t *testing.T) {
 			requirement: providercapacity.Requirement{Role: "plan", Backend: "claude", Model: "claude-fable-5-2"},
 			wantCode:    "provider_incompatible",
 		},
+		{
+			name: "declaration alias change between selection and lock refuses without reserving retired pool",
+			store: func() *fakeProviderStore {
+				store := &fakeProviderStore{
+					checksErr: corestore.ErrNotFound,
+					reports: []providercapacity.Report{{
+						Provider:     "openai",
+						Backend:      "codex",
+						AccountAlias: "runner-a",
+						Models:       []string{"provider_default"},
+						Availability: "unknown",
+						ObservedAt:   now,
+					}},
+					declarations: []providercapacity.Declaration{{
+						Provider:           "openai",
+						Backend:            "codex",
+						AccountAlias:       "team-codex",
+						SharedAccountAlias: "retired-pool",
+						MaxConcurrent:      1,
+					}},
+				}
+				store.onLock = func(key runnerstore.ProviderAccountKey) runnerstore.ProviderAccountCapacity {
+					if key.SharedAccountAlias == "retired-pool" {
+						store.declarations[0].SharedAccountAlias = "active-pool"
+						return runnerstore.ProviderAccountCapacity{SelectedReport: false}
+					}
+					return runnerstore.ProviderAccountCapacity{SelectedReport: true, MaxConcurrent: 1}
+				}
+				return store
+			}(),
+			requirement: providercapacity.Requirement{Role: "code", Backend: "codex", Model: "sol"},
+			wantCode:    "provider_incompatible",
+		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
@@ -162,6 +206,9 @@ func TestSelectTenantProviderRequirement(t *testing.T) {
 			var nativeErr *hubapi.NativeError
 			if !errors.As(err, &nativeErr) || nativeErr.Code != test.wantCode {
 				t.Fatalf("SelectTenantProviderRequirement() error = %v, want code %q", err, test.wantCode)
+			}
+			if got.Report.SharedAccountAlias == "retired-pool" || test.wantCode == "provider_incompatible" && test.store.usageCalls != 0 {
+				t.Fatalf("stale refusal reserved or counted usage: reservation=%+v usageCalls=%d", got, test.store.usageCalls)
 			}
 		})
 	}

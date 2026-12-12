@@ -925,7 +925,7 @@ func TestChangePublicationPushRetainsScopedCheckpoint(t *testing.T) {
 		}
 		for _, sequence := range []int64{5, 6} {
 			if sequence == 6 {
-				request.IdempotencyKey, request.ExpectedVersionID = "second-pr-version", version.ID
+				request.IdempotencyKey, request.ExpectedVersionID, request.Outcome = "second-pr-version", version.ID, "second-pr-version"
 				response := performHubAPIRequest(t, f.service, http.MethodPost, f.path+"/versions", worker, request)
 				requireNativeStatus(t, response, http.StatusOK)
 				decodeHubResponse(t, response, &version)
@@ -1824,8 +1824,13 @@ func TestApprovalMovesToLandingLane(t *testing.T) {
 				requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/claims", r.redemption.Credential, claim), http.StatusConflict)
 				assertUnchangedDecision()
 				decodeHubResponse(t, performHubAPIRequest(t, f.service, http.MethodGet, runtimePath, f.token, nil), &evidence)
-				if evidence.Attempt != nil || evidence.LatestDecision == nil || evidence.LatestDecision.Actor.Kind != "runner" || evidence.LatestDecision.Data.Decision.Source != "native_runner_routing" || evidence.LatestDecision.Data.Decision.Outcome != "skipped" || evidence.LatestDecision.Data.Decision.RunnerID != r.binding.RunnerID || evidence.LatestDecision.Data.Decision.WorkItemRevision != issue.Revision {
-					t.Fatalf("recorded routing refusal=%#v", evidence)
+				hasAdmission := func(ev tracker.NativeRuntimeEvidence, reasonCode string) bool {
+					return slices.ContainsFunc(ev.Admission, func(admission tracker.NativeRuntimeAdmission) bool {
+						return admission.RunnerID == r.binding.RunnerID && admission.Outcome == "skipped" && admission.ReasonCode == reasonCode
+					})
+				}
+				if evidence.Attempt != nil || evidence.LatestDecision != nil || evidence.Scheduling.Outcome != "skipped" || evidence.Scheduling.WorkItemRevision != issue.Revision || !hasAdmission(evidence, "runner_capacity") {
+					t.Fatalf("live routing refusal=%#v", evidence)
 				}
 				if _, err := usagePostgresAdmin(t, f.service).ExecContext(t.Context(), "UPDATE machines SET capacity=0 WHERE organization_id=$1 AND id=$2", f.project.OrganizationID, r.binding.MachineID); err != nil {
 					t.Fatal(err)
@@ -1833,12 +1838,11 @@ func TestApprovalMovesToLandingLane(t *testing.T) {
 				requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/claims", r.redemption.Credential, claim), http.StatusConflict)
 				assertUnchangedDecision()
 				decodeHubResponse(t, performHubAPIRequest(t, f.service, http.MethodGet, runtimePath, f.token, nil), &evidence)
-				if evidence.LatestDecision.Data.Decision.Source != "native_host_capacity" || evidence.Attempt != nil {
-					t.Fatalf("recorded host refusal=%#v", evidence)
+				if evidence.Attempt != nil || evidence.LatestDecision != nil || evidence.Scheduling.Outcome != "skipped" || !hasAdmission(evidence, "host_capacity") {
+					t.Fatalf("live host refusal=%#v", evidence)
 				}
-				previousDecision := evidence.LatestDecision.ID
-				if evidence.LatestDecision.Data.Change == nil || evidence.LatestDecision.Data.Change.VersionID != version.ID {
-					t.Fatalf("decision lost Change evidence=%#v", evidence.LatestDecision)
+				if evidence.Change == nil || evidence.Change.Change.CurrentVersion != version.ID {
+					t.Fatalf("runtime lost Change evidence=%#v", evidence.Change)
 				}
 				requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPatch, f.base+"/work-items/"+string(issue.WorkItemID), f.token, tracker.UpdateIssue{Mutation: tracker.Mutation{IdempotencyKey: "revision-change"}, ExpectedRevision: issue.Revision, Title: new("Land me again")}), http.StatusOK)
 				if test.provider {
@@ -1847,8 +1851,8 @@ func TestApprovalMovesToLandingLane(t *testing.T) {
 				requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/claims", r.redemption.Credential, claim), http.StatusConflict)
 				assertUnchangedDecision()
 				decodeHubResponse(t, performHubAPIRequest(t, f.service, http.MethodGet, runtimePath, f.token, nil), &evidence)
-				if evidence.LatestDecision.ID == previousDecision || evidence.LatestDecision.Data.Decision.WorkItemRevision != issue.Revision+1 {
-					t.Fatalf("changed revision lost decision=%#v", evidence.LatestDecision)
+				if evidence.LatestDecision != nil || evidence.Scheduling.WorkItemRevision != issue.Revision+1 || !hasAdmission(evidence, "host_capacity") {
+					t.Fatalf("changed revision live refusal=%#v", evidence)
 				}
 				if _, err := usagePostgresAdmin(t, f.service).ExecContext(t.Context(), "UPDATE machines SET capacity=2 WHERE organization_id=$1 AND id=$2", f.project.OrganizationID, r.binding.MachineID); err != nil {
 					t.Fatal(err)

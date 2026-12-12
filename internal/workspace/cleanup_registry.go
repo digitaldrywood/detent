@@ -128,7 +128,7 @@ func (l *LocalGit) CleanupIssues(ctx context.Context, cursor string, limit int) 
 				continue
 			}
 			record = cleanupOwnershipRecord{Path: path, Key: entry.Name()}
-			branch, branchErr := runGitAt(ctx, path, "symbolic-ref", "--quiet", "--short", "HEAD")
+			branch, branchErr := readGitAt(ctx, path, "symbolic-ref", "--quiet", "--short", "HEAD")
 			if branchErr == nil {
 				record.Branch = strings.TrimSpace(branch)
 			} else {
@@ -486,7 +486,7 @@ func (l *LocalGit) reconcileWorkspace(ctx context.Context, record cleanupOwnersh
 }
 
 func (l *LocalGit) unrecordedWorkspaces(ctx context.Context, recorded map[string]bool) ([]cleanupOwnershipRecord, error) {
-	output, err := l.runGit(ctx, "worktree", "list", "--porcelain", "-z")
+	output, err := readGitAt(ctx, l.sourceRoot, "worktree", "list", "--porcelain", "-z")
 	if err != nil {
 		return nil, fmt.Errorf("discover unrecorded workspaces: %w", err)
 	}
