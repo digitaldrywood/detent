@@ -39,6 +39,14 @@ export function isBackendPrerequisiteProblem(problem: NonNullable<FleetRunner["p
   return problem.code === "backend_missing" && problem.message.startsWith("The backend prerequisite ");
 }
 
+export function isBackendExecutableMissingProblem(problem: NonNullable<FleetRunner["problems"]>[number]): boolean {
+  return (
+    problem.code === "backend_missing" &&
+    !isProviderSignInProblem(problem) &&
+    !isBackendPrerequisiteProblem(problem)
+  );
+}
+
 export function isCommitSigningProblem(problem: NonNullable<FleetRunner["problems"]>[number]): boolean {
   return problem.code === "settings_invalid" && problem.check === "commit_signing";
 }

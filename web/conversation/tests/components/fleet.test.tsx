@@ -1979,5 +1979,34 @@ describe("Sprite setup and attention commands", () => {
     expect(within(knownRow!).queryByText("gh auth login")).toBeNull();
     expect(within(secondRow!).getByText("Checkout unavailable")).toBeTruthy();
     expect(within(secondRow!).getByText("gh auth login")).toBeTruthy();
+
+    // Missing CLI installed -> login pending: stale codex --version install problem clears while unrelated backend install stays visible.
+    const installedCodexRunner = {
+      ...mixedReadinessRunner,
+      project_checkouts: { prj_known: { status: "ready" as const } },
+      problems: [
+        { code: "backend_missing", project_id: "prj_known", subject: "codex", check: "codex --version", message: "A configured agent backend is unavailable.", fix_command: "npm install -g @openai/codex", fix_hint: "Install Codex CLI.", first_seen: "2026-10-31T20:00:00Z" },
+        { code: "backend_missing", project_id: "prj_known", subject: "claude", check: "claude --version", message: "A configured agent backend is unavailable.", fix_command: "npm install -g @anthropic-ai/claude-code", fix_hint: "Install Claude Code CLI.", first_seen: "2026-10-31T20:00:00Z" },
+      ],
+    };
+    const codexLoginPendingMember: SpritePoolMember = {
+      ...claudeOnlyPendingMember,
+      status: "awaiting_login",
+      waiting_for: [{ check: "provider", command: "codex login --device-auth" }],
+    };
+    detailView.rerender(
+      <RunnerDetailPage
+        runner={installedCodexRunner}
+        spriteMember={codexLoginPendingMember}
+        projects={PROJECTS}
+        editable={false}
+        onClose={vi.fn()}
+      />,
+    );
+    const codexLoginActions = within(screen.getByTestId("sprite-setup-actions"));
+    expect(codexLoginActions.getByText("codex login --device-auth")).toBeTruthy();
+    expect(codexLoginActions.queryByText("npm install -g @openai/codex")).toBeNull();
+    expect(screen.queryByText("npm install -g @openai/codex")).toBeNull();
+    expect(codexLoginActions.getByText("npm install -g @anthropic-ai/claude-code")).toBeTruthy();
   });
 });
