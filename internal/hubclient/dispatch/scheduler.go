@@ -179,8 +179,8 @@ func NewScheduler(client *Client, config SchedulerConfig) (*Scheduler, error) {
 		leaseTTL: config.LeaseTTL, now: now, sessionID: sessionID, claims: make(map[string]tracker.Lease),
 		nativeProjects: make(map[string]*NativeConnector), nativeClaims: make(map[string]nativeClaim), nativeHeartbeats: make(map[tracker.ProjectID]time.Time),
 		nativeHeartbeatErrors: make(map[tracker.ProjectID]error),
-		checkoutRepository: config.CheckoutRepository,
-		leaseHold:          config.LeaseHold,
+		checkoutRepository:    config.CheckoutRepository,
+		leaseHold:             config.LeaseHold,
 	}
 	if scheduler.leaseHold == nil {
 		scheduler.leaseHold = defaultLeaseHold()
