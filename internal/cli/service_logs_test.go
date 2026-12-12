@@ -1385,6 +1385,7 @@ func TestEnrolledRunnerServiceLogRetention(t *testing.T) {
 				controller := NewShutdownController()
 				cmd := NewRootCommand(runCtx, func(opts *options) {
 					opts.shutdown = controller
+					opts.serviceLogRetentionInterval = 10 * time.Millisecond
 					opts.lookupEnv = func(key string) string {
 						switch key {
 						case service.ManagerEnvironment:
@@ -2081,6 +2082,7 @@ func TestEnrolledRunnerServiceLogRetention(t *testing.T) {
 				controller := NewShutdownController()
 				cmd := NewRootCommand(runCtx, func(opts *options) {
 					opts.shutdown = controller
+					opts.serviceLogRetentionInterval = 10 * time.Millisecond
 					opts.lookupEnv = func(key string) string {
 						switch key {
 						case service.ManagerEnvironment:
@@ -2349,6 +2351,7 @@ func TestEnrolledRunnerServiceLogRetention(t *testing.T) {
 				controller := NewShutdownController()
 				cmd := NewRootCommand(runCtx, func(opts *options) {
 					opts.shutdown = controller
+					opts.serviceLogRetentionInterval = 10 * time.Millisecond
 					opts.lookupEnv = func(key string) string {
 						switch key {
 						case service.ManagerEnvironment:
@@ -2553,6 +2556,7 @@ func TestEnrolledRunnerServiceLogRetention(t *testing.T) {
 				controller := NewShutdownController()
 				cmd := NewRootCommand(runCtx, func(opts *options) {
 					opts.shutdown = controller
+					opts.serviceLogRetentionInterval = 10 * time.Millisecond
 					opts.lookupEnv = func(key string) string {
 						switch key {
 						case service.ManagerEnvironment:
@@ -3248,6 +3252,7 @@ func TestEnrolledRunnerServiceLogRetention(t *testing.T) {
 				controller := NewShutdownController()
 				cmd := NewRootCommand(runCtx, func(opts *options) {
 					opts.shutdown = controller
+					opts.serviceLogRetentionInterval = 10 * time.Millisecond
 					opts.lookupEnv = func(key string) string {
 						switch key {
 						case service.ManagerEnvironment:
@@ -3392,6 +3397,7 @@ func TestEnrolledRunnerServiceLogRetention(t *testing.T) {
 				controller := NewShutdownController()
 				cmd := NewRootCommand(runCtx, func(opts *options) {
 					opts.shutdown = controller
+					opts.serviceLogRetentionInterval = 10 * time.Millisecond
 					opts.lookupEnv = func(key string) string {
 						switch key {
 						case service.ManagerEnvironment:
@@ -3517,8 +3523,9 @@ func TestEnrolledRunnerServiceLogRetention(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			// Also replace the active file while the runner is stopped with the active marker absent:
-			// both OpenRegularServiceLog and enrolled runner retention must refuse to adopt or truncate it.
+			// Replace the active file while the runner is stopped with the active marker absent:
+			// enrolled runner maintenance must preserve the unmarked replacement's inode and contents aside
+			// and establish a new owned active stream so the next restart rotates within policy.
 			stoppedActiveMarkerPath := filepath.Join(filepath.Dir(stoppedErrPath), service.ActiveLogMarkerName(filepath.Base(stoppedErrPath)))
 			if err := os.Remove(stoppedActiveMarkerPath); err != nil {
 				t.Fatalf("remove stopped active marker: %v", err)
@@ -3534,10 +3541,6 @@ func TestEnrolledRunnerServiceLogRetention(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if f, err := service.OpenRegularServiceLog(stoppedErrPath); err == nil {
-				_ = f.Close()
-				t.Fatal("OpenRegularServiceLog(unmarked foreign replacement) succeeded, want error")
-			}
 			stoppedStdoutUnmarked := openServiceLogFixture(t, stoppedOutPath)
 			defer stoppedStdoutUnmarked.Close()
 			stoppedStderrUnmarked, err := os.OpenFile(stoppedErrPath, os.O_WRONLY|os.O_APPEND, 0o600)
@@ -3552,16 +3555,37 @@ func TestEnrolledRunnerServiceLogRetention(t *testing.T) {
 				<-sDoneUnmarked
 			})
 			driveStoppedOutTicks(sCtxUnmarked, stoppedStdoutUnmarked, "STOP-U1-OUT-0016", "STOP-U2-OUT-0016")
-			assertServiceLogText(t, stoppedErrPath, unmarkedForeignBody)
-			gotUnmarkedInfo, err := os.Lstat(stoppedErrPath)
-			if err != nil || !os.SameFile(unmarkedForeignInfo, gotUnmarkedInfo) {
-				t.Fatalf("unmarked foreign replacement inode changed after restart: err=%v", err)
+			stoppedEntries, err := os.ReadDir(filepath.Dir(stoppedErrPath))
+			if err != nil {
+				t.Fatal(err)
 			}
-			if _, err := os.Lstat(stoppedActiveMarkerPath); !errors.Is(err, os.ErrNotExist) {
-				t.Fatalf("unexpected active marker created for unmarked foreign replacement: %v", err)
+			var preservedUnmarkedPath string
+			for _, entry := range stoppedEntries {
+				if strings.HasPrefix(entry.Name(), filepath.Base(stoppedErrPath)+".preserved-") {
+					if preservedUnmarkedPath != "" {
+						t.Fatalf("multiple preserved unmarked files created: %s and %s", preservedUnmarkedPath, entry.Name())
+					}
+					preservedUnmarkedPath = filepath.Join(filepath.Dir(stoppedErrPath), entry.Name())
+				}
 			}
+			if preservedUnmarkedPath == "" {
+				t.Fatal("expected unmarked replacement to be preserved aside")
+			}
+			preservedUnmarkedInfo, err := os.Lstat(preservedUnmarkedPath)
+			if err != nil || !os.SameFile(unmarkedForeignInfo, preservedUnmarkedInfo) {
+				t.Fatalf("preserved unmarked replacement inode changed: err=%v", err)
+			}
+			assertServiceLogText(t, preservedUnmarkedPath, unmarkedForeignBody)
 			if _, err := os.Lstat(rotatedLogPath(stoppedErrPath, 1)); !errors.Is(err, os.ErrNotExist) {
-				t.Fatalf("unexpected err.1 backup created from unmarked foreign replacement: %v", err)
+				t.Fatalf("unexpected err.1 backup created from unmarked replacement: %v", err)
+			}
+			upgradedStoppedInfo, err := os.Lstat(stoppedErrPath)
+			if err != nil || os.SameFile(unmarkedForeignInfo, upgradedStoppedInfo) {
+				t.Fatalf("expected new owned active file at %s after preserving unmarked replacement: err=%v", stoppedErrPath, err)
+			}
+			assertServiceLogText(t, stoppedErrPath, "")
+			if _, err := os.Lstat(stoppedActiveMarkerPath); err != nil {
+				t.Fatalf("expected active marker for newly created stream after preserving unmarked replacement: %v", err)
 			}
 			sCancelUnmarked()
 			if err := <-sDoneUnmarked; !errors.Is(err, context.Canceled) {
@@ -3571,12 +3595,11 @@ func TestEnrolledRunnerServiceLogRetention(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			if err := os.Remove(stoppedErrPath); err != nil {
-				t.Fatal(err)
-			}
+			// Restart opening the newly established owned stream by path (launchd/systemd behavior):
+			// bounded rotation must succeed while the preserved unmarked replacement stays untouched.
 			stoppedStdout3 := openServiceLogFixture(t, stoppedOutPath)
 			defer stoppedStdout3.Close()
-			stoppedStderr3, err := service.OpenRegularServiceLog(stoppedErrPath)
+			stoppedStderr3, err := os.OpenFile(stoppedErrPath, os.O_WRONLY|os.O_APPEND, 0o600)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -3599,9 +3622,203 @@ func TestEnrolledRunnerServiceLogRetention(t *testing.T) {
 				t.Fatal(err)
 			}
 			assertServiceLogText(t, stoppedErrPath, "-recovered")
+			preservedAfterRestartInfo, err := os.Lstat(preservedUnmarkedPath)
+			if err != nil || !os.SameFile(unmarkedForeignInfo, preservedAfterRestartInfo) {
+				t.Fatalf("preserved unmarked replacement inode changed after restart rotation: err=%v", err)
+			}
+			assertServiceLogText(t, preservedUnmarkedPath, unmarkedForeignBody)
 			sCancel3()
 			if err := <-sDone3; !errors.Is(err, context.Canceled) {
 				t.Fatalf("stopped run 3 exit = %v, want context.Canceled", err)
+			}
+
+			// Base installer's unmarked layout: ordinary append-open logs with no active, compact, or slot markers.
+			// First startup after upgrade preserves the unproven files aside and creates new owned streams;
+			// subsequent restart rotates within size and count policy while preserving the original files intact.
+			baseUnmarkedRoot := t.TempDir()
+			baseUnmarkedConfigPath := filepath.Join(baseUnmarkedRoot, "global.yaml")
+			baseUnmarkedMaxSize := 32
+			baseUnmarkedMaxBackups := 2
+			if err := globalconfig.Write(baseUnmarkedConfigPath, globalconfig.Config{
+				APIVersion:      globalconfig.APIVersion,
+				Kind:            globalconfig.Kind,
+				Global:          globalconfig.Settings{MaxConcurrentAgents: 1, Scheduling: globalconfig.SchedulingWeighted},
+				Client:          globalconfig.HubClient{URL: "https://hub.example.test", TokenEnvironment: "DETENT_TEST_HUB_WORKER_TOKEN"},
+				LogMaxSizeBytes: &baseUnmarkedMaxSize,
+				LogMaxBackups:   &baseUnmarkedMaxBackups,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			baseOutPath, baseErrPath := service.LogPaths(service.Config{ConfigPath: baseUnmarkedConfigPath})
+			if err := os.MkdirAll(filepath.Dir(baseErrPath), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			baseOutBody := "BASE-OUT-PRE-UPGRADE\n"
+			baseErrBody := strings.Repeat("b", 80) + "BASE-UNMARKED-16"
+			if err := os.WriteFile(baseOutPath, []byte(baseOutBody), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(baseErrPath, []byte(baseErrBody), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			baseOutBeforeInfo, err := os.Lstat(baseOutPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			baseErrBeforeInfo, err := os.Lstat(baseErrPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			startBaseUnmarked := func(runCtx context.Context, outStream, errStream *os.File) (*ShutdownController, <-chan error) {
+				controller := NewShutdownController()
+				cmd := NewRootCommand(runCtx, func(opts *options) {
+					opts.shutdown = controller
+					opts.serviceLogRetentionInterval = 10 * time.Millisecond
+					opts.lookupEnv = func(key string) string {
+						switch key {
+						case service.ManagerEnvironment:
+							return string(manager)
+						case "DETENT_TEST_HUB_WORKER_TOKEN":
+							return "test-token"
+						default:
+							return ""
+						}
+					}
+				}, WithLoggerFunc(func(_ RuntimeSettings, _, _ io.Writer, _ bool) *slog.LevelVar {
+					return nil
+				}))
+				cmd.SilenceErrors = true
+				cmd.SetOut(outStream)
+				cmd.SetErr(errStream)
+				cmd.SetArgs([]string{"--config", baseUnmarkedConfigPath, "--headless"})
+				done := make(chan error, 1)
+				go func() {
+					defer close(done)
+					done <- cmd.Execute()
+				}()
+				testenv.WaitUntil(t, runCtx, func() error {
+					if controller.Active() {
+						return nil
+					}
+					select {
+					case err := <-done:
+						return fmt.Errorf("base-unmarked runner stopped before activation: %w", err)
+					default:
+						return errors.New("base-unmarked runner has not activated")
+					}
+				})
+				return controller, done
+			}
+			baseOutRun1, err := os.OpenFile(baseOutPath, os.O_WRONLY|os.O_APPEND, 0o600)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer baseOutRun1.Close()
+			baseErrRun1, err := os.OpenFile(baseErrPath, os.O_WRONLY|os.O_APPEND, 0o600)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer baseErrRun1.Close()
+			bCtx1, bCancel1 := context.WithCancel(t.Context())
+			_, bDone1 := startBaseUnmarked(bCtx1, baseOutRun1, baseErrRun1)
+			t.Cleanup(func() {
+				bCancel1()
+				<-bDone1
+			})
+			findPreserved := func(logPath string) string {
+				t.Helper()
+				entries, readErr := os.ReadDir(filepath.Dir(logPath))
+				if readErr != nil {
+					t.Fatal(readErr)
+				}
+				prefix := filepath.Base(logPath) + ".preserved-"
+				var found string
+				for _, entry := range entries {
+					if strings.HasPrefix(entry.Name(), prefix) {
+						if found != "" {
+							t.Fatalf("multiple preserved files for %s: %s and %s", filepath.Base(logPath), found, entry.Name())
+						}
+						found = filepath.Join(filepath.Dir(logPath), entry.Name())
+					}
+				}
+				return found
+			}
+			preservedBaseOutPath := findPreserved(baseOutPath)
+			preservedBaseErrPath := findPreserved(baseErrPath)
+			if preservedBaseOutPath == "" || preservedBaseErrPath == "" {
+				t.Fatalf("expected preserved files for base unmarked layout, got out=%q err=%q", preservedBaseOutPath, preservedBaseErrPath)
+			}
+			preservedBaseOutInfo, err := os.Lstat(preservedBaseOutPath)
+			if err != nil || !os.SameFile(baseOutBeforeInfo, preservedBaseOutInfo) {
+				t.Fatalf("preserved base out inode changed: err=%v", err)
+			}
+			preservedBaseErrInfo, err := os.Lstat(preservedBaseErrPath)
+			if err != nil || !os.SameFile(baseErrBeforeInfo, preservedBaseErrInfo) {
+				t.Fatalf("preserved base err inode changed: err=%v", err)
+			}
+			assertServiceLogText(t, preservedBaseOutPath, baseOutBody)
+			assertServiceLogText(t, preservedBaseErrPath, baseErrBody)
+			if _, err := baseErrRun1.WriteString("-run1-open"); err != nil {
+				t.Fatal(err)
+			}
+			assertServiceLogText(t, preservedBaseErrPath, baseErrBody+"-run1-open")
+			assertServiceLogText(t, baseErrPath, "")
+			bCancel1()
+			if err := <-bDone1; !errors.Is(err, context.Canceled) {
+				t.Fatalf("base-unmarked run 1 exit = %v, want context.Canceled", err)
+			}
+			if err := errors.Join(baseOutRun1.Close(), baseErrRun1.Close()); err != nil {
+				t.Fatal(err)
+			}
+
+			// Restart: service manager opens the newly owned streams by path.
+			baseOutRun2, err := os.OpenFile(baseOutPath, os.O_WRONLY|os.O_APPEND, 0o600)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer baseOutRun2.Close()
+			baseErrRun2, err := os.OpenFile(baseErrPath, os.O_WRONLY|os.O_APPEND, 0o600)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer baseErrRun2.Close()
+			bCtx2, bCancel2 := context.WithCancel(t.Context())
+			_, bDone2 := startBaseUnmarked(bCtx2, baseOutRun2, baseErrRun2)
+			t.Cleanup(func() {
+				bCancel2()
+				<-bDone2
+			})
+			for i, tail := range []string{"BASE-ROT-1-00016", "BASE-ROT-2-00016", "BASE-ROT-3-00016"} {
+				if _, err := baseErrRun2.WriteString(strings.Repeat("x", 64) + tail); err != nil {
+					t.Fatal(err)
+				}
+				wantTail := tail
+				testenv.WaitUntil(t, bCtx2, func() error {
+					data, readErr := os.ReadFile(rotatedLogPath(baseErrPath, 1))
+					if readErr != nil {
+						return readErr
+					}
+					if len(data) != baseUnmarkedMaxSize || !strings.HasSuffix(string(data), wantTail) {
+						return fmt.Errorf("rotation %d err.1 = %q (len %d), want len %d ending %q", i+1, string(data), len(data), baseUnmarkedMaxSize, wantTail)
+					}
+					return nil
+				})
+			}
+			if _, err := os.Lstat(rotatedLogPath(baseErrPath, 3)); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("base-unmarked err.3 exists after 3 rotations with MaxBackups=2: %v", err)
+			}
+			if _, err := baseErrRun2.WriteString("-post-upgrade-append"); err != nil {
+				t.Fatal(err)
+			}
+			assertServiceLogText(t, baseErrPath, "-post-upgrade-append")
+			preservedBaseErrAfterInfo, err := os.Lstat(preservedBaseErrPath)
+			if err != nil || !os.SameFile(baseErrBeforeInfo, preservedBaseErrAfterInfo) {
+				t.Fatalf("preserved base err inode changed after restart rotations: err=%v", err)
+			}
+			assertServiceLogText(t, preservedBaseErrPath, baseErrBody+"-run1-open")
+			bCancel2()
+			if err := <-bDone2; !errors.Is(err, context.Canceled) {
+				t.Fatalf("base-unmarked run 2 exit = %v, want context.Canceled", err)
 			}
 
 			symlinkSlot1Root := t.TempDir()
@@ -3646,6 +3863,7 @@ func TestEnrolledRunnerServiceLogRetention(t *testing.T) {
 				controller := NewShutdownController()
 				cmd := NewRootCommand(runCtx, func(opts *options) {
 					opts.shutdown = controller
+					opts.serviceLogRetentionInterval = 10 * time.Millisecond
 					opts.lookupEnv = func(key string) string {
 						switch key {
 						case service.ManagerEnvironment:
@@ -3926,6 +4144,7 @@ func TestEnrolledRunnerServiceLogRetention(t *testing.T) {
 					runCtx, cancel := context.WithCancel(t.Context())
 					cmd := NewRootCommand(runCtx, func(opts *options) {
 						opts.shutdown = controller
+						opts.serviceLogRetentionInterval = 10 * time.Millisecond
 						opts.lookupEnv = func(key string) string {
 							switch key {
 							case service.ManagerEnvironment:

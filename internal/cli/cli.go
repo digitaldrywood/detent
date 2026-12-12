@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"runtime"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 
@@ -133,34 +134,35 @@ const (
 )
 
 type BootConfig struct {
-	lifecycle         *remoterunner.Lifecycle
-	serviceManagerSet bool
-	serviceManager    service.ManagerName
-	serviceStdout     *os.File
-	serviceStderr     *os.File
-	Mode              BootMode
-	Global            globalconfig.Config
-	ConfigPathRule    globalconfig.PathRule
-	Runtime           RuntimeSettings
-	LogLevel          *slog.LevelVar
-	WorkflowPath      string
-	Host              string
-	Port              *int
-	RuntimeDBPath     string
-	RuntimeLogPath    string
-	Isolated          *IsolatedRuntimeInfo
-	Version           string
-	Build             buildinfo.Info
-	Headless          bool
-	StdoutTTY         bool
-	Output            io.Writer
-	Shutdown          *ShutdownController
-	Restart           *RestartRequest
-	HardExit          func(int)
-	Runner            orchestrator.Runner
-	ConnectorFactory  project.ConnectorFactory
-	Scheduling        orchestrator.SchedulingSource
-	StartupRecovery   StartupRecovery
+	lifecycle                   *remoterunner.Lifecycle
+	serviceManagerSet           bool
+	serviceManager              service.ManagerName
+	serviceStdout               *os.File
+	serviceStderr               *os.File
+	serviceLogRetentionInterval time.Duration
+	Mode                        BootMode
+	Global                      globalconfig.Config
+	ConfigPathRule              globalconfig.PathRule
+	Runtime                     RuntimeSettings
+	LogLevel                    *slog.LevelVar
+	WorkflowPath                string
+	Host                        string
+	Port                        *int
+	RuntimeDBPath               string
+	RuntimeLogPath              string
+	Isolated                    *IsolatedRuntimeInfo
+	Version                     string
+	Build                       buildinfo.Info
+	Headless                    bool
+	StdoutTTY                   bool
+	Output                      io.Writer
+	Shutdown                    *ShutdownController
+	Restart                     *RestartRequest
+	HardExit                    func(int)
+	Runner                      orchestrator.Runner
+	ConnectorFactory            project.ConnectorFactory
+	Scheduling                  orchestrator.SchedulingSource
+	StartupRecovery             StartupRecovery
 
 	remoteHeartbeatTicker     remoterunner.Ticker
 	remoteWorkspaceSupport    func() workspacerunner.Support
@@ -203,30 +205,31 @@ type ProjectManager interface {
 type Option func(*options)
 
 type options struct {
-	resolveProjects   func(context.Context, globalconfig.Config) (globalconfig.Config, error)
-	readStartup       func(string) (globalconfig.Config, error)
-	resolvePath       func(string) (globalconfig.PathResolution, error)
-	read              func(string) (globalconfig.Config, error)
-	readProject       func(string, string) (globalconfig.Config, []string, error)
-	readDoctor        func(string) (globalconfig.Config, error)
-	readDoctorProject func(string, string) (globalconfig.Config, []string, error)
-	readOrDefault     func(string) (globalconfig.Config, error)
-	write             func(string, globalconfig.Config) error
-	boot              BootFunc
-	signal            SignalFunc
-	lookupEnv         func(string) string
-	ghAuthToken       func(context.Context) (string, error)
-	runCommand        CommandRunner
-	httpDo            func(*http.Request) (*http.Response, error)
-	configureLog      LoggerFunc
-	version           string
-	build             buildinfo.Info
-	stdoutTTY         func() bool
-	shutdown          *ShutdownController
-	restart           *RestartRequest
-	service           ServiceFactory
-	serviceInjected   bool
-	startupRecovery   StartupRecoveryFactory
+	resolveProjects             func(context.Context, globalconfig.Config) (globalconfig.Config, error)
+	readStartup                 func(string) (globalconfig.Config, error)
+	resolvePath                 func(string) (globalconfig.PathResolution, error)
+	read                        func(string) (globalconfig.Config, error)
+	readProject                 func(string, string) (globalconfig.Config, []string, error)
+	readDoctor                  func(string) (globalconfig.Config, error)
+	readDoctorProject           func(string, string) (globalconfig.Config, []string, error)
+	readOrDefault               func(string) (globalconfig.Config, error)
+	write                       func(string, globalconfig.Config) error
+	boot                        BootFunc
+	signal                      SignalFunc
+	lookupEnv                   func(string) string
+	ghAuthToken                 func(context.Context) (string, error)
+	runCommand                  CommandRunner
+	httpDo                      func(*http.Request) (*http.Response, error)
+	configureLog                LoggerFunc
+	version                     string
+	build                       buildinfo.Info
+	stdoutTTY                   func() bool
+	shutdown                    *ShutdownController
+	restart                     *RestartRequest
+	service                     ServiceFactory
+	serviceInjected             bool
+	startupRecovery             StartupRecoveryFactory
+	serviceLogRetentionInterval time.Duration
 }
 
 func WithBootFunc(boot BootFunc) Option {
@@ -405,6 +408,7 @@ detent --format json config path`),
 				return value, value != ""
 			})
 			boot.serviceManagerSet = true
+			boot.serviceLogRetentionInterval = opts.serviceLogRetentionInterval
 			if boot.serviceManager == service.ManagerScheduledTask {
 				stdout, stderr, err := openScheduledTaskLogs(boot.Global.Path)
 				if err != nil {

@@ -1062,21 +1062,71 @@ func TestOpenRegularServiceLogActiveMarkerOwnership(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if existingFile, err := OpenRegularServiceLog(existingLog); err == nil {
-		_ = existingFile.Close()
-		t.Fatal("OpenRegularServiceLog(existing unmarked) succeeded, want error")
+	upgradedFile, err := OpenRegularServiceLog(existingLog)
+	if err != nil {
+		t.Fatalf("OpenRegularServiceLog(existing unmarked) error = %v, want upgrade preserving unproven file", err)
 	}
-	existingAfterInfo, err := os.Lstat(existingLog)
-	if err != nil || !os.SameFile(existingBeforeInfo, existingAfterInfo) {
-		t.Fatalf("existing unmarked log identity changed after refusal: err=%v", err)
+	if _, err := upgradedFile.WriteString("new-stream-line\n"); err != nil {
+		_ = upgradedFile.Close()
+		t.Fatal(err)
 	}
-	existingData, err := os.ReadFile(existingLog)
-	if err != nil || string(existingData) != "existing-content" {
-		t.Fatalf("existing unmarked log contents = %q, %v; want existing-content", existingData, err)
+	upgradedInfo, err := upgradedFile.Stat()
+	if err != nil {
+		_ = upgradedFile.Close()
+		t.Fatal(err)
 	}
-	existingMarkerPath := filepath.Join(existingDir, ActiveLogMarkerName("service.err.log"))
-	if _, err := os.Lstat(existingMarkerPath); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("active marker lstat after refusing unmarked existing log = %v, want os.ErrNotExist", err)
+	upgradedID, ok := FileIdentity(upgradedFile, upgradedInfo)
+	if !ok || upgradedID == "" {
+		_ = upgradedFile.Close()
+		t.Fatal("FileIdentity(upgradedFile) failed")
+	}
+	if err := upgradedFile.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if os.SameFile(existingBeforeInfo, upgradedInfo) {
+		t.Fatal("OpenRegularServiceLog(existing unmarked) reused unproven inode instead of creating a new owned stream")
+	}
+	newStreamData, err := os.ReadFile(existingLog)
+	if err != nil || string(newStreamData) != "new-stream-line\n" {
+		t.Fatalf("upgraded active log contents = %q, %v; want new-stream-line\\n", newStreamData, err)
+	}
+	existingInstallID, err := ActiveLogInstallIdentity(existingDir, "service.err.log")
+	if err != nil {
+		t.Fatal(err)
+	}
+	existingRoot, err := os.OpenRoot(existingDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer existingRoot.Close()
+	gotUpgradedMarker, exists, valid, err := ReadActiveLogMarkerInRoot(existingRoot, "service.err.log")
+	wantUpgradedMarker := ActiveLogMarker{InstallID: existingInstallID, FileID: upgradedID}
+	if err != nil || !exists || !valid || gotUpgradedMarker != wantUpgradedMarker {
+		t.Fatalf("ReadActiveLogMarkerInRoot(upgraded) = (%+v, %v, %v, %v); want (%+v, true, true, nil)", gotUpgradedMarker, exists, valid, err, wantUpgradedMarker)
+	}
+	existingEntries, err := os.ReadDir(existingDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var preservedPath string
+	for _, entry := range existingEntries {
+		if strings.HasPrefix(entry.Name(), "service.err.log.preserved-") {
+			if preservedPath != "" {
+				t.Fatalf("found multiple preserved unmarked logs: %s and %s", preservedPath, entry.Name())
+			}
+			preservedPath = filepath.Join(existingDir, entry.Name())
+		}
+	}
+	if preservedPath == "" {
+		t.Fatal("expected unmarked pre-existing log to be preserved aside")
+	}
+	preservedInfo, err := os.Lstat(preservedPath)
+	if err != nil || !os.SameFile(existingBeforeInfo, preservedInfo) {
+		t.Fatalf("preserved unmarked log identity changed: err=%v", err)
+	}
+	preservedData, err := os.ReadFile(preservedPath)
+	if err != nil || string(preservedData) != "existing-content" {
+		t.Fatalf("preserved unmarked log contents = %q, %v; want existing-content", preservedData, err)
 	}
 
 	for _, tc := range []struct {

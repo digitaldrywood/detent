@@ -115,9 +115,11 @@ func openRegularServiceLogWithHooks(path string, beforeOpenRoot, beforeOpenFile 
 	if idErr != nil {
 		return nil, fmt.Errorf("resolve service log installation identity: %w", idErr)
 	}
-	if recorded, exists, valid, readErr := ReadActiveLogMarkerInRoot(root, base); readErr != nil {
+	recorded, markerExists, valid, readErr := ReadActiveLogMarkerInRoot(root, base)
+	if readErr != nil {
 		return nil, fmt.Errorf("verify service log identity: %w", readErr)
-	} else if exists {
+	}
+	if markerExists {
 		if !valid {
 			return nil, fmt.Errorf("verify service log identity: active log marker %s is not a valid marker", ActiveLogMarkerName(base))
 		}
@@ -131,11 +133,25 @@ func openRegularServiceLogWithHooks(path string, beforeOpenRoot, beforeOpenFile 
 	if !sameRegularLogDir(dir, dirBefore) {
 		return nil, fmt.Errorf("create service log directory: %s changed during open", filepath.Base(dir))
 	}
+	var preservedName string
+	var preservedInfo os.FileInfo
+	if before != nil && !markerExists {
+		preservedName, preservedInfo, err = preserveUnmarkedServiceLogInRoot(dir, dirBefore, root, base, before)
+		if err != nil {
+			return nil, err
+		}
+		before = nil
+	}
 	var file *os.File
 	created := before == nil
 	if created {
 		file, err = root.OpenFile(base, os.O_WRONLY|os.O_CREATE|os.O_EXCL|os.O_APPEND, 0o600)
 		if err != nil {
+			if preservedName != "" && preservedInfo != nil && sameOwnedRegularFileInRoot(dir, dirBefore, root, preservedName, preservedInfo) {
+				if restoreErr := MoveFileNoReplaceInRoot(root, preservedName, base); restoreErr != nil && !errors.Is(restoreErr, os.ErrExist) && !errors.Is(restoreErr, os.ErrNotExist) {
+					err = errors.Join(err, restoreErr)
+				}
+			}
 			return nil, fmt.Errorf("create service log: %w", err)
 		}
 	} else {
@@ -150,6 +166,11 @@ func openRegularServiceLogWithHooks(path string, beforeOpenRoot, beforeOpenFile 
 		if created && statErr == nil && opened != nil && sameOwnedRegularFileInRoot(dir, dirBefore, root, base, opened) {
 			if removeErr := root.Remove(base); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
 				ret = errors.Join(ret, removeErr)
+			}
+		}
+		if preservedName != "" && preservedInfo != nil && sameOwnedRegularFileInRoot(dir, dirBefore, root, preservedName, preservedInfo) {
+			if restoreErr := MoveFileNoReplaceInRoot(root, preservedName, base); restoreErr != nil && !errors.Is(restoreErr, os.ErrExist) && !errors.Is(restoreErr, os.ErrNotExist) {
+				ret = errors.Join(ret, restoreErr)
 			}
 		}
 		return ret
@@ -195,7 +216,7 @@ func openRegularServiceLogWithHooks(path string, beforeOpenRoot, beforeOpenFile 
 		}
 		return file, nil
 	}
-	written, markerErr := WriteActiveLogMarkerInRoot(dir, dirBefore, root, base, installID, fileID, opened, true)
+	written, markerErr := WriteActiveLogMarkerInRoot(dir, dirBefore, root, base, installID, fileID, opened, preservedName == "")
 	if markerErr != nil {
 		return nil, fail(fmt.Errorf("record service log identity: %w", markerErr))
 	}
@@ -203,6 +224,94 @@ func openRegularServiceLogWithHooks(path string, beforeOpenRoot, beforeOpenFile 
 		return nil, fail(fmt.Errorf("record service log identity: %s changed during open", base))
 	}
 	return file, nil
+}
+
+func preserveUnmarkedServiceLogInRoot(dir string, dirInfo os.FileInfo, dirRoot *os.Root, base string, expected os.FileInfo) (string, os.FileInfo, error) {
+	if expected == nil || !validRootEntryName(base) || !sameOwnedRegularFileInRoot(dir, dirInfo, dirRoot, base, expected) {
+		return "", nil, fmt.Errorf("preserve service log: %s changed during open", base)
+	}
+	_, exists, _, readErr := ReadActiveLogMarkerInRoot(dirRoot, base)
+	if readErr != nil {
+		return "", nil, fmt.Errorf("verify service log identity: %w", readErr)
+	}
+	if exists {
+		return "", nil, fmt.Errorf("verify service log identity: active log marker %s appeared during open", ActiveLogMarkerName(base))
+	}
+	var token [8]byte
+	if _, err := rand.Read(token[:]); err != nil {
+		return "", nil, fmt.Errorf("preserve service log: %w", err)
+	}
+	preservedName := fmt.Sprintf("%s.preserved-%s", base, hex.EncodeToString(token[:]))
+	if err := MoveFileNoReplaceInRoot(dirRoot, base, preservedName); err != nil {
+		return "", nil, fmt.Errorf("preserve unmarked service log %s: %w", base, err)
+	}
+	preservedInfo, err := dirRoot.Lstat(preservedName)
+	if err != nil || !preservedInfo.Mode().IsRegular() || !SingleLinkInRoot(dirRoot, preservedName, preservedInfo) || !os.SameFile(expected, preservedInfo) {
+		preserveErr := fmt.Errorf("preserve service log: %s changed during preserve", base)
+		if err == nil && preservedInfo.Mode().IsRegular() {
+			if restoreErr := MoveFileNoReplaceInRoot(dirRoot, preservedName, base); restoreErr != nil && !errors.Is(restoreErr, os.ErrExist) && !errors.Is(restoreErr, os.ErrNotExist) {
+				preserveErr = errors.Join(preserveErr, restoreErr)
+			}
+		}
+		return "", nil, preserveErr
+	}
+	return preservedName, preservedInfo, nil
+}
+
+func UpgradeUnmarkedServiceLogInRoot(dir string, dirInfo os.FileInfo, dirRoot *os.Root, base, installID string, existingInfo os.FileInfo) (bool, error) {
+	if installID == "" || existingInfo == nil || !validRootEntryName(base) || !sameOwnedRegularFileInRoot(dir, dirInfo, dirRoot, base, existingInfo) {
+		return false, nil
+	}
+	preservedName, preservedInfo, err := preserveUnmarkedServiceLogInRoot(dir, dirInfo, dirRoot, base, existingInfo)
+	if err != nil {
+		return false, err
+	}
+	restorePreserved := func() error {
+		if sameOwnedRegularFileInRoot(dir, dirInfo, dirRoot, preservedName, preservedInfo) {
+			if restoreErr := MoveFileNoReplaceInRoot(dirRoot, preservedName, base); restoreErr != nil && !errors.Is(restoreErr, os.ErrExist) && !errors.Is(restoreErr, os.ErrNotExist) {
+				return restoreErr
+			}
+		}
+		return nil
+	}
+	newFile, err := dirRoot.OpenFile(base, os.O_WRONLY|os.O_CREATE|os.O_EXCL|os.O_APPEND, 0o600)
+	if err != nil {
+		return false, errors.Join(fmt.Errorf("create service log: %w", err), restorePreserved())
+	}
+	newInfo, statErr := newFile.Stat()
+	singleLink := statErr == nil && SingleLinkFile(newFile, newInfo)
+	fileID := ""
+	idOK := false
+	if statErr == nil {
+		fileID, idOK = FileIdentity(newFile, newInfo)
+	}
+	closeErr := newFile.Close()
+	failNew := func(cause error) error {
+		ret := cause
+		if statErr == nil && newInfo != nil && sameOwnedRegularFileInRoot(dir, dirInfo, dirRoot, base, newInfo) {
+			if removeErr := dirRoot.Remove(base); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+				ret = errors.Join(ret, removeErr)
+			}
+		}
+		return errors.Join(ret, restorePreserved())
+	}
+	if err := errors.Join(statErr, closeErr); err != nil {
+		return false, failNew(fmt.Errorf("verify service log: %w", err))
+	}
+	if !newInfo.Mode().IsRegular() || !singleLink || !sameOwnedRegularFileInRoot(dir, dirInfo, dirRoot, base, newInfo) {
+		return false, failNew(fmt.Errorf("create service log: %s changed during open", base))
+	}
+	if !idOK || fileID == "" {
+		return false, failNew(fmt.Errorf("verify service log identity: %s identity unavailable", base))
+	}
+	written, markerErr := WriteActiveLogMarkerInRoot(dir, dirInfo, dirRoot, base, installID, fileID, newInfo, false)
+	if markerErr != nil {
+		return false, failNew(fmt.Errorf("record service log identity: %w", markerErr))
+	}
+	if !written {
+		return false, failNew(fmt.Errorf("record service log identity: %s changed during open", base))
+	}
+	return true, nil
 }
 
 type ActiveLogMarker struct {

@@ -126,15 +126,22 @@ func startBootServiceLogRetention(ctx context.Context, cfg BootConfig) func() {
 	if stderr == nil {
 		stderr = os.Stderr
 	}
-	return startServiceLogRetention(ctx, string(manager), cfg.Global.Path, runtimeLogRotation(cfg.Runtime), stdout, stderr)
+	return startServiceLogRetentionWithInterval(ctx, string(manager), cfg.Global.Path, runtimeLogRotation(cfg.Runtime), stdout, stderr, cfg.serviceLogRetentionInterval)
 }
 
 func startServiceLogRetention(ctx context.Context, manager, configPath string, rotation logRotation, stdout, stderr *os.File) func() {
+	return startServiceLogRetentionWithInterval(ctx, manager, configPath, rotation, stdout, stderr, serviceLogRetentionInterval)
+}
+
+func startServiceLogRetentionWithInterval(ctx context.Context, manager, configPath string, rotation logRotation, stdout, stderr *os.File, interval time.Duration) func() {
 	if manager != string(service.ManagerLaunchd) && manager != string(service.ManagerSystemd) && manager != string(service.ManagerScheduledTask) {
 		return func() {}
 	}
 	if strings.TrimSpace(configPath) == "" {
 		return func() {}
+	}
+	if interval <= 0 {
+		interval = serviceLogRetentionInterval
 	}
 	if rotation.MaxSizeBytes <= 0 {
 		rotation.MaxSizeBytes = int64(defaultRuntimeLogMaxSizeBytes)
@@ -163,7 +170,7 @@ func startServiceLogRetention(ctx context.Context, manager, configPath string, r
 				}
 			}
 		}()
-		ticker := time.NewTicker(serviceLogRetentionInterval)
+		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 		for {
 			select {
@@ -242,6 +249,9 @@ func (log *serviceLog) retainWithCopy(rotation logRotation, copySnapshot func(io
 		return errors.Join(err, log.close())
 	}
 	if !ownedActive {
+		if upgradeErr := upgradeUnmarkedActiveLogInRoot(dir, dirInfo, dirRoot, base, installID, streamInfo); upgradeErr != nil {
+			return errors.Join(upgradeErr, log.close())
+		}
 		return log.close()
 	}
 	recoveredCompact, owned, err := log.recoverPendingCompactInRoot(dir, dirInfo, dirRoot, base, installID, streamID, streamInfo, rotation.MaxSizeBytes)
@@ -3211,6 +3221,29 @@ func ensureActiveLogIdentityInRoot(dir string, dirInfo os.FileInfo, dirRoot *os.
 	}
 	written, err := service.WriteActiveLogMarkerInRoot(dir, dirInfo, dirRoot, base, installID, streamID, streamInfo, false)
 	return installID, written, err
+}
+
+func upgradeUnmarkedActiveLogInRoot(dir string, dirInfo os.FileInfo, dirRoot *os.Root, base, installID string, streamInfo os.FileInfo) error {
+	if installID == "" || !sameOwnedRegularFileInRoot(dir, dirInfo, dirRoot, base, streamInfo) {
+		return nil
+	}
+	_, activeExists, _, err := service.ReadActiveLogMarkerInRoot(dirRoot, base)
+	if err != nil || activeExists {
+		return err
+	}
+	_, compactExists, _, err := readServiceLogCompactMarkerInRoot(dirRoot, base)
+	if err != nil || compactExists {
+		return err
+	}
+	slotMarker, slotExists, slotValid, err := readServiceLogSlotMarkerInRoot(dirRoot, serviceLogSlotMarkerName(base, 1))
+	if err != nil {
+		return err
+	}
+	if slotExists && (!slotValid || !slotMarker.matchesOwner(installID, 1)) {
+		return nil
+	}
+	_, err = service.UpgradeUnmarkedServiceLogInRoot(dir, dirInfo, dirRoot, base, installID, streamInfo)
+	return err
 }
 
 func hasIndependentStreamOwnershipInRoot(dirRoot *os.Root, base, installID, streamID string) (bool, error) {
