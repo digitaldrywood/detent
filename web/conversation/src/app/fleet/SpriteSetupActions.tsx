@@ -50,8 +50,22 @@ const RECONCILED_SPRITE_MEMBER_STATUSES = new Set([
   "sleeping",
 ]);
 
+const READY_SPRITE_MEMBER_STATUSES = new Set(["ready", "sleeping"]);
+
 function hasReconciledMemberReadiness(spriteMember?: SpritePoolMember): boolean {
   return Boolean(spriteMember?.status && RECONCILED_SPRITE_MEMBER_STATUSES.has(spriteMember.status));
+}
+
+function isReadyForScopedProject(
+  projectId: string,
+  spriteMember?: SpritePoolMember,
+): boolean {
+  return Boolean(
+    spriteMember?.status &&
+      READY_SPRITE_MEMBER_STATUSES.has(spriteMember.status) &&
+      spriteMember.allocation_project_id &&
+      spriteMember.allocation_project_id === projectId,
+  );
 }
 
 function matchesSpriteMemberScope(
@@ -113,7 +127,12 @@ export function reconcileSpriteProjectCheckouts(
   const next: Record<string, NonNullable<FleetRunner["project_checkouts"]>[string]> = {};
   for (const [projectId, checkout] of Object.entries(projectCheckouts)) {
     if (isClearedScopedGitHubCheckout(projectId, checkout, spriteMember)) {
-      next[projectId] = { status: "ready" };
+      next[projectId] = isReadyForScopedProject(projectId, spriteMember)
+        ? { status: "ready" }
+        : {
+            status: checkout.status,
+            ...(checkout.message !== undefined ? { message: checkout.message } : {}),
+          };
       changed = true;
     } else {
       next[projectId] = checkout;

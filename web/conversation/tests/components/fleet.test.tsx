@@ -1846,11 +1846,12 @@ describe("Sprite setup and attention commands", () => {
     expect(screen.queryByText("gh auth login --hostname github.com --git-protocol https")).toBeNull();
     expect(screen.queryByText("gh auth setup-git")).toBeNull();
     expect(screen.queryByText("gh auth login")).toBeNull();
-    expect(screen.queryByText("Checkout unavailable")).toBeNull();
-    expect(within(screen.getByRole("region", { name: "Allowed projects" })).getByText("Checkout ready")).toBeTruthy();
+    const claudePendingProjects = within(screen.getByRole("region", { name: "Allowed projects" }));
+    expect(claudePendingProjects.getByText("Checkout unavailable")).toBeTruthy();
+    expect(claudePendingProjects.queryByText("Checkout ready")).toBeNull();
     expect(screen.queryByTestId("sprite-commit-signing-guidance")).toBeNull();
 
-    // Signing-only member clears earlier failed checkout and Codex login on RunnerDetailPage.
+    // Signing-only member removes obsolete login commands while preserving current project checkout status.
     detailView.rerender(
       <RunnerDetailPage
         runner={mixedReadinessRunner}
@@ -1868,8 +1869,25 @@ describe("Sprite setup and attention commands", () => {
     expect(signingDetailActions.queryByText("gh auth login --hostname github.com --git-protocol https")).toBeNull();
     expect(signingDetailActions.queryByText("gh auth setup-git")).toBeNull();
     expect(screen.queryByText("gh auth login")).toBeNull();
-    expect(screen.queryByText("Checkout unavailable")).toBeNull();
+    const signingPendingProjects = within(screen.getByRole("region", { name: "Allowed projects" }));
+    expect(signingPendingProjects.getByText("Checkout unavailable")).toBeTruthy();
+    expect(signingPendingProjects.queryByText("Checkout ready")).toBeNull();
+
+    // Once the fleet reports a ready project checkout alongside signing-only setup, Allowed projects shows Checkout ready.
+    detailView.rerender(
+      <RunnerDetailPage
+        runner={{
+          ...mixedReadinessRunner,
+          project_checkouts: { prj_known: { status: "ready" } },
+        }}
+        spriteMember={signingOnlyMember}
+        projects={PROJECTS}
+        editable={false}
+        onClose={vi.fn()}
+      />,
+    );
     expect(within(screen.getByRole("region", { name: "Allowed projects" })).getByText("Checkout ready")).toBeTruthy();
+    expect(screen.queryByText("gh auth login")).toBeNull();
 
     // Ready member clears all setup actions and retained signing/provider problems on RunnerDetailPage.
     detailView.rerender(
@@ -1893,7 +1911,7 @@ describe("Sprite setup and attention commands", () => {
     expect(screen.queryByText("Commit signing unavailable")).toBeNull();
     expect(screen.queryByText("Provider sign-in needed")).toBeNull();
 
-    // Unresolved GitHub member keeps Checkout unavailable and gh auth login in the affected project row.
+    // Authentication failure followed by a checkout timeout: GitHub login disappears while the project stays unavailable.
     const githubPendingMember: SpritePoolMember = {
       ...claudeOnlyPendingMember,
       status: "awaiting_login",
@@ -1911,6 +1929,27 @@ describe("Sprite setup and attention commands", () => {
     const githubPendingProjects = within(screen.getByRole("region", { name: "Allowed projects" }));
     expect(githubPendingProjects.getByText("Checkout unavailable")).toBeTruthy();
     expect(githubPendingProjects.getByText("gh auth login")).toBeTruthy();
+
+    const checkoutTimeoutMember: SpritePoolMember = {
+      ...claudeOnlyPendingMember,
+      status: "awaiting_setup",
+      waiting_for: [],
+    };
+    detailView.rerender(
+      <RunnerDetailPage
+        runner={mixedReadinessRunner}
+        spriteMember={checkoutTimeoutMember}
+        projects={PROJECTS}
+        editable={false}
+        onClose={vi.fn()}
+      />,
+    );
+    const timeoutProjects = within(screen.getByRole("region", { name: "Allowed projects" }));
+    expect(timeoutProjects.getByText("Checkout unavailable")).toBeTruthy();
+    expect(timeoutProjects.queryByText("Checkout ready")).toBeNull();
+    expect(timeoutProjects.queryByText("gh auth login")).toBeNull();
+    expect(screen.queryByText("gh auth login --hostname github.com --git-protocol https")).toBeNull();
+    expect(screen.queryByText("gh auth setup-git")).toBeNull();
 
     // Multi-project runner: scoped member readiness clears only its own project row while another project's checkout failure stays visible.
     const multiProjectRunner = {
