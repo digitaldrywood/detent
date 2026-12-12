@@ -741,19 +741,46 @@ func parseClaudeCommandProfile(command string, lookupEnv func(string) (string, b
 		return "", true
 	}
 	var (
-		hasExplicitDir bool
-		effectiveDir   string
-		expandTilde    bool
-		clearedEnv     bool
+		hasExplicitDir   bool
+		effectiveDir     string
+		expandDirTilde   bool
+		clearedConfigDir bool
+		hasExplicitHome  bool
+		effectiveHome    string
+		expandHomeTilde  bool
+		clearedHome      bool
 	)
 	recordAssignment := func(word shellWord) {
 		name, value, found := strings.Cut(word.text, "=")
-		if !found || name != "CLAUDE_CONFIG_DIR" {
+		if !found {
 			return
 		}
-		hasExplicitDir = true
-		effectiveDir = value
-		expandTilde = word.leadingTilde
+		switch name {
+		case "CLAUDE_CONFIG_DIR":
+			hasExplicitDir = true
+			clearedConfigDir = false
+			effectiveDir = value
+			expandDirTilde = word.leadingTilde
+		case "HOME":
+			hasExplicitHome = true
+			clearedHome = false
+			effectiveHome = value
+			expandHomeTilde = word.leadingTilde
+		}
+	}
+	clearVar := func(name string) {
+		switch name {
+		case "CLAUDE_CONFIG_DIR":
+			clearedConfigDir = true
+			hasExplicitDir = false
+			effectiveDir = ""
+			expandDirTilde = false
+		case "HOME":
+			clearedHome = true
+			hasExplicitHome = false
+			effectiveHome = ""
+			expandHomeTilde = false
+		}
 	}
 	i := 0
 	for i < len(words) && isShellEnvAssignment(words[i].text) {
@@ -769,10 +796,8 @@ func parseClaudeCommandProfile(command string, lookupEnv func(string) (string, b
 				break
 			}
 			if tok == "-i" || tok == "-" {
-				clearedEnv = true
-				hasExplicitDir = false
-				effectiveDir = ""
-				expandTilde = false
+				clearVar("CLAUDE_CONFIG_DIR")
+				clearVar("HOME")
 				i++
 				continue
 			}
@@ -780,22 +805,12 @@ func parseClaudeCommandProfile(command string, lookupEnv func(string) (string, b
 				if i+1 >= len(words) {
 					return "", true
 				}
-				if words[i+1].text == "CLAUDE_CONFIG_DIR" {
-					clearedEnv = true
-					hasExplicitDir = false
-					effectiveDir = ""
-					expandTilde = false
-				}
+				clearVar(words[i+1].text)
 				i += 2
 				continue
 			}
 			if strings.HasPrefix(tok, "-u") && len(tok) > 2 {
-				if strings.TrimPrefix(tok, "-u") == "CLAUDE_CONFIG_DIR" {
-					clearedEnv = true
-					hasExplicitDir = false
-					effectiveDir = ""
-					expandTilde = false
-				}
+				clearVar(strings.TrimPrefix(tok, "-u"))
 				i++
 				continue
 			}
@@ -817,29 +832,55 @@ func parseClaudeCommandProfile(command string, lookupEnv func(string) (string, b
 	if isShellExecutable(executable) {
 		return "", true
 	}
-	if !hasExplicitDir {
-		if clearedEnv || !isDefaultClaudeExecutable(executable) {
-			return "", true
+	resolveDir := func(raw string, expandTilde bool) (string, bool) {
+		dir := strings.TrimSpace(raw)
+		if dir == "" {
+			return "", false
 		}
-		return "", false
-	}
-	dir := strings.TrimSpace(effectiveDir)
-	if dir == "" {
-		return "", true
-	}
-	if expandTilde && (dir == "~" || strings.HasPrefix(dir, "~/")) {
-		if userHomeDir == nil {
-			userHomeDir = os.UserHomeDir
-		}
-		home, err := userHomeDir()
-		if err == nil && strings.TrimSpace(home) != "" {
+		if expandTilde && (dir == "~" || strings.HasPrefix(dir, "~/")) {
+			if userHomeDir == nil {
+				userHomeDir = os.UserHomeDir
+			}
+			home, err := userHomeDir()
+			if err != nil || strings.TrimSpace(home) == "" {
+				return "", false
+			}
 			dir = filepath.Join(home, strings.TrimPrefix(strings.TrimPrefix(dir, "~"), "/"))
 		}
+		if abs, err := filepath.Abs(dir); err == nil {
+			return filepath.Clean(abs), true
+		}
+		return filepath.Clean(dir), true
 	}
-	if abs, err := filepath.Abs(dir); err == nil {
-		return filepath.Clean(abs), false
+	if hasExplicitDir {
+		if strings.TrimSpace(effectiveDir) != "" {
+			dir, ok := resolveDir(effectiveDir, expandDirTilde)
+			if !ok {
+				return "", true
+			}
+			return dir, false
+		}
+		clearedConfigDir = true
 	}
-	return filepath.Clean(dir), false
+	if !isDefaultClaudeExecutable(executable) {
+		return "", true
+	}
+	if !clearedConfigDir {
+		if ambientDir, ok := lookupEnv("CLAUDE_CONFIG_DIR"); ok && strings.TrimSpace(ambientDir) != "" {
+			return "", false
+		}
+	}
+	if hasExplicitHome {
+		homeDir, ok := resolveDir(effectiveHome, expandHomeTilde)
+		if !ok {
+			return "", true
+		}
+		return filepath.Join(homeDir, ".claude"), false
+	}
+	if clearedConfigDir || clearedHome {
+		return "", true
+	}
+	return "", false
 }
 
 func isEnvCommand(word string) bool {

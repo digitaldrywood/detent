@@ -1081,6 +1081,194 @@ func TestClaudeWrapperDoesNotInheritAmbientDefaultProfile(t *testing.T) {
 	}
 }
 
+func TestParseClaudeCommandProfileHomeOverride(t *testing.T) {
+	homeA := filepath.Join(t.TempDir(), "home-a")
+	homeB := filepath.Join(t.TempDir(), "home-b")
+	explicitDir := filepath.Join(t.TempDir(), "explicit")
+	runnerHome := filepath.Join(t.TempDir(), "runner-home")
+
+	cases := []struct {
+		name        string
+		command     string
+		ambientEnv  map[string]string
+		wantDir     string
+		wantDisable bool
+	}{
+		{
+			name:        "HOME override selects overridden home .claude",
+			command:     fmt.Sprintf("HOME=%q claude", homeB),
+			wantDir:     filepath.Join(homeB, ".claude"),
+			wantDisable: false,
+		},
+		{
+			name:        "env HOME override selects overridden home .claude",
+			command:     fmt.Sprintf("env HOME=%q claude", homeB),
+			wantDir:     filepath.Join(homeB, ".claude"),
+			wantDisable: false,
+		},
+		{
+			name:        "last HOME assignment wins",
+			command:     fmt.Sprintf("HOME=%q env HOME=%q claude", homeA, homeB),
+			wantDir:     filepath.Join(homeB, ".claude"),
+			wantDisable: false,
+		},
+		{
+			name:        "CLAUDE_CONFIG_DIR takes precedence over HOME",
+			command:     fmt.Sprintf("HOME=%q CLAUDE_CONFIG_DIR=%q claude", homeB, explicitDir),
+			wantDir:     explicitDir,
+			wantDisable: false,
+		},
+		{
+			name:        "ambient CLAUDE_CONFIG_DIR takes precedence over command HOME when not cleared",
+			command:     fmt.Sprintf("HOME=%q claude", homeB),
+			ambientEnv:  map[string]string{"CLAUDE_CONFIG_DIR": explicitDir},
+			wantDir:     "",
+			wantDisable: false,
+		},
+		{
+			name:        "env -u CLAUDE_CONFIG_DIR with HOME uses command HOME despite ambient CLAUDE_CONFIG_DIR",
+			command:     fmt.Sprintf("env -u CLAUDE_CONFIG_DIR HOME=%q claude", homeB),
+			ambientEnv:  map[string]string{"CLAUDE_CONFIG_DIR": explicitDir},
+			wantDir:     filepath.Join(homeB, ".claude"),
+			wantDisable: false,
+		},
+		{
+			name:        "env -i with HOME uses command HOME despite ambient CLAUDE_CONFIG_DIR",
+			command:     fmt.Sprintf("env -i HOME=%q claude", homeB),
+			ambientEnv:  map[string]string{"CLAUDE_CONFIG_DIR": explicitDir},
+			wantDir:     filepath.Join(homeB, ".claude"),
+			wantDisable: false,
+		},
+		{
+			name:        "empty CLAUDE_CONFIG_DIR with HOME uses command HOME",
+			command:     fmt.Sprintf("CLAUDE_CONFIG_DIR= HOME=%q claude", homeB),
+			ambientEnv:  map[string]string{"CLAUDE_CONFIG_DIR": explicitDir},
+			wantDir:     filepath.Join(homeB, ".claude"),
+			wantDisable: false,
+		},
+		{
+			name:        "HOME tilde expands against runner home",
+			command:     "HOME=~/design-profile claude",
+			wantDir:     filepath.Join(runnerHome, "design-profile", ".claude"),
+			wantDisable: false,
+		},
+		{
+			name:        "unset HOME disables default fallback",
+			command:     "env -u HOME claude",
+			wantDir:     "",
+			wantDisable: true,
+		},
+		{
+			name:        "empty HOME disables default fallback",
+			command:     "HOME= claude",
+			wantDir:     "",
+			wantDisable: true,
+		},
+		{
+			name:        "wrapper with HOME override disables default fallback",
+			command:     fmt.Sprintf("HOME=%q /usr/local/bin/claude-wrapper", homeB),
+			wantDir:     "",
+			wantDisable: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			lookup := func(key string) (string, bool) {
+				v, ok := tc.ambientEnv[key]
+				return v, ok
+			}
+			gotDir, gotDisable := parseClaudeCommandProfile(tc.command, lookup, func() (string, error) {
+				return runnerHome, nil
+			})
+			if gotDir != tc.wantDir || gotDisable != tc.wantDisable {
+				t.Fatalf("parseClaudeCommandProfile(%q) = (%q, %t), want (%q, %t)",
+					tc.command, gotDir, gotDisable, tc.wantDir, tc.wantDisable)
+			}
+		})
+	}
+}
+
+func TestClaudeHomeOverrideReadsMatchingAccountAndUsage(t *testing.T) {
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	root := t.TempDir()
+	runnerHome := filepath.Join(root, "runner-home")
+	designHome := filepath.Join(root, "design-home")
+	for _, home := range []string{runnerHome, designHome} {
+		if err := os.MkdirAll(filepath.Join(home, ".claude"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	validExpiry := now.Add(time.Hour).UnixMilli()
+	if err := os.WriteFile(filepath.Join(runnerHome, ".claude", ".credentials.json"),
+		[]byte(fmt.Sprintf(`{"claudeAiOauth":{"accessToken":"tok-runner","expiresAt":%d}}`, validExpiry)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(designHome, ".claude", ".credentials.json"),
+		[]byte(fmt.Sprintf(`{"claudeAiOauth":{"accessToken":"tok-design","expiresAt":%d}}`, validExpiry)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", runnerHome)
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
+
+	binDir := filepath.Join(root, "bin")
+	if err := os.MkdirAll(binDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	claudeBin := filepath.Join(binDir, "claude")
+	script := fmt.Sprintf("#!/bin/sh\nif [ \"$HOME\" = %q ]; then\n  printf '{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"email\":\"runner@example.com\"}'\nelif [ \"$HOME\" = %q ]; then\n  printf '{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"email\":\"design@example.com\"}'\nelse\n  exit 1\nfi\n", runnerHome, designHome)
+	if err := os.WriteFile(claudeBin, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	reset5h := now.Add(3 * time.Hour).Format(time.RFC3339)
+	reset7d := now.Add(96 * time.Hour).Format(time.RFC3339)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Header.Get("Authorization") {
+		case "Bearer tok-runner":
+			_, _ = fmt.Fprintf(w, `{"five_hour":{"utilization":15,"resets_at":%q},"seven_day":{"utilization":42,"resets_at":%q}}`, reset5h, reset7d)
+		case "Bearer tok-design":
+			_, _ = fmt.Fprintf(w, `{"five_hour":{"utilization":75,"resets_at":%q},"seven_day":{"utilization":88,"resets_at":%q}}`, reset5h, reset7d)
+		default:
+			w.WriteHeader(http.StatusUnauthorized)
+		}
+	}))
+	t.Cleanup(server.Close)
+
+	client := &http.Client{Transport: &http.Transport{}}
+	t.Cleanup(client.CloseIdleConnections)
+
+	overrides := claudecode.Options{
+		UsageURL:   server.URL,
+		HTTPClient: client,
+		Now:        func() time.Time { return now },
+	}
+	defaultBackend, err := buildClaudeAgentBackendWithOptions(claudeBin, workflowconfig.ClaudeCodeOptions{}, overrides)
+	if err != nil {
+		t.Fatalf("buildClaudeAgentBackendWithOptions(default) error = %v", err)
+	}
+	designBackend, err := buildClaudeAgentBackendWithOptions(fmt.Sprintf("HOME=%q %q", designHome, claudeBin), workflowconfig.ClaudeCodeOptions{}, overrides)
+	if err != nil {
+		t.Fatalf("buildClaudeAgentBackendWithOptions(design) error = %v", err)
+	}
+
+	defaultObs, err := defaultBackend.(runner.AgentCapacityReader).ReadCapacity(t.Context())
+	if err != nil {
+		t.Fatalf("default ReadCapacity() error = %v", err)
+	}
+	designObs, err := designBackend.(runner.AgentCapacityReader).ReadCapacity(t.Context())
+	if err != nil {
+		t.Fatalf("design ReadCapacity() error = %v", err)
+	}
+
+	if defaultObs.AccountLabel != "runner@example.com" || defaultObs.RateLimits == nil || defaultObs.RateLimits.Primary == nil || *defaultObs.RateLimits.Primary.PercentUsed != 15 || *defaultObs.RateLimits.Secondary.PercentUsed != 42 {
+		t.Fatalf("default observation = %+v, want runner@example.com with 15%%/42%%", defaultObs)
+	}
+	if designObs.AccountLabel != "design@example.com" || designObs.RateLimits == nil || designObs.RateLimits.Primary == nil || *designObs.RateLimits.Primary.PercentUsed != 75 || *designObs.RateLimits.Secondary.PercentUsed != 88 {
+		t.Fatalf("design observation = %+v, want design@example.com with 75%%/88%%", designObs)
+	}
+}
+
 type fakeAntigravityCapacityBackend struct {
 	read func(context.Context) (runner.CapacityObservation, error)
 }
