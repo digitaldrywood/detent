@@ -131,6 +131,9 @@ func TestRemoteRunnerWorkspaceLane(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			cfg.Global.Memory.PressureSomeAvg60Threshold = 1_000_000
+			cfg.Global.IO.PressureFullAvg10Threshold = 1_000_000
+			cfg.Global.CPU.PressureSomeAvg10Threshold = 1_000_000
 			cfg.Path = ""
 			cfg.Projects = []globalconfig.Project{selected}
 			cfg.Client = globalconfig.HubClient{
