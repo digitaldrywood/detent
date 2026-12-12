@@ -107,6 +107,7 @@ func (s *Service) readNativeRecoveryFactsTenant(ctx context.Context, scope hubsc
 	var attemptPage leasestore.AttemptPage
 	var progressAttempts []leasestore.Attempt
 	var checkpointCandidates []checkpointAttemptCandidate
+	var unresolvedCheckpoints bool
 	var landingReceipt eventstore.LandingReceipt
 	var latestAttemptID string
 	var events []eventstore.Event
@@ -266,10 +267,11 @@ func (s *Service) readNativeRecoveryFactsTenant(ctx context.Context, scope hubsc
 		if err != nil {
 			return err
 		}
-		sources, err := checkpointReader.RecoverySourceAttempts(ctx, row.ID)
+		sources, more, err := checkpointReader.RecoverySourceAttempts(ctx, row.ID)
 		if err != nil {
 			return err
 		}
+		unresolvedCheckpoints = more
 		orderedAttempts := latestPage.Items
 		for _, attempt := range sources {
 			if len(orderedAttempts) == 0 || orderedAttempts[0].ID != attempt.ID {
@@ -508,6 +510,9 @@ func (s *Service) readNativeRecoveryFactsTenant(ctx context.Context, scope hubsc
 			sourceAttemptID = candidate.attempt.ID
 			break
 		}
+	}
+	if sourceAttemptID == "" && unresolvedCheckpoints {
+		return result, hubapi.NativeRunEventStorageUnavailable()
 	}
 	if result.ChangeDetail != nil && len(result.ChangeDetail.Versions) == 1 {
 		changeAttemptID = result.ChangeDetail.Versions[0].AttemptID

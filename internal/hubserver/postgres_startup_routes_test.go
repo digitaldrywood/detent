@@ -1324,7 +1324,7 @@ func (r postgresSourceRecoveryReader) RunnerRecoveryEligibility(ctx context.Cont
 	}).RunnerRecoveryEligibility(ctx, project, item)
 }
 
-func (r postgresSourceRecoveryReader) RecoverySourceAttempts(ctx context.Context, issue int64) ([]leasestore.Attempt, error) {
+func (r postgresSourceRecoveryReader) RecoverySourceAttempts(ctx context.Context, issue int64) ([]leasestore.Attempt, bool, error) {
 	return r.Reader.(leasestore.CheckpointAttemptReader).RecoverySourceAttempts(ctx, issue)
 }
 
@@ -1405,7 +1405,7 @@ func (r postgresProgressReceiptReader) Receipt(ctx context.Context, actor, opera
 	return r.Reader.Receipt(ctx, actor, operation, key)
 }
 
-func (r postgresProgressReceiptReader) RecoverySourceAttempts(ctx context.Context, issue int64) ([]leasestore.Attempt, error) {
+func (r postgresProgressReceiptReader) RecoverySourceAttempts(ctx context.Context, issue int64) ([]leasestore.Attempt, bool, error) {
 	return r.Reader.(leasestore.CheckpointAttemptReader).RecoverySourceAttempts(ctx, issue)
 }
 

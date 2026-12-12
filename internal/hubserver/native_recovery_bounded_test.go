@@ -26,6 +26,7 @@ func TestNativeRecoveryBoundedNonSourceCheckpoints(t *testing.T) {
 		missingRun     bool
 		noHandoff      bool
 		pendingPush    bool
+		unprojected    int
 		newerEffect    string
 		outage         bool
 		wrongFence     bool
@@ -44,6 +45,8 @@ func TestNativeRecoveryBoundedNonSourceCheckpoints(t *testing.T) {
 		{name: "temporary storage outage retries", prependSource: true, outage: true, skipCleanAfter: true, wantError: http.StatusServiceUnavailable},
 		{name: "surviving run preserves pending push without event handoff", prependSource: true, pendingPush: true, noHandoff: true, skipCleanAfter: true, wantSourceID: "attempt_source_0000"},
 		{name: "pending push beyond optional history is recovered", prependSource: true, pendingPush: true, nullCleanFlags: true, beyondBudget: true, wantSourceID: "attempt_source_0000"},
+		{name: "unprojected pending push behind clean legacy checkpoints", prependSource: true, pendingPush: true, nullCleanFlags: true, beyondBudget: true, unprojected: 2, wantSourceID: "attempt_source_0000"},
+		{name: "unprojected push backlog retries until projection catches up", prependSource: true, pendingPush: true, nullCleanFlags: true, beyondBudget: true, unprojected: corestore.MaxPageSize + 1, wantSourceID: "attempt_source_0000"},
 		{name: "lost pending push requires reconciliation", prependSource: true, pendingPush: true, missingRun: true, corruptSource: true, skipCleanAfter: true, wantError: http.StatusServiceUnavailable},
 		{name: "wrong fence cannot supply a missing run", prependSource: true, missingRun: true, wrongFence: true, skipCleanAfter: true, wantError: http.StatusInternalServerError},
 		{name: "older source checkpoint behind 205 non-source checkpoints", prependSource: true, wantSourceID: "attempt_source_0000"},
@@ -86,6 +89,7 @@ func TestNativeRecoveryBoundedNonSourceCheckpoints(t *testing.T) {
 				t.Fatal(err)
 			}
 
+			unprojected := tc.unprojected
 			recordCheckpoint := func(attemptID, leaseID, eventID string, ts time.Time, checkpoint *tracker.NativeCheckpoint) (string, string, string) {
 				t.Helper()
 				cpRaw, err := json.Marshal(checkpoint)
@@ -147,6 +151,11 @@ func TestNativeRecoveryBoundedNonSourceCheckpoints(t *testing.T) {
 				}
 				ev.WorkItemID = f.issue.WorkItemID
 				ev.AttemptID = attemptID
+				if unprojected > 0 {
+					unprojected--
+					ev.PushKnown = false
+					ev.PushExternalEffect, ev.PushEffectState = "", ""
+				}
 				preserves := checkpoint.PreservesSource()
 				if err := f.service.config.TenantRepository.WriteTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(w tenantstore.Writer) error {
 					if _, err := w.AppendEvent(t.Context(), ev); err != nil {
@@ -232,7 +241,7 @@ func TestNativeRecoveryBoundedNonSourceCheckpoints(t *testing.T) {
 						now.Add(time.Duration(i+1)*time.Second),
 						cleanCP,
 					)
-					if i == 1 && tc.beyondBudget {
+					if i == max(1, tc.unprojected) && tc.beyondBudget {
 						olderCleanEvent = eventKey
 					}
 				}
@@ -253,6 +262,13 @@ func TestNativeRecoveryBoundedNonSourceCheckpoints(t *testing.T) {
 				url += "&projection=bounded"
 			}
 			resp := performHubAPIRequest(t, f.service, http.MethodGet, url, worker, nil)
+			if tc.unprojected > corestore.MaxPageSize {
+				requireNativeStatus(t, resp, http.StatusServiceUnavailable)
+				if err := f.service.populateClaimRecoveryProjections(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				resp = performHubAPIRequest(t, f.service, http.MethodGet, url, worker, nil)
+			}
 			if tc.wantError != 0 {
 				requireNativeStatus(t, resp, tc.wantError)
 				return
