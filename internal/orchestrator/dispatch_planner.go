@@ -145,9 +145,6 @@ func (p dispatchPlanner) plan(
 	evaluated := 0
 	for index, issue := range plannedCandidates {
 		queuePosition := index + 1
-		if correctableDispatchEscalated(state, issue.ID, dispatchSkipOwnershipAssigneeRequired) {
-			continue
-		}
 		if !mergeControlAvailable && p.hardAvailableSlots(state) == 0 && p.readyMergeControlCandidate(state, issue) {
 			logDecision(dispatchPlanDecision{Issue: issue, QueuePosition: queuePosition, SkipReason: dispatchSkipMergeControlLimit})
 			continue
