@@ -1307,3 +1307,146 @@ func TestExceptionalUpdateDrainStopsNativeClaims(t *testing.T) {
 		})
 	}
 }
+
+func TestEnrolledUpdateCoordinatorCoalescesWithoutBlockingHeartbeats(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 12, 16, 30, 0, 0, time.UTC)
+	running := runnerauth.BuildEvidence{
+		Version:         "1.2.1",
+		Commit:          strings.Repeat("a", 40),
+		Source:          "release",
+		SHA256:          strings.Repeat("b", 64),
+		OS:              "linux",
+		Architecture:    "amd64",
+		VerifiedRelease: true,
+		ObservedAt:      now,
+	}
+	drainStarted := make(chan struct{})
+	releaseDrain := make(chan struct{})
+	appliedCh := make(chan struct{}, 2)
+	var appliedVersions []string
+	var appliedMu sync.Mutex
+	var drainCount atomic.Int32
+	var restartCalls atomic.Int32
+	firstRestartDeclined := make(chan struct{})
+	secondRestartSucceeded := make(chan struct{})
+
+	updater := urgentRuntimeUpdater{
+		apply: func(_ context.Context, opts detentupdate.ApplyOptions) (detentupdate.Status, error) {
+			appliedMu.Lock()
+			appliedVersions = append(appliedVersions, opts.ExpectedVersion)
+			appliedMu.Unlock()
+			appliedCh <- struct{}{}
+			return detentupdate.Status{
+				Action:          detentupdate.ActionUpdated,
+				LatestVersion:   opts.ExpectedVersion,
+				LatestCommit:    strings.Repeat("c", 40),
+				BinarySHA256:    strings.Repeat("d", 64),
+				VerifiedRelease: true,
+				Binary:          "installed-runner",
+			}, nil
+		},
+	}
+	scheduler, err := detentupdate.NewScheduler(detentupdate.SchedulerConfig{
+		CheckInterval: time.Hour,
+		Updater:       updater,
+		RunningBuild:  running,
+		StatePath:     filepath.Join(t.TempDir(), "state.json"),
+		Now:           func() time.Time { return now },
+		ReserveIdle:   func(context.Context) (func(), bool) { return func() {}, true },
+		ReserveDrain: func(ctx context.Context) (func(), error) {
+			if drainCount.Add(1) == 1 {
+				close(drainStarted)
+				select {
+				case <-releaseDrain:
+					return func() {}, errors.New("first drain timed out")
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			}
+			return func() {}, nil
+		},
+		RequestRestart: func(string) bool {
+			if restartCalls.Add(1) == 1 {
+				close(firstRestartDeclined)
+				return false
+			}
+			close(secondRestartSucceeded)
+			return true
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewScheduler() error = %v", err)
+	}
+	scheduler.SetLifecycleReporter(func(context.Context, runnerauth.LifecycleState, string, string, string) error {
+		return nil
+	})
+
+	coordinator := newEnrolledUpdateCoordinator(scheduler)
+	runCtx, cancelRun := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		coordinator.Run(runCtx)
+	}()
+	t.Cleanup(func() {
+		cancelRun()
+		<-done
+	})
+
+	obs := coordinator.Handle(t.Context(), nil)
+	if obs == nil {
+		t.Fatal("initial Handle(nil) = nil")
+	}
+	firstReq := runnerauth.UpdateRequest{
+		ID:                    "update_ordinary_1",
+		Service:               "detent",
+		Version:               "1.2.2",
+		ExpectedBuildRevision: obs.Revision,
+		Release:               true,
+		RequestedAt:           now,
+	}
+	if got := coordinator.Handle(t.Context(), &firstReq); got == nil {
+		t.Fatal("Handle(firstReq) = nil")
+	}
+	<-drainStarted
+
+	secondReq := firstReq
+	secondReq.ID = "update_ordinary_2"
+	secondReq.Version = "1.2.3"
+	secondReq.RequestedAt = now.Add(time.Second)
+	thirdReq := secondReq
+	thirdReq.ID = "update_urgent_3"
+	thirdReq.Version = "1.2.4"
+	thirdReq.Urgent = true
+	thirdReq.ExpectedBuildRevision = ""
+	thirdReq.RequestedAt = now.Add(2 * time.Second)
+
+	if got := coordinator.Handle(t.Context(), &secondReq); got == nil {
+		t.Fatal("Handle(secondReq) blocked or returned nil")
+	}
+	if got := coordinator.Handle(t.Context(), &thirdReq); got == nil {
+		t.Fatal("Handle(thirdReq) blocked or returned nil")
+	}
+	if got := coordinator.Handle(t.Context(), nil); got == nil {
+		t.Fatal("Handle(nil) during drain blocked or returned nil")
+	}
+	close(releaseDrain)
+
+	<-appliedCh
+	<-firstRestartDeclined
+	<-secondRestartSucceeded
+
+	cancelRun()
+	<-done
+
+	appliedMu.Lock()
+	gotVersions := append([]string(nil), appliedVersions...)
+	appliedMu.Unlock()
+	if len(gotVersions) != 1 || gotVersions[0] != "1.2.4" {
+		t.Fatalf("appliedVersions = %v, want [1.2.4]", gotVersions)
+	}
+	if got := restartCalls.Load(); got != 2 {
+		t.Fatalf("restartCalls = %d, want 2", got)
+	}
+}

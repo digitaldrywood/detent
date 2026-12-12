@@ -1323,3 +1323,122 @@ func TestApplyHubRequestAlreadyRunningSkipsDrain(t *testing.T) {
 		})
 	}
 }
+
+func TestEnrolledLifecycleDrainFailureRetriesSameRequestAcrossRestart(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 12, 16, 30, 0, 0, time.UTC)
+	running := runnerauth.BuildEvidence{
+		Version:         "1.2.1",
+		Commit:          strings.Repeat("a", 40),
+		Source:          "release",
+		SHA256:          strings.Repeat("b", 64),
+		OS:              "linux",
+		Architecture:    "amd64",
+		VerifiedRelease: true,
+		ObservedAt:      now,
+	}
+
+	for _, tc := range []struct {
+		name           string
+		drainErr       error
+		applyErr       error
+		wantRetryApply int
+		wantFirstState string
+	}{
+		{
+			name:           "pre-apply drain timeout does not persist refused and retries same request after restart",
+			drainErr:       errors.New("automatic update runtime drain timed out"),
+			wantRetryApply: 1,
+			wantFirstState: "",
+		},
+		{
+			name:           "post-drain apply error persists refused and does not retry same request",
+			applyErr:       errors.New("checksum mismatch"),
+			wantRetryApply: 1,
+			wantFirstState: "refused",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			statePath := filepath.Join(t.TempDir(), "state.json")
+			applyAction := ActionUpdated
+			if tc.applyErr != nil {
+				applyAction = ""
+			}
+			updater := &schedulerUpdaterStub{
+				applyStatus: Status{
+					Action:          applyAction,
+					LatestVersion:   "1.2.2",
+					LatestCommit:    strings.Repeat("c", 40),
+					BinarySHA256:    strings.Repeat("d", 64),
+					VerifiedRelease: true,
+					Binary:          "installed-runner",
+				},
+				applyErr: tc.applyErr,
+			}
+			var drainErr = tc.drainErr
+			var states []runnerauth.LifecycleState
+			makeScheduler := func() *Scheduler {
+				s, err := NewScheduler(SchedulerConfig{
+					CheckInterval:  time.Hour,
+					Updater:        updater,
+					RunningBuild:   running,
+					StatePath:      statePath,
+					Now:            func() time.Time { return now },
+					ReserveIdle:    func(context.Context) (func(), bool) { return func() {}, true },
+					ReserveDrain:   func(context.Context) (func(), error) { return func() {}, drainErr },
+					RequestRestart: func(string) bool { return true },
+				})
+				if err != nil {
+					t.Fatalf("NewScheduler() error = %v", err)
+				}
+				s.SetLifecycleReporter(func(_ context.Context, state runnerauth.LifecycleState, _, _, _ string) error {
+					states = append(states, state)
+					return nil
+				})
+				return s
+			}
+
+			first := makeScheduler()
+			obs := first.EnrolledObservation(running)
+			request := runnerauth.UpdateRequest{
+				ID:                    "update_same_id",
+				Service:               "detent",
+				Version:               "1.2.2",
+				ExpectedBuildRevision: obs.Revision,
+				Release:               true,
+				RequestedAt:           now,
+			}
+			firstResult := first.EnrolledUpdate(t.Context(), running, &request)
+			if tc.wantFirstState == "" {
+				if firstResult.Receipt != nil {
+					t.Fatalf("drain failure persisted receipt = %+v, want nil", firstResult.Receipt)
+				}
+				if firstResult.Pending {
+					t.Fatalf("drain failure set Pending = true, want false")
+				}
+				if !slices.Equal(states, []runnerauth.LifecycleState{runnerauth.LifecycleDraining, runnerauth.LifecycleReady}) {
+					t.Fatalf("lifecycle states = %v, want [draining ready]", states)
+				}
+			} else {
+				if firstResult.Receipt == nil || firstResult.Receipt.Status != tc.wantFirstState {
+					t.Fatalf("apply failure receipt = %+v, want status %q", firstResult.Receipt, tc.wantFirstState)
+				}
+			}
+
+			drainErr = nil
+			updater.applyErr = nil
+			restarted := makeScheduler()
+			secondResult := restarted.EnrolledUpdate(t.Context(), running, &request)
+			if updater.applyCalls != tc.wantRetryApply {
+				t.Fatalf("applyCalls after restart = %d, want %d", updater.applyCalls, tc.wantRetryApply)
+			}
+			if tc.wantFirstState == "" && (secondResult.Receipt == nil || secondResult.Receipt.Status != "restart_requested") {
+				t.Fatalf("retry after restart receipt = %+v, want restart_requested", secondResult.Receipt)
+			}
+			if tc.wantFirstState == "refused" && (secondResult.Receipt == nil || secondResult.Receipt.Status != "refused") {
+				t.Fatalf("refused request after restart receipt = %+v, want refused", secondResult.Receipt)
+			}
+		})
+	}
+}
