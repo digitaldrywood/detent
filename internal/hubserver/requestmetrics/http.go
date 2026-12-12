@@ -59,7 +59,7 @@ func (s *HTTP) AdmitRunnerRequest(c echo.Context, credential hubauth.Credential)
 	m := s.deps.Collector
 	if m != nil && credential.Runner.RunnerID != "" {
 		c.SetRequest(c.Request().WithContext(context.WithValue(c.Request().Context(), RunnerBudgetContext{}, true)))
-		if !RunnerExempt(c.Request().Method, c.Path()) {
+		if !RunnerExempt(c.Request().Method, c.Path()) && !BudgetExempt(c) {
 			var capacity int
 			if s.deps.Repository == nil || m.Organization == "" {
 				return nil, s.deps.Error(c, s.deps.BindingError)

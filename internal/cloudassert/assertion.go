@@ -55,6 +55,7 @@ type Claims struct {
 	Method               string               `json:"method"`
 	Path                 string               `json:"path"`
 	BodyDigest           string               `json:"body"`
+	Preflight            bool                 `json:"preflight,omitempty"`
 	IssuedAt             time.Time            `json:"iat"`
 	ExpiresAt            time.Time            `json:"exp"`
 	ID                   string               `json:"jti"`
@@ -97,20 +98,49 @@ type Verifier struct {
 }
 
 func (v *Verifier) Verify(value, method, path string, body []byte) (Claims, error) {
-	if v == nil || len(value) == 0 || len(value) > maxHeaderBytes {
+	claims, now, err := v.verifyClaims(value, method, path)
+	if err != nil {
+		return Claims{}, err
+	}
+	if !VerifyBodyDigest(claims.BodyDigest, body) {
 		return Claims{}, ErrInvalid
+	}
+	if !v.remember(claims.ID, claims.ExpiresAt, now) {
+		return Claims{}, ErrInvalid
+	}
+	return claims, nil
+}
+
+func (v *Verifier) VerifyHeader(value, method, path string) (Claims, error) {
+	claims, now, err := v.verifyClaims(value, method, path)
+	if err != nil {
+		return Claims{}, err
+	}
+	if !v.remember(claims.ID, claims.ExpiresAt, now) {
+		return Claims{}, ErrInvalid
+	}
+	return claims, nil
+}
+
+func VerifyBodyDigest(expected string, body []byte) bool {
+	return subtle.ConstantTimeCompare([]byte(expected), []byte(BodyDigest(body))) == 1
+}
+
+func (v *Verifier) verifyClaims(value, method, path string) (Claims, time.Time, error) {
+	if v == nil || len(value) == 0 || len(value) > maxHeaderBytes {
+		return Claims{}, time.Time{}, ErrInvalid
 	}
 	encodedPayload, encodedSignature, ok := strings.Cut(value, ".")
 	if !ok {
-		return Claims{}, ErrInvalid
+		return Claims{}, time.Time{}, ErrInvalid
 	}
 	payload, err := base64.RawURLEncoding.DecodeString(encodedPayload)
 	if err != nil {
-		return Claims{}, ErrInvalid
+		return Claims{}, time.Time{}, ErrInvalid
 	}
 	signature, err := base64.RawURLEncoding.DecodeString(encodedSignature)
 	if err != nil || len(signature) != ed25519.SignatureSize {
-		return Claims{}, ErrInvalid
+		return Claims{}, time.Time{}, ErrInvalid
 	}
 	verified := false
 	for _, key := range v.PublicKeys {
@@ -120,37 +150,34 @@ func (v *Verifier) Verify(value, method, path string, body []byte) (Claims, erro
 		}
 	}
 	if !verified {
-		return Claims{}, ErrInvalid
+		return Claims{}, time.Time{}, ErrInvalid
 	}
 	decoder := json.NewDecoder(strings.NewReader(string(payload)))
 	decoder.DisallowUnknownFields()
 	var claims Claims
 	if err := decoder.Decode(&claims); err != nil {
-		return Claims{}, ErrInvalid
+		return Claims{}, time.Time{}, ErrInvalid
 	}
 	now := time.Now()
 	if v.Now != nil {
 		now = v.Now()
 	}
 	if claims.Issuer != v.Issuer || claims.Audience != v.Audience || claims.Generation != v.Generation || claims.Method != method || claims.Path != path || claims.ID == "" || len(claims.ID) > 64 {
-		return Claims{}, ErrInvalid
-	}
-	if subtle.ConstantTimeCompare([]byte(claims.BodyDigest), []byte(BodyDigest(body))) != 1 {
-		return Claims{}, ErrInvalid
+		return Claims{}, time.Time{}, ErrInvalid
 	}
 	if !claims.ExpiresAt.After(claims.IssuedAt) || claims.ExpiresAt.Sub(claims.IssuedAt) > MaxLifetime || claims.IssuedAt.After(now.Add(clockSkew)) || !claims.ExpiresAt.After(now) {
-		return Claims{}, ErrInvalid
+		return Claims{}, time.Time{}, ErrInvalid
 	}
 	if !validKind(claims) {
-		return Claims{}, ErrInvalid
+		return Claims{}, time.Time{}, ErrInvalid
 	}
-	if !v.remember(claims.ID, claims.ExpiresAt, now) {
-		return Claims{}, ErrInvalid
-	}
-	return claims, nil
+	return claims, now, nil
 }
 
 func validKind(claims Claims) bool {
+	if claims.Preflight && claims.Kind != KindMachine {
+		return false
+	}
 	if claims.Key != nil {
 		return claims.Kind == KindKey && claims.Key.Valid() && claims.Subject != "" && claims.ProviderOrganization != "" && validRole(claims.Role) && claims.SupportActor == "" && claims.PlatformRole == "" && claims.Binding == "" && claims.CSRF == "" && claims.ProviderSession == "" && claims.SupportReason == "" && claims.SessionCreatedAt.IsZero() && claims.SessionExpiresAt.IsZero() && claims.AccessExpiresAt.IsZero()
 	}

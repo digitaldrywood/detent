@@ -14,6 +14,7 @@ const (
 	MaxInFlightLargeBodiesPerCaller  = 1
 	MaxInFlightLargeBodiesPerService = 4
 	largeBodyAdmittedContextKey      = "hub_large_body_admitted"
+	runnerBudgetExemptContextKey     = "hub_runner_budget_exempt"
 )
 
 type LargeBodyAdmission struct {
@@ -81,5 +82,19 @@ func LargeBodyAdmitted(c echo.Context) bool {
 func MarkLargeBodyAdmitted(c echo.Context) {
 	if c != nil {
 		c.Set(largeBodyAdmittedContextKey, true)
+	}
+}
+
+func BudgetExempt(c echo.Context) bool {
+	if c == nil {
+		return false
+	}
+	exempt, ok := c.Get(runnerBudgetExemptContextKey).(bool)
+	return ok && exempt
+}
+
+func MarkBudgetExempt(c echo.Context) {
+	if c != nil {
+		c.Set(runnerBudgetExemptContextKey, true)
 	}
 }

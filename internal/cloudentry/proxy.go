@@ -349,7 +349,12 @@ func (s *Service) proxy(c echo.Context) error {
 			largeBodyCaller = organization.ID + ":key:" + key.ID
 		} else if largeBody {
 			_, bearer, _ := strings.Cut(request.Header.Get(echo.HeaderAuthorization), " ")
-			status, responseBody, callErr := s.machineCall(ctx, organization, http.MethodGet, "/organizations/"+organization.ID+"/api/v2/capabilities", nil, bearer)
+			preflightClaims, claimErr := s.claims(organization, cloudassert.KindMachine, http.MethodGet, "/organizations/"+organization.ID+"/api/v2/capabilities", nil)
+			if claimErr != nil {
+				return c.JSON(http.StatusServiceUnavailable, map[string]string{"code": "unavailable", "message": "Service is temporarily unavailable"})
+			}
+			preflightClaims.Preflight = true
+			status, responseBody, callErr := s.signedCall(ctx, organization, preflightClaims, nil, bearer)
 			if callErr != nil {
 				s.config.Logger.WarnContext(ctx, "shared entry machine auth preflight failed", "organization", organization.ID, "error", callErr)
 				return c.JSON(http.StatusBadGateway, map[string]string{"code": "tenant_unavailable", "message": "The organization is temporarily unavailable"})

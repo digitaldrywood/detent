@@ -6,13 +6,16 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/digitaldrywood/detent/internal/apikey"
+	"github.com/digitaldrywood/detent/internal/hubserver"
 	"github.com/digitaldrywood/detent/internal/isolation"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
 	"github.com/digitaldrywood/detent/internal/tracker"
@@ -263,5 +266,56 @@ func TestSharedEntryProxyBoundsConcurrentLargeBodies(t *testing.T) {
 	_ = afterResp.Body.Close()
 	if afterResp.StatusCode == http.StatusServiceUnavailable {
 		t.Fatalf("worker1 proxy slot was not released after stalled request ended")
+	}
+}
+
+func TestSharedEntryPreflightPreservesSingleRunnerBudgetCharge(t *testing.T) {
+	t.Parallel()
+	now := time.Now().UTC()
+	f := newEntryFixtureWithConfig(
+		t,
+		slog.New(slog.DiscardHandler),
+		[]func(*Config){func(cfg *Config) { cfg.Now = func() time.Time { return now } }},
+		func(cfg *hubserver.Config) { cfg.Clock = func() time.Time { return now } },
+	)
+	alice := newBrowser(t, f.service.Handler())
+	if location := alice.Login("/organizations/org_alpha/organization", "user_alice:porg_alpha"); location != "/organizations/org_alpha/organization" {
+		t.Fatalf("post-login location = %q", location)
+	}
+	_, orgPage := alice.Get("/organizations/org_alpha/organization")
+	csrf := csrfFrom(t, orgPage)
+	projectID := createEntryTestProject(t, alice, "Budget Boundary Project", csrf)
+	worker := enrollEntryRunner(t, f, alice, csrf, projectID, "runner-budget.example.test")
+
+	capabilitiesPath := "/organizations/org_alpha/api/v2/capabilities"
+	for i := range 419 {
+		req := httptest.NewRequest(http.MethodGet, testPublicURL+capabilitiesPath, nil)
+		req.Header.Set("Authorization", "Bearer "+worker)
+		rec := httptest.NewRecorder()
+		f.service.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("capabilities call %d status=%d want=%d body=%s", i, rec.Code, http.StatusOK, rec.Body.String())
+		}
+	}
+
+	versionsPath := fmt.Sprintf("/organizations/org_alpha/api/v2/organizations/org_alpha/projects/%s/work-items/wi_example/changes/chg_example/versions", projectID)
+	publishReq := httptest.NewRequest(http.MethodPost, testPublicURL+versionsPath, bytes.NewReader([]byte(`{}`)))
+	publishReq.Header.Set("Authorization", "Bearer "+worker)
+	publishReq.Header.Set("Content-Type", "application/json")
+	publishRec := httptest.NewRecorder()
+	f.service.Handler().ServeHTTP(publishRec, publishReq)
+	if publishRec.Code == http.StatusTooManyRequests {
+		t.Fatalf("large-body request with 1 budget unit remaining was rejected with 429 (preflight double-charged budget): body=%s", publishRec.Body.String())
+	}
+	if publishRec.Code == http.StatusUnauthorized || publishRec.Code == http.StatusServiceUnavailable {
+		t.Fatalf("large-body request unexpectedly failed with status=%d body=%s", publishRec.Code, publishRec.Body.String())
+	}
+
+	exhaustedReq := httptest.NewRequest(http.MethodGet, testPublicURL+capabilitiesPath, nil)
+	exhaustedReq.Header.Set("Authorization", "Bearer "+worker)
+	exhaustedRec := httptest.NewRecorder()
+	f.service.Handler().ServeHTTP(exhaustedRec, exhaustedReq)
+	if exhaustedRec.Code != http.StatusTooManyRequests {
+		t.Fatalf("request after consuming final budget unit status=%d want=%d body=%s", exhaustedRec.Code, http.StatusTooManyRequests, exhaustedRec.Body.String())
 	}
 }

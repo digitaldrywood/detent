@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/apikey"
 	"github.com/digitaldrywood/detent/internal/cloudassert"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/tracker"
@@ -258,7 +259,7 @@ func TestLargeBodyWorkerAdmissionBoundsConcurrentRequests(t *testing.T) {
 
 func TestLargeBodyAdmissionServiceCapAndHostedSharedEntry(t *testing.T) {
 	t.Parallel()
-	now := time.Date(2026, 11, 2, 12, 0, 0, 0, time.UTC)
+	now := time.Now().UTC()
 	f := newHostedSharedFixture(t, func(cfg *Config) { cfg.Clock = func() time.Time { return now } })
 	path := f.base + "/work-items/wi_example/changes/chg_example/versions"
 
@@ -352,7 +353,11 @@ func TestLargeBodyAdmissionServiceCapAndHostedSharedEntry(t *testing.T) {
 	})
 
 	for i := range 4 {
-		<-started[i]
+		select {
+		case <-started[i]:
+		case <-done:
+			t.Fatalf("slot %d request exited before reading body", i)
+		}
 	}
 
 	overflowReq, err := http.NewRequestWithContext(t.Context(), http.MethodPost, server.URL+path, bytes.NewReader(payload))
@@ -375,4 +380,181 @@ func TestLargeBodyAdmissionServiceCapAndHostedSharedEntry(t *testing.T) {
 	if got := overflowBytes.Load(); got != 0 {
 		t.Fatalf("shared-entry overflow request buffered %d bytes on server, want 0", got)
 	}
+}
+
+func TestLargeBodyHostedSharedAuthenticatesBeforeAdmissionAndSeparatesEntryKeys(t *testing.T) {
+	t.Parallel()
+	now := time.Now().UTC()
+	f := newHostedSharedFixture(t, func(cfg *Config) { cfg.Clock = func() time.Time { return now } })
+	path := f.base + "/work-items/wi_example/changes/chg_example/versions"
+
+	signKey := func(t *testing.T, keyID string, body []byte) string {
+		t.Helper()
+		id, err := cloudassert.NewID()
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertion, err := cloudassert.Sign(f.key, cloudassert.Claims{
+			Issuer:               "entry",
+			Audience:             "org_security",
+			Generation:           1,
+			Kind:                 cloudassert.KindKey,
+			Subject:              "user_" + keyID,
+			ProviderOrganization: "porg_security",
+			Role:                 "member",
+			Key:                  &apikey.KeyAuthority{ID: keyID, Kind: "personal", Permission: apikey.ScopeWrite, ProjectContext: apikey.ProjectContext{Access: "all"}},
+			Method:               http.MethodPost,
+			Path:                 path,
+			BodyDigest:           cloudassert.BodyDigest(body),
+			IssuedAt:             now,
+			ExpiresAt:            now.Add(15 * time.Second),
+			ID:                   id,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return assertion
+	}
+
+	var invalidBytes, dupKeyBytes, secondKeyBytes atomic.Int64
+	firstKeyStarted := make(chan struct{})
+	firstKeyServed := make(chan struct{})
+	releaseFirstKey := make(chan struct{})
+	var releaseOnce sync.Once
+	unblockFirstKey := func() { releaseOnce.Do(func() { close(releaseFirstKey) }) }
+	t.Cleanup(unblockFirstKey)
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Header.Get("X-Test-Case") {
+		case "invalid":
+			r.Body = &spyReadCloser{ReadCloser: r.Body, readBytes: &invalidBytes, blockAfter: -1}
+		case "key1-first":
+			defer close(firstKeyServed)
+			var counter atomic.Int64
+			r.Body = &spyReadCloser{ReadCloser: r.Body, readBytes: &counter, started: firstKeyStarted, blockAfter: 1, release: releaseFirstKey}
+		case "key1-second":
+			r.Body = &spyReadCloser{ReadCloser: r.Body, readBytes: &dupKeyBytes, blockAfter: -1}
+		case "key2":
+			r.Body = &spyReadCloser{ReadCloser: r.Body, readBytes: &secondKeyBytes, blockAfter: -1}
+		}
+		f.service.Handler().ServeHTTP(w, r)
+	}))
+	t.Cleanup(server.Close)
+
+	client := newTestHTTPClient(t)
+	payload := bytes.Repeat([]byte("k"), 1<<16)
+
+	for i := range 5 {
+		badReq, err := http.NewRequestWithContext(t.Context(), http.MethodPost, server.URL+path, bytes.NewReader(payload))
+		if err != nil {
+			t.Fatal(err)
+		}
+		badReq.Header.Set("Authorization", "Bearer forged-"+string(rune('a'+i)))
+		badReq.Header.Set(cloudassert.Header, "invalid.signature")
+		badReq.Header.Set("Content-Type", "application/json")
+		badReq.Header.Set("X-Test-Case", "invalid")
+		badResp, err := client.Do(badReq)
+		if err != nil {
+			t.Fatalf("invalid assertion request %d failed: %v", i, err)
+		}
+		badBody, _ := io.ReadAll(badResp.Body)
+		_ = badResp.Body.Close()
+		if badResp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("invalid assertion request %d status=%d want=%d body=%s", i, badResp.StatusCode, http.StatusUnauthorized, badBody)
+		}
+	}
+	if got := invalidBytes.Load(); got != 0 {
+		t.Fatalf("invalid assertion requests buffered %d bytes on hosted Hub, want 0", got)
+	}
+
+	mismatchReq, err := http.NewRequestWithContext(t.Context(), http.MethodPost, server.URL+path, bytes.NewReader([]byte(`{"tampered":true}`)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mismatchReq.Header.Set(cloudassert.Header, signKey(t, "key_mismatch", []byte(`{"original":true}`)))
+	mismatchReq.Header.Set("Content-Type", "application/json")
+	mismatchResp, err := client.Do(mismatchReq)
+	if err != nil {
+		t.Fatalf("body-digest mismatch request failed: %v", err)
+	}
+	mismatchBody, _ := io.ReadAll(mismatchResp.Body)
+	_ = mismatchResp.Body.Close()
+	if mismatchResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("body-digest mismatch status=%d want=%d body=%s", mismatchResp.StatusCode, http.StatusUnauthorized, mismatchBody)
+	}
+
+	firstCtx, cancelFirst := context.WithCancel(t.Context())
+	t.Cleanup(cancelFirst)
+	firstDone := make(chan struct{})
+	go func() {
+		defer close(firstDone)
+		req, err := http.NewRequestWithContext(firstCtx, http.MethodPost, server.URL+path, bytes.NewReader(payload))
+		if err != nil {
+			return
+		}
+		req.Header.Set(cloudassert.Header, signKey(t, "key_first", payload))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Test-Case", "key1-first")
+		resp, err := client.Do(req)
+		if err == nil {
+			_ = resp.Body.Close()
+		}
+	}()
+	t.Cleanup(func() {
+		cancelFirst()
+		unblockFirstKey()
+		<-firstDone
+	})
+
+	select {
+	case <-firstKeyStarted:
+	case <-firstDone:
+		t.Fatal("first key request exited before reading body")
+	}
+
+	dupReq, err := http.NewRequestWithContext(t.Context(), http.MethodPost, server.URL+path, bytes.NewReader(payload))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dupReq.Header.Set(cloudassert.Header, signKey(t, "key_first", payload))
+	dupReq.Header.Set("Content-Type", "application/json")
+	dupReq.Header.Set("X-Test-Case", "key1-second")
+	dupResp, err := client.Do(dupReq)
+	if err != nil {
+		t.Fatalf("duplicate key request failed: %v", err)
+	}
+	dupBody, _ := io.ReadAll(dupResp.Body)
+	_ = dupResp.Body.Close()
+	if dupResp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("duplicate key request status=%d want=%d body=%s", dupResp.StatusCode, http.StatusServiceUnavailable, dupBody)
+	}
+	if got := dupKeyBytes.Load(); got != 0 {
+		t.Fatalf("refused duplicate key request buffered %d bytes, want 0", got)
+	}
+
+	key2Payload := []byte(`{}`)
+	key2Req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, server.URL+path, bytes.NewReader(key2Payload))
+	if err != nil {
+		t.Fatal(err)
+	}
+	key2Req.Header.Set(cloudassert.Header, signKey(t, "key_second", key2Payload))
+	key2Req.Header.Set("Content-Type", "application/json")
+	key2Req.Header.Set("X-Test-Case", "key2")
+	key2Resp, err := client.Do(key2Req)
+	if err != nil {
+		t.Fatalf("second distinct key request failed: %v", err)
+	}
+	key2Body, _ := io.ReadAll(key2Resp.Body)
+	_ = key2Resp.Body.Close()
+	if key2Resp.StatusCode == http.StatusServiceUnavailable || key2Resp.StatusCode == http.StatusUnauthorized {
+		t.Fatalf("second distinct entry key was refused with status=%d body=%s while first key held its slot", key2Resp.StatusCode, key2Body)
+	}
+	if secondKeyBytes.Load() == 0 {
+		t.Fatal("second distinct entry key request body was not read by hosted Hub")
+	}
+
+	cancelFirst()
+	unblockFirstKey()
+	<-firstDone
+	<-firstKeyServed
 }

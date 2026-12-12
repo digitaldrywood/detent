@@ -69,29 +69,7 @@ func (s *Service) hostedSharedEntry(next echo.HandlerFunc) echo.HandlerFunc {
 		if !cloudassert.CanonicalPath(request.URL) {
 			return s.NativeAPIError(c, hubapi.NativeNotFound())
 		}
-		if request.Header.Get(cloudassert.Header) == "" {
-			return c.JSON(http.StatusUnauthorized, hubapi.APIErrorResponse{Code: "entry_assertion_required", Message: "Requests must arrive through the authenticated shared entry"})
-		}
-		limit := hubapi.SharedEntryRequestBodyLimit(request.Method, request.URL.Path)
-		if hubapi.LargeBodyRequest(request.Method, request.URL.Path, request.ContentLength) {
-			release, ok := s.largeBodyAdmission().Acquire(requestmetrics.LargeBodyCallerFromRequest(request))
-			if !ok {
-				return s.RefusedAPIError(c, http.StatusServiceUnavailable, "large_body_busy", "Large request body admission is busy; retry the request", hubapi.APIErrorResponse{Code: "large_body_busy", Message: "Large request body admission is busy; retry the request"})
-			}
-			defer release()
-			requestmetrics.MarkLargeBodyAdmitted(c)
-		} else if limit > cloudassert.MaxBodyBytes {
-			limit = cloudassert.MaxBodyBytes
-		}
-		body, err := io.ReadAll(io.LimitReader(request.Body, limit+1))
-		if err != nil {
-			return s.RefusedAPIError(c, http.StatusBadRequest, "invalid_request", "Request body could not be read", hubapi.APIErrorResponse{Code: "invalid_request", Message: "Request body could not be read"})
-		}
-		if int64(len(body)) > limit {
-			return s.RefusedAPIError(c, http.StatusRequestEntityTooLarge, "payload_too_large", "Request body is too large", hubapi.APIErrorResponse{Code: "payload_too_large", Message: "Request body is too large"})
-		}
-		request.Body = io.NopCloser(bytes.NewReader(body))
-		claims, err := entry.Verifier().Verify(request.Header.Get(cloudassert.Header), request.Method, request.URL.RequestURI(), body)
+		claims, err := entry.Verifier().VerifyHeader(request.Header.Get(cloudassert.Header), request.Method, request.URL.RequestURI())
 		if err != nil {
 			return c.JSON(http.StatusUnauthorized, hubapi.APIErrorResponse{Code: "entry_assertion_required", Message: "Requests must arrive through the authenticated shared entry"})
 		}
@@ -130,6 +108,34 @@ func (s *Service) hostedSharedEntry(next echo.HandlerFunc) echo.HandlerFunc {
 		if internal != (claims.Kind == cloudassert.KindService || keyInternal) {
 			return s.NativeAPIError(c, hubapi.NativeNotFound())
 		}
+		if claims.Preflight {
+			if claims.Kind != cloudassert.KindMachine || request.Method != http.MethodGet || path != "/api/v2/capabilities" {
+				return c.JSON(http.StatusUnauthorized, hubapi.APIErrorResponse{Code: "entry_assertion_required", Message: "Requests must arrive through the authenticated shared entry"})
+			}
+			requestmetrics.MarkBudgetExempt(c)
+		}
+		limit := hubapi.SharedEntryRequestBodyLimit(request.Method, request.URL.Path)
+		if hubapi.LargeBodyRequest(request.Method, request.URL.Path, request.ContentLength) {
+			release, ok := s.largeBodyAdmission().Acquire(hostedSharedLargeBodyCaller(claims, request))
+			if !ok {
+				return s.RefusedAPIError(c, http.StatusServiceUnavailable, "large_body_busy", "Large request body admission is busy; retry the request", hubapi.APIErrorResponse{Code: "large_body_busy", Message: "Large request body admission is busy; retry the request"})
+			}
+			defer release()
+			requestmetrics.MarkLargeBodyAdmitted(c)
+		} else if limit > cloudassert.MaxBodyBytes {
+			limit = cloudassert.MaxBodyBytes
+		}
+		body, err := io.ReadAll(io.LimitReader(request.Body, limit+1))
+		if err != nil {
+			return s.RefusedAPIError(c, http.StatusBadRequest, "invalid_request", "Request body could not be read", hubapi.APIErrorResponse{Code: "invalid_request", Message: "Request body could not be read"})
+		}
+		if int64(len(body)) > limit {
+			return s.RefusedAPIError(c, http.StatusRequestEntityTooLarge, "payload_too_large", "Request body is too large", hubapi.APIErrorResponse{Code: "payload_too_large", Message: "Request body is too large"})
+		}
+		if !cloudassert.VerifyBodyDigest(claims.BodyDigest, body) {
+			return c.JSON(http.StatusUnauthorized, hubapi.APIErrorResponse{Code: "entry_assertion_required", Message: "Requests must arrive through the authenticated shared entry"})
+		}
+		request.Body = io.NopCloser(bytes.NewReader(body))
 		c.Set(hostedSharedClaimsKey, claims)
 		if claims.Kind == cloudassert.KindKey && claims.Key != nil && !bearer {
 			audit := &hubscope.EntryKeyAudit{Claims: claims, Operation: request.Method + " " + c.Path(), Project: c.Param("project"), Resource: c.Param("item")}
@@ -191,6 +197,27 @@ func (s *Service) hostedSharedAccess(next echo.HandlerFunc) echo.HandlerFunc {
 		}
 		return next(c)
 	}
+}
+
+func hostedSharedLargeBodyCaller(claims cloudassert.Claims, request *http.Request) string {
+	switch claims.Kind {
+	case cloudassert.KindKey:
+		if claims.Key != nil && claims.Key.ID != "" {
+			return "key:" + claims.Key.ID
+		}
+	case cloudassert.KindBrowser:
+		if claims.Subject != "" {
+			return "browser:" + claims.Subject
+		}
+	case cloudassert.KindService:
+		if claims.Subject != "" {
+			return "service:" + claims.Subject
+		}
+		return "service:" + claims.Issuer
+	case cloudassert.KindMachine:
+		return requestmetrics.LargeBodyCallerFromRequest(request)
+	}
+	return "anonymous"
 }
 
 func hostedSharedClaims(c echo.Context) (cloudassert.Claims, bool) {

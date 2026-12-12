@@ -95,6 +95,13 @@ func TestVerify(t *testing.T) {
 		{name: "machine without identity", key: key, ok: true, mutate: func(c *cloudassert.Claims) {
 			*c = cloudassert.Claims{Issuer: c.Issuer, Audience: c.Audience, Generation: c.Generation, Kind: cloudassert.KindMachine, Method: c.Method, Path: c.Path, BodyDigest: c.BodyDigest, IssuedAt: c.IssuedAt, ExpiresAt: c.ExpiresAt, ID: c.ID}
 		}},
+		{name: "machine preflight", key: key, ok: true, mutate: func(c *cloudassert.Claims) {
+			*c = cloudassert.Claims{Issuer: c.Issuer, Audience: c.Audience, Generation: c.Generation, Kind: cloudassert.KindMachine, Method: c.Method, Path: c.Path, BodyDigest: c.BodyDigest, Preflight: true, IssuedAt: c.IssuedAt, ExpiresAt: c.ExpiresAt, ID: c.ID}
+		}},
+		{name: "browser preflight", key: key, mutate: func(c *cloudassert.Claims) { c.Preflight = true }},
+		{name: "key preflight", key: key, mutate: func(c *cloudassert.Claims) {
+			*c = cloudassert.Claims{Issuer: c.Issuer, Audience: c.Audience, Generation: c.Generation, Kind: cloudassert.KindKey, Subject: "user_a", ProviderOrganization: "porg_a", Role: "member", Key: &apikey.KeyAuthority{ID: "key_a", Kind: "personal", Permission: apikey.ScopeWrite, ProjectContext: apikey.ProjectContext{Access: "all"}}, Method: c.Method, Path: c.Path, BodyDigest: c.BodyDigest, Preflight: true, IssuedAt: c.IssuedAt, ExpiresAt: c.ExpiresAt, ID: c.ID}
+		}},
 		{name: "service with organization identity", key: key, mutate: func(c *cloudassert.Claims) { c.Kind = cloudassert.KindService }},
 		{name: "unknown kind", key: key, mutate: func(c *cloudassert.Claims) { c.Kind = "admin" }},
 		{name: "tampered payload", key: key, header: func(value string) string { return "x" + value }},
@@ -228,5 +235,29 @@ func TestCanonicalPath(t *testing.T) {
 				t.Fatalf("canonical = %v, want %v", got, test.ok)
 			}
 		})
+	}
+}
+
+func TestVerifyHeaderAndBodyDigest(t *testing.T) {
+	now := time.Date(2026, 9, 26, 12, 0, 0, 0, time.UTC)
+	key := testKey(t, 7)
+	verifier := &cloudassert.Verifier{PublicKeys: []ed25519.PublicKey{key.Public().(ed25519.PublicKey)}, Issuer: "entry", Audience: "org_a", Generation: 2, Now: func() time.Time { return now }}
+	claims := browserClaims(now, "header-only-1")
+	value, err := cloudassert.Sign(key, claims)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := verifier.VerifyHeader(value, "POST", "/organizations/org_a/projects")
+	if err != nil {
+		t.Fatalf("VerifyHeader failed: %v", err)
+	}
+	if !cloudassert.VerifyBodyDigest(got.BodyDigest, []byte("name=x")) {
+		t.Fatal("VerifyBodyDigest rejected matching body")
+	}
+	if cloudassert.VerifyBodyDigest(got.BodyDigest, []byte("name=y")) {
+		t.Fatal("VerifyBodyDigest accepted mismatched body")
+	}
+	if _, err := verifier.VerifyHeader(value, "POST", "/organizations/org_a/projects"); err == nil {
+		t.Fatal("VerifyHeader accepted replayed assertion")
 	}
 }
