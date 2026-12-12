@@ -45,7 +45,7 @@ Project-specific workspace and environment setup is owned by `WORKFLOW.md` and r
 
 ## State Flow
 
-Todo, In Progress and Rework runs write code, run targeted verification, request in-session cross-model review via `request_review` when configured, and stage changes. Merging is programmatic landing of the reviewed exact head; workers do not merge or write lane state. Backlog, Blocked, Done and Cancelled authorize no new coding unless Detent dispatches a permitted recovery. This project has no human review step: never move an issue to Human Review. Work that needs a human or cannot converge (an AI round verdict of `blocked` after inspecting attempt history) moves to Blocked with a clear reason or typed `human_action`. Imported comments are context, not fresh approval.
+Todo, In Progress and Rework runs write code, run targeted verification, request in-session cross-model review via `request_review` when configured, and stage changes. Merging is programmatic landing of the reviewed exact head; workers do not merge or write lane state. Backlog, Blocked, Done and Cancelled authorize no new coding unless Detent dispatches a permitted recovery. This project has no human review step: never move an issue to Human Review. Reserve Blocked for an explicit operator stop or an unresolved human question or permission request recorded in `human_action`. Return repeated machine failures to the retry loop with the evidence needed to make progress. Imported comments are context, not fresh approval.
 
 ## Planning
 

@@ -75,8 +75,9 @@ func TestNativeInstanceBlockerCompletion(t *testing.T) {
 		wantHuman  bool
 		historyErr error
 	}{
-		{name: "repeated blocker on unchanged source", wantHuman: true},
-		{name: "multiple blockers reordered", first: multiple, second: reordered, wantHuman: true},
+		{name: "repeated blocker on unchanged source"},
+		{name: "multiple blockers reordered", first: multiple, second: reordered},
+		{name: "explicit question survives repeated blocker", second: strings.Replace(report, "human_action: null", "human_action: May I access the CI job logs?", 1), wantHuman: true},
 		{name: "typed instance predicate keeps retry owner", first: predicateReport, second: predicateReport},
 		{name: "changed head", diff: DiffStats{Status: "clean", HeadSHA: "new-head", TreeSHA: "tree"}},
 		{name: "changed tree", diff: DiffStats{Status: "clean", HeadSHA: "head", TreeSHA: "new-tree"}},
@@ -115,11 +116,8 @@ func TestNativeInstanceBlockerCompletion(t *testing.T) {
 				state.Running[issue.ID] = Running{Issue: issue, Mode: runpkg.RunModeImplement, WorkAttemptID: int64(turn + 1), TurnCount: 1, Attempt: turn + 1}
 				state.Claimed[issue.ID] = Claimed{Issue: issue}
 				o.handleRunResult(t.Context(), &state, runpkg.Completion{IssueID: issue.ID, CompletedAt: now.Add(time.Duration(turn) * time.Minute), Result: runpkg.RunResult{FinalState: FinalStateCompleted, FinalMessage: message, DiffStats: diff}})
-				if turn == 1 && tt.historyErr != nil {
-					if _, deferred := state.deferredCompletions[issue.ID]; !deferred || len(attempts.completions) != 1 {
-						t.Fatalf("history failure lost completion: deferred=%v receipts=%v", state.deferredCompletions, attempts.completions)
-					}
-					return
+				if _, deferred := state.deferredCompletions[issue.ID]; deferred {
+					t.Fatalf("turn %d deferred for instance blocker history", turn)
 				}
 				wantHuman := turn == 1 && tt.wantHuman
 				blocked, held := state.Blocked[issue.ID]
