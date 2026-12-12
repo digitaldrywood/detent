@@ -2008,5 +2008,51 @@ describe("Sprite setup and attention commands", () => {
     expect(codexLoginActions.queryByText("npm install -g @openai/codex")).toBeNull();
     expect(screen.queryByText("npm install -g @openai/codex")).toBeNull();
     expect(codexLoginActions.getByText("npm install -g @anthropic-ai/claude-code")).toBeTruthy();
+
+    // Unallocated organization pool member with passing checkout and missing Claude CLI: Hub reports status "ready"
+    // with empty waiting_for (no login steps), so runner detail must preserve Claude installation without offering Claude login.
+    const unallocatedMissingClaudeRunner = {
+      ...mixedReadinessRunner,
+      project_checkouts: { prj_known: { status: "ready" as const } },
+      problems: [
+        { code: "backend_missing", project_id: "prj_known", subject: "claude", check: "claude --version", message: "A configured agent backend is unavailable.", fix_command: "npm install -g @anthropic-ai/claude-code", fix_hint: "Install Claude Code CLI.", first_seen: "2026-10-31T20:00:00Z" },
+      ],
+    };
+    const unallocatedReadyMember: SpritePoolMember = {
+      name: "sprite-mixed",
+      organization: "example-org-one",
+      state: "enrolled",
+      bootstrap_log: "",
+      runner_id: unallocatedMissingClaudeRunner.id,
+      idle_since: "2026-10-31T20:00:00Z",
+      status: "ready",
+      waiting_for: [],
+    };
+    detailView.rerender(
+      <RunnerDetailPage
+        runner={unallocatedMissingClaudeRunner}
+        spriteMember={unallocatedReadyMember}
+        projects={PROJECTS}
+        editable={false}
+        onClose={vi.fn()}
+      />,
+    );
+    const unallocatedClaudeActions = within(screen.getByTestId("sprite-setup-actions"));
+    expect(unallocatedClaudeActions.getByText("sprite console -o example-org-one -s sprite-mixed")).toBeTruthy();
+    expect(unallocatedClaudeActions.getByText("npm install -g @anthropic-ai/claude-code")).toBeTruthy();
+    expect(screen.queryByText("claude auth login")).toBeNull();
+
+    // Allocated ready member proves scoped project WorkReady() passed, so stale scoped backend_missing clears.
+    detailView.rerender(
+      <RunnerDetailPage
+        runner={unallocatedMissingClaudeRunner}
+        spriteMember={readyMember}
+        projects={PROJECTS}
+        editable={false}
+        onClose={vi.fn()}
+      />,
+    );
+    expect(screen.queryByTestId("sprite-setup-actions")).toBeNull();
+    expect(screen.queryByText("npm install -g @anthropic-ai/claude-code")).toBeNull();
   });
 });

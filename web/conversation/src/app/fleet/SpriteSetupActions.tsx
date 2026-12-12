@@ -58,11 +58,12 @@ function hasReconciledMemberReadiness(spriteMember?: SpritePoolMember): boolean 
 }
 
 function isReadyForScopedProject(
-  projectId: string,
+  projectId: string | undefined,
   spriteMember?: SpritePoolMember,
 ): boolean {
   return Boolean(
-    spriteMember?.status &&
+    projectId &&
+      spriteMember?.status &&
       READY_SPRITE_MEMBER_STATUSES.has(spriteMember.status) &&
       spriteMember.allocation_project_id &&
       spriteMember.allocation_project_id === projectId,
@@ -130,9 +131,6 @@ export function filterReconciledSpriteProblems(
       .map((step) => providerBackendKeyFromCommand(step.command))
       .filter((key): key is string => Boolean(key)),
   );
-  const memberReady = Boolean(
-    spriteMember?.status && READY_SPRITE_MEMBER_STATUSES.has(spriteMember.status),
-  );
   const needsCommitSigning = waitingFor.some((step) => step.check === "commit_signing");
   return problems.filter((problem) => {
     if (!matchesSpriteMemberScope(problem.project_id, spriteMember)) return true;
@@ -140,7 +138,7 @@ export function filterReconciledSpriteProblems(
       return Boolean(problem.fix_command && activeProviderCommands.has(problem.fix_command));
     }
     if (isBackendExecutableMissingProblem(problem)) {
-      if (memberReady) return false;
+      if (isReadyForScopedProject(problem.project_id, spriteMember)) return false;
       const backendKey = providerBackendKeyFromProblem(problem);
       return !(backendKey && presentProviderBackends.has(backendKey));
     }
