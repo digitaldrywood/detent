@@ -795,33 +795,37 @@ func parseClaudeCommandProfile(command string, lookupEnv func(string) (string, b
 	}
 	for i < len(words) && isEnvCommand(words[i].text) {
 		i++
+		optionsEnded := false
 		for i < len(words) {
 			tok := words[i].text
-			if tok == "--" {
-				i++
-				break
-			}
-			if tok == "-i" || tok == "-" {
-				clearVar("CLAUDE_CONFIG_DIR")
-				clearVar("HOME")
-				i++
-				continue
-			}
-			if tok == "-u" {
-				if i+1 >= len(words) {
+			if !optionsEnded {
+				if tok == "--" {
+					optionsEnded = true
+					i++
+					continue
+				}
+				if tok == "-i" || tok == "-" {
+					clearVar("CLAUDE_CONFIG_DIR")
+					clearVar("HOME")
+					i++
+					continue
+				}
+				if tok == "-u" {
+					if i+1 >= len(words) {
+						return claudeCommandProfile{disableDefaultConfigDir: true}
+					}
+					clearVar(words[i+1].text)
+					i += 2
+					continue
+				}
+				if strings.HasPrefix(tok, "-u") && len(tok) > 2 {
+					clearVar(strings.TrimPrefix(tok, "-u"))
+					i++
+					continue
+				}
+				if strings.HasPrefix(tok, "-") {
 					return claudeCommandProfile{disableDefaultConfigDir: true}
 				}
-				clearVar(words[i+1].text)
-				i += 2
-				continue
-			}
-			if strings.HasPrefix(tok, "-u") && len(tok) > 2 {
-				clearVar(strings.TrimPrefix(tok, "-u"))
-				i++
-				continue
-			}
-			if strings.HasPrefix(tok, "-") {
-				return claudeCommandProfile{disableDefaultConfigDir: true}
 			}
 			if isShellEnvAssignment(tok) {
 				recordAssignment(words[i])

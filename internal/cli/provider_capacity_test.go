@@ -1137,6 +1137,27 @@ func TestWithProviderUsageFileModeSignOutAndAccountSwitch(t *testing.T) {
 				*overrideObs.RateLimits.Primary.PercentUsed, *overrideObs.RateLimits.Secondary.PercentUsed)
 		}
 
+		envTerminatorCmd := fmt.Sprintf("env -- CLAUDE_CONFIG_DIR=%q %q", designDir, scriptPath)
+		envTerminatorBackend, err := buildClaudeAgentBackendWithOptions(envTerminatorCmd, workflowconfig.ClaudeCodeOptions{}, overrides)
+		if err != nil {
+			t.Fatalf("buildClaudeAgentBackendWithOptions(env --) error = %v", err)
+		}
+		envTerminatorObs, err := envTerminatorBackend.(runner.AgentCapacityReader).ReadCapacity(t.Context())
+		if err != nil {
+			t.Fatalf("env -- ReadCapacity() error = %v", err)
+		}
+		if envTerminatorObs.AccountLabel != "design@example.com" || envTerminatorObs.AccountState != "signed_in" {
+			t.Fatalf("env -- observation = (%q, %q), want (design@example.com, signed_in)", envTerminatorObs.AccountLabel, envTerminatorObs.AccountState)
+		}
+		if envTerminatorObs.RateLimits == nil || envTerminatorObs.RateLimits.Primary == nil || envTerminatorObs.RateLimits.Secondary == nil ||
+			envTerminatorObs.RateLimits.Primary.PercentUsed == nil || envTerminatorObs.RateLimits.Secondary.PercentUsed == nil {
+			t.Fatalf("env -- observation RateLimits = %+v, want primary and secondary windows from design profile", envTerminatorObs.RateLimits)
+		}
+		if *envTerminatorObs.RateLimits.Primary.PercentUsed != 75 || *envTerminatorObs.RateLimits.Secondary.PercentUsed != 88 {
+			t.Fatalf("env -- observation usage = (%.0f, %.0f), want (75, 88) from design profile",
+				*envTerminatorObs.RateLimits.Primary.PercentUsed, *envTerminatorObs.RateLimits.Secondary.PercentUsed)
+		}
+
 		subshellCmd := fmt.Sprintf("CLAUDE_CONFIG_DIR=%q sh -c 'CLAUDE_CONFIG_DIR=%s %s'", claudeDir, designDir, scriptPath)
 		subshellBackend, err := buildClaudeAgentBackendWithOptions(subshellCmd, workflowconfig.ClaudeCodeOptions{}, overrides)
 		if err != nil {
@@ -1307,6 +1328,18 @@ func TestParseClaudeCommandProfileHomeOverride(t *testing.T) {
 		{
 			name:        "empty HOME disables default fallback",
 			command:     "HOME= claude",
+			wantDir:     "",
+			wantDisable: true,
+		},
+		{
+			name:        "env -- passes following CLAUDE_CONFIG_DIR assignment",
+			command:     fmt.Sprintf("env -- CLAUDE_CONFIG_DIR=%q claude", explicitDir),
+			wantDir:     explicitDir,
+			wantDisable: false,
+		},
+		{
+			name:        "env -- treats following -u as executable rather than option",
+			command:     fmt.Sprintf("env -- -u CLAUDE_CONFIG_DIR=%q claude", explicitDir),
 			wantDir:     "",
 			wantDisable: true,
 		},
