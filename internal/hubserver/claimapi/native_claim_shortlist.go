@@ -61,16 +61,12 @@ type shortlistCandidate struct {
 
 type foreignCompetitorBound struct {
 	checked      bool
-	incomplete   bool
 	best         *claimstore.RankedCandidate
 	ownRank      int
 	ownPreferred bool
 }
 
 func (b foreignCompetitorBound) outranks(local claimstore.Candidate) bool {
-	if b.incomplete {
-		return true
-	}
 	if b.best == nil {
 		return false
 	}
@@ -344,7 +340,7 @@ func (d Deps) nativeClaimForeignCompetitorBound(ctx context.Context, scope hubsc
 				orgWatermark: orgWatermark,
 				expiresAt:    now.Add(continuationTTL),
 			})
-			return foreignCompetitorBound{checked: true, incomplete: true, ownRank: ownRank, ownPreferred: ownPreferred}, nil
+			return foreignCompetitorBound{checked: true, ownRank: ownRank, ownPreferred: ownPreferred}, nil
 		}
 	}
 	claimContinuations.clearShortlist(contKey)
