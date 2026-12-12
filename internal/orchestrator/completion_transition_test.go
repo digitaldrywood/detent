@@ -1634,6 +1634,9 @@ func artifactCompletionTransitionIssue(state string, status string) connector.Is
 	issue := completionTransitionIssue(state, "")
 	issue.Deliverable = &connector.Deliverable{Kind: "artifact"}
 	issue.Fields = map[string]string{"render_status": status}
+	entered := time.Date(2026, 7, 9, 15, 0, 0, 0, time.UTC)
+	issue.StageUpdatedAt = &entered
+	issue.FieldUpdatedAt = map[string]time.Time{"render_status": entered.Add(time.Minute)}
 	return issue
 }
 

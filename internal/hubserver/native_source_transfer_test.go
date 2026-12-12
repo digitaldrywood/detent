@@ -59,8 +59,8 @@ func TestNativeSourceTransfer(t *testing.T) {
 		{name: "active execution", running: true, status: http.StatusUnprocessableEntity},
 		{name: "hosted recovery explains active execution", running: true, hosted: true, status: http.StatusUnprocessableEntity},
 		{name: "hosted recovery explains released interrupted source", running: true, released: true, hosted: true, status: http.StatusUnprocessableEntity},
-		{name: "interrupted owner and pre-provider replacement retain canonical source", running: true, released: true, hosted: true, replacement: true, status: http.StatusUnprocessableEntity},
-		{name: "partition and lease expiry do not prove quiescence", running: true, expired: true, status: http.StatusUnprocessableEntity},
+		{name: "interrupted owner and pre-provider replacement retain canonical source", running: true, released: true, replacement: true, status: http.StatusOK},
+		{name: "expired lease allows exact verified source transfer", running: true, expired: true, status: http.StatusOK},
 		{name: "terminal execution still owns lease", status: http.StatusUnprocessableEntity},
 		{name: "legacy dirty changes no longer pin the source", dirty: true, released: true, status: http.StatusOK},
 		{name: "write grant does not grant runner management", denied: true, released: true, status: http.StatusForbidden},
@@ -242,6 +242,13 @@ func TestNativeSourceTransfer(t *testing.T) {
 				failure.Data.Runtime = &tracker.NativeRuntimeObservation{LocalAttemptID: 2, Generation: 2, Phase: "completed", HeartbeatAt: clock.Now()}
 				failure.Data.TerminalFailure = &tracker.NativeTerminalFailure{ObservedAt: clock.Now(), Stage: "pre_provider", Attribution: "issue", ErrorClass: "source_recovery", Error: "native checkpoint requires recovery"}
 				requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, itemPath+"/events", a.redemption.Credential, failure), http.StatusOK)
+				response = performHubAPIRequest(t, f.service, http.MethodGet, itemPath+"/source-recovery", f.token, nil)
+				requireNativeStatus(t, response, http.StatusOK)
+				var withActiveReplacement sourceRecoveryView
+				decodeHubResponse(t, response, &withActiveReplacement)
+				if withActiveReplacement.Quiesced {
+					t.Fatal("source transfer became available while the replacement still held its lease")
+				}
 				requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/leases/"+string(replacement.ID)+"/release", a.redemption.Credential, tracker.NativeLeaseMutation{FencingToken: replacement.FencingToken, Reason: "completed"}), http.StatusNoContent)
 			}
 			if test.restart {
@@ -421,8 +428,17 @@ func TestNativeSourceTransfer(t *testing.T) {
 					t.Errorf("worker retired = %t, inventory = %+v", test.retired, inventory.Page)
 				}
 			}
-			if test.replacement && !test.acknowledged && (observed.AttemptID != event.Data.AttemptID || observed.VersionID != version.ID || observed.HeadSHA != input.HeadSHA || !observed.Available || observed.Quiesced) {
-				t.Fatalf("replacement erased source identity or treated interruption as completion: %+v", observed)
+			if test.replacement && !test.acknowledged {
+				if observed.AttemptID != event.Data.AttemptID || observed.VersionID != version.ID || observed.HeadSHA != input.HeadSHA || !observed.Available || !observed.Quiesced {
+					t.Fatalf("replacement did not preserve transferable exact source after release: %+v", observed)
+				}
+				read := performHubAPIRequest(t, f.service, http.MethodGet, itemPath+"/attempts/"+event.Data.AttemptID, f.token, nil)
+				requireNativeStatus(t, read, http.StatusOK)
+				var original tracker.NativeAttempt
+				decodeHubResponse(t, read, &original)
+				if original.Outcome == "succeeded" || original.CleanupAcknowledgedAt != nil {
+					t.Fatalf("expiry fabricated a successful or acknowledged outcome: %+v", original)
+				}
 			}
 			if test.historical && (!observed.Quiesced || observed.AttemptID != event.Data.AttemptID) {
 				t.Errorf("released historical attempt contradicts terminal released source: %#v", observed)
@@ -683,10 +699,14 @@ func TestNativeSourceTransfer(t *testing.T) {
 					response = performHubAPIRequest(t, f.service, http.MethodGet, itemPath+"/source-recovery", f.token, nil)
 					requireNativeStatus(t, response, http.StatusOK)
 					decodeHubResponse(t, response, &observed)
-					if observed.Quiesced {
-						t.Fatal("unreleased claim without an attempt became quiesced")
+					if observed.Quiesced != (advance > 0) {
+						t.Fatalf("pre-start claim quiesced = %t after advancing %s", observed.Quiesced, advance)
 					}
-					requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, itemPath+"/source-recovery", token, request), http.StatusUnprocessableEntity)
+					wantStatus := http.StatusUnprocessableEntity
+					if advance > 0 {
+						wantStatus = http.StatusOK
+					}
+					requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, itemPath+"/source-recovery", token, request), wantStatus)
 				}
 				return
 			}

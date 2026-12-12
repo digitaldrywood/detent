@@ -318,6 +318,11 @@ func TestPreProviderIdenticalRefusalBackoffEndToEnd(t *testing.T) {
 	var firstLease tracker.NativeLease
 	var lastDueAt time.Time
 	for i, wantDelay := range wantDelays {
+		if i == 2 {
+			if _, err := usagePostgresAdmin(t, f.service).ExecContext(t.Context(), "UPDATE native_pre_provider_retries SET failure_signature = 'pre_provider:checkout' WHERE organization_id = $1 AND issue_id = (SELECT id FROM issues WHERE organization_id = $1 AND native_id = $2)", f.project.OrganizationID, issue.WorkItemID); err != nil {
+				t.Fatal(err)
+			}
+		}
 		wantAttempt := i + 1
 		heartbeat(r1)
 		heartbeat(r2)

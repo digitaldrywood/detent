@@ -217,7 +217,7 @@ func ReviewAttempt(recovery tracker.NativeRecovery, command string, landingNeeds
 			return nil
 		}
 		disposition := attempt.Disposition
-		if disposition != nil && (disposition.Status != workpad.StatusComplete || disposition.Blockers || disposition.HumanAction || disposition.ReasonCode != "") {
+		if disposition != nil && (disposition.Status != workpad.StatusComplete || disposition.Blockers || disposition.HumanAction) {
 			return nil
 		}
 		if attempt.AttemptID == current.AttemptID && attempt.RunID == current.RunID {
@@ -253,7 +253,7 @@ func ReviewMatches(recovery tracker.NativeRecovery, local *workspace.RecoverySta
 			if phase := current.PushedPhase; phase != nil {
 				return phase.HeadSHA == version.HeadSHA && phase.TreeSHA == local.DiffStat.TreeSHA && phase.PolicyID == version.PolicyID && local.DiffStat.IsEmpty()
 			}
-			return version.Source != nil && version.Source.Validate(version.BaseSHA, version.HeadSHA, current.Bundle) == nil
+			return current.VerifiedGit || version.Source != nil && version.Source.Validate(version.BaseSHA, version.HeadSHA, current.Bundle) == nil
 		}
 	}
 	return false
@@ -365,7 +365,7 @@ func Checkpoint(recovery tracker.NativeRecovery, current *workspace.ChangeSource
 		}
 	}
 	checkpoint := previous.Checkpoint
-	return &workspace.CheckpointRef{Ref: checkpoint.Ref, CommitSHA: checkpoint.CommitSHA, BaseSHA: checkpoint.BaseSHA, TreeSHA: checkpoint.TreeSHA}
+	return &workspace.CheckpointRef{Ref: checkpoint.Ref, CommitSHA: checkpoint.CommitSHA, BaseSHA: checkpoint.BaseSHA, HeadSHA: checkpoint.HeadSHA, TreeSHA: checkpoint.TreeSHA}
 }
 
 func ReworkFindings(version, head string, audit *tracker.SecurityAuditReview, reviews ...*gate.ValidatorResult) string {
@@ -378,18 +378,28 @@ func ReworkFindings(version, head string, audit *tracker.SecurityAuditReview, re
 			}
 		}
 	}
-	if audit != nil && audit.Verdict == "rework" && audit.VersionID == version && audit.Run.HeadSHA == head {
-		body, err := json.Marshal(audit)
-		if err == nil {
-			findings = append(findings, string(body))
+	if audit != nil && (audit.Verdict == "rework" || audit.Verdict == "wait") && audit.VersionID == version && audit.Run.HeadSHA == head {
+		evidence := audit.Run.RepairEvidence()
+		if evidence == "" {
+			evidence = "The current audit requested another review without supplying findings. Recheck the current change and record the evidence."
 		}
+		findings = append(findings, evidence)
 	}
 	return strings.Join(findings, "\n\n")
 }
 
 func LandingNeedsRework(recovery tracker.NativeRecovery) bool {
 	landing := Landing(recovery)
-	return landing != nil && !landing.Landed && (landing.RefusalKind == workspace.LandRefusalConflict || landing.RefusalKind == workspace.LandRefusalBaseMoved && landing.BaseSHA != "")
+	if landing == nil || landing.Landed {
+		return false
+	}
+	switch landing.RefusalKind {
+	case workspace.LandRefusalConflict, workspace.LandRefusalChecksFailed, workspace.LandRefusalHook, workspace.LandRefusalSecurityAudit:
+		return true
+	case workspace.LandRefusalBaseMoved:
+		return landing.BaseSHA != ""
+	}
+	return false
 }
 
 func NativeReviewConversationRefusal(recovery tracker.NativeRecovery) string {

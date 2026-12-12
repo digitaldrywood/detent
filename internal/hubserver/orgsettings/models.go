@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"strings"
 
 	"github.com/digitaldrywood/detent/internal/config"
@@ -23,6 +24,11 @@ type ModelRequest struct {
 }
 
 func (s *Service) ReadModels(ctx context.Context, organization tracker.OrganizationID) (projectsettings.ModelSelection, error) {
+	value, _, err := s.ReadModelsRaw(ctx, organization)
+	return value, err
+}
+
+func (s *Service) ReadModelsRaw(ctx context.Context, organization tracker.OrganizationID) (projectsettings.ModelSelection, []byte, error) {
 	var row policystore.OrganizationModels
 	err := s.deps.Repository.ReadTenant(ctx, organization, corestore.Serving, func(r tenantstore.Reader) error {
 		var err error
@@ -30,39 +36,54 @@ func (s *Service) ReadModels(ctx context.Context, organization tracker.Organizat
 		return err
 	})
 	if err != nil {
-		return projectsettings.ModelSelection{}, s.deps.RecordError(err)
+		return projectsettings.ModelSelection{}, nil, s.deps.RecordError(err)
 	}
-	return s.ModelsFromRecord(ctx, organization, row)
+	return s.ModelsFromRecordRaw(ctx, organization, row)
 }
 
 func (s *Service) ModelsFromRecord(ctx context.Context, organization tracker.OrganizationID, row policystore.OrganizationModels) (projectsettings.ModelSelection, error) {
+	value, _, err := s.ModelsFromRecordRaw(ctx, organization, row)
+	return value, err
+}
+
+func (s *Service) ModelsFromRecordRaw(ctx context.Context, organization tracker.OrganizationID, row policystore.OrganizationModels) (projectsettings.ModelSelection, []byte, error) {
 	selection := ModelDefaults()
-	if row.Revision > 0 {
-		raw, err := eventstore.NewContent(s.deps.Details).Receipt(ctx, eventstore.Receipt{OrganizationID: organization, PayloadObjectKey: row.Payload.Key, PayloadSHA256: row.Payload.SHA256, PayloadBytes: row.Payload.CompressedSize, PayloadContentBytes: row.Payload.UncompressedSize})
+	raw := LegacyModelDefaultsRaw()
+	if row.Revision == 0 {
+		selection.Sources = map[string]string{"allowed_backends": config.AgentBackendCodex}
+	} else {
+		var err error
+		raw, err = eventstore.NewContent(s.deps.Details).Receipt(ctx, eventstore.Receipt{OrganizationID: organization, PayloadObjectKey: row.Payload.Key, PayloadSHA256: row.Payload.SHA256, PayloadBytes: row.Payload.CompressedSize, PayloadContentBytes: row.Payload.UncompressedSize})
 		if err != nil {
-			return projectsettings.ModelSelection{}, err
+			return projectsettings.ModelSelection{}, nil, err
 		}
-		selection = config.ModelSelection{}
-		if err := json.Unmarshal(raw, &selection); err != nil {
-			return projectsettings.ModelSelection{}, err
+		selection, err = config.UnmarshalStoredModelSelectionWithBase(raw, LegacyModelDefaultsRaw())
+		if err != nil {
+			return projectsettings.ModelSelection{}, nil, err
 		}
 	}
 	effective := config.ResolveModelSelection(ModelDefaults(), selection)
-	return projectsettings.ModelSelection{Revision: tracker.Revision(row.Revision), Selection: &selection, Effective: config.ResolveCloudModelSelection(effective, config.ModelSelection{})}, nil
+	return projectsettings.ModelSelection{Revision: tracker.Revision(row.Revision), Selection: &selection, Effective: config.ResolveCloudModelSelection(effective, config.ModelSelection{})}, raw, nil
+}
+
+func LegacyModelDefaultsRaw() []byte {
+	return []byte(`{"enabled":true,"normal_model":"gpt-6.1-sol","complex_model":"gpt-6-astra","backend_kinds":["codex"],"default_level":"normal","levels":{"normal":{"model":"normal","effort":"high"},"complex":{"model":"normal","effort":"high"},"very_complex":{"model":"complex","effort":"medium"}},"stages":{"plan":{"model":"complex","effort":"low","issue_complexity":false},"code":{"issue_complexity":true},"rework":{"issue_complexity":true},"merge":{"issue_complexity":false},"review":{"issue_complexity":false},"validator":{"model":"complex","effort":"medium","issue_complexity":false},"routine":{"issue_complexity":false},"security_audit":{"issue_complexity":false}}}`)
 }
 
 func ModelDefaults() config.ModelSelection {
-	selection := config.SolFirstModelSelection()
-	selection.Preset = nil
-	selection.NormalModel = new("gpt-6.1-sol")
-	selection.Levels = map[string]config.ModelSelectionDefaults{
-		"normal":       {Model: new("normal"), Effort: new("high")},
-		"complex":      {Model: new("normal"), Effort: new("high")},
-		"very_complex": {Model: new("complex"), Effort: new("medium")},
+	return config.ModelSelection{
+		Enabled: new(true),
+		Stages: map[string]config.ModelSelectionStage{
+			"plan":           {Model: new("gpt-6-astra"), Effort: new("low")},
+			"code":           {Model: new("gpt-6.1-sol"), Effort: new("high")},
+			"rework":         {Model: new("gpt-6.1-sol"), Effort: new("high")},
+			"merge":          {Model: new("gpt-6.1-sol"), Effort: new("high")},
+			"review":         {Effort: new("high")},
+			"validator":      {Model: new("gpt-6-astra"), Effort: new("medium")},
+			"routine":        {Model: new("gpt-6.1-sol"), Effort: new("high")},
+			"security_audit": {Model: new("gpt-6.1-sol"), Effort: new("high")},
+		},
 	}
-	selection.Stages["plan"] = config.ModelSelectionStage{IssueComplexity: new(false), Model: new("complex"), Effort: new("low")}
-	selection.Stages["validator"] = config.ModelSelectionStage{IssueComplexity: new(false), Model: new("complex"), Effort: new("medium")}
-	return selection
 }
 
 func (s *Service) UpdateModels(ctx context.Context, scope hubapi.Scope, operation string, request ModelRequest) (json.RawMessage, error) {
@@ -82,20 +103,37 @@ func (s *Service) UpdateModels(ctx context.Context, scope hubapi.Scope, operatio
 	if replay, found, err := s.deps.Receipt(ctx, operation, request.IdempotencyKey, hash); found || err != nil {
 		return replay, err
 	}
-	effective := config.ResolveCloudModelSelection(*request.Selection, config.ModelSelection{})
-	if len(effective.Validate()) > 0 {
+	cleaned := *request.Selection
+	cleaned.Sources = nil
+	if cleaned.Stages != nil {
+		cleaned.Stages = maps.Clone(cleaned.Stages)
+	}
+	current, currentRaw, err := s.ReadModelsRaw(ctx, scope.Organization)
+	if err != nil {
+		return nil, err
+	}
+	if current.Revision == request.ExpectedRevision {
+		preserveRecoveredAllowedBackends(&cleaned, current.Effective)
+		if err := config.PreserveLegacyModelSelectionSources(&cleaned, current.Effective, currentRaw, LegacyModelDefaultsRaw()); err != nil {
+			return nil, err
+		}
+	}
+	effective := config.ResolveCloudModelSelection(cleaned, config.ModelSelection{})
+	if len(effective.ValidatePreservingStageBackends(current.Effective)) > 0 {
 		return nil, hubapi.PublicInvalid("Model selection is invalid")
 	}
-	effective = config.ResolveCloudModelSelection(config.ResolveModelSelection(ModelDefaults(), *request.Selection), config.ModelSelection{})
-	if len(effective.Validate()) > 0 {
+	effective = config.ResolveCloudModelSelection(config.ResolveModelSelection(ModelDefaults(), cleaned), config.ModelSelection{})
+	if len(effective.ValidatePreservingStageBackends(current.Effective)) > 0 {
 		return nil, hubapi.PublicInvalid("Model selection is invalid")
 	}
-	value := projectsettings.ModelSelection{Revision: request.ExpectedRevision + 1, Selection: request.Selection, Effective: effective}
+	responseSelection := cleaned
+	responseSelection.Sources = config.PublicModelSelectionSources(cleaned.Sources)
+	value := projectsettings.ModelSelection{Revision: request.ExpectedRevision + 1, Selection: &responseSelection, Effective: effective}
 	raw, err := json.Marshal(value)
 	if err != nil {
 		return nil, err
 	}
-	selection, err := json.Marshal(request.Selection)
+	selection, err := config.MarshalStoredModelSelection(cleaned)
 	if err != nil {
 		return nil, err
 	}
@@ -154,4 +192,37 @@ func (s *Service) UpdateModels(ctx context.Context, scope hubapi.Scope, operatio
 		return content.Receipt(ctx, *existing)
 	}
 	return raw, nil
+}
+
+func stageString(value *string) string {
+	if value == nil {
+		return ""
+	}
+	return strings.TrimSpace(*value)
+}
+
+func sameStageValues(a, b config.ModelSelectionStage) bool {
+	return stageString(a.Backend) == stageString(b.Backend) &&
+		stageString(a.Model) == stageString(b.Model) &&
+		stageString(a.Effort) == stageString(b.Effort)
+}
+
+func preserveRecoveredAllowedBackends(cleaned *config.ModelSelection, previous config.ModelSelection) {
+	effective := config.ResolveModelSelection(ModelDefaults(), *cleaned)
+	for name, stage := range effective.Stages {
+		allowed := previous.StageAllowedBackends(name)
+		if allowed == "" {
+			continue
+		}
+		if stageString(stage.Backend) != "" || (stageString(stage.Model) == "" && stageString(stage.Effort) == "") {
+			continue
+		}
+		if !sameStageValues(stage, previous.Stages[name]) {
+			continue
+		}
+		if cleaned.Sources == nil {
+			cleaned.Sources = map[string]string{}
+		}
+		cleaned.Sources[config.StageAllowedBackendsKey(name)] = allowed
+	}
 }

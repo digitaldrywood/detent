@@ -249,7 +249,7 @@ func TestProviderTurnSurvivesHubObservationOutage(t *testing.T) {
 					}
 					return AgentTurnResult{TurnID: "turn"}, ctx.Err()
 				})
-				got := r.runAgentTurn(t.Context(), backend, turn, req, workspace.Info{}, workspace.Issue{}, config.Agent{}, "", nil, at, 1, agentidentity.Identity{}, nil, 0, "test-model", config.AgentBackendCodex)
+				got := r.runAgentTurn(t.Context(), backend, turn, req, workspace.Info{}, workspace.Issue{}, config.Agent{}, "", nil, at, 1, agentidentity.Identity{}, nil, "test-model", config.AgentBackendCodex)
 				if tc.want != nil {
 					if !errors.Is(got.err, tc.want) || recovered != 0 {
 						t.Fatalf("provider did not stop on %v: error=%v recovered=%d", tc.want, got.err, recovered)

@@ -14,15 +14,14 @@ import (
 )
 
 const (
-	githubLookupBackoffKind            = "github_lookup_backoff"
-	githubLookupTriggerGraphQL         = "github_graphql_rate_limit"
-	githubLookupTriggerREST            = "github_rest_rate_limit"
-	githubLookupTriggerProvider        = "provider_capacity_outage"
-	githubLookupBackoffInitial         = 30 * time.Second
-	githubLookupBackoffMaximum         = 15 * time.Minute
-	githubLookupBackoffJitterDivisor   = 5
-	githubLookupProbeResultBackingOff  = "backing_off"
-	githubLookupProbeResultProviderDue = "provider_probe_due"
+	githubLookupBackoffKind           = "github_lookup_backoff"
+	githubLookupTriggerGraphQL        = "github_graphql_rate_limit"
+	githubLookupTriggerREST           = "github_rest_rate_limit"
+	githubLookupTriggerProvider       = "provider_capacity_outage"
+	githubLookupBackoffInitial        = 30 * time.Second
+	githubLookupBackoffMaximum        = 15 * time.Minute
+	githubLookupBackoffJitterDivisor  = 5
+	githubLookupProbeResultBackingOff = "backing_off"
 )
 
 var githubLookupBackoffScope = backendcapacity.Scope{
@@ -45,45 +44,18 @@ func (o *Orchestrator) githubLookupBackoffGate(ctx context.Context, state *State
 	if now.IsZero() {
 		now = o.clockNow()
 	}
-	provider, providerActive := activeProviderCapacityOutage(state.BackendOutages)
 	key, outage, active := githubLookupBackoff(state.BackendOutages)
 	signal, signaled := o.currentGitHubLookupSignal(state, now)
 
+	if active && outage.Trigger == githubLookupTriggerProvider {
+		o.recoverGitHubLookupBackoff(state, key, outage, now, "provider capacity is independent of GitHub")
+		active = false
+	}
 	if !active {
-		switch {
-		case signaled:
+		if signaled {
 			o.advanceGitHubLookupBackoff(state, BackendOutage{}, signal, now, time.Time{})
-			return true
-		case providerActive:
-			o.advanceGitHubLookupBackoff(state, BackendOutage{}, providerGitHubLookupSignal(provider), now, providerCapacityProbeAt(provider))
-			return true
-		default:
-			return false
 		}
-	}
-
-	if signaled && outage.Trigger == githubLookupTriggerProvider {
-		o.advanceGitHubLookupBackoff(state, outage, signal, now, time.Time{})
-		return true
-	}
-	if outage.Trigger == githubLookupTriggerProvider {
-		if !providerActive {
-			o.recoverGitHubLookupBackoff(state, key, outage, now, "provider capacity recovered")
-			return false
-		}
-		if now.Before(outage.NextProbeAt) {
-			return true
-		}
-		providerProbeAt := providerCapacityProbeAt(provider)
-		if strings.TrimSpace(provider.ProbeIssueID) != "" || providerProbeAt.IsZero() || now.Before(providerProbeAt) {
-			o.advanceGitHubLookupBackoff(state, outage, providerGitHubLookupSignal(provider), now, providerProbeAt)
-			return true
-		}
-		outage.LastProbeAt = now.UTC()
-		outage.LastProbeResult = githubLookupProbeResultProviderDue
-		outage.LastProbeDetail = "provider capacity canary is due"
-		state.BackendOutages[key] = outage
-		return false
+		return signaled
 	}
 
 	if now.Before(outage.NextProbeAt) {
@@ -205,9 +177,7 @@ func (o *Orchestrator) syncGitHubLookupBackoff(state *State, now time.Time) {
 		o.advanceGitHubLookupBackoff(state, BackendOutage{}, signal, now, time.Time{})
 		return
 	}
-	if provider, ok := activeProviderCapacityOutage(state.BackendOutages); ok {
-		o.advanceGitHubLookupBackoff(state, BackendOutage{}, providerGitHubLookupSignal(provider), now, providerCapacityProbeAt(provider))
-	}
+
 }
 
 func (o *Orchestrator) observeGitHubLookupBackoff(state *State, now time.Time) bool {
@@ -217,7 +187,7 @@ func (o *Orchestrator) observeGitHubLookupBackoff(state *State, now time.Time) b
 			o.advanceGitHubLookupBackoff(state, outage, signal, now, time.Time{})
 			return true
 		}
-		return outage.Trigger != githubLookupTriggerProvider || outage.LastProbeResult != githubLookupProbeResultProviderDue
+		return outage.Trigger != githubLookupTriggerProvider
 	}
 	signal, ok := o.currentGitHubLookupSignal(state, now)
 	if !ok {
@@ -225,19 +195,6 @@ func (o *Orchestrator) observeGitHubLookupBackoff(state *State, now time.Time) b
 	}
 	o.advanceGitHubLookupBackoff(state, BackendOutage{}, signal, now, time.Time{})
 	return true
-}
-
-func (o *Orchestrator) finalizeGitHubLookupProviderProbe(state *State, now time.Time) {
-	key, outage, active := githubLookupBackoff(state.BackendOutages)
-	if !active || outage.Trigger != githubLookupTriggerProvider || outage.LastProbeResult != githubLookupProbeResultProviderDue {
-		return
-	}
-	provider, providerActive := activeProviderCapacityOutage(state.BackendOutages)
-	if !providerActive {
-		o.recoverGitHubLookupBackoff(state, key, outage, now, "provider capacity recovered")
-		return
-	}
-	o.advanceGitHubLookupBackoff(state, outage, providerGitHubLookupSignal(provider), now, providerCapacityProbeAt(provider))
 }
 
 func (o *Orchestrator) currentGitHubLookupSignal(state *State, now time.Time) (githubLookupSignal, bool) {
@@ -537,7 +494,7 @@ func (o *Orchestrator) advanceGitHubLookupBackoff(
 
 func (o *Orchestrator) recoverGitHubLookupBackoff(state *State, key string, outage BackendOutage, now time.Time, detail string) {
 	delete(state.BackendOutages, key)
-	o.activateDispatchRecovery(state, dispatchRecoveryGitHubLookup, outage.Reason, now, "")
+	delete(state.DispatchRecoveries, dispatchRecoveryGitHubLookup)
 	recordStateEvent(state, telemetry.ActivityEvent{
 		At:      now,
 		Event:   "github_lookup_backoff_recovered",
@@ -584,53 +541,6 @@ func githubLookupBackoff(outages map[string]BackendOutage) (string, BackendOutag
 	return "", BackendOutage{}, false
 }
 
-func activeProviderCapacityOutage(outages map[string]BackendOutage) (BackendOutage, bool) {
-	var selected BackendOutage
-	found := false
-	for _, key := range sortedKeys(outages) {
-		outage := outages[key]
-		if outage.Kind == githubLookupBackoffKind || strings.EqualFold(outage.Scope.BackendKind, "tracker") {
-			continue
-		}
-		if !found || earlierProviderProbe(outage, selected) {
-			selected = outage
-			found = true
-		}
-	}
-	return selected, found
-}
-
-func earlierProviderProbe(left BackendOutage, right BackendOutage) bool {
-	leftAt := providerCapacityProbeAt(left)
-	rightAt := providerCapacityProbeAt(right)
-	if leftAt.IsZero() {
-		return false
-	}
-	return rightAt.IsZero() || leftAt.Before(rightAt)
-}
-
-func providerCapacityProbeAt(outage BackendOutage) time.Time {
-	if strings.TrimSpace(outage.ProbeIssueID) != "" {
-		return time.Time{}
-	}
-	if !outage.NextProbeAt.IsZero() {
-		return outage.NextProbeAt.UTC()
-	}
-	return outage.ResumeAt.UTC()
-}
-
-func providerGitHubLookupSignal(outage BackendOutage) githubLookupSignal {
-	backend := strings.TrimSpace(outage.Scope.BackendID)
-	if backend == "" {
-		backend = strings.TrimSpace(outage.Scope.BackendKind)
-	}
-	return githubLookupSignal{
-		trigger: githubLookupTriggerProvider,
-		reason:  "provider capacity outage is active for " + backend,
-		resetAt: outage.ResetAt,
-	}
-}
-
 func githubLookupBackoffDelay(attempt int, seed string) time.Duration {
 	if attempt < 1 {
 		attempt = 1
@@ -667,17 +577,12 @@ func githubLookupBackoffPause(state *State, now time.Time) time.Duration {
 	return outage.NextProbeAt.Sub(now)
 }
 
-func githubLookupBackoffAllowsDispatch(state *State, capacityProbeKey string) bool {
+func githubLookupBackoffAllowsDispatch(state *State) bool {
 	if state == nil {
 		return true
 	}
 	_, outage, ok := githubLookupBackoff(state.BackendOutages)
-	if !ok {
-		return true
-	}
-	return outage.Trigger == githubLookupTriggerProvider &&
-		outage.LastProbeResult == githubLookupProbeResultProviderDue &&
-		strings.TrimSpace(capacityProbeKey) != ""
+	return !ok || outage.Trigger == githubLookupTriggerProvider
 }
 
 func lookupBucketExhausted(bucket *telemetry.RateLimitBucket, now time.Time) bool {

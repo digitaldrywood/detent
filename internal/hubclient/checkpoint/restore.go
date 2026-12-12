@@ -21,7 +21,6 @@ import (
 type Authority interface {
 	MachineID() tracker.MachineID
 	Now() time.Time
-	LeaseDuration() time.Duration
 	ExecutionSource(string) *api.NativeConnector
 	ExecutionClaim(string) (executioncontract.ExecutionClaim, bool)
 	CheckProjectPolicy(context.Context, string, string, policy.Descriptor) error
@@ -91,20 +90,21 @@ func RestoreCompletion(factory Factory, host Authority, ctx context.Context, req
 		return orchestrator.Claimed{}, completionRestoreError(err)
 	}
 	started := host.Now()
-	renewed, err := source.NativeClient().Renew(ctx, lease, int64(host.LeaseDuration().Seconds()))
+	owner, err := source.NativeClient().ValidateLease(ctx, lease)
 	if err != nil {
 		return orchestrator.Claimed{}, completionRestoreError(err)
 	}
-	if !SameLease(renewed, lease) {
+	if owner.MachineID != machineID || !SameLease(owner.Lease, lease) {
 		return orchestrator.Claimed{}, runner.ErrExecutionAuthorityUnavailable
 	}
-	owner, err := source.NativeClient().ValidateLease(ctx, renewed)
-	if err != nil {
-		return orchestrator.Claimed{}, completionRestoreError(err)
-	}
-	if owner.MachineID != machineID {
+	deadline := api.NativeLeaseDeadline(started, owner.Lease)
+	remaining := deadline.Sub(host.Now())
+	if remaining <= 0 {
 		return orchestrator.Claimed{}, runner.ErrExecutionAuthorityUnavailable
 	}
+	ctx, cancel := context.WithTimeout(ctx, remaining)
+	defer cancel()
+	lease.ServerTime, lease.AcquiredAt, lease.RenewedAt, lease.ExpiresAt = owner.Lease.ServerTime, owner.Lease.AcquiredAt, owner.Lease.RenewedAt, owner.Lease.ExpiresAt
 	recovery, err := source.NativeClient().Recovery(ctx, lease.WorkItemID)
 	if err != nil {
 		return orchestrator.Claimed{}, completionRestoreError(err)
@@ -143,18 +143,21 @@ func RestoreCompletion(factory Factory, host Authority, ctx context.Context, req
 	} else if !SameRun(state.Data, attempt.NativeRunData) || state.Data.LeaseID != lease.ID || state.Data.FencingToken != lease.FencingToken || state.Data.PolicyID != lease.PolicyID {
 		return orchestrator.Claimed{}, runner.ErrExecutionAuthorityUnavailable
 	}
-	claim = executioncontract.ExecutionClaim{Source: source, Lease: renewed, Recovery: recovery, Deadline: api.NativeLeaseDeadline(started, renewed)}
-	execution, err := factory(ctx, executioncontract.ExecutionClaim{Source: source, Lease: renewed, Recovery: recovery, Deadline: claim.Deadline}, state)
+	claim = executioncontract.ExecutionClaim{Source: source, Lease: lease, Recovery: recovery, Deadline: deadline}
+	execution, err := factory(ctx, claim, state)
 	if err != nil {
 		return orchestrator.Claimed{}, err
 	}
 
+	if !host.Now().Before(deadline) {
+		return orchestrator.Claimed{}, runner.ErrExecutionAuthorityUnavailable
+	}
 	execution.RetainCompletion()
 	claim.Execution = execution
-	if err := host.RegisterExecution(ctx, request, issue, executioncontract.ExecutionClaim{Source: source, Lease: renewed, Recovery: recovery, Deadline: claim.Deadline}, execution); err != nil {
+	if err := host.RegisterExecution(ctx, request, issue, claim, execution); err != nil {
 		return orchestrator.Claimed{}, err
 	}
-	claimed := api.ClaimedIssue(issue, api.NativeTrackerLease(renewed))
+	claimed := api.ClaimedIssue(issue, api.NativeTrackerLease(lease))
 	claimed.LocalLeaseDeadline = claim.Deadline
 	return claimed, nil
 }

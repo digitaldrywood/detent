@@ -3,6 +3,7 @@ package requestmetrics
 import (
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"testing"
 	"time"
 
@@ -66,14 +67,25 @@ func TestLargeBodyAdmissionBoundsCallerAndService(t *testing.T) {
 	t.Parallel()
 	var admission LargeBodyAdmission
 	releases := make([]func(), 0, MaxInFlightLargeBodiesPerService)
-	for i := range MaxInFlightLargeBodiesPerService {
-		caller := "runner:" + string(rune('a'+i))
-		release, ok := admission.Acquire(caller)
-		if !ok || release == nil {
-			t.Fatalf("slot %d for %s was unexpectedly rejected", i, caller)
+	callers := MaxInFlightLargeBodiesPerService / MaxInFlightLargeBodiesPerCaller
+	for i := range callers {
+		caller := "runner:" + strconv.Itoa(i)
+		for slot := range MaxInFlightLargeBodiesPerCaller {
+			release, ok := admission.Acquire(caller)
+			if !ok || release == nil {
+				t.Fatalf("slot %d for %s was unexpectedly rejected", slot, caller)
+			}
+			releases = append(releases, release)
 		}
 		if dupRelease, ok := admission.Acquire(caller); ok || dupRelease != nil {
-			t.Fatalf("second concurrent large body for %s was unexpectedly admitted", caller)
+			t.Fatalf("caller %s exceeded per-caller limit %d", caller, MaxInFlightLargeBodiesPerCaller)
+		}
+	}
+	for len(releases) < MaxInFlightLargeBodiesPerService {
+		caller := "runner:extra-" + strconv.Itoa(len(releases))
+		release, ok := admission.Acquire(caller)
+		if !ok || release == nil {
+			t.Fatalf("service slot %d for %s was unexpectedly rejected", len(releases), caller)
 		}
 		releases = append(releases, release)
 	}

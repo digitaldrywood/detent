@@ -1244,19 +1244,10 @@ func Run(t *testing.T, scenarios []Scenario, factories Constructors, checks Chec
 						t.Fatal(err)
 					}
 				}
-				if held := h.Candidates(t); len(held) != 0 {
-					t.Errorf("reconnect reoffered technical evidence hold with retained authority: candidates=%+v", held)
-					return
+				if state := h.State(t, issue.ID); state != "In Progress" {
+					t.Fatalf("missing technical evidence left work in %q", state)
 				}
 				if test.CompletedContinue {
-					current, err := h.Admin.Issue(t.Context(), item)
-					if err != nil {
-						t.Fatal(err)
-					}
-					if _, err := h.Admin.Transition(t.Context(), item, tracker.Transition{Mutation: api.NativeMutationKey(), ExpectedRevision: current.Revision, State: "In Progress", Reason: "user_requested"}); err != nil {
-						t.Fatal(err)
-					}
-					clockOffset.Add(int64(time.Minute))
 					bare := h.Claim(t, issue.ID)
 					beforeCalls, beforeWritable := provider.Calls, provider.WritableCalls
 					wantSeedCalls := beforeCalls
@@ -1323,9 +1314,7 @@ func Run(t *testing.T, scenarios []Scenario, factories Constructors, checks Chec
 					}
 				}
 				if current.State != "In Progress" {
-					if _, err := h.Admin.Transition(t.Context(), item, tracker.Transition{Mutation: api.NativeMutationKey(), ExpectedRevision: current.Revision, State: "In Progress", Reason: "user_requested"}); err != nil {
-						t.Fatal(err)
-					}
+					t.Fatalf("evidence retry required a manual transition from %q", current.State)
 				}
 				if test.Enrolled {
 					source := h.Scheduler.ExecutionSource("local")
@@ -1336,11 +1325,10 @@ func Run(t *testing.T, scenarios []Scenario, factories Constructors, checks Chec
 						t.Fatal(err)
 					}
 				}
-				clockOffset.Add(int64(time.Minute))
 				resume := h.Claim(t, issue.ID)
 				resumedExecution := h.Scheduler.RunExecution(issue.ID)
 				if resumedExecution == nil || resumedExecution.Recovery().Lease.ID == oldLease.ID || resumedExecution.Recovery().Lease.FencingToken <= oldLease.FencingToken {
-					t.Fatal("explicit resume did not receive fresh execution authority")
+					t.Fatal("evidence retry did not receive fresh execution authority")
 				}
 				freshRoot := filepath.Join(NativeChangeTempDir(t), "review-resume")
 				freshSource := NativeChangeTempDir(t)
@@ -1419,7 +1407,7 @@ func Run(t *testing.T, scenarios []Scenario, factories Constructors, checks Chec
 					return
 				}
 				if resumeErr != nil || resumed.NativeChange == nil || provider.Calls != wantCalls || provider.WritableCalls != writableCalls || resumed.TurnStarted || resumed.NativeChange.VersionID != change.VersionID || resumed.NativeChange.HeadSHA != change.HeadSHA {
-					t.Errorf("explicit technical resume performed writable work: result=%+v turns=%d->%d error=%v", resumed, calls, provider.Calls, resumeErr)
+					t.Errorf("technical retry performed writable work: result=%+v turns=%d->%d error=%v", resumed, calls, provider.Calls, resumeErr)
 				}
 				latest, err := h.Admin.Change(t.Context(), item, change.ChangeID)
 				wantReviews := len(original.Reviews)

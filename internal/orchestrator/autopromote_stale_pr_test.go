@@ -409,7 +409,7 @@ func TestTickReconcilesStaleTodoHydratesWorkpadBlockerBeforePromotion(t *testing
 		stateIssues: []connector.Issue{issue},
 		issueComments: map[string][]connector.IssueComment{
 			issue.ID: {{
-				Body: "## Codex Workpad\n```detent-status\nschema: 1\nstatus: blocked\nblockers: []\nhuman_action: Approve copying the assets\n```",
+				AuthorAuthorized: true, Body: "## Codex Workpad\n```detent-status\nschema: 1\nstatus: blocked\nblockers: []\nhuman_action: Approve copying the assets\n```",
 			}},
 		},
 	}

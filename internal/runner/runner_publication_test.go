@@ -162,7 +162,6 @@ func TestRunAgentTurnFailsForUnrecoveredDeliverableCommandError(t *testing.T) {
 				0,
 				agentidentity.Identity{},
 				nil,
-				0,
 				"",
 				"",
 			)
@@ -390,7 +389,6 @@ func TestRunAgentTurnCapturesTargetRefAtFailedCommandCompletion(t *testing.T) {
 		0,
 		agentidentity.Identity{},
 		nil,
-		0,
 		"",
 		"",
 	)

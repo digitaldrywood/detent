@@ -14,6 +14,8 @@ import (
 	"github.com/digitaldrywood/detent/internal/workspace/gitexec"
 )
 
+var ErrChangeSourceUnavailable = errors.New("exact Change source is unavailable")
+
 func (l *LocalGit) AdvanceDiffBase(ctx context.Context, info Info, issue Issue, base, head string) string {
 	targetBranch := strings.TrimSpace(issue.ProgressBaseRef)
 	if issue.ReleaseDelivery != nil && strings.TrimSpace(issue.ReleaseDelivery.BaseRef) != "" {
@@ -31,21 +33,10 @@ func (l *LocalGit) AdvanceDiffBase(ctx context.Context, info Info, issue Issue, 
 }
 
 func (l *LocalGit) CaptureRecoveryChangeSource(ctx context.Context, issue Issue, base, head string) (tracker.ChangeSourceCapture, error) {
-	current, previous := issue.AttemptWorkspace, issue.RecoveryAttemptWorkspace
-	if current.Key() == "" {
+	if issue.AttemptWorkspace.Key() == "" {
 		return tracker.ChangeSourceCapture{}, ErrMissingWorkspace
 	}
-	if previous != (AttemptWorkspace{}) {
-		if previous.Key() == "" || previous.Organization != current.Organization || previous.Project != current.Project {
-			return tracker.ChangeSourceCapture{}, ErrMissingWorkspace
-		}
-		issue.AttemptWorkspace = previous
-	}
 	info, err := l.Existing(issue)
-	if errors.Is(err, ErrMissingWorkspace) && previous != (AttemptWorkspace{}) {
-		issue.AttemptWorkspace = AttemptWorkspace{}
-		info, err = l.Existing(issue)
-	}
 	if err != nil {
 		return tracker.ChangeSourceCapture{}, err
 	}
@@ -94,11 +85,39 @@ func (l *LocalGit) importChangeSource(ctx context.Context, source *ChangeSource)
 	if !validLandingHead(version.HeadSHA) || !validLandingHead(version.BaseSHA) || version.Repository == "" || RepositoryURL(ctx, l.sourceRoot) != version.Repository {
 		return refuse(LandRefusalMissingHead, "the retained Change source does not match the authorized repository")
 	}
-	if version.Source == nil {
-		if _, err := l.runGit(ctx, "cat-file", "-e", version.HeadSHA+"^{commit}"); err != nil {
-			return refuse(LandRefusalMissingHead, "this legacy Change has no retained source; resume on the source-owning runner and republish the exact head with source capture")
+	if len(source.Bundle) == 0 {
+		for _, sha := range []string{version.HeadSHA, version.BaseSHA} {
+			if _, err := l.runGit(ctx, "cat-file", "-e", sha+"^{commit}"); err == nil {
+				continue
+			}
+			remote, err := gitexec.RunRemoteFetch(ctx, l.sourceRoot, "remote", "get-url", defaultGitRemote)
+			if err != nil {
+				return fmt.Errorf("resolve Change source remote: %w", err)
+			}
+			if err := gitexec.VerifyRemoteFetchDestination(ctx, l.sourceRoot, strings.TrimSuffix(remote, "\n")); err != nil {
+				return err
+			}
+			if _, err := gitexec.RunRemoteFetch(ctx, l.sourceRoot, remoteGitArgs("-c", "fetch.fsckObjects=true", "fetch", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules", defaultGitRemote, sha)...); err != nil {
+				if gitexec.RemoteObjectMissing(err) {
+					return ErrChangeSourceUnavailable
+				}
+				return fmt.Errorf("fetch exact Change source: %w", err)
+			}
+			if _, err := l.runGit(ctx, "cat-file", "-e", sha+"^{commit}"); err != nil {
+				return errors.Join(ErrChangeSourceUnavailable, fmt.Errorf("verify exact Change source: %w", err))
+			}
 		}
+		if version.Source != nil {
+			digest, err := changeSourceDiff(ctx, l.sourceRoot, version.BaseSHA, version.HeadSHA)
+			if err != nil || digest != version.Source.DiffSHA256 {
+				return errors.Join(errors.New("recovered Change source diff differs from the immutable version"), err)
+			}
+		}
+		source.VerifiedGit = true
 		return nil
+	}
+	if version.Source == nil {
+		return errors.New("the retained Change bundle has no immutable source metadata")
 	}
 	if err := version.Source.Validate(version.BaseSHA, version.HeadSHA, source.Bundle); err != nil {
 		return err
@@ -156,9 +175,6 @@ func (l *LocalGit) prepareChangeSourceWorktree(ctx context.Context, info Info, i
 	state, err := l.recoveryStateWithBase(ctx, normalized, issue, progressBase, excludedRemoteRefs, extraPublished, verifiedRemote)
 	if err != nil {
 		return false, err
-	}
-	if issue.Source.Transferred && issue.Source.Version.Source == nil {
-		return false, refuse(LandRefusalMissingHead, "the transferred version has no retained bundle; republish the exact head with source capture before retrying transfer")
 	}
 	restore := issue.Source.Transferred || !issue.NativeRework && issue.Source.PushedPhase != nil && issue.PullRequestHeadSHA == issue.Source.Version.HeadSHA
 	if restore && state.HeadSHA == issue.Source.Version.HeadSHA && len(state.TrackedPaths) == 0 && len(state.UntrackedPaths) == 0 {

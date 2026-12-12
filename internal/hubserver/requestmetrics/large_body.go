@@ -11,8 +11,8 @@ import (
 )
 
 const (
-	MaxInFlightLargeBodiesPerCaller  = 1
-	MaxInFlightLargeBodiesPerService = 4
+	MaxInFlightLargeBodiesPerCaller  = 8
+	MaxInFlightLargeBodiesPerService = 64
 	largeBodyAdmittedContextKey      = "hub_large_body_admitted"
 	runnerBudgetExemptContextKey     = "hub_runner_budget_exempt"
 )

@@ -3,7 +3,6 @@ package securityaudit
 import (
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -369,36 +368,20 @@ func (result Result) NeedsVerification() bool {
 	return false
 }
 
-func (run Run) HumanAction() string {
-	if !(Result{Findings: run.Findings}).NeedsVerification() {
-		return ""
-	}
-	var leads []string
+func (run Run) RepairEvidence() string {
+	detail := []string{run.Summary}
 	for _, finding := range run.Findings {
-		if finding.Certainty != CertaintyUndetermined {
+		if finding.Status == "resolved" || finding.Status == "rejected" || finding.Certainty == CertaintyDisproved {
 			continue
 		}
-		first := CertaintyUndetermined
-		if run.Verification != nil {
-			for _, initial := range run.Verification.Initial.Findings {
-				if initial.ID == finding.ID {
-					first = initial.Certainty
-				}
-			}
+		location := ""
+		if finding.Path != "" {
+			location = fmt.Sprintf(" %s:%d", finding.Path, finding.Line)
 		}
-		leads = append(leads, fmt.Sprintf("%s: first verdict %s; higher-model verdict %s; unresolved fact: %s", finding.ID, first, finding.Certainty, finding.UnresolvedFact))
+		detail = append(detail, fmt.Sprintf("%s %s%s: %s", finding.ID, finding.Severity, location, finding.Body))
+		if finding.UnresolvedFact != "" {
+			detail = append(detail, "Gather evidence to resolve: "+finding.UnresolvedFact)
+		}
 	}
-	return "Decide the security audit leads from the supplied evidence: " + strings.Join(leads, "; ")
-}
-
-func (run Run) CompletionMessage(message string) string {
-	action := run.HumanAction()
-	if action == "" {
-		return message
-	}
-	encoded, err := json.Marshal(action)
-	if err != nil {
-		return message
-	}
-	return action + "\n\n" + message + "\n\n```detent-status\nschema: 1\nstatus: blocked\nblockers: []\nhuman_action: " + string(encoded) + "\n```"
+	return strings.TrimSpace(strings.Join(detail, "\n"))
 }

@@ -19,6 +19,7 @@ func TestHumanTaskContract(t *testing.T) {
 		invalid bool
 	}{
 		{name: "ordinary software"},
+		{name: "unrelated example fence", body: "~~~detent-human-example\ntext\n~~~"},
 		{name: "quoted example", body: "````markdown\n" + humanBody + "```\n````"},
 		{name: "after example", body: "```text\nExample\n```\n" + humanBody + "```", owned: true},
 		{name: "marker", body: humanBody + "```", owned: true},
@@ -56,7 +57,10 @@ func TestHumanTaskContract(t *testing.T) {
 
 func TestTrackingEpicExclusion(t *testing.T) {
 	t.Parallel()
-	for _, issue := range []Issue{{Title: "Epic: launch"}, {Labels: []string{"Epic"}}} {
+	if got := NonExecutableReason(Issue{Title: "Epic: launch"}); got != "" {
+		t.Fatalf("title alone held work: %s", got)
+	}
+	for _, issue := range []Issue{{Title: "Epic: launch", ChildIssues: []BlockedRef{{ID: "child"}}}, {Labels: []string{"Epic"}}} {
 		if got := NonExecutableReason(issue); got != "tracking_epic" {
 			t.Fatalf("exclusion = %q", got)
 		}

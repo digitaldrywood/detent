@@ -845,7 +845,15 @@ type NativeLanding struct {
 }
 
 func (l NativeLanding) RequiresRework() bool {
-	return !l.Landed && (l.CI != nil && l.CI.State == "failure" || l.GateFailed || l.RefusalKind == workspace.LandRefusalConflict || l.RefusalKind == workspace.LandRefusalHeadMoved || l.RefusalKind == workspace.LandRefusalProtected && workspace.ReviewConversationsRefusal(l.Refusal))
+	if l.Landed {
+		return false
+	}
+	switch l.RefusalKind {
+	case workspace.LandRefusalConflict, workspace.LandRefusalHeadMoved, workspace.LandRefusalChecksFailed, workspace.LandRefusalHook, workspace.LandRefusalSecurityAudit:
+		return true
+	}
+	return l.CI != nil && l.CI.State == "failure" || l.GateFailed ||
+		l.RefusalKind == workspace.LandRefusalProtected && workspace.ReviewConversationsRefusal(l.Refusal)
 }
 
 // NativeChange describes a successful hub-native work run's change. A hub

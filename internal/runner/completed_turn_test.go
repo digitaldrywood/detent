@@ -825,7 +825,7 @@ func TestCompletedNativeTurnFinalization(t *testing.T) {
 		wantOutputCut      bool
 		legacyReceiptJSON  bool
 	}{
-		{name: "undecidable audit survives the returned completion", auditWait: true},
+		{name: "undecidable audit retains the unresolved fact in the returned completion", auditWait: true},
 		{name: "active parent", message: "```detent-status\nschema: 1\nstatus: complete\nblockers: []\nhuman_action: null\n```"},
 		{name: "blocked issue-state Rework avoids failing host gate", blocked: true, gateFailure: true, message: "```detent-status\nschema: 1\nstatus: blocked\nblockers:\n  - ref: prj_6d4919bebd73446798e6cd807feda10e#750\n    owner: orchestrator\n    reason: prerequisite remains Backlog\n    predicate:\n      type: issue_state\n      ref: prj_6d4919bebd73446798e6cd807feda10e#750\n      states: [Done]\nhuman_action: null\n```"},
 		{name: "blocked instance Rework avoids failing host gate", blocked: true, gateFailure: true, message: "```detent-status\nschema: 1\nstatus: blocked\nblockers:\n  - ref: instance:tool\n    reason: effective host gate lacks a passing current-head receipt\nhuman_action: null\n```"},
@@ -942,9 +942,11 @@ func TestCompletedNativeTurnFinalization(t *testing.T) {
 					t.Fatalf("error=%v published=%t retained=%t turns=%d", completion.Err, execution.published, backend.retained, agent.calls)
 				}
 				if test.auditWait {
-					signal, ok := phaserecovery.CompletionSignalFromMessage(completion.Result.FinalMessage)
-					if !ok || signal == nil || signal.Status != "blocked" || !strings.Contains(signal.HumanAction, "Whether caller authenticates") {
-						t.Fatalf("returned completion lost human hold: %+v", completion.Result)
+					change := completion.Result.NativeChange
+					signal, reported := phaserecovery.CompletionSignalFromMessage(completion.Result.FinalMessage)
+					if change == nil || change.SecurityAudit == nil || !strings.Contains(change.SecurityAudit.Run.RepairEvidence(), "Whether caller authenticates") ||
+						reported && signal != nil && signal.HumanAction != "" {
+						t.Fatalf("returned completion lost audit evidence or asked a human to investigate: %+v", completion.Result)
 					}
 				}
 				if test.gateFailure && !test.blocked && !strings.Contains(completion.Err.Error(), "source finalization gate failed") {
@@ -1312,31 +1314,17 @@ func runNativeDeadlineRounds(t *testing.T, scenario deadlineRoundScenario) {
 	}
 	var logs bytes.Buffer
 	sessionLimit := &controlledDurationLimit{}
-	impl, judgments, lastValidation := 0, 0, 0
-	timeoutRecordedBeforeJudge := false
-	var judgeScratch string
+	impl, lastValidation := 0, 0
 	resume := AgentResume{ThreadID: "thread-impl", SessionID: "session-impl"}
 	agent := &deadlineRoundBackend{run: func(ctx context.Context, req AgentTurnRequest, update AgentUpdateHandler) (AgentTurnResult, error) {
 		if req.TextOnly {
-			judgments++
-			if req.MaxTurns != 1 {
-				t.Fatalf("round judge turn limit = %d, want 1", req.MaxTurns)
+			t.Fatal("a separate model was asked to route the implementation deadline")
+		}
+		if scenario.answer != "" {
+			direction, _, _ := strings.Cut(req.Prompt, "Native Hub recovery context")
+			if !strings.Contains(direction, scenario.answer) || strings.Contains(direction, "Deleted wording") || strings.Contains(direction, "Superseded worker question") {
+				t.Fatalf("implementation did not receive the current human discussion: %q", direction)
 			}
-			if scenario.answer != "" && (!strings.Contains(req.Prompt, scenario.answer) || strings.Contains(req.Prompt, "Deleted wording") || strings.Contains(req.Prompt, "Superseded worker question")) {
-				t.Error("round judge did not receive the current human discussion only")
-			}
-			if impl == 1 {
-				timeoutRecordedBeforeJudge = len(execution.timeouts) == 1 && execution.timeouts[0].Kind == sessiontimeout.TurnDeadline
-				lastValidation = execution.validations
-			}
-			judgeScratch = req.Workspace
-			if scenario.humanAction != "" {
-				return AgentTurnResult{}, update(AgentUpdate{Type: AgentUpdateMessageDelta, Delta: `{"action":"human_action","reason":"The requirements conflict.","human_action":"Which requirement should take precedence?"}`})
-			}
-			if scenario.judgeBlocked {
-				return AgentTurnResult{}, update(AgentUpdate{Type: AgentUpdateMessageDelta, Delta: `{"action":"blocked","next_phase":"","reason":"provider is looping without progress"}`})
-			}
-			return AgentTurnResult{}, update(AgentUpdate{Type: AgentUpdateMessageDelta, Delta: `{"action":"continue","next_phase":"implement","reason":"continue the existing work"}`})
 		}
 		impl++
 		if req.Workspace != info.Path {
@@ -1365,6 +1353,7 @@ func runNativeDeadlineRounds(t *testing.T, scenario deadlineRoundScenario) {
 			if _, ok := ctx.Deadline(); !ok {
 				t.Fatal("provider lost the outer session deadline")
 			}
+			lastValidation = execution.validations
 			return AgentTurnResult{ThreadID: resume.ThreadID, SessionID: resume.SessionID}, &sessiontimeout.Error{Kind: sessiontimeout.TurnDeadline, Limit: deadline}
 		}
 		if req.Resume != resume || execution.validations <= lastValidation || execution.finish != "" || source.checkouts != 1 || sessions.finishCalls != 0 {
@@ -1386,14 +1375,14 @@ func runNativeDeadlineRounds(t *testing.T, scenario deadlineRoundScenario) {
 	result, err := r.Run(t.Context(), RunRequest{Execution: execution, Mode: RunModeImplement, Issue: connector.Issue{ID: "native", Identifier: "native#1", State: "Rework"}})
 	if scenario.memoryCeiling {
 		decision, ok := FailureDecision(err)
-		if !errors.Is(err, ErrSessionMemoryCeilingExceeded) || !ok || decision.Outcome != "instance" || judgments != 0 || len(execution.verdicts) != 0 {
-			t.Fatalf("memory ceiling: instance attribution=%+v judgments=%d verdicts=%+v error=%v", decision, judgments, execution.verdicts, err)
+		if !errors.Is(err, ErrSessionMemoryCeilingExceeded) || !ok || decision.Outcome != "instance" || len(execution.verdicts) != 0 {
+			t.Fatalf("memory ceiling: instance attribution=%+v verdicts=%+v error=%v", decision, execution.verdicts, err)
 		}
 		return
 	}
 	if scenario.expireSession {
-		if !errors.Is(err, ErrSessionDurationExceeded) || impl != 1 || judgments != 1 || len(execution.verdicts) != 1 || execution.verdicts[0].Action != progresscheck.RoundContinue || NativeDispositionFromMessage(result.FinalMessage) != nil || source.finalizationCalls != 0 {
-			t.Fatalf("expired implementation: provider calls=%d judge calls=%d verdicts=%+v message=%q finalizations=%d error=%v", impl, judgments, execution.verdicts, result.FinalMessage, source.finalizationCalls, err)
+		if !errors.Is(err, ErrSessionDurationExceeded) || impl != 1 || len(execution.verdicts) != 1 || execution.verdicts[0].Action != progresscheck.RoundContinue || NativeDispositionFromMessage(result.FinalMessage) != nil || source.finalizationCalls != 0 {
+			t.Fatalf("expired implementation: provider calls=%d verdicts=%+v message=%q finalizations=%d error=%v", impl, execution.verdicts, result.FinalMessage, source.finalizationCalls, err)
 		}
 		return
 	}
@@ -1403,15 +1392,11 @@ func runNativeDeadlineRounds(t *testing.T, scenario deadlineRoundScenario) {
 	if impl != 2 || source.checkouts != 1 || sessions.finishCalls != 1 || source.finalizationCalls != 1 || execution.finish != "succeeded" {
 		t.Fatalf("implementation turns=%d checkouts=%d finished sessions=%d finalizations=%d outcome=%q", impl, source.checkouts, sessions.finishCalls, source.finalizationCalls, execution.finish)
 	}
-	if scenario.judgeBlocked && (execution.verdicts[0].Action != progresscheck.RoundContinue || NativeDispositionFromMessage(result.FinalMessage) != nil) {
-		t.Fatalf("blocked verdict was not normalized to continue: verdicts=%+v message=%q", execution.verdicts, result.FinalMessage)
+	if len(execution.timeouts) != 1 || execution.timeouts[0].Kind != sessiontimeout.TurnDeadline || execution.timeouts[0].Limit != deadline {
+		t.Fatalf("typed deadline evidence = %+v", execution.timeouts)
 	}
-	if len(execution.verdicts) == 0 || !timeoutRecordedBeforeJudge {
-		t.Fatalf("missing typed deadline before judgment (judge scratch %q): diagnostics=%+v verdicts=%+v", judgeScratch, execution.timeouts, execution.verdicts)
-	}
-	verdict := execution.verdicts[0]
-	if verdict.Phase != "implement" || verdict.ProviderTimeout == nil || verdict.ProviderTimeout.Kind != sessiontimeout.TurnDeadline || verdict.ProviderTimeout.Limit != deadline {
-		t.Fatalf("round evidence = %+v", verdict)
+	if len(execution.verdicts) != 1 || execution.verdicts[0].Phase != "implement" || execution.verdicts[0].Action != progresscheck.RoundContinue {
+		t.Fatalf("terminal evidence = %+v", execution.verdicts)
 	}
 }
 
@@ -1427,7 +1412,7 @@ func TestResultAwareReworkRejectsBlockedVerdict(t *testing.T) {
 	})
 }
 
-func TestRoundJudgeReadsOperatorAnswer(t *testing.T) {
+func TestImplementationDeadlineKeepsOperatorAnswer(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		runNativeDeadlineRounds(t, deadlineRoundScenario{answer: "Use the approved completed-row wording: complete."})
 	})

@@ -527,12 +527,7 @@ func FilterCompletedCandidates(issues []connector.Issue, completed map[string]st
 }
 
 func IsEpic(issue connector.Issue) bool {
-	for _, label := range issue.Labels {
-		if strings.EqualFold(strings.TrimSpace(label), "epic") {
-			return true
-		}
-	}
-	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(issue.Title)), "epic:")
+	return connector.TrackingEpic(issue)
 }
 
 func ChildRefs(issue connector.Issue) []connector.BlockedRef {
