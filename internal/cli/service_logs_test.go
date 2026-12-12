@@ -308,6 +308,7 @@ func TestServiceLogRetentionSnapshotFailurePreservesOutput(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			isForeignBackupSlot := scenario == "backup path" || scenario == "symlink backup 1" || scenario == "symlink backup 2" || scenario == "hard link backup 1" || scenario == "hard link backup 2"
 			isDenseCopy := scenario == "copy dense slots" || scenario == "copy dense slots second copy" || scenario == "copy 65 slots" || scenario == "copy 65 slots second copy"
 			is65SlotCopy := scenario == "copy 65 slots" || scenario == "copy 65 slots second copy"
 			isSecondCopy := scenario == "copy dense slots second copy" || scenario == "copy 65 slots second copy"
@@ -325,28 +326,36 @@ func TestServiceLogRetentionSnapshotFailurePreservesOutput(t *testing.T) {
 						t.Fatalf("probe pass retainWithCopy() error = %v", err)
 					}
 				}
-				if err := log.retainWithCopy(rotation, copySnapshot); err == nil {
-					t.Fatal("retention succeeded with a snapshot failure")
+				err := log.retainWithCopy(rotation, copySnapshot)
+				if isForeignBackupSlot {
+					if err != nil {
+						t.Fatalf("retention with foreign backup slot %q error = %v, want compaction fallback", scenario, err)
+					}
+					assertServiceLogText(t, path, "derr")
+				} else {
+					if err == nil {
+						t.Fatal("retention succeeded with a snapshot failure")
+					}
+					assertServiceLogText(t, path, "diagnostic stderr")
 				}
-				assertServiceLogText(t, path, "diagnostic stderr")
 				wantEntries := rotation.MaxBackups + 1
 				switch scenario {
 				case "backup path":
 					assertServiceLogText(t, filepath.Join(path+".1", "unrelated"), "untouched")
 				case "symlink backup 1":
 					assertServiceLogSymlink(t, rotatedLogPath(path, 1), foreign)
-					assertServiceLogText(t, rotatedLogPath(path, 2), "older")
+					assertServiceLogText(t, rotatedLogPath(path, 2), "lder")
 					assertServiceLogText(t, foreign, "untouched")
 				case "symlink backup 2":
-					assertServiceLogText(t, rotatedLogPath(path, 1), "newer")
+					assertServiceLogText(t, rotatedLogPath(path, 1), "ewer")
 					assertServiceLogSymlink(t, rotatedLogPath(path, 2), foreign)
 					assertServiceLogText(t, foreign, "untouched")
 				case "hard link backup 1":
 					assertServiceLogText(t, rotatedLogPath(path, 1), "untouched")
-					assertServiceLogText(t, rotatedLogPath(path, 2), "older")
+					assertServiceLogText(t, rotatedLogPath(path, 2), "lder")
 					assertServiceLogText(t, foreign, "untouched")
 				case "hard link backup 2":
-					assertServiceLogText(t, rotatedLogPath(path, 1), "newer")
+					assertServiceLogText(t, rotatedLogPath(path, 1), "ewer")
 					assertServiceLogText(t, rotatedLogPath(path, 2), "untouched")
 					assertServiceLogText(t, foreign, "untouched")
 				case "copy dense slots":
@@ -390,7 +399,11 @@ func TestServiceLogRetentionSnapshotFailurePreservesOutput(t *testing.T) {
 			if _, err := stream.WriteString(" still writable"); err != nil {
 				t.Fatal(err)
 			}
-			assertServiceLogText(t, path, "diagnostic stderr still writable")
+			if isForeignBackupSlot {
+				assertServiceLogText(t, path, "derr still writable")
+			} else {
+				assertServiceLogText(t, path, "diagnostic stderr still writable")
+			}
 			if scenario == "copy" || scenario == "close" {
 				if err := log.retain(rotation); err != nil {
 					t.Fatal(err)
@@ -2987,6 +3000,76 @@ func TestEnrolledRunnerServiceLogRetention(t *testing.T) {
 			assertServiceLogText(t, upgradeErrPath, "O!?-next")
 			assertUnmarkedBackupsPreserved("after 8-byte post-second-truncate append compact recovery")
 
+			repeatedSecondTruncateStderr := openServiceLogFixture(t, upgradeErrPath)
+			if _, err := repeatedSecondTruncateStderr.WriteString("prefix-INFO:old"); err != nil {
+				t.Fatal(err)
+			}
+			var repeatedSecondTruncateSnapshotName string
+			repeatedSecondTruncateInterruptErr := errors.New("simulated stop after repeated write post second compact truncate")
+			repeatedSecondTruncateLog := &serviceLog{
+				path:   upgradeErrPath,
+				stream: repeatedSecondTruncateStderr,
+				onCompactAfterTruncate: func(string) error {
+					_, err := repeatedSecondTruncateStderr.WriteString("INFO")
+					return err
+				},
+				onCompactAfterPublish: func(string) error {
+					_, err := repeatedSecondTruncateStderr.WriteString("!")
+					return err
+				},
+				onCompactAfterSecondTruncate: func(snapshotName string) error {
+					repeatedSecondTruncateSnapshotName = snapshotName
+					if _, err := repeatedSecondTruncateStderr.WriteString("INFO!"); err != nil {
+						return err
+					}
+					return repeatedSecondTruncateInterruptErr
+				},
+			}
+			if err := repeatedSecondTruncateLog.retain(logRotation{MaxSizeBytes: 8, MaxBackups: upgradeMaxBackups}); !errors.Is(err, repeatedSecondTruncateInterruptErr) {
+				t.Fatalf("repeated-write second-truncate interrupted compact retain() error = %v, want %v", err, repeatedSecondTruncateInterruptErr)
+			}
+			if err := errors.Join(repeatedSecondTruncateLog.close(), repeatedSecondTruncateStderr.Close()); err != nil {
+				t.Fatal(err)
+			}
+			if repeatedSecondTruncateSnapshotName == "" {
+				t.Fatal("expected published compact snapshot before repeated-write second-truncate interruption")
+			}
+			assertServiceLogText(t, upgradeErrPath, "INFO!")
+			if _, err := os.Lstat(compactMarkerPath); err != nil {
+				t.Fatalf("compact marker missing after repeated-write second-truncate interruption: %v", err)
+			}
+			repeatedSecondTruncateSnapshotPath := filepath.Join(upgradeLogDir, repeatedSecondTruncateSnapshotName)
+			if _, err := os.Lstat(repeatedSecondTruncateSnapshotPath); err != nil {
+				t.Fatalf("published compact snapshot missing after repeated-write second-truncate interruption: %v", err)
+			}
+			repeatedSecondTruncateRecoverStderr := openServiceLogFixture(t, upgradeErrPath)
+			repeatedSecondTruncateRecoverLog := &serviceLog{
+				path:   upgradeErrPath,
+				stream: repeatedSecondTruncateRecoverStderr,
+			}
+			if err := repeatedSecondTruncateRecoverLog.retain(logRotation{MaxSizeBytes: 8, MaxBackups: upgradeMaxBackups}); err != nil {
+				t.Fatalf("repeated-write second-truncate recovery retain() error = %v", err)
+			}
+			assertServiceLogText(t, upgradeErrPath, "FO!INFO!")
+			if _, err := os.Lstat(compactMarkerPath); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("compact marker lstat after repeated-write second-truncate recovery = %v, want os.ErrNotExist", err)
+			}
+			if _, err := os.Lstat(repeatedSecondTruncateSnapshotPath); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("published compact snapshot lstat after repeated-write second-truncate recovery = %v, want os.ErrNotExist", err)
+			}
+			if _, err := repeatedSecondTruncateRecoverStderr.WriteString("-next"); err != nil {
+				t.Fatal(err)
+			}
+			assertServiceLogText(t, upgradeErrPath, "FO!INFO!-next")
+			if err := repeatedSecondTruncateRecoverLog.retain(logRotation{MaxSizeBytes: 8, MaxBackups: upgradeMaxBackups}); err != nil {
+				t.Fatalf("repeated-write second-truncate follow-up retain() error = %v", err)
+			}
+			if err := errors.Join(repeatedSecondTruncateRecoverLog.close(), repeatedSecondTruncateRecoverStderr.Close()); err != nil {
+				t.Fatal(err)
+			}
+			assertServiceLogText(t, upgradeErrPath, "FO!-next")
+			assertUnmarkedBackupsPreserved("after 8-byte repeated-write second-truncate interrupted compact recovery")
+
 			preRotRoot := t.TempDir()
 			preRotConfigPath := filepath.Join(preRotRoot, "global.yaml")
 			preRotMaxSize := 32
@@ -3327,6 +3410,161 @@ func TestEnrolledRunnerServiceLogRetention(t *testing.T) {
 			sCancel3()
 			if err := <-sDone3; !errors.Is(err, context.Canceled) {
 				t.Fatalf("stopped run 3 exit = %v, want context.Canceled", err)
+			}
+
+			symlinkSlot1Root := t.TempDir()
+			symlinkSlot1ConfigPath := filepath.Join(symlinkSlot1Root, "global.yaml")
+			symlinkSlot1MaxSize := 32
+			symlinkSlot1MaxBackups := 2
+			if err := globalconfig.Write(symlinkSlot1ConfigPath, globalconfig.Config{
+				APIVersion:      globalconfig.APIVersion,
+				Kind:            globalconfig.Kind,
+				Global:          globalconfig.Settings{MaxConcurrentAgents: 1, Scheduling: globalconfig.SchedulingWeighted},
+				Client:          globalconfig.HubClient{URL: "https://hub.example.test", TokenEnvironment: "DETENT_TEST_HUB_WORKER_TOKEN"},
+				LogMaxSizeBytes: &symlinkSlot1MaxSize,
+				LogMaxBackups:   &symlinkSlot1MaxBackups,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			symlinkSlot1OutPath, symlinkSlot1ErrPath := service.LogPaths(service.Config{ConfigPath: symlinkSlot1ConfigPath})
+			symlinkSlot1Stdout1, err := service.OpenRegularServiceLog(symlinkSlot1OutPath)
+			if err != nil {
+				t.Fatalf("OpenRegularServiceLog(symlink-slot1 out) error = %v", err)
+			}
+			defer symlinkSlot1Stdout1.Close()
+			symlinkSlot1Stderr1, err := service.OpenRegularServiceLog(symlinkSlot1ErrPath)
+			if err != nil {
+				t.Fatalf("OpenRegularServiceLog(symlink-slot1 err) error = %v", err)
+			}
+			defer symlinkSlot1Stderr1.Close()
+			symlinkSlot1Target := filepath.Join(t.TempDir(), "foreign-slot1-target.log")
+			const symlinkSlot1TargetBody = "foreign-symlink-target-untouched"
+			if err := os.WriteFile(symlinkSlot1Target, []byte(symlinkSlot1TargetBody), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			symlinkSlot1TargetInfo, err := os.Lstat(symlinkSlot1Target)
+			if err != nil {
+				t.Fatal(err)
+			}
+			symlinkSlot1Path := rotatedLogPath(symlinkSlot1ErrPath, 1)
+			if err := os.Symlink(symlinkSlot1Target, symlinkSlot1Path); err != nil {
+				t.Fatal(err)
+			}
+			startSymlinkSlot1Enrolled := func(runCtx context.Context, outStream, errStream *os.File) (*ShutdownController, <-chan error) {
+				controller := NewShutdownController()
+				cmd := NewRootCommand(runCtx, func(opts *options) {
+					opts.shutdown = controller
+					opts.lookupEnv = func(key string) string {
+						switch key {
+						case service.ManagerEnvironment:
+							return string(manager)
+						case "DETENT_TEST_HUB_WORKER_TOKEN":
+							return "test-token"
+						default:
+							return ""
+						}
+					}
+				}, WithLoggerFunc(func(_ RuntimeSettings, _, _ io.Writer, _ bool) *slog.LevelVar {
+					return nil
+				}))
+				cmd.SilenceErrors = true
+				cmd.SetOut(outStream)
+				cmd.SetErr(errStream)
+				cmd.SetArgs([]string{"--config", symlinkSlot1ConfigPath, "--headless"})
+				done := make(chan error, 1)
+				go func() {
+					defer close(done)
+					done <- cmd.Execute()
+				}()
+				testenv.WaitUntil(t, runCtx, func() error {
+					if controller.Active() {
+						return nil
+					}
+					select {
+					case err := <-done:
+						return fmt.Errorf("symlink-slot1 enrolled runner stopped before activation: %w", err)
+					default:
+						return errors.New("symlink-slot1 enrolled runner has not activated")
+					}
+				})
+				return controller, done
+			}
+			assertSymlinkSlot1Untouched := func(stage string) {
+				t.Helper()
+				assertServiceLogSymlink(t, symlinkSlot1Path, symlinkSlot1Target)
+				assertServiceLogText(t, symlinkSlot1Target, symlinkSlot1TargetBody)
+				gotTargetInfo, err := os.Lstat(symlinkSlot1Target)
+				if err != nil {
+					t.Fatalf("%s: lstat symlink target: %v", stage, err)
+				}
+				if !os.SameFile(symlinkSlot1TargetInfo, gotTargetInfo) {
+					t.Fatalf("%s: symlink target inode changed", stage)
+				}
+			}
+
+			symCtx1, symCancel1 := context.WithCancel(t.Context())
+			_, symDone1 := startSymlinkSlot1Enrolled(symCtx1, symlinkSlot1Stdout1, symlinkSlot1Stderr1)
+			t.Cleanup(func() {
+				symCancel1()
+				<-symDone1
+			})
+			if _, err := symlinkSlot1Stderr1.WriteString(strings.Repeat("S", 48) + "SYMLINK-MAINT-16"); err != nil {
+				t.Fatal(err)
+			}
+			wantMaintErr := strings.Repeat("S", 16) + "SYMLINK-MAINT-16"
+			testenv.WaitUntil(t, symCtx1, func() error {
+				body, err := os.ReadFile(symlinkSlot1ErrPath)
+				if err != nil {
+					return err
+				}
+				if string(body) != wantMaintErr {
+					return fmt.Errorf("symlink-slot1 maintenance active err = %q (len %d), want %q", string(body), len(body), wantMaintErr)
+				}
+				return nil
+			})
+			assertSymlinkSlot1Untouched("after periodic maintenance with symlink at err.1")
+			symCancel1()
+			if err := <-symDone1; !errors.Is(err, context.Canceled) {
+				t.Fatalf("symlink-slot1 run 1 exit = %v, want context.Canceled", err)
+			}
+			if err := errors.Join(symlinkSlot1Stdout1.Close(), symlinkSlot1Stderr1.Close()); err != nil {
+				t.Fatal(err)
+			}
+
+			symlinkSlot1Stdout2 := openServiceLogFixture(t, symlinkSlot1OutPath)
+			defer symlinkSlot1Stdout2.Close()
+			symlinkSlot1Stderr2 := openServiceLogFixture(t, symlinkSlot1ErrPath)
+			defer symlinkSlot1Stderr2.Close()
+			if _, err := symlinkSlot1Stderr2.WriteString(strings.Repeat("R", 48) + "SYMLINK-RESTR-16"); err != nil {
+				t.Fatal(err)
+			}
+			symCtx2, symCancel2 := context.WithCancel(t.Context())
+			_, symDone2 := startSymlinkSlot1Enrolled(symCtx2, symlinkSlot1Stdout2, symlinkSlot1Stderr2)
+			t.Cleanup(func() {
+				symCancel2()
+				<-symDone2
+			})
+			wantRestartErr := strings.Repeat("R", 16) + "SYMLINK-RESTR-16"
+			assertServiceLogText(t, symlinkSlot1ErrPath, wantRestartErr)
+			assertSymlinkSlot1Untouched("after restart with symlink at err.1")
+			if _, err := symlinkSlot1Stderr2.WriteString("-after"); err != nil {
+				t.Fatal(err)
+			}
+			wantAfterAppend := wantRestartErr[len("-after"):] + "-after"
+			testenv.WaitUntil(t, symCtx2, func() error {
+				body, err := os.ReadFile(symlinkSlot1ErrPath)
+				if err != nil {
+					return err
+				}
+				if string(body) != wantAfterAppend {
+					return fmt.Errorf("symlink-slot1 post-restart append active err = %q (len %d), want %q", string(body), len(body), wantAfterAppend)
+				}
+				return nil
+			})
+			assertSymlinkSlot1Untouched("after post-restart append maintenance with symlink at err.1")
+			symCancel2()
+			if err := <-symDone2; !errors.Is(err, context.Canceled) {
+				t.Fatalf("symlink-slot1 run 2 exit = %v, want context.Canceled", err)
 			}
 		})
 	}
