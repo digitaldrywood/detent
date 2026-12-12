@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/apikey"
 	"github.com/digitaldrywood/detent/internal/hubserver"
+	"github.com/digitaldrywood/detent/internal/hubserver/requestmetrics"
 	"github.com/digitaldrywood/detent/internal/isolation"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
 	"github.com/digitaldrywood/detent/internal/tracker"
@@ -128,9 +130,14 @@ func TestSharedEntryProxyBoundsConcurrentLargeBodies(t *testing.T) {
 	worker2 := enrollEntryRunner(t, f, alice, csrf, projectID, "runner-2.example.test")
 	path := "/api/v2/organizations/org_alpha/projects/" + projectID + "/work-items/wi_1/changes/chg_1/versions"
 
-	var firstBytes, secondBytes, invalidBytes atomic.Int64
-	firstStarted := make(chan struct{})
-	firstServed := make(chan struct{})
+	perCaller := requestmetrics.MaxInFlightLargeBodiesPerCaller
+	var secondBytes, invalidBytes atomic.Int64
+	firstStarted := make([]chan struct{}, perCaller)
+	firstServed := make([]chan struct{}, perCaller)
+	for i := range perCaller {
+		firstStarted[i] = make(chan struct{})
+		firstServed[i] = make(chan struct{})
+	}
 	releaseFirst := make(chan struct{})
 	var releaseOnce sync.Once
 	unblockFirst := func() { releaseOnce.Do(func() { close(releaseFirst) }) }
@@ -139,13 +146,16 @@ func TestSharedEntryProxyBoundsConcurrentLargeBodies(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.Header.Get("X-Test-Request") {
 		case "first":
-			defer close(firstServed)
-			r.Body = &entrySpyReadCloser{
-				ReadCloser: r.Body,
-				readBytes:  &firstBytes,
-				started:    firstStarted,
-				blockAfter: 16,
-				release:    releaseFirst,
+			if idx, err := strconv.Atoi(r.Header.Get("X-Test-Slot")); err == nil && idx >= 0 && idx < perCaller {
+				defer close(firstServed[idx])
+				var counter atomic.Int64
+				r.Body = &entrySpyReadCloser{
+					ReadCloser: r.Body,
+					readBytes:  &counter,
+					started:    firstStarted[idx],
+					blockAfter: 16,
+					release:    releaseFirst,
+				}
 			}
 		case "second":
 			r.Body = &entrySpyReadCloser{
@@ -194,31 +204,39 @@ func TestSharedEntryProxyBoundsConcurrentLargeBodies(t *testing.T) {
 
 	firstCtx, cancelFirst := context.WithCancel(t.Context())
 	t.Cleanup(cancelFirst)
-	firstDone := make(chan struct{})
-	go func() {
-		defer close(firstDone)
-		req, err := http.NewRequestWithContext(firstCtx, http.MethodPost, server.URL+path, bytes.NewReader(bytes.Repeat([]byte("a"), 1<<16)))
-		if err != nil {
-			return
-		}
-		req.Header.Set("Authorization", "Bearer "+worker1)
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("X-Test-Request", "first")
-		resp, err := client.Do(req)
-		if err == nil {
-			_ = resp.Body.Close()
-		}
-	}()
+	firstDone := make([]chan struct{}, perCaller)
+	for i := range perCaller {
+		firstDone[i] = make(chan struct{})
+		go func(idx int) {
+			defer close(firstDone[idx])
+			req, err := http.NewRequestWithContext(firstCtx, http.MethodPost, server.URL+path, bytes.NewReader(bytes.Repeat([]byte("a"), 1<<16)))
+			if err != nil {
+				return
+			}
+			req.Header.Set("Authorization", "Bearer "+worker1)
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("X-Test-Request", "first")
+			req.Header.Set("X-Test-Slot", strconv.Itoa(idx))
+			resp, err := client.Do(req)
+			if err == nil {
+				_ = resp.Body.Close()
+			}
+		}(i)
+	}
 	t.Cleanup(func() {
 		cancelFirst()
 		unblockFirst()
-		<-firstDone
+		for _, ch := range firstDone {
+			<-ch
+		}
 	})
 
-	select {
-	case <-firstStarted:
-	case <-firstDone:
-		t.Fatal("first worker request exited before reading body")
+	for i := range perCaller {
+		select {
+		case <-firstStarted[i]:
+		case <-firstDone[i]:
+			t.Fatalf("worker1 stalled request %d exited before reading body", i)
+		}
 	}
 
 	secondReq, err := http.NewRequestWithContext(t.Context(), http.MethodPost, server.URL+path, bytes.NewReader(bytes.Repeat([]byte("b"), 1<<16)))
@@ -259,8 +277,10 @@ func TestSharedEntryProxyBoundsConcurrentLargeBodies(t *testing.T) {
 
 	cancelFirst()
 	unblockFirst()
-	<-firstDone
-	<-firstServed
+	for i := range perCaller {
+		<-firstDone[i]
+		<-firstServed[i]
+	}
 
 	afterReq, err := http.NewRequestWithContext(t.Context(), http.MethodPost, server.URL+path, bytes.NewReader([]byte(`{}`)))
 	if err != nil {
