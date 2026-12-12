@@ -1491,6 +1491,8 @@ func TestCurrentBaseReworkCheckpointAndPhaseRecovery(t *testing.T) {
 			untrackedTargetCollision                 bool
 			untrackedTargetSymlink                   bool
 			untrackedTargetPathspec                  bool
+			untrackedTargetEmbeddedRepo              bool
+			untrackedTargetEncoded                   bool
 			dirtyBinaryConflict                      bool
 			advanceAfterPausedRebase                 bool
 			advanceAfterPausedUnstaged               bool
@@ -1603,6 +1605,23 @@ func TestCurrentBaseReworkCheckpointAndPhaseRecovery(t *testing.T) {
 				currentBaseWork:          true,
 				untrackedTargetCollision: true,
 				untrackedTargetPathspec:  true,
+				wantAgentCalls:           1,
+				wantNextPhase:            "implement",
+				wantOnNewBase:            true,
+			},
+			{
+				name:                        "current-base rework with retained untracked embedded git repo colliding with target refuses before deletion and preserves nested commit and dirty file",
+				retainedLease:               true,
+				currentBaseWork:             true,
+				untrackedTargetCollision:    true,
+				untrackedTargetEmbeddedRepo: true,
+			},
+			{
+				name:                     "current-base rework with retained untracked UTF-16LE encoded file colliding with target preserves raw worktree bytes at agent entry",
+				retainedLease:            true,
+				currentBaseWork:          true,
+				untrackedTargetCollision: true,
+				untrackedTargetEncoded:   true,
 				wantAgentCalls:           1,
 				wantNextPhase:            "implement",
 				wantOnNewBase:            true,
@@ -1901,6 +1920,12 @@ func TestCurrentBaseReworkCheckpointAndPhaseRecovery(t *testing.T) {
 					runRunnerGit(t, source, "commit", "-m", "track deleted-on-target.txt on old base")
 					runRunnerGit(t, source, "push", "origin", "main")
 				}
+				if tc.untrackedTargetEncoded {
+					writeLocalProgressFile(t, source, ".gitattributes", "*.u16 working-tree-encoding=UTF-16LE\n")
+					runRunnerGit(t, source, "add", ".gitattributes")
+					runRunnerGit(t, source, "commit", "-m", "configure UTF-16LE working-tree-encoding on old base")
+					runRunnerGit(t, source, "push", "origin", "main")
+				}
 				baseBinary := []byte{0x00, 0x01, 'b', 'a', 's', 'e', 0x00, 0xff}
 				localBinary := []byte{0x00, 0x02, 'l', 'o', 'c', 'a', 'l', 0x00, 0xfe}
 				targetBinary := []byte{0x00, 0x03, 't', 'a', 'r', 'g', 'e', 't', 0x00, 0xfd}
@@ -1996,10 +2021,31 @@ func TestCurrentBaseReworkCheckpointAndPhaseRecovery(t *testing.T) {
 				if runtime.GOOS == "windows" {
 					pathspecCollisionName = "[d]raft"
 				}
+				var nestedRepoHead string
+				localUTF16LE := encodeRunnerUTF16LE("local encoded\n")
+				upstreamUTF16LE := encodeRunnerUTF16LE("upstream encoded\n")
 				if tc.untrackedTargetCollision {
 					if tc.untrackedTargetPathspec {
 						writeLocalProgressFile(t, seedInfo.Path, pathspecCollisionName, "local pathspec untracked bytes\n")
 						writeLocalProgressFile(t, seedInfo.Path, "draft", "local draft untracked bytes\n")
+					} else if tc.untrackedTargetEmbeddedRepo {
+						nestedDir := filepath.Join(seedInfo.Path, "nested")
+						if err := os.MkdirAll(nestedDir, 0o700); err != nil {
+							t.Fatal(err)
+						}
+						runRunnerGit(t, nestedDir, "init")
+						runRunnerGit(t, nestedDir, "config", "user.name", "Detent Test")
+						runRunnerGit(t, nestedDir, "config", "user.email", "detent@example.com")
+						runRunnerGit(t, nestedDir, "config", "commit.gpgsign", "false")
+						writeLocalProgressFile(t, nestedDir, "committed.txt", "nested committed bytes\n")
+						runRunnerGit(t, nestedDir, "add", "committed.txt")
+						runRunnerGit(t, nestedDir, "commit", "-m", "nested commit")
+						nestedRepoHead = strings.TrimSpace(runRunnerGit(t, nestedDir, "rev-parse", "HEAD"))
+						writeLocalProgressFile(t, nestedDir, "dirty.txt", "nested dirty bytes\n")
+					} else if tc.untrackedTargetEncoded {
+						if err := os.WriteFile(filepath.Join(seedInfo.Path, "encoded.u16"), localUTF16LE, 0o644); err != nil {
+							t.Fatal(err)
+						}
 					} else {
 						writeLocalProgressFile(t, seedInfo.Path, "target-tracked.txt", "local untracked bytes\n")
 					}
@@ -2044,6 +2090,16 @@ func TestCurrentBaseReworkCheckpointAndPhaseRecovery(t *testing.T) {
 						writeLocalProgressFile(t, source, pathspecCollisionName, "upstream pathspec tracked bytes\n")
 						runRunnerGit(t, source, "--literal-pathspecs", "add", "--", pathspecCollisionName)
 						runRunnerGit(t, source, "commit", "-m", "upstream tracks pathspec-like filename")
+					} else if tc.untrackedTargetEmbeddedRepo {
+						writeLocalProgressFile(t, source, "nested", "upstream nested file\n")
+						runRunnerGit(t, source, "add", "nested")
+						runRunnerGit(t, source, "commit", "-m", "upstream tracks file at embedded git repo path")
+					} else if tc.untrackedTargetEncoded {
+						if err := os.WriteFile(filepath.Join(source, "encoded.u16"), upstreamUTF16LE, 0o644); err != nil {
+							t.Fatal(err)
+						}
+						runRunnerGit(t, source, "add", "encoded.u16")
+						runRunnerGit(t, source, "commit", "-m", "upstream tracks UTF-16LE encoded file")
 					} else {
 						writeLocalProgressFile(t, source, "target-tracked.txt", "upstream tracked bytes\n")
 						runRunnerGit(t, source, "add", "target-tracked.txt")
@@ -2585,6 +2641,21 @@ func TestCurrentBaseReworkCheckpointAndPhaseRecovery(t *testing.T) {
 								t.Fatalf("untracked target pathspec collision prompt missing conflict details: %q", baseAgent.request.Prompt)
 							}
 							runRunnerGit(t, baseAgent.request.Workspace, "--literal-pathspecs", "add", "--", pathspecCollisionName, "draft")
+						} else if tc.untrackedTargetEncoded {
+							if got := runRunnerGit(t, baseAgent.request.Workspace, "show", "HEAD:encoded.u16"); got != "upstream encoded\n" {
+								t.Fatalf("untracked target encoded collision HEAD:encoded.u16 = %q, want upstream encoded", got)
+							}
+							gotBytes, readErr := os.ReadFile(filepath.Join(baseAgent.request.Workspace, "encoded.u16"))
+							if readErr != nil {
+								t.Fatalf("read encoded.u16: %v", readErr)
+							}
+							if !bytes.Equal(gotBytes, localUTF16LE) {
+								t.Fatalf("untracked target encoded collision encoded.u16 = %x, want raw UTF-16LE %x", gotBytes, localUTF16LE)
+							}
+							if !strings.Contains(baseAgent.request.Prompt, "encoded.u16") || !strings.Contains(baseAgent.request.Prompt, "Target base SHA: "+newBase) {
+								t.Fatalf("untracked target encoded collision prompt missing conflict details: %q", baseAgent.request.Prompt)
+							}
+							runRunnerGit(t, baseAgent.request.Workspace, "add", "encoded.u16")
 						} else {
 							if got := runRunnerGit(t, baseAgent.request.Workspace, "show", "HEAD:target-tracked.txt"); got != "upstream tracked bytes\n" {
 								t.Fatalf("untracked target collision HEAD:target-tracked.txt = %q, want upstream tracked bytes", got)
@@ -2784,6 +2855,26 @@ func TestCurrentBaseReworkCheckpointAndPhaseRecovery(t *testing.T) {
 					}
 					return
 				}
+				if tc.untrackedTargetEmbeddedRepo {
+					var prepErr *workspace.ReworkPreparationError
+					if !errors.Is(err, ErrWorkspacePreparation) || !errors.As(err, &prepErr) || prepErr.Reason != workspace.ReworkPreparationDirtyWorktree || agent.calls != 0 {
+						t.Fatalf("embedded repo collision err=%v calls=%d, want ErrWorkspacePreparation(dirty_worktree) and 0 calls", err, agent.calls)
+					}
+					if got := strings.TrimSpace(runRunnerGit(t, seedInfo.Path, "rev-parse", "HEAD")); got != phaseHead {
+						t.Fatalf("embedded repo refusal mutated checkout HEAD from %s to %s", phaseHead, got)
+					}
+					nestedDir := filepath.Join(seedInfo.Path, "nested")
+					if got := strings.TrimSpace(runRunnerGit(t, nestedDir, "rev-parse", "HEAD")); got != nestedRepoHead {
+						t.Fatalf("embedded repo HEAD = %q, want %q", got, nestedRepoHead)
+					}
+					if got := runRunnerGit(t, nestedDir, "show", "HEAD:committed.txt"); got != "nested committed bytes\n" {
+						t.Fatalf("embedded repo committed.txt = %q, want nested committed bytes", got)
+					}
+					if got := gitfixture.ReadFile(t, filepath.Join(nestedDir, "dirty.txt")); got != "nested dirty bytes\n" {
+						t.Fatalf("embedded repo dirty.txt = %q, want nested dirty bytes", got)
+					}
+					return
+				}
 				if err != nil || result.FinalState != FinalStateCompleted {
 					t.Fatalf("Run() result=%+v err=%v", result, err)
 				}
@@ -2903,4 +2994,13 @@ func TestCurrentBaseReworkCheckpointAndPhaseRecovery(t *testing.T) {
 			})
 		}
 	})
+}
+
+func encodeRunnerUTF16LE(s string) []byte {
+	out := make([]byte, len(s)*2)
+	for i := range len(s) {
+		out[i*2] = s[i]
+		out[i*2+1] = 0
+	}
+	return out
 }

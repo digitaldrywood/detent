@@ -636,6 +636,8 @@ func TestPrepareReworkRequireCurrentBase(t *testing.T) {
 		untrackedTargetCollision                 bool
 		untrackedTargetSymlink                   bool
 		untrackedTargetPathspec                  bool
+		untrackedTargetEmbeddedRepo              bool
+		untrackedTargetEncoded                   bool
 		untrackedNestedOuterSymlink              bool
 		dirtyConflictedSymlink                   bool
 		dirtyTrackedDirReplacedBySymlink         bool
@@ -728,6 +730,24 @@ func TestPrepareReworkRequireCurrentBase(t *testing.T) {
 			itemCommit:               true,
 			untrackedTargetCollision: true,
 			untrackedTargetPathspec:  true,
+			conflict:                 true,
+			wantStatus:               MergePrepareStatusConflict,
+		},
+		{
+			name:                        "stale base with untracked embedded git repo colliding with target refuses before deletion and preserves nested commit and dirty file",
+			requireCurrentBase:          true,
+			advanceBase:                 true,
+			itemCommit:                  true,
+			untrackedTargetCollision:    true,
+			untrackedTargetEmbeddedRepo: true,
+		},
+		{
+			name:                     "stale base with untracked UTF-16LE encoded file colliding with target preserves raw worktree bytes",
+			requireCurrentBase:       true,
+			advanceBase:              true,
+			itemCommit:               true,
+			untrackedTargetCollision: true,
+			untrackedTargetEncoded:   true,
 			conflict:                 true,
 			wantStatus:               MergePrepareStatusConflict,
 		},
@@ -1058,6 +1078,14 @@ func TestPrepareReworkRequireCurrentBase(t *testing.T) {
 				runGit(t, f.info.Path, "fetch", "origin", "main")
 				runGit(t, f.info.Path, "reset", "--hard", "origin/main")
 			}
+			if tc.untrackedTargetEncoded {
+				writeCheckpointFile(t, f.source, ".gitattributes", "*.u16 working-tree-encoding=UTF-16LE\n")
+				runGit(t, f.source, "add", ".gitattributes")
+				runGit(t, f.source, "commit", "-m", "configure UTF-16LE working-tree-encoding on old base")
+				runGit(t, f.source, "push", "origin", "main")
+				runGit(t, f.info.Path, "fetch", "origin", "main")
+				runGit(t, f.info.Path, "reset", "--hard", "origin/main")
+			}
 			if tc.advanceAfterPausedCleanRebase && tc.advanceAfterPausedDeleted {
 				writeCheckpointFile(t, f.source, "feature.txt", "original feature\n")
 				runGit(t, f.source, "add", "feature.txt")
@@ -1161,6 +1189,9 @@ func TestPrepareReworkRequireCurrentBase(t *testing.T) {
 			if runtime.GOOS == "windows" {
 				pathspecCollisionName = "[d]raft"
 			}
+			var nestedRepoHead string
+			localUTF16LE := encodeUTF16LE("local encoded\n")
+			upstreamUTF16LE := encodeUTF16LE("upstream encoded\n")
 			if tc.untrackedTargetCollision {
 				if tc.untrackedNestedOuterSymlink {
 					if err := os.MkdirAll(filepath.Join(f.info.Path, "outer", "inner"), 0o700); err != nil {
@@ -1170,6 +1201,24 @@ func TestPrepareReworkRequireCurrentBase(t *testing.T) {
 				} else if tc.untrackedTargetPathspec {
 					writeCheckpointFile(t, f.info.Path, pathspecCollisionName, "local pathspec untracked bytes\n")
 					writeCheckpointFile(t, f.info.Path, "draft", "local draft untracked bytes\n")
+				} else if tc.untrackedTargetEmbeddedRepo {
+					nestedDir := filepath.Join(f.info.Path, "nested")
+					if err := os.MkdirAll(nestedDir, 0o700); err != nil {
+						t.Fatal(err)
+					}
+					runGit(t, nestedDir, "init")
+					runGit(t, nestedDir, "config", "user.name", "Detent Test")
+					runGit(t, nestedDir, "config", "user.email", "detent@example.com")
+					runGit(t, nestedDir, "config", "commit.gpgsign", "false")
+					writeCheckpointFile(t, nestedDir, "committed.txt", "nested committed bytes\n")
+					runGit(t, nestedDir, "add", "committed.txt")
+					runGit(t, nestedDir, "commit", "-m", "nested commit")
+					nestedRepoHead = strings.TrimSpace(runGit(t, nestedDir, "rev-parse", "HEAD"))
+					writeCheckpointFile(t, nestedDir, "dirty.txt", "nested dirty bytes\n")
+				} else if tc.untrackedTargetEncoded {
+					if err := os.WriteFile(filepath.Join(f.info.Path, "encoded.u16"), localUTF16LE, 0o644); err != nil {
+						t.Fatal(err)
+					}
 				} else {
 					writeCheckpointFile(t, f.info.Path, "target-tracked.txt", "local untracked bytes\n")
 				}
@@ -1237,6 +1286,16 @@ func TestPrepareReworkRequireCurrentBase(t *testing.T) {
 						writeCheckpointFile(t, f.source, pathspecCollisionName, "upstream pathspec tracked bytes\n")
 						runGit(t, f.source, "--literal-pathspecs", "add", "--", pathspecCollisionName)
 						runGit(t, f.source, "commit", "-m", "upstream tracks pathspec-like filename")
+					} else if tc.untrackedTargetEmbeddedRepo {
+						writeCheckpointFile(t, f.source, "nested", "upstream nested file\n")
+						runGit(t, f.source, "add", "nested")
+						runGit(t, f.source, "commit", "-m", "upstream tracks file at embedded git repo path")
+					} else if tc.untrackedTargetEncoded {
+						if err := os.WriteFile(filepath.Join(f.source, "encoded.u16"), upstreamUTF16LE, 0o644); err != nil {
+							t.Fatal(err)
+						}
+						runGit(t, f.source, "add", "encoded.u16")
+						runGit(t, f.source, "commit", "-m", "upstream tracks UTF-16LE encoded file")
 					} else {
 						writeCheckpointFile(t, f.source, "target-tracked.txt", "upstream tracked bytes\n")
 						runGit(t, f.source, "add", "target-tracked.txt")
@@ -1433,6 +1492,26 @@ func TestPrepareReworkRequireCurrentBase(t *testing.T) {
 				}
 				return
 			}
+			if tc.untrackedTargetEmbeddedRepo {
+				var prepErr *ReworkPreparationError
+				if !errors.As(err, &prepErr) || prepErr.Reason != ReworkPreparationDirtyWorktree {
+					t.Fatalf("PrepareRework() err = %v, want ReworkPreparationDirtyWorktree", err)
+				}
+				if got := strings.TrimSpace(runGit(t, f.info.Path, "rev-parse", "HEAD")); got != headBefore {
+					t.Fatalf("embedded repo refusal mutated HEAD from %s to %s", headBefore, got)
+				}
+				nestedDir := filepath.Join(f.info.Path, "nested")
+				if got := strings.TrimSpace(runGit(t, nestedDir, "rev-parse", "HEAD")); got != nestedRepoHead {
+					t.Fatalf("embedded repo HEAD = %q, want %q", got, nestedRepoHead)
+				}
+				if got := runGit(t, nestedDir, "show", "HEAD:committed.txt"); got != "nested committed bytes\n" {
+					t.Fatalf("embedded repo committed.txt = %q, want nested committed bytes", got)
+				}
+				if got := readFile(t, filepath.Join(nestedDir, "dirty.txt")); got != "nested dirty bytes\n" {
+					t.Fatalf("embedded repo dirty.txt = %q, want nested dirty bytes", got)
+				}
+				return
+			}
 			if err != nil {
 				t.Fatalf("PrepareRework() error = %v", err)
 			}
@@ -1464,6 +1543,8 @@ func TestPrepareReworkRequireCurrentBase(t *testing.T) {
 						wantConflictPath = "outer"
 					} else if tc.untrackedTargetPathspec {
 						wantConflictPath = pathspecCollisionName
+					} else if tc.untrackedTargetEncoded {
+						wantConflictPath = "encoded.u16"
 					}
 				}
 				if len(result.ConflictPaths) == 0 || result.ConflictPaths[0] != wantConflictPath {
@@ -1648,6 +1729,17 @@ func TestPrepareReworkRequireCurrentBase(t *testing.T) {
 						}
 						if got := readFile(t, filepath.Join(f.info.Path, "draft")); got != "local draft untracked bytes\n" {
 							t.Fatalf("untracked target pathspec collision lost draft bytes: %q", got)
+						}
+					} else if tc.untrackedTargetEncoded {
+						if got := runGit(t, f.info.Path, "show", "HEAD:encoded.u16"); got != "upstream encoded\n" {
+							t.Fatalf("untracked target encoded collision HEAD:encoded.u16 = %q, want upstream encoded", got)
+						}
+						gotBytes, readErr := os.ReadFile(filepath.Join(f.info.Path, "encoded.u16"))
+						if readErr != nil {
+							t.Fatalf("read encoded.u16: %v", readErr)
+						}
+						if !bytes.Equal(gotBytes, localUTF16LE) {
+							t.Fatalf("untracked target encoded collision encoded.u16 = %x, want raw UTF-16LE %x", gotBytes, localUTF16LE)
 						}
 					} else {
 						if got := runGit(t, f.info.Path, "show", "HEAD:target-tracked.txt"); got != "upstream tracked bytes\n" {
@@ -1964,6 +2056,15 @@ func TestPrepareReworkRequireCurrentBase(t *testing.T) {
 			}
 		})
 	}
+}
+
+func encodeUTF16LE(s string) []byte {
+	out := make([]byte, len(s)*2)
+	for i := range len(s) {
+		out[i*2] = s[i]
+		out[i*2+1] = 0
+	}
+	return out
 }
 
 func waitForWorktreeLockWaiter(ctx context.Context, path string, want int, early func() error) error {

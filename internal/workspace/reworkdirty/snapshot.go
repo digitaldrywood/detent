@@ -680,66 +680,120 @@ func restoreDeletedShadowTree(ctx context.Context, path, shadowsTree string) (re
 	return nil
 }
 
-func captureUntrackedCommit(ctx context.Context, path string, paths []string) (untrackedTree, untrackedCommit string, retErr error) {
+func validateUntrackedPathForCapture(fullPath, rel string) error {
+	info, err := os.Lstat(fullPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if info.IsDir() {
+		dirEntries, err := os.ReadDir(fullPath)
+		if err != nil {
+			return err
+		}
+		for _, de := range dirEntries {
+			if de.Name() == ".git" {
+				return fmt.Errorf("%w: untracked collision path %s contains embedded git repository", ErrDirtyWorktree, rel)
+			}
+			if err := validateUntrackedPathForCapture(filepath.Join(fullPath, de.Name()), rel+"/"+de.Name()); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if info.Mode()&os.ModeSymlink == 0 && !info.Mode().IsRegular() {
+		return fmt.Errorf("%w: untracked collision path %s has unsupported file mode", ErrDirtyWorktree, rel)
+	}
+	return nil
+}
+
+func collectUntrackedEntries(ctx context.Context, path, rel, fullPath string, seen map[string]struct{}, entries *[]treeEntry) error {
+	info, err := os.Lstat(fullPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if info.IsDir() {
+		dirEntries, err := os.ReadDir(fullPath)
+		if err != nil {
+			return err
+		}
+		for _, de := range dirEntries {
+			if de.Name() == ".git" {
+				return fmt.Errorf("%w: untracked collision path %s contains embedded git repository", ErrDirtyWorktree, rel)
+			}
+			if err := collectUntrackedEntries(ctx, path, rel+"/"+de.Name(), filepath.Join(fullPath, de.Name()), seen, entries); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if _, dup := seen[rel]; dup {
+		return nil
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		target, err := os.Readlink(fullPath)
+		if err != nil {
+			return err
+		}
+		oidOut, err := gitexec.WithInput(ctx, path, nil, true, target, "hash-object", "-w", "--stdin")
+		if err != nil {
+			return err
+		}
+		seen[rel] = struct{}{}
+		*entries = append(*entries, treeEntry{mode: "120000", oid: strings.TrimSpace(oidOut), path: rel})
+		return nil
+	}
+	if info.Mode().IsRegular() {
+		oidOut, err := gitexec.Run(ctx, path, "hash-object", "-w", "--no-filters", "--", fullPath)
+		if err != nil {
+			return err
+		}
+		mode := "100644"
+		if info.Mode().Perm()&0o111 != 0 {
+			mode = "100755"
+		}
+		seen[rel] = struct{}{}
+		*entries = append(*entries, treeEntry{mode: mode, oid: strings.TrimSpace(oidOut), path: rel})
+		return nil
+	}
+	return fmt.Errorf("%w: untracked collision path %s has unsupported file mode", ErrDirtyWorktree, rel)
+}
+
+func captureUntrackedCommit(ctx context.Context, path string, paths []string) (string, string, error) {
 	if len(paths) == 0 {
 		return "", "", nil
 	}
-	var existing []string
+	seen := make(map[string]struct{}, len(paths))
+	var entries []treeEntry
 	for _, rel := range paths {
-		if rel == "" {
+		cleaned := filepath.ToSlash(filepath.Clean(filepath.FromSlash(strings.TrimSuffix(rel, "/"))))
+		if cleaned == "" || cleaned == "." {
 			continue
 		}
-		fullPath := filepath.Join(path, filepath.FromSlash(rel))
-		if _, err := os.Lstat(fullPath); errors.Is(err, os.ErrNotExist) {
-			continue
-		} else if err != nil {
+		fullPath, err := safeWorktreePath(path, cleaned)
+		if err != nil {
 			return "", "", err
 		}
-		existing = append(existing, rel)
-	}
-	if len(existing) == 0 {
-		return "", "", nil
-	}
-	tmpIndexFile, err := os.CreateTemp("", "detent-rework-untracked-index-*")
-	if err != nil {
-		return "", "", err
-	}
-	tmpIndexPath := tmpIndexFile.Name()
-	defer func() {
-		if removeErr := os.Remove(tmpIndexPath); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
-			retErr = errors.Join(retErr, removeErr)
-			untrackedTree, untrackedCommit = "", ""
+		ok, err := hasRealDirAncestors(path, cleaned)
+		if err != nil {
+			return "", "", err
 		}
-	}()
-	if err := tmpIndexFile.Close(); err != nil {
-		return "", "", err
+		if !ok {
+			continue
+		}
+		if err := collectUntrackedEntries(ctx, path, cleaned, fullPath, seen, &entries); err != nil {
+			return "", "", err
+		}
 	}
-	if err := os.Remove(tmpIndexPath); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return "", "", err
-	}
-	env := []string{"GIT_INDEX_FILE=" + tmpIndexPath}
-	addArgs := append([]string{"--literal-pathspecs", "add", "--force", "--"}, existing...)
-	if _, err := gitexec.WithEnv(ctx, path, env, addArgs...); err != nil {
-		return "", "", err
-	}
-	listed, err := gitexec.WithEnv(ctx, path, env, "ls-files", "-z")
-	if err != nil {
-		return "", "", err
-	}
-	if listed == "" {
+	if len(entries) == 0 {
 		return "", "", nil
 	}
-	treeOut, err := gitexec.WithEnv(ctx, path, env, "write-tree")
-	if err != nil {
-		return "", "", err
-	}
-	untrackedTree = strings.TrimSpace(treeOut)
-	commitOut, err := gitexec.Run(ctx, path, "-c", "user.name=Detent", "-c", "user.email=detent@local", "-c", "commit.gpgsign=false", "commit-tree", untrackedTree, "-m", "detent temporary untracked work")
-	if err != nil {
-		return "", "", err
-	}
-	untrackedCommit = strings.TrimSpace(commitOut)
-	return untrackedTree, untrackedCommit, nil
+	return commitEntriesTree(ctx, path, entries, "detent temporary untracked work")
 }
 
 func safeWorktreePath(root, rel string) (string, error) {
@@ -830,6 +884,9 @@ func RemoveUntracked(ctx context.Context, path string, snap Snapshot, extraPaths
 		}
 		if !ok {
 			continue
+		}
+		if err := validateUntrackedPathForCapture(fullPath, rel); err != nil {
+			return err
 		}
 		if err := os.RemoveAll(fullPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
@@ -1082,6 +1139,42 @@ func restoreUntrackedTree(ctx context.Context, path, untrackedTree string) error
 	return nil
 }
 
+func worktreeMatchesEntry(ctx context.Context, path string, entry treeEntry) (bool, error) {
+	fullPath, err := safeWorktreePath(path, entry.path)
+	if err != nil {
+		return false, err
+	}
+	info, err := os.Lstat(fullPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	expected, err := readGitBlob(ctx, path, entry.oid)
+	if err != nil {
+		return false, err
+	}
+	if entry.mode == "120000" {
+		if info.Mode()&os.ModeSymlink == 0 {
+			return false, nil
+		}
+		target, err := os.Readlink(fullPath)
+		if err != nil {
+			return false, err
+		}
+		return target == string(expected), nil
+	}
+	if !info.Mode().IsRegular() {
+		return false, nil
+	}
+	actual, err := os.ReadFile(fullPath)
+	if err != nil {
+		return false, err
+	}
+	return bytes.Equal(actual, expected), nil
+}
+
 func replayUntrackedTree(ctx context.Context, path, untrackedTree string) ([]string, error) {
 	if untrackedTree == "" {
 		return nil, nil
@@ -1123,11 +1216,20 @@ func replayUntrackedTree(ctx context.Context, path, untrackedTree string) ([]str
 	conflictSet := make(map[string]struct{})
 	for _, entry := range entries {
 		if stages, exact := indexEntries[entry.path]; exact {
-			if len(stages) == 1 && stages[0].stage == 0 && stages[0].oid == entry.oid && stages[0].mode == entry.mode {
-				if err := writeTreeEntryToWorktree(ctx, path, entry); err != nil {
-					return nil, err
+			if len(stages) == 1 && stages[0].stage == 0 && stages[0].mode == entry.mode {
+				if stages[0].oid == entry.oid {
+					if err := writeTreeEntryToWorktree(ctx, path, entry); err != nil {
+						return nil, err
+					}
+					continue
 				}
-				continue
+				same, eqErr := worktreeMatchesEntry(ctx, path, entry)
+				if eqErr != nil {
+					return nil, eqErr
+				}
+				if same {
+					continue
+				}
 			}
 			markStage2And3(entry.path, entry.mode, entry.oid)
 			if err := writeTreeEntryToWorktree(ctx, path, entry); err != nil {

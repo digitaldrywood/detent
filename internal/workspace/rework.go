@@ -754,6 +754,7 @@ func untrackedTreeCollisionPaths(ctx context.Context, path string, trees ...stri
 	untrackedSet := make(map[string]struct{})
 	untrackedDirs := make(map[string]struct{})
 	for entry := range strings.SplitSeq(strings.TrimSuffix(untrackedOut, "\x00"), "\x00") {
+		entry = strings.TrimSuffix(entry, "/")
 		if entry == "" {
 			continue
 		}
