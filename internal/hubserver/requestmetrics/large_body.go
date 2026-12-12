@@ -74,8 +74,8 @@ func LargeBodyAdmitted(c echo.Context) bool {
 	if c == nil {
 		return false
 	}
-	admitted, _ := c.Get(largeBodyAdmittedContextKey).(bool)
-	return admitted
+	admitted, ok := c.Get(largeBodyAdmittedContextKey).(bool)
+	return ok && admitted
 }
 
 func MarkLargeBodyAdmitted(c echo.Context) {

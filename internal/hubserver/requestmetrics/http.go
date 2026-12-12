@@ -107,7 +107,7 @@ func (s *HTTP) AdmitRunnerRequest(c echo.Context, credential hubauth.Credential)
 			return release, nil
 		}
 	}
-	return nil, nil
+	return func() {}, nil
 }
 
 func (s *HTTP) Measure(next echo.HandlerFunc) echo.HandlerFunc {
