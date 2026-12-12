@@ -1274,14 +1274,18 @@ func TestPreviewRefusalSkipsToNextCandidate(t *testing.T) {
 		code   string
 	}
 	tests := []struct {
-		name               string
-		failStage          string
-		failAll            bool
-		failure            failureSpec
-		wantIssues         []string
-		wantAdmitted       []string
-		wantReleasedLeases int
-		wantErr            bool
+		name                      string
+		failStage                 string
+		failAll                   bool
+		failure                   failureSpec
+		secondClaimFailure        *failureSpec
+		deferSecondAdmission      bool
+		emptySecondPage           bool
+		wantIssues                []string
+		wantAdmitted              []string
+		wantReleasedLeases        int
+		wantErr                   bool
+		wantSchedulingUnavailable bool
 	}{
 		{
 			name:               "hydration 404 skips to second candidate",
@@ -1306,6 +1310,50 @@ func TestPreviewRefusalSkipsToNextCandidate(t *testing.T) {
 			wantIssues:         []string{"wi_2"},
 			wantAdmitted:       []string{"wi_2"},
 			wantReleasedLeases: 1,
+		},
+		{
+			name:               "hydration 503 storage_unreachable skips to second candidate",
+			failStage:          "hydrate",
+			failure:            failureSpec{status: http.StatusServiceUnavailable, code: "storage_unreachable"},
+			wantIssues:         []string{"wi_2"},
+			wantAdmitted:       []string{"wi_2"},
+			wantReleasedLeases: 1,
+		},
+		{
+			name:                      "all candidates fail hydration 503 storage_unreachable returns error",
+			failStage:                 "hydrate",
+			failAll:                   true,
+			failure:                   failureSpec{status: http.StatusServiceUnavailable, code: "storage_unreachable"},
+			wantReleasedLeases:        2,
+			wantErr:                   true,
+			wantSchedulingUnavailable: true,
+		},
+		{
+			name:                      "hydration 503 storage_unreachable followed by no_claimable_work preserves storage outage",
+			failStage:                 "hydrate",
+			failure:                   failureSpec{status: http.StatusServiceUnavailable, code: "storage_unreachable"},
+			secondClaimFailure:        &failureSpec{status: http.StatusConflict, code: "no_claimable_work"},
+			wantReleasedLeases:        1,
+			wantErr:                   true,
+			wantSchedulingUnavailable: true,
+		},
+		{
+			name:                      "hydration 503 storage_unreachable followed by deferred admission preserves storage outage",
+			failStage:                 "hydrate",
+			failure:                   failureSpec{status: http.StatusServiceUnavailable, code: "storage_unreachable"},
+			deferSecondAdmission:      true,
+			wantReleasedLeases:        1,
+			wantErr:                   true,
+			wantSchedulingUnavailable: true,
+		},
+		{
+			name:                      "hydration 503 storage_unreachable followed by empty final preview page preserves storage outage",
+			failStage:                 "hydrate",
+			failure:                   failureSpec{status: http.StatusServiceUnavailable, code: "storage_unreachable"},
+			emptySecondPage:           true,
+			wantReleasedLeases:        1,
+			wantErr:                   true,
+			wantSchedulingUnavailable: true,
 		},
 		{
 			name:               "hydration 403 forbidden aborts and releases lease",
@@ -1336,6 +1384,13 @@ func TestPreviewRefusalSkipsToNextCandidate(t *testing.T) {
 			wantAdmitted: []string{"wi_2"},
 		},
 		{
+			name:         "claim 503 storage_unreachable skips to second candidate",
+			failStage:    "claim",
+			failure:      failureSpec{status: http.StatusServiceUnavailable, code: "storage_unreachable"},
+			wantIssues:   []string{"wi_2"},
+			wantAdmitted: []string{"wi_2"},
+		},
+		{
 			name:         "plan phase receipts 404 skips to second candidate",
 			failStage:    "plan_phases",
 			failure:      failureSpec{status: http.StatusNotFound, code: "not_found"},
@@ -1349,6 +1404,13 @@ func TestPreviewRefusalSkipsToNextCandidate(t *testing.T) {
 			wantIssues:   []string{"wi_2"},
 			wantAdmitted: []string{"wi_2"},
 		},
+		{
+			name:         "plan recovery 503 storage_unreachable skips to second candidate",
+			failStage:    "plan_recovery",
+			failure:      failureSpec{status: http.StatusServiceUnavailable, code: "storage_unreachable"},
+			wantIssues:   []string{"wi_2"},
+			wantAdmitted: []string{"wi_2"},
+		},
 	}
 
 	for _, tc := range tests {
@@ -1359,7 +1421,7 @@ func TestPreviewRefusalSkipsToNextCandidate(t *testing.T) {
 				{NativeReference: tracker.NativeReference{OrganizationID: "org_test", ProjectID: "prj_test", WorkItemID: "wi_1", Revision: 1}, State: "Todo", Title: "first"},
 				{NativeReference: tracker.NativeReference{OrganizationID: "org_test", ProjectID: "prj_test", WorkItemID: "wi_2", Revision: 1}, State: "Todo", Title: "second"},
 			}
-			providerMode := tc.failStage == "plan_phases" || tc.failStage == "plan_recovery"
+			providerMode := tc.failStage == "plan_phases" || tc.failStage == "plan_recovery" || tc.emptySecondPage
 			requirement := providercapacity.Requirement{Role: runner.RoleCode, Backend: "codex", Model: "sol"}
 			var (
 				mu             sync.Mutex
@@ -1378,6 +1440,16 @@ func TestPreviewRefusalSkipsToNextCandidate(t *testing.T) {
 				case r.URL.Path == "/api/v2/capabilities":
 					_ = json.NewEncoder(w).Encode(map[string]any{"protocol_majors": []int{2}, "event_schema_versions": []int{1}, "features": []string{"native_issues", "scoped_collaboration", "repository_policy", tracker.NativeDispatchWaitCapability, tracker.NativeProviderCapacityCapability}})
 				case strings.HasSuffix(r.URL.Path, "/claims/preview"):
+					var previewReq tracker.NativeCapacityPreview
+					_ = json.NewDecoder(r.Body).Decode(&previewReq)
+					if tc.emptySecondPage {
+						if previewReq.After == 0 {
+							_ = json.NewEncoder(w).Encode(tracker.NativeCapacityPage{Items: items[:1], Next: 1})
+						} else {
+							_ = json.NewEncoder(w).Encode(tracker.NativeCapacityPage{})
+						}
+						return
+					}
 					_ = json.NewEncoder(w).Encode(tracker.NativeCapacityPage{Items: items})
 				case strings.HasSuffix(r.URL.Path, "/phases"):
 					if tc.failStage == "plan_phases" && strings.Contains(r.URL.Path, "/work-items/wi_1/") {
@@ -1395,6 +1467,10 @@ func TestPreviewRefusalSkipsToNextCandidate(t *testing.T) {
 						writeFailure(w, tc.failure)
 						return
 					}
+					if tc.secondClaimFailure != nil && req.WorkItemID == "wi_2" {
+						writeFailure(w, *tc.secondClaimFailure)
+						return
+					}
 					mu.Lock()
 					if _, reused := usedSessions[req.SessionID]; reused {
 						mu.Unlock()
@@ -1409,7 +1485,7 @@ func TestPreviewRefusalSkipsToNextCandidate(t *testing.T) {
 						FencingToken: tracker.FencingToken(claimCount),
 						ExpiresAt:    now.Add(time.Minute),
 					}
-					if providerMode {
+							if providerMode {
 						lease.ProviderReservation = &providercapacity.Reservation{Requirement: requirement}
 					}
 					held[lease.ID] = lease
@@ -1500,19 +1576,32 @@ func TestPreviewRefusalSkipsToNextCandidate(t *testing.T) {
 					admitted = append(admitted, issue.ID)
 				},
 			}
+			if tc.deferSecondAdmission {
+				request.CandidateAdmission = func(issue connector.Issue) (func(), bool) {
+					if issue.ID == "wi_2" {
+						return nil, false
+					}
+					return func() {}, true
+				}
+			}
 			if providerMode {
 				scheduler.providerReports = func() ([]providercapacity.Report, error) { return nil, nil }
 				request.ProviderRequirement = func(context.Context, connector.Issue, []providercapacity.Report) (providercapacity.Requirement, error) {
 					return requirement, nil
 				}
-				request.PlanProviderRequirement = func(context.Context, connector.Issue, []providercapacity.Report) (providercapacity.Requirement, error) {
-					return requirement, nil
+				if !tc.emptySecondPage {
+					request.PlanProviderRequirement = func(context.Context, connector.Issue, []providercapacity.Report) (providercapacity.Requirement, error) {
+						return requirement, nil
+					}
 				}
 			}
 
 			issues, err := scheduler.fetchNativeCandidate(t.Context(), request, source)
 			if (err != nil) != tc.wantErr {
 				t.Fatalf("fetchNativeCandidate err = %v, wantErr = %t", err, tc.wantErr)
+			}
+			if tc.wantSchedulingUnavailable && !errors.Is(err, orchestrator.ErrSchedulingUnavailable) {
+				t.Fatalf("fetchNativeCandidate err = %v, want ErrSchedulingUnavailable", err)
 			}
 			var gotIssues []string
 			for _, issue := range issues {

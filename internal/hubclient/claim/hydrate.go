@@ -30,6 +30,8 @@ type Result struct {
 	Degraded   error
 }
 
+var errHydrateReleaseFailed = errors.New("hydrate lease release failed")
+
 func Hydrate(ctx context.Context, source Source, leases []tracker.NativeLease, reconnecting bool, err error) (Result, error) {
 	release := func(leases []tracker.NativeLease, cause error) error {
 		for _, lease := range leases {
@@ -39,15 +41,18 @@ func Hydrate(ctx context.Context, source Source, leases []tracker.NativeLease, r
 			releaseErr := source.Release(context.WithoutCancel(ctx), lease, "work_item_hydration_failed")
 			if releaseErr == nil || api.ClaimLost(releaseErr) {
 				source.Forget(lease)
+			} else {
+				releaseErr = errors.Join(errHydrateReleaseFailed, releaseErr)
 			}
 			cause = errors.Join(cause, releaseErr)
 		}
 		return SchedulingError(cause)
 	}
-	if err != nil && (len(leases) == 0 || !independentFailure(ctx, err) && !LaterClaimRefused(ctx, err)) {
+	if err != nil && (len(leases) == 0 || !independentFailure(ctx, err) && !LaterClaimRefused(ctx, err) && !StorageUnreachable(ctx, err)) {
 		return Result{}, release(leases, err)
 	}
 	degraded := err
+	storageOutage := StorageUnreachable(ctx, err)
 	leases = slices.Clone(leases)
 	candidates := make([]Candidate, 0, len(leases))
 	for i := 0; i < len(leases); i++ {
@@ -59,9 +64,12 @@ func Hydrate(ctx context.Context, source Source, leases []tracker.NativeLease, r
 				recovery, err = source.Recovery(ctx, lease.WorkItemID)
 			}
 		}
-		if err != nil && LaterClaimRefused(ctx, err) {
+		if err != nil && (LaterClaimRefused(ctx, err) || StorageUnreachable(ctx, err)) {
 			if releaseErr := release([]tracker.NativeLease{lease}, nil); releaseErr != nil && !api.ClaimLost(releaseErr) {
 				return Result{}, release(slices.Delete(leases, i, i+1), errors.Join(degraded, err, releaseErr))
+			}
+			if StorageUnreachable(ctx, err) {
+				storageOutage = true
 			}
 			leases = slices.Delete(leases, i, i+1)
 			i--
@@ -87,6 +95,9 @@ func Hydrate(ctx context.Context, source Source, leases []tracker.NativeLease, r
 	if err := ctx.Err(); err != nil {
 		return Result{}, release(leases, errors.Join(degraded, err))
 	}
+	if len(candidates) == 0 && storageOutage {
+		return Result{}, SchedulingError(degraded)
+	}
 	return Result{Candidates: candidates, Degraded: degraded}, nil
 }
 
@@ -109,8 +120,34 @@ func LaterClaimRefused(ctx context.Context, err error) bool {
 	return failure.Status == http.StatusNotFound && failure.Code == "not_found" || failure.Status == http.StatusConflict && (failure.Code == "issue_contract_unsatisfied" || failure.Code == "revision_conflict")
 }
 
+func StorageUnreachable(ctx context.Context, err error) bool {
+	if ctx.Err() != nil || err == nil || errors.Is(err, errHydrateReleaseFailed) {
+		return false
+	}
+	return hasStorageUnreachableError(err)
+}
+
+func hasStorageUnreachableError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		for _, child := range joined.Unwrap() {
+			if hasStorageUnreachableError(child) {
+				return true
+			}
+		}
+		return false
+	}
+	if inner := errors.Unwrap(err); inner != nil && hasStorageUnreachableError(inner) {
+		return true
+	}
+	var failure *api.APIError
+	return errors.As(err, &failure) && failure != nil && failure.Status == http.StatusServiceUnavailable && failure.Code == "storage_unreachable"
+}
+
 func SchedulingError(err error) error {
-	if err == nil || !errors.Is(err, api.ErrUnavailable) && !Deferred(err) {
+	if err == nil || !errors.Is(err, api.ErrUnavailable) && !Deferred(err) && !StorageUnreachable(context.Background(), err) {
 		return err
 	}
 	return errors.Join(orchestrator.ErrSchedulingUnavailable, err)
