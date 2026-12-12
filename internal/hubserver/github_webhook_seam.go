@@ -26,10 +26,7 @@ func (s *Service) gitHubWebhookIntegration(scope hubscope.NativeScope) githubweb
 			scope := scope
 			scope.IntegrationRepository = repository
 			if eventAction == "issues.labeled" {
-				scope.ScheduledRepair = s.ObserveImportedScheduledRepair(ctx, scope, snapshot)
-				if scope.ScheduledRepair != nil {
-					scope.ScheduledRepair.LabelUpdate = true
-				}
+				scope.ScheduledRepair = s.observeImportedScheduledRepair(ctx, scope, snapshot, true)
 			}
 			_, err := s.ApplyLinkedIssueRecord(ctx, scope, item, "github.webhook", tracker.GitHubIntake{Mutation: tracker.Mutation{IdempotencyKey: key}, Snapshot: snapshot})
 			return err

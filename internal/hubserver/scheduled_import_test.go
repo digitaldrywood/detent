@@ -617,6 +617,7 @@ func TestScheduledPendingSnapshotLabelUpdatePreservesOperatorDecision(t *testing
 			} else {
 				payload, err := json.Marshal(map[string]any{
 					"action":     "labeled",
+					"label":      map[string]string{"name": "detent:auto-fix"},
 					"repository": map[string]any{"node_id": "R_example", "name": "example-project", "full_name": repository, "owner": map[string]string{"login": "example-org"}},
 					"issue":      map[string]any{"node_id": "I_pending_44", "number": 44, "title": "Scheduled Verify failure", "body": body, "html_url": issueURL, "state": "open", "user": map[string]string{"login": "github-actions[bot]"}, "labels": []map[string]string{{"name": "detent:auto-fix"}}, "assignees": []string{}, "created_at": "2026-10-01T00:00:00Z", "updated_at": "2026-10-01T00:00:05Z"},
 				})

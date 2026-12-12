@@ -116,6 +116,10 @@ func hasLabelFold(labels []string, target string) bool {
 }
 
 func (s *Service) ObserveImportedScheduledRepair(ctx context.Context, scope hubscope.NativeScope, snapshot tracker.GitHubIssueSnapshot) *hubscope.NativeScheduledRepair {
+	return s.observeImportedScheduledRepair(ctx, scope, snapshot, false)
+}
+
+func (s *Service) observeImportedScheduledRepair(ctx context.Context, scope hubscope.NativeScope, snapshot tracker.GitHubIssueSnapshot, labelUpdate bool) *hubscope.NativeScheduledRepair {
 	origin, machine := issueorigin.Parse(snapshot.Body)
 	if !machine || origin.Kind != "doctor" || origin.Instance != "github-actions" {
 		return nil
@@ -124,6 +128,7 @@ func (s *Service) ObserveImportedScheduledRepair(ctx context.Context, scope hubs
 		ImportURL:        snapshot.URL,
 		ImportBody:       snapshot.Body,
 		SourceExternalID: snapshot.Provenance.ExternalID,
+		LabelUpdate:      labelUpdate,
 		ImportReason:     "Scheduled CI import requires an approved repair delegation and verified GitHub Actions provenance",
 	}
 	if snapshot.Provenance.Provider != "github" || strings.Contains(strings.ToLower(snapshot.Body), "detent:no-dispatch") || hasLabelFold(snapshot.Labels, "requires-human-review") {
@@ -160,7 +165,8 @@ func (s *Service) ObserveImportedScheduledRepair(ctx context.Context, scope hubs
 		snapshot.SourceAuthenticated &&
 		snapshot.AuthenticatedAuthor != "" &&
 		snapshot.AuthenticatedAuthor == trusted.Author &&
-		slices.Contains(snapshot.Labels, trusted.Label) {
+		slices.Contains(snapshot.Labels, trusted.Label) &&
+		(!labelUpdate || snapshot.AuthenticatedAddedLabel == trusted.Label) {
 		for _, item := range evidence {
 			if !strings.EqualFold(repository, item.Repository) {
 				return result
@@ -175,6 +181,9 @@ func (s *Service) ObserveImportedScheduledRepair(ctx context.Context, scope hubs
 		result.SourceAuthor = trusted.Author
 		result.SourceLabel = trusted.Label
 		result.ImportReason = ""
+		return result
+	}
+	if labelUpdate {
 		return result
 	}
 	if snapshot.Provenance.AuthorID != "github-actions[bot]" || s.config.ImportBackend == nil {

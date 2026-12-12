@@ -266,25 +266,23 @@ func (s *Service) applyLinkedIssueRecordOnce(ctx context.Context, scope hubscope
 			snapshotStale = true
 			canAdmitOnStaleSnapshot = labelUpdate && sameLabels(request.Snapshot.Labels, old.Labels)
 		} else if request.Snapshot.Provenance.UpdatedAt.Equal(old.Provenance.UpdatedAt) {
-			if !labelUpdate {
+			if sameLabels(request.Snapshot.Labels, old.Labels) {
 				snapshotStale = true
-			} else if sameLabels(request.Snapshot.Labels, old.Labels) {
+				canAdmitOnStaleSnapshot = labelUpdate
+			} else if operation != "github.webhook" || !request.Snapshot.SourceAuthenticated {
 				snapshotStale = true
-				canAdmitOnStaleSnapshot = true
 			} else if live, liveErr := s.resolveLinkedIssueSnapshot(ctx, scope, canonical); liveErr != nil || live == nil || live.Provenance.UpdatedAt.Before(old.Provenance.UpdatedAt) {
 				snapshotStale = true
 			} else {
 				if len(live.Comments) == 0 && len(request.Snapshot.Comments) > 0 {
 					live.Comments = request.Snapshot.Comments
 				}
+				live.AuthenticatedAddedLabel = request.Snapshot.AuthenticatedAddedLabel
 				request.Snapshot = *live
 				if request.Snapshot.Provenance.UpdatedAt.Equal(old.Provenance.UpdatedAt) && sameLabels(request.Snapshot.Labels, old.Labels) {
 					snapshotStale = true
-				} else {
-					scope.ScheduledRepair = s.ObserveImportedScheduledRepair(ctx, scope, request.Snapshot)
-					if scope.ScheduledRepair != nil {
-						scope.ScheduledRepair.LabelUpdate = true
-					}
+				} else if labelUpdate {
+					scope.ScheduledRepair = s.observeImportedScheduledRepair(ctx, scope, request.Snapshot, true)
 				}
 			}
 		}

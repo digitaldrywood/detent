@@ -17,6 +17,7 @@ type Payload struct {
 	Comment     *Comment     `json:"comment"`
 	Repository  *Repository  `json:"repository"`
 	Issue       *Issue       `json:"issue"`
+	Label       *Label       `json:"label"`
 	PullRequest *PullRequest `json:"pull_request"`
 	Review      *Review      `json:"review"`
 	CheckRun    *Check       `json:"check_run"`
@@ -36,6 +37,10 @@ type Repository struct {
 
 type Actor struct {
 	Login *string `json:"login"`
+}
+
+type Label struct {
+	Name *string `json:"name"`
 }
 
 type Comment struct {

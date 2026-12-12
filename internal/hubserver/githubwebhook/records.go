@@ -229,6 +229,9 @@ func (s *Service) Apply(ctx context.Context, scope Integration, row projectstore
 		return nil
 	}
 	snapshot := SnapshotFromSource(githubcontract.IssueSource{URL: canonical, NodeID: source.NodeID, Number: source.Number, Title: source.Title, Body: source.Body, AuthorID: source.AuthorID, Labels: source.Labels, CreatedAt: source.CreatedAt, UpdatedAt: source.UpdatedAt}, row.ReceivedAt)
+	if row.EventType == "issues" && row.Action == "labeled" && payload.Label != nil && payload.Label.Name != nil {
+		snapshot.AuthenticatedAddedLabel = strings.TrimSpace(*payload.Label.Name)
+	}
 	if row.EventType == "issue_comment" {
 		if row.Action != "created" || payload.Comment == nil || strings.Contains(payload.Comment.Body, "<!-- detent-summary:") {
 			return nil
