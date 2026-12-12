@@ -257,6 +257,7 @@ func (s *Service) applyLinkedIssueRecordOnce(ctx context.Context, scope hubscope
 	}
 	snapshotStale := false
 	canAdmitOnStaleSnapshot := false
+	conflictNarrowed := false
 	if !initialImport {
 		old, err := content.LinkedIssueSnapshot(ctx, scope.Organization, eventstore.Reference(source.SnapshotObjectKey, source.SnapshotSHA256, source.SnapshotBytes, source.SnapshotContentBytes))
 		if err != nil {
@@ -272,30 +273,41 @@ func (s *Service) applyLinkedIssueRecordOnce(ctx context.Context, scope hubscope
 			} else if operation != "github.webhook" || !request.Snapshot.SourceAuthenticated {
 				snapshotStale = true
 			} else if live, liveErr := s.resolveLinkedIssueSnapshot(ctx, scope, canonical); liveErr != nil || live == nil || live.Provenance.UpdatedAt.Before(old.Provenance.UpdatedAt) {
-				snapshotStale = true
+				narrowed := intersectLabels(old.Labels, request.Snapshot.Labels)
+				if !sameLabels(narrowed, old.Labels) {
+					narrowedSnapshot := old
+					narrowedSnapshot.Labels = narrowed
+					narrowedSnapshot.Comments = request.Snapshot.Comments
+					request.Snapshot = narrowedSnapshot
+					conflictNarrowed = true
+				} else {
+					snapshotStale = true
+				}
 			} else {
 				if len(live.Comments) == 0 && len(request.Snapshot.Comments) > 0 {
 					live.Comments = request.Snapshot.Comments
 				}
 				live.AuthenticatedAddedLabel = request.Snapshot.AuthenticatedAddedLabel
 				request.Snapshot = *live
+				if labelUpdate {
+					scope.ScheduledRepair = s.observeImportedScheduledRepair(ctx, scope, request.Snapshot, true)
+				}
 				if request.Snapshot.Provenance.UpdatedAt.Equal(old.Provenance.UpdatedAt) && sameLabels(request.Snapshot.Labels, old.Labels) {
 					snapshotStale = true
-				} else if labelUpdate {
-					scope.ScheduledRepair = s.observeImportedScheduledRepair(ctx, scope, request.Snapshot, true)
+					canAdmitOnStaleSnapshot = labelUpdate
 				}
 			}
 		}
 	}
 	alreadyConfirmed := !initialImport && originalIssue.IssueContract != nil && len(originalIssue.IssueContract.ConfirmedSections) > 0
-	if !source.TitleSupplied && !source.TitleOwned && !snapshotStale {
+	if !source.TitleSupplied && !source.TitleOwned && !snapshotStale && !conflictNarrowed {
 		issue.Title = request.Snapshot.Title
 	}
-	if !source.BodySupplied && !source.BodyOwned && !alreadyConfirmed && !snapshotStale {
+	if !source.BodySupplied && !source.BodyOwned && !alreadyConfirmed && !snapshotStale && !conflictNarrowed {
 		issue.Body = request.Snapshot.Body
 	}
 	admitted := false
-	canAdmit := untouchedImportHold && ((!labelUpdate && initialImport) || (labelUpdate && scope.ScheduledRepair.TrustedSourceOverride()))
+	canAdmit := !conflictNarrowed && untouchedImportHold && ((!labelUpdate && initialImport) || (labelUpdate && scope.ScheduledRepair.TrustedSourceOverride()))
 	if !snapshotStale {
 		issue.Provenance = &request.Snapshot.Provenance
 		issue.LastActivityAt = now
@@ -534,6 +546,20 @@ func sameLabels(a, b []string) bool {
 	slices.Sort(left)
 	slices.Sort(right)
 	return slices.Equal(left, right)
+}
+
+func intersectLabels(a, b []string) []string {
+	allowed := make(map[string]struct{}, len(b))
+	for _, label := range b {
+		allowed[label] = struct{}{}
+	}
+	narrowed := make([]string, 0, min(len(a), len(b)))
+	for _, label := range a {
+		if _, ok := allowed[label]; ok {
+			narrowed = append(narrowed, label)
+		}
+	}
+	return narrowed
 }
 
 func (s *Service) resolveLinkedIssueSnapshot(ctx context.Context, scope hubscope.NativeScope, canonical string) (*tracker.GitHubIssueSnapshot, error) {

@@ -372,6 +372,44 @@ func TestScheduledWebhookImportEndToEnd(t *testing.T) {
 				labelUpdatedAt: "2026-10-01T00:00:05Z",
 			},
 			{
+				name:      "comment with label then same-timestamp unlabeled with unavailable read then delayed labeled preserves triage",
+				wantState: "Triage",
+				preLabelWebhook: func(t *testing.T, sendWebhook func(string, string, string, string, []string, string), sendComment func(string, string, string, string, []string), body string) {
+					sendComment("comment-with-label-before-unlabel-unavail", "IC_comment_before_unlabel_unavail", "2026-10-01T00:00:05Z", "Operator applied auto-fix label", []string{"hotfix", "detent:auto-fix"})
+					sendWebhook("unlabeled-same-ts-unavail", "unlabeled", "2026-10-01T00:00:05Z", body, []string{"hotfix"}, "detent:auto-fix")
+				},
+				extraSteps: func(repository, _ string) []restStep {
+					return []restStep{
+						{method: http.MethodGet, path: "/repos/" + repository + "/issues/19", err: errors.New("issue read unavailable")},
+						{method: http.MethodGet, path: "/repos/" + repository + "/issues/19", err: errors.New("issue read unavailable")},
+					}
+				},
+				labelUpdatedAt: "2026-10-01T00:00:05Z",
+			},
+			{
+				name:      "same-timestamp labeled differing only in unrelated label admits when authoritative read confirms cached labels",
+				wantState: "Todo",
+				wantAdmit: true,
+				preLabelWebhook: func(t *testing.T, _ func(string, string, string, string, []string, string), sendComment func(string, string, string, string, []string), _ string) {
+					sendComment("comment-with-label-before-unrelated-diff", "IC_comment_before_unrelated_diff", "2026-10-01T00:00:05Z", "Operator applied auto-fix label", []string{"hotfix", "detent:auto-fix"})
+				},
+				extraSteps: func(repository, body string) []restStep {
+					issueResp := map[string]any{
+						"id": 19, "node_id": "I_label_report", "number": 19, "title": "Scheduled Verify failure", "body": body,
+						"html_url": "https://github.com/" + repository + "/issues/19", "state": "open",
+						"user":   map[string]string{"login": "github-actions[bot]"},
+						"labels": []map[string]string{{"name": "hotfix"}, {"name": "detent:auto-fix"}}, "created_at": "2026-10-01T00:00:00Z", "updated_at": "2026-10-01T00:00:05Z",
+					}
+					return []restStep{
+						{method: http.MethodGet, path: "/repos/" + repository + "/issues/19", response: issueResp},
+						{method: http.MethodGet, path: "/repos/" + repository + "/issues/19", response: issueResp},
+					}
+				},
+				labelUpdatedAt: "2026-10-01T00:00:05Z",
+				labelAdded:     "detent:auto-fix",
+				labelSet:       []string{"hotfix", "detent:auto-fix", "unrelated"},
+			},
+			{
 				name:          "adding unrelated label to pre-labeled report after policy approval preserves triage",
 				initialLabels: []string{"hotfix", "detent:auto-fix"},
 				initialNoRule: true,
