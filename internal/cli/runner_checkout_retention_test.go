@@ -203,11 +203,14 @@ func TestRunnerCheckoutRetentionPreservationGuards(t *testing.T) {
 	)
 
 	var (
-		reflogCommit    string
-		annotatedTagOID string
+		reflogCommit      string
+		annotatedTagOID   string
+		lightweightTagOID string
+		repointedTagOID   string
 	)
 	tests := []struct {
 		name           string
+		setupOrigin    func(t *testing.T, origin string)
 		setup          func(t *testing.T, base, origin, workspaceRoot, clonePath string) (activeIDs map[string]struct{}, scanner workspace.ProcessSource, cleanup func())
 		wantRetired    bool
 		verifySurvived func(t *testing.T, base, clonePath string)
@@ -390,6 +393,47 @@ func TestRunnerCheckoutRetentionPreservationGuards(t *testing.T) {
 				}
 				if got := strings.TrimSpace(runDoctorWorkflowSourceGit(t, clonePath, "for-each-ref", "--format=%(contents)", "refs/tags/v-local-annotated")); got != "local annotated tag message" {
 					t.Fatalf("annotated tag message = %q, want %q", got, "local annotated tag message")
+				}
+			},
+		},
+		{
+			name: "local lightweight tag on unchanged remote commit",
+			setup: func(t *testing.T, _, _, _, clonePath string) (map[string]struct{}, workspace.ProcessSource, func()) {
+				runDoctorWorkflowSourceGit(t, clonePath, "tag", "v-local-lightweight", "HEAD")
+				lightweightTagOID = strings.TrimSpace(runDoctorWorkflowSourceGit(t, clonePath, "rev-parse", "--verify", "refs/tags/v-local-lightweight"))
+				if got := strings.TrimSpace(runDoctorWorkflowSourceGit(t, clonePath, "cat-file", "-t", lightweightTagOID)); got != "commit" {
+					t.Fatalf("lightweight tag object type = %q, want commit", got)
+				}
+				if got := strings.TrimSpace(runDoctorWorkflowSourceGit(t, clonePath, "rev-list", "--count", "HEAD", "--all", "--reflog", "--not", "--remotes")); got != "0" {
+					t.Fatalf("expected zero unpushed commits for lightweight tag on unchanged remote commit, got %q", got)
+				}
+				return nil, nil, nil
+			},
+			verifySurvived: func(t *testing.T, _, clonePath string) {
+				if lightweightTagOID == "" {
+					t.Fatal("lightweight tag object ID was not recorded")
+				}
+				if got := strings.TrimSpace(runDoctorWorkflowSourceGit(t, clonePath, "rev-parse", "--verify", "refs/tags/v-local-lightweight")); got != lightweightTagOID {
+					t.Fatalf("lightweight tag object ID = %q, want %q", got, lightweightTagOID)
+				}
+			},
+		},
+		{
+			name: "repointed provisioned tag preserved",
+			setupOrigin: func(t *testing.T, origin string) {
+				runDoctorWorkflowSourceGit(t, origin, "-c", "user.name=Detent Test", "-c", "user.email=test@example.com", "-c", "tag.gpgsign=false", "tag", "-a", "v1.0.0", "-m", "origin release tag", "HEAD")
+			},
+			setup: func(t *testing.T, _, _, _, clonePath string) (map[string]struct{}, workspace.ProcessSource, func()) {
+				runDoctorWorkflowSourceGit(t, clonePath, "tag", "-f", "v1.0.0", "HEAD")
+				repointedTagOID = strings.TrimSpace(runDoctorWorkflowSourceGit(t, clonePath, "rev-parse", "--verify", "refs/tags/v1.0.0"))
+				return nil, nil, nil
+			},
+			verifySurvived: func(t *testing.T, _, clonePath string) {
+				if repointedTagOID == "" {
+					t.Fatal("repointed tag object ID was not recorded")
+				}
+				if got := strings.TrimSpace(runDoctorWorkflowSourceGit(t, clonePath, "rev-parse", "--verify", "refs/tags/v1.0.0")); got != repointedTagOID {
+					t.Fatalf("repointed tag object ID = %q, want %q", got, repointedTagOID)
 				}
 			},
 		},
@@ -597,6 +641,20 @@ func TestRunnerCheckoutRetentionPreservationGuards(t *testing.T) {
 			name:        "clean detached runner clone retires",
 			wantRetired: true,
 		},
+		{
+			name: "clean detached runner clone with origin annotated tag retires",
+			setupOrigin: func(t *testing.T, origin string) {
+				runDoctorWorkflowSourceGit(t, origin, "-c", "user.name=Detent Test", "-c", "user.email=test@example.com", "-c", "tag.gpgsign=false", "tag", "-a", "v1.0.0", "-m", "origin release tag", "HEAD")
+			},
+			setup: func(t *testing.T, _, _, _, clonePath string) (map[string]struct{}, workspace.ProcessSource, func()) {
+				tagOID := strings.TrimSpace(runDoctorWorkflowSourceGit(t, clonePath, "rev-parse", "--verify", "refs/tags/v1.0.0"))
+				if got := strings.TrimSpace(runDoctorWorkflowSourceGit(t, clonePath, "cat-file", "-t", tagOID)); got != "tag" {
+					t.Fatalf("provisioned tag object type = %q, want tag", got)
+				}
+				return nil, nil, nil
+			},
+			wantRetired: true,
+		},
 	}
 
 	for _, tc := range tests {
@@ -607,6 +665,9 @@ func TestRunnerCheckoutRetentionPreservationGuards(t *testing.T) {
 				t.Fatal(err)
 			}
 			origin := initRetentionOriginRepo(t, filepath.Join(base, "origin"))
+			if tc.setupOrigin != nil {
+				tc.setupOrigin(t, origin)
+			}
 			workspaceRoot := filepath.Join(base, "workspaces")
 			if err := os.MkdirAll(workspaceRoot, 0o700); err != nil {
 				t.Fatal(err)
@@ -642,8 +703,8 @@ func TestRunnerCheckoutRetentionPreservationGuards(t *testing.T) {
 				t.Fatalf("SweepProjectCheckouts() error = %v", err)
 			}
 			if tc.wantRetired {
-				if report.Clones.Count != 1 {
-					t.Fatalf("retired clones = %d, want 1", report.Clones.Count)
+				if report.Clones.Count != 1 || report.Clones.Bytes <= 0 {
+					t.Fatalf("retired clones = %+v, want count=1 and bytes>0", report.Clones)
 				}
 				if _, err := os.Lstat(target.Workdir); !errors.Is(err, os.ErrNotExist) {
 					t.Fatalf("retired clone still exists: %v", err)
