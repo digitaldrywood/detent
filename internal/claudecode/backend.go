@@ -53,6 +53,7 @@ type Options struct {
 	StderrTailBytes         int
 	ConfigDir               string
 	DisableDefaultConfigDir bool
+	IgnoreAmbientConfigDir  bool
 	CapacityAccount         string
 	UsageURL                string
 	HTTPClient              *http.Client

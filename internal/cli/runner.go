@@ -729,16 +729,22 @@ type shellWord struct {
 	leadingTilde bool
 }
 
-func parseClaudeCommandProfile(command string, lookupEnv func(string) (string, bool), userHomeDir func() (string, error)) (string, bool) {
+type claudeCommandProfile struct {
+	configDir               string
+	disableDefaultConfigDir bool
+	ignoreAmbientConfigDir  bool
+}
+
+func parseClaudeCommandProfile(command string, lookupEnv func(string) (string, bool), userHomeDir func() (string, error)) claudeCommandProfile {
 	if strings.ContainsAny(command, ";|&`\n\r") || strings.Contains(command, "$(") {
-		return "", true
+		return claudeCommandProfile{disableDefaultConfigDir: true}
 	}
 	if lookupEnv == nil {
 		lookupEnv = os.LookupEnv
 	}
 	words, ok := splitSimpleShellWordsWithEnv(command, lookupEnv)
 	if !ok || len(words) == 0 {
-		return "", true
+		return claudeCommandProfile{disableDefaultConfigDir: true}
 	}
 	var (
 		hasExplicitDir   bool
@@ -803,7 +809,7 @@ func parseClaudeCommandProfile(command string, lookupEnv func(string) (string, b
 			}
 			if tok == "-u" {
 				if i+1 >= len(words) {
-					return "", true
+					return claudeCommandProfile{disableDefaultConfigDir: true}
 				}
 				clearVar(words[i+1].text)
 				i += 2
@@ -815,7 +821,7 @@ func parseClaudeCommandProfile(command string, lookupEnv func(string) (string, b
 				continue
 			}
 			if strings.HasPrefix(tok, "-") {
-				return "", true
+				return claudeCommandProfile{disableDefaultConfigDir: true}
 			}
 			if isShellEnvAssignment(tok) {
 				recordAssignment(words[i])
@@ -826,11 +832,11 @@ func parseClaudeCommandProfile(command string, lookupEnv func(string) (string, b
 		}
 	}
 	if i >= len(words) {
-		return "", true
+		return claudeCommandProfile{disableDefaultConfigDir: true}
 	}
 	executable := words[i].text
 	if isShellExecutable(executable) {
-		return "", true
+		return claudeCommandProfile{disableDefaultConfigDir: true}
 	}
 	resolveDir := func(raw string, expandTilde bool) (string, bool) {
 		dir := strings.TrimSpace(raw)
@@ -856,31 +862,34 @@ func parseClaudeCommandProfile(command string, lookupEnv func(string) (string, b
 		if strings.TrimSpace(effectiveDir) != "" {
 			dir, ok := resolveDir(effectiveDir, expandDirTilde)
 			if !ok {
-				return "", true
+				return claudeCommandProfile{disableDefaultConfigDir: true}
 			}
-			return dir, false
+			return claudeCommandProfile{configDir: dir}
 		}
 		clearedConfigDir = true
 	}
 	if !isDefaultClaudeExecutable(executable) {
-		return "", true
+		return claudeCommandProfile{disableDefaultConfigDir: true}
 	}
 	if !clearedConfigDir {
 		if ambientDir, ok := lookupEnv("CLAUDE_CONFIG_DIR"); ok && strings.TrimSpace(ambientDir) != "" {
-			return "", false
+			return claudeCommandProfile{}
 		}
 	}
 	if hasExplicitHome {
 		homeDir, ok := resolveDir(effectiveHome, expandHomeTilde)
 		if !ok {
-			return "", true
+			return claudeCommandProfile{disableDefaultConfigDir: true}
 		}
-		return filepath.Join(homeDir, ".claude"), false
+		return claudeCommandProfile{configDir: filepath.Join(homeDir, ".claude")}
 	}
-	if clearedConfigDir || clearedHome {
-		return "", true
+	if clearedHome {
+		return claudeCommandProfile{disableDefaultConfigDir: true}
 	}
-	return "", false
+	if clearedConfigDir {
+		return claudeCommandProfile{ignoreAmbientConfigDir: true}
+	}
+	return claudeCommandProfile{}
 }
 
 func isEnvCommand(word string) bool {
@@ -1070,8 +1079,8 @@ func buildClaudeAgentBackendWithOptions(command string, cfg workflowconfig.Claud
 	if command == "" {
 		return nil, errors.New("claude command is required")
 	}
-	configDir, disableDefaultConfigDir := parseClaudeCommandProfile(command, os.LookupEnv, os.UserHomeDir)
-	capacityAccount := configDir
+	profile := parseClaudeCommandProfile(command, os.LookupEnv, os.UserHomeDir)
+	capacityAccount := profile.configDir
 	if capacityAccount == "" {
 		capacityAccount = command
 	}
@@ -1089,8 +1098,9 @@ func buildClaudeAgentBackendWithOptions(command string, cfg workflowconfig.Claud
 		ExtraArgs:               cfg.ExtraArgs,
 		TurnTimeout:             durationFromMillis(cfg.TurnTimeoutMS),
 		StallTimeout:            durationFromMillis(cfg.StallTimeoutMS),
-		ConfigDir:               configDir,
-		DisableDefaultConfigDir: disableDefaultConfigDir,
+		ConfigDir:               profile.configDir,
+		DisableDefaultConfigDir: profile.disableDefaultConfigDir,
+		IgnoreAmbientConfigDir:  profile.ignoreAmbientConfigDir,
 		CapacityAccount:         capacityAccount,
 		UsageURL:                overrides.UsageURL,
 		HTTPClient:              overrides.HTTPClient,

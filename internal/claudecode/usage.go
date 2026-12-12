@@ -59,8 +59,10 @@ func (b *AgentBackend) CapacityAccount() string {
 	if account := strings.TrimSpace(b.options.CapacityAccount); account != "" {
 		return account
 	}
-	if dir := strings.TrimSpace(os.Getenv("CLAUDE_CONFIG_DIR")); dir != "" {
-		return dir
+	if !b.options.IgnoreAmbientConfigDir {
+		if dir := strings.TrimSpace(os.Getenv("CLAUDE_CONFIG_DIR")); dir != "" {
+			return dir
+		}
 	}
 	return "default"
 }
@@ -134,8 +136,10 @@ func (b *AgentBackend) resolveClaudeConfigDir() (string, bool) {
 	if b.options.DisableDefaultConfigDir {
 		return "", false
 	}
-	if dir := strings.TrimSpace(os.Getenv("CLAUDE_CONFIG_DIR")); dir != "" {
-		return dir, true
+	if !b.options.IgnoreAmbientConfigDir {
+		if dir := strings.TrimSpace(os.Getenv("CLAUDE_CONFIG_DIR")); dir != "" {
+			return dir, true
+		}
 	}
 	home, err := os.UserHomeDir()
 	if err != nil || strings.TrimSpace(home) == "" {

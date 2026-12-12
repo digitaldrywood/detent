@@ -1088,11 +1088,12 @@ func TestParseClaudeCommandProfileHomeOverride(t *testing.T) {
 	runnerHome := filepath.Join(t.TempDir(), "runner-home")
 
 	cases := []struct {
-		name        string
-		command     string
-		ambientEnv  map[string]string
-		wantDir     string
-		wantDisable bool
+		name              string
+		command           string
+		ambientEnv        map[string]string
+		wantDir           string
+		wantDisable       bool
+		wantIgnoreAmbient bool
 	}{
 		{
 			name:        "HOME override selects overridden home .claude",
@@ -1131,6 +1132,29 @@ func TestParseClaudeCommandProfileHomeOverride(t *testing.T) {
 			ambientEnv:  map[string]string{"CLAUDE_CONFIG_DIR": explicitDir},
 			wantDir:     filepath.Join(homeB, ".claude"),
 			wantDisable: false,
+		},
+		{
+			name:              "env -u CLAUDE_CONFIG_DIR with inherited HOME uses default profile and ignores ambient CLAUDE_CONFIG_DIR",
+			command:           "env -u CLAUDE_CONFIG_DIR claude",
+			ambientEnv:        map[string]string{"CLAUDE_CONFIG_DIR": explicitDir},
+			wantDir:           "",
+			wantDisable:       false,
+			wantIgnoreAmbient: true,
+		},
+		{
+			name:              "empty CLAUDE_CONFIG_DIR with inherited HOME uses default profile and ignores ambient CLAUDE_CONFIG_DIR",
+			command:           "CLAUDE_CONFIG_DIR= claude",
+			ambientEnv:        map[string]string{"CLAUDE_CONFIG_DIR": explicitDir},
+			wantDir:           "",
+			wantDisable:       false,
+			wantIgnoreAmbient: true,
+		},
+		{
+			name:        "env -u CLAUDE_CONFIG_DIR with unset HOME disables default fallback",
+			command:     "env -u CLAUDE_CONFIG_DIR -u HOME claude",
+			ambientEnv:  map[string]string{"CLAUDE_CONFIG_DIR": explicitDir},
+			wantDir:     "",
+			wantDisable: true,
 		},
 		{
 			name:        "env -i with HOME uses command HOME despite ambient CLAUDE_CONFIG_DIR",
@@ -1178,12 +1202,16 @@ func TestParseClaudeCommandProfileHomeOverride(t *testing.T) {
 				v, ok := tc.ambientEnv[key]
 				return v, ok
 			}
-			gotDir, gotDisable := parseClaudeCommandProfile(tc.command, lookup, func() (string, error) {
+			got := parseClaudeCommandProfile(tc.command, lookup, func() (string, error) {
 				return runnerHome, nil
 			})
-			if gotDir != tc.wantDir || gotDisable != tc.wantDisable {
-				t.Fatalf("parseClaudeCommandProfile(%q) = (%q, %t), want (%q, %t)",
-					tc.command, gotDir, gotDisable, tc.wantDir, tc.wantDisable)
+			want := claudeCommandProfile{
+				configDir:               tc.wantDir,
+				disableDefaultConfigDir: tc.wantDisable,
+				ignoreAmbientConfigDir:  tc.wantIgnoreAmbient,
+			}
+			if got != want {
+				t.Fatalf("parseClaudeCommandProfile(%q) = %+v, want %+v", tc.command, got, want)
 			}
 		})
 	}
@@ -1266,6 +1294,52 @@ func TestClaudeHomeOverrideReadsMatchingAccountAndUsage(t *testing.T) {
 	}
 	if designObs.AccountLabel != "design@example.com" || designObs.RateLimits == nil || designObs.RateLimits.Primary == nil || *designObs.RateLimits.Primary.PercentUsed != 75 || *designObs.RateLimits.Secondary.PercentUsed != 88 {
 		t.Fatalf("design observation = %+v, want design@example.com with 75%%/88%%", designObs)
+	}
+
+	ambientConfigDir := filepath.Join(root, "ambient-config")
+	if err := os.MkdirAll(ambientConfigDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ambientConfigDir, ".credentials.json"),
+		[]byte(fmt.Sprintf(`{"claudeAiOauth":{"accessToken":"tok-design","expiresAt":%d}}`, validExpiry)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CLAUDE_CONFIG_DIR", ambientConfigDir)
+
+	unsetBackend, err := buildClaudeAgentBackendWithOptions(fmt.Sprintf("env -u CLAUDE_CONFIG_DIR %q", claudeBin), workflowconfig.ClaudeCodeOptions{}, overrides)
+	if err != nil {
+		t.Fatalf("buildClaudeAgentBackendWithOptions(env -u CLAUDE_CONFIG_DIR) error = %v", err)
+	}
+	unsetObs, err := unsetBackend.(runner.AgentCapacityReader).ReadCapacity(t.Context())
+	if err != nil {
+		t.Fatalf("env -u CLAUDE_CONFIG_DIR ReadCapacity() error = %v", err)
+	}
+	if unsetObs.AccountLabel != "runner@example.com" || unsetObs.RateLimits == nil || unsetObs.RateLimits.Primary == nil || *unsetObs.RateLimits.Primary.PercentUsed != 15 || *unsetObs.RateLimits.Secondary.PercentUsed != 42 {
+		t.Fatalf("env -u CLAUDE_CONFIG_DIR observation = %+v, want runner@example.com with 15%%/42%%", unsetObs)
+	}
+
+	if err := os.Remove(filepath.Join(runnerHome, ".claude", ".credentials.json")); err != nil {
+		t.Fatal(err)
+	}
+	keychainOverrides := overrides
+	var gotKeychainService string
+	keychainOverrides.ReadKeychain = func(_ context.Context, service string) ([]byte, error) {
+		gotKeychainService = service
+		return []byte(fmt.Sprintf(`{"claudeAiOauth":{"accessToken":"tok-runner","expiresAt":%d}}`, validExpiry)), nil
+	}
+	unsetKeychainBackend, err := buildClaudeAgentBackendWithOptions(fmt.Sprintf("env -u CLAUDE_CONFIG_DIR %q", claudeBin), workflowconfig.ClaudeCodeOptions{}, keychainOverrides)
+	if err != nil {
+		t.Fatalf("buildClaudeAgentBackendWithOptions(env -u CLAUDE_CONFIG_DIR keychain) error = %v", err)
+	}
+	unsetKeychainObs, err := unsetKeychainBackend.(runner.AgentCapacityReader).ReadCapacity(t.Context())
+	if err != nil {
+		t.Fatalf("env -u CLAUDE_CONFIG_DIR keychain ReadCapacity() error = %v", err)
+	}
+	if gotKeychainService != "Claude Code-credentials" {
+		t.Fatalf("keychain service = %q, want %q", gotKeychainService, "Claude Code-credentials")
+	}
+	if unsetKeychainObs.AccountLabel != "runner@example.com" || unsetKeychainObs.RateLimits == nil || unsetKeychainObs.RateLimits.Primary == nil || *unsetKeychainObs.RateLimits.Primary.PercentUsed != 15 || *unsetKeychainObs.RateLimits.Secondary.PercentUsed != 42 {
+		t.Fatalf("env -u CLAUDE_CONFIG_DIR keychain observation = %+v, want runner@example.com with 15%%/42%%", unsetKeychainObs)
 	}
 }
 
