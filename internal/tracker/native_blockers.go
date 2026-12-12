@@ -58,5 +58,5 @@ func CurrentNativeBlockerLane(issue NativeIssue, history []CollaborationEvent) (
 			lane = event
 		}
 	}
-	return lane, lane.Actor.Kind == "runner" && lane.Data.Operation != "operator_stop" && lane.Data.ToState == issue.State
+	return lane, (lane.Actor.Kind == "runner" || lane.Actor.Kind == "human") && lane.Data.ToState == issue.State
 }

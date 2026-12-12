@@ -292,16 +292,25 @@ func BlockedRecoveryHumanHoldReason(issue connector.Issue, optoutLabel string) s
 }
 
 func (o *Orchestrator) currentBlockedOperatorStop(ctx context.Context, state *State, issue connector.Issue) bool {
+	if issue.Metadata["hub_profile"] == "native" && strings.EqualFold(issue.State, blockedStatusState) && issue.Metadata["hub_operator_stop"] == "true" {
+		return true
+	}
 	if state != nil {
 		if intent := state.Blocked[issue.ID]; intent.Source == BlockedSourceOperatorStop && blockedEntryMatchesCurrent(issue, intent.BlockedAt) {
 			return true
 		}
 	}
 	entry, ok := o.latestWorkflowLaneEntry(ctx, issue)
-	return ok &&
-		normalizeState(entry.Event.PhaseName) == normalizeState(blockedStatusState) &&
-		workflowLaneEntryMatchesCurrent(issue, entry.Event) &&
-		(strings.EqualFold(strings.TrimSpace(entry.Event.Reason), string(store.WorkAttemptTerminalOperatorStopped)) || strings.TrimSpace(entry.Event.Reason) == "operator_move" && entry.Metadata.Provenance.Basis == provenance.BasisAuthenticatedHuman)
+	if !ok || normalizeState(entry.Event.PhaseName) != normalizeState(blockedStatusState) || !workflowLaneEntryMatchesCurrent(issue, entry.Event) {
+		return false
+	}
+	switch strings.TrimSpace(entry.Event.Reason) {
+	case string(store.WorkAttemptTerminalOperatorStopped):
+		return strings.TrimSpace(entry.Metadata.HumanAction) != ""
+	case "operator_move":
+		return entry.Metadata.Provenance.Basis == provenance.BasisAuthenticatedHuman
+	}
+	return false
 }
 
 func (o *Orchestrator) currentBlockedRecoveryPark(

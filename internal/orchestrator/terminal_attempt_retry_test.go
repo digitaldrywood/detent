@@ -913,6 +913,7 @@ func TestBlockedRecoveryRecomputesDispatchWithoutDerivedHolds(t *testing.T) {
 		{name: "untyped machine blocker", signal: &workpad.Signal{Status: workpad.StatusBlocked}, wantRetry: true},
 		{name: "typed human action", signal: &workpad.Signal{Source: workpad.SourceStructured, Status: workpad.StatusBlocked, HumanAction: "May the requested scope include publishing?"}},
 		{name: "operator stop", operator: true},
+		{name: "stop reason without a decision", condition: "reason", wantRetry: true},
 		{name: "expired human judgment", condition: "human-expired", signal: &workpad.Signal{Source: workpad.SourceStructured, Status: workpad.StatusBlocked, HumanAction: "Approve requested scope"}},
 		{name: "changed human revision", condition: "human-revision", signal: &workpad.Signal{Source: workpad.SourceStructured, Status: workpad.StatusBlocked, HumanAction: "Approve requested scope"}},
 	} {
@@ -940,8 +941,12 @@ func TestBlockedRecoveryRecomputesDispatchWithoutDerivedHolds(t *testing.T) {
 					metadata.BlockedRecovery = &hold
 				}
 				reason := "machine_failure"
-				if tt.operator {
+				if tt.operator || tt.condition == "reason" {
 					reason = string(store.WorkAttemptTerminalOperatorStopped)
+				}
+				if tt.operator {
+					metadata.HumanAction = "Resume after the operator stop"
+					metadata.ReasonDetail = workpad.BlockedDetail("", metadata.HumanAction)
 				}
 				if tt.signal != nil && tt.signal.HumanAction != "" {
 					metadata.ReasonDetail = "```detent-status\nschema: 1\nstatus: blocked\nblockers: []\nhuman_action: " + tt.signal.HumanAction + "\n```"

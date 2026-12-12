@@ -709,7 +709,7 @@ func (r *Runner) runExecution(ctx context.Context, req RunRequest) (RunResult, e
 				sourceUnavailable = errors.Is(err, ErrNativeRecoveryRequired) && errors.Is(err, connector.ErrTrackerUnavailable)
 				outcome = "failed"
 				var reviewErr *NativeImplementationReviewError
-				if errors.As(err, &reviewErr) {
+				if errors.As(err, &reviewErr) || guarded.Err() != nil || errors.Is(err, ErrOperatorStopped) {
 					outcome = "interrupted"
 				}
 				// Deferred lease release publishes the prepared outcome after Run returns.

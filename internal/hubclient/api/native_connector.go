@@ -191,7 +191,6 @@ func (c *NativeConnector) issueWithLanding(ctx context.Context, native tracker.N
 		if attempt, prior, valid := tracker.RecordedNativeBlockers(native, attempts, history); valid {
 			disposition := attempt.Disposition
 			signal := &workpad.Signal{Source: workpad.SourceStructured, Status: disposition.Status, ReasonCode: disposition.ReasonCode, Blockers: disposition.BlockerEvidence, RecordedAt: &attempt.UpdatedAt}
-
 			issue.WorkpadSignal = workpad.CloneSignal(signal)
 			for index := range issue.WorkpadSignal.Blockers {
 				blocker := &issue.WorkpadSignal.Blockers[index]
@@ -210,14 +209,19 @@ func (c *NativeConnector) issueWithLanding(ctx context.Context, native tracker.N
 			issue.Metadata["hub_disposition_return_state"] = prior
 		}
 		if lane, ok := tracker.CurrentNativeBlockerLane(native, history); ok {
-			signal, reported := workpad.SignalFromComment(lane.Data.ReasonDetail, "", string(native.ProjectID))
-			if reported && signal != nil && signal.Invalid == nil && signal.Status == workpad.StatusBlocked && signal.HumanAction != "" {
-				signal.RecordedAt = &lane.RecordedAt
-				issue.WorkpadSignal = signal
-				issue.BlockerReason = workpad.Reason(signal)
+			switch {
+			case lane.Data.Operation == "operator_stop":
+				issue.Metadata["hub_operator_stop"] = "true"
+				issue.BlockerReason = lane.Data.Operation
+			case lane.Actor.Kind == "runner":
+				signal, reported := workpad.SignalFromComment(lane.Data.ReasonDetail, "", string(native.ProjectID))
+				if reported && signal != nil && signal.Invalid == nil && signal.Status == workpad.StatusBlocked && signal.HumanAction != "" {
+					signal.RecordedAt = &lane.RecordedAt
+					issue.WorkpadSignal = signal
+					issue.BlockerReason = workpad.Reason(signal)
+				}
 			}
 		}
-
 	}
 	if !native.Terminal {
 		return issue, nil

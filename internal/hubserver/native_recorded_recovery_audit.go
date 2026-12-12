@@ -63,7 +63,7 @@ func recordedAuditHold(clearance releaseaudits.AuditHoldClearance, transition tr
 		return false
 	}
 	return matchesRecordedAuditQuestion(transition.Data.ReasonDetail, clearance.HumanAction) &&
-		(!typedWorkerHumanAction(attempt.CompletionBody) || matchesRecordedAuditQuestion(attempt.CompletionBody, clearance.HumanAction))
+		(workerHumanAction(attempt.CompletionBody) == "" || matchesRecordedAuditQuestion(attempt.CompletionBody, clearance.HumanAction))
 }
 
 type recordedAuditQuestion struct {

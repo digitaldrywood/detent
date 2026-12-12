@@ -209,7 +209,7 @@ func (s *Service) recoveryPageQuestion(ctx context.Context, scope hubscope.Nativ
 		if err != nil {
 			return false, err
 		}
-		question := typedWorkerHumanAction(comment.Body)
+		question := workerHumanAction(comment.Body) != ""
 		if question && !clearedAudit.matchesComment(record.row, comment.Body) {
 			return true, nil
 		}

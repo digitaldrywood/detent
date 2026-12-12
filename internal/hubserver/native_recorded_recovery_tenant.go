@@ -88,7 +88,7 @@ func (s *Service) planRecordedRecoveryTenant(ctx context.Context, scope hubscope
 		return nil, corestore.ErrRevisionConflict
 	}
 	var source *tracker.NativeChangeReference
-	if typedWorkerHumanAction(transition.Data.ReasonDetail) || audit != nil {
+	if workerHumanAction(transition.Data.ReasonDetail) != "" || audit != nil {
 		if audit == nil {
 			audit, _, err = s.changeAuditEvidence().ClearedAuditHold(ctx, scope, row.NativeID, nil)
 			if err != nil {

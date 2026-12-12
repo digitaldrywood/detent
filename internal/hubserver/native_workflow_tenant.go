@@ -109,7 +109,7 @@ func (s *Service) prepareOrTransitionNativeIssue(ctx context.Context, scope hubs
 	if !human && strings.EqualFold(request.State, "Cancelled") {
 		return nil, hubapi.NativeWorkItemStorageUnavailable()
 	}
-	untypedWorkerHold := !human && !recordedRecovery && strings.EqualFold(request.State, "Blocked") && !typedWorkerHumanAction(request.ReasonDetail)
+	untypedWorkerHold := !human && !recordedRecovery && strings.EqualFold(request.State, "Blocked") && workerHumanAction(request.ReasonDetail) == ""
 	if human && scope.Credential.HostedRole == "reporter" && request.State != "Cancelled" {
 		return nil, operatortool.ErrAccessDenied
 	}
@@ -766,13 +766,16 @@ func (s *Service) prepareOrTransitionNativeIssue(ctx context.Context, scope hubs
 	}
 }
 
-func typedWorkerHumanAction(detail string) bool {
+func workerHumanAction(detail string) string {
 	content, found := workpad.LastStatusBlock(detail)
 	if !found {
-		return false
+		return ""
 	}
 	signal, err := workpad.ParseStatusBlock(content, "")
-	return err == nil && signal.Invalid == nil && signal.Status == workpad.StatusBlocked && strings.TrimSpace(signal.HumanAction) != ""
+	if err != nil || signal.Invalid != nil || signal.Status != workpad.StatusBlocked {
+		return ""
+	}
+	return strings.TrimSpace(signal.HumanAction)
 }
 
 const maxRecordedWorkerHumanActionBytes = 1 << 10

@@ -1113,14 +1113,16 @@ func TestRecordLaneTransitionArtifactOutcome(t *testing.T) {
 func TestLaneWriterClosedList(t *testing.T) {
 	for _, tt := range []struct {
 		name, target, action, reason string
-		wantError                    bool
+		operatorStop, wantError      bool
 	}{
 		{name: "machine", target: "Blocked", wantError: true},
 		{name: "normalized machine", target: "Human Review", wantError: true},
 		{name: "typed human", target: "Blocked", action: "Approve the requested scope"},
 		{name: "normalized human", target: "Human Review", action: "Approve the requested scope"},
-		{name: "operator stop", target: "Blocked", reason: "operator_stopped"},
-		{name: "normalized operator stop", target: "Human Review", reason: "operator_stopped"},
+		{name: "stop reason alone", target: "Blocked", reason: "operator_stopped", wantError: true},
+		{name: "move reason alone", target: "Blocked", reason: "operator_move", wantError: true},
+		{name: "operator stop", target: "Blocked", reason: "operator_stopped", operatorStop: true},
+		{name: "normalized operator stop", target: "Human Review", reason: "operator_stopped", operatorStop: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			issue := terminalRetryTestIssue("closed-list")
@@ -1132,7 +1134,12 @@ func TestLaneWriterClosedList(t *testing.T) {
 			metrics := &autoPromoteWorkflowMetricsRecorder{}
 			o := &Orchestrator{cfg: cfg, connector: tracker, workflowMetrics: metrics}
 			state := newState(cfg)
-			err := o.updateIssueState(t.Context(), &state, issue, tt.target, time.Now(), tt.reason)
+			var metadata workflowLaneMetadata
+			if tt.operatorStop {
+				metadata = o.newBlockedRecoveryMetadata(t.Context(), issue, RunModeImplement, tt.reason, tt.target, DiffStats{})
+				metadata.BlockedRecovery.Owner = blockedRecoveryOwnerOperator
+			}
+			err := o.updateIssueStateByIDWithMetadata(t.Context(), &state, issue.ID, issue, tt.target, time.Now(), tt.reason, metadata)
 			if (err != nil) != tt.wantError {
 				t.Fatalf("write error = %v", err)
 			}
