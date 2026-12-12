@@ -1817,6 +1817,21 @@ func TestRunnerSetupRetainsBoundedRedactedDiagnostics(t *testing.T) {
 				payload:   strings.Repeat("p", 200) + "\n{\"auths\":{\"registry.example.com\":{\"auth\":\"dXNlcjpwdw==\"}}}\n" + strings.Repeat("pad ", 320) + "\nError: MODULE_NOT_FOUND\n",
 				forbidden: []string{"dXNlcjpwdw=="},
 			},
+			{
+				name:      "ODBC connection string password",
+				payload:   "DSN=example;UID=runner;PWD=short-pass\nError: MODULE_NOT_FOUND\n",
+				forbidden: []string{"short-pass"},
+			},
+			{
+				name:      "ODBC connection string braced password",
+				payload:   "Driver={ODBC Driver 18};Server=db.example.com;UID=runner;PWD={short;pass};Encrypt=yes\nError: MODULE_NOT_FOUND\n",
+				forbidden: []string{"short;pass", "short", "pass"},
+			},
+			{
+				name:      "ODBC connection string leading password",
+				payload:   "PWD=lead-pass;UID=runner;DSN=example\nError: MODULE_NOT_FOUND\n",
+				forbidden: []string{"lead-pass"},
+			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				root := t.TempDir()

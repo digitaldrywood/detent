@@ -285,6 +285,23 @@ func TestProblemDetails(t *testing.T) {
 			forbidden: []string{"dXNlcjpwdw=="},
 			required:  "yml-user-kept",
 		},
+		{
+			name:      "ODBC connection string password",
+			input:     "DSN=example;UID=runner;PWD=short-pass\nError: MODULE_NOT_FOUND",
+			forbidden: []string{"short-pass"},
+			required:  "MODULE_NOT_FOUND",
+		},
+		{
+			name:      "ODBC connection string braced and leading password",
+			input:     "PWD=lead-pass;UID=runner;DSN=example\nDriver={ODBC Driver 18};Server=db.example.com;PWD={brace;pass};Encrypt=yes\nError: MODULE_NOT_FOUND",
+			forbidden: []string{"lead-pass", "brace;pass", "brace", "pass"},
+			required:  "MODULE_NOT_FOUND",
+		},
+		{
+			name:     "Unix PWD environment variable preserved",
+			input:    "PWD=/tmp/example-workspace\nError: MODULE_NOT_FOUND",
+			required: "PWD=/tmp/example-workspace",
+		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			p := SanitizeProblem(Problem{ErrorOutput: test.input, Check: test.input})

@@ -167,6 +167,9 @@ const (
 	problemCookieSingleQuoted      = `(?:'[^'\r\n=]*=[^']*'|'[^'\r\n=]*=[^'\r\n]*)`
 	problemCookieDoubleQuoted      = `(?:"(?:\\[^\r\n]|[^"\\\r\n=])*=(?:\\[\s\S]|[^"\\])*"|"(?:\\[^\r\n]|[^"\\\r\n=])*=(?:\\[^\r\n]|[^"\\\r\n])*)`
 	problemCookiePair              = `(?:(?:` + problemCookieDoubleQuoted + `|` + problemCookieSingleQuoted + `)` + problemSecretShellTail + `|[^\s"'\\=]+=` + problemSecretShellTail + `)`
+	problemConnStringKey           = `(?:dsn|filedsn|driver|server|host|data[ \t]+source|database|initial[ \t]+catalog|catalog|provider|uid|user(?:[ \t]+id)?|port|service|encrypt|trustservercertificate|sslmode|trusted_connection|integrated[ \t]+security|persist[ \t]+security[ \t]+info|attachdbfilename|address|addr|network[ \t]+address)`
+	problemConnStringBracedValue   = `\{(?:[^}]|\}\})*(?:\}|$)`
+	problemConnStringEscQuoted     = `\\"(?:\\[^"]|[^"\\])*(?:\\"|$)`
 )
 
 var problemSecrets = []*regexp.Regexp{
@@ -208,6 +211,8 @@ var problemSecrets = []*regexp.Regexp{
 var problemOpaqueSecret = regexp.MustCompile(`[a-zA-Z0-9_./+=-]{32,}`)
 var problemYAMLSecretBlockStart = regexp.MustCompile(`(?i)^([ \t]*)(?:-[ \t]+)?(?:["']?` + problemSecretKeyName + `["']?[ \t]*:(?:[ \t]*(?:#[^\r\n]*)?|[ \t]*[^\s"'{\[\\][^\r\n]*)|["']?` + problemAuthScalarKeyName + `["']?[ \t]*:[ \t]*[^\s"'#{\[\\][^\r\n]*)\r?$`)
 var problemStructuredSecretObjectStart = regexp.MustCompile(`(?i)["']?` + problemSecretKeyName + `["']?` + problemSecretColonSep + `\{`)
+var problemConnStringPwdBeforeKey = regexp.MustCompile(`(?i)\bpwd[ \t]*=(?:` + problemConnStringBracedValue + `|` + problemConnStringEscQuoted + `|` + problemSecretDoubleQuoted + `|` + problemSecretSingleQuoted + `|[^;\r\n"'\\}\],]+)([ \t]*;[ \t]*` + problemConnStringKey + `[ \t]*=)`)
+var problemConnStringPwdAfterKey = regexp.MustCompile(`(?i)(\b` + problemConnStringKey + `[ \t]*=[^\r\n]*?;[ \t]*)pwd[ \t]*=(?:` + problemConnStringBracedValue + `|` + problemConnStringEscQuoted + `|` + problemSecretDoubleQuoted + `|` + problemSecretSingleQuoted + `|[^;\r\n"'\\}\],]+(;)|[^\s;"'\\}\],]+)`)
 
 func SanitizeProblem(p Problem) Problem {
 	p.Subject = boundedProblemText(p.Subject, false)
@@ -307,6 +312,20 @@ func redactStructuredSecretObjects(value string) string {
 	}
 }
 
+func redactConnStringPasswords(value string) string {
+	if !strings.Contains(value, ";") || !strings.Contains(value, "=") {
+		return value
+	}
+	value = problemConnStringPwdBeforeKey.ReplaceAllString(value, "[redacted]${1}")
+	for {
+		next := problemConnStringPwdAfterKey.ReplaceAllString(value, "${1}[redacted]${2}")
+		if next == value {
+			return value
+		}
+		value = next
+	}
+}
+
 func boundedProblemText(value string, redactOpaque bool) string {
 	value = strings.Map(func(r rune) rune {
 		if r < 32 && r != '\n' && r != '\t' {
@@ -316,6 +335,7 @@ func boundedProblemText(value string, redactOpaque bool) string {
 	}, value)
 	value = redactYAMLSecretBlocks(value)
 	value = redactStructuredSecretObjects(value)
+	value = redactConnStringPasswords(value)
 	for _, pattern := range problemSecrets {
 		value = pattern.ReplaceAllString(value, "[redacted]")
 	}
