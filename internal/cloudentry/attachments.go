@@ -285,7 +285,7 @@ func (s *Service) storeAttachment(c echo.Context, organization Organization, pri
 	if err != nil {
 		return attachmentError(c, http.StatusBadRequest, "invalid_attachment", "Invalid attempt evidence authority")
 	}
-	unlock := s.attachmentLocks.lock(organization.ID, false)
+	unlock := s.attachmentLocks.lockNamespace(organization.ID, attachmentNamespaceAttachments, false)
 	defer unlock()
 	current, err := s.readyOrganization(c.Request().Context(), organization.ID)
 	if err != nil || current.Generation != organization.Generation {
@@ -489,7 +489,7 @@ func (s *Service) closeAttachmentBody(body io.ReadCloser, id string) {
 }
 
 func (s *Service) deleteAttachment(c echo.Context) error {
-	unlock := s.attachmentLocks.lock(c.Param("organization"), false)
+	unlock := s.attachmentLocks.lockNamespace(c.Param("organization"), attachmentNamespaceAttachments, false)
 	defer unlock()
 	if s.attachments == nil {
 		return attachmentNotFound(c)
@@ -655,7 +655,7 @@ func (s *Service) sweepOrganizationAttachments(ctx context.Context, organization
 	}
 	var deletionErr error
 	for _, record := range records {
-		unlock := s.attachmentLocks.lock(organization.ID, true)
+		unlock := s.attachmentLocks.lockNamespace(organization.ID, attachmentDeletionNamespace(record), true)
 		err := s.removeAttachment(ctx, organization, record, "entry")
 		unlock()
 		deletionErr = errors.Join(deletionErr, err)
@@ -681,7 +681,7 @@ func (s *Service) sweepAttachmentOrphans(ctx context.Context, organization Organ
 		Lookup: func(input attachment.ObjectLookup) (int, []byte, error) {
 			return s.serviceCall(ctx, organization, endpoint, input, nil)
 		},
-		Lock:  func() func() { return s.attachmentLocks.lock(organization.ID, true) },
+		Lock:  func() func() { return s.attachmentLocks.lockNamespace(organization.ID, namespace, true) },
 		Audit: func() error { return s.auth.audit(ctx, "entry", organization.ID, "attachment_deleted") },
 	}
 	return sweep.Run(ctx, organization.ID, namespace)
