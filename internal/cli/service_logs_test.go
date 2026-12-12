@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -3075,6 +3076,88 @@ func TestEnrolledRunnerServiceLogRetention(t *testing.T) {
 			}
 			assertServiceLogText(t, upgradeErrPath, "FO!-next")
 			assertUnmarkedBackupsPreserved("after 8-byte repeated-write second-truncate interrupted compact recovery")
+
+			chunkBudget := int64(2 * serviceLogCompactOverwriteChunkSize)
+			chunkA := bytes.Repeat([]byte("A"), serviceLogCompactOverwriteChunkSize)
+			chunkB := bytes.Repeat([]byte("B"), serviceLogCompactOverwriteChunkSize-4)
+			partialOverwriteStderr := openServiceLogFixture(t, upgradeErrPath)
+			if err := partialOverwriteStderr.Truncate(0); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := partialOverwriteStderr.Seek(0, io.SeekEnd); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := partialOverwriteStderr.Write(append([]byte("OLD-PREFIX"), chunkA...)); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := partialOverwriteStderr.Write(chunkB); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := partialOverwriteStderr.WriteString("TAIL"); err != nil {
+				t.Fatal(err)
+			}
+			var partialOverwriteSnapshotName string
+			partialOverwriteInterruptErr := errors.New("simulated stop after first compact overwrite chunk")
+			partialOverwriteLog := &serviceLog{
+				path:   upgradeErrPath,
+				stream: partialOverwriteStderr,
+				onCompactAfterTruncate: func(string) error {
+					_, err := partialOverwriteStderr.WriteString("INFO")
+					return err
+				},
+				onCompactAfterOverwriteChunk: func(snapshotName string, written int64) error {
+					if written != serviceLogCompactOverwriteChunkSize {
+						return fmt.Errorf("unexpected partial overwrite offset %d", written)
+					}
+					partialOverwriteSnapshotName = snapshotName
+					return partialOverwriteInterruptErr
+				},
+			}
+			if err := partialOverwriteLog.retain(logRotation{MaxSizeBytes: chunkBudget, MaxBackups: upgradeMaxBackups}); !errors.Is(err, partialOverwriteInterruptErr) {
+				t.Fatalf("partial-overwrite interrupted compact retain() error = %v, want %v", err, partialOverwriteInterruptErr)
+			}
+			if err := errors.Join(partialOverwriteLog.close(), partialOverwriteStderr.Close()); err != nil {
+				t.Fatal(err)
+			}
+			if partialOverwriteSnapshotName == "" {
+				t.Fatal("expected published compact snapshot before partial-overwrite interruption")
+			}
+			partialOverwriteSnapshotPath := filepath.Join(upgradeLogDir, partialOverwriteSnapshotName)
+			if _, err := os.Lstat(partialOverwriteSnapshotPath); err != nil {
+				t.Fatalf("published compact snapshot missing after partial-overwrite interruption: %v", err)
+			}
+			partialOverwriteRecoverStderr := openServiceLogFixture(t, upgradeErrPath)
+			if _, err := partialOverwriteRecoverStderr.WriteString("NEW!"); err != nil {
+				t.Fatal(err)
+			}
+			partialOverwriteRecoverLog := &serviceLog{
+				path:   upgradeErrPath,
+				stream: partialOverwriteRecoverStderr,
+			}
+			if err := partialOverwriteRecoverLog.retain(logRotation{MaxSizeBytes: chunkBudget, MaxBackups: upgradeMaxBackups}); err != nil {
+				t.Fatalf("partial-overwrite recovery retain() error = %v", err)
+			}
+			if err := errors.Join(partialOverwriteRecoverLog.close(), partialOverwriteRecoverStderr.Close()); err != nil {
+				t.Fatal(err)
+			}
+			recoveredBytes, err := os.ReadFile(upgradeErrPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantRecovered := make([]byte, 0, chunkBudget)
+			wantRecovered = append(wantRecovered, chunkA[8:]...)
+			wantRecovered = append(wantRecovered, chunkB...)
+			wantRecovered = append(wantRecovered, []byte("TAILINFONEW!")...)
+			if !bytes.Equal(recoveredBytes, wantRecovered) {
+				t.Fatalf("partial-overwrite recovered len=%d tail=%q, want len=%d tail=%q", len(recoveredBytes), string(recoveredBytes[max(0, len(recoveredBytes)-24):]), len(wantRecovered), string(wantRecovered[len(wantRecovered)-24:]))
+			}
+			if _, err := os.Lstat(compactMarkerPath); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("compact marker lstat after partial-overwrite recovery = %v, want os.ErrNotExist", err)
+			}
+			if _, err := os.Lstat(partialOverwriteSnapshotPath); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("published compact snapshot lstat after partial-overwrite recovery = %v, want os.ErrNotExist", err)
+			}
+			assertUnmarkedBackupsPreserved("after multi-chunk partial-overwrite interrupted compact recovery")
 
 			preRotRoot := t.TempDir()
 			preRotConfigPath := filepath.Join(preRotRoot, "global.yaml")

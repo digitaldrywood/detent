@@ -21,28 +21,30 @@ import (
 )
 
 const (
-	serviceLogRetentionInterval     = time.Second
-	serviceLogExcessBackupPassLimit = 64
-	serviceLogSlotMarkerMaxBytes    = 512
+	serviceLogRetentionInterval         = time.Second
+	serviceLogExcessBackupPassLimit     = 64
+	serviceLogSlotMarkerMaxBytes        = 512
+	serviceLogCompactOverwriteChunkSize = 64 * 1024
 )
 
 type serviceLog struct {
-	path                   string
-	stream                 *os.File
-	pruneRoot              *os.Root
-	pruneDir               *os.File
-	rotateProbeIndex       int
-	rotateGapIndex         int
-	rotateEvictGap         bool
-	rotateProbedSlots      []os.FileInfo
-	onBackupProbe          func(name string)
-	onPublishAfterMove     func(name string) error
-	onPublishAfterTruncate func(snapshotName string) error
-	onTrimBeforeRename     func(name string) error
-	onTrimAfterRename      func(name string) error
-	onCompactAfterTruncate func(snapshotName string) error
-	onCompactAfterPublish  func(snapshotName string) error
-	onCompactAfterRestore  func(snapshotName string) error
+	path                         string
+	stream                       *os.File
+	pruneRoot                    *os.Root
+	pruneDir                     *os.File
+	rotateProbeIndex             int
+	rotateGapIndex               int
+	rotateEvictGap               bool
+	rotateProbedSlots            []os.FileInfo
+	onBackupProbe                func(name string)
+	onPublishAfterMove           func(name string) error
+	onPublishAfterTruncate       func(snapshotName string) error
+	onTrimBeforeRename           func(name string) error
+	onTrimAfterRename            func(name string) error
+	onCompactAfterTruncate       func(snapshotName string) error
+	onCompactAfterPublish        func(snapshotName string) error
+	onCompactAfterOverwriteChunk func(snapshotName string, written int64) error
+	onCompactAfterRestore        func(snapshotName string) error
 }
 
 type excessBackupCandidate struct {
@@ -944,6 +946,13 @@ func (log *serviceLog) finishCompactInRootWithHooks(
 			startOffset = consumedEnd
 		}
 	}
+	if startOffset == 0 && curInfo.Size() >= serviceLogCompactOverwriteChunkSize {
+		matchedPrefix, stillOwned, err := log.compactMatchedChunkPrefixInRoot(dir, dirInfo, dirRoot, base, streamInfo, snapName, snapInfo, restoreSkip, serviceLogCompactOverwriteChunkSize)
+		if err != nil || !stillOwned {
+			return stillOwned, err
+		}
+		startOffset = matchedPrefix
+	}
 	publishUnconsumed := func(offset int64) (int64, bool, bool, error) {
 		unconsumed, activeEnd, windowLen, windowSHA256, owned, err := log.readAppendedTailWithDigestInRoot(dir, dirInfo, dirRoot, base, streamInfo, offset, maxSizeBytes)
 		if err != nil || !owned {
@@ -988,7 +997,7 @@ func (log *serviceLog) finishCompactInRootWithHooks(
 	for attempt := range maxCompactRestoreAttempts {
 		snapLen := min(snapInfo.Size(), maxSizeBytes)
 		snapSkip := snapInfo.Size() - snapLen
-		stillOwned, oversized, err := log.overwriteCompactSnapshotInRoot(dir, dirInfo, dirRoot, base, streamInfo, snapName, snapInfo, snapSkip, snapLen)
+		stillOwned, oversized, err := log.overwriteCompactSnapshotInRoot(dir, dirInfo, dirRoot, base, streamInfo, snapName, snapInfo, snapSkip, snapLen, nextOffset, runHooks && attempt == 0)
 		if err != nil || !stillOwned {
 			return stillOwned, err
 		}
@@ -1050,6 +1059,8 @@ func (log *serviceLog) overwriteCompactSnapshotInRoot(
 	snapInfo os.FileInfo,
 	skip int64,
 	length int64,
+	expectedEnd int64,
+	runHooks bool,
 ) (owned bool, oversized bool, retErr error) {
 	if length <= 0 {
 		return true, false, nil
@@ -1092,11 +1103,10 @@ func (log *serviceLog) overwriteCompactSnapshotInRoot(
 	if !service.SingleLinkFile(dst, dstInfo) || !os.SameFile(dstInfo, streamInfo) || !sameOwnedRegularFileInRoot(dir, dirInfo, dirRoot, base, streamInfo) {
 		return false, false, log.close()
 	}
-	if dstInfo.Size() > length {
+	if dstInfo.Size() > expectedEnd || dstInfo.Size() > length {
 		return true, true, nil
 	}
-	const chunkSize = 64 * 1024
-	buf := make([]byte, min(int64(chunkSize), length))
+	buf := make([]byte, min(int64(serviceLogCompactOverwriteChunkSize), length))
 	reader := io.NewSectionReader(opened, skip, length)
 	var offset int64
 	for offset < length {
@@ -1108,6 +1118,11 @@ func (log *serviceLog) overwriteCompactSnapshotInRoot(
 			return true, false, fmt.Errorf("restore service log tail: %w", err)
 		}
 		offset += n
+		if runHooks && offset < length && log.onCompactAfterOverwriteChunk != nil {
+			if err := log.onCompactAfterOverwriteChunk(snapshotName, offset); err != nil {
+				return true, false, err
+			}
+		}
 	}
 	if _, err := log.stream.Seek(0, io.SeekEnd); err != nil {
 		return true, false, err
@@ -1357,6 +1372,66 @@ func (log *serviceLog) compactPrefixMatchesInRoot(
 		remaining -= chunk
 	}
 	return true, true, nil
+}
+
+func (log *serviceLog) compactMatchedChunkPrefixInRoot(
+	dir string,
+	dirInfo os.FileInfo,
+	dirRoot *os.Root,
+	base string,
+	streamInfo os.FileInfo,
+	snapshotName string,
+	snapInfo os.FileInfo,
+	snapSkip int64,
+	chunkSize int64,
+) (matched int64, owned bool, retErr error) {
+	if chunkSize <= 0 {
+		return 0, true, nil
+	}
+	activeFile, err := dirRoot.Open(base)
+	if err != nil {
+		return 0, true, err
+	}
+	defer func() {
+		retErr = errors.Join(retErr, activeFile.Close())
+	}()
+	activeInfo, err := activeFile.Stat()
+	if err != nil {
+		return 0, true, err
+	}
+	if !service.SingleLinkFile(activeFile, activeInfo) || !os.SameFile(activeInfo, streamInfo) || !sameOwnedRegularFileInRoot(dir, dirInfo, dirRoot, base, streamInfo) {
+		return 0, false, log.close()
+	}
+	snapFile, err := dirRoot.Open(snapshotName)
+	if err != nil {
+		return 0, true, err
+	}
+	defer func() {
+		retErr = errors.Join(retErr, snapFile.Close())
+	}()
+	openedSnapInfo, err := snapFile.Stat()
+	if err != nil {
+		return 0, true, err
+	}
+	if !service.SingleLinkFile(snapFile, openedSnapInfo) || !os.SameFile(openedSnapInfo, snapInfo) || !sameOwnedRegularFileInRoot(dir, dirInfo, dirRoot, snapshotName, snapInfo) {
+		return 0, false, log.close()
+	}
+	maxCompare := min(activeInfo.Size(), openedSnapInfo.Size()-snapSkip)
+	activeBuf := make([]byte, chunkSize)
+	snapBuf := make([]byte, chunkSize)
+	for offset := int64(0); offset+chunkSize <= maxCompare; offset += chunkSize {
+		if _, err := io.ReadFull(io.NewSectionReader(activeFile, offset, chunkSize), activeBuf); err != nil {
+			return 0, true, err
+		}
+		if _, err := io.ReadFull(io.NewSectionReader(snapFile, snapSkip+offset, chunkSize), snapBuf); err != nil {
+			return 0, true, err
+		}
+		if !bytes.Equal(activeBuf, snapBuf) {
+			break
+		}
+		matched = offset + chunkSize
+	}
+	return matched, true, nil
 }
 
 func (log *serviceLog) verifyPublishedSlot1InRoot(
