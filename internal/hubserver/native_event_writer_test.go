@@ -323,6 +323,9 @@ func TestNativeEventWriterPersistsContentOutsideTransactions(t *testing.T) {
 								bound += 40 * len(event.Data.Disposition.BlockerEvidence)
 							}
 							wantTransactions := int64(1)
+							if !backend.localPG && name != "replay" {
+								wantTransactions = 2
+							}
 							if transactions != wantTransactions || statements == 0 || statements > bound {
 								t.Errorf("writer_txs=%d (want %d), writer_statements=%d (bound %d), max_tx_statements=%d", transactions, wantTransactions, statements, bound, maximumStatements)
 							}
@@ -523,8 +526,8 @@ func TestConcurrentNativeEventWritesPrepareContentIndependently(t *testing.T) {
 		if objectIO != 0 || active != 0 {
 			t.Fatalf("request %d writer_txs=%d statements=%d object_io_inside_write=%d active_writers=%d", index, transactions, statements, objectIO, active)
 		}
-		if transactions != 1 || statements == 0 || statements > 100 {
-			t.Fatalf("request %d writer_txs=%d statements=%d, want 1 tx and <=100 total statements", index, transactions, statements)
+		if transactions != 2 || statements == 0 || statements > 100 {
+			t.Fatalf("request %d writer_txs=%d statements=%d, want 2 txs and <=100 total statements", index, transactions, statements)
 		}
 		totalTransactions += transactions
 	}

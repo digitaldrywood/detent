@@ -47,6 +47,10 @@ type ArchiveContentDeleter interface {
 	DeleteContent(context.Context, string, ArchiveReference) error
 }
 
+type ArchiveContentReclaimer interface {
+	DeleteContentIfPresent(context.Context, string, ArchiveReference) (bool, error)
+}
+
 type ArchiveContents struct {
 	Storage ArchiveStorage
 }
@@ -59,6 +63,26 @@ func (s ArchiveContents) DeleteContent(ctx context.Context, organization string,
 		return err
 	}
 	return s.Storage.Delete(ctx, ref.Key)
+}
+
+func (s ArchiveContents) DeleteContentIfPresent(ctx context.Context, organization string, ref ArchiveReference) (bool, error) {
+	if s.Storage == nil || ref.Validate(organization) != nil {
+		return false, ErrInvalid
+	}
+	if err := CheckDeleteGuard(ctx); err != nil {
+		return false, err
+	}
+	_, found, err := s.Storage.Stat(ctx, ref.Key)
+	if err != nil {
+		return false, err
+	}
+	if !found {
+		return false, nil
+	}
+	if err := s.Storage.Delete(ctx, ref.Key); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func (s ArchiveContents) PublishContent(ctx context.Context, organization string, content []byte) (ArchiveReference, error) {

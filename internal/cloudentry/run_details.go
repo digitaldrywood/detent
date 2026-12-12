@@ -94,29 +94,44 @@ func (d tenantDetailStore) referenced(ctx context.Context, key string) (bool, er
 }
 
 func (d tenantDetailStore) DeleteContent(ctx context.Context, organization string, ref attachment.ArchiveReference) error {
+	_, err := d.DeleteContentIfPresent(ctx, organization, ref)
+	return err
+}
+
+func (d tenantDetailStore) DeleteContentIfPresent(ctx context.Context, organization string, ref attachment.ArchiveReference) (bool, error) {
 	if organization != d.allocation.ID || ref.Validate(organization) != nil {
-		return attachment.ErrInvalid
+		return false, attachment.ErrInvalid
 	}
 	if err := attachment.CheckDeleteGuard(ctx); err != nil {
-		return err
+		return false, err
 	}
 	unlock := d.service.attachmentLocks.lock(organization, true)
 	defer unlock()
 	storage, err := d.current(ctx)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if err := ctx.Err(); err != nil {
-		return err
+		return false, err
 	}
 	exists, err := d.referenced(ctx, ref.Key)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if exists {
-		return nil
+		return true, nil
 	}
-	return storage.Delete(ctx, ref.Key)
+	_, found, err := storage.Stat(ctx, ref.Key)
+	if err != nil {
+		return false, err
+	}
+	if !found {
+		return false, nil
+	}
+	if err := storage.Delete(ctx, ref.Key); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func (d tenantDetailStore) ReadDetail(ctx context.Context, organization string, ref attachment.ArchiveReference) ([]byte, error) {

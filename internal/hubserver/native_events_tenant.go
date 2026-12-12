@@ -186,6 +186,7 @@ func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope
 	store := attachment.DetailStore(hubrecords.RunEventDetailStore{DetailStore: rawStore})
 	protector := newRunEventArchiveProtector(store, rawStore, s.config.TenantRepository, scope.Organization, s.config.Clock, s.config.Logger)
 	protector.inFlight = &s.runEventInFlight
+	protector.stageExternal = !protector.stageLocal
 	defer protector.Release(ctx)
 	store = protector
 	requestHash, err := hubapi.CommandHash(request)
@@ -905,6 +906,9 @@ func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope
 		return nil, err
 	}
 	contentRefs[receipt.PayloadObjectKey] = eventstore.Reference(receipt.PayloadObjectKey, receipt.PayloadSHA256, receipt.PayloadBytes, receipt.PayloadContentBytes)
+	if err := protector.FlushExternalUploads(ctx); err != nil {
+		return nil, err
+	}
 	writeCommand := s.writeNativeRunCommand
 	for _, event := range prepared {
 		if event.dependencies != nil {
@@ -1170,7 +1174,7 @@ func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope
 			if err := protector.FlushStagedDetails(ctx, w, unpublished); err != nil {
 				return err
 			}
-			return protector.ReleaseCommitted(ctx, w)
+			return protector.ReleaseCommitted(ctx, w, unpublished)
 		}
 		for _, key := range keys {
 			object, err := w.ArchiveObjectByReference(ctx, contentRefs[key])
@@ -1191,7 +1195,7 @@ func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope
 		if err := protector.FlushStagedDetails(ctx, w, unpublished); err != nil {
 			return err
 		}
-		return protector.ReleaseCommitted(ctx, w)
+		return protector.ReleaseCommitted(ctx, w, unpublished)
 	})
 	if err != nil {
 		return nil, err
@@ -1701,6 +1705,15 @@ type stagedRunDetailObject struct {
 	compressed []byte
 }
 
+type stagedExternalUpload struct {
+	organization string
+	ref          attachment.ArchiveReference
+	data         []byte
+	compressed   []byte
+	scoped       bool
+	publishRef   bool
+}
+
 type detailObjectBatchWriter interface {
 	PutDetailObjects(ctx context.Context, refs []attachment.ArchiveReference, compressed [][]byte, now time.Time) error
 }
@@ -1709,30 +1722,39 @@ type uncertainContentReader interface {
 	ListUncertainContentObjects(ctx context.Context, limit int) ([]attachment.ArchiveReference, error)
 }
 
+type uncertainContentDeleter interface {
+	DeleteUncertainContentObjects(ctx context.Context, keys []string) error
+}
+
 type uncertainContentWriter interface {
 	RecordUncertainContentObjects(ctx context.Context, refs []attachment.ArchiveReference, now time.Time) error
-	DeleteUncertainContentObjects(ctx context.Context, keys []string) error
+	uncertainContentDeleter
 }
 
 type runEventArchiveProtector struct {
 	attachment.DetailStore
-	publisher     attachment.ArchiveContentReferencePublisher
-	deleter       attachment.ArchiveContentDeleter
-	inFlight      *runEventContentFlight
-	repo          tenantstore.Repository
-	org           tracker.OrganizationID
-	now           func() time.Time
-	logger        *slog.Logger
-	stageID       string
-	checked       map[string]struct{}
-	held          map[string]struct{}
-	ambiguous     map[string]struct{}
-	stagedDetails map[string]stagedRunDetailObject
-	staged        []artifactstore.ArchiveOwner
-	uploaded      []attachment.ArchiveReference
-	stageLocal    bool
-	active        bool
-	committed     bool
+	publisher           attachment.ArchiveContentReferencePublisher
+	deleter             attachment.ArchiveContentDeleter
+	inFlight            *runEventContentFlight
+	repo                tenantstore.Repository
+	org                 tracker.OrganizationID
+	now                 func() time.Time
+	logger              *slog.Logger
+	stageID             string
+	checked             map[string]struct{}
+	held                map[string]struct{}
+	ambiguous           map[string]struct{}
+	durable             map[string]struct{}
+	unattempted         map[string]struct{}
+	stagedDetails       map[string]stagedRunDetailObject
+	stagedExternal      []stagedExternalUpload
+	stagedExternalIndex map[string]int
+	staged              []artifactstore.ArchiveOwner
+	uploaded            []attachment.ArchiveReference
+	stageLocal          bool
+	stageExternal       bool
+	active              bool
+	committed           bool
 }
 
 func resolveDetailSharesRepository(store attachment.DetailStore, repo tenantstore.Repository) bool {
@@ -1775,19 +1797,22 @@ func newRunEventArchiveProtector(base attachment.DetailStore, raw attachment.Det
 	deleter := resolveDetailContentDeleter(raw)
 	stageLocal := resolveDetailSharesRepository(raw, repo)
 	return &runEventArchiveProtector{
-		DetailStore:   base,
-		publisher:     publisher,
-		deleter:       deleter,
-		repo:          repo,
-		org:           org,
-		now:           now,
-		logger:        logger,
-		checked:       map[string]struct{}{},
-		held:          map[string]struct{}{},
-		ambiguous:     map[string]struct{}{},
-		stagedDetails: map[string]stagedRunDetailObject{},
-		stageLocal:    stageLocal,
-		active:        true,
+		DetailStore:         base,
+		publisher:           publisher,
+		deleter:             deleter,
+		repo:                repo,
+		org:                 org,
+		now:                 now,
+		logger:              logger,
+		checked:             map[string]struct{}{},
+		held:                map[string]struct{}{},
+		ambiguous:           map[string]struct{}{},
+		durable:             map[string]struct{}{},
+		unattempted:         map[string]struct{}{},
+		stagedDetails:       map[string]stagedRunDetailObject{},
+		stagedExternalIndex: map[string]int{},
+		stageLocal:          stageLocal,
+		active:              true,
 	}
 }
 
@@ -1798,6 +1823,19 @@ type runEventArchivePublisher struct {
 func (p runEventArchivePublisher) PublishContentReference(ctx context.Context, organization string, ref attachment.ArchiveReference, content []byte) error {
 	if p.protector.stageLocal {
 		return p.protector.stageDetail(organization, ref, content)
+	}
+	if p.protector.stageExternal {
+		if ref.Validate(organization) != nil {
+			return attachment.ErrInvalid
+		}
+		prepared, compressed, err := attachment.PrepareArchive(organization, ref.SchemaVersion, bytes.NewReader(content))
+		if err != nil {
+			return err
+		}
+		if prepared.SHA256 != ref.SHA256 || prepared.CompressedSize != ref.CompressedSize || prepared.UncompressedSize != ref.UncompressedSize || prepared.Codec != ref.Codec || prepared.Kind != ref.Kind || prepared.Retention != ref.Retention {
+			return attachment.ErrInvalid
+		}
+		return p.protector.stageExternalUpload(organization, ref, content, compressed, false, true)
 	}
 	if err := p.protector.trackUpload(ctx, ref); err != nil {
 		return err
@@ -1851,6 +1889,92 @@ func (p *runEventArchiveProtector) stageDetail(organization string, ref attachme
 	return nil
 }
 
+func (p *runEventArchiveProtector) stageExternalUpload(organization string, ref attachment.ArchiveReference, data, compressed []byte, scoped, publishRef bool) error {
+	if ref.Validate(organization) != nil {
+		return attachment.ErrInvalid
+	}
+	if p.stagedExternalIndex == nil {
+		p.stagedExternalIndex = map[string]int{}
+	}
+	if idx, exists := p.stagedExternalIndex[ref.Key]; exists {
+		prev := p.stagedExternal[idx]
+		if prev.ref.SHA256 != ref.SHA256 || !bytes.Equal(prev.compressed, compressed) {
+			return artifact.ErrIntegrity
+		}
+		return nil
+	}
+	p.stagedExternalIndex[ref.Key] = len(p.stagedExternal)
+	p.stagedExternal = append(p.stagedExternal, stagedExternalUpload{
+		organization: organization,
+		ref:          ref,
+		data:         bytes.Clone(data),
+		compressed:   compressed,
+		scoped:       scoped,
+		publishRef:   publishRef,
+	})
+	return nil
+}
+
+func (p *runEventArchiveProtector) FlushExternalUploads(ctx context.Context) error {
+	pending := p.stagedExternal
+	p.stagedExternal = nil
+	p.stagedExternalIndex = nil
+	if len(pending) == 0 {
+		return nil
+	}
+	newRefs := make([]attachment.ArchiveReference, 0, len(pending))
+	for _, item := range pending {
+		if item.ref.Key == "" {
+			continue
+		}
+		if _, already := p.held[item.ref.Key]; !already {
+			if err := p.inFlight.acquire(ctx, p.org, item.ref.Key); err != nil {
+				return err
+			}
+			p.held[item.ref.Key] = struct{}{}
+			p.uploaded = append(p.uploaded, item.ref)
+			p.unattempted[item.ref.Key] = struct{}{}
+			newRefs = append(newRefs, item.ref)
+		}
+	}
+	if p.repo != nil && len(newRefs) > 0 {
+		if err := recordUncertainRunEventContent(ctx, p.repo, corestore.Serving, p.org, newRefs, p.now().UTC()); err != nil {
+			return err
+		}
+		for _, ref := range newRefs {
+			p.durable[ref.Key] = struct{}{}
+		}
+	}
+	for _, item := range pending {
+		delete(p.unattempted, item.ref.Key)
+		if item.publishRef {
+			writeErr := p.publisher.PublishContentReference(ctx, item.organization, item.ref, item.data)
+			if writeErr != nil {
+				if item.scoped {
+					published, readErr := p.DetailStore.ReadDetail(ctx, item.organization, item.ref)
+					if readErr != nil {
+						p.markAmbiguous(item.ref.Key)
+						return hubcontent.ImmutableContentStorageError(fmt.Errorf("reconcile run content upload: %w", errors.Join(writeErr, readErr)))
+					}
+					if !bytes.Equal(published, item.data) {
+						p.markAmbiguous(item.ref.Key)
+						return artifact.ErrIntegrity
+					}
+					continue
+				}
+				p.markAmbiguous(item.ref.Key)
+				return writeErr
+			}
+			continue
+		}
+		if _, storeErr := p.DetailStore.StoreDetail(ctx, item.organization, item.data); storeErr != nil {
+			p.markAmbiguous(item.ref.Key)
+			return storeErr
+		}
+	}
+	return nil
+}
+
 func (p *runEventArchiveProtector) ReadDetail(ctx context.Context, organization string, ref attachment.ArchiveReference) ([]byte, error) {
 	if p.stageLocal {
 		if staged, ok := p.stagedDetails[ref.Key]; ok {
@@ -1858,6 +1982,14 @@ func (p *runEventArchiveProtector) ReadDetail(ctx context.Context, organization 
 				return nil, attachment.ErrInvalid
 			}
 			return attachment.DecodeArchive(organization, ref, staged.compressed)
+		}
+	}
+	if p.stageExternal {
+		if idx, ok := p.stagedExternalIndex[ref.Key]; ok {
+			if ref.Validate(organization) != nil {
+				return nil, attachment.ErrInvalid
+			}
+			return attachment.DecodeArchive(organization, ref, p.stagedExternal[idx].compressed)
 		}
 	}
 	return p.DetailStore.ReadDetail(ctx, organization, ref)
@@ -1896,6 +2028,13 @@ func (p *runEventArchiveProtector) trackUpload(ctx context.Context, ref attachme
 		}
 		p.held[ref.Key] = struct{}{}
 		p.uploaded = append(p.uploaded, ref)
+		if p.repo != nil {
+			if err := recordUncertainRunEventContent(ctx, p.repo, corestore.Serving, p.org, []attachment.ArchiveReference{ref}, p.now().UTC()); err != nil {
+				p.unattempted[ref.Key] = struct{}{}
+				return err
+			}
+			p.durable[ref.Key] = struct{}{}
+		}
 	}
 	return nil
 }
@@ -1914,6 +2053,12 @@ func (p *runEventArchiveProtector) publishScoped(ctx context.Context, organizati
 	}
 	if p.stageLocal {
 		p.stagedDetails[scoped.Key] = stagedRunDetailObject{ref: scoped, compressed: compressed}
+		return scoped, nil
+	}
+	if p.stageExternal {
+		if err := p.stageExternalUpload(organization, scoped, data, compressed, true, true); err != nil {
+			return attachment.ArchiveReference{}, err
+		}
 		return scoped, nil
 	}
 	if err := p.trackUpload(ctx, scoped); err != nil {
@@ -1960,6 +2105,15 @@ func (p *runEventArchiveProtector) StoreDetail(ctx context.Context, organization
 			return expected, nil
 		}
 		p.stagedDetails[expected.Key] = stagedRunDetailObject{ref: expected, compressed: compressed}
+		return expected, nil
+	}
+	if p.stageExternal {
+		if err != nil {
+			return attachment.ArchiveReference{}, err
+		}
+		if err := p.stageExternalUpload(organization, expected, data, compressed, false, false); err != nil {
+			return attachment.ArchiveReference{}, err
+		}
 		return expected, nil
 	}
 	if err == nil {
@@ -2070,19 +2224,44 @@ func (p *runEventArchiveProtector) RequireStaged(ctx context.Context, w tenantst
 	return nil
 }
 
-func (p *runEventArchiveProtector) ReleaseCommitted(ctx context.Context, w tenantstore.Writer) error {
+func (p *runEventArchiveProtector) ReleaseCommitted(ctx context.Context, w tenantstore.Writer, unpublished ...map[string]struct{}) error {
 	for _, stage := range p.sortedStaged() {
 		if err := w.ReleaseConversationPublicationOwner(ctx, stage); err != nil {
 			return err
 		}
 	}
-	return nil
+	if len(p.durable) == 0 {
+		return nil
+	}
+	var skipped map[string]struct{}
+	if len(unpublished) > 0 {
+		skipped = unpublished[0]
+	}
+	keys := make([]string, 0, len(p.durable))
+	for key := range p.durable {
+		if _, isSkipped := skipped[key]; isSkipped {
+			continue
+		}
+		keys = append(keys, key)
+	}
+	if len(keys) == 0 {
+		return nil
+	}
+	slices.Sort(keys)
+	writer, ok := w.(uncertainContentDeleter)
+	if !ok {
+		return nil
+	}
+	return writer.DeleteUncertainContentObjects(ctx, keys)
 }
 
 func (p *runEventArchiveProtector) MarkCommitted(unpublished ...map[string]struct{}) {
 	p.committed = true
 	p.staged = nil
 	p.stagedDetails = nil
+	p.stagedExternal = nil
+	p.stagedExternalIndex = nil
+	p.unattempted = nil
 	var skipped map[string]struct{}
 	if len(unpublished) > 0 {
 		skipped = unpublished[0]
@@ -2091,6 +2270,7 @@ func (p *runEventArchiveProtector) MarkCommitted(unpublished ...map[string]struc
 		for _, ref := range p.uploaded {
 			delete(p.held, ref.Key)
 			delete(p.ambiguous, ref.Key)
+			delete(p.durable, ref.Key)
 			p.inFlight.releaseCommitted(p.org, ref.Key)
 		}
 		p.uploaded = nil
@@ -2104,6 +2284,7 @@ func (p *runEventArchiveProtector) MarkCommitted(unpublished ...map[string]struc
 		}
 		delete(p.held, ref.Key)
 		delete(p.ambiguous, ref.Key)
+		delete(p.durable, ref.Key)
 		p.inFlight.releaseCommitted(p.org, ref.Key)
 	}
 	p.uploaded = remaining
@@ -2123,6 +2304,8 @@ func (p *runEventArchiveProtector) Release(ctx context.Context) {
 		return
 	}
 	p.stagedDetails = nil
+	p.stagedExternal = nil
+	p.stagedExternalIndex = nil
 	var stages []artifactstore.ArchiveOwner
 	if !p.committed {
 		stages = p.staged
@@ -2158,17 +2341,48 @@ func (p *runEventArchiveProtector) releaseUnreferenced(ctx context.Context, cand
 	if len(candidates) == 0 {
 		return
 	}
-	if p.deleter == nil {
-		p.releaseAllHeld(candidates)
+	var clearUnattempted []string
+	var activeCandidates []attachment.ArchiveReference
+	for _, ref := range candidates {
+		if _, isUnattempted := p.unattempted[ref.Key]; isUnattempted {
+			delete(p.unattempted, ref.Key)
+			delete(p.ambiguous, ref.Key)
+			if _, ok := p.held[ref.Key]; ok {
+				delete(p.held, ref.Key)
+				p.inFlight.release(p.org, ref.Key)
+			}
+			if _, isDurable := p.durable[ref.Key]; isDurable {
+				delete(p.durable, ref.Key)
+				clearUnattempted = append(clearUnattempted, ref.Key)
+			}
+			continue
+		}
+		activeCandidates = append(activeCandidates, ref)
+	}
+	if len(clearUnattempted) > 0 {
+		if err := deleteUncertainRunEventContent(ctx, p.repo, corestore.Serving, p.org, clearUnattempted); err != nil && p.logger != nil {
+			p.logger.WarnContext(ctx, "delete unattempted run event content", "organization_id", p.org, "count", len(clearUnattempted), "error", err)
+		}
+	}
+	if len(activeCandidates) == 0 {
 		return
 	}
-	owned := make([]attachment.ArchiveReference, 0, len(candidates))
+	if p.deleter == nil {
+		p.releaseAllHeld(activeCandidates)
+		return
+	}
+	owned := make([]attachment.ArchiveReference, 0, len(activeCandidates))
 	var ambiguousOwned []attachment.ArchiveReference
 	var ambiguousShared []attachment.ArchiveReference
-	for _, ref := range candidates {
+	var missingDurableAmbiguous []attachment.ArchiveReference
+	hasDurableOwned := false
+	for _, ref := range activeCandidates {
 		delete(p.held, ref.Key)
 		if _, isAmbiguous := p.ambiguous[ref.Key]; isAmbiguous {
 			delete(p.ambiguous, ref.Key)
+			if _, isDurable := p.durable[ref.Key]; !isDurable {
+				missingDurableAmbiguous = append(missingDurableAmbiguous, ref)
+			}
 			if p.inFlight.beginDelete(p.org, ref.Key) {
 				ambiguousOwned = append(ambiguousOwned, ref)
 			} else {
@@ -2176,29 +2390,30 @@ func (p *runEventArchiveProtector) releaseUnreferenced(ctx context.Context, cand
 			}
 			continue
 		}
+		if _, isDurable := p.durable[ref.Key]; isDurable {
+			hasDurableOwned = true
+			delete(p.durable, ref.Key)
+		}
 		if p.inFlight.beginDelete(p.org, ref.Key) {
 			owned = append(owned, ref)
 		}
 	}
-	if len(ambiguousOwned) > 0 || len(ambiguousShared) > 0 {
-		allAmbiguous := make([]attachment.ArchiveReference, 0, len(ambiguousOwned)+len(ambiguousShared))
-		allAmbiguous = append(allAmbiguous, ambiguousOwned...)
-		allAmbiguous = append(allAmbiguous, ambiguousShared...)
-		if err := recordUncertainRunEventContent(ctx, p.repo, corestore.Serving, p.org, allAmbiguous, p.now().UTC()); err != nil && p.logger != nil {
-			p.logger.WarnContext(ctx, "record ambiguous run event content", "organization_id", p.org, "count", len(allAmbiguous), "error", err)
+	if len(missingDurableAmbiguous) > 0 {
+		if err := recordUncertainRunEventContent(ctx, p.repo, corestore.Serving, p.org, missingDurableAmbiguous, p.now().UTC()); err != nil && p.logger != nil {
+			p.logger.WarnContext(ctx, "record ambiguous run event content", "organization_id", p.org, "count", len(missingDurableAmbiguous), "error", err)
 		}
-		for _, ref := range ambiguousOwned {
-			refCopy := ref
-			p.inFlight.endDelete(p.org, ref.Key, &refCopy)
-		}
-		for _, ref := range ambiguousShared {
-			p.inFlight.recordUncertain(p.org, ref)
-		}
+	}
+	for _, ref := range ambiguousOwned {
+		refCopy := ref
+		p.inFlight.endDelete(p.org, ref.Key, &refCopy)
+	}
+	for _, ref := range ambiguousShared {
+		p.inFlight.recordUncertain(p.org, ref)
 	}
 	if len(owned) == 0 {
 		return
 	}
-	if err := reconcileOwnedRunEventContent(ctx, p.repo, corestore.Serving, p.deleter, p.inFlight, p.org, owned, p.now().UTC(), false); err != nil && p.logger != nil {
+	if err := reconcileOwnedRunEventContent(ctx, p.repo, corestore.Serving, p.deleter, p.inFlight, p.org, owned, p.now().UTC(), hasDurableOwned); err != nil && p.logger != nil {
 		p.logger.WarnContext(ctx, "reconcile rejected run event content", "organization_id", p.org, "count", len(owned), "error", err)
 	}
 }
@@ -2322,12 +2537,25 @@ func reconcileOwnedRunEventContent(ctx context.Context, repo tenantstore.Reposit
 				flight.endDelete(org, ref.Key, nil)
 				continue
 			}
-			err := deleter.DeleteContent(ctx, string(org), ref)
+			var resolved bool
+			var err error
+			if reclaimer, ok := deleter.(attachment.ArchiveContentReclaimer); ok {
+				resolved, err = reclaimer.DeleteContentIfPresent(ctx, string(org), ref)
+			} else {
+				err = deleter.DeleteContent(ctx, string(org), ref)
+				resolved = err == nil
+			}
 			if err != nil {
 				refCopy := ref
 				failedRefs = append(failedRefs, refCopy)
 				flight.endDelete(org, ref.Key, &refCopy)
 				reconcileErr = errors.Join(reconcileErr, fmt.Errorf("delete unreferenced run event content %s: %w", ref.Key, err))
+				continue
+			}
+			if !resolved {
+				refCopy := ref
+				failedRefs = append(failedRefs, refCopy)
+				flight.endDelete(org, ref.Key, &refCopy)
 				continue
 			}
 			resolvedKeys = append(resolvedKeys, ref.Key)

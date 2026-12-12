@@ -393,7 +393,11 @@ func TestClientDeleteContent(t *testing.T) {
 			if request.Delete {
 				gotReadID = request.ReadID
 				deleted = true
+				_, existed := objects[request.Reference.Key]
 				delete(objects, request.Reference.Key)
+				if request.DeleteIfPresent && existed {
+					return []byte{1}, nil
+				}
 				return nil, nil
 			}
 			if request.Write {
@@ -428,6 +432,16 @@ func TestClientDeleteContent(t *testing.T) {
 	mu.Unlock()
 	if !wasDeleted || readID != 0 || remaining != 0 {
 		t.Fatalf("delete state = (deleted=%t, readID=%d, remaining=%d); want (true, 0, 0)", wasDeleted, readID, remaining)
+	}
+	var _ attachment.ArchiveContentReclaimer = client
+	if resolved, err := client.DeleteContentIfPresent(t.Context(), binding.Organization, ref); err != nil || resolved {
+		t.Fatalf("DeleteContentIfPresent absent = (%t, %v); want (false, nil)", resolved, err)
+	}
+	if _, err := client.Content(t.Context(), ContentRequest{Organization: binding.Organization, Reference: ref, Data: compressed, Write: true}); err != nil {
+		t.Fatalf("re-write before DeleteContentIfPresent: %v", err)
+	}
+	if resolved, err := client.DeleteContentIfPresent(t.Context(), binding.Organization, ref); err != nil || !resolved {
+		t.Fatalf("DeleteContentIfPresent present = (%t, %v); want (true, nil)", resolved, err)
 	}
 	if _, err := client.Content(t.Context(), ContentRequest{Organization: binding.Organization, Reference: ref}); !errors.Is(err, artifact.ErrMissing) {
 		t.Fatalf("read after delete = %v; want ErrMissing", err)

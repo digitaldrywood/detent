@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/apikey"
+	"github.com/digitaldrywood/detent/internal/artifact"
 	"github.com/digitaldrywood/detent/internal/attachment"
 	"github.com/digitaldrywood/detent/internal/failureattribution"
 	"github.com/digitaldrywood/detent/internal/gate"
@@ -73,6 +74,13 @@ func (p *hostedRunEventDetailProxy) DeleteContent(ctx context.Context, organizat
 		return store.DeleteContent(ctx, organization, ref)
 	}
 	return attachment.ErrInvalid
+}
+
+func (p *hostedRunEventDetailProxy) DeleteContentIfPresent(ctx context.Context, organization string, ref attachment.ArchiveReference) (bool, error) {
+	if store := p.current(); store != nil {
+		return store.DeleteContentIfPresent(ctx, organization, ref)
+	}
+	return false, attachment.ErrInvalid
 }
 
 func (p *hostedRunEventDetailProxy) ReadDetail(ctx context.Context, organization string, ref attachment.ArchiveReference) ([]byte, error) {
@@ -699,15 +707,47 @@ func TestHostedDeleteContentPreservesWinnerCommittedBeforeDelete(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := owner.DeleteContent(t.Context(), tenant.ID, ref); err != nil {
-		t.Fatalf("DeleteContent after winner commit: %v", err)
+	resolved, err := owner.DeleteContentIfPresent(t.Context(), tenant.ID, ref)
+	if err != nil {
+		t.Fatalf("DeleteContentIfPresent after winner commit: %v", err)
+	}
+	if !resolved {
+		t.Fatal("expected DeleteContentIfPresent to report definite outcome for referenced winner")
 	}
 
 	got, err := owner.ReadDetail(t.Context(), tenant.ID, ref)
 	if err != nil {
-		t.Fatalf("ReadDetail after DeleteContent: %v", err)
+		t.Fatalf("ReadDetail after DeleteContentIfPresent: %v", err)
 	}
 	if !bytes.Equal(got, raw) {
 		t.Fatalf("winner payload mismatch: got %q want %q", got, raw)
+	}
+
+	// Verify NoSuchKey returns (false, nil) until the delayed PUT actually lands,
+	// then returns (true, nil) and reclaims the object once present.
+	delayedPayload := []byte(`{"delayed":"hosted-put"}`)
+	delayedRef, _, err := attachment.PrepareArchive(tenant.ID, 1, bytes.NewReader(delayedPayload))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolved, err = owner.DeleteContentIfPresent(t.Context(), tenant.ID, delayedRef)
+	if err != nil {
+		t.Fatalf("DeleteContentIfPresent before delayed PUT: %v", err)
+	}
+	if resolved {
+		t.Fatal("expected DeleteContentIfPresent on absent key to return resolved=false")
+	}
+	if _, err := owner.StoreDetail(t.Context(), tenant.ID, delayedPayload); err != nil {
+		t.Fatalf("StoreDetail delayed payload: %v", err)
+	}
+	resolved, err = owner.DeleteContentIfPresent(t.Context(), tenant.ID, delayedRef)
+	if err != nil {
+		t.Fatalf("DeleteContentIfPresent after delayed PUT: %v", err)
+	}
+	if !resolved {
+		t.Fatal("expected DeleteContentIfPresent on present unreferenced key to return resolved=true")
+	}
+	if _, err := owner.ReadDetail(t.Context(), tenant.ID, delayedRef); !errors.Is(err, artifact.ErrMissing) {
+		t.Fatalf("expected delayed payload to be deleted, got err=%v", err)
 	}
 }

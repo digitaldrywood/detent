@@ -712,7 +712,7 @@ func (s *Service) prepareOrTransitionNativeIssue(ctx context.Context, scope hubs
 				if err := answerComment.write(ctx, w); err != nil {
 					return err
 				}
-				if answerProtector != nil && len(answerProtector.staged) > 0 {
+				if answerProtector != nil {
 					if err := answerProtector.ReleaseCommitted(ctx, w); err != nil {
 						return err
 					}

@@ -272,16 +272,28 @@ func (d *DetailStore) PublishContentReference(ctx context.Context, organization 
 }
 
 func (d *DetailStore) DeleteContent(ctx context.Context, organization string, ref attachment.ArchiveReference) error {
+	_, err := d.DeleteContentIfPresent(ctx, organization, ref)
+	return err
+}
+
+func (d *DetailStore) DeleteContentIfPresent(ctx context.Context, organization string, ref attachment.ArchiveReference) (bool, error) {
 	if ref.Validate(organization) != nil {
-		return attachment.ErrInvalid
+		return false, attachment.ErrInvalid
 	}
 	if err := attachment.CheckDeleteGuard(ctx); err != nil {
-		return err
+		return false, err
 	}
-	return d.repository.leafTransaction(ctx, tracker.OrganizationID(organization), false, func(s *session) error {
-		_, err := s.db.Exec(ctx, `DELETE FROM hub_detail_objects WHERE organization_id=$1 AND object_key=$2 AND NOT EXISTS (SELECT 1 FROM (VALUES ($2::text)) AS c(key) WHERE `+attachmentReferenced+`)`, s.organization, ref.Key)
-		return mapError(ctx, err)
+	var resolved bool
+	err := d.repository.leafTransaction(ctx, tracker.OrganizationID(organization), false, func(s *session) error {
+		return mapError(ctx, s.db.QueryRow(ctx, `WITH deleted AS (
+ DELETE FROM hub_detail_objects
+ WHERE organization_id=$1 AND object_key=$2
+   AND NOT EXISTS (SELECT 1 FROM (VALUES ($2::text)) AS c(key) WHERE `+attachmentReferenced+`)
+ RETURNING 1
+)
+SELECT EXISTS(SELECT 1 FROM deleted) OR EXISTS(SELECT 1 FROM (VALUES ($2::text)) AS c(key) WHERE `+attachmentReferenced+`)`, s.organization, ref.Key).Scan(&resolved))
 	})
+	return resolved, err
 }
 
 func (d *DetailStore) ReadDetail(ctx context.Context, organization string, ref attachment.ArchiveReference) ([]byte, error) {

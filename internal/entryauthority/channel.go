@@ -329,13 +329,14 @@ func (c *Client) readContext(ctx context.Context) (context.Context, context.Canc
 
 type ContentRequest struct {
 	ReadControl
-	Organization string
-	Content      []byte
-	Data         []byte
-	Write        bool
-	Delete       bool
-	Reference    attachment.ArchiveReference
-	Deadline     time.Time
+	Organization    string
+	Content         []byte
+	Data            []byte
+	Write           bool
+	Delete          bool
+	DeleteIfPresent bool
+	Reference       attachment.ArchiveReference
+	Deadline        time.Time
 }
 
 func (r ContentRequest) readDeadline() time.Time { return r.Deadline }
@@ -400,6 +401,16 @@ func (c *Client) DeleteContent(ctx context.Context, organization string, ref att
 	_, err := c.Content(ctx, ContentRequest{Organization: organization, Reference: ref, Delete: true})
 	return err
 }
+func (c *Client) DeleteContentIfPresent(ctx context.Context, organization string, ref attachment.ArchiveReference) (bool, error) {
+	if err := attachment.CheckDeleteGuard(ctx); err != nil {
+		return false, err
+	}
+	result, err := c.Content(ctx, ContentRequest{Organization: organization, Reference: ref, Delete: true, DeleteIfPresent: true})
+	if err != nil {
+		return false, err
+	}
+	return len(result) > 0, nil
+}
 func (c *Client) ReadContent(ctx context.Context, organization string, ref attachment.ArchiveReference) ([]byte, error) {
 	ctx, cancel := c.readContext(ctx)
 	defer cancel()
@@ -415,7 +426,7 @@ func (s *authorityServer) Content(request ContentRequest, result *[]byte) error 
 	ctx, cancel := request.start()
 	defer cancel()
 	started := time.Now()
-	if s.content == nil || request.Organization != s.binding.Organization || request.Deadline.IsZero() || (request.Write && request.Delete) || len(request.Data) > attachment.MaxArchiveBytes || request.Reference.Validate(s.binding.Organization) != nil {
+	if s.content == nil || request.Organization != s.binding.Organization || request.Deadline.IsZero() || (request.Write && (request.Delete || request.DeleteIfPresent)) || (request.DeleteIfPresent && !request.Delete) || len(request.Data) > attachment.MaxArchiveBytes || request.Reference.Validate(s.binding.Organization) != nil {
 		return cloudassert.ErrInvalid
 	}
 	data, err := s.content(ctx, request)

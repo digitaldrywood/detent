@@ -926,6 +926,20 @@ func (s *flakyDeleteDetailStore) DeleteContent(ctx context.Context, organization
 	return s.deleter.DeleteContent(ctx, organization, ref)
 }
 
+func (s *flakyDeleteDetailStore) DeleteContentIfPresent(ctx context.Context, organization string, ref attachment.ArchiveReference) (bool, error) {
+	s.mu.Lock()
+	fail := s.failDelete
+	s.mu.Unlock()
+	if fail {
+		return false, errors.New("transient storage delete failure")
+	}
+	if reclaimer, ok := s.deleter.(attachment.ArchiveContentReclaimer); ok {
+		return reclaimer.DeleteContentIfPresent(ctx, organization, ref)
+	}
+	err := s.deleter.DeleteContent(ctx, organization, ref)
+	return err == nil, err
+}
+
 type delayedAmbiguousDetailStore struct {
 	attachment.DetailStore
 	publisher attachment.ArchiveContentReferencePublisher
@@ -955,6 +969,17 @@ func (s *delayedAmbiguousDetailStore) DeleteContent(ctx context.Context, organiz
 	s.deleted = append(s.deleted, ref.Key)
 	s.mu.Unlock()
 	return s.deleter.DeleteContent(ctx, organization, ref)
+}
+
+func (s *delayedAmbiguousDetailStore) DeleteContentIfPresent(ctx context.Context, organization string, ref attachment.ArchiveReference) (bool, error) {
+	s.mu.Lock()
+	s.deleted = append(s.deleted, ref.Key)
+	s.mu.Unlock()
+	if reclaimer, ok := s.deleter.(attachment.ArchiveContentReclaimer); ok {
+		return reclaimer.DeleteContentIfPresent(ctx, organization, ref)
+	}
+	err := s.deleter.DeleteContent(ctx, organization, ref)
+	return err == nil, err
 }
 
 func (s *delayedAmbiguousDetailStore) completeDelayed(ctx context.Context) error {
@@ -1112,15 +1137,8 @@ func TestNativeRetentionReconcilesUncertainRunEventContentAtFixedClock(t *testin
 			t.Fatalf("expected ambiguous upload not to be deleted-and-forgotten during Release, got %d deletes", deletedDuringRelease)
 		}
 
-		// Now the delayed PUT completes in storage after cleanup returned.
-		if err := delayed.completeDelayed(t.Context()); err != nil {
-			t.Fatalf("completeDelayed: %v", err)
-		}
-		if got, err := objects.ReadDetail(t.Context(), string(org), ambiguousRef); err != nil || !bytes.Equal(got, payload) {
-			t.Fatalf("expected delayed PUT to land in storage, got err=%v", err)
-		}
-
-		// A fresh Service reconciles at the same fixed clock and reclaims the delayed-PUT blob.
+		// Retention runs before the delayed PUT completes; NoSuchKey must preserve
+		// durable ownership instead of clearing the key before the PUT lands.
 		restarted := &Service{
 			config: Config{
 				TenantRepository: service.config.TenantRepository,
@@ -1130,7 +1148,32 @@ func TestNativeRetentionReconcilesUncertainRunEventContentAtFixedClock(t *testin
 			localOrganization: string(org),
 		}
 		if err := restarted.expireNativeRecords(t.Context(), fixedNow); err != nil {
-			t.Fatalf("expireNativeRecords after restart: %v", err)
+			t.Fatalf("expireNativeRecords before delayed PUT: %v", err)
+		}
+		var durableBeforePut []attachment.ArchiveReference
+		if err := service.config.TenantRepository.ReadTenant(t.Context(), org, corestore.Background, func(r tenantstore.Reader) error {
+			var err error
+			durableBeforePut, err = r.(uncertainContentReader).ListUncertainContentObjects(t.Context(), attachment.ReferenceBatchSize)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if len(durableBeforePut) != 1 || durableBeforePut[0].Key != ambiguousRef.Key {
+			t.Fatalf("expected durable uncertain key %q to survive pre-PUT retention, got %v", ambiguousRef.Key, durableBeforePut)
+		}
+
+		// Now the delayed PUT completes in storage after retention ran once.
+		if err := delayed.completeDelayed(t.Context()); err != nil {
+			t.Fatalf("completeDelayed: %v", err)
+		}
+		if got, err := objects.ReadDetail(t.Context(), string(org), ambiguousRef); err != nil || !bytes.Equal(got, payload) {
+			t.Fatalf("expected delayed PUT to land in storage, got err=%v", err)
+		}
+
+		// Running retention again at the same fixed clock reclaims the delayed-PUT blob
+		// and clears durable ownership once deletion is definite.
+		if err := restarted.expireNativeRecords(t.Context(), fixedNow); err != nil {
+			t.Fatalf("expireNativeRecords after delayed PUT: %v", err)
 		}
 		if _, err := objects.ReadDetail(t.Context(), string(org), ambiguousRef); !errors.Is(err, artifact.ErrMissing) {
 			t.Fatalf("expected delayed-PUT blob to be reclaimed at fixed clock, got err=%v", err)
@@ -1145,6 +1188,73 @@ func TestNativeRetentionReconcilesUncertainRunEventContentAtFixedClock(t *testin
 		}
 		if len(durableRemaining) != 0 {
 			t.Fatalf("expected zero remaining durable uncertain keys after delayed-PUT reclamation, got %v", durableRemaining)
+		}
+	})
+
+	t.Run("restart_after_put_before_commit_or_cleanup", func(t *testing.T) {
+		t.Parallel()
+		fixedNow := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+		service := newClockedPostgresNativeService(t, Config{Clock: func() time.Time { return fixedNow }})
+		f := newChangeFixture(t, service)
+		org := f.project.OrganizationID
+		objects := service.config.TenantRepository.(*postgres.Repository).DetailStore(func() time.Time { return fixedNow })
+		external := &flakyDeleteDetailStore{DetailStore: objects, deleter: objects}
+		service.config.RunDetails = external
+
+		payload := []byte(`{"example":"restart-after-put"}`)
+		protector := newRunEventArchiveProtector(external, external, service.config.TenantRepository, org, func() time.Time { return fixedNow }, nil)
+		protector.inFlight = &service.runEventInFlight
+		protector.stageExternal = true
+
+		ref, err := protector.StoreDetail(t.Context(), string(org), payload)
+		if err != nil {
+			t.Fatalf("StoreDetail: %v", err)
+		}
+		if err := protector.FlushExternalUploads(t.Context()); err != nil {
+			t.Fatalf("FlushExternalUploads: %v", err)
+		}
+
+		// Simulate an abrupt process stop right after storage accepted the PUT:
+		// neither event commit nor deferred Release runs.
+		if got, err := objects.ReadDetail(t.Context(), string(org), ref); err != nil || !bytes.Equal(got, payload) {
+			t.Fatalf("expected uploaded blob in storage before restart, got err=%v", err)
+		}
+		var durableBeforeRestart []attachment.ArchiveReference
+		if err := service.config.TenantRepository.ReadTenant(t.Context(), org, corestore.Background, func(r tenantstore.Reader) error {
+			var err error
+			durableBeforeRestart, err = r.(uncertainContentReader).ListUncertainContentObjects(t.Context(), attachment.ReferenceBatchSize)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if len(durableBeforeRestart) != 1 || durableBeforeRestart[0].Key != ref.Key {
+			t.Fatalf("expected durable ownership row %q before restart, got %v", ref.Key, durableBeforeRestart)
+		}
+
+		restarted := &Service{
+			config: Config{
+				TenantRepository: service.config.TenantRepository,
+				RunDetails:       external,
+				Clock:            func() time.Time { return fixedNow },
+			},
+			localOrganization: string(org),
+		}
+		if err := restarted.expireNativeRecords(t.Context(), fixedNow); err != nil {
+			t.Fatalf("expireNativeRecords after restart: %v", err)
+		}
+		if _, err := objects.ReadDetail(t.Context(), string(org), ref); !errors.Is(err, artifact.ErrMissing) {
+			t.Fatalf("expected orphaned blob after restart to be reclaimed at fixed clock, got err=%v", err)
+		}
+		var durableRemaining []attachment.ArchiveReference
+		if err := service.config.TenantRepository.ReadTenant(t.Context(), org, corestore.Background, func(r tenantstore.Reader) error {
+			var err error
+			durableRemaining, err = r.(uncertainContentReader).ListUncertainContentObjects(t.Context(), attachment.ReferenceBatchSize)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if len(durableRemaining) != 0 {
+			t.Fatalf("expected zero remaining durable uncertain keys after restart reclamation, got %v", durableRemaining)
 		}
 	})
 }
