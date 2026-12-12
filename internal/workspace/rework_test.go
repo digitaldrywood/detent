@@ -964,6 +964,17 @@ func TestPrepareReworkRequireCurrentBase(t *testing.T) {
 			wantStatus:                  MergePrepareStatusConflict,
 		},
 		{
+			name:                        "interrupted after rebase with untracked nested file under target outer symlink preserves local bytes and symlink destination",
+			requireCurrentBase:          true,
+			advanceBase:                 true,
+			itemCommit:                  true,
+			untrackedTargetCollision:    true,
+			untrackedNestedOuterSymlink: true,
+			interruptAfterRebase:        true,
+			conflict:                    true,
+			wantStatus:                  MergePrepareStatusConflict,
+		},
+		{
 			name:                   "stale base with dirty symlink edit on conflicted file preserves symlink target through conflict handoff",
 			requireCurrentBase:     true,
 			advanceBase:            true,
@@ -1178,6 +1189,7 @@ func TestPrepareReworkRequireCurrentBase(t *testing.T) {
 			}
 
 			currentBase := oldBase
+			var externalSymlinkDest string
 			if tc.advanceBase {
 				if tc.dirtyConflict {
 					writeCheckpointFile(t, f.source, "README.md", "upstream conflicting readme\n")
@@ -1192,15 +1204,28 @@ func TestPrepareReworkRequireCurrentBase(t *testing.T) {
 					targetBinaryOID = strings.TrimSpace(runGit(t, f.source, "rev-parse", "HEAD:asset.bin"))
 				} else if tc.untrackedTargetCollision {
 					if tc.untrackedNestedOuterSymlink {
-						if err := os.MkdirAll(filepath.Join(f.source, "dest"), 0o700); err != nil {
-							t.Fatal(err)
+						if tc.interruptAfterRebase {
+							externalSymlinkDest = t.TempDir()
+							if err := os.MkdirAll(filepath.Join(externalSymlinkDest, "inner"), 0o700); err != nil {
+								t.Fatal(err)
+							}
+							writeCheckpointFile(t, externalSymlinkDest, filepath.Join("inner", "local.txt"), "external symlink destination file original\n")
+							if err := os.Symlink(externalSymlinkDest, filepath.Join(f.source, "outer")); err != nil {
+								t.Fatal(err)
+							}
+							runGit(t, f.source, "add", "outer")
+							runGit(t, f.source, "commit", "-m", "upstream replaces outer directory with external symlink")
+						} else {
+							if err := os.MkdirAll(filepath.Join(f.source, "dest"), 0o700); err != nil {
+								t.Fatal(err)
+							}
+							writeCheckpointFile(t, f.source, filepath.Join("dest", "inner"), "symlink destination file original\n")
+							if err := os.Symlink("dest", filepath.Join(f.source, "outer")); err != nil {
+								t.Fatal(err)
+							}
+							runGit(t, f.source, "add", filepath.Join("dest", "inner"), "outer")
+							runGit(t, f.source, "commit", "-m", "upstream replaces outer directory with symlink")
 						}
-						writeCheckpointFile(t, f.source, filepath.Join("dest", "inner"), "symlink destination file original\n")
-						if err := os.Symlink("dest", filepath.Join(f.source, "outer")); err != nil {
-							t.Fatal(err)
-						}
-						runGit(t, f.source, "add", filepath.Join("dest", "inner"), "outer")
-						runGit(t, f.source, "commit", "-m", "upstream replaces outer directory with symlink")
 					} else if tc.untrackedTargetSymlink {
 						writeCheckpointFile(t, f.source, "symlink-dest.txt", "symlink target original\n")
 						if err := os.Symlink("symlink-dest.txt", filepath.Join(f.source, "target-tracked.txt")); err != nil {
@@ -1580,13 +1605,21 @@ func TestPrepareReworkRequireCurrentBase(t *testing.T) {
 				}
 				if tc.untrackedTargetCollision {
 					if tc.untrackedNestedOuterSymlink {
-						if got := runGit(t, f.info.Path, "show", "HEAD:outer"); got != "dest" {
-							t.Fatalf("nested outer symlink collision HEAD:outer = %q, want dest", got)
+						wantOuterTarget := "dest"
+						if tc.interruptAfterRebase {
+							wantOuterTarget = externalSymlinkDest
+						}
+						if got := runGit(t, f.info.Path, "show", "HEAD:outer"); got != wantOuterTarget {
+							t.Fatalf("nested outer symlink collision HEAD:outer = %q, want %q", got, wantOuterTarget)
 						}
 						if got := readFile(t, filepath.Join(f.info.Path, "outer", "inner", "local.txt")); got != "local nested untracked bytes\n" {
 							t.Fatalf("nested outer symlink collision lost local bytes: %q", got)
 						}
-						if got := readFile(t, filepath.Join(f.info.Path, "dest", "inner")); got != "symlink destination file original\n" {
+						if tc.interruptAfterRebase {
+							if got := readFile(t, filepath.Join(externalSymlinkDest, "inner", "local.txt")); got != "external symlink destination file original\n" {
+								t.Fatalf("nested outer symlink collision damaged external symlink destination file: %q", got)
+							}
+						} else if got := readFile(t, filepath.Join(f.info.Path, "dest", "inner")); got != "symlink destination file original\n" {
 							t.Fatalf("nested outer symlink collision damaged symlink destination file: %q", got)
 						}
 					} else if tc.untrackedTargetSymlink {

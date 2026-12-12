@@ -750,21 +750,66 @@ func safeWorktreePath(root, rel string) (string, error) {
 	return filepath.Join(root, cleaned), nil
 }
 
+func hasRealDirAncestors(root, rel string) (bool, error) {
+	cleaned := filepath.ToSlash(filepath.Clean(filepath.FromSlash(rel)))
+	for idx := strings.IndexByte(cleaned, '/'); idx > 0; {
+		dir := cleaned[:idx]
+		ancPath, err := safeWorktreePath(root, dir)
+		if err != nil {
+			return false, err
+		}
+		info, statErr := os.Lstat(ancPath)
+		if errors.Is(statErr, os.ErrNotExist) {
+			return false, nil
+		}
+		if statErr != nil {
+			return false, statErr
+		}
+		if !info.IsDir() {
+			return false, nil
+		}
+		next := strings.IndexByte(cleaned[idx+1:], '/')
+		if next < 0 {
+			break
+		}
+		idx += 1 + next
+	}
+	return true, nil
+}
+
 func RemoveUntracked(ctx context.Context, path string, snap Snapshot, extraPaths []string) error {
+	cleanRoot := filepath.Clean(path)
 	if snap.untrackedTree != "" {
 		entries, err := listTreeEntries(ctx, path, snap.untrackedTree)
 		if err != nil {
 			return err
 		}
 		for _, entry := range entries {
-			fullPath, err := safeWorktreePath(path, entry.path)
+			fullPath, err := safeWorktreePath(cleanRoot, entry.path)
 			if err != nil {
 				return err
+			}
+			ok, err := hasRealDirAncestors(cleanRoot, entry.path)
+			if err != nil {
+				return err
+			}
+			if !ok {
+				continue
+			}
+			info, statErr := os.Lstat(fullPath)
+			if errors.Is(statErr, os.ErrNotExist) {
+				continue
+			}
+			if statErr != nil {
+				return statErr
+			}
+			if info.IsDir() {
+				continue
 			}
 			if err := os.Remove(fullPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 				return err
 			}
-			for dir := filepath.Dir(fullPath); dir != path && strings.HasPrefix(dir, path+string(filepath.Separator)); dir = filepath.Dir(dir) {
+			for dir := filepath.Dir(fullPath); dir != cleanRoot && strings.HasPrefix(dir, cleanRoot+string(filepath.Separator)); dir = filepath.Dir(dir) {
 				if err := os.Remove(dir); err != nil {
 					break
 				}
@@ -775,9 +820,16 @@ func RemoveUntracked(ctx context.Context, path string, snap Snapshot, extraPaths
 		if rel == "" {
 			continue
 		}
-		fullPath, err := safeWorktreePath(path, rel)
+		fullPath, err := safeWorktreePath(cleanRoot, rel)
 		if err != nil {
 			return err
+		}
+		ok, err := hasRealDirAncestors(cleanRoot, rel)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			continue
 		}
 		if err := os.RemoveAll(fullPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
