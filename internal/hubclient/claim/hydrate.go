@@ -147,7 +147,7 @@ func hasStorageUnreachableError(err error) bool {
 }
 
 func SchedulingError(err error) error {
-	if err == nil || !errors.Is(err, api.ErrUnavailable) && !Deferred(err) && !StorageUnreachable(context.Background(), err) {
+	if err == nil || !errors.Is(err, api.ErrUnavailable) && !Deferred(err) && (errors.Is(err, errHydrateReleaseFailed) || !hasStorageUnreachableError(err)) {
 		return err
 	}
 	return errors.Join(orchestrator.ErrSchedulingUnavailable, err)
