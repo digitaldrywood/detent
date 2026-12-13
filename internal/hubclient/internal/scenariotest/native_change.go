@@ -1523,8 +1523,8 @@ func Run(t *testing.T, scenarios []Scenario, factories Constructors, checks Chec
 					if err := h.Scheduler.ReleaseClaim(t.Context(), issue.ID, "cancelled"); err != nil {
 						t.Fatal(err)
 					}
-				} else if len(candidates) != 0 || h.State(t, issue.ID) != "Blocked" {
-					t.Fatal("dependency-blocked item was offered before its prerequisite cleared")
+				} else if len(candidates) != 0 || h.State(t, issue.ID) != "Rework" {
+					t.Fatalf("dependency-blocked item state=%q candidates=%+v, want Rework with no candidates", h.State(t, issue.ID), candidates)
 				}
 				return
 			}

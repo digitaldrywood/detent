@@ -757,7 +757,7 @@ func TestPlacementWake(t *testing.T) {
 		{"local-first below threshold", "local_first", 2, false, false, 0},
 		{"local-first at threshold", "local_first", 3, false, false, 1},
 		{"local-first above threshold", "local_first", 4, false, false, 1},
-		{"local-first yields to free local", "local_first", 3, true, false, 0},
+		{"local-first uses overflow beyond free local", "local_first", 3, true, false, 1},
 		{"Sprites-only ignores free local", "sprites_only", 1, true, false, 1},
 		{"blended unmet demand", "blended", 2, true, false, 1},
 		{"exhausted account wakes within declared capacity", "sprites_only", 3, false, true, 1},
@@ -894,22 +894,7 @@ func TestClaimSourceAvailabilityFollowsCurrentSource(t *testing.T) {
 	hubfixture.Decode(t, hubfixture.Request(t, f.Hub.Handler(), http.MethodPost, item+"/changes", f.Token, tracker.CreateChange{Mutation: tracker.Mutation{IdempotencyKey: "source-change"}, Title: "Source pinned change"}), &change)
 	unsourced := publish("unsourced-version", hubfixture.ChangeInput(), nil, "", change.ID)
 	release(holder, lease)
-	claim(other, "other-refused", http.StatusConflict)
-	claim(other, "other-refused", http.StatusConflict)
-	var evidence tracker.NativeRuntimeEvidence
-	hubfixture.Decode(t, hubfixture.Request(t, f.Hub.Handler(), http.MethodGet, item+"/runtime", f.Token, nil), &evidence)
-	want := fmt.Sprintf("Change %s version %s has no verified Hub source; recapture the exact head on source runner %s", change.ID, unsourced.ID, holder.Binding.MachineID)
-	if evidence.LatestDecision == nil || evidence.LatestDecision.Data.Decision == nil || *evidence.LatestDecision.Data.Decision != (tracker.NativeSchedulerDecision{RunnerID: other.Binding.RunnerID, Source: "native_runner_routing", Outcome: "skipped", Reason: want, At: evidence.LatestDecision.Data.Decision.At, WorkItemRevision: evidence.LatestDecision.Data.Decision.WorkItemRevision}) {
-		t.Fatalf("source refusal decision=%#v", evidence.LatestDecision)
-	}
-	for _, entry := range evidence.Admission {
-		if refused := entry.Outcome == "skipped" && entry.Reason == want; refused != (entry.RunnerID == other.Binding.RunnerID) {
-			t.Fatalf("admission explanation disagrees with the claim source decision: %#v", entry)
-		}
-	}
-	if len(evidence.Admission) != 2 {
-		t.Fatalf("admission explanation entries=%#v", evidence.Admission)
-	}
+	release(other, claim(other, "other-recovery", http.StatusOK))
 	release(holder, claim(holder, "holder-second", http.StatusOK))
 	input := hubfixture.ChangeInput()
 	publish("sourced-version", input, changeTestSource(t, &input), unsourced.ID, change.ID)

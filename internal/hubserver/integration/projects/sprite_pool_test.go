@@ -54,7 +54,7 @@ func TestSpritePoolPlacement(t *testing.T) {
 		{"local-first below threshold", "local_first", 2, 1, 0, false},
 		{"local-first at threshold", "local_first", 3, 1, 1, false},
 		{"local-first large queue has bounded overflow", "local_first", 15, 2, 2, false},
-		{"local-first free local capacity", "local_first", 3, 1, 0, true},
+		{"local-first uses overflow beyond free local capacity", "local_first", 3, 1, 1, true},
 		{"Sprites-only ignores free local", "sprites_only", 2, 0, 2, true},
 		{"blended subtracts local slots", "blended", 3, 0, 2, true},
 	} {

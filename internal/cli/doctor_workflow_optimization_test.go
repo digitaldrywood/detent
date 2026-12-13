@@ -150,7 +150,7 @@ gate:
 ---
 Prompt
 
-Never move the issue to Human Review.
+Move the issue to Human Review.
 `), 0o600); err != nil {
 		t.Fatalf("WriteFile(WORKFLOW.md) error = %v", err)
 	}

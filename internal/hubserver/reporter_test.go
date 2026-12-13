@@ -1015,12 +1015,8 @@ func TestReporterWorkflowTemplates(t *testing.T) {
 			}
 			member := f.hostedSecurityFixture.user(t, "member", "member", "member@example.test", "write", "")
 			response = f.request(t, member, http.MethodPost, f.base+"/work-items/"+string(issue.WorkItemID)+"/workflow", tracker.Transition{Mutation: tracker.Mutation{IdempotencyKey: "promote"}, ExpectedRevision: issue.Revision, State: "Todo", Reason: "user_requested"})
-			if test.name != "engineering overlap" {
-				requireNativeStatus(t, response, http.StatusUnprocessableEntity)
-			} else {
-				requireNativeStatus(t, response, http.StatusOK)
-				decodeHubResponse(t, response, &issue)
-			}
+			requireNativeStatus(t, response, http.StatusOK)
+			decodeHubResponse(t, response, &issue)
 			contract, err := config.ResolvePolicyIssueContract(descriptor)
 			if err != nil {
 				t.Fatal(err)

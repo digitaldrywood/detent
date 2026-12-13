@@ -125,6 +125,7 @@ func pilotReviewVersions(t *testing.T, f *browserHostedFixture) []pilotReviewVer
 		finish := start
 		finish.Type, finish.IdempotencyKey, finish.Data.Sequence, finish.Data.Outcome = "run.finished", "finish", 2, "succeeded"
 		if human {
+			finish.Data.CompletionBody = "Waiting for human review.\n\n```detent-status\nschema: 1\nstatus: blocked\nblockers: []\nhuman_action: Review the change\n```"
 			finish.Data.Disposition = &tracker.NativeDisposition{Status: "blocked", HumanAction: true}
 		}
 		item := base + "/work-items/" + string(issue.WorkItemID)

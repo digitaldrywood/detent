@@ -174,7 +174,7 @@ func TestPostgresAuditDispositionIdentityAndReplay(t *testing.T) {
 				host := &auditDispositionVersionAuthority{}
 				change := &runner.NativeChange{ChangeID: changeID, VersionID: versionID}
 				prepared, err := validation.PrepareVersion(ctx, native, host, validation.VersionState{Change: change, Diff: &tracker.AttemptDiffRequest{BaseSHA: version.BaseSHA, HeadSHA: version.HeadSHA}, Lease: lease}, "security_audit")
-				if err != nil || prepared.Version != nil || change.Reviewed || (change.SecurityAudit == nil) != want || host.humanAction == want {
+				if err != nil || prepared.Version != nil || change.Reviewed || (change.SecurityAudit == nil) != want || host.humanAction {
 					t.Fatalf("audit consumer: prepared=%+v change=%+v human action=%t cleared=%t error=%v", prepared, change, host.humanAction, want, err)
 				}
 			}

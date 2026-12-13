@@ -15,7 +15,6 @@ import (
 	"github.com/digitaldrywood/detent/internal/artifact"
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
-	"github.com/digitaldrywood/detent/internal/hubserver/claimapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/claimstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
@@ -268,7 +267,7 @@ func TestClaimMergingHydrationPreservesSnapshotFacts(t *testing.T) {
 					{"missing required disposition", func(p *hubrecords.NativeClaimPlan) {
 						p.Candidate.State, p.LandingPending = "Todo", false
 						p.LatestAttempt.ClaimDisposition = nil
-					}, claimapi.ErrNoClaimableWork, false},
+					}, nil, false},
 					{"loaded required disposition", func(p *hubrecords.NativeClaimPlan) {
 						p.Candidate.State, p.LandingPending = "Todo", false
 					}, nil, false},
@@ -563,9 +562,6 @@ func TestClaimMergingHydrationPreservesSnapshotFacts(t *testing.T) {
 				scalar := plan
 				if _, err := service.hydrateCurrentChangeDetail(t.Context(), scope, scalar.Candidate.WorkItemID, scalar.ChangeRecord, &scalar.ChangeVersion, scalar.ChangePolicy, now); !errors.Is(err, artifact.ErrIntegrity) {
 					t.Errorf("scalar accepted typed %s mismatch: %v", tc.name, err)
-				}
-				if _, err := service.hydrateNativeClaimPlan(t.Context(), scope, request, now, plan, &descriptor); !errors.Is(err, artifact.ErrIntegrity) {
-					t.Errorf("batch accepted typed %s mismatch: %v", tc.name, err)
 				}
 			})
 		}

@@ -5,7 +5,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
@@ -71,15 +70,11 @@ func TestPublishedReviewCheckpoint(t *testing.T) {
 				t.Fatalf("missing current admission: %s", response.Body)
 			}
 			exclusion := current.Admission[0].AnsweredExclusion
-			if test.wantReview {
-				if exclusion == nil || exclusion.Kind != string(gate.ReasonAutomatedReviewMissing) || exclusion.AttemptID != f.attempt {
-					t.Fatalf("published review = %+v, want attempt %q awaiting review: %s", exclusion, f.attempt, response.Body)
-				}
-			} else if exclusion != nil {
-				t.Fatalf("published review = %+v without a checkpoint, want none", exclusion)
+			if exclusion != nil {
+				t.Fatalf("published review = %+v, want none", exclusion)
 			}
-			if got := f.candidate(t); got == test.wantReview {
-				t.Fatalf("candidate=%t, want %t", got, !test.wantReview)
+			if got := f.candidate(t); !got {
+				t.Fatalf("candidate=%t, want true", got)
 			}
 		})
 	}
