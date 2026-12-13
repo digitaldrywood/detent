@@ -1084,7 +1084,84 @@ func TestRunnerCheckoutRetentionPreservationGuards(t *testing.T) {
 			},
 		},
 		{
+			name: "edited .git/info/exclude rules",
+			setup: func(t *testing.T, _, _, _, clonePath string) (map[string]struct{}, workspace.ProcessSource, func()) {
+				excludePath := filepath.Join(clonePath, ".git", "info", "exclude")
+				if err := os.MkdirAll(filepath.Dir(excludePath), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(excludePath, []byte("# operator local ignore rules\n*.operator-only\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if status := strings.TrimSpace(runDoctorWorkflowSourceGit(t, clonePath, "status", "--porcelain", "--untracked-files=all", "--ignored")); status != "" {
+					t.Fatalf("expected clean status with edited .git/info/exclude, got %q", status)
+				}
+				return nil, nil, nil
+			},
+			verifySurvived: func(t *testing.T, _, clonePath string) {
+				raw, err := os.ReadFile(filepath.Join(clonePath, ".git", "info", "exclude"))
+				if err != nil || string(raw) != "# operator local ignore rules\n*.operator-only\n" {
+					t.Fatalf("edited .git/info/exclude did not survive: %q, %v", raw, err)
+				}
+			},
+		},
+		{
+			name: "interrupted staging with edited .git/info/exclude rules",
+			setup: func(t *testing.T, _, origin, workspaceRoot, clonePath string) (map[string]struct{}, workspace.ProcessSource, func()) {
+				staging := createInterruptedStagingWithIdentityFixture(t, workspaceRoot, "edited-info-exclude", clonePath, "prj_target", repo, origin, cloneURL)
+				excludePath := filepath.Join(staging, "checkout", ".git", "info", "exclude")
+				if err := os.MkdirAll(filepath.Dir(excludePath), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(excludePath, []byte("# operator staging ignore rules\n*.staging-only\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				return map[string]struct{}{"prj_target": {}}, nil, nil
+			},
+			verifySurvived: func(t *testing.T, base, _ string) {
+				excludePath := filepath.Join(base, "workspaces", workspace.CheckoutStagingPrefix+"edited-info-exclude", "checkout", ".git", "info", "exclude")
+				raw, err := os.ReadFile(excludePath)
+				if err != nil || string(raw) != "# operator staging ignore rules\n*.staging-only\n" {
+					t.Fatalf("interrupted staging .git/info/exclude did not survive: %q, %v", raw, err)
+				}
+			},
+		},
+		{
 			name:        "clean detached runner clone retires",
+			wantRetired: true,
+		},
+		{
+			name: "clean detached runner clone with initialized submodule and stock hooks retires",
+			setup: func(t *testing.T, base, origin, _, clonePath string) (map[string]struct{}, workspace.ProcessSource, func()) {
+				subOrigin := initRetentionOriginRepo(t, filepath.Join(base, "sub-origin"))
+				runDoctorWorkflowSourceGit(t, origin, "-c", "protocol.file.allow=always", "submodule", "add", subOrigin, "deps/sub")
+				runDoctorWorkflowSourceGit(t, origin, "-c", "user.name=Detent Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", "commit", "-m", "add submodule")
+
+				runDoctorWorkflowSourceGit(t, clonePath, "remote", "set-url", "origin", origin)
+				runDoctorWorkflowSourceGit(t, clonePath, "pull", "--ff-only", "origin")
+				runDoctorWorkflowSourceGit(t, clonePath, "-c", "protocol.file.allow=always", "submodule", "update", "--init", "--recursive")
+				runDoctorWorkflowSourceGit(t, clonePath, "remote", "set-url", "origin", cloneURL)
+
+				subHooksDir := filepath.Join(clonePath, ".git", "modules", "deps", "sub", "hooks")
+				entries, err := os.ReadDir(subHooksDir)
+				if err != nil {
+					t.Fatalf("read submodule hooks dir: %v", err)
+				}
+				hasSampleHook := false
+				for _, entry := range entries {
+					if strings.HasSuffix(entry.Name(), ".sample") {
+						hasSampleHook = true
+						break
+					}
+				}
+				if !hasSampleHook {
+					t.Fatalf("expected initialized submodule to contain stock .sample hooks in %s", subHooksDir)
+				}
+				if status := strings.TrimSpace(runDoctorWorkflowSourceGit(t, clonePath, "status", "--porcelain", "--untracked-files=all", "--ignored")); status != "" {
+					t.Fatalf("expected clean parent status with initialized submodule, got %q", status)
+				}
+				return nil, nil, nil
+			},
 			wantRetired: true,
 		},
 		{
