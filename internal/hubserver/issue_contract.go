@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/digitaldrywood/detent/internal/config"
+	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
@@ -41,7 +42,7 @@ func (s *Service) ValidateWorkItemRecordFilingTenant(ctx context.Context, scope 
 	}
 	found := err == nil
 	_, machine := issueorigin.Parse(plan.Issue.Body)
-	exempt := !reporterCreate && (machine || plan.Issue.LinkedSource != nil && plan.Issue.LinkedSource.Status != "complete" || strings.EqualFold(plan.Issue.State, "Triage") || plan.Issue.IssueContract != nil && plan.Issue.IssueContract.Exempt || strings.Contains(strings.ToLower(plan.Issue.Body), "detent:no-dispatch"))
+	exempt := !reporterCreate && (machine || plan.Issue.LinkedSource != nil && plan.Issue.LinkedSource.Status != "complete" || strings.EqualFold(plan.Issue.State, "Triage") || plan.Issue.IssueContract != nil && plan.Issue.IssueContract.Exempt || connector.DispatchOptOut(plan.Issue.Body))
 	if exempt && (!plan.Create || plan.Project.Core.WorkflowSource == "") {
 		return revision, found, nil
 	}
@@ -110,7 +111,7 @@ func validateConfiguredWorkflowPolicy(project projectstore.Record, descriptor po
 }
 
 func hasNoDispatchHold(body string) bool {
-	return strings.Contains(strings.ToLower(body), "detent:no-dispatch")
+	return connector.DispatchOptOut(body)
 }
 
 func hasLabelFold(labels []string, target string) bool {
@@ -176,7 +177,7 @@ func (s *Service) observeImportedScheduledRepair(ctx context.Context, scope hubs
 		LabelUpdate:      labelUpdate,
 		ImportReason:     "Scheduled CI import requires an approved repair delegation and verified GitHub Actions provenance",
 	}
-	if snapshot.Provenance.Provider != "github" || strings.Contains(strings.ToLower(snapshot.Body), "detent:no-dispatch") || hasLabelFold(snapshot.Labels, "requires-human-review") {
+	if snapshot.Provenance.Provider != "github" || hasNoDispatchHold(snapshot.Body) || hasLabelFold(snapshot.Labels, "requires-human-review") {
 		return result
 	}
 	approval, err := s.ReadTenantProjectPolicy(ctx, scope.Organization, scope.Project)

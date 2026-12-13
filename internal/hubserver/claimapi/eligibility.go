@@ -1,7 +1,6 @@
 package claimapi
 
 import (
-	"github.com/digitaldrywood/detent/internal/hubserver/claimsource"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubrecords"
 	"github.com/digitaldrywood/detent/internal/policy"
@@ -15,8 +14,6 @@ type CandidateEligibilityInput struct {
 	RunnerID                 string
 	MachineID                string
 	RunnerTags               []string
-	Source                   hubrecords.ClaimSourceFacts
-	CheckSource              bool
 	LandingRequired          bool
 	LandingReadyKnown        bool
 	LandingReady             bool
@@ -41,9 +38,6 @@ func EvaluateCandidateEligibility(input CandidateEligibilityInput) CandidateElig
 		}
 	}
 	if !input.SkipDispositionCheck && input.Plan.Replay == nil {
-		if NativeClaimAnswerRequired(input.Plan) && input.Plan.LatestAttempt.ClaimDisposition == nil {
-			return CandidateEligibilityDecision{ReasonCode: "missing_claim_disposition", Reason: "Latest attempt is missing required claim disposition"}
-		}
 		if NativeClaimDispatchSatisfied(input.Plan) {
 			return CandidateEligibilityDecision{ReasonCode: "no_claimable_work", Reason: "Current dispatch is already satisfied"}
 		}
@@ -73,11 +67,6 @@ func EvaluateCandidateEligibility(input CandidateEligibilityInput) CandidateElig
 			return CandidateEligibilityDecision{ReasonCode: "landing_capacity_unknown", Reason: "Project landing capacity cannot be determined without the incoming ceiling"}
 		}
 		return CandidateEligibilityDecision{ReasonCode: "landing_capacity", Reason: "Project landing capacity is full"}
-	}
-	if input.CheckSource && input.Source.Loaded {
-		if allowed, reason := claimsource.Allowed(input.Source, input.MachineID, input.RunnerID); !allowed {
-			return CandidateEligibilityDecision{ReasonCode: "source_unavailable", Reason: reason}
-		}
 	}
 	return CandidateEligibilityDecision{Eligible: true}
 }

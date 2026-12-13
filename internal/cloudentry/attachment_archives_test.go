@@ -1070,7 +1070,7 @@ func TestTenantContentReadsReleaseAttachmentLock(t *testing.T) {
 
 			locks := &f.service.attachmentLocks
 			locks.mu.Lock()
-			entry := locks.entries[organization.ID]
+			entry := locks.entries[attachmentLockKey(organization.ID, attachmentNamespaceBlobs)]
 			locks.mu.Unlock()
 			switch {
 			case entry == nil:

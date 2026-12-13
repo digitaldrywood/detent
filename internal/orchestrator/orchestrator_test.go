@@ -21,6 +21,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/orchestrator"
+	"github.com/digitaldrywood/detent/internal/provenance"
 	"github.com/digitaldrywood/detent/internal/scheduler"
 	"github.com/digitaldrywood/detent/internal/store"
 	"github.com/digitaldrywood/detent/internal/telemetry"
@@ -2101,6 +2102,7 @@ func TestRunDispatchesOperatorMovedIssue(t *testing.T) {
 			}
 			if tt.to == "Blocked" {
 				move.Reason = "operator_move"
+				move.Attribution = provenance.Attribution{Origin: provenance.OriginHuman, Basis: provenance.BasisAuthenticatedHuman}
 			}
 			if tt.foreign {
 				move.Tracker = newFakeConnector(issue)

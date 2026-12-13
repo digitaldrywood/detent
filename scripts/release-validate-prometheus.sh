@@ -51,7 +51,7 @@ if [ "$platform_fresh" -eq 0 ]; then
   passed_lanes=""
 fi
 
-echo "Validating $branch @ $sha on $host (6 lanes, 2-way waves, \$0 Fly cost):"
+echo "Validating $branch @ $sha on $host (6 lanes, sequential, \$0 Fly cost):"
 for mode in "${modes[@]}"; do
   lane_ctx="sprite-ci/$mode"
   if printf '%s\n' "$passed_lanes" | grep -Fxq "$lane_ctx"; then
@@ -64,7 +64,7 @@ echo "Logs: $log_dir"
 
 gh api -X POST "repos/$repository/statuses/$sha" -f context="$context" -f state=pending -f description="Prometheus Linux validation running" >/dev/null
 
-# Fetch once on the remote host before fanning out waves so parallel lanes never race on git refs.
+# Fetch once on the remote host before running lanes so git refs never race.
 ssh "$host" bash -s -- "$branch" "$remote_repo" <<'FETCH'
   set -euo pipefail
   DETENT_BRANCH="$1"
@@ -86,9 +86,17 @@ run_lane() {
     export TZ=UTC
     export PATH="$HOME/.local/bin:/usr/local/go/bin:/usr/lib/postgresql/17/bin:/usr/local/bin:/usr/bin:/bin"
     export PLAYWRIGHT_BROWSERS_PATH="$HOME/.cache/ms-playwright"
+    export GOCACHE="$HOME/.cache/detent-validate/go-build"
+    export GOLANGCI_LINT_CACHE="$HOME/.cache/detent-validate/golangci-lint"
     export DETENT_TOOLS_CACHE="$HOME/.cache/detent-validate/tools"
-    run_root="$HOME/.cache/detent-validate/run"
-    mkdir -p -m 700 "$DETENT_TOOLS_CACHE" "$run_root"
+    if [ -d /mnt/ci-tmp ] && [ -w /mnt/ci-tmp ]; then
+      run_root="/mnt/ci-tmp/detent-validate/run"
+      full_procs=4
+    else
+      run_root="$HOME/.cache/detent-validate/run"
+      full_procs=2
+    fi
+    mkdir -p -m 700 "$GOCACHE" "$GOLANGCI_LINT_CACHE" "$DETENT_TOOLS_CACHE" "$run_root"
     repo_dir="$(eval echo "$DETENT_REPO")"
     out="$(mktemp -d "${run_root}/${DETENT_MODE}.XXXXXX")"
     chmod 700 "$out"
@@ -103,11 +111,12 @@ run_lane() {
     trap cleanup EXIT
     flock "$lock_file" git -C "$repo_dir" worktree add --detach "$wt" "$DETENT_SHA" >/dev/null
 
-    systemd-run --user --scope -p Delegate=yes -- bash -s -- "$wt" "$DETENT_MODE" "$DETENT_SHA" <<'INNER'
+    systemd-run --user --scope -p Delegate=yes -p CPUWeight=20 -p IOWeight=10 -- ionice -c 3 bash -s -- "$wt" "$DETENT_MODE" "$DETENT_SHA" "$full_procs" <<'INNER'
       set -euo pipefail
       wt="$1"
       DETENT_MODE="$2"
       DETENT_SHA="$3"
+      full_procs="$4"
       cg_rel="$(awk -F: '/^0::/{print $3}' /proc/self/cgroup)"
       cg_dir="/sys/fs/cgroup${cg_rel}"
       mkdir -p "${cg_dir}/detent-runner"
@@ -133,11 +142,11 @@ run_lane() {
           DETENT_RACE_SHARD=2/2 TEST_PARALLEL=4 RACE_TEST_TIMEOUT=14m nice -n 10 bash scripts/check-release.sh 6 race
           ;;
         full-2)
-          DETENT_FULL_EXCLUDE_HUBSERVER=true DETENT_FULL_EXCLUDE_WORKSPACE=true DETENT_FULL_SHARD=2/2 TEST_PARALLEL=2 TEST_TIMEOUT=14m nice -n 10 bash scripts/check-release.sh 4 full
+          DETENT_FULL_EXCLUDE_HUBSERVER=true DETENT_FULL_EXCLUDE_WORKSPACE=true DETENT_FULL_SHARD=2/2 TEST_PARALLEL=2 TEST_TIMEOUT=14m nice -n 10 bash scripts/check-release.sh "$full_procs" full
           env -u DETENT_API_TOKEN DETENT_TEST_POSTGRES=binary nice -n 10 go test -p 1 -parallel 1 -timeout=6m ./internal/cli
           ;;
         full-1)
-          DETENT_FULL_EXCLUDE_HUBSERVER=true DETENT_FULL_EXCLUDE_WORKSPACE=true DETENT_FULL_SHARD=1/2 TEST_PARALLEL=2 TEST_TIMEOUT=14m nice -n 10 bash scripts/check-release.sh 4 full
+          DETENT_FULL_EXCLUDE_HUBSERVER=true DETENT_FULL_EXCLUDE_WORKSPACE=true DETENT_FULL_SHARD=1/2 TEST_PARALLEL=2 TEST_TIMEOUT=14m nice -n 10 bash scripts/check-release.sh "$full_procs" full
           env -u DETENT_API_TOKEN DETENT_TEST_POSTGRES=binary nice -n 10 go test -p 1 -parallel 1 -timeout=5m ./internal/workspace/validationcmd ./internal/workspace/landing ./internal/workspace
           ;;
       esac
@@ -153,45 +162,26 @@ started=$SECONDS
 failed=0
 skipped_count=0
 summary=()
-waves=(
-  "lint-build app-browser"
-  "race-1 race-2"
-  "full-2 full-1"
-)
 
-for wave in "${waves[@]}"; do
-  wave_pids=()
-  wave_modes=()
-  wave_logs=()
-  for mode in $wave; do
-    lane_ctx="sprite-ci/$mode"
-    log_file="$log_dir/$mode.log"
-    if printf '%s\n' "$passed_lanes" | grep -Fxq "$lane_ctx"; then
-      echo "[$host $mode] skipped (already green on $sha)"
-      skipped_count=$((skipped_count + 1))
-      continue
-    fi
-    wave_modes+=("$mode")
-    wave_logs+=("$log_file")
-    run_lane "$mode" "$log_file" &
-    wave_pids+=($!)
-  done
-  for idx in "${!wave_pids[@]}"; do
-    mode="${wave_modes[$idx]}"
-    log_file="${wave_logs[$idx]}"
-    lane_ctx="sprite-ci/$mode"
-    rc=0
-    wait "${wave_pids[$idx]}" || rc=$?
-    lane_elapsed=$((SECONDS - started))
-    echo "[$host $mode] exit=$rc elapsed=${lane_elapsed}s (log: $log_file)"
-    if [ "$rc" -eq 0 ]; then
-      gh api -X POST "repos/$repository/statuses/$sha" -f context="$lane_ctx" -f state=success -f description="Passed on $host in ${lane_elapsed}s" >/dev/null || true
-    else
-      gh api -X POST "repos/$repository/statuses/$sha" -f context="$lane_ctx" -f state=failure -f description="Failed on $host (exit=$rc) after ${lane_elapsed}s" >/dev/null || true
-      failed=1
-      summary+=("$mode=$rc")
-    fi
-  done
+for mode in "${modes[@]}"; do
+  lane_ctx="sprite-ci/$mode"
+  log_file="$log_dir/$mode.log"
+  if printf '%s\n' "$passed_lanes" | grep -Fxq "$lane_ctx"; then
+    echo "[$host $mode] skipped (already green on $sha)"
+    skipped_count=$((skipped_count + 1))
+    continue
+  fi
+  rc=0
+  run_lane "$mode" "$log_file" || rc=$?
+  lane_elapsed=$((SECONDS - started))
+  echo "[$host $mode] exit=$rc elapsed=${lane_elapsed}s (log: $log_file)"
+  if [ "$rc" -eq 0 ]; then
+    gh api -X POST "repos/$repository/statuses/$sha" -f context="$lane_ctx" -f state=success -f description="Passed on $host in ${lane_elapsed}s" >/dev/null || true
+  else
+    gh api -X POST "repos/$repository/statuses/$sha" -f context="$lane_ctx" -f state=failure -f description="Failed on $host (exit=$rc) after ${lane_elapsed}s" >/dev/null || true
+    failed=1
+    summary+=("$mode=$rc")
+  fi
 done
 
 elapsed=$((SECONDS - started))

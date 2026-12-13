@@ -139,9 +139,9 @@ func TestWorkerBlockedMoveRecordsCurrentContractHumanAction(t *testing.T) {
 						}
 						return
 					}
-					if test.evidence == "failure" {
+					if !test.typed && test.source == "" {
 						if after.State != current.State || after.Revision != current.Revision {
-							t.Fatalf("instance failure moved the item: state=%q revision=%d", after.State, after.Revision)
+							t.Fatalf("untyped worker reason moved the item: state=%q revision=%d", after.State, after.Revision)
 						}
 						return
 					}
@@ -162,24 +162,18 @@ func TestWorkerBlockedMoveRecordsCurrentContractHumanAction(t *testing.T) {
 						t.Fatalf("missing Blocked transition in %+v", page.Items)
 					}
 					signal, reported := workpad.SignalFromComment(recorded.Data.ReasonDetail, "", "")
-					if !test.typed && test.source == "" {
-						if recorded.Data.ReasonDetail != detail || reported && signal != nil && signal.HumanAction != "" {
-							t.Fatalf("untyped hold without a current contract action was not stored as sent: %q", recorded.Data.ReasonDetail)
-						}
-					} else {
-						if !reported || signal == nil || signal.Invalid != nil || signal.Status != workpad.StatusBlocked || signal.HumanAction != action {
-							t.Fatalf("stored transition lacks the typed human action: %q", recorded.Data.ReasonDetail)
-						}
-						if !strings.HasPrefix(recorded.Data.ReasonDetail, "The provider turn completed.") {
-							t.Fatalf("stored transition lost the worker summary: %q", recorded.Data.ReasonDetail)
-						}
-						wantSourceID := ""
-						if test.source == "issue_contract" {
-							wantSourceID = strconv.FormatInt(int64(current.Revision), 10)
-						}
-						if signal.Fields["human_action_source"] != test.source || signal.Fields["human_action_source_id"] != wantSourceID {
-							t.Fatalf("stored provenance = %+v, want %q %q", signal.Fields, test.source, wantSourceID)
-						}
+					if !reported || signal == nil || signal.Invalid != nil || signal.Status != workpad.StatusBlocked || signal.HumanAction != action {
+						t.Fatalf("stored transition lacks the typed human action: %q", recorded.Data.ReasonDetail)
+					}
+					if !strings.HasPrefix(recorded.Data.ReasonDetail, "The provider turn completed.") {
+						t.Fatalf("stored transition lost the worker summary: %q", recorded.Data.ReasonDetail)
+					}
+					wantSourceID := ""
+					if test.source == "issue_contract" {
+						wantSourceID = strconv.FormatInt(int64(current.Revision), 10)
+					}
+					if signal.Fields["human_action_source"] != test.source || signal.Fields["human_action_source_id"] != wantSourceID {
+						t.Fatalf("stored provenance = %+v, want %q %q", signal.Fields, test.source, wantSourceID)
 					}
 					switch test.evidence {
 					case "old_runner_order":

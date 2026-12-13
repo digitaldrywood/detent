@@ -57,7 +57,40 @@ func acceptedCodings(header string) (gzipped, identity bool) {
 	return acceptable(gzipQ, hasGzip, 0), acceptable(identityQ, hasIdentity, 1)
 }
 
+type Encoding uint8
+
+const (
+	EncodingUnacceptable Encoding = iota
+	EncodingIdentity
+	EncodingGzip
+)
+
+func NegotiateEncoding(r *http.Request) Encoding {
+	gzipped, identity := acceptedCodings(strings.Join(r.Header.Values("Accept-Encoding"), ","))
+	switch {
+	case gzipped:
+		return EncodingGzip
+	case identity:
+		return EncodingIdentity
+	default:
+		return EncodingUnacceptable
+	}
+}
+
+func WriteNotAcceptable(w http.ResponseWriter) {
+	w.Header().Add("Vary", "Accept-Encoding")
+	w.WriteHeader(http.StatusNotAcceptable)
+}
+
 func Respond(w http.ResponseWriter, r *http.Request, status int, value any) error {
+	return RespondWithEncoding(w, r, status, value, NegotiateEncoding(r))
+}
+
+func RespondWithEncoding(w http.ResponseWriter, r *http.Request, status int, value any, encoding Encoding) error {
+	if encoding != EncodingGzip && encoding != EncodingIdentity {
+		WriteNotAcceptable(w)
+		return nil
+	}
 	started := time.Now()
 	var body bytes.Buffer
 	if err := json.NewEncoder(&body).Encode(value); err != nil {
@@ -65,14 +98,9 @@ func Respond(w http.ResponseWriter, r *http.Request, status int, value any) erro
 	}
 	header := w.Header()
 	header.Add("Vary", "Accept-Encoding")
-	gzipped, identity := acceptedCodings(strings.Join(r.Header.Values("Accept-Encoding"), ","))
-	if !gzipped && !identity {
-		w.WriteHeader(http.StatusNotAcceptable)
-		return nil
-	}
 	header.Set("Content-Type", "application/json")
 	payload := body.Bytes()
-	if gzipped {
+	if encoding == EncodingGzip {
 		var compressed bytes.Buffer
 		writer, ok := gzipWriters.Get().(*gzip.Writer)
 		if !ok {

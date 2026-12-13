@@ -135,7 +135,7 @@ func (r *Runner) handleRequestReview(ctx context.Context, req *RunRequest, call 
 	// Antigravity cannot enforce ReadOnly mode; the standalone snapshot has no .git directory
 	// and is deleted immediately after the turn, protecting the caller's workspace and Git refs.
 	readOnly := agentselect.BackendSupportsReadOnly(backendCfg)
-	agentConfig := workflow.Config.EffectiveModelSelection().SessionAgent(workflow.Config.Agent, agentSel.Selection.Level)
+	agentConfig := workflow.Config.Agent
 	reviewText, err := r.generateTextTurn(reviewCtx, backend, AgentTurnRequest{
 		Workspace:       snapshotDir,
 		TempDir:         os.TempDir(),
@@ -424,17 +424,11 @@ func (r *Runner) remoteCheckPollHeartbeat(ctx context.Context, cancel context.Ca
 	if req == nil || req.Execution == nil {
 		return nil
 	}
-	runtime, ok := req.Execution.(RuntimeExecution)
-	if !ok {
+	if _, ok := req.Execution.(RuntimeExecution); !ok {
 		return nil
 	}
 	emit := func(obsCtx context.Context, at time.Time) {
-		if err := runtime.ObserveRuntime(obsCtx, tracker.NativeRuntimeObservation{
-			LocalAttemptID: req.WorkAttemptID,
-			Generation:     req.Generation,
-			Phase:          phase,
-			HeartbeatAt:    at,
-		}); errors.Is(err, ErrExecutionAuthorityUnavailable) && cancel != nil {
+		if err := r.emitRuntimeHeartbeat(obsCtx, *req, phase, at); errors.Is(err, ErrExecutionAuthorityUnavailable) && cancel != nil {
 			cancel()
 		}
 	}

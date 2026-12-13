@@ -37,11 +37,6 @@ func UpdateDrainTimeout(registry *project.Registry) time.Duration {
 
 func updateDrainTimeoutForConfig(cfg workflowconfig.Config) time.Duration {
 	timeout := time.Duration(0)
-	for _, level := range cfg.Agents.ModelSelection.Levels {
-		if level.MaxSessionDurationMS != nil {
-			timeout = max(timeout, time.Duration(*level.MaxSessionDurationMS)*time.Millisecond)
-		}
-	}
 	ceilings := []struct {
 		configured int
 		fallback   int

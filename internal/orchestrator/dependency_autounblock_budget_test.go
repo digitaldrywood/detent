@@ -176,7 +176,7 @@ func TestDeferredDependencyUnblockRevalidatesEvidence(t *testing.T) {
 				human.Identifier = base.blockers[0].Identifier
 				base.blockers[0] = human
 			case "workpad hold":
-				tracker.currentComments = []connector.IssueComment{{Body: "## Codex Workpad\n\n```detent-status\nschema: 1\nstatus: blocked\nblockers: []\nhuman_action: wait for approval\n```"}}
+				tracker.currentComments = []connector.IssueComment{{AuthorAuthorized: true, Body: "## Codex Workpad\n\n```detent-status\nschema: 1\nstatus: blocked\nblockers: []\nhuman_action: wait for approval\n```"}}
 			case "operator stop":
 				state.Blocked[base.stateIssues[0].ID] = Blocked{Issue: base.stateIssues[0], Source: BlockedSourceOperatorStop, Reason: "operator stop"}
 			case "new dependency":
@@ -295,7 +295,7 @@ func TestDependencyAutoUnblockRefreshesCommentsWithoutIdentifier(t *testing.T) {
 			base.stateIssues[0].Identifier = ""
 			tracker := &dependencyBudgetCommentConnector{dependencyBudgetConnector: base}
 			if hold {
-				tracker.currentComments = []connector.IssueComment{{Body: "## Codex Workpad\n\n```detent-status\nschema: 1\nstatus: blocked\nblockers: []\nhuman_action: wait for approval\n```"}}
+				tracker.currentComments = []connector.IssueComment{{AuthorAuthorized: true, Body: "## Codex Workpad\n\n```detent-status\nschema: 1\nstatus: blocked\nblockers: []\nhuman_action: wait for approval\n```"}}
 			}
 			orch := dependencyAutoUnblockOrchestrator(base.dependencyAutoUnblockConnector, DependencyAutoUnblockConfig{Enabled: true})
 			orch.connector = tracker

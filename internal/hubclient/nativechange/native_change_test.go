@@ -1349,14 +1349,8 @@ func TestNativeConnectorChangeReviewed(t *testing.T) {
 
 func TestHumanBlockedHoldOutranksRunnerLease(t *testing.T) {
 	t.Parallel()
-	for _, test := range []struct {
-		holder string
-		want   string
-	}{
-		{holder: "human", want: "Blocked"},
-		{holder: "runner", want: "Todo"},
-	} {
-		t.Run(test.holder, func(t *testing.T) {
+	for _, holder := range []string{"human", "runner"} {
+		t.Run(holder, func(t *testing.T) {
 			t.Parallel()
 			h := newNativeChangeHubWithStates(t, "In Review", []tracker.NativeState{
 				{Name: "Todo", Dispatchable: true, Transitions: []string{"In Progress", "Blocked", "Done"}},
@@ -1367,7 +1361,7 @@ func TestHumanBlockedHoldOutranksRunnerLease(t *testing.T) {
 			})
 			issue := h.createInProgress(t, "held work")
 			h.claim(t, issue.ID)
-			if test.holder == "human" {
+			if holder == "human" {
 				current, err := h.admin.Issue(t.Context(), tracker.NativeWorkItemID(issue.ID))
 				if err != nil {
 					t.Fatal(err)
@@ -1379,11 +1373,29 @@ func TestHumanBlockedHoldOutranksRunnerLease(t *testing.T) {
 				t.Fatal(err)
 			}
 			err := h.connector.UpdateIssueState(t.Context(), issue.ID, "Todo")
-			if fenced := errors.Is(err, runner.ErrExecutionAuthorityUnavailable); fenced != (test.want == "Blocked") || err != nil && !fenced {
-				t.Fatalf("runner release error = %v", err)
+			var conflict *APIError
+			if !errors.As(err, &conflict) || conflict.Status != http.StatusConflict {
+				t.Fatalf("runner release error = %v, want workflow conflict", err)
 			}
-			if got := h.state(t, issue.ID); got != test.want {
-				t.Fatalf("state = %s, want %s", got, test.want)
+			current, err := h.admin.Issue(t.Context(), tracker.NativeWorkItemID(issue.ID))
+			if err != nil || current.State != "Blocked" {
+				t.Fatalf("held issue = %s, error = %v", current.State, err)
+			}
+			issues, err := h.connector.FetchIssuesByStates(t.Context(), []string{"Blocked"})
+			if err != nil || len(issues) != 1 {
+				t.Fatalf("held issue refresh count = %d, error = %v", len(issues), err)
+			}
+			if holder == "human" && issues[0].Metadata["hub_operator_stop"] != "true" {
+				t.Fatalf("operator stop was not projected: %+v", issues[0].Metadata)
+			}
+			if holder == "runner" && (issues[0].WorkpadSignal == nil || issues[0].WorkpadSignal.HumanAction != "Approve the held work") {
+				t.Fatalf("live question was not projected: %+v", issues[0].WorkpadSignal)
+			}
+			if _, err := h.admin.Transition(t.Context(), current.WorkItemID, tracker.Transition{Mutation: nativeMutationKey(), ExpectedRevision: current.Revision, State: "Todo", Reason: "user_requested"}); err != nil {
+				t.Fatal(err)
+			}
+			if got := h.state(t, issue.ID); got != "Todo" {
+				t.Fatalf("authorized release left issue in %s", got)
 			}
 		})
 	}

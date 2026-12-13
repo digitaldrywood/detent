@@ -13,16 +13,19 @@ func NativeClaimAnswerRequired(plan hubrecords.NativeClaimPlan) bool {
 	return !hubapi.StringsEqualFold(plan.Candidate.State, "Rework") && plan.LatestAttemptFound && plan.LatestAttempt.Status == "succeeded" && plan.LatestAttempt.WorkItemRevision >= plan.Item.Revision && plan.LatestAttempt.DispatchGeneration >= plan.Item.DispatchGeneration && !plan.LandingPending && !hubapi.StringsEqualFold(plan.Candidate.State, "Merging")
 }
 
-func VerdictContinues(nextStep, disposition *string) bool {
-	return nextStep != nil && *nextStep != "" && (disposition == nil || *disposition == "")
-}
-
 func NativeClaimDispatchSatisfied(plan hubrecords.NativeClaimPlan) bool {
-	if !NativeClaimAnswerRequired(plan) || plan.LatestAttempt.ClaimDisposition == nil || *plan.LatestAttempt.ClaimDisposition == "progress" {
+	if !NativeClaimAnswerRequired(plan) {
 		return false
 	}
-	if *plan.LatestAttempt.ClaimDisposition != "" {
-		return true
+	latest := plan.LatestAttempt
+	if latest.ClaimDisposition == nil {
+		return false
 	}
-	return plan.Item.DispatchRequestedAt != nil && !VerdictContinues(plan.LatestAttempt.VerdictNextStep, plan.LatestAttempt.VerdictDisposition)
+	switch *latest.ClaimDisposition {
+	case "human_action", "recorded_acceptance":
+		return true
+	case "":
+		return plan.Item.DispatchRequestedAt != nil && latest.VerdictDisposition != nil && *latest.VerdictDisposition == "landed"
+	}
+	return false
 }

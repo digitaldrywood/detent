@@ -71,17 +71,17 @@ func (c *AccessCache) drop(key string) {
 	delete(c.entries, key)
 }
 
-func (s *Service) boardAllowedProjects(ctx context.Context, scope hubscope.NativeScope) (boardAccessEntry, error) {
+func (s *Service) boardAllowedProjects(ctx context.Context, scope hubscope.NativeScope) (boardAccessEntry, bool, error) {
 	key := boardAccessKey(scope)
 	if key == "" {
-		return boardAccessEntry{}, hubapi.NativeWorkItemStorageUnavailable()
+		return boardAccessEntry{}, false, hubapi.NativeWorkItemStorageUnavailable()
 	}
 	if entry, found := s.deps.AccessCache.get(key); found {
-		return entry, nil
+		return entry, true, nil
 	}
 	repository, ok := s.deps.TenantRepository.(tenantstore.SnapshotRepository)
 	if !ok {
-		return boardAccessEntry{}, hubapi.NativeWorkItemStorageUnavailable()
+		return boardAccessEntry{}, false, hubapi.NativeWorkItemStorageUnavailable()
 	}
 	var entry boardAccessEntry
 	err := repository.ReadTenantSnapshot(ctx, scope.Organization, corestore.Serving, func(reader tenantstore.Reader) error {
@@ -100,13 +100,13 @@ func (s *Service) boardAllowedProjects(ctx context.Context, scope hubscope.Nativ
 		return s.boardAccessRevisions(ctx, reader, scope, &entry)
 	})
 	if errors.Is(err, corestore.ErrNotFound) {
-		return boardAccessEntry{}, hubapi.NativeNotFound()
+		return boardAccessEntry{}, false, hubapi.NativeNotFound()
 	}
 	if err != nil {
-		return boardAccessEntry{}, err
+		return boardAccessEntry{}, false, err
 	}
 	s.deps.AccessCache.put(key, entry)
-	return entry, nil
+	return entry, false, nil
 }
 
 func (s *Service) boardKeyReach(ctx context.Context, reader tenantstore.Reader, scope hubscope.NativeScope) ([]tracker.ProjectID, error) {

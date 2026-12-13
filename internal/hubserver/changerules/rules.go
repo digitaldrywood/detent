@@ -12,6 +12,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/artifact"
 	"github.com/digitaldrywood/detent/internal/changerequest"
 	"github.com/digitaldrywood/detent/internal/config"
+	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/issuecontract"
 	"github.com/digitaldrywood/detent/internal/issueorigin"
@@ -262,7 +263,7 @@ func ApproveReleaseDeliveryContract(issue *tracker.NativeIssue, approved policy.
 	if issue.IssueContract == nil {
 		issue.IssueContract = &issuecontract.State{}
 	}
-	if len(issue.IssueContract.ConfirmedSections) > 0 || issue.IssueContract.HumanAction != "" || issue.State == "Blocked" || strings.Contains(strings.ToLower(issue.Body), "detent:no-dispatch") {
+	if len(issue.IssueContract.ConfirmedSections) > 0 || issue.IssueContract.HumanAction != "" || issue.State == "Blocked" || connector.DispatchOptOut(issue.Body) {
 		return nil
 	}
 	contract, err := config.ResolvePolicyIssueContract(approved)

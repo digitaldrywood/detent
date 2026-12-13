@@ -909,10 +909,11 @@ func TestBlockedRecoveryRecomputesDispatchWithoutDerivedHolds(t *testing.T) {
 		{name: "unavailable source", wantRetry: true, condition: "source"},
 		{name: "capacity", wantRetry: true, condition: "capacity"},
 		{name: "spend", wantRetry: true, condition: "spend"},
-		{name: "unresolved native dependency", dependency: true, wantRetry: true},
+		{name: "unresolved native dependency", dependency: true},
 		{name: "untyped machine blocker", signal: &workpad.Signal{Status: workpad.StatusBlocked}, wantRetry: true},
 		{name: "typed human action", signal: &workpad.Signal{Source: workpad.SourceStructured, Status: workpad.StatusBlocked, HumanAction: "May the requested scope include publishing?"}},
 		{name: "operator stop", operator: true},
+		{name: "stop reason without a decision", condition: "reason", wantRetry: true},
 		{name: "expired human judgment", condition: "human-expired", signal: &workpad.Signal{Source: workpad.SourceStructured, Status: workpad.StatusBlocked, HumanAction: "Approve requested scope"}},
 		{name: "changed human revision", condition: "human-revision", signal: &workpad.Signal{Source: workpad.SourceStructured, Status: workpad.StatusBlocked, HumanAction: "Approve requested scope"}},
 	} {
@@ -940,8 +941,12 @@ func TestBlockedRecoveryRecomputesDispatchWithoutDerivedHolds(t *testing.T) {
 					metadata.BlockedRecovery = &hold
 				}
 				reason := "machine_failure"
-				if tt.operator {
+				if tt.operator || tt.condition == "reason" {
 					reason = string(store.WorkAttemptTerminalOperatorStopped)
+				}
+				if tt.operator {
+					metadata.HumanAction = "Resume after the operator stop"
+					metadata.ReasonDetail = workpad.BlockedDetail("", metadata.HumanAction)
 				}
 				if tt.signal != nil && tt.signal.HumanAction != "" {
 					metadata.ReasonDetail = "```detent-status\nschema: 1\nstatus: blocked\nblockers: []\nhuman_action: " + tt.signal.HumanAction + "\n```"
@@ -993,10 +998,10 @@ func TestBlockedRecoveryRecomputesDispatchWithoutDerivedHolds(t *testing.T) {
 				}
 				decision := o.dispatchPlanner().dispatchableIssueDecisionForModelRequirement(issue, &state, false, now.Add(cfg.MaxRetryBackoff), "", false)
 				decisions = append(decisions, decision)
-				if tt.wantRetry && !tt.dependency && (tt.condition == "" || tt.condition == "expired" || tt.condition == "revision") && decision.reason != "" {
+				if tt.wantRetry && !tt.dependency && (tt.condition == "" || tt.condition == "expired" || tt.condition == "revision" || tt.condition == "source") && decision.reason != "" {
 					t.Fatalf("retry not dispatchable: %#v", decision)
 				}
-				if (!tt.wantRetry || tt.dependency || tt.condition == "lease" || tt.condition == "source" || tt.condition == "capacity" || tt.condition == "spend") && decision.reason == "" {
+				if (!tt.wantRetry || tt.dependency || tt.condition == "lease" || tt.condition == "capacity" || tt.condition == "spend") && decision.reason == "" {
 					t.Fatal("human intent became dispatchable")
 				}
 			}

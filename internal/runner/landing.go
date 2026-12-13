@@ -178,16 +178,8 @@ func (r *Runner) landNativeChange(ctx context.Context, req RunRequest, landing L
 			if IsCapacityError(err) || errors.Is(err, github.ErrRateLimited) || errors.Is(err, forgeavailability.ErrUnavailable) {
 				return RunResult{WorkspaceBranch: info.Branch, NativeLanding: &NativeLanding{ChangeID: target.ChangeID, VersionID: target.VersionID, HeadSHA: target.HeadSHA}}, err
 			}
-			if result.SecurityAudit != nil && result.SecurityAudit.Verdict == "wait" {
-				refused := r.refusedLanding(req, target, "", result.SecurityAudit.Run.HumanAction())
-				refused.NativeLanding.SecurityAudit = result.SecurityAudit
-				refused.FinalMessage = result.SecurityAudit.Run.CompletionMessage(refused.FinalMessage)
-				return refused, nil
-			}
-			if result.SecurityAudit != nil && result.SecurityAudit.Verdict == "rework" {
-				refused := r.refusedLanding(req, target, "", result.SecurityAudit.Run.Summary)
-				refused.NativeLanding.GateFailed = true
-				return refused, nil
+			if audit := result.SecurityAudit; audit != nil && (audit.Verdict == "wait" || audit.Verdict == "rework") {
+				return r.refusedLanding(req, target, workspace.LandRefusalSecurityAudit, audit.Run.RepairEvidence()), nil
 			}
 			var validation *workspace.ValidationError
 			if errors.As(err, &validation) {
@@ -235,12 +227,16 @@ func (r *Runner) landNativeChange(ctx context.Context, req RunRequest, landing L
 					telemetry.WorkAttemptIDKey, req.WorkAttemptID, "change", target.ChangeID, "version", target.VersionID, "kind", refusal.Kind, "reason", refusal.Reason)
 				refused := r.refusedLanding(req, target, refusal.Kind, refusal.Reason)
 				refused.NativeLanding.ConflictFiles = refusal.ConflictFiles
+				switch refusal.Kind {
+				case workspace.LandRefusalChecksPending:
+					refused.NativeLanding.Waiting = true
+				}
 				if refusal.Kind == workspace.LandRefusalConflict && len(refusal.ConflictFiles) > 0 {
 					refused.NativeLanding.Path = "merge_resolution_pending"
 					refused.NativeLanding.BaseSHA = result.BaseBefore
 				}
 				if refusal.Kind == workspace.LandRefusalProtected && refusal.TargetBranch != "" && !target.GitHubPullRequest {
-					action := fmt.Sprintf("Allow the runner to push to branch %s in repository %s, or enable GitHub pull request mode for this project. Then resume landing of the reviewed version.", refusal.TargetBranch, target.Repository)
+					action := fmt.Sprintf("Branch %s in repository %s requires a delivery policy decision. Should this project use pull requests, or is direct delivery authorized for this runner?", refusal.TargetBranch, target.Repository)
 					refused.NativeLanding.BaseRef = refusal.TargetBranch
 					refused.FinalMessage = fmt.Sprintf("%s\n\n```detent-status\nschema: 1\nstatus: blocked\nblockers: []\nhuman_action: %q\n```", action, action)
 				}
