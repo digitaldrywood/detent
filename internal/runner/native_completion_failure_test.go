@@ -164,6 +164,67 @@ func TestNativeCompletionRetainsPostPublicationFailure(t *testing.T) {
 	}
 }
 
+func TestNativeReviewContinuationValidatorRecoveryInterrupts(t *testing.T) {
+	t.Parallel()
+	stageErr := connector.NewTrackerAvailabilityError(
+		connector.TrackerAvailabilityScope{Connector: "hub", Operation: "native_source_publication"},
+		connector.TrackerAvailabilityClassTransport,
+		errors.Join(ErrNativeRecoveryRequired, errors.New("source publication unavailable")),
+	)
+	var prepared []string
+	var lastFailure *tracker.NativeTerminalFailure
+	execution := &nativeStageFailureExecution{
+		stage: "validator",
+		err:   stageErr,
+	}
+	wrapped := &recordingPrepareExecution{
+		nativeStageFailureExecution: execution,
+		onPrepare: func(outcome string, failure *tracker.NativeTerminalFailure) {
+			prepared = append(prepared, outcome)
+			lastFailure = failure
+		},
+	}
+	r, err := NewRunner(Dependencies{
+		ProcessSource: emptyProcessSource,
+		Workflow: config.Workflow{Config: config.Config{Gate: gate.Config{
+			Validator: gate.ValidatorConfig{Enabled: true},
+		}}},
+		Workspace:    &fakeWorkspaceBackend{info: workspace.Info{Path: t.TempDir(), Key: "native", Branch: "native"}},
+		AgentBackend: &fakeCodexClient{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = r.Run(t.Context(), RunRequest{
+		Execution:                wrapped,
+		Issue:                    connector.Issue{ID: "native", Identifier: "native#1"},
+		Mode:                     RunModeImplement,
+		DeferExecutionFinish:     true,
+		NativeReviewContinuation: &NativeReviewContinuation{Source: tracker.NativeChangeReference{ChangeID: "chg_1", VersionID: "ver_1", HeadSHA: "head_1"}, FinalMessage: "Source is complete."},
+	})
+	if !errors.Is(err, ErrNativeRecoveryRequired) {
+		t.Fatalf("Run() error = %v, want ErrNativeRecoveryRequired", err)
+	}
+	if len(prepared) != 2 || prepared[0] != "succeeded" || prepared[1] != "interrupted" {
+		t.Fatalf("PrepareFinish outcomes = %v, want [succeeded interrupted]", prepared)
+	}
+	if lastFailure == nil || !strings.Contains(lastFailure.Error, ErrNativeRecoveryRequired.Error()) {
+		t.Fatalf("second PrepareFinish failure = %+v, want recovery cause", lastFailure)
+	}
+}
+
+type recordingPrepareExecution struct {
+	*nativeStageFailureExecution
+	onPrepare func(string, *tracker.NativeTerminalFailure)
+}
+
+func (e *recordingPrepareExecution) PrepareFinish(ctx context.Context, outcome, body string, failure *tracker.NativeTerminalFailure) error {
+	if e.onPrepare != nil {
+		e.onPrepare(outcome, failure)
+	}
+	return e.nativeStageFailureExecution.PrepareFinish(ctx, outcome, body, failure)
+}
+
 type approvedInputTestBackend struct {
 	calls       int
 	firstPrompt string

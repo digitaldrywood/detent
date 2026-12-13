@@ -271,7 +271,7 @@ func TestLocalAppAuthentication(t *testing.T) {
 			{http.MethodPut, f.base + "/slug", `{"expected_slug":"` + f.project.Slug + `","slug":"example-project"}`},
 			{http.MethodPut, base + "/secrets/fly_sprites_token", `{"token":"example-org/org-id/token-id/EXAMPLE","idempotency_key":"secret"}`},
 			{http.MethodDelete, base + "/secrets/fly_sprites_token", ""},
-			{http.MethodPut, base + "/model-selection", `{"idempotency_key":"models","expected_revision":"0","selection":{"normal_model":"example-model"}}`},
+			{http.MethodPut, base + "/model-selection", `{"idempotency_key":"models","expected_revision":"0","selection":{"stages":{"code":{"model":"example-model"}}}}`},
 			{http.MethodPut, base + "/monthly-budget", `{"idempotency_key":"budget","expected_revision":"0","policy":{"mode":"drain_issue","total_micros":1000000}}`},
 			{http.MethodGet, f.base + "/work-view-preference", ""},
 			{http.MethodPut, f.base + "/work-view-preference", `{"query":"view=list"}`},

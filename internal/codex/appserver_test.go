@@ -871,7 +871,7 @@ func TestAppServerPreservesToolFailure(t *testing.T) {
 						if test.stubborn {
 							select {
 							case <-release:
-							case <-time.After(10 * time.Second):
+							case <-time.After(toolRetirementTimeout + time.Second):
 							}
 						}
 						return DynamicToolResult{}, ctx.Err()

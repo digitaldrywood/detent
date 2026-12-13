@@ -169,7 +169,7 @@ func TestPostgresSourceTransferSelectionWithoutLegacyDatabase(t *testing.T) {
 				if current.SourceMachineID != "machine" || current.SourceRunnerID != "" || current.SourceRunnerName != "example" || current.VersionID != "version" {
 					t.Fatalf("source ownership differs from seeded owners: %+v", current)
 				}
-				wantReason := "Finish or cancel work on the source runner and release its lease before transfer; expiry or an unreachable owner does not prove quiescence"
+				wantReason := "Release the active execution claim before transferring verified source"
 				if current.Quiesced {
 					wantReason = "Verified retained source can be restored before continuing; workflow, human and delivery holds remain in force"
 				}
@@ -314,17 +314,11 @@ func TestPostgresSourceTransferSelectionWithoutLegacyDatabase(t *testing.T) {
 						t.Fatalf("legacy unknown row count=%d err=%v", count, err)
 					}
 					response := performHubAPIRequest(t, service, http.MethodGet, itemPath+"/source-recovery", string(org)+"_token", nil)
-					requireNativeStatus(t, response, http.StatusServiceUnavailable)
-					var failure hubapi.APIErrorResponse
-					decodeHubResponse(t, response, &failure)
-					if failure.Code != "not_ready" {
-						t.Fatalf("unknown checkpoint misclassified: code=%s", failure.Code)
-					}
-					response = performHubAPIRequest(t, service, http.MethodPost, itemPath+"/source-recovery", string(org)+"_token", sourceTransferRequest{Mutation: tracker.Mutation{IdempotencyKey: unknown.name}, ExpectedRevision: current.Revision, VersionID: current.VersionID})
-					requireNativeStatus(t, response, http.StatusServiceUnavailable)
-					decodeHubResponse(t, response, &failure)
-					if failure.Code != "not_ready" {
-						t.Fatalf("unknown transfer misclassified: code=%s", failure.Code)
+					requireNativeStatus(t, response, http.StatusOK)
+					var recovered sourceRecoveryView
+					decodeHubResponse(t, response, &recovered)
+					if recovered.AttemptID != unknown.attempt.ID || recovered.VersionID != "version" || !recovered.Available || !recovered.Quiesced || recovered.HeadSHA != view.HeadSHA {
+						t.Fatalf("unclassified checkpoint broke source recovery: %+v", recovered)
 					}
 					response = performHubAPIRequest(t, service, http.MethodGet, itemPath+"/explanation", string(org)+"_token", nil)
 					requireNativeStatus(t, response, http.StatusOK)
@@ -332,14 +326,14 @@ func TestPostgresSourceTransferSelectionWithoutLegacyDatabase(t *testing.T) {
 						Runtime *tracker.NativeRuntimeEvidence `json:"native_runtime"`
 					}
 					decodeHubResponse(t, response, &explanation)
-					if explanation.Runtime == nil || explanation.Runtime.SourceRecovery != nil || !slices.Contains(explanation.Runtime.Unavailable, "source_recovery_projection") || explanation.Runtime.Issue.WorkItemID != "item" || explanation.Runtime.Attempt == nil || explanation.Runtime.Attempt.AttemptID != latest.ID {
+					if explanation.Runtime == nil || explanation.Runtime.SourceRecovery == nil || slices.Contains(explanation.Runtime.Unavailable, "source_recovery_projection") || explanation.Runtime.Issue.WorkItemID != "item" || explanation.Runtime.Attempt == nil || explanation.Runtime.Attempt.AttemptID != latest.ID {
 						t.Fatalf("unknown optional source destroyed runtime evidence: %+v", explanation.Runtime)
 					}
 					response = performHubAPIRequest(t, service, http.MethodGet, itemPath+"/runtime", string(org)+"_token", nil)
 					requireNativeStatus(t, response, http.StatusOK)
 					var runtime tracker.NativeRuntimeEvidence
 					decodeHubResponse(t, response, &runtime)
-					if runtime.SourceRecovery != nil || !slices.Contains(runtime.Unavailable, "source_recovery_projection") || runtime.Attempt == nil || runtime.Attempt.AttemptID != latest.ID {
+					if runtime.SourceRecovery == nil || slices.Contains(runtime.Unavailable, "source_recovery_projection") || runtime.Attempt == nil || runtime.Attempt.AttemptID != latest.ID {
 						t.Fatalf("unknown optional source destroyed plain runtime evidence: %+v", runtime)
 					}
 

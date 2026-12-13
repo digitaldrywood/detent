@@ -37,6 +37,7 @@ func TestClassifyLandingPush(t *testing.T) {
 		{name: "instance authentication", out: "Permission denied (publickey)"},
 		{name: "base moved", out: "! [rejected] main -> main (fetch first)", want: LandRefusalBaseMoved},
 		{name: "stale lease", out: "! [rejected] main -> main (stale info)", want: LandRefusalBaseMoved},
+		{name: "ref lock race", out: "remote: error: cannot lock ref 'refs/heads/main': is at bbbbbbbb but expected aaaaaaaa\n! [remote rejected] cccccccc -> main (failed to update ref)", want: LandRefusalBaseMoved},
 		{name: "unknown", out: "fatal: unable to access 'https://example.test/': Could not resolve host", want: ""},
 	} {
 		t.Run(test.name, func(t *testing.T) {

@@ -174,8 +174,8 @@ func TestPostgresAuditDispositionIdentityAndReplay(t *testing.T) {
 				host := &auditDispositionVersionAuthority{}
 				change := &runner.NativeChange{ChangeID: changeID, VersionID: versionID}
 				prepared, err := validation.PrepareVersion(ctx, native, host, validation.VersionState{Change: change, Diff: &tracker.AttemptDiffRequest{BaseSHA: version.BaseSHA, HeadSHA: version.HeadSHA}, Lease: lease}, "security_audit")
-				if err != nil || prepared.Version != nil || change.Reviewed || (change.SecurityAudit == nil) != want || host.humanAction == want {
-					t.Fatalf("audit consumer: prepared=%+v change=%+v human action=%t cleared=%t error=%v", prepared, change, host.humanAction, want, err)
+				if err != nil || prepared.Version != nil || change.Reviewed || (change.SecurityAudit == nil) != want {
+					t.Fatalf("audit consumer: prepared=%+v change=%+v cleared=%t error=%v", prepared, change, want, err)
 				}
 			}
 		}
@@ -391,13 +391,10 @@ func TestPostgresAuditDispositionIdentityAndReplay(t *testing.T) {
 	}
 }
 
-type auditDispositionVersionAuthority struct{ humanAction bool }
+type auditDispositionVersionAuthority struct{}
 
 func (*auditDispositionVersionAuthority) Retain(context.Context, tracker.AttemptDiffRequest) error {
 	return nil
 }
 func (*auditDispositionVersionAuthority) Retained() *tracker.ChangeSourceCapture { return nil }
 func (*auditDispositionVersionAuthority) SetDiscussion([]tracker.NativeComment)  {}
-func (h *auditDispositionVersionAuthority) ApplyAuditHumanAction(*tracker.SecurityAuditReview) {
-	h.humanAction = true
-}

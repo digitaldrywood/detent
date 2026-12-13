@@ -1431,6 +1431,10 @@ func (l *LocalGit) sweepScratchParents(ctx context.Context, root *os.Root, base,
 					continue
 				}
 			}
+			if err := cleanupRetentionScratchVolumes(ctx, root, path, filepath.Join(base, path)); err != nil {
+				failures = append(failures, fmt.Errorf("detach scratch volumes %s: %w", path, err))
+				continue
+			}
 			if err := removeRetentionPath(root, path, total); err != nil {
 				failures = append(failures, fmt.Errorf("remove scratch %s: %w", path, err))
 			}
