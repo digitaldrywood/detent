@@ -306,7 +306,24 @@ func (d HeartbeatDeps) HeartbeatNativeMachineTenant(c echo.Context, request Nati
 				return err
 			}
 		}
-		if request.Update != nil || request.ProtocolMajor < 2 {
+		snapshot = runnerauth.RoutingSnapshot{RunnerID: identity.RunnerID, HostMetricsAcknowledged: acknowledgments}
+		if configuration != nil {
+			if err := configuration(ctx, w, identity, &snapshot); err != nil {
+				return err
+			}
+		}
+		pendingConfig := snapshot.ProjectConfigurationRequest != nil
+		if !pendingConfig {
+			if checker, ok := w.(interface {
+				RunnerHasPendingConfigurationCommand(context.Context, string) (bool, error)
+			}); ok {
+				pendingConfig, err = checker.RunnerHasPendingConfigurationCommand(ctx, identity.RunnerID)
+				if err != nil {
+					return err
+				}
+			}
+		}
+		if (request.Update != nil || request.ProtocolMajor < 2) && !pendingConfig {
 			if err := d.StoreUpdateObservation(ctx, w, identity, request.Update, request.ProtocolMajor, request.Version, request.OS, request.Architecture, receivedAt, updateReleasePublished); err != nil {
 				return err
 			}
@@ -377,12 +394,6 @@ func (d HeartbeatDeps) HeartbeatNativeMachineTenant(c echo.Context, request Nati
 			dispatchChanged = dispatchChanged || previous.CapacityConfig.LocalLimit != identity.CapacityConfig.LocalLimit || previous.CapacityConfig.ClientLimit != identity.CapacityConfig.ClientLimit || previous.CapacityConfig.RuntimeLimit != identity.CapacityConfig.RuntimeLimit
 		}
 
-		snapshot = runnerauth.RoutingSnapshot{RunnerID: identity.RunnerID, HostMetricsAcknowledged: acknowledgments}
-		if configuration != nil {
-			if err := configuration(ctx, w, identity, &snapshot); err != nil {
-				return err
-			}
-		}
 		if updateReleasePublished {
 			snapshot.TargetRunnerVersion = strings.TrimPrefix(updateTarget, "v")
 		}

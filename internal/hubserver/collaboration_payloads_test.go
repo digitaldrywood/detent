@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -459,18 +460,34 @@ func TestNativeRuntimeLegacyExclusionProjection(t *testing.T) {
 type schedulerArchiveFailureStore struct {
 	attachment.DetailStore
 	failure string
+	mu      sync.Mutex
+	stored  map[string]struct{}
 }
 
-func (s schedulerArchiveFailureStore) StoreDetail(ctx context.Context, organization string, raw []byte) (attachment.ArchiveReference, error) {
+func (s *schedulerArchiveFailureStore) StoreDetail(ctx context.Context, organization string, raw []byte) (attachment.ArchiveReference, error) {
 	if s.failure == "upload rejected" {
 		return attachment.ArchiveReference{}, artifact.ErrStorage
 	}
-	return s.DetailStore.StoreDetail(ctx, organization, raw)
+	ref, err := s.DetailStore.StoreDetail(ctx, organization, raw)
+	if err == nil {
+		s.mu.Lock()
+		if s.stored == nil {
+			s.stored = map[string]struct{}{}
+		}
+		s.stored[ref.Key] = struct{}{}
+		s.mu.Unlock()
+	}
+	return ref, err
 }
 
-func (s schedulerArchiveFailureStore) ReadDetail(ctx context.Context, organization string, ref attachment.ArchiveReference) ([]byte, error) {
+func (s *schedulerArchiveFailureStore) ReadDetail(ctx context.Context, organization string, ref attachment.ArchiveReference) ([]byte, error) {
 	if s.failure == "verification failed" {
-		return []byte("invalid archive"), nil
+		s.mu.Lock()
+		_, written := s.stored[ref.Key]
+		s.mu.Unlock()
+		if written {
+			return []byte("invalid archive"), nil
+		}
 	}
 	return s.DetailStore.ReadDetail(ctx, organization, ref)
 }
@@ -540,7 +557,7 @@ func TestSchedulerPayloadRequiresArchive(t *testing.T) {
 			if failure == "missing storage" {
 				f.service.config.RunDetails = nil
 			} else {
-				f.service.config.RunDetails = schedulerArchiveFailureStore{DetailStore: original, failure: failure}
+				f.service.config.RunDetails = &schedulerArchiveFailureStore{DetailStore: original, failure: failure}
 			}
 			_, err = f.service.claimNativeIssueTenantWithPlan(t.Context(), scope, request, 90*time.Second, now, plan, nil)
 			want := artifact.ErrStorage

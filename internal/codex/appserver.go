@@ -1404,7 +1404,7 @@ func (s *AppServer) streamTurn(
 					if err := emitUpdate(update, onUpdate); err != nil {
 						return false, err
 					}
-					return true, finishProviderTurn(update)
+					return update.Status != "interrupted" || ctx.Err() == nil, finishProviderTurn(update)
 				}
 			}
 			return false, fmt.Errorf("stream turn: %w", err)
@@ -1420,7 +1420,7 @@ func (s *AppServer) streamTurn(
 			if err := emitUpdate(legacy.update, onUpdate); err != nil {
 				return false, err
 			}
-			return true, finishProviderTurn(legacy.update)
+			return legacy.update.Status != "interrupted" || ctx.Err() == nil, finishProviderTurn(legacy.update)
 		}
 
 		if !snapshotRequested && finalAnswerForTurn(msg, threadID, turnID) {
@@ -1434,7 +1434,7 @@ func (s *AppServer) streamTurn(
 				if err := emitUpdate(update, onUpdate); err != nil {
 					return false, err
 				}
-				return true, finishProviderTurn(update)
+				return update.Status != "interrupted" || ctx.Err() == nil, finishProviderTurn(update)
 			}
 		}
 
@@ -1485,7 +1485,7 @@ func (s *AppServer) streamTurn(
 		if update.Type != UpdateTurnCompleted || update.AuxiliaryTurn {
 			continue
 		}
-		return true, finishProviderTurn(update)
+		return update.Status != "interrupted" || ctx.Err() == nil, finishProviderTurn(update)
 	}
 }
 
@@ -1546,6 +1546,9 @@ func handleServerRequest(
 		}
 	}
 
+	if ctx.Err() != nil {
+		return true, fmt.Errorf("respond to codex server request %s: %w", msg.Method, ctx.Err())
+	}
 	if err := transport.Send(ctx, response); err != nil {
 		return true, fmt.Errorf("respond to codex server request %s: %w", msg.Method, err)
 	}

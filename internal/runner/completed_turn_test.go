@@ -1458,6 +1458,9 @@ func TestRunRefreshesDiffStatsOnNativeRecoveryRequired(t *testing.T) {
 	if !errors.Is(err, ErrNativeRecoveryRequired) {
 		t.Fatalf("Run() error = %v, want %v", err, ErrNativeRecoveryRequired)
 	}
+	if failure := nativeTerminalFailure(err, time.Now().UTC(), false); failure == nil || !strings.Contains(failure.Error, "source finalization has uncommitted changes") {
+		t.Fatalf("nativeTerminalFailure() = %+v, want source finalization cause preserved on line 1", failure)
+	}
 	if result.DiffStats.FilesChanged != 1 || result.DiffStats.AddedLines != 3 || result.DiffStats.Status != "changed" {
 		t.Fatalf("DiffStats = %+v, want 1 file / 3 added / changed", result.DiffStats)
 	}
