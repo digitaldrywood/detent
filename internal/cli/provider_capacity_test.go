@@ -803,7 +803,7 @@ func TestWithProviderUsageFileModeSignOutAndAccountSwitch(t *testing.T) {
 			t.Fatal(err)
 		}
 		scriptPath := filepath.Join(root, "fake-claude-partial")
-		script := fmt.Sprintf("#!/bin/sh\nif [ \"$(cat %q)\" = \"ok\" ]; then\n  printf '{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"email\":\"seeded@example.com\"}'\n  exit 0\nfi\nexit 1\n", modePath)
+		script := fmt.Sprintf("#!/bin/sh\nmode=\"$(cat %q)\"\nif [ \"$mode\" = \"ok\" ]; then\n  printf '{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"email\":\"seeded@example.com\"}'\n  exit 0\nelif [ \"$mode\" = \"account-b\" ]; then\n  printf '{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"email\":\"account-b@example.com\"}'\n  exit 0\nfi\nexit 1\n", modePath)
 		if err := os.WriteFile(scriptPath, []byte(script), 0o700); err != nil {
 			t.Fatal(err)
 		}
@@ -818,8 +818,10 @@ func TestWithProviderUsageFileModeSignOutAndAccountSwitch(t *testing.T) {
 			case 1:
 				w.WriteHeader(http.StatusInternalServerError)
 				_, _ = w.Write([]byte(`{"error":"upstream"}`))
-			default:
+			case 2:
 				_, _ = fmt.Fprintf(w, `{"five_hour":{"utilization":77,"resets_at":%q},"seven_day":{"utilization":83,"resets_at":%q}}`, reset5h, reset7d)
+			default:
+				_, _ = fmt.Fprintf(w, `{"five_hour":{"utilization":51,"resets_at":%q},"seven_day":{"utilization":62,"resets_at":%q}}`, reset5h, reset7d)
 			}
 		}))
 		defer server.Close()
@@ -905,6 +907,44 @@ func TestWithProviderUsageFileModeSignOutAndAccountSwitch(t *testing.T) {
 		}
 		if byKind["five_hour"] != 77 || byKind["weekly"] != 83 {
 			t.Fatalf("decoded usage windows = %v, want five_hour=77 weekly=83", byKind)
+		}
+
+		if err := os.WriteFile(modePath, []byte("account-b"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		usagePhase.Store(1)
+		currentTime = now.Add(6 * time.Minute)
+		if _, err := usage.RefreshCapacity(t.Context(), claudeCfg, claudeBackend, currentTime); err != nil {
+			t.Fatalf("account-b status-only RefreshCapacity() error = %v", err)
+		}
+		accountBOnly := withProviderUsage(slices.Clone(partial), []*runner.ProviderUsage{usage})
+		if err := providercapacity.Validate(accountBOnly); err != nil {
+			t.Fatalf("Validate(accountBOnly) = %v", err)
+		}
+		accountBJSON, err := json.Marshal(accountBOnly)
+		if err != nil {
+			t.Fatalf("json.Marshal(accountBOnly) error = %v", err)
+		}
+		if strings.Contains(string(accountBJSON), "77") || strings.Contains(string(accountBJSON), "83") {
+			t.Fatalf("account-b heartbeat inherited unidentified usage percentages: %s", accountBJSON)
+		}
+		if accountBOnly[0].AccountState != "signed_in" || accountBOnly[0].AccountLabel != "account-b@example.com" || len(accountBOnly[0].UsageWindows) != 0 {
+			t.Fatalf("account-b status-only report = %+v, want signed_in account-b@example.com with empty windows", accountBOnly[0])
+		}
+
+		usagePhase.Store(3)
+		currentTime = now.Add(8 * time.Minute)
+		if _, err := usage.RefreshCapacity(t.Context(), claudeCfg, claudeBackend, currentTime); err != nil {
+			t.Fatalf("account-b full RefreshCapacity() error = %v", err)
+		}
+		usagePhase.Store(1)
+		currentTime = now.Add(10 * time.Minute)
+		if _, err := usage.RefreshCapacity(t.Context(), claudeCfg, claudeBackend, currentTime); err != nil {
+			t.Fatalf("account-b same-account usage-failure RefreshCapacity() error = %v", err)
+		}
+		accountBFallback := withProviderUsage(slices.Clone(baseReport), []*runner.ProviderUsage{usage})
+		if accountBFallback[0].AccountState != "signed_in" || accountBFallback[0].AccountLabel != "account-b@example.com" || len(accountBFallback[0].UsageWindows) != 2 || *accountBFallback[0].UsageWindows[0].PercentUsed != 51 {
+			t.Fatalf("same-account fallback report = %+v, want preserved account-b@example.com with 51%% five_hour", accountBFallback[0])
 		}
 	})
 
@@ -1380,6 +1420,24 @@ func TestParseClaudeCommandProfileHomeOverride(t *testing.T) {
 			wantDisable: true,
 		},
 		{
+			name:        "double-quoted CLAUDE_CONFIG_DIR preserves backslash before ordinary character",
+			command:     fmt.Sprintf(`CLAUDE_CONFIG_DIR="%s" claude`, filepath.Join(explicitDir, `team\design`)),
+			wantDir:     filepath.Join(explicitDir, `team\design`),
+			wantDisable: false,
+		},
+		{
+			name:        "double-quoted CLAUDE_CONFIG_DIR unescapes doubled backslash",
+			command:     fmt.Sprintf(`CLAUDE_CONFIG_DIR="%s" claude`, filepath.Join(explicitDir, `team\\design`)),
+			wantDir:     filepath.Join(explicitDir, `team\design`),
+			wantDisable: false,
+		},
+		{
+			name:        "double-quoted CLAUDE_CONFIG_DIR unescapes dollar and backtick literally",
+			command:     fmt.Sprintf("CLAUDE_CONFIG_DIR=\"%s\" claude", filepath.Join(explicitDir, `\$team\`+"`d")),
+			wantDir:     filepath.Join(explicitDir, "$team`d"),
+			wantDisable: false,
+		},
+		{
 			name:        "wrapper with HOME override disables default fallback",
 			command:     fmt.Sprintf("HOME=%q /usr/local/bin/claude-wrapper", homeB),
 			wantDir:     "",
@@ -1448,6 +1506,10 @@ func TestClaudeHomeOverrideReadsMatchingAccountAndUsage(t *testing.T) {
 			_, _ = fmt.Fprintf(w, `{"five_hour":{"utilization":15,"resets_at":%q},"seven_day":{"utilization":42,"resets_at":%q}}`, reset5h, reset7d)
 		case "Bearer tok-design":
 			_, _ = fmt.Fprintf(w, `{"five_hour":{"utilization":75,"resets_at":%q},"seven_day":{"utilization":88,"resets_at":%q}}`, reset5h, reset7d)
+		case "Bearer tok-backslash":
+			_, _ = fmt.Fprintf(w, `{"five_hour":{"utilization":31,"resets_at":%q},"seven_day":{"utilization":64,"resets_at":%q}}`, reset5h, reset7d)
+		case "Bearer tok-plain":
+			_, _ = fmt.Fprintf(w, `{"five_hour":{"utilization":91,"resets_at":%q},"seven_day":{"utilization":95,"resets_at":%q}}`, reset5h, reset7d)
 		default:
 			w.WriteHeader(http.StatusUnauthorized)
 		}
@@ -1560,6 +1622,51 @@ func TestClaudeHomeOverrideReadsMatchingAccountAndUsage(t *testing.T) {
 	if ampObs.RateLimits == nil || ampObs.RateLimits.Primary == nil || ampObs.RateLimits.Secondary == nil ||
 		*ampObs.RateLimits.Primary.PercentUsed != 75 || *ampObs.RateLimits.Secondary.PercentUsed != 88 {
 		t.Fatalf("ampersand dir RateLimits = %+v, want 75%%/88%%", ampObs.RateLimits)
+	}
+
+	backslashDir := filepath.Join(root, `team\design`)
+	plainDir := filepath.Join(root, "teamdesign")
+	for _, dir := range []string{backslashDir, plainDir} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(backslashDir, ".credentials.json"),
+		[]byte(fmt.Sprintf(`{"claudeAiOauth":{"accessToken":"tok-backslash","expiresAt":%d}}`, validExpiry)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(plainDir, ".credentials.json"),
+		[]byte(fmt.Sprintf(`{"claudeAiOauth":{"accessToken":"tok-plain","expiresAt":%d}}`, validExpiry)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	backslashBin := filepath.Join(binDir, "claude-backslash")
+	backslashScript := fmt.Sprintf("#!/bin/sh\nif [ \"$CLAUDE_CONFIG_DIR\" = '%s' ]; then\n  printf '{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"email\":\"backslash@example.com\"}'\nelif [ \"$CLAUDE_CONFIG_DIR\" = '%s' ]; then\n  printf '{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"email\":\"plain@example.com\"}'\nelse\n  exit 1\nfi\n", backslashDir, plainDir)
+	if err := os.WriteFile(backslashBin, []byte(backslashScript), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	backslashBackend, err := buildClaudeAgentBackendWithOptions(fmt.Sprintf(`CLAUDE_CONFIG_DIR="%s" %q`, backslashDir, backslashBin), workflowconfig.ClaudeCodeOptions{}, overrides)
+	if err != nil {
+		t.Fatalf("buildClaudeAgentBackendWithOptions(backslash dir) error = %v", err)
+	}
+	plainBackend, err := buildClaudeAgentBackendWithOptions(fmt.Sprintf(`CLAUDE_CONFIG_DIR="%s" %q`, plainDir, backslashBin), workflowconfig.ClaudeCodeOptions{}, overrides)
+	if err != nil {
+		t.Fatalf("buildClaudeAgentBackendWithOptions(plain dir) error = %v", err)
+	}
+	backslashObs, err := backslashBackend.(runner.AgentCapacityReader).ReadCapacity(t.Context())
+	if err != nil {
+		t.Fatalf("backslash dir ReadCapacity() error = %v", err)
+	}
+	plainObs, err := plainBackend.(runner.AgentCapacityReader).ReadCapacity(t.Context())
+	if err != nil {
+		t.Fatalf("plain dir ReadCapacity() error = %v", err)
+	}
+	if backslashObs.AccountLabel != "backslash@example.com" || backslashObs.RateLimits == nil || backslashObs.RateLimits.Primary == nil || backslashObs.RateLimits.Secondary == nil ||
+		*backslashObs.RateLimits.Primary.PercentUsed != 31 || *backslashObs.RateLimits.Secondary.PercentUsed != 64 {
+		t.Fatalf("backslash dir observation = %+v, want backslash@example.com with 31%%/64%%", backslashObs)
+	}
+	if plainObs.AccountLabel != "plain@example.com" || plainObs.RateLimits == nil || plainObs.RateLimits.Primary == nil || plainObs.RateLimits.Secondary == nil ||
+		*plainObs.RateLimits.Primary.PercentUsed != 91 || *plainObs.RateLimits.Secondary.PercentUsed != 95 {
+		t.Fatalf("plain dir observation = %+v, want plain@example.com with 91%%/95%%", plainObs)
 	}
 }
 

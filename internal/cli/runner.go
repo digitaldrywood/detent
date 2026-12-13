@@ -960,8 +960,16 @@ func splitSimpleShellWordsWithEnv(command string, lookupEnv func(string) (string
 				return nil, false
 			}
 			if quote == '"' && ch == '\\' && i+1 < len(command) {
-				i++
-				current.WriteByte(command[i])
+				next := command[i+1]
+				switch next {
+				case '$', '`', '"', '\\':
+					i++
+					current.WriteByte(next)
+				case '\n':
+					i++
+				default:
+					current.WriteByte(ch)
+				}
 				continue
 			}
 			if quote == '"' && ch == '$' {

@@ -630,8 +630,10 @@ func TestProviderUsageUnlabeledReadClearsStaleIdentityAndPreservesFailureFallbac
 	cfg := config.AgentBackend{ID: "antigravity", Kind: config.AgentBackendAntigravity}
 	pct1 := 25.0
 	pct2 := 67.0
+	pct3 := 51.0
 	obs1At := now
 	obs2At := now.Add(2 * time.Minute)
+	obs3At := now.Add(8 * time.Minute)
 	resetAt := now.Add(4 * time.Hour)
 
 	var step atomic.Int32
@@ -656,7 +658,7 @@ func TestProviderUsageUnlabeledReadClearsStaleIdentityAndPreservesFailureFallbac
 				}, nil
 			case 1:
 				return CapacityObservation{}, errors.New("probe failed")
-			default:
+			case 2:
 				return CapacityObservation{
 					Billing:      "subscription",
 					AccountLabel: "",
@@ -670,6 +672,35 @@ func TestProviderUsageUnlabeledReadClearsStaleIdentityAndPreservesFailureFallbac
 							ResetAt:     &resetAt,
 						},
 					},
+				}, nil
+			case 3:
+				return CapacityObservation{
+					Billing:      "subscription",
+					AccountLabel: "new@example.com",
+					AccountState: "signed_in",
+					AccountKnown: true,
+				}, nil
+			case 4:
+				return CapacityObservation{
+					Billing:      "subscription",
+					AccountLabel: "new@example.com",
+					AccountState: "signed_in",
+					AccountKnown: true,
+					RateLimits: &telemetry.RateLimits{
+						Primary: &telemetry.RateLimitBucket{
+							WindowKind:  "five_hour",
+							PercentUsed: &pct3,
+							ObservedAt:  &obs3At,
+							ResetAt:     &resetAt,
+						},
+					},
+				}, nil
+			default:
+				return CapacityObservation{
+					Billing:      "subscription",
+					AccountLabel: "new@example.com",
+					AccountState: "signed_in",
+					AccountKnown: true,
 				}, nil
 			}
 		},
@@ -703,5 +734,31 @@ func TestProviderUsageUnlabeledReadClearsStaleIdentityAndPreservesFailureFallbac
 	}
 	if len(snap.Windows) != 1 || snap.Windows[0].PercentUsed == nil || *snap.Windows[0].PercentUsed != 67 {
 		t.Fatalf("after unlabeled read snapshot windows = %+v, want single 67%% window", snap.Windows)
+	}
+
+	step.Store(3)
+	if _, err := usage.RefreshCapacity(t.Context(), cfg, backend, now.Add(6*time.Minute)); err != nil {
+		t.Fatalf("identified-without-usage RefreshCapacity() error = %v", err)
+	}
+	snap = usage.Snapshot("antigravity")
+	if snap.AccountState != "signed_in" || snap.AccountLabel != "new@example.com" {
+		t.Fatalf("after newly identified account snapshot identity = (state=%q, label=%q), want (signed_in, new@example.com)",
+			snap.AccountState, snap.AccountLabel)
+	}
+	if len(snap.Windows) != 0 {
+		t.Fatalf("newly identified account inherited unidentified windows: %+v", snap.Windows)
+	}
+
+	step.Store(4)
+	if _, err := usage.RefreshCapacity(t.Context(), cfg, backend, now.Add(8*time.Minute)); err != nil {
+		t.Fatalf("identified-with-usage RefreshCapacity() error = %v", err)
+	}
+	step.Store(5)
+	if _, err := usage.RefreshCapacity(t.Context(), cfg, backend, now.Add(10*time.Minute)); err != nil {
+		t.Fatalf("same-account-without-usage RefreshCapacity() error = %v", err)
+	}
+	snap = usage.Snapshot("antigravity")
+	if snap.AccountState != "signed_in" || snap.AccountLabel != "new@example.com" || len(snap.Windows) != 1 || *snap.Windows[0].PercentUsed != 51 {
+		t.Fatalf("same-account fallback snapshot = %+v, want signed_in new@example.com with preserved 51%%", snap)
 	}
 }

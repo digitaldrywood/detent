@@ -511,11 +511,13 @@ func (u *ProviderUsage) observeAccountLocked(backend, accountID, label, state st
 	}
 	prevID := u.accountIDs[backend]
 	prevLabel := u.accountLabels[backend]
-	switched := (prevID != "" && accountID != "" && prevID != accountID) ||
-		(prevLabel != "" && label != prevLabel) ||
-		state == "signed_out" ||
-		(accountID == "" && label == "" && state != "signed_in")
-	if switched {
+	sameID := prevID != "" && accountID != "" && prevID == accountID
+	sameLabel := prevLabel != "" && label != "" && prevLabel == label
+	sameKnownAccount := state == "signed_in" &&
+		(sameID || sameLabel) &&
+		(prevID == "" || accountID == "" || prevID == accountID) &&
+		(prevLabel == "" || label == "" || prevLabel == label)
+	if !sameKnownAccount {
 		delete(u.windows, backend)
 	}
 	if label == "" {
