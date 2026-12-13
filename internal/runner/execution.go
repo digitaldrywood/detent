@@ -526,6 +526,9 @@ func (r *Runner) runExecution(ctx context.Context, req RunRequest) (RunResult, e
 	if runworkspace.NormalizeRunMode(req.Mode) == RunModeImplement {
 		if prepared, ok := req.Execution.(CompletionExecution); ok {
 			req.reviewSource = func(ctx context.Context, result *RunResult, retained *retainedReviewWorkspace) (string, error) {
+				if err := r.observeFinalizingPhase(ctx, req); err != nil {
+					return "", failedStep("publication", err)
+				}
 				if err := prepared.PrepareFinish(ctx, "succeeded", result.FinalMessage, nil); err != nil {
 					return "", failedStep("publication", err)
 				}
@@ -653,13 +656,13 @@ func (r *Runner) runExecution(ctx context.Context, req RunRequest) (RunResult, e
 	disposition := NativeDispositionFromMessage(result.FinalMessage)
 	blocked := disposition != nil && disposition.Status == "blocked"
 	_, hasCompletion := req.Execution.(CompletionExecution)
-	willValidate := hasCompletion && outcome == "succeeded" && !blocked && !sourceReviewed && !result.sourceReviewed &&
-		result.Output != RunOutputPlanApprovalWait && result.NativeLanding == nil
+	willRecordRound := result.retainedReview != nil && guarded.Err() == nil && executionCancellation(req) == nil
+	willFinalize := hasCompletion || willRecordRound
 	finishCtx, cancel := r.finalizationContext(context.WithoutCancel(guarded), r.afterRunTimeout, context.DeadlineExceeded)
 	defer cancel()
 	if runtime, ok := req.Execution.(RuntimeExecution); ok {
 		phase := "completed"
-		if willValidate {
+		if willFinalize {
 			phase = "finalizing"
 		}
 		observation := tracker.NativeRuntimeObservation{LocalAttemptID: req.WorkAttemptID, Generation: req.Generation, Phase: phase, HeartbeatAt: r.now(), Identity: result.RuntimeIdentity}
@@ -745,7 +748,7 @@ func (r *Runner) runExecution(ctx context.Context, req RunRequest) (RunResult, e
 			outcome = "interrupted"
 		}
 	}
-	if willValidate {
+	if willFinalize {
 		if runtime, ok := req.Execution.(RuntimeExecution); ok {
 			completedCtx, completedCancel := r.finalizationContext(context.WithoutCancel(guarded), r.afterRunTimeout, context.DeadlineExceeded)
 			if err := runtime.ObserveRuntime(completedCtx, tracker.NativeRuntimeObservation{

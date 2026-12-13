@@ -5311,6 +5311,13 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 	runResult.Compute = stopCompute()
 	runResult.ReportedCostMicros, runResult.CostSource = turnResult.ReportedCostMicros, turnResult.CostSource
 	usageCtx, usageCancel := context.WithTimeout(context.WithoutCancel(ctx), r.afterRunTimeout)
+	if err := r.observeRuntimePhase(usageCtx, req.usageExecution, req.workAttemptID, req.generation, "finalizing", r.now(), runResult.RuntimeIdentity); err != nil {
+		if errors.Is(err, ErrExecutionAuthorityUnavailable) {
+			turnErr = errors.Join(turnErr, err)
+		} else if r.logger != nil {
+			r.logger.Warn("native runtime observation unavailable", "issue_id", req.Issue.ID, "error", err)
+		}
+	}
 	turnErr = errors.Join(turnErr, usageReport.report(usageCtx, req.usageExecution, runResult, sessionModel, backendConfig.Kind, r.usagePricerForContext(ctx), true))
 	usageCancel()
 	workerReapErr := r.reapSessionWorkerProcessWithWorkspace(

@@ -1023,8 +1023,9 @@ func (w *silentReviewWorkspace) RunBaseCommand(ctx context.Context, _ workspace.
 }
 
 type silentReviewExecution struct {
-	exec    *nativeExecution
-	headSHA string
+	exec      *nativeExecution
+	headSHA   string
+	validator bool
 }
 
 func (e *silentReviewExecution) ObserveRuntime(ctx context.Context, observation tracker.NativeRuntimeObservation) error {
@@ -1066,6 +1067,7 @@ func (e *silentReviewExecution) ReviewVersion(context.Context) (runner.NativeVal
 			Policy: policy.Descriptor{
 				Gates: policy.Gates{
 					AutomatedReview: gate.AutomatedReviewRequired,
+					Validator:       e.validator,
 				},
 			},
 		},
@@ -1078,7 +1080,13 @@ func (e *silentReviewExecution) ReviewVersion(context.Context) (runner.NativeVal
 		},
 	}, nil
 }
+func (e *silentReviewExecution) ValidatorVersion(ctx context.Context) (runner.NativeValidation, error) {
+	return e.ReviewVersion(ctx)
+}
 func (*silentReviewExecution) RecordReview(context.Context, gate.ValidatorResult) error { return nil }
+func (*silentReviewExecution) RecordValidator(context.Context, gate.ValidatorResult) error {
+	return nil
+}
 func (*silentReviewExecution) RecordSourceValidation(context.Context, gate.CommandResult) error {
 	return nil
 }
@@ -1088,6 +1096,7 @@ type silentReviewAgent struct {
 	started       chan struct{}
 	activityDelay time.Duration
 	activitySent  chan struct{}
+	completeWith  string
 }
 
 func (a *silentReviewAgent) RunTurn(ctx context.Context, req runner.AgentTurnRequest, onUpdate runner.AgentUpdateHandler) (runner.AgentTurnResult, error) {
@@ -1108,12 +1117,28 @@ func (a *silentReviewAgent) RunTurn(ctx context.Context, req runner.AgentTurnReq
 			return runner.AgentTurnResult{}, ctx.Err()
 		case <-timer.C:
 			if onUpdate != nil {
-				if err := onUpdate(runner.AgentUpdate{Type: runner.AgentUpdateMessageDelta, Delta: "reviewing"}); err != nil {
+				if a.completeWith != "" {
+					if err := onUpdate(runner.AgentUpdate{
+						Type:          runner.AgentUpdateProcessStarted,
+						WorkerProcess: procgroup.Identity{PID: 4242, GroupID: 4242, StartedAt: time.Now().UTC()},
+					}); err != nil {
+						return runner.AgentTurnResult{}, err
+					}
+					if err := onUpdate(runner.AgentUpdate{Type: runner.AgentUpdateMessageDelta, Delta: a.completeWith}); err != nil {
+						return runner.AgentTurnResult{}, err
+					}
+					if err := onUpdate(runner.AgentUpdate{Type: runner.AgentUpdateTurnCompleted, Status: "completed"}); err != nil {
+						return runner.AgentTurnResult{}, err
+					}
+				} else if err := onUpdate(runner.AgentUpdate{Type: runner.AgentUpdateMessageDelta, Delta: "reviewing"}); err != nil {
 					return runner.AgentTurnResult{}, err
 				}
 			}
 			close(a.activitySent)
 		}
+	}
+	if a.completeWith != "" {
+		return runner.AgentTurnResult{ThreadID: "review-thread", SessionID: "review-session", TurnID: "review-turn"}, nil
 	}
 	<-ctx.Done()
 	return runner.AgentTurnResult{}, ctx.Err()
@@ -1273,6 +1298,181 @@ func TestClaimStateSilentReviewerExpiresAfterLastActivity(t *testing.T) {
 		}
 
 		<-runDone
+	})
+
+	t.Run("blocked_cleanup_reports_finalizing_and_expires_when_silent", func(t *testing.T) {
+		for _, tc := range []struct {
+			name            string
+			automatedReview string
+			validatorOn     bool
+		}{
+			{name: "review_cleanup", automatedReview: gate.AutomatedReviewRequired, validatorOn: false},
+			{name: "validation_cleanup", automatedReview: gate.AutomatedReviewOff, validatorOn: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					t0 := time.Now().UTC()
+					const leaseTTL = 10 * time.Minute
+					headSHA := strings.Repeat("b", 40)
+
+					ctx, cancel := context.WithCancelCause(t.Context())
+					defer cancel(nil)
+
+					supported := true
+					worker := tracker.NativeAttemptWorker{
+						PID:       4242,
+						PGID:      4242,
+						StartedAt: t0,
+						StartKey:  "start-4242",
+					}
+					reviewDone := make(chan struct{})
+					defer close(reviewDone)
+
+					e := &nativeExecution{
+						scheduler: &executionAuthority{
+							leaseTTL: leaseTTL,
+							now:      func() time.Time { return time.Now().UTC() },
+						},
+						worker:             &worker,
+						cancel:             cancel,
+						supervisorCause:    func() error { return context.Cause(ctx) },
+						runtimeSupported:   &supported,
+						runtimePublishedAt: t0,
+						settled:            true,
+						change:             &runner.NativeChange{VersionID: "version_1"},
+						data: tracker.NativeRunData{
+							Runtime: &tracker.NativeRuntimeObservation{
+								Phase:       "implementation",
+								HeartbeatAt: t0,
+								Phases:      []tracker.NativePhase{{Name: "implementation", StartedAt: t0}},
+							},
+						},
+					}
+					e.BindReviewHandoff(reviewDone)
+
+					reapStarted := make(chan struct{})
+					releaseReap := make(chan struct{})
+					var releaseOnce sync.Once
+					unblockReap := func() {
+						releaseOnce.Do(func() { close(releaseReap) })
+					}
+
+					agent := &silentReviewAgent{
+						started:       make(chan struct{}),
+						activityDelay: 2 * time.Minute,
+						activitySent:  make(chan struct{}),
+						completeWith:  `{"verdict":"pass","score":1.0,"summary":"passed","criteria_evidence":[]}`,
+					}
+					ws := &silentReviewWorkspace{info: workspace.Info{Path: t.TempDir(), Key: "native", Branch: "native"}, headSHA: headSHA}
+					r, err := runner.NewRunner(runner.Dependencies{
+						ProcessSource: func(context.Context, string) ([]int, error) { return nil, nil },
+						ReapWorkspaceProcesses: func(context.Context, string, time.Duration) (int, error) {
+							close(reapStarted)
+							<-releaseReap
+							return 0, nil
+						},
+						Workflow: config.Workflow{
+							Config: config.Config{
+								Agent: config.Agent{
+									MaxSessionDurationMS: int((30 * time.Minute).Milliseconds()),
+								},
+								Gate: gate.Config{
+									AutomatedReview: tc.automatedReview,
+									Validator:       gate.ValidatorConfig{Enabled: tc.validatorOn},
+								},
+							},
+							Prompt: "Review the native change",
+						},
+						Workspace:    ws,
+						AgentBackend: agent,
+					})
+					if err != nil {
+						t.Fatalf("NewRunner() error = %v", err)
+					}
+
+					exec := &silentReviewExecution{exec: e, headSHA: headSHA, validator: tc.validatorOn}
+					runDone := make(chan error, 1)
+					go func() {
+						_, runErr := r.Run(ctx, runner.RunRequest{
+							Execution: exec,
+							Mode:      runner.RunModeImplement,
+							Issue: connector.Issue{
+								ID:          "wi_example",
+								Identifier:  "prj_example#1",
+								State:       "In Progress",
+								Description: "## Acceptance criteria\n- Verify blocked cleanup phase and expiry",
+							},
+							NativeReviewContinuation: &runner.NativeReviewContinuation{
+								Source:       tracker.NativeChangeReference{ChangeID: "change_1", VersionID: "version_1", HeadSHA: headSHA},
+								FinalMessage: "```detent-status\nschema: 1\nstatus: complete\nblockers: []\nhuman_action: null\n```",
+							},
+						})
+						runDone <- runErr
+					}()
+
+					defer func() {
+						unblockReap()
+						cancel(errors.New("test cleanup"))
+						<-runDone
+					}()
+
+					select {
+					case <-reapStarted:
+					case err := <-runDone:
+						t.Fatalf("r.Run exited before worker reap started: %v", err)
+					}
+					synctest.Wait()
+
+					e.mu.Lock()
+					handoffAt := e.data.Runtime.HeartbeatAt
+					phase := e.data.Runtime.Phase
+					e.mu.Unlock()
+					if phase != "finalizing" {
+						t.Fatalf("phase during blocked %s = %q, want %q", tc.name, phase, "finalizing")
+					}
+					if !handoffAt.Equal(t0.Add(2 * time.Minute)) {
+						t.Fatalf("handoff HeartbeatAt = %v, want %v", handoffAt, t0.Add(2*time.Minute))
+					}
+
+					for minute := 1; minute < int(leaseTTL/time.Minute); minute++ {
+						time.Sleep(time.Minute)
+						synctest.Wait()
+						state, err := e.ClaimState(t.Context())
+						if err != nil {
+							t.Fatalf("ClaimState() at +%dm error = %v", minute, err)
+						}
+						if state.Override != 1 || ctx.Err() != nil {
+							t.Fatalf("ClaimState() at +%dm reaped early: override=%d cause=%v", minute, state.Override, context.Cause(ctx))
+						}
+						e.mu.Lock()
+						gotPhase := e.data.Runtime.Phase
+						gotHeartbeat := e.data.Runtime.HeartbeatAt
+						e.mu.Unlock()
+						if gotPhase != "finalizing" {
+							t.Fatalf("phase at +%dm = %q, want %q", minute, gotPhase, "finalizing")
+						}
+						if !gotHeartbeat.Equal(handoffAt) {
+							t.Fatalf("timer tick at +%dm moved HeartbeatAt to %v, want preserved %v", minute, gotHeartbeat, handoffAt)
+						}
+					}
+
+					time.Sleep(time.Minute)
+					synctest.Wait()
+					state, err := e.ClaimState(t.Context())
+					if err != nil {
+						t.Fatalf("ClaimState() at TTL expiry error = %v", err)
+					}
+					if state.Override != -1 {
+						t.Fatalf("blocked %s override at TTL expiry = %d, want -1", tc.name, state.Override)
+					}
+					if !errors.Is(context.Cause(ctx), runner.ErrWorkerProcessReap) {
+						t.Fatalf("blocked %s cancel cause = %v, want ErrWorkerProcessReap", tc.name, context.Cause(ctx))
+					}
+
+					unblockReap()
+				})
+			})
+		}
 	})
 }
 
