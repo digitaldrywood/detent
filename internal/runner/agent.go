@@ -2024,7 +2024,11 @@ func (s *runnerRun) mustScheduleImplementation(ctx context.Context) (bool, error
 	if err != nil {
 		return false, err
 	}
-	landingNeedsWork := s.req.NativeLandingRework != nil || phaserecovery.LandingNeedsRework(recovery) || NativeReviewConversationRefusal(recovery) != ""
+	currentBaseRework := phaserecovery.CurrentBaseRework(recovery)
+	landingNeedsWork := s.req.NativeLandingRework != nil ||
+		(currentBaseRework && (s.phaseSource == nil || !phaserecovery.PhaseAfterCurrentBaseRefusal(recovery, *s.phaseSource))) ||
+		(!currentBaseRework && phaserecovery.LandingNeedsRework(recovery)) ||
+		NativeReviewConversationRefusal(recovery) != ""
 	since, reusedHead, reusedAttemptID := s.reusedSourceBinding(recovery)
 	criteriaChanged, err := s.reusedSourceCriteriaChanged(ctx, recovery, reusedHead, reusedAttemptID)
 	if err != nil {
@@ -2074,7 +2078,11 @@ func (s *runnerRun) mustScheduleImplementationForContinuation(ctx context.Contex
 		}
 		recovery = refreshed
 	}
-	landingNeedsWork := s.req.NativeLandingRework != nil || phaserecovery.LandingNeedsRework(recovery) || NativeReviewConversationRefusal(recovery) != ""
+	currentBaseRework := phaserecovery.CurrentBaseRework(recovery)
+	landingNeedsWork := s.req.NativeLandingRework != nil ||
+		(currentBaseRework && (s.phaseSource == nil || !phaserecovery.PhaseAfterCurrentBaseRefusal(recovery, *s.phaseSource))) ||
+		(!currentBaseRework && phaserecovery.LandingNeedsRework(recovery)) ||
+		NativeReviewConversationRefusal(recovery) != ""
 	var since time.Time
 	var attemptID string
 	versionFound := false
@@ -2333,10 +2341,11 @@ func (s *runnerRun) prepareRecoveryAndPolicy(ctx context.Context) (RunResult, bo
 			return RunResult{}, false, err
 		}
 		continuation := s.req.phaseContinuation
+		currentBaseRework := s.req.NativeLandingRework != nil || phaserecovery.CurrentBaseRework(recovery)
 		if s.req.NativeLandingRework == nil {
 			s.phaseSource = continuation.LastPushed
 		}
-		resumePhase := s.phaseSource != nil && continuation.NextPhase != RunModeImplement && continuation.NextPhase != RunModePlan
+		resumePhase := s.phaseSource != nil && continuation.NextPhase != RunModeImplement && continuation.NextPhase != RunModePlan && (!currentBaseRework || s.req.NativeLandingRework == nil && phaserecovery.PhaseAfterCurrentBaseRefusal(recovery, *s.phaseSource))
 		if resumePhase && !s.req.operatorFreshRetry() && !tracker.IsPlanPhase(s.phaseSource.Phase) {
 			s.turnRecovery = nativePhaseTurnResumeAttempt(recovery, *s.phaseSource)
 		}
@@ -2425,7 +2434,9 @@ func (s *runnerRun) prepareWorkspaceIssue(ctx context.Context) error {
 		}
 	}
 	s.workspaceIssue.FreshCheckout = false
-	s.landingRework = s.req.Execution != nil && s.mode == RunModeImplement && (s.req.NativeLandingRework != nil || phaserecovery.LandingNeedsRework(s.req.Execution.Recovery()))
+	currentBaseRework := s.req.Execution != nil && s.mode == RunModeImplement && (s.req.NativeLandingRework != nil || phaserecovery.CurrentBaseRework(s.req.Execution.Recovery()))
+	s.landingRework = currentBaseRework || (s.req.Execution != nil && s.mode == RunModeImplement && phaserecovery.LandingNeedsRework(s.req.Execution.Recovery()))
+	s.workspaceIssue.RequireCurrentBase = currentBaseRework
 	s.workspaceIssue.NativeRework = s.req.Execution != nil && s.mode == RunModeImplement && (s.req.executionRole() == RoleRework || s.landingRework || s.repairResume)
 	s.retainedLanding = s.nativeLanding && s.req.RetainItemWorkspace
 	s.workspaceIssue.RetainedLanding = s.retainedLanding
@@ -3192,7 +3203,7 @@ func (s *runnerRun) tryRestoredSourceFinalization(ctx context.Context) (RunResul
 		result.WorkspaceBranch = s.info.Branch
 	}
 	s.afterRunPending = false
-	resumeCtx, resumeCancel := s.r.sourceFinalizationContext(ctx, s.req, s.r.nativeWorkTimeout(s.workflow.Config, s.backendConfig, 0))
+	resumeCtx, resumeCancel := s.r.sourceFinalizationContext(ctx, s.req, s.r.sourceFinalizationTimeout(s.workflow.Config, s.backendConfig))
 	s.addCleanup(resumeCancel)
 	err = s.r.afterExecution(resumeCtx, s.req, s.runWorkspace, s.info, s.workspaceIssue, AgentResume{}, false)
 	var sessionErr error
@@ -3715,7 +3726,7 @@ func (s *runnerRun) runTurnLoop(ctx context.Context, sessionCtx context.Context,
 			if s.req.Execution != nil && s.mode == RunModeImplement {
 				// Native finalization runs the configured source gate on the
 				// finalized head. It needs the work budget, not the cleanup budget.
-				timeout = s.r.nativeWorkTimeout(s.workflow.Config, s.backendConfig, 0)
+				timeout = s.r.sourceFinalizationTimeout(s.workflow.Config, s.backendConfig)
 			}
 			afterRunCtx, afterRunCancel = s.r.sourceFinalizationContext(ctx, s.req, timeout)
 		}
@@ -5312,6 +5323,9 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 	}
 	if cause := context.Cause(sessionCtx); cooperativeStopError(cause) || durationLimitError(cause) {
 		turnErr = errors.Join(firstCancellationCause(turnErr, cause, "runner.session"), turnErr, cause)
+	}
+	if turnErr != nil && workerReapErr != nil {
+		turnErr = errors.Join(turnErr, fmt.Errorf("%w: %w", ErrWorkerProcessReap, workerReapErr))
 	}
 	turnErr = errors.Join(turnErr, scratchCleanupErr, releaseCache())
 	turnErr = classifyAgentCapacityError(backend, selection, backendConfig, runResult.RuntimeIdentity, turnErr, runResult.RateLimits, runStartedAt)

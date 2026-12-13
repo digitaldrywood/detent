@@ -37,11 +37,8 @@ func (s *Service) StoreObservation(ctx context.Context, writer tenantstore.Write
 		return writer.ReplaceRunnerUpdateObservation(ctx, identity.RunnerID, nil)
 	}
 	report.ReceivedAt = now
-	if report.Receipt == nil && state.Observation != nil && state.Observation.Receipt != nil {
-		report.Receipt = state.Observation.Receipt
-		if err := report.Validate(); err != nil {
-			return corestore.ErrRevisionConflict
-		}
+	if report.Receipt == nil {
+		report.Receipt = carryValidReceipt(report, state.Observation)
 	}
 	if report.Receipt != nil {
 		urgent, err := writer.RunnerUrgentUpdate(ctx)
@@ -53,10 +50,7 @@ func (s *Service) StoreObservation(ctx context.Context, writer tenantstore.Write
 			return err
 		}
 		if !known {
-			report.Receipt = nil
-			if state.Observation != nil {
-				report.Receipt = state.Observation.Receipt
-			}
+			report.Receipt = carryValidReceipt(report, state.Observation)
 		} else if !accepted {
 			return nil
 		}
@@ -78,6 +72,18 @@ func (s *Service) StoreObservation(ctx context.Context, writer tenantstore.Write
 		return nil
 	}
 	return s.reconcileTarget(ctx, writer, identity, state, *report, now, supportsLifecycle, releasePublished)
+}
+
+func carryValidReceipt(report *runnerauth.UpdateObservation, stored *runnerauth.UpdateObservation) *runnerauth.UpdateReceipt {
+	if report == nil || stored == nil || stored.Receipt == nil {
+		return nil
+	}
+	candidate := *report
+	candidate.Receipt = stored.Receipt
+	if candidate.Validate() != nil {
+		return nil
+	}
+	return stored.Receipt
 }
 
 func (s *Service) reconcileTarget(ctx context.Context, writer tenantstore.Writer, identity runnerstore.Identity, state runnerstore.UpdateState, report runnerauth.UpdateObservation, now time.Time, lifecycle bool, published bool) error {

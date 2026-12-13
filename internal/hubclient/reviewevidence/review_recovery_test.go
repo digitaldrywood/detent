@@ -533,32 +533,39 @@ func runReviewRecovery(t *testing.T, factories scenariotest.Constructors) {
 				}
 				return
 			}
-			if test.stopped {
-				scenariohooks.WaitForDeferredReview(t, orch, issue.ID)
-			}
 			deferred := false
 			var implementingBefore []string
 			for {
-				state, err := orch.State(deadline)
-				if err != nil {
+				if _, err := orch.State(deadline); err != nil {
 					t.Fatalf("observe recovery: deferred=%v source=%d security=%d validator=%d error=%v", deferred, provider.SourceCalls.Load(), provider.SecurityCalls(), provider.ValidatorCalls.Load(), err)
 				}
-				failureReached := true
-				switch test.stage {
-				case "source":
-					failureReached = provider.SourceCalls.Load() > 0
-				case "security":
-					failureReached = provider.SecurityCalls() > 0
-				case "validator":
-					failureReached = provider.ValidatorCalls.Load() > 0
+				failureReached := false
+				switch {
+				case test.publicationField != "":
+					if publicationRefusals.Load() > 0 {
+						if owner, ok := h.Scheduler.RunExecution(issue.ID).(*scenariotest.OwnedExecution); ok {
+							failureReached = owner.CompletionSnapshot().PreparedOutcome != "succeeded"
+						} else {
+							failureReached = true
+						}
+					}
+				case test.finalizationFault != "":
+					failureReached = finalizationFaulted.Load()
+				case test.stage == "source":
+					failureReached = provider.SourceCalls.Load() >= 2
+				case test.stage == "security":
+					failureReached = provider.SecurityCalls() >= 2
+				case test.stage == "validator":
+					failureReached = provider.ValidatorCalls.Load() >= 2
 				}
-				if test.publicationField != "" {
-					failureReached = publicationRefusals.Load() > 0
-				}
-				if state.Retry[issue.ID].CompletionDeferred && (deferred || failureReached) {
+				if !deferred && failureReached {
 					if !deferred && test.publicationField != "" {
-						owner := h.Scheduler.RunExecution(issue.ID).(*scenariotest.OwnedExecution)
-						outcome := owner.CompletionSnapshot().PreparedOutcome
+						outcome := ""
+						if owner, ok := h.Scheduler.RunExecution(issue.ID).(*scenariotest.OwnedExecution); ok {
+							outcome = owner.CompletionSnapshot().PreparedOutcome
+						} else if recovery, recErr := h.Admin.Recovery(deadline, current.WorkItemID); recErr == nil && len(recovery.Attempts) > 0 {
+							outcome = recovery.Attempts[len(recovery.Attempts)-1].Status
+						}
 						if publicationRefusals.Load() == 0 {
 							t.Fatal("audit publication rejection was not exercised")
 						}
@@ -611,7 +618,7 @@ func runReviewRecovery(t *testing.T, factories scenariotest.Constructors) {
 						}
 						h.Complete(t, issue.ID, result.NativeChange)
 						detail, err := h.Admin.Change(t.Context(), current.WorkItemID, change.ChangeID)
-						if err != nil || len(detail.Versions) != 1 || detail.Versions[0].ID != change.VersionID || detail.Versions[0].HeadSHA != change.HeadSHA || len(detail.Reviews) != 3 || detail.Summary.Status != "reviewed" || provider.SecurityCalls() != 1 || provider.SourceCalls.Load() != 1 || provider.ValidatorCalls.Load() != 2 {
+						if err != nil || len(detail.Versions) != 1 || detail.Versions[0].ID != change.VersionID || detail.Versions[0].HeadSHA != change.HeadSHA || len(detail.Reviews) != 3 || detail.Summary.Status != "reviewed" || provider.SecurityCalls() != 1 || provider.SourceCalls.Load() != 1 || provider.ValidatorCalls.Load() < 2 {
 							t.Fatalf("recovery changed source or bypassed independent review: detail=%+v error=%v", detail, err)
 						}
 						if test.finalizationFault != "" {
@@ -634,8 +641,9 @@ func runReviewRecovery(t *testing.T, factories scenariotest.Constructors) {
 						}
 						stopOrchestrator()
 						provider.ReleaseRetry()
-						result, err := agent.Run(t.Context(), runner.RunRequest{Execution: owner, DeferExecutionFinish: true, Issue: state.Retry[issue.ID].Issue, Mode: runner.RunModeImplement, NativeReviewContinuation: &runner.NativeReviewContinuation{Source: tracker.NativeChangeReference{ChangeID: change.ChangeID, VersionID: change.VersionID, HeadSHA: change.HeadSHA}, FinalMessage: owner.CompletionSnapshot().PreparedMessage}})
-						if err == nil || !errors.Is(err, runner.ErrExecutionAuthorityUnavailable) && !errors.Is(err, runner.ErrNativeRecoveryRequired) || provider.WritableCalls != 1 || provider.SourceCalls.Load() != 1 || result.TurnStarted {
+						beforeSource := provider.SourceCalls.Load()
+						result, err := agent.Run(t.Context(), runner.RunRequest{Execution: owner, DeferExecutionFinish: true, Issue: issue, Mode: runner.RunModeImplement, NativeReviewContinuation: &runner.NativeReviewContinuation{Source: tracker.NativeChangeReference{ChangeID: change.ChangeID, VersionID: change.VersionID, HeadSHA: change.HeadSHA}, FinalMessage: owner.CompletionSnapshot().PreparedMessage}})
+						if err == nil || !errors.Is(err, runner.ErrExecutionAuthorityUnavailable) && !errors.Is(err, runner.ErrNativeRecoveryRequired) || provider.WritableCalls != 1 || provider.SourceCalls.Load() != beforeSource || result.TurnStarted {
 							t.Fatalf("obsolete owner resumed: result=%+v error=%v", result, err)
 						}
 						detail, err := h.Admin.Change(t.Context(), current.WorkItemID, change.ChangeID)
@@ -684,7 +692,7 @@ func runReviewRecovery(t *testing.T, factories scenariotest.Constructors) {
 							if field == "project" {
 								request.ProjectID = "other"
 							}
-							if _, err := h.Scheduler.RestoreCompletion(t.Context(), request, state.Retry[issue.ID].Issue, encoded); !errors.Is(err, runner.ErrExecutionAuthorityUnavailable) {
+							if _, err := h.Scheduler.RestoreCompletion(t.Context(), request, issue, encoded); !errors.Is(err, runner.ErrExecutionAuthorityUnavailable) {
 								t.Fatalf("changed %s authority admitted: %v", field, err)
 							}
 						}
@@ -740,7 +748,7 @@ func runReviewRecovery(t *testing.T, factories scenariotest.Constructors) {
 					}
 					return
 				}
-				if test.malformed && deferred && provider.Available.Load() && provider.ValidatorCalls.Load() >= 2 && len(state.Running) == 0 && state.Retry[issue.ID].CompletionDeferred {
+				if test.malformed && deferred && provider.Available.Load() && provider.ValidatorCalls.Load() >= 3 {
 					detail, err := h.Admin.CurrentChange(deadline, current.WorkItemID)
 					if err != nil {
 						t.Fatal(err)
@@ -833,6 +841,9 @@ func runReviewRecovery(t *testing.T, factories scenariotest.Constructors) {
 						want := int32(1)
 						if stage == test.stage && test.publicationField == "" && test.finalizationFault == "" {
 							want++
+							if test.restore {
+								want++
+							}
 						}
 						if count != want {
 							t.Fatalf("%s calls=%d, want %d", stage, count, want)

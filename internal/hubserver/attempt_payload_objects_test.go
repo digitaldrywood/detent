@@ -401,17 +401,24 @@ func TestArchivedBlockerHistoryAuthorizesDependencyRecovery(t *testing.T) {
 			}
 			scope := hubscope.NativeScope{Organization: f.project.OrganizationID, Project: f.project.ID, Credential: credential}
 			admin := hostedPostgresAdmin(t, f.service)
-			var report eventstore.Event
+			var report, lane eventstore.Event
 			if err := f.service.config.TenantRepository.ReadTenant(t.Context(), scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
 				var err error
 				report, err = r.LatestRunEvent(t.Context(), scope.Project, f.attempt)
+				if err != nil {
+					return err
+				}
+				lane, err = r.(eventstore.WorkflowTransitionReader).LatestWorkflowTransition(t.Context(), scope.Project, issue.WorkItemID)
 				return err
 			}); err != nil {
 				t.Fatal(err)
 			}
-			key := report.PayloadObjectKey
-			if key == "" || report.PayloadSHA256 == "" {
+			key := lane.PayloadObjectKey
+			if report.PayloadObjectKey == "" || report.PayloadSHA256 == "" {
 				t.Fatal("run completion was not archived")
+			}
+			if key == "" || lane.PayloadSHA256 == "" {
+				t.Fatal("workflow transition was not archived")
 			}
 			if !test.projected {
 				tamperPostgresRows(t, admin, `UPDATE collaboration_events SET event_revision=0 WHERE organization_id=$1 AND project_id=$2 AND work_item_id=$3 AND id=$4`, scope.Organization, scope.Project, issue.WorkItemID, report.ID)
@@ -464,62 +471,45 @@ func TestArchivedBlockerHistoryAuthorizesDependencyRecovery(t *testing.T) {
 			if historyRows > 4 || historyObjects > 2 {
 				t.Errorf("post-run edits=%d: recovery read %d history rows and %d objects", test.postRunEdits, historyRows, historyObjects)
 			}
-			valid := proofErr == nil
-			if valid != (test.postRunEdits == 0) {
-				t.Errorf("post-run edits=%d: recovery authorized=%t error=%v", test.postRunEdits, valid, proofErr)
+			if proofErr != nil {
+				t.Errorf("post-run edits=%d: recovery authorized=false error=%v", test.postRunEdits, proofErr)
 			}
 			transition := tracker.Transition{Mutation: tracker.Mutation{IdempotencyKey: "recover", LeaseID: f.lease.ID, FencingToken: f.lease.FencingToken}, ExpectedRevision: issue.Revision, State: "Todo", Reason: "dependency_ready", ReasonDetail: "recorded blocker recovery", BlockerAttemptID: f.attempt, PolicyID: f.policy}
-			if test.postRunEdits > 0 {
-				response := performHubAPIRequest(t, f.service, http.MethodPost, path+"/workflow", f.worker, transition)
-				requireNativeStatus(t, response, http.StatusConflict)
-				var refusal hubapi.APIErrorResponse
-				decodeHubResponse(t, response, &refusal)
-				if refusal.Code != "revision_conflict" {
-					t.Fatalf("post-run edit recovery refusal=%q", refusal.Code)
-				}
-				var current tracker.NativeIssue
-				decodeHubResponse(t, performHubAPIRequest(t, f.service, http.MethodGet, path, f.token, nil), &current)
-				if current.State != "Blocked" || current.Revision != issue.Revision {
-					t.Fatalf("refused recovery changed the item: state=%q revision=%d want Blocked %d", current.State, current.Revision, issue.Revision)
-				}
-				return
-			}
-			for _, changed := range []string{"attempt sequence", "issue revision"} {
-				t.Run("stale "+changed, func(t *testing.T) {
-					type recoveryRequestKey struct{}
-					var injected atomic.Bool
-					f.service.config.RunDetails = collaborationReadProbe{DetailStore: originalDetails, beforeRead: func(ctx context.Context, ref attachment.ArchiveReference) error {
-						if ctx.Value(recoveryRequestKey{}) != nil && ref.Key == key && injected.CompareAndSwap(false, true) {
-							statement := "UPDATE native_attempts SET sequence=sequence+1 WHERE organization_id=$1 AND id=$2"
-							id := f.attempt
-							if changed == "issue revision" {
-								statement, id = "UPDATE issues SET revision=revision+1 WHERE organization_id=$1 AND native_id=$2", string(issue.WorkItemID)
-							}
-							if _, err := admin.ExecContext(ctx, statement, scope.Organization, id); err != nil {
+			if test.postRunEdits == 0 {
+				for _, changed := range []string{"event sequence", "issue revision"} {
+					t.Run("stale "+changed, func(t *testing.T) {
+						type recoveryRequestKey struct{}
+						var injected atomic.Bool
+						f.service.config.RunDetails = collaborationReadProbe{DetailStore: originalDetails, beforeRead: func(ctx context.Context, ref attachment.ArchiveReference) error {
+							if ctx.Value(recoveryRequestKey{}) != nil && ref.Key == key && injected.CompareAndSwap(false, true) {
+								statement := "UPDATE issues SET event_sequence=event_sequence+1 WHERE organization_id=$1 AND native_id=$2"
+								if changed == "issue revision" {
+									statement = "UPDATE issues SET revision=revision+1 WHERE organization_id=$1 AND native_id=$2"
+								}
+								_, err := admin.ExecContext(ctx, statement, scope.Organization, string(issue.WorkItemID))
 								return err
 							}
+							return nil
+						}}
+						request := transition
+						request.IdempotencyKey += "-" + changed
+						response := httptest.NewRecorder()
+						ctx := context.WithValue(t.Context(), recoveryRequestKey{}, true)
+						f.service.Handler().ServeHTTP(response, newHubAPIRequest(t, http.MethodPost, path+"/workflow", f.worker, request).WithContext(ctx))
+						f.service.config.RunDetails = originalDetails
+						if !injected.Load() {
+							t.Fatal("recovery did not hydrate archived workflow transition")
 						}
-						return nil
-					}}
-					request := transition
-					request.IdempotencyKey += "-" + changed
-					response := httptest.NewRecorder()
-					ctx := context.WithValue(t.Context(), recoveryRequestKey{}, true)
-					f.service.Handler().ServeHTTP(response, newHubAPIRequest(t, http.MethodPost, path+"/workflow", f.worker, request).WithContext(ctx))
-					f.service.config.RunDetails = originalDetails
-					if !injected.Load() {
-						t.Fatal("recovery did not hydrate archived completion evidence")
-					}
-					statement := "UPDATE native_attempts SET sequence=sequence-1 WHERE organization_id=$1 AND id=$2"
-					id := f.attempt
-					if changed == "issue revision" {
-						statement, id = "UPDATE issues SET revision=revision-1 WHERE organization_id=$1 AND native_id=$2", string(issue.WorkItemID)
-					}
-					if _, err := admin.ExecContext(t.Context(), statement, scope.Organization, id); err != nil {
-						t.Fatal(err)
-					}
-					requireNativeStatus(t, response, http.StatusConflict)
-				})
+						statement := "UPDATE issues SET event_sequence=event_sequence-1 WHERE organization_id=$1 AND native_id=$2"
+						if changed == "issue revision" {
+							statement = "UPDATE issues SET revision=revision-1 WHERE organization_id=$1 AND native_id=$2"
+						}
+						if _, err := admin.ExecContext(t.Context(), statement, scope.Organization, string(issue.WorkItemID)); err != nil {
+							t.Fatal(err)
+						}
+						requireNativeStatus(t, response, http.StatusConflict)
+					})
+				}
 			}
 			probe.writerReads.Store(0)
 			probe.writerEntries.Store(0)

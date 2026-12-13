@@ -284,6 +284,7 @@ func TestRunnerProjectsAssignmentRefresh(t *testing.T) {
 				}, func(context.Context, workflowconfig.AgentBackend) bool { return true }, emit...)
 			}
 			source := filepath.Join(root, "source")
+			tracePath := filepath.Join(root, "prj_later-setup-trace")
 			checkout(t, source)
 			cloneCalls := 0
 			p.checkout = func(ctx context.Context, selected globalconfig.Project, url string) error {
@@ -318,9 +319,35 @@ func TestRunnerProjectsAssignmentRefresh(t *testing.T) {
 					if err := os.WriteFile(filepath.Join(target, "WORKFLOW.md"), []byte(workflow), 0600); err != nil {
 						return err
 					}
-					script := "printf 'setup\\n' >> trace\n"
+					script := "printf 'setup\\n' >> " + tracePath + "\n"
 					if test.setupFailure {
-						script = "exit 7\n"
+						rest := strings.Join([]string{
+							"      \"session=cli-tuple-trunc-9\"",
+							"    ]",
+							"  ]",
+							"}",
+							"{\n  \"password\":\n    \"cli-pw-nl-9\"\n}",
+							"password: |\n  cli-yml-pw-9",
+							"password: # configured by CI\n  cli-yml-cmt-9",
+							"password: cli-yml-word1 cli-yml-word2 cli-yml-word3",
+							"API_KEY=secret-cli-value",
+							`{"headers":{"Cookie":"session=cli-cookie-9"}}`,
+							"{\n  \"headers\": {\n    \"Cookie\": [\n      \"session=cli-ml-cookie-9\"\n    ]\n  }\n}",
+							`{"headers":[{"name":"Cookie","value":"session=cli-nv-cookie-9"}]}`,
+							"{\n  \"headers\": [\n    {\n      \"name\": \"Cookie\",\n      \"value\":\n        \"session=cli-nv-nl-cookie-9\"\n    }\n  ]\n}",
+						}, "\n") + "\n"
+						tailErr := "MODULE_NOT_FOUND: missing helper\n"
+						tailPadLen := 1500 - 305 - len(tailErr)
+						tailPad := strings.Repeat("pad ", (tailPadLen-1)/4)
+						tailPad += strings.Repeat(" ", tailPadLen-1-len(tailPad)) + "\n"
+						payload := strings.Repeat("p", 200) + "\n{\n  \"headers\": [\n    [\n      \"Cookie\",\n" + rest + tailPad + tailErr
+						if err := os.WriteFile(filepath.Join(target, "setup-stderr.txt"), []byte(payload), 0600); err != nil {
+							return err
+						}
+						if err := runGit("add", "setup-stderr.txt"); err != nil {
+							return err
+						}
+						script = "cat setup-stderr.txt >&2\nexit 7\n"
 					}
 					if err := os.WriteFile(filepath.Join(target, "setup.sh"), []byte(script), 0600); err != nil {
 						return err
@@ -446,6 +473,12 @@ func TestRunnerProjectsAssignmentRefresh(t *testing.T) {
 			if test.cloneFailure && p.checks["prj_later"].CheckoutFix != "gh auth login" {
 				t.Fatalf("missing authentication command: %+v", p.checks["prj_later"])
 			}
+			if test.setupFailure {
+				problems := p.reportedProblems()
+				if len(problems) != 1 || !strings.Contains(problems[0].ErrorOutput, "MODULE_NOT_FOUND") || !strings.Contains(problems[0].ErrorOutput, "[output truncated]") || strings.Contains(problems[0].ErrorOutput, "secret-cli-value") || strings.Contains(problems[0].ErrorOutput, "cli-cookie-9") || strings.Contains(problems[0].ErrorOutput, "cli-ml-cookie-9") || strings.Contains(problems[0].ErrorOutput, "cli-nv-cookie-9") || strings.Contains(problems[0].ErrorOutput, "cli-nv-nl-cookie-9") || strings.Contains(problems[0].ErrorOutput, "cli-pw-nl-9") || strings.Contains(problems[0].ErrorOutput, "cli-yml-pw-9") || strings.Contains(problems[0].ErrorOutput, "cli-yml-cmt-9") || strings.Contains(problems[0].ErrorOutput, "cli-yml-word1") || strings.Contains(problems[0].ErrorOutput, "cli-yml-word2") || strings.Contains(problems[0].ErrorOutput, "cli-yml-word3") || strings.Contains(problems[0].ErrorOutput, "cli-tuple-trunc-9") {
+					t.Fatalf("setup failure problem diagnostics = %+v", problems)
+				}
+			}
 			if !failed && !p.checks["prj_later"].Passed() {
 				t.Fatalf("newly routed project checks did not pass: %+v", p.checks["prj_later"])
 			}
@@ -454,7 +487,7 @@ func TestRunnerProjectsAssignmentRefresh(t *testing.T) {
 			}
 			later := filepath.Join(workspaceRoot, "prj_later")
 			if test.setupFailure {
-				if err := os.WriteFile(filepath.Join(later, "setup.sh"), []byte("printf 'setup\\n' >> trace\n"), 0600); err != nil {
+				if err := os.WriteFile(filepath.Join(later, "setup.sh"), []byte("printf 'setup\\n' >> "+tracePath+"\n"), 0600); err != nil {
 					t.Fatal(err)
 				}
 				runDoctorWorkflowSourceGit(t, later, "add", "setup.sh")
@@ -473,7 +506,7 @@ func TestRunnerProjectsAssignmentRefresh(t *testing.T) {
 			if cloneCalls != wantClones || p.checks["prj_later"].Setup != "passed" || p.checks["prj_later"].CheckoutMessage != "" || applied.Client.NativeProjects["prj_later"] != "prj_later" {
 				t.Fatalf("resume: clones %d, checks %+v, configuration %+v", cloneCalls, p.checks, applied.Client.NativeProjects)
 			}
-			trace, err := os.ReadFile(filepath.Join(later, "trace"))
+			trace, err := os.ReadFile(tracePath)
 			if err != nil || strings.Count(string(trace), "\n") != 1 {
 				t.Fatalf("hook did not run exactly once: %q %v", trace, err)
 			}
