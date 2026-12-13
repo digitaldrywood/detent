@@ -31,6 +31,25 @@ import (
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
+type staticReconcileBackend struct {
+	owner string
+	name  string
+}
+
+func (b staticReconcileBackend) Reconcile(_ context.Context, request hubserver.ReconcileRequest) (hubserver.ReconcileSnapshot, error) {
+	if request.Mode != "" {
+		return hubserver.ReconcileSnapshot{}, errors.New("background reconciliation disabled in webhook fixture")
+	}
+	return hubserver.ReconcileSnapshot{
+		Repository: hubserver.RepositorySource{
+			NodeID:    "R_example",
+			Owner:     b.owner,
+			Name:      b.name,
+			UpdatedAt: time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC),
+		},
+	}, nil
+}
+
 func TestScheduledWebhookImportEndToEnd(t *testing.T) {
 	t.Parallel()
 	const repository = "example-org/example-project"
@@ -120,9 +139,7 @@ func TestScheduledWebhookImportEndToEnd(t *testing.T) {
 				body += "\n<!-- detent:no-dispatch -->"
 			}
 			path := "/repos/" + repository + "/actions/runs/123/attempts/1"
-			client := &scriptedRESTClient{t: t, steps: []restStep{
-				{method: http.MethodGet, path: "/repos/" + repository, response: map[string]any{"id": 1, "node_id": "R_example", "name": name, "owner": map[string]string{"login": owner}, "updated_at": "2026-10-01T00:00:00Z"}},
-			}}
+			client := &scriptedRESTClient{t: t}
 			if !test.unavailableVerifier {
 				client.steps = append(client.steps, restStep{method: http.MethodGet, path: path, response: map[string]any{"id": 123, "run_attempt": 1, "path": test.workflow, "head_sha": sha, "head_branch": test.branch, "event": "schedule", "repository": map[string]string{"full_name": runRepository}, "head_repository": map[string]string{"full_name": headRepository}}})
 				if test.state == "Todo" {
@@ -131,7 +148,7 @@ func TestScheduledWebhookImportEndToEnd(t *testing.T) {
 			} else if test.state != "Todo" && !test.unauthenticated && test.author == "" && !test.noDispatch && !strings.Contains(strings.Join(test.labels, ","), "requires-human-review") {
 				client.steps = append(client.steps, restStep{method: http.MethodGet, path: path, err: errors.New("actions verifier unavailable")})
 			}
-			service, err := openGitHubService(t, hubserver.Config{InitialAdminToken: []byte(token), GitHubWebhookSecret: []byte(secret), ImportBackend: hubgithub.NewImporter(client), ReconcileBackend: hubgithub.NewReconciler(client), Content: newContentStore(), Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+			service, err := openGitHubService(t, hubserver.Config{InitialAdminToken: []byte(token), GitHubWebhookSecret: []byte(secret), ImportBackend: hubgithub.NewImporter(client), ReconcileBackend: staticReconcileBackend{owner: owner, name: name}, WebhookMaintenanceInterval: time.Hour, Content: newContentStore(), Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -550,13 +567,12 @@ func TestScheduledWebhookImportEndToEnd(t *testing.T) {
 				body := issueorigin.Stamp(defaultCriteria+"\n\n## Diagnostic evidence\nExpected a healthy worker; got cancellation.", issueorigin.Origin{Kind: "doctor", Instance: "github-actions", Source: evidence.RunURL, Fingerprint: "scheduled-label-verify"}) + evidence.Stamp()
 				definition := "## Issue Contract\n- Acceptance criteria\n- Must not break\n- How we know it worked\n- Invariants touched\n- Safety regression\n"
 				client := &scriptedRESTClient{t: t, steps: []restStep{
-					{method: http.MethodGet, path: "/repos/" + repository, response: map[string]any{"id": 1, "node_id": "R_example", "name": name, "owner": map[string]string{"login": owner}, "updated_at": "2026-10-01T00:00:00Z"}},
 					{method: http.MethodGet, path: "/repos/" + repository + "/actions/runs/123/attempts/1", err: errors.New("actions verifier unavailable")},
 				}}
 				if tc.extraSteps != nil {
 					client.steps = append(client.steps, tc.extraSteps(repository, body)...)
 				}
-				service, err := openGitHubService(t, hubserver.Config{InitialAdminToken: []byte(token), GitHubWebhookSecret: []byte(secret), ImportBackend: hubgithub.NewImporter(client), ReconcileBackend: hubgithub.NewReconciler(client), Content: newContentStore(), Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+				service, err := openGitHubService(t, hubserver.Config{InitialAdminToken: []byte(token), GitHubWebhookSecret: []byte(secret), ImportBackend: hubgithub.NewImporter(client), ReconcileBackend: staticReconcileBackend{owner: owner, name: name}, WebhookMaintenanceInterval: time.Hour, Content: newContentStore(), Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
 				if err != nil {
 					t.Fatal(err)
 				}
