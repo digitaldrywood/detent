@@ -78,6 +78,8 @@ type RemoteCheckJobRenewRequest struct {
 	RunnerID            string `json:"runner_id"`
 	LeaseToken          string `json:"lease_token"`
 	LeaseDurationSecond int    `json:"lease_duration_seconds,omitempty"`
+	OutputSummary       string `json:"output_summary,omitempty"`
+	OutputTruncated     bool   `json:"output_truncated,omitempty"`
 }
 
 type RemoteCheckJobRenewResponse struct {

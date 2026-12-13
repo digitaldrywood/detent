@@ -5,7 +5,11 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -18,6 +22,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/policy"
 	"github.com/digitaldrywood/detent/internal/procgroup"
 	"github.com/digitaldrywood/detent/internal/runner"
+	"github.com/digitaldrywood/detent/internal/runner/remotecheck"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
 	sessionmodel "github.com/digitaldrywood/detent/internal/runnersession/model"
 	"github.com/digitaldrywood/detent/internal/store"
@@ -2221,4 +2226,375 @@ func (*phasePublishingSessionStore) RecordUsageEvent(context.Context, store.Usag
 
 func (*phasePublishingSessionStore) ReconcileSessionFinalization(context.Context, int64, *sessionmodel.Finalization) error {
 	return nil
+}
+
+type remoteGateHubClient struct {
+	mu          sync.Mutex
+	job         tracker.RemoteCheckJob
+	submitted   chan struct{}
+	claimed     bool
+	renewCount  int
+	lastRenewAt time.Time
+}
+
+func (h *remoteGateHubClient) SubmitRemoteCheckJob(_ context.Context, req tracker.RemoteCheckJobSubmitRequest) (tracker.RemoteCheckJob, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	now := time.Now().UTC()
+	h.job = tracker.RemoteCheckJob{
+		JobID:               "chk_remote_gate",
+		IdempotencyKey:      req.IdempotencyKey,
+		WorkItemID:          req.WorkItemID,
+		HeadSHA:             req.HeadSHA,
+		BaseSHA:             req.BaseSHA,
+		GitRef:              req.GitRef,
+		Command:             req.Command,
+		RequestedByRunnerID: "runner_req_1",
+		Status:              tracker.RemoteCheckJobStatusQueued,
+		MaxAttempts:         2,
+		CreatedAt:           now,
+		UpdatedAt:           now,
+	}
+	select {
+	case <-h.submitted:
+	default:
+		close(h.submitted)
+	}
+	return h.job, nil
+}
+
+func (h *remoteGateHubClient) GetRemoteCheckJob(_ context.Context, _ string) (tracker.RemoteCheckJob, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.job, nil
+}
+
+func (h *remoteGateHubClient) ClaimNextRemoteCheckJob(_ context.Context, req tracker.RemoteCheckJobClaimRequest) (tracker.RemoteCheckJob, bool, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.claimed || h.job.JobID == "" || h.job.Status != tracker.RemoteCheckJobStatusQueued {
+		return tracker.RemoteCheckJob{}, false, nil
+	}
+	now := time.Now().UTC()
+	expires := now.Add(time.Duration(req.LeaseDurationSecond) * time.Second)
+	h.claimed = true
+	h.job.Status = tracker.RemoteCheckJobStatusRunning
+	h.job.Attempt++
+	h.job.ClaimedByRunnerID = req.RunnerID
+	h.job.LeaseToken = "tok_remote_1"
+	h.job.LeaseExpiresAt = &expires
+	h.job.OutputSummary = ""
+	h.job.OutputTruncated = false
+	h.job.StartedAt = &now
+	h.job.UpdatedAt = now
+	return h.job, true, nil
+}
+
+func (h *remoteGateHubClient) RenewRemoteCheckJobLease(_ context.Context, _ string, req tracker.RemoteCheckJobRenewRequest) (tracker.RemoteCheckJobRenewResponse, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.job.Status == tracker.RemoteCheckJobStatusCancelled {
+		jobCopy := h.job
+		return tracker.RemoteCheckJobRenewResponse{Job: &jobCopy, Cancelled: true}, nil
+	}
+	now := time.Now().UTC()
+	expires := now.Add(time.Duration(req.LeaseDurationSecond) * time.Second)
+	h.renewCount++
+	h.lastRenewAt = now
+	h.job.LeaseExpiresAt = &expires
+	h.job.UpdatedAt = now
+	if req.OutputSummary != "" {
+		h.job.OutputSummary = req.OutputSummary
+		h.job.OutputTruncated = req.OutputTruncated
+	}
+	jobCopy := h.job
+	return tracker.RemoteCheckJobRenewResponse{Job: &jobCopy}, nil
+}
+
+func (h *remoteGateHubClient) CompleteRemoteCheckJob(_ context.Context, _ string, req tracker.RemoteCheckJobCompleteRequest) (tracker.RemoteCheckJob, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	now := time.Now().UTC()
+	code := req.ExitCode
+	h.job.ExitCode = &code
+	h.job.OutputSummary = req.OutputSummary
+	h.job.OutputTruncated = req.OutputTruncated
+	h.job.RunnerOS = req.RunnerOS
+	h.job.RunnerArch = req.RunnerArch
+	h.job.GoVersion = req.GoVersion
+	h.job.FailureAttribution = req.FailureAttribution
+	h.job.FinishedAt = &now
+	h.job.UpdatedAt = now
+	if req.ExitCode == 0 && req.FailureAttribution == "" {
+		h.job.Status = tracker.RemoteCheckJobStatusCompleted
+	} else {
+		h.job.Status = tracker.RemoteCheckJobStatusFailed
+	}
+	return h.job, nil
+}
+
+func (h *remoteGateHubClient) CancelRemoteCheckJob(_ context.Context, _ string) (tracker.RemoteCheckJob, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	now := time.Now().UTC()
+	h.job.Status = tracker.RemoteCheckJobStatusCancelled
+	h.job.UpdatedAt = now
+	return h.job, nil
+}
+
+func TestClaimStateFinalizationRemoteGateOutputAndSilence(t *testing.T) {
+	gitPath, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatalf("LookPath(git): %v", err)
+	}
+	binDir := t.TempDir()
+	if err := os.Symlink(gitPath, filepath.Join(binDir, "git")); err != nil {
+		t.Fatalf("symlink git: %v", err)
+	}
+	t.Setenv("PATH", binDir)
+	origObserve := observeAttemptWorkers
+	t.Cleanup(func() { observeAttemptWorkers = origObserve })
+	observeAttemptWorkers = func(_ []procgroup.Identity) ([]procgroup.Observation, error) {
+		return []procgroup.Observation{{Alive: true, GroupObserved: true, ProcessCount: 1, ChildCount: 1}}, nil
+	}
+
+	root := t.TempDir()
+	bare := filepath.Join(root, "remote.git")
+	work := filepath.Join(root, "work")
+	sprite := filepath.Join(root, "sprite")
+	runGit := func(dir string, args ...string) string {
+		t.Helper()
+		cmd := exec.CommandContext(t.Context(), "git", args...)
+		cmd.Dir = dir
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v (%s)", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	runGit(root, "init", "--bare", bare)
+	runGit(root, "clone", bare, work)
+	runGit(work, "config", "user.name", "Test")
+	runGit(work, "config", "user.email", "test@example.com")
+	if err := os.WriteFile(filepath.Join(work, "a.go"), []byte("package a\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGit(work, "add", ".")
+	runGit(work, "commit", "-m", "init")
+	runGit(work, "push", "origin", "HEAD:refs/heads/main")
+	headSHA := runGit(work, "rev-parse", "HEAD")
+	runGit(root, "clone", bare, sprite)
+
+	synctest.Test(t, func(t *testing.T) {
+		t0 := time.Now().UTC()
+		const leaseTTL = 10 * time.Minute
+
+		ctx, cancel := context.WithCancelCause(t.Context())
+		defer cancel(nil)
+
+		supported := true
+		workerProc := tracker.NativeAttemptWorker{
+			PID:       4242,
+			PGID:      4242,
+			StartedAt: t0,
+			StartKey:  "start-4242",
+		}
+		e := &nativeExecution{
+			scheduler: &executionAuthority{
+				leaseTTL: leaseTTL,
+				now:      func() time.Time { return time.Now().UTC() },
+			},
+			worker:             &workerProc,
+			cancel:             cancel,
+			supervisorCause:    func() error { return context.Cause(ctx) },
+			runtimeSupported:   &supported,
+			runtimePublishedAt: t0,
+			data: tracker.NativeRunData{
+				Runtime: &tracker.NativeRuntimeObservation{
+					Phase:       "implementation",
+					HeartbeatAt: t0,
+					Phases:      []tracker.NativePhase{{Name: "implementation", StartedAt: t0}},
+				},
+			},
+		}
+
+		hub := &remoteGateHubClient{submitted: make(chan struct{})}
+		cmdStarted := make(chan struct{})
+		emit := make(chan string, 1)
+
+		remoteWorker := &remotecheck.Worker{
+			Client:          hub,
+			Checkout:        &remotecheck.WarmCheckout{Dir: sprite, CacheBaseDir: filepath.Join(root, "sprite-cache")},
+			RunnerID:        "runner_sprite_1",
+			RunnerOS:        "linux",
+			RunnerArch:      "amd64",
+			Capabilities:    []string{"gate"},
+			AllowedCommands: []string{"make check-landing"},
+			LeaseSeconds:    120,
+			RenewInterval:   30 * time.Second,
+			RunCommand: func(cmdCtx context.Context, _ string, _ []string, _ string) (int, string, error) {
+				observe := remotecheck.OutputObserverFromContext(cmdCtx)
+				if observe == nil {
+					return 1, "", errors.New("missing remote output observer")
+				}
+				close(cmdStarted)
+				var all strings.Builder
+				for {
+					select {
+					case <-cmdCtx.Done():
+						return 1, all.String(), cmdCtx.Err()
+					case chunk := <-emit:
+						all.WriteString(chunk)
+						observe([]byte(chunk))
+					}
+				}
+			},
+		}
+
+		workerDone := make(chan error, 1)
+		go func() {
+			select {
+			case <-ctx.Done():
+				workerDone <- nil
+				return
+			case <-hub.submitted:
+			}
+			_, wErr := remoteWorker.RunOnce(t.Context())
+			workerDone <- wErr
+		}()
+
+		ws := &silentReviewWorkspace{
+			info:    workspace.Info{Path: work, Key: "native", Branch: "native"},
+			headSHA: headSHA,
+		}
+		r, err := runner.NewRunner(runner.Dependencies{
+			ProcessSource: func(context.Context, string) ([]int, error) { return nil, nil },
+			Workflow: config.Workflow{
+				Config: config.Config{
+					Agent: config.Agent{
+						MaxSessionDurationMS: int((40 * time.Minute).Milliseconds()),
+					},
+					Gate: gate.Config{
+						Run:             "make check-landing",
+						AutomatedReview: gate.AutomatedReviewOff,
+						Validator:       gate.ValidatorConfig{Enabled: false},
+					},
+				},
+				Prompt: "Implement the change",
+			},
+			Workspace:         ws,
+			AgentBackend:      &silentReviewAgent{started: make(chan struct{}), activitySent: make(chan struct{})},
+			RemoteCheckClient: hub,
+		})
+		if err != nil {
+			t.Fatalf("NewRunner() error = %v", err)
+		}
+
+		execStub := &silentReviewExecution{exec: e, headSHA: headSHA}
+		runDone := make(chan error, 1)
+		go func() {
+			_, runErr := r.Run(ctx, runner.RunRequest{
+				Execution: execStub,
+				Mode:      runner.RunModeImplement,
+				Issue: connector.Issue{
+					ID:          "wi_example",
+					Identifier:  "prj_example#1",
+					State:       "In Progress",
+					Description: "## Acceptance criteria\n- Verify remote gate output activity and silence expiry",
+				},
+			})
+			runDone <- runErr
+		}()
+		t.Cleanup(func() {
+			cancel(errors.New("test cleanup"))
+		})
+
+		select {
+		case <-cmdStarted:
+		case err := <-runDone:
+			t.Fatalf("r.Run exited before remote gate started: %v", err)
+		}
+		synctest.Wait()
+
+		var lastHeartbeat time.Time
+		for _, step := range []struct {
+			wait time.Duration
+			line string
+		}{
+			{4 * time.Minute, "minute-4 output\n"},
+			{4 * time.Minute, "minute-8 output\n"},
+			{4 * time.Minute, "minute-12 output\n"},
+		} {
+			time.Sleep(step.wait)
+			synctest.Wait()
+			emit <- step.line
+			synctest.Wait()
+			time.Sleep(40 * time.Second)
+			synctest.Wait()
+
+			state, err := e.ClaimState(t.Context())
+			if err != nil {
+				t.Fatalf("ClaimState() after %q error = %v", step.line, err)
+			}
+			if state.Override != 1 || ctx.Err() != nil {
+				t.Fatalf("active remote gate with output expired at %v: override=%d cause=%v", time.Now().UTC().Sub(t0), state.Override, context.Cause(ctx))
+			}
+			e.mu.Lock()
+			gotPhase := e.data.Runtime.Phase
+			gotHeartbeat := e.data.Runtime.HeartbeatAt
+			e.mu.Unlock()
+			if gotPhase != "finalizing" {
+				t.Fatalf("phase during active remote gate = %q, want %q", gotPhase, "finalizing")
+			}
+			if !gotHeartbeat.After(lastHeartbeat) {
+				t.Fatalf("HeartbeatAt after %q did not advance: prev=%v got=%v", step.line, lastHeartbeat, gotHeartbeat)
+			}
+			lastHeartbeat = gotHeartbeat
+		}
+
+		hub.mu.Lock()
+		renewsBeforeSilence := hub.renewCount
+		hub.mu.Unlock()
+
+		for minute := 1; minute < int(leaseTTL/time.Minute); minute++ {
+			time.Sleep(time.Minute)
+			synctest.Wait()
+			state, err := e.ClaimState(t.Context())
+			if err != nil {
+				t.Fatalf("ClaimState() during silence +%dm error = %v", minute, err)
+			}
+			if state.Override != 1 || ctx.Err() != nil {
+				t.Fatalf("ClaimState() during silence +%dm reaped early: override=%d cause=%v", minute, state.Override, context.Cause(ctx))
+			}
+			e.mu.Lock()
+			gotHeartbeat := e.data.Runtime.HeartbeatAt
+			e.mu.Unlock()
+			if !gotHeartbeat.Equal(lastHeartbeat) {
+				t.Fatalf("silent lease renewal at +%dm moved HeartbeatAt to %v, want preserved %v", minute, gotHeartbeat, lastHeartbeat)
+			}
+		}
+
+		hub.mu.Lock()
+		renewsAfterSilence := hub.renewCount
+		hub.mu.Unlock()
+		if renewsAfterSilence <= renewsBeforeSilence {
+			t.Fatalf("expected remote check lease renewals during silence: before=%d after=%d", renewsBeforeSilence, renewsAfterSilence)
+		}
+
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		state, err := e.ClaimState(t.Context())
+		if err != nil {
+			t.Fatalf("ClaimState() at TTL expiry error = %v", err)
+		}
+		if state.Override != -1 {
+			t.Fatalf("silent remote gate override at TTL expiry = %d, want -1", state.Override)
+		}
+		if !errors.Is(context.Cause(ctx), runner.ErrWorkerProcessReap) {
+			t.Fatalf("silent remote gate cancel cause = %v, want ErrWorkerProcessReap", context.Cause(ctx))
+		}
+
+		<-runDone
+		<-workerDone
+	})
 }

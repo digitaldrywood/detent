@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/digitaldrywood/detent/internal/procgroup"
 	"github.com/digitaldrywood/detent/internal/runtimeoutput"
@@ -17,12 +18,13 @@ import (
 )
 
 const (
-	defaultWorkerLeaseSec       = 120
-	defaultWorkerRenewEvery     = 30 * time.Second
-	defaultWorkerOutputLimit    = 64 << 10
-	defaultWorkerBufferLimit    = 256 << 10
-	defaultCompleteTimeout      = 15 * time.Second
-	maxConsecutiveRenewFailures = 3
+	defaultWorkerLeaseSec        = 120
+	defaultWorkerRenewEvery      = 30 * time.Second
+	defaultWorkerOutputLimit     = 64 << 10
+	defaultWorkerLiveOutputLimit = 4 << 10
+	defaultWorkerBufferLimit     = 256 << 10
+	defaultCompleteTimeout       = 15 * time.Second
+	maxConsecutiveRenewFailures  = 3
 )
 
 const (
@@ -32,6 +34,26 @@ const (
 )
 
 type CommandRunner func(ctx context.Context, dir string, env []string, command string) (exitCode int, output string, err error)
+
+type outputObserverContextKey struct{}
+
+func WithOutputObserver(ctx context.Context, observer func([]byte)) context.Context {
+	if observer == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, outputObserverContextKey{}, observer)
+}
+
+func OutputObserverFromContext(ctx context.Context) func([]byte) {
+	if ctx == nil {
+		return nil
+	}
+	observer, ok := ctx.Value(outputObserverContextKey{}).(func([]byte))
+	if !ok {
+		return nil
+	}
+	return observer
+}
 
 type Worker struct {
 	Client          Client
@@ -125,6 +147,9 @@ func (w *Worker) RunOnce(ctx context.Context) (bool, error) {
 	defer cancelRun()
 
 	var stopReason atomic.Int32
+	liveOutput := &liveOutputTracker{
+		buf: boundedBuffer{limit: defaultWorkerLiveOutputLimit * 2},
+	}
 	renewEvery := w.RenewInterval
 	if renewEvery <= 0 {
 		renewEvery = defaultWorkerRenewEvery
@@ -140,11 +165,18 @@ func (w *Worker) RunOnce(ctx context.Context) (bool, error) {
 			case <-runCtx.Done():
 				return
 			case <-ticker.C:
-				resp, renewErr := w.Client.RenewRemoteCheckJobLease(runCtx, job.JobID, tracker.RemoteCheckJobRenewRequest{
+				renewReq := tracker.RemoteCheckJobRenewRequest{
 					RunnerID:            w.RunnerID,
 					LeaseToken:          job.LeaseToken,
 					LeaseDurationSecond: leaseSec,
-				})
+				}
+				var reportedBytes int64
+				if summary, truncated, observedBytes, ok := liveOutput.pendingSnapshot(); ok {
+					renewReq.OutputSummary = summary
+					renewReq.OutputTruncated = truncated
+					reportedBytes = observedBytes
+				}
+				resp, renewErr := w.Client.RenewRemoteCheckJobLease(runCtx, job.JobID, renewReq)
 				if renewErr != nil {
 					consecutiveFailures++
 					if consecutiveFailures >= maxConsecutiveRenewFailures {
@@ -153,6 +185,9 @@ func (w *Worker) RunOnce(ctx context.Context) (bool, error) {
 						return
 					}
 					continue
+				}
+				if reportedBytes > 0 {
+					liveOutput.markReported(reportedBytes)
 				}
 				consecutiveFailures = 0
 				if resp.Cancelled {
@@ -191,7 +226,8 @@ func (w *Worker) RunOnce(ctx context.Context) (bool, error) {
 				execFn = defaultShellCommandRunner
 			}
 			var execErr error
-			exitCode, output, execErr = execFn(runCtx, w.Checkout.Dir, prep.Env, job.Command)
+			execCtx := WithOutputObserver(runCtx, liveOutput.observe)
+			exitCode, output, execErr = execFn(execCtx, w.Checkout.Dir, prep.Env, job.Command)
 			if execErr != nil {
 				if output == "" {
 					output = execErr.Error()
@@ -274,25 +310,90 @@ func (w *Worker) RunLoop(ctx context.Context, pollInterval time.Duration) error 
 	}
 }
 
+type liveOutputTracker struct {
+	mu                sync.Mutex
+	buf               boundedBuffer
+	totalBytes        int64
+	lastReportedBytes int64
+}
+
+func (t *liveOutputTracker) observe(p []byte) {
+	if len(p) == 0 {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.buf.append(p)
+	t.totalBytes += int64(len(p))
+}
+
+func (t *liveOutputTracker) pendingSnapshot() (summary string, truncated bool, observedBytes int64, ok bool) {
+	t.mu.Lock()
+	if t.totalBytes == t.lastReportedBytes {
+		t.mu.Unlock()
+		return "", false, 0, false
+	}
+	raw := string(t.buf.data)
+	observedBytes = t.totalBytes
+	t.mu.Unlock()
+
+	redacted := tracker.RedactGateOutput(strings.ToValidUTF8(raw, ""))
+	summary, truncated = boundedUTF8Tail(redacted, defaultWorkerLiveOutputLimit)
+	if observedBytes > int64(len(raw)) {
+		truncated = true
+	}
+	if summary == "" {
+		return "", false, 0, false
+	}
+	return summary, truncated, observedBytes, true
+}
+
+func (t *liveOutputTracker) markReported(observedBytes int64) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if observedBytes > t.lastReportedBytes {
+		t.lastReportedBytes = observedBytes
+	}
+}
+
+func boundedUTF8Tail(s string, maxBytes int) (string, bool) {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s, false
+	}
+	start := len(s) - maxBytes
+	for start < len(s) && !utf8.RuneStart(s[start]) {
+		start++
+	}
+	return s[start:], true
+}
+
 type boundedBuffer struct {
-	limit int
-	data  []byte
+	limit   int
+	data    []byte
+	onWrite func([]byte)
 }
 
 func (b *boundedBuffer) Write(p []byte) (int, error) {
+	if b.onWrite != nil && len(p) > 0 {
+		b.onWrite(p)
+	}
+	b.append(p)
+	return len(p), nil
+}
+
+func (b *boundedBuffer) append(p []byte) {
 	if b.limit <= 0 {
-		return len(p), nil
+		return
 	}
 	if len(p) >= b.limit {
 		b.data = append(b.data[:0], p[len(p)-b.limit:]...)
-		return len(p), nil
+		return
 	}
 	if overflow := len(b.data) + len(p) - b.limit; overflow > 0 {
 		copy(b.data, b.data[overflow:])
 		b.data = b.data[:len(b.data)-overflow]
 	}
 	b.data = append(b.data, p...)
-	return len(p), nil
 }
 
 func (w *Worker) commandAllowed(command string) bool {
@@ -324,7 +425,10 @@ func defaultShellCommandRunner(ctx context.Context, dir string, env []string, co
 	if len(env) > 0 {
 		cmd.Env = env
 	}
-	buf := &boundedBuffer{limit: defaultWorkerBufferLimit}
+	buf := &boundedBuffer{
+		limit:   defaultWorkerBufferLimit,
+		onWrite: OutputObserverFromContext(ctx),
+	}
 	cmd.Stdout = buf
 	cmd.Stderr = buf
 	runErr, cleanupErr := procgroup.RunOwned(ctx, cmd)

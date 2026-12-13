@@ -551,7 +551,8 @@ func (w *WarmCheckout) runGitGC(ctx context.Context) {
 	}
 	gcCtx, cancel := context.WithTimeout(ctx, gitGCTimeout)
 	defer cancel()
-	if _, err := runGit(gcCtx, dir, nil, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "gc", "--prune=now"); err != nil {
+	env := append(os.Environ(), "GIT_CEILING_DIRECTORIES="+filepath.Dir(dir))
+	if _, err := runGit(gcCtx, dir, env, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "gc", "--prune=now"); err != nil {
 		return
 	}
 }

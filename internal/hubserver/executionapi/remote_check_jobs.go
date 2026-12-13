@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/labstack/echo/v4"
 
@@ -22,9 +23,10 @@ import (
 )
 
 const (
-	remoteCheckMaxCommandBytes = 4096
-	remoteCheckMaxSummaryBytes = 64 << 10
-	remoteCheckMaxLeaseSec     = 600
+	remoteCheckMaxCommandBytes      = 4096
+	remoteCheckMaxSummaryBytes      = 64 << 10
+	remoteCheckMaxRenewSummaryBytes = 4 << 10
+	remoteCheckMaxLeaseSec          = 600
 )
 
 type RemoteCheckJobs struct {
@@ -254,6 +256,18 @@ func (h RemoteCheckJobs) Renew(c echo.Context) error {
 	}
 	if input.LeaseDurationSecond > remoteCheckMaxLeaseSec {
 		input.LeaseDurationSecond = remoteCheckMaxLeaseSec
+	}
+	if input.OutputSummary != "" {
+		clean := tracker.RedactGateOutput(strings.ToValidUTF8(input.OutputSummary, ""))
+		if len(clean) > remoteCheckMaxRenewSummaryBytes {
+			start := len(clean) - remoteCheckMaxRenewSummaryBytes
+			for start < len(clean) && !utf8.RuneStart(clean[start]) {
+				start++
+			}
+			clean = clean[start:]
+			input.OutputTruncated = true
+		}
+		input.OutputSummary = clean
 	}
 
 	ctx := c.Request().Context()

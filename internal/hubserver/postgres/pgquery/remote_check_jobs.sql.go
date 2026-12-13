@@ -100,6 +100,8 @@ SET status = 'running',
     lease_token = $4::text,
     lease_expires_at = $5::timestamptz,
     attempt = remote_check_jobs.attempt + 1,
+    output_summary = '',
+    output_truncated = false,
     started_at = COALESCE(remote_check_jobs.started_at, $6::timestamptz),
     updated_at = $6::timestamptz
 FROM candidate
@@ -722,24 +724,34 @@ func (q *Queries) QueuedRemoteCheckJobSummary(ctx context.Context, arg QueuedRem
 const renewRemoteCheckJobLease = `-- name: RenewRemoteCheckJobLease :one
 UPDATE remote_check_jobs
 SET lease_expires_at = $4::timestamptz,
-    updated_at = $5::timestamptz
+    output_summary = CASE
+        WHEN $5::text <> '' THEN $5::text
+        ELSE output_summary
+    END,
+    output_truncated = CASE
+        WHEN $5::text <> '' THEN $6::boolean
+        ELSE output_truncated
+    END,
+    updated_at = $7::timestamptz
 WHERE organization_id = $1
   AND project_id = $2
   AND job_id = $3
   AND status = 'running'
-  AND claimed_by_runner_id = $6::text
-  AND lease_token = $7::text
+  AND claimed_by_runner_id = $8::text
+  AND lease_token = $9::text
 RETURNING organization_id, project_id, job_id, idempotency_key, work_item_id, head_sha, base_sha, git_ref, command, required_capability, required_os, required_arch, status, requested_by_runner_id, claimed_by_runner_id, lease_token, lease_expires_at, attempt, max_attempts, exit_code, output_summary, output_truncated, artifact_id, runner_os, runner_arch, go_version, failure_attribution, created_at, started_at, finished_at, updated_at
 `
 
 type RenewRemoteCheckJobLeaseParams struct {
-	OrganizationID tracker.OrganizationID
-	ProjectID      tracker.ProjectID
-	JobID          string
-	LeaseExpiresAt time.Time
-	Now            time.Time
-	RunnerID       string
-	LeaseToken     string
+	OrganizationID  tracker.OrganizationID
+	ProjectID       tracker.ProjectID
+	JobID           string
+	LeaseExpiresAt  time.Time
+	OutputSummary   string
+	OutputTruncated bool
+	Now             time.Time
+	RunnerID        string
+	LeaseToken      string
 }
 
 func (q *Queries) RenewRemoteCheckJobLease(ctx context.Context, arg RenewRemoteCheckJobLeaseParams) (RemoteCheckJob, error) {
@@ -748,6 +760,8 @@ func (q *Queries) RenewRemoteCheckJobLease(ctx context.Context, arg RenewRemoteC
 		arg.ProjectID,
 		arg.JobID,
 		arg.LeaseExpiresAt,
+		arg.OutputSummary,
+		arg.OutputTruncated,
 		arg.Now,
 		arg.RunnerID,
 		arg.LeaseToken,
