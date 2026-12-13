@@ -67,27 +67,29 @@ type Config struct {
 }
 
 type Client struct {
-	artifactSettings   func() (string, int64)
-	now                func() time.Time
-	sessionTimings     SessionTimings
-	requestBudgetMu    sync.Mutex
-	requestBudgetUntil time.Time
-	receiptBudgetUntil time.Time
-	heartbeatProjects  map[string]*heartbeatProject
-	heartbeatMu        sync.Mutex
-	capabilitiesDigest string
-	reads              *nativeReadCache
-	capabilitiesAt     time.Time
-	capabilities       nativeCapabilities
-	capabilitiesMu     sync.Mutex
-	artifactServiceID  string
-	artifactBytes      int64
-	nativeLeases       sync.Map
-	runner             *RunnerState
-	baseURL            *url.URL
-	tokenSource        func() string
-	httpClient         *http.Client
-	leaseHTTPClient    *http.Client
+	runnerRoutingMu       sync.RWMutex
+	runnerRoutingObserver func(context.Context, string) error
+	artifactSettings      func() (string, int64)
+	now                   func() time.Time
+	sessionTimings        SessionTimings
+	requestBudgetMu       sync.Mutex
+	requestBudgetUntil    time.Time
+	receiptBudgetUntil    time.Time
+	heartbeatProjects     map[string]*heartbeatProject
+	heartbeatMu           sync.Mutex
+	capabilitiesDigest    string
+	reads                 *nativeReadCache
+	capabilitiesAt        time.Time
+	capabilities          nativeCapabilities
+	capabilitiesMu        sync.Mutex
+	artifactServiceID     string
+	artifactBytes         int64
+	nativeLeases          sync.Map
+	runner                *RunnerState
+	baseURL               *url.URL
+	tokenSource           func() string
+	httpClient            *http.Client
+	leaseHTTPClient       *http.Client
 }
 
 type Machine struct {
@@ -118,16 +120,30 @@ type Machine struct {
 	// machine endpoints accept them, and the v1 register/heartbeat pair
 	// rejects unknown fields. The native requests pick them up explicitly
 	// through workspaceReport instead.
-	WorkspaceCapabilities workspacesession.Capabilities `json:"-"`
-	WorkspaceIsolation    string                        `json:"-"`
-	CheckoutRepository    *string                       `json:"-"`
+	CurrentWorkspaceCapabilities func() workspacesession.Capabilities `json:"-"`
+	WorkspaceCapabilities        workspacesession.Capabilities        `json:"-"`
+	WorkspaceIsolation           string                               `json:"-"`
+	CurrentAntigravityHome       func() string                        `json:"-"`
+	AntigravityHome              string                               `json:"-"`
+	CheckoutRepository           *string                              `json:"-"`
 }
 
-// workspaceReport is what the native machine endpoints send for the workspace
-// claim gate, or nil when this runner serves no surface. The hub leaves a
-// stored report alone when a request omits it, so a runner without the
-// workspace lane behaves exactly as before.
+func (m Machine) antigravityHome() *string {
+	if m.CurrentAntigravityHome != nil {
+		home := strings.TrimSpace(m.CurrentAntigravityHome())
+		return &home
+	}
+	if home := strings.TrimSpace(m.AntigravityHome); home != "" {
+		return &home
+	}
+	return nil
+}
+
 func (m Machine) workspaceReport() (*workspacesession.Capabilities, string) {
+	if m.CurrentWorkspaceCapabilities != nil {
+		capabilities := m.CurrentWorkspaceCapabilities()
+		return &capabilities, m.WorkspaceIsolation
+	}
 	if m.WorkspaceCapabilities == (workspacesession.Capabilities{}) {
 		return nil, ""
 	}

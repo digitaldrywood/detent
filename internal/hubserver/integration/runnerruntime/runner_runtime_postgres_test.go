@@ -20,6 +20,7 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/agentidentity"
 	"github.com/digitaldrywood/detent/internal/hubclient/api"
+	"github.com/digitaldrywood/detent/internal/hubclient/api/operatorclient"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
@@ -115,11 +116,11 @@ type postgresUpdateReceipts struct {
 }
 
 func (s postgresUpdateReceipts) Load() (*runnerauth.UpdateReceipt, error) {
-	return s.client.RunnerUpdateReceipt(s.ctx)
+	return operatorclient.New(s.client).RunnerUpdateReceipt(s.ctx)
 }
 
 func (s postgresUpdateReceipts) Save(receipt *runnerauth.UpdateReceipt) error {
-	return s.client.StoreRunnerUpdateReceipt(s.ctx, receipt, s.running)
+	return operatorclient.New(s.client).StoreRunnerUpdateReceipt(s.ctx, receipt, s.running)
 }
 
 func TestPostgresRunnerUpdateReceiptRestoresWithoutLocalState(t *testing.T) {
@@ -169,14 +170,14 @@ func TestPostgresRunnerUpdateReceiptRestoresWithoutLocalState(t *testing.T) {
 		}
 		client := newClient()
 		receipt := &runnerauth.UpdateReceipt{Request: request, Status: "draining", ObservedAt: now}
-		if err := client.StoreRunnerUpdateReceipt(t.Context(), receipt, running); err != nil {
+		if err := operatorclient.New(client).StoreRunnerUpdateReceipt(t.Context(), receipt, running); err != nil {
 			t.Fatal(err)
 		}
 		restarted := newClient()
 		if _, err := detentupdate.NewScheduler(detentupdate.SchedulerConfig{CheckInterval: time.Minute, RunningBuild: running, ReceiptStore: postgresUpdateReceipts{ctx: t.Context(), client: restarted, running: running}}); err != nil {
 			t.Fatal(err)
 		}
-		loaded, err := restarted.RunnerUpdateReceipt(t.Context())
+		loaded, err := operatorclient.New(restarted).RunnerUpdateReceipt(t.Context())
 		if err != nil || loaded == nil || loaded.Status != "uncertain" || loaded.Request.ID != request.ID || loaded.FailureReason == "" {
 			t.Fatalf("restart lost update recovery receipt: %+v %v", loaded, err)
 		}

@@ -22,6 +22,7 @@ func TestLocalGitReviewWorkspaceCleanup(t *testing.T) {
 	for _, recorded := range []bool{false, true} {
 		for _, mode := range []string{"closed", "current review", "published review", "edited published review", "live worker", "live lease", "checkpoint", "main checkpoint", "unpushed"} {
 			t.Run(fmt.Sprintf("%s/recorded=%v", mode, recorded), func(t *testing.T) {
+				t.Parallel()
 				source := initSourceRepo(t)
 				publishCleanupSource(t, source)
 				backend, err := NewLocalGit(LocalGitOptions{Root: filepath.Join(t.TempDir(), "workspaces"), SourceRoot: source, AutoBranch: true})

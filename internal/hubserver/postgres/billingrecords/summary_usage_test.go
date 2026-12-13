@@ -19,6 +19,7 @@ import (
 )
 
 func TestSummaryUsageRestrictsHistoryBeforePopulationLimit(t *testing.T) {
+	t.Parallel()
 	admin := pgstoretest.Template.Database(t)
 	repository, _ := pgstoretest.RepositoryFor(t, admin, pgstoretest.SmallPool())
 	at := time.Date(2026, 11, 5, 12, 0, 0, 0, time.UTC)

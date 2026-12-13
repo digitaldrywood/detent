@@ -3,6 +3,7 @@ package requestmetrics
 import (
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"testing"
 	"time"
 
@@ -35,8 +36,12 @@ func TestRunnerRequestBudgetHTTP(t *testing.T) {
 			response := httptest.NewRecorder()
 			c := echo.New().NewContext(httptest.NewRequest(method, path, nil), response)
 			c.SetPath(path)
-			if err := service.AdmitRunnerRequest(c, credential); err != nil {
+			release, err := service.AdmitRunnerRequest(c, credential)
+			if err != nil {
 				t.Fatal(err)
+			}
+			if release != nil {
+				release()
 			}
 			return response
 		}
@@ -55,5 +60,49 @@ func TestRunnerRequestBudgetHTTP(t *testing.T) {
 		if response := request(http.MethodPost, "/api/v2/runner/heartbeat"); response.Code != http.StatusOK {
 			t.Fatal("heartbeat throttled")
 		}
+	}
+}
+
+func TestLargeBodyAdmissionBoundsCallerAndService(t *testing.T) {
+	t.Parallel()
+	var admission LargeBodyAdmission
+	releases := make([]func(), 0, MaxInFlightLargeBodiesPerService)
+	callers := MaxInFlightLargeBodiesPerService / MaxInFlightLargeBodiesPerCaller
+	for i := range callers {
+		caller := "runner:" + strconv.Itoa(i)
+		for slot := range MaxInFlightLargeBodiesPerCaller {
+			release, ok := admission.Acquire(caller)
+			if !ok || release == nil {
+				t.Fatalf("slot %d for %s was unexpectedly rejected", slot, caller)
+			}
+			releases = append(releases, release)
+		}
+		if dupRelease, ok := admission.Acquire(caller); ok || dupRelease != nil {
+			t.Fatalf("caller %s exceeded per-caller limit %d", caller, MaxInFlightLargeBodiesPerCaller)
+		}
+	}
+	for len(releases) < MaxInFlightLargeBodiesPerService {
+		caller := "runner:extra-" + strconv.Itoa(len(releases))
+		release, ok := admission.Acquire(caller)
+		if !ok || release == nil {
+			t.Fatalf("service slot %d for %s was unexpectedly rejected", len(releases), caller)
+		}
+		releases = append(releases, release)
+	}
+	if extra, ok := admission.Acquire("runner:overflow"); ok || extra != nil {
+		t.Fatal("service-wide large-body bound did not reject overflow caller")
+	}
+	releases[0]()
+	releases[0]()
+	if release, ok := admission.Acquire("runner:overflow"); !ok || release == nil {
+		t.Fatal("overflow caller was not admitted after a slot was released")
+	} else {
+		releases[0] = release
+	}
+	for _, release := range releases {
+		release()
+	}
+	if admission.inFlight != 0 || len(admission.callers) != 0 {
+		t.Fatalf("admission state leaked after releases: inFlight=%d callers=%v", admission.inFlight, admission.callers)
 	}
 }

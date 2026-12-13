@@ -8,8 +8,8 @@ import { RunnerDetailPage } from "../../src/app/fleet/RunnerDetailPage.tsx";
 import { CapacityPanel } from "../../src/app/fleet/CapacityPanel.tsx";
 import { ProviderSummary } from "../../src/app/usage/ProviderSummary.tsx";
 import { RunnersSectionView as RunnersList } from "../../src/app/fleet/RunnersSection.tsx";
-import type { SpritePoolMember } from "../../src/app/fleet/runnerPresentation.ts";
-import { spriteBootstrapPin } from "../../src/app/fleet/EnrollRunner.tsx";
+import { antigravitySwitchAccountCommand, type SpritePoolMember } from "../../src/app/fleet/runnerPresentation.ts";
+import { RunnerSetupSteps, spriteBootstrapPin } from "../../src/app/fleet/EnrollRunner.tsx";
 import type { FleetResponse, RunnerRouting } from "../../src/contracts/account.ts";
 import { decodeFleet, type SuggestedLimit } from "../../src/contracts/account.ts";
 import { useRunnerSuggestions } from "../../src/app/fleet/runnerSuggestions.ts";
@@ -35,6 +35,17 @@ const ROUTING: RunnerRouting = {
 };
 const RUNNER = { can_edit_projects: true, ...FLEET.runners[0]!, editable: true, claim_refusal_reason: "", routing: ROUTING, revision: 7 };
 const PROJECTS = [{ id: "prj_known", name: "Known project" }, { id: "prj_second", name: "Second project" }];
+
+it.each([false, true])("shows remote browser approval instructions (project-only: %s)", (projectOnly) => {
+  render(<RunnerSetupSteps projectOnly={projectOnly} hubUrl="https://hub.example.test" projectName="example-project" />);
+  const approval = screen.getByText("Approve in the browser").closest("li");
+  expect(approval?.textContent).toContain("--remote");
+  expect(approval?.textContent).toContain("detent connect --help");
+  expect(approval?.textContent).toContain("sign in, enter the code and confirm the computer");
+  expect(approval?.textContent).toContain("Approve within 10 minutes");
+  expect(approval?.textContent).toContain("Leave the command running until it reports connected");
+  expect(approval?.textContent).not.toContain("127.0.0.1");
+});
 
 function RunnersSectionView(props: React.ComponentProps<typeof RunnersList> & {
   onSaveRouting?: React.ComponentProps<typeof RunnerDetailPage>["onSave"];
@@ -442,7 +453,7 @@ describe("runner rows", () => {
     expect(within(screen.getByTestId("fly-sprites-section")).getAllByTestId("host-card")).toHaveLength(1);
 
     rerender(<RunnersList fleet={EMPTY} projects={PROJECTS} />);
-    expect(screen.getByText("No runners yet. Add a runner manually or let Luna help you set one up.")).toBeTruthy();
+    expect(screen.getByText("No runners yet. Add a runner manually or get help setting one up in chat.")).toBeTruthy();
     expect(within(screen.getByTestId("fly-sprites-section")).getByText("No Fly Sprites running yet.")).toBeTruthy();
   });
 
@@ -873,6 +884,8 @@ describe("shared host capacity", () => {
     const now = Date.parse("2026-10-15T12:00:00Z");
     const observed = new Date(now - 30_000).toISOString();
     const reset = new Date(now + 3_600_000).toISOString();
+    const reset5hMid = new Date(now + 2.5 * 3_600_000).toISOString();
+    const resetWeeklyEarly = new Date(now + 5 * 24 * 3_600_000).toISOString();
     const runner = {
       ...active,
       provider_capacity: [
@@ -901,7 +914,7 @@ describe("shared host capacity", () => {
           account_alias: "default",
           account_label: "builder@example.com",
           billing: "subscription" as const,
-          usage_windows: [{ kind: "five_hour", percent_used: 70, observed_at: observed, reset_at: reset }],
+          usage_windows: [{ kind: "five_hour", percent_used: 60, observed_at: observed, reset_at: reset5hMid }],
         },
       ],
     };
@@ -918,7 +931,7 @@ describe("shared host capacity", () => {
           account_alias: "default",
           account_label: "second@example.com",
           billing: "subscription" as const,
-          usage_windows: [{ kind: "weekly", percent_used: 90, observed_at: observed, reset_at: reset }],
+          usage_windows: [{ kind: "weekly", percent_used: 90, observed_at: observed, reset_at: resetWeeklyEarly }],
         },
       ],
     };
@@ -955,6 +968,35 @@ describe("shared host capacity", () => {
     expect(screen.getByText("Alias: claude-alt")).toBeTruthy();
     expect(screen.getByText(/20% used/)).toBeTruthy();
     expect(screen.getByText(/35% used/)).toBeTruthy();
+  });
+
+  it("stacks providers in one column once a fourth provider would not fit", () => {
+    const now = Date.parse("2026-10-15T12:00:00Z");
+    const observed = new Date(now - 30_000).toISOString();
+    const reset = new Date(now + 3_600_000).toISOString();
+    const capacityFor = (backend: string) => ({
+      ...FLEET.runners[0]!.provider_capacity[0]!,
+      provider: backend,
+      backend,
+      account_alias: "default",
+      billing: "subscription" as const,
+      usage_windows: [{ kind: "weekly", percent_used: 35, observed_at: observed, reset_at: reset }],
+    });
+    const backends = ["antigravity", "claude", "codex", "opencode"];
+    const full = { ...active, provider_capacity: backends.map(capacityFor) };
+    const partial = { ...active, id: "runner_other_host", machine_id: "machine_other_host", display_name: "Other host", provider_capacity: backends.slice(0, 2).map(capacityFor) };
+    const bare = { ...active, id: "runner_bare_host", machine_id: "machine_bare_host", display_name: "Bare host", provider_capacity: [] };
+    const columns = render(<CapacityPanel runners={[{ ...active, provider_capacity: backends.slice(0, 3).map(capacityFor) }]} onOpen={vi.fn()} now={now} />);
+    expect(screen.getAllByRole("columnheader").map((header) => header.textContent)).toEqual(["Runner", "Slots", ...backends.slice(0, 3)]);
+    columns.unmount();
+    render(<CapacityPanel runners={[full, partial, bare]} onOpen={vi.fn()} now={now} />);
+    expect(screen.getAllByRole("columnheader").map((header) => header.textContent)).toEqual(["Runner", "Slots", "Providers"]);
+    const rows = screen.getAllByTestId("runner-capacity");
+    expect(within(rows[0]!).getAllByRole("group").map((group) => group.getAttribute("aria-label"))).toEqual(backends);
+    expect(within(within(rows[0]!).getByRole("group", { name: "opencode" })).getAllByTestId("provider-capacity-item")).toHaveLength(1);
+    expect(within(rows[1]!).getAllByRole("group").map((group) => group.getAttribute("aria-label"))).toEqual(["antigravity", "claude"]);
+    expect(within(rows[2]!).queryByRole("group")).toBeNull();
+    expect(within(rows[2]!).getByLabelText("Not configured")).toBeTruthy();
   });
 
   it.each([
@@ -1019,7 +1061,7 @@ describe("providers", () => {
   it("invites enrollment and omits capacity when the fleet is empty", () => {
     renderSection(EMPTY);
 
-    expect(screen.getByText("No runners yet. Add a runner manually or let Luna help you set one up.")).toBeTruthy();
+    expect(screen.getByText("No runners yet. Add a runner manually or get help setting one up in chat.")).toBeTruthy();
     expect(screen.queryAllByTestId("host-card")).toHaveLength(0);
     expect(screen.queryByRole("heading", { name: "Capacity right now" })).toBeNull();
   });
@@ -1446,5 +1488,45 @@ describe("runner slot settings", () => {
     expect(url).toBe(`https://hub.test/api/v2/organizations/org_test/runners/${runner.id}/routing`);
     expect(request.method).toBe("PUT");
     expect(JSON.parse(request.body as string)).toEqual({ expected_revision: 7, display_name: runner.display_name, tags: routing.tags, state: "draining", capacity_limit: 8, project_ids: routing.project_ids, project_capacity_limits: { prj_known: 4, prj_second: 0 }, project_ranks: routing.project_ranks, availability: routing.availability, isolation_tier: routing.isolation_tier, host_services: routing.host_services, idempotency_key: expect.any(String) });
+  });
+});
+
+describe("Antigravity isolated home configuration", () => {
+  it.each([
+    ["/srv/example-agy-home", "AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 HOME=/srv/example-agy-home agy"],
+    ["/Users/example user/agy home", "AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 HOME='/Users/example user/agy home' agy"],
+    ["/srv/it's-agy", "AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 HOME='/srv/it'\\''s-agy' agy"],
+    ["", ""],
+    ["   ", ""],
+  ])("formats switch-account command for %j", (home, expected) => {
+    expect(antigravitySwitchAccountCommand(home)).toBe(expected);
+  });
+
+  it("shows Antigravity isolated home path and copies switch-account command", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal("navigator", { clipboard: { writeText } });
+    const home = "/srv/example-agy-home";
+    const decoded = decodeFleet({ ...FLEET, runners: [{ ...RUNNER, antigravity_home: home }] });
+    render(<RunnersSectionView fleet={decoded} projects={PROJECTS} now={NOW} />);
+    fireEvent.click(screen.getByRole("button", { name: `Manage ${RUNNER.display_name}` }));
+
+    const detail = within(screen.getByRole("article"));
+    expect(detail.getByText("Antigravity isolated home")).toBeTruthy();
+    expect(detail.getByText(home)).toBeTruthy();
+    const expectedCommand = `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 HOME=${home} agy`;
+    expect(detail.getByText(expectedCommand)).toBeTruthy();
+
+    fireEvent.click(detail.getByRole("button", { name: "Copy Antigravity switch-account command" }));
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith(expectedCommand));
+    await waitFor(() => expect(detail.getByRole("button", { name: "Copied Antigravity switch-account command" })).toBeTruthy());
+  });
+
+  it("omits Antigravity isolated home section when unset", () => {
+    const decoded = decodeFleet({ ...FLEET, runners: [RUNNER] });
+    render(<RunnersSectionView fleet={decoded} projects={PROJECTS} now={NOW} />);
+    fireEvent.click(screen.getByRole("button", { name: `Manage ${RUNNER.display_name}` }));
+    const detail = within(screen.getByRole("article"));
+    expect(detail.queryByText("Antigravity isolated home")).toBeNull();
+    expect(detail.queryByRole("button", { name: /Antigravity switch-account command/ })).toBeNull();
   });
 });

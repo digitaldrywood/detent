@@ -36,6 +36,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/securityaudit"
 	"github.com/digitaldrywood/detent/internal/selector"
 	"github.com/digitaldrywood/detent/internal/serviceapi"
+	"github.com/digitaldrywood/detent/internal/sessiontimeout"
 	"github.com/digitaldrywood/detent/internal/store"
 	"github.com/digitaldrywood/detent/internal/telemetry"
 	"github.com/digitaldrywood/detent/internal/testenv"
@@ -1895,15 +1896,17 @@ func TestRunnerValidateUsesValidatorRouteModelOverrideAndParsesJSON(t *testing.T
 
 func TestRunnerValidateRejectsReviewWorkspaceMutation(t *testing.T) {
 	for _, tt := range []struct {
-		name        string
-		heads       []string
-		verifyErrAt int
-		turnErr     error
-		reapFailure bool
-		output      string
+		name          string
+		heads         []string
+		verifyErrAt   int
+		turnErr       error
+		reapFailure   bool
+		wantUnretired bool
+		output        string
 	}{
 		{name: "successful review with survivors", heads: []string{"head", "head", "head"}, reapFailure: true},
 		{name: "failed review with survivors", heads: []string{"head", "head", "head"}, reapFailure: true, turnErr: errors.New("review turn failed")},
+		{name: "timed out review with survivors fences unretired session", heads: []string{"head", "head", "head"}, reapFailure: true, turnErr: &sessiontimeout.Error{Kind: sessiontimeout.TurnDeadline, Limit: 25 * time.Minute}, wantUnretired: true},
 		{name: "changed head before cleanup", heads: []string{"head", "other", "head"}},
 		{name: "dirty tree after successful review", heads: []string{"head", "head", "head"}, verifyErrAt: 2},
 		{name: "dirty tree with turn error", heads: []string{"head", "head", "head"}, verifyErrAt: 2, turnErr: errors.New("turn failed")},
@@ -1935,6 +1938,9 @@ func TestRunnerValidateRejectsReviewWorkspaceMutation(t *testing.T) {
 				if !errors.Is(err, tt.turnErr) {
 					t.Fatalf("cleanup changed validator outcome: %v, want %v", err, tt.turnErr)
 				}
+				if got := UnretiredProviderSession(err); got != tt.wantUnretired {
+					t.Fatalf("UnretiredProviderSession = %v, want %v (err=%v)", got, tt.wantUnretired, err)
+				}
 			} else if !errors.Is(err, ErrValidatorInfrastructure) {
 				t.Fatalf("Validate() error = %v, want infrastructure failure", err)
 			}
@@ -1956,7 +1962,6 @@ func TestRunnerAuditReturnsCatalogSelectionError(t *testing.T) {
 
 	catalogErr := errors.New("initialize codex app-server: unexpected EOF")
 	auditBackend := &fakeCodexClient{catalogErr: catalogErr}
-	unavailable := "fail"
 	runner, err := NewRunner(Dependencies{ProcessSource: emptyProcessSource,
 		ProjectID:         "detent",
 		SecurityAuditRoot: t.TempDir(),
@@ -1965,7 +1970,7 @@ func TestRunnerAuditReturnsCatalogSelectionError(t *testing.T) {
 			Agents: config.Agents{
 				Backends:       []config.AgentBackend{{ID: "codex", Kind: config.AgentBackendCodex, Protocol: "app-server", Command: "codex app-server"}},
 				Routes:         []config.AgentRoute{{Name: "default", Backend: "codex", Default: true}},
-				ModelSelection: config.ModelSelection{Preset: new("sol_first"), Unavailable: &unavailable},
+				ModelSelection: defaultRunnerStageSelection(),
 			},
 		}},
 		Workspace:     &fakeWorkspaceBackend{},
@@ -2772,15 +2777,6 @@ func (b *fakeResidualWorkspaceBackend) ReconcileResiduals(ctx context.Context, a
 	return b.result, b.err
 }
 
-type fakeDeliverableWorkspaceBackend struct {
-	*fakeWorkspaceBackend
-	deliverableState workspace.DeliverableState
-}
-
-func (b *fakeDeliverableWorkspaceBackend) DeliverableState(context.Context, workspace.Info, workspace.Issue) (workspace.DeliverableState, error) {
-	return b.deliverableState, nil
-}
-
 func (b *fakeWorkspaceBackend) RecoveryState(context.Context, workspace.Info, workspace.Issue) (workspace.RecoveryState, error) {
 	if b.recoveryErr != nil {
 		return workspace.RecoveryState{}, b.recoveryErr
@@ -2913,13 +2909,6 @@ type toolUpdateAgentBackend struct {
 	updates []AgentUpdate
 }
 
-type deliverableRecoveryAgentBackend struct {
-	turns        [][]AgentUpdate
-	errors       []error
-	requests     []AgentTurnRequest
-	failureCalls int
-}
-
 type scratchWritingAgentBackend struct {
 	runErr        error
 	tempDir       string
@@ -2991,33 +2980,6 @@ func (b *toolUpdateAgentBackend) RunTurn(_ context.Context, _ AgentTurnRequest, 
 		}
 	}
 	return AgentTurnResult{ThreadID: "thread-1211", TurnID: "turn-1211", SessionID: "thread-1211-turn-1211"}, nil
-}
-
-func (b *deliverableRecoveryAgentBackend) RunTurn(_ context.Context, req AgentTurnRequest, onUpdate AgentUpdateHandler) (AgentTurnResult, error) {
-	if strings.HasPrefix(req.Prompt, progresscheck.FailureInstructions) {
-		b.failureCalls++
-		return AgentTurnResult{}, onUpdate(AgentUpdate{Type: AgentUpdateMessageDelta, ItemID: "failure", Delta: `{"outcome":"unknown","reason":"fake failure decision"}`})
-	}
-	index := len(b.requests)
-	b.requests = append(b.requests, req)
-	if index >= len(b.turns) {
-		return AgentTurnResult{}, fmt.Errorf("unexpected turn %d", index+1)
-	}
-	for _, update := range b.turns[index] {
-		if err := onUpdate(update); err != nil {
-			return AgentTurnResult{}, err
-		}
-	}
-	turn := index + 1
-	var runErr error
-	if index < len(b.errors) {
-		runErr = b.errors[index]
-	}
-	return AgentTurnResult{
-		ThreadID:  "thread-" + strconv.Itoa(turn),
-		TurnID:    "turn-" + strconv.Itoa(turn),
-		SessionID: "session-" + strconv.Itoa(turn),
-	}, runErr
 }
 
 func (c *fakeCodexClient) RunTurn(_ context.Context, req AgentTurnRequest, onUpdate AgentUpdateHandler) (AgentTurnResult, error) {
@@ -3365,4 +3327,24 @@ func TestReview1973BootstrapValidationOwner(t *testing.T) {
 	if _, err := validation(ctx, workspace.Info{Path: "checkout"}, workspace.Issue{}, "scratch"); !errors.Is(err, ErrExecutionAuthorityUnavailable) {
 		t.Fatalf("validation without a session owner: %v", err)
 	}
+}
+
+func emptyProcessSource(context.Context, string) ([]int, error) {
+	return nil, nil
+}
+
+func testValidatorRequest(issue connector.Issue) ValidatorRequest {
+	repo := strings.SplitN(issue.Identifier, "#", 2)[0]
+	if !strings.Contains(repo, "/") {
+		repo = "digitaldrywood/detent"
+	}
+	if issue.PullRequest == nil {
+		issue.PullRequest = &connector.PullRequest{Number: 1, BaseSHA: "base", HeadSHA: "head"}
+	}
+	issue.PRRepository = repo
+	return ValidatorRequest{Issue: issue, Diff: &connector.ValidationDiff{
+		Repository: repo, PRNumber: issue.PullRequest.Number,
+		BaseSHA: issue.PullRequest.BaseSHA, HeadSHA: issue.PullRequest.HeadSHA,
+		Files: []string{"README.md"}, Patch: "diff --git a/README.md b/README.md\n+test\n", Digest: "test-digest",
+	}}
 }

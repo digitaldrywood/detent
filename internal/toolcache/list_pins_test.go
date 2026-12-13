@@ -144,6 +144,7 @@ func TestGoListPinsFollowConsumerGroup(t *testing.T) {
 			if err := syscall.Kill(os.Getpid(), syscall.SIGKILL); err != nil {
 				t.Fatal(err)
 			}
+			select {}
 		}
 		return
 	}

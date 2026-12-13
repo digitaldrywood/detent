@@ -5,6 +5,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"sync"
 	"testing"
 
@@ -167,8 +168,14 @@ func TestLandingClaimRecordsEvaluatedChange(t *testing.T) {
 		l.route(t, l.runner, 2, 0)
 		hubfixture.RequireStatus(t, l.claim(t, l.runner, l.Issue.WorkItemID, "landing-refusal"), http.StatusConflict)
 		history := l.decisions(t, l.Issue.WorkItemID)
-		if len(history) != 1 || history[0].Data.Decision.Outcome != "skipped" || len(claimed(history)) != 0 {
-			t.Fatalf("refusal history=%+v", history)
+		if len(history) != 0 {
+			t.Fatalf("capacity refusal wrote hot-path history=%+v", history)
+		}
+		refusedEvidence := l.runtime(t)
+		if !slices.ContainsFunc(refusedEvidence.Admission, func(admission tracker.NativeRuntimeAdmission) bool {
+			return admission.RunnerID == l.runner.Binding.RunnerID && admission.Outcome == "skipped" && admission.ReasonCode == "runner_capacity"
+		}) {
+			t.Fatalf("current runtime omitted runner_capacity refusal: %+v", refusedEvidence.Admission)
 		}
 		l.route(t, l.runner, 3, 2)
 		response := l.claim(t, l.runner, l.Issue.WorkItemID, "landing-refusal")
@@ -177,7 +184,7 @@ func TestLandingClaimRecordsEvaluatedChange(t *testing.T) {
 		hubfixture.Decode(t, response, &lease)
 		history = l.decisions(t, l.Issue.WorkItemID)
 		events := claimed(history)
-		if len(events) != 1 || len(history) != 2 || history[0].Data.Decision.Outcome != "skipped" {
+		if len(events) != 1 || len(history) != 1 {
 			t.Fatalf("history after claim=%+v", history)
 		}
 		requireClaimedLanding(t, events[0], l.runner.Binding.RunnerID, l.Issue.Revision, l.evaluated())

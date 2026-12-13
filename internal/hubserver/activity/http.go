@@ -66,7 +66,7 @@ func (s *HTTPService) Execute(ctx context.Context, call operatortool.Call) (oper
 }
 
 func (s *HTTPService) Serve(c echo.Context) error {
-	r := operatortool.ActivityRequest{ProjectID: c.QueryParam("project_id"), RunnerID: c.QueryParam("runner_id"), From: c.QueryParam("from"), To: c.QueryParam("to")}
+	r := operatortool.ActivityRequest{View: c.QueryParam("view"), ProjectID: c.QueryParam("project_id"), RunnerID: c.QueryParam("runner_id"), From: c.QueryParam("from"), To: c.QueryParam("to")}
 	if value := c.QueryParam("hourly"); value != "" {
 		hourly, err := strconv.ParseBool(value)
 		if err != nil {

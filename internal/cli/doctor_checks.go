@@ -9,8 +9,6 @@ import (
 	"os/exec"
 	"strings"
 
-	"gopkg.in/yaml.v3"
-
 	"github.com/digitaldrywood/detent/internal/cli/doctor"
 	workflowconfig "github.com/digitaldrywood/detent/internal/config"
 	globalconfig "github.com/digitaldrywood/detent/internal/config/global"
@@ -101,16 +99,6 @@ func checkDoctorWorkflowLint(ctx context.Context, projectID string, project glob
 	return doctorCheckResultsFrom(doctor.CheckWorkflowLint(ctx, projectID, project, cfg, prompt, workflowTokenThreshold, doctorCheckDeps(deps)))
 }
 
-func doctorRequiredCheckMatchesJob(required string, jobID string, jobName string) bool {
-	return doctor.RequiredCheckMatchesJob(required, jobID, jobName)
-}
-
-func doctorYAMLMapValue(node *yaml.Node, key string) *yaml.Node {
-	return doctor.YAMLMapValue(node, key)
-}
-
-func doctorYAMLScalarValue(node *yaml.Node) string { return doctor.YAMLScalarValue(node) }
-
 func probeDoctorShipSkill(codexHome string) (doctorShipSkill, error) {
 	return doctor.ProbeShipSkill(codexHome)
 }
@@ -188,6 +176,10 @@ func checkDoctorHarnessHygiene(id string, cfg workflowconfig.Config, files []doc
 	return doctorCheckResultFrom(doctor.CheckHarnessHygiene(id, cfg, files))
 }
 
+func checkDoctorProjectIdiomAlignment(ctx context.Context, id string, project globalconfig.Project, workflow workflowconfig.Workflow, files []doctorInstructionFile) doctorCheck {
+	return doctorCheckResultFrom(doctor.CheckProjectIdiomAlignment(ctx, id, project, workflow, files))
+}
+
 func checkDoctorAIHarnessAudit(ctx context.Context, id string, cfg workflowconfig.Config, files []doctorInstructionFile, runAI func(context.Context, string) (string, error)) doctorCheck {
 	return doctorCheckResultFrom(doctor.CheckAIHarnessAudit(ctx, id, cfg, files, runAI))
 }
@@ -262,6 +254,7 @@ func doctorCheckResultFrom(check doctor.Check) doctorCheck {
 		Status:                   check.Status,
 		Detail:                   check.Detail,
 		Hint:                     check.Hint,
+		IdiomFindings:            check.IdiomFindings,
 		WorkflowSkillSuggestions: check.WorkflowSkillSuggestions,
 		Capabilities:             check.Capabilities,
 		WorkflowOptimization:     check.WorkflowOptimization,

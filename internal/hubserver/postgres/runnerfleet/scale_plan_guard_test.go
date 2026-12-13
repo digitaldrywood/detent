@@ -115,7 +115,7 @@ func TestPostgresHotRetentionAndSessionPlans(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	assertNoSeqScan := func(t *testing.T, table, wantIndex, query string, args ...any) {
+	assertNoSeqScan := func(t *testing.T, table, wantIndex, query string, args ...any) (string, map[string]any) {
 		t.Helper()
 		tx, err := admin.BeginTx(ctx, nil)
 		if err != nil {
@@ -138,10 +138,14 @@ func TestPostgresHotRetentionAndSessionPlans(t *testing.T) {
 		if err := json.Unmarshal([]byte(raw), &plans); err != nil {
 			t.Fatal(err)
 		}
+		var matchedNode map[string]any
 		var walk func(map[string]any)
 		walk = func(node map[string]any) {
 			if node["Node Type"] == "Seq Scan" && node["Relation Name"] == table {
 				t.Fatalf("unexpected Seq Scan on %s:\n%s", table, raw)
+			}
+			if node["Index Name"] == wantIndex {
+				matchedNode = node
 			}
 			if children, ok := node["Plans"].([]any); ok {
 				for _, child := range children {
@@ -154,14 +158,33 @@ func TestPostgresHotRetentionAndSessionPlans(t *testing.T) {
 		for _, p := range plans {
 			walk(p.Plan)
 		}
-		if !strings.Contains(raw, wantIndex) {
+		if matchedNode == nil {
 			t.Fatalf("expected index %q on %s:\n%s", wantIndex, table, raw)
 		}
+		return raw, matchedNode
 	}
 
 	t.Run("runner_session_processes", func(t *testing.T) {
-		assertNoSeqScan(t, "runner_sessions", "runner_sessions_unreaped_workers_idx",
-			runnerfleet.RunnerSessionProcessesSQL, org, lease.ProjectID, lease.MachineID, "", 100)
+		assertNoSeqScan(t, "runner_sessions", "runner_sessions_unreaped_attempt_idx",
+			runnerfleet.RunnerSessionProcessesSQL, org, lease.ProjectID, lease.MachineID, 100)
+	})
+	t.Run("runner_session_processes_by_attempt", func(t *testing.T) {
+		raw, node := assertNoSeqScan(t, "runner_sessions", "runner_sessions_unreaped_attempt_idx",
+			runnerfleet.RunnerSessionProcessesByAttemptSQL, org, lease.ProjectID, lease.MachineID, "att_0", 100)
+		indexCond, _ := node["Index Cond"].(string)
+		if !strings.Contains(indexCond, "attempt_id =") {
+			t.Fatalf("expected attempt_id pushed into runner_sessions Index Cond, got %q:\n%s", indexCond, raw)
+		}
+		if strings.Contains(raw, `"Node Type": "Sort"`) {
+			t.Fatalf("unexpected Sort on attempt-scoped runner_session_processes:\n%s", raw)
+		}
+		var oldCount int
+		if err := admin.QueryRowContext(ctx, `SELECT count(*) FROM pg_indexes WHERE schemaname = current_schema() AND indexname = 'runner_sessions_unreaped_workers_idx'`).Scan(&oldCount); err != nil {
+			t.Fatal(err)
+		}
+		if oldCount != 0 {
+			t.Fatalf("expected superseded index runner_sessions_unreaped_workers_idx to be dropped, found %d", oldCount)
+		}
 	})
 	t.Run("billing_receipts_retention", func(t *testing.T) {
 		assertNoSeqScan(t, "hosted_usage_receipts", "hosted_http_usage_receipts_retention_idx",

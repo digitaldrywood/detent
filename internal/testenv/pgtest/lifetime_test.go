@@ -30,6 +30,7 @@ type binaryLifetime struct {
 }
 
 func TestBinaryLifetime(t *testing.T) {
+	skipShortPostgres(t)
 	if mode := os.Getenv("DETENT_PGTEST_LIFETIME"); mode != "" {
 		if strings.HasSuffix(mode, "initializer cleanup") || mode == "failed initializer" {
 			var scratch, data string
@@ -112,6 +113,7 @@ func TestBinaryLifetime(t *testing.T) {
 		{name: "long initializer cleanup", long: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			executable, err := os.Executable()
 			if err != nil {
 				t.Fatal(err)

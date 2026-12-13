@@ -29,7 +29,7 @@ import (
 
 func TestPostgresAttemptEvidencePreflightChecksRunningFencedOwner(t *testing.T) {
 	t.Parallel()
-	repository, admin := projectRecordPostgresForAdmin(t, postgresStartupTemplate.Template.Database(t), 3, nil)
+	repository, admin := projectRecordPostgresForAdmin(t, postgresStartupTemplate.Database(t), 3, nil)
 	var operationLog bytes.Buffer
 	clock := &leaseTestClock{value: time.Now().UTC().Truncate(time.Microsecond)}
 	service := openPostgresHubTestService(t, repository, Config{

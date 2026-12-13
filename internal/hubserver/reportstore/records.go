@@ -27,6 +27,8 @@ type OverviewQuery struct {
 	ActivityWorkItems []tracker.NativeWorkItemID
 	AttemptIDs        []string
 	AttemptIDsKnown   bool
+	TransitionsOnly   bool
+	ToState           string
 	From              time.Time
 	Split             time.Time
 	To                time.Time
@@ -528,4 +530,23 @@ type RollupReader interface {
 type RollupWriter interface {
 	RefreshReportShippedRollup(context.Context, tracker.ProjectID, time.Time) error
 	ReplaceReportHourlyRollups(context.Context, tracker.ProjectID, time.Time, time.Time, []HourlyRollup, []HourlyActor, time.Time, time.Time, time.Time) (bool, error)
+}
+
+const (
+	EventFactCompactionAge          = time.Hour
+	EventFactCompactionAttemptBatch = 64
+	EventFactCompactionEventBatch   = 500
+)
+
+type EventFactCompactionWriter interface {
+	PruneSupersededReportEventFacts(ctx context.Context, cutoff time.Time, attemptLimit, eventLimit int) (int64, error)
+}
+
+func PruneSupersededEvents(ctx context.Context, writer any, now time.Time) error {
+	compactor, ok := writer.(EventFactCompactionWriter)
+	if !ok {
+		return nil
+	}
+	_, err := compactor.PruneSupersededReportEventFacts(ctx, now.Add(-EventFactCompactionAge), EventFactCompactionAttemptBatch, EventFactCompactionEventBatch)
+	return err
 }

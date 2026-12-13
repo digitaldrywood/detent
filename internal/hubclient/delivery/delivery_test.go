@@ -18,6 +18,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/hubclient/internal/scenariotest"
 	"github.com/digitaldrywood/detent/internal/hubgithub"
+	"github.com/digitaldrywood/detent/internal/orchestrator"
 	"github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workspace"
@@ -125,6 +126,7 @@ func runReleaseDeliveryReconciliation(t *testing.T, factories scenariotest.Const
 		{name: "unmerged source cannot complete", delivered: true, unmerged: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
 			f := &releaseStatusTransport{t: t, directory: t.TempDir(), closed: test.closed, wrongPatch: test.wrongPatch, moved: test.moved, truncated: test.truncated}
 			f.git(t.Context(), "init", "-b", "develop")
 			file := filepath.Join(f.directory, "repair.txt")
@@ -210,9 +212,13 @@ func runReleaseDeliveryReconciliation(t *testing.T, factories scenariotest.Const
 					}
 					if current.Terminal && terminalRenewal.CompareAndSwap(false, true) {
 						_, renewErr := h.Scheduler.RenewClaimHeartbeat(request.Context(), issue.ID, h.Scheduler.Now())
-						var refusal *scenariotest.APIError
-						if !errors.As(renewErr, &refusal) || refusal.Code != "stale_fencing_token" {
+						if !errors.Is(renewErr, orchestrator.ErrSchedulingClaimAwaitingDelivery) {
 							t.Errorf("terminal renewal did not refuse execution authority: %v", renewErr)
+						}
+						_, hubRenewErr := h.Native.Renew(request.Context(), execution.Recovery().Lease, 90)
+						var refusal *scenariotest.APIError
+						if !errors.As(hubRenewErr, &refusal) || refusal.Code != "stale_fencing_token" {
+							t.Errorf("terminal Hub renewal did not refuse execution authority: %v", hubRenewErr)
 						}
 					}
 				}

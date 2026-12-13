@@ -13,6 +13,7 @@ import (
 )
 
 func TestRequestMetricsRowSecurity(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 10, 31, 12, 0, 0, 0, time.UTC)
 	admin := pgstoretest.Template.Database(t)
 	r, pool := pgstoretest.RepositoryFor(t, admin, pgstoretest.SmallPool())
@@ -91,6 +92,7 @@ func TestRequestMetricsRowSecurity(t *testing.T) {
 }
 
 func TestRequestMetricsTypedConstraints(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 10, 31, 12, 0, 0, 0, time.UTC)
 	r, pool := pgstoretest.RepositoryFor(t, pgstoretest.Template.Database(t), pgstoretest.SmallPool())
 	if err := r.MergeRequestMetrics(t.Context(), "org_first", now, []metricsstore.Metric{metricSample(now, "GET /example", "caller")}); err != nil {
@@ -122,6 +124,7 @@ func TestRequestMetricsTypedConstraints(t *testing.T) {
 }
 
 func TestRequestMetricsMergeRollsBackHourFailure(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 10, 31, 12, 0, 0, 0, time.UTC)
 	r, pool := pgstoretest.RepositoryFor(t, pgstoretest.Template.Database(t), pgstoretest.SmallPool())
 	m := metricSample(now, "GET /overflow", "caller")
@@ -160,6 +163,7 @@ func TestRequestMetricsMergeRollsBackHourFailure(t *testing.T) {
 }
 
 func TestRequestMetricsRuntimeRejectsUnsafeTables(t *testing.T) {
+	t.Parallel()
 	for _, table := range []string{"request_metric_windows", "request_metric_callers", "request_minutes", "request_hours", "request_days", "request_metric_imports"} {
 		t.Run(table, func(t *testing.T) {
 			admin := pgstoretest.Template.Database(t)

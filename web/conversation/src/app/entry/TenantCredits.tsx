@@ -51,7 +51,7 @@ export function TenantCredits({ detail, canGrant, onGrant, history = false }: {
   return <div className="flex min-w-0 flex-col gap-6">
     <SettingsSection title="AI credits" aria-label="AI credits" headerAction={canGrant ?
       <Button variant="outline" size="sm" onClick={onGrant}>Grant credits</Button> : null}>
-      <SettingsRow title="Balance" description="Credits pay for Luna chat." control={
+      <SettingsRow title="Balance" description="Credits pay for chat." control={
         detail.credit_balance_micros === null ? "Unavailable" : formatUsd(detail.credit_balance_micros / 1_000_000, 6)
       } />
       <SettingsRow title={credits ? `Spent in ${new Date(`${credits.month}-01T00:00:00Z`).toLocaleDateString("en-US", { month: "long", timeZone: "UTC" })}` : "Monthly spend"}

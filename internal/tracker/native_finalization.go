@@ -107,11 +107,51 @@ func RedactGateOutput(value string) string {
 		}
 		return r
 	}, value)
-	value = nativeGateSecretField.ReplaceAllString(value, `${1}[redacted]`)
-	value = nativeGateBearer.ReplaceAllString(value, "Bearer [redacted]")
-	value = nativeGateToken.ReplaceAllString(value, "[redacted]")
-	value = nativeGatePrivateText.ReplaceAllString(value, `${1}[redacted]`)
+	if strings.ContainsAny(value, ":=") {
+		value = nativeGateSecretField.ReplaceAllString(value, `${1}[redacted]`)
+	}
+	if containsFoldASCII(value, "bearer") {
+		value = nativeGateBearer.ReplaceAllString(value, "Bearer [redacted]")
+	}
+	if strings.Contains(value, "gh") || strings.Contains(value, "github_pat_") || strings.Contains(value, "sk-") {
+		value = nativeGateToken.ReplaceAllString(value, "[redacted]")
+	}
+	if strings.Contains(value, "/") || strings.Contains(value, `\\`) || strings.Contains(value, `:\`) {
+		value = nativeGatePrivateText.ReplaceAllString(value, `${1}[redacted]`)
+	}
 	return value
+}
+
+func containsFoldASCII(s, needle string) bool {
+	n := len(needle)
+	if n == 0 || len(s) < n {
+		return false
+	}
+	first := needle[0]
+	for i := 0; i <= len(s)-n; i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != first {
+			continue
+		}
+		match := true
+		for j := 1; j < n; j++ {
+			b := s[i+j]
+			if b >= 'A' && b <= 'Z' {
+				b += 'a' - 'A'
+			}
+			if b != needle[j] {
+				match = false
+				break
+			}
+		}
+		if match {
+			return true
+		}
+	}
+	return false
 }
 
 func (f NativeFinalization) Public() NativeFinalization {

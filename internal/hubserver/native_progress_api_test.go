@@ -1069,7 +1069,7 @@ func TestNativeTerminalProgressPublication(t *testing.T) {
 func TestNativeProgressRepeatedPreStartAndReviewSetupRefusals(t *testing.T) {
 	t.Parallel()
 	t.Run("fenced pre-start refusals across claims publish one diagnosis and ignore duplicates and ordinary cancellation", func(t *testing.T) {
-		f := newDispatchGuardFixtureWithAdmin(t, postgresStartupTemplate.Template.Database(t))
+		f := newDispatchGuardFixtureWithAdmin(t, postgresStartupTemplate.Database(t))
 		scope := analyticsTestScope(t, f.nativeFixture)
 		if err := f.service.config.TenantRepository.WriteTenant(t.Context(), scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
 			project, err := w.ProjectRecord(t.Context(), scope.Project)
@@ -1192,7 +1192,7 @@ func TestNativeProgressRepeatedPreStartAndReviewSetupRefusals(t *testing.T) {
 	})
 
 	t.Run("zero-attempt fenced reservation refusals publish one diagnosis and ignore replayed receipt or ordinary release", func(t *testing.T) {
-		f := newDispatchGuardFixtureWithAdmin(t, postgresStartupTemplate.Template.Database(t))
+		f := newDispatchGuardFixtureWithAdmin(t, postgresStartupTemplate.Database(t))
 		scope := analyticsTestScope(t, f.nativeFixture)
 		if err := f.service.config.TenantRepository.WriteTenant(t.Context(), scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
 			project, err := w.ProjectRecord(t.Context(), scope.Project)
@@ -1322,7 +1322,7 @@ func TestNativeProgressRepeatedPreStartAndReviewSetupRefusals(t *testing.T) {
 	})
 
 	t.Run("unchanged published head alternating with review-setup cancellations and rework reroutes to first unsatisfied step", func(t *testing.T) {
-		f := newDispatchGuardFixtureWithAdmin(t, postgresStartupTemplate.Template.Database(t))
+		f := newDispatchGuardFixtureWithAdmin(t, postgresStartupTemplate.Database(t))
 		admin := hostedPostgresAdmin(t, f.service)
 		path := f.base + "/work-items/" + string(f.issue.WorkItemID)
 		response := performHubAPIRequest(t, f.service, http.MethodPost, path+"/changes", testHubAdminToken, tracker.CreateChange{Mutation: tracker.Mutation{IdempotencyKey: "review-loop-change"}, Title: "Review setup loop"})

@@ -6,6 +6,7 @@ import (
 	"github.com/labstack/echo/v4"
 
 	"github.com/digitaldrywood/detent/internal/attachment"
+	"github.com/digitaldrywood/detent/internal/hubserver/detailbatch"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubcontent"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubrecords"
 	"github.com/digitaldrywood/detent/internal/tracker"
@@ -39,7 +40,7 @@ func (s *Service) runDetailContext(ctx context.Context) context.Context {
 
 func (s *Service) runDetailMiddleware(next echo.HandlerFunc) echo.HandlerFunc {
 	return func(c echo.Context) error {
-		c.SetRequest(c.Request().WithContext(s.runDetailContext(c.Request().Context())))
+		c.SetRequest(c.Request().WithContext(s.withRequestDetails(s.runDetailContext(c.Request().Context()))))
 		return next(c)
 	}
 }
@@ -49,5 +50,5 @@ type storedRunCheckpoint = hubrecords.StoredRunCheckpoint
 type checkpointPayload = hubrecords.CheckpointPayload
 
 func (s *Service) freshRunDetailContext(ctx context.Context) context.Context {
-	return s.runDetailContext(context.WithValue(context.WithValue(ctx, hubcontent.RunDetailContextKey{}, nil), hubcontent.ChangeContentKey{}, nil))
+	return s.runDetailContext(detailbatch.Clear(context.WithValue(context.WithValue(ctx, hubcontent.RunDetailContextKey{}, nil), hubcontent.ChangeContentKey{}, nil)))
 }

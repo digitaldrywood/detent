@@ -85,6 +85,7 @@ type Identity struct {
 	ProjectRanks          map[tracker.ProjectID]int
 	OS                    string
 	Architecture          string
+	AntigravityHome       string
 	CreatedAt             time.Time
 	ExpiresAt             time.Time
 	LastHeartbeatAt       time.Time
@@ -349,6 +350,15 @@ type ProviderCatalogModel struct {
 
 type ProviderCatalogReader interface {
 	RunnerProviderCatalog(context.Context, []tracker.ProjectID, time.Time) ([]ProviderCatalogModel, error)
+}
+
+type ProviderDeclarationReader interface {
+	ProviderCapacityDeclarations(context.Context) ([]providercapacity.Declaration, error)
+}
+
+type ProviderDeclarationWriter interface {
+	ProviderDeclarationReader
+	ReplaceProviderCapacityDeclarations(context.Context, []providercapacity.Declaration, time.Time) error
 }
 
 type Reader interface {

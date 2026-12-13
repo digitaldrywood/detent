@@ -222,15 +222,82 @@ function getLiveBoard(owner: string, http: WorkHttp, scope: readonly string[], a
   return live;
 }
 
-export function retainLiveBoard(client: BoardAccount, http: WorkHttp, projectIds?: readonly string[]): () => void {
+export type ProjectCountsMap = Readonly<Record<string, { running: number; blocked: number }>>;
+
+export const EMPTY_PROJECT_COUNTS: ProjectCountsMap = {};
+
+function countEntry(entry: {
+  readonly project: { readonly project_id: string };
+  readonly cards?: readonly NativeBoardCard[];
+  readonly issues?: readonly NativeIssue[];
+  readonly work?: NativeWorkSummary;
+}): readonly [string, { running: number; blocked: number }] {
+  const runners = new Set(entry.cards?.flatMap((card) => {
+    const runner = card.execution?.running ? card.execution.runner_id : card.attempt?.status === "running" ? card.attempt.runner_id : undefined;
+    return runner === undefined ? [] : [runner];
+  }) ?? []);
+  const blocked = entry.work?.lanes.filter((lane) => lane.state.toLowerCase() === "blocked").reduce((count, lane) => count + lane.total, 0)
+    ?? (entry.issues !== undefined
+      ? entry.issues.filter((issue) => issue.state.toLowerCase() === "blocked" && !issue.terminal).length
+      : (entry.cards?.filter((card) => card.issue.state.toLowerCase() === "blocked" && !card.issue.terminal).length ?? 0));
+  return [entry.project.project_id, {
+    running: runners.size || entry.work?.lanes.reduce((count, lane) => count + lane.running, 0) || 0,
+    blocked,
+  }];
+}
+
+function sameProjectCounts(a: ProjectCountsMap, b: ProjectCountsMap): boolean {
+  const keysA = Object.keys(a);
+  const keysB = Object.keys(b);
+  if (keysA.length !== keysB.length) return false;
+  for (const key of keysA) {
+    const ca = a[key];
+    const cb = b[key];
+    if (cb === undefined || ca?.running !== cb.running || ca?.blocked !== cb.blocked) return false;
+  }
+  return true;
+}
+
+export interface LiveBoardHandle {
+  readonly retain: () => () => void;
+  readonly subscribe: (listener: () => void) => () => void;
+  readonly projectCounts: () => ProjectCountsMap;
+}
+
+export function getLiveBoardHandle(client: BoardAccount, http: WorkHttp, projectIds?: readonly string[]): LiveBoardHandle | null {
   const owner = boardAccountKey(client);
   authorizeBoardCache(owner);
   const scope = boardScope(client, null, projectIds !== undefined && projectIds.length > 0 ? projectIds : undefined);
-  if (scope.length === 0) return () => {};
+  if (scope.length === 0) return null;
   const live = getLiveBoard(owner, http, scope, false);
-  pinned = live.key;
-  live.start();
-  return () => { if (pinned === live.key) pinned = null; };
+  let cachedEntries: ReadonlyMap<string, LiveEntry> | null = null;
+  let cachedCounts: ProjectCountsMap = EMPTY_PROJECT_COUNTS;
+  return {
+    retain: () => {
+      pinned = live.key;
+      live.start();
+      return () => { if (pinned === live.key) pinned = null; };
+    },
+    subscribe: (listener) => live.subscribe(listener),
+    projectCounts: () => {
+      const entries = live.state.entries;
+      if (entries === cachedEntries) return cachedCounts;
+      cachedEntries = entries;
+      const next: Record<string, { running: number; blocked: number }> = {};
+      for (const id of scope) {
+        const entry = entries.get(id);
+        if (entry === undefined) continue;
+        const [projectId, counts] = countEntry(entry);
+        next[projectId] = counts;
+      }
+      if (!sameProjectCounts(cachedCounts, next)) cachedCounts = next;
+      return cachedCounts;
+    },
+  };
+}
+
+export function retainLiveBoard(client: BoardAccount, http: WorkHttp, projectIds?: readonly string[]): () => void {
+  return getLiveBoardHandle(client, http, projectIds)?.retain() ?? (() => {});
 }
 
 export function getBoardRead(client: BoardAccount, http: WorkHttp, projectId: string | null, input: WorkViewState, projectIds?: readonly string[], aggregate = false): BoardRead {
@@ -312,19 +379,9 @@ export class BoardRead {
       refreshing: this.state.refreshing, error: this.state.error };
   }
 
-  projectCounts(): Readonly<Record<string, { running: number; blocked: number }>> {
+  projectCounts(): ProjectCountsMap {
     this.sync();
-    return Object.fromEntries(this.entries.map((entry) => {
-      const runners = new Set(entry.cards?.flatMap((card) => {
-        const runner = card.execution?.running ? card.execution.runner_id : card.attempt?.status === "running" ? card.attempt.runner_id : undefined;
-        return runner === undefined ? [] : [runner];
-      }) ?? []);
-      return [entry.project.project_id, {
-        running: runners.size || entry.work?.lanes.reduce((count, lane) => count + lane.running, 0) || 0,
-        blocked: entry.work?.lanes.filter((lane) => lane.state.toLowerCase() === "blocked").reduce((count, lane) => count + lane.total, 0)
-          ?? entry.issues.filter((issue) => issue.state.toLowerCase() === "blocked" && !issue.terminal).length,
-      }];
-    }));
+    return Object.fromEntries(this.entries.map((entry) => countEntry(entry)));
   }
 
   snapshot = (): BoardData => {

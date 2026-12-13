@@ -160,7 +160,8 @@ func (r operatorWorkReads) ReadWork(ctx context.Context, name string, request op
 			IssueContract     nativeWorkIssueContract  `json:"issue_contract"`
 		}{project, []int{0, 1, 2, 3}, labels, templates, issueContract}, err)
 	}
-	item, err := s.resolveOperatorRecordReadItem(ctx, scope, request.Reference)
+	includeChangeSequence := name == operatortool.WorkItem || name == operatortool.WorkExport
+	item, err := s.resolveOperatorRecordReadItemWithSequence(ctx, scope, request.Reference, includeChangeSequence)
 	if err != nil {
 		return operatortool.Result{}, hubapi.SafeWorkReadError(err)
 	}
@@ -195,10 +196,6 @@ func (r operatorWorkReads) ReadWork(ctx context.Context, name string, request op
 			}
 		}
 		return operatortool.NativeRuntimeResult(name, request, evidence)
-	case operatortool.WorkItem, operatortool.WorkExport:
-		if err := s.readOperatorItemChangeSequence(ctx, scope, &item); err != nil {
-			return operatortool.Result{}, hubapi.SafeWorkReadError(err)
-		}
 	}
 	switch name {
 	case operatortool.WorkItem:
@@ -247,7 +244,7 @@ func (r operatorWorkReads) ReadWork(ctx context.Context, name string, request op
 		if request.Cursor != "" {
 			return operatortool.Result{}, operatortool.ErrInvalidArguments
 		}
-		artifacts, err := s.readArtifactReferences(ctx, scope, request.Reference)
+		artifacts, err := s.readArtifactReferences(ctx, scope, request.Reference, "")
 		if err != nil {
 			return operatortool.Result{}, err
 		}
@@ -338,9 +335,15 @@ func (s *Service) readOperatorEvidence(ctx context.Context, scope hubscope.Nativ
 	if withFailures {
 		selector.failures = &runtimeFailureRows{}
 	}
+	var partial bool
 	latest, sequence, found, err := s.readSelectedNativeRuntimeTenant(ctx, scope, item, selector)
 	if err != nil {
-		return evidence, nil, false, err
+		if hubcontent.ExplanationRead(ctx) && hubrecords.IsPermanentArtifactCorruption(err) {
+			found = false
+			partial = true
+		} else {
+			return evidence, nil, false, err
+		}
 	}
 	if found {
 		evidence = latest
@@ -357,12 +360,13 @@ func (s *Service) readOperatorEvidence(ctx context.Context, scope hubscope.Nativ
 		}
 	}
 	var failures []nativeFailure
-	var partial bool
 	if withFailures && found {
-		failures, partial, err = s.operatorFailures(ctx, item, *selector.failures, now)
+		var failurePartial bool
+		failures, failurePartial, err = s.operatorFailures(ctx, item, *selector.failures, now)
 		if err != nil {
 			return evidence, nil, false, err
 		}
+		partial = partial || failurePartial
 	}
 	var decisions eventstore.SchedulerDecisionRows
 	err = s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
@@ -399,6 +403,10 @@ func (s *Service) operatorFailures(ctx context.Context, item string, history run
 			}
 			attempt, err := s.hydrateNativeAttemptTenant(ctx, snapshot, now)
 			if err != nil {
+				if hubrecords.IsPermanentArtifactCorruption(err) {
+					partial = true
+					continue
+				}
 				return nil, false, err
 			}
 			failure.Example, failure.Class = failureFromAttempt(attempt.NativeRunData, snapshot.Attempt.Status)
@@ -513,16 +521,4 @@ func approvedReporterTemplates(ctx context.Context, organization tracker.Organiz
 		return nil, err
 	}
 	return config.ResolveReporterContracts(contract.Context)
-}
-
-func (s *Service) readOperatorItemChangeSequence(ctx context.Context, scope hubscope.NativeScope, item *tracker.NativeIssue) error {
-	return s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
-		head, err := r.BoardSequence(ctx, scope.Project)
-		if err != nil {
-			return err
-		}
-		item.ChangeSequence = head.Sequence
-		item.OmittedFields = slices.DeleteFunc(slices.Clone(item.OmittedFields), func(field string) bool { return field == "change_sequence" })
-		return nil
-	})
 }

@@ -7,6 +7,7 @@ import (
 	"maps"
 	"net/http"
 	"reflect"
+	"sync"
 	"testing"
 	"time"
 
@@ -44,7 +45,7 @@ func TestNativeRunDetailUploadFailures(t *testing.T) {
 	} {
 		t.Run(fmt.Sprintf("%s/sequence=%d", test.failure, test.sequence), func(t *testing.T) {
 			store := &memoryRunDetails{}
-			f := hubfixture.NewDefaultNative(t, hubfixture.Config{RunDetails: store})
+			f := hubfixture.NewDefaultNative(t, hubfixture.WithoutBackgroundMaintenance(hubfixture.Config{RunDetails: store}))
 			hubfixture.ApprovePolicy(t, f.Hub, f.Base+"/policy", hubfixture.Policy())
 			issue := f.Create(t, "upload failure")
 			worker := f.Worker(t, "worker")
@@ -90,21 +91,21 @@ func TestNativeRunDetailUploadFailures(t *testing.T) {
 			before := read()
 			switch test.failure {
 			case "upload unavailable":
-				store.fail = true
+				store.setFail(true)
 			case "verification unavailable":
-				store.beforeRead = func(context.Context) error { return errors.New("read unavailable") }
+				store.setBeforeRead(func(context.Context) error { return errors.New("read unavailable") })
 			case "verification mismatch":
-				store.afterStore = func(ref attachment.ArchiveReference) {
+				store.setAfterStore(func(ref attachment.ArchiveReference) {
 					store.mu.Lock()
 					defer store.mu.Unlock()
 					store.data[ref.Key] = []byte("different payload")
-				}
+				})
 			}
 			hubfixture.RequireStatus(t, f.Hub.Request(t, http.MethodPost, path, worker, events[test.sequence-1]), test.status)
 			if after := read(); after != before {
 				t.Fatalf("unverified storage advanced durable publication: before=%+v after=%+v", before, after)
 			}
-			store.fail, store.beforeRead, store.afterStore = false, nil, nil
+			store.resetHooks()
 			for _, event := range events[test.sequence-1:] {
 				hubfixture.RequireStatus(t, f.Hub.Request(t, http.MethodPost, path, worker, event), http.StatusOK)
 				stored := readReferencedRun(t, f, event.Data.AttemptID)
@@ -155,8 +156,19 @@ func TestNativeRunDetailAdmission(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			store := &memoryRunDetails{}
+			var clockMu sync.Mutex
 			now := time.Date(2026, 10, 21, 12, 0, 0, 0, time.UTC)
-			f := hubfixture.NewDefaultNative(t, hubfixture.Config{RunDetails: store, Clock: func() time.Time { return now }})
+			clock := func() time.Time {
+				clockMu.Lock()
+				defer clockMu.Unlock()
+				return now
+			}
+			setNow := func(next time.Time) {
+				clockMu.Lock()
+				defer clockMu.Unlock()
+				now = next
+			}
+			f := hubfixture.NewDefaultNative(t, hubfixture.WithoutBackgroundMaintenance(hubfixture.Config{RunDetails: store, Clock: clock}))
 			hubfixture.ApprovePolicy(t, f.Hub, f.Base+"/policy", hubfixture.Policy())
 			issue := f.Create(t, "work")
 			worker := f.Worker(t, "worker")
@@ -187,12 +199,12 @@ func TestNativeRunDetailAdmission(t *testing.T) {
 			}
 			original := event
 			if test.released {
-				if _, err := f.Hub.Admin.ExecContext(t.Context(), "UPDATE leases SET released_at=$1,release_reason='cancelled' WHERE organization_id=$2 AND lease_id=$3", now, f.Project.OrganizationID, lease.ID); err != nil {
+				if _, err := f.Hub.Admin.ExecContext(t.Context(), "UPDATE leases SET released_at=$1,release_reason='cancelled' WHERE organization_id=$2 AND lease_id=$3", clock(), f.Project.OrganizationID, lease.ID); err != nil {
 					t.Fatal(err)
 				}
 			}
 			if test.expired {
-				now = lease.ExpiresAt
+				setNow(lease.ExpiresAt)
 			}
 			event.Type, event.IdempotencyKey, event.Data.Sequence = "run.checkpointed", "next", test.sequence
 			event.Data.Handoff = hubfixture.Checkpoint()
@@ -204,8 +216,9 @@ func TestNativeRunDetailAdmission(t *testing.T) {
 				event.Type, event.Data.Outcome, event.Data.Handoff = "run.finished", "failed", nil
 			}
 			if test.reversed {
+				currentNow := clock()
 				event.Type, event.Data.Outcome, event.Data.Handoff = "run.finished", "succeeded", nil
-				event.Data.Usage = []tracker.NativeUsage{{Provider: "openai", Model: "example-model", Input: 1, From: now.Add(-time.Minute), To: now.Add(-2 * time.Minute)}}
+				event.Data.Usage = []tracker.NativeUsage{{Provider: "openai", Model: "example-model", Input: 1, From: currentNow.Add(-time.Minute), To: currentNow.Add(-2 * time.Minute)}}
 			}
 			if test.replay {
 				event = original
@@ -213,12 +226,12 @@ func TestNativeRunDetailAdmission(t *testing.T) {
 			if test.batchGap {
 				observation := original
 				observation.Type, observation.IdempotencyKey, observation.Data.Sequence = "run.observed", "observation", 2
-				observation.Data.Runtime = &tracker.NativeRuntimeObservation{Phase: "implementation", HeartbeatAt: now}
+				observation.Data.Runtime = &tracker.NativeRuntimeObservation{Phase: "implementation", HeartbeatAt: clock()}
 				event.Data.Runtime = observation.Data.Runtime
 				event.PriorEvents = []tracker.NativeRunEvent{observation}
 			}
 			if test.duringUpload {
-				store.afterStore = func(ref attachment.ArchiveReference) {
+				store.setAfterStore(func(ref attachment.ArchiveReference) {
 					data, err := store.ReadDetail(t.Context(), string(f.Project.OrganizationID), ref)
 					if err != nil {
 						t.Fatal(err)
@@ -226,8 +239,8 @@ func TestNativeRunDetailAdmission(t *testing.T) {
 					if len(data) == 0 {
 						t.Fatal("uploaded detail unavailable during upload callback")
 					}
-					now = lease.ExpiresAt
-				}
+					setNow(lease.ExpiresAt)
+				})
 			}
 			repeats := 1
 			if test.repeatedFinish || test.reversed {
@@ -291,7 +304,7 @@ func TestNativeRunFirstFinishValidatesUsageBeforeUpload(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			store := &memoryRunDetails{}
 			now := time.Date(2026, 10, 21, 12, 0, 0, 0, time.UTC)
-			f := hubfixture.NewDefaultNative(t, hubfixture.Config{RunDetails: store, Clock: func() time.Time { return now }})
+			f := hubfixture.NewDefaultNative(t, hubfixture.WithoutBackgroundMaintenance(hubfixture.Config{RunDetails: store, Clock: func() time.Time { return now }}))
 			hubfixture.ApprovePolicy(t, f.Hub, f.Base+"/policy", hubfixture.Policy())
 			issue := f.Create(t, "work")
 			worker := f.Worker(t, "worker")
@@ -337,7 +350,7 @@ func TestNativeRunFirstFinishValidatesUsageBeforeUpload(t *testing.T) {
 func TestNativeRunDetailIsolation(t *testing.T) {
 	t.Parallel()
 	store := &memoryRunDetails{}
-	f := hubfixture.NewDefaultNative(t, hubfixture.Config{RunDetails: store})
+	f := hubfixture.NewDefaultNative(t, hubfixture.WithoutBackgroundMaintenance(hubfixture.Config{RunDetails: store}))
 	otherOrg := f.Hub.CreateOrganization(t, "Other organization")
 	other := hubfixture.NewNative(t, f.Hub, otherOrg, "other-project")
 	refs := map[string]bool{}
@@ -358,19 +371,19 @@ func TestNativeRunDetailIsolation(t *testing.T) {
 				checkpoint.Data.ArtifactIDs = []string{hubapi.NewID("artifact")}
 				hubfixture.RequireStatus(t, fixture.Hub.Request(t, http.MethodPost, path+"/events", worker, checkpoint), http.StatusOK)
 				uploads := store.uploadCount()
-				store.beforeRead = func(context.Context) error {
+				store.setBeforeRead(func(context.Context) error {
 					if held := fixture.Hub.Repository.Stats().AcquiredConns(); held != 0 {
 						return fmt.Errorf("cancellation object read holds %d PostgreSQL connections", held)
 					}
 					return nil
-				}
-				store.afterStore = func(attachment.ArchiveReference) {
+				})
+				store.setAfterStore(func(attachment.ArchiveReference) {
 					if held := fixture.Hub.Repository.Stats().AcquiredConns(); held != 0 {
 						t.Errorf("cancellation object upload holds %d PostgreSQL connections", held)
 					}
-				}
+				})
 				hubfixture.RequireStatus(t, fixture.Hub.Request(t, http.MethodPost, fixture.Base+"/leases/"+string(lease.ID)+"/release", worker, tracker.NativeLeaseMutation{FencingToken: lease.FencingToken, Reason: "cancelled", CancelAttempt: true}), http.StatusNoContent)
-				store.beforeRead, store.afterStore = nil, nil
+				store.resetHooks()
 				if store.uploadCount() != uploads+2 {
 					t.Fatalf("lease cancellation uploaded %d payloads, want 2", store.uploadCount()-uploads)
 				}
@@ -447,7 +460,7 @@ func TestNativeLeaseCancellationPreparation(t *testing.T) {
 		for _, failure := range []string{"", "upload", "source changed"} {
 			t.Run(fmt.Sprintf("human=%v/failure=%s", human, failure), func(t *testing.T) {
 				store := &memoryRunDetails{}
-				f := hubfixture.NewDefaultNative(t, hubfixture.Config{RunDetails: store})
+				f := hubfixture.NewDefaultNative(t, hubfixture.WithoutBackgroundMaintenance(hubfixture.Config{RunDetails: store}))
 				if human {
 					states := hubfixture.States()
 					states[0].Transitions = append(states[0].Transitions, "Blocked")
@@ -465,14 +478,14 @@ func TestNativeLeaseCancellationPreparation(t *testing.T) {
 				event.Data.ArtifactIDs = []string{hubapi.NewID("artifact")}
 				hubfixture.RequireStatus(t, f.Hub.Request(t, http.MethodPost, path+"/events", worker, event), http.StatusOK)
 				if failure == "upload" {
-					store.fail = true
+					store.setFail(true)
 				}
 				if failure == "source changed" {
-					store.afterStore = func(attachment.ArchiveReference) {
-						store.afterStore = nil
+					store.setAfterStore(func(attachment.ArchiveReference) {
+						store.setAfterStore(nil)
 						event.IdempotencyKey, event.Data.Sequence = "concurrent-checkpoint", 3
 						hubfixture.RequireStatus(t, f.Hub.Request(t, http.MethodPost, path+"/events", worker, event), http.StatusOK)
-					}
+					})
 				}
 				status := http.StatusNoContent
 				if human {
@@ -508,7 +521,7 @@ func TestNativeBoardRefreshReadsRunDetailReferences(t *testing.T) {
 	t.Parallel()
 	store := &memoryRunDetails{}
 	now := time.Now().UTC().Truncate(time.Microsecond)
-	f := hubfixture.NewDefaultNative(t, hubfixture.Config{RunDetails: store, Clock: func() time.Time { return now }})
+	f := hubfixture.NewDefaultNative(t, hubfixture.WithoutBackgroundMaintenance(hubfixture.Config{RunDetails: store, Clock: func() time.Time { return now }}))
 	hubfixture.ApprovePolicy(t, f.Hub, f.Base+"/policy", hubfixture.Policy())
 	issue := f.Create(t, "running work")
 	worker := f.Worker(t, "worker")

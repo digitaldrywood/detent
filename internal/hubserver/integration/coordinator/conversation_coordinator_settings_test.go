@@ -85,7 +85,7 @@ func coordinatorSettingsArguments(t *testing.T, f coordinatorFixture, tool, runn
 			value = map[string]any{"runner_id": r.Identity.RunnerID, "change": runnerfleet.RunnerRoutingRequest{RoutingChange: runnerauth.RoutingChange{Routing: routing, ExpectedRevision: r.Identity.Revision}}}
 		}
 	case operatortool.UpdateProjectModelSelection:
-		value = map[string]any{"input": map[string]any{"expected_revision": "1", "selection": map[string]any{"normal_model": "chat-model"}}}
+		value = map[string]any{"input": map[string]any{"expected_revision": "1", "selection": map[string]any{"stages": map[string]any{"code": map[string]any{"model": "chat-model"}}}}}
 	case "bind_native_repository":
 		var settingsRevision int64
 		if err := f.Repository.ReadTenant(t.Context(), f.Primary, corestore.Serving, func(r tenantstore.Reader) error {
@@ -154,6 +154,7 @@ func TestCoordinatorSettingsActions(t *testing.T) {
 					t.Fatalf("incorrect proposal: %+v, %s", action, result.Content)
 				}
 				{
+					action.Status = chat.ActionApproved
 					response := f.Request(t, u, http.MethodPost, f.Base+"/conversations/"+conversationID+"/actions", action)
 					if tool == "revoke_project_policy" {
 						hubfixture.RequireStatus(t, response, http.StatusGone)
@@ -202,6 +203,7 @@ func TestCoordinatorSettingsBoundaries(t *testing.T) {
 					} else {
 						f.updateRunnerRouting(t, "settings-runner", func(*runnerstore.Identity) {})
 					}
+					action.Status = chat.ActionApproved
 					response := f.Request(t, owner, http.MethodPost, f.Base+"/conversations/"+conversationID+"/actions", action)
 					if response.Code == http.StatusOK {
 						t.Fatalf("stale/revoked action succeeded: %s", response.Body.String())
@@ -276,6 +278,7 @@ func TestCoordinatorSettingsCapacityBatch(t *testing.T) {
 			t.Fatalf("batch has duplicate or unrelated action: %+v", action)
 		}
 		requests[action.RequestID] = true
+		action.Status = chat.ActionApproved
 		resp := f.Request(t, owner, http.MethodPost, f.Base+"/conversations/"+conversationID+"/actions", action)
 		hubfixture.RequireStatus(t, resp, http.StatusOK)
 		hubfixture.RequireStatus(t, f.Request(t, owner, http.MethodPost, f.Base+"/conversations/"+conversationID+"/actions", action), http.StatusOK)

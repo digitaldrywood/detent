@@ -273,6 +273,22 @@ func (s *conversationAttachmentRaceContent) PublishContent(ctx context.Context, 
 	return s.conversationContentFixture.PublishContent(ctx, organization, content)
 }
 
+func (s *conversationAttachmentRaceContent) PublishContentReference(ctx context.Context, organization string, ref attachment.ArchiveReference, content []byte) error {
+	if s.beforePublishContent != nil {
+		if err := s.beforePublishContent(ctx, content); err != nil {
+			return err
+		}
+	}
+	if s.beforePublish != nil {
+		fn := s.beforePublish
+		s.beforePublish = nil
+		if err := fn(); err != nil {
+			return err
+		}
+	}
+	return s.conversationContentFixture.PublishContentReference(ctx, organization, ref, content)
+}
+
 func (s *conversationAttachmentRaceContent) ReadContent(ctx context.Context, organization string, ref attachment.ArchiveReference) ([]byte, error) {
 	if s.writerBusy != nil && s.writerBusy() {
 		return nil, errors.New("object read held writer transaction")
@@ -367,6 +383,11 @@ func TestConversationUnsentAttachmentReclaimsArchiveCharge(t *testing.T) {
 				t.Fatal(err)
 			}
 			upload := f.upload(t, f.token, first.Conversation.ID, "example.txt", "text/plain", content)
+			storedArchive, err := f.stagedConversationArchive(t.Context(), ref)
+			if err != nil {
+				t.Fatalf("read uploaded archive: %v", err)
+			}
+			storedRef := storedArchive.Reference
 			var other conversation.AttachmentUpload
 			if test.shared {
 				other = f.upload(t, f.token, second.Conversation.ID, "example.txt", "text/plain", content)
@@ -390,6 +411,9 @@ func TestConversationUnsentAttachmentReclaimsArchiveCharge(t *testing.T) {
 				requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodDelete, upload.URL, f.token, nil), http.StatusNoContent)
 			}
 			want := size
+			if test.expire && !test.shared {
+				want = 0
+			}
 			if test.shared {
 				requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodGet, other.URL, f.token, nil), http.StatusOK)
 			}
@@ -398,12 +422,34 @@ func TestConversationUnsentAttachmentReclaimsArchiveCharge(t *testing.T) {
 			}
 			if test.shared {
 				requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodDelete, other.URL, f.token, nil), http.StatusNoContent)
+				if got := usage() - before; got != size {
+					t.Fatalf("last charged upload retained charge=%d; want %d", got, size)
+				}
+				if _, err := f.stagedConversationArchive(t.Context(), ref); err != nil {
+					t.Fatalf("last charged upload lost its retained archive: %v", err)
+				}
+				if swept, err := f.service.conversations.SweepAttachments(t.Context()); err != nil || swept != 1 {
+					t.Fatalf("reclaim swept=%d; want 1: %v", swept, err)
+				}
+			} else if !test.expire {
+				if got := usage() - before; got != size {
+					t.Fatalf("last charged upload retained charge=%d; want %d", got, size)
+				}
+				if _, err := f.stagedConversationArchive(t.Context(), ref); err != nil {
+					t.Fatalf("last charged upload lost its retained archive: %v", err)
+				}
+				if swept, err := f.service.conversations.SweepAttachments(t.Context()); err != nil || swept != 1 {
+					t.Fatalf("reclaim swept=%d; want 1: %v", swept, err)
+				}
 			}
-			if got := usage() - before; got != size {
-				t.Fatalf("last charged upload retained charge=%d; want %d", got, size)
+			if got := usage() - before; got != 0 {
+				t.Fatalf("post-reclaim charge=%d; want 0", got)
 			}
-			if _, err := f.stagedConversationArchive(t.Context(), ref); err != nil {
-				t.Fatalf("last charged upload lost its retained archive: %v", err)
+			if _, err := f.stagedConversationArchive(t.Context(), ref); !errors.Is(err, corestore.ErrNotFound) {
+				t.Fatalf("reclaimed archive err=%v; want ErrNotFound", err)
+			}
+			if _, err := objects.ReadContent(t.Context(), string(f.project.OrganizationID), storedRef); err == nil {
+				t.Fatal("reclaimed blob remained readable")
 			}
 		})
 	}
@@ -419,6 +465,15 @@ func (f conversationAPIFixture) readConversationAttachmentUsage(ctx context.Cont
 
 func (f conversationAPIFixture) stagedConversationArchive(ctx context.Context, ref attachment.ArchiveReference) (object artifactstore.ArchiveObject, err error) {
 	err = f.service.config.TenantRepository.ReadTenant(ctx, f.project.OrganizationID, corestore.Serving, func(r tenantstore.Reader) error {
+		if owner, ok := r.(conversationstore.AttachmentReader); ok {
+			foundRef, found, findErr := owner.FindConversationAttachmentArchive(ctx, ref)
+			if findErr != nil {
+				return findErr
+			}
+			if found {
+				ref = foundRef
+			}
+		}
 		object, err = r.ArchiveObjectByReference(ctx, ref)
 		return err
 	})

@@ -135,7 +135,7 @@ func (r *Runner) handleRequestReview(ctx context.Context, req *RunRequest, call 
 	// Antigravity cannot enforce ReadOnly mode; the standalone snapshot has no .git directory
 	// and is deleted immediately after the turn, protecting the caller's workspace and Git refs.
 	readOnly := agentselect.BackendSupportsReadOnly(backendCfg)
-	agentConfig := workflow.Config.EffectiveModelSelection().SessionAgent(workflow.Config.Agent, agentSel.Selection.Level)
+	agentConfig := workflow.Config.Agent
 	reviewText, err := r.generateTextTurn(reviewCtx, backend, AgentTurnRequest{
 		Workspace:       snapshotDir,
 		TempDir:         os.TempDir(),
@@ -288,12 +288,17 @@ func buildInSessionReviewPrompt(identifier, title, description, summary, focus, 
 }
 
 const (
-	runRemoteCheckToolName       = "run_remote_check"
-	runRemoteCheckDefaultTime    = 20 * time.Minute
-	remoteCheckHeartbeatInterval = 15 * time.Second
+	runRemoteCheckToolName         = "run_remote_check"
+	runRemoteCheckExecutionTimeout = 30 * time.Minute
+	runRemoteCheckQueueTimeout     = 30 * time.Minute
+	runRemoteCheckDefaultAttempts  = 2
+	remoteCheckHeartbeatInterval   = 15 * time.Second
 )
 
-var scratchRefUnsafe = regexp.MustCompile(`[^a-zA-Z0-9._-]+`)
+var (
+	ErrRemoteValidationInfrastructure = errors.New("remote validation gate")
+	scratchRefUnsafe                  = regexp.MustCompile(`[^a-zA-Z0-9._-]+`)
+)
 
 type runRemoteCheckArgs struct {
 	Command            string `json:"command"`
@@ -356,8 +361,8 @@ func (r *Runner) handleRunRemoteCheck(ctx context.Context, req *RunRequest, call
 		return AgentToolResult{Content: "run_remote_check unavailable: active workspace path is not initialized", Success: false}, nil
 	}
 
-	checkCtx, cancel := context.WithTimeout(ctx, runRemoteCheckDefaultTime)
-	defer cancel()
+	checkCtx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
 
 	snap, err := remotecheck.CreateEphemeralCommit(checkCtx, workspacePath)
 	if err != nil {
@@ -391,7 +396,9 @@ func (r *Runner) handleRunRemoteCheck(ctx context.Context, req *RunRequest, call
 		RequiredGoVersion:  args.RequiredGoVersion,
 		AllowReceiptReuse:  !snap.Dirty && args.RequiredOS != "" && args.RequiredArch != "",
 	}, remotecheck.SubmitOptions{
-		OnPoll: r.remoteCheckPollHeartbeat(checkCtx, cancel, req, nativeRuntimePhase(*req)),
+		ExecutionTimeout: runRemoteCheckExecutionTimeout,
+		QueueTimeout:     runRemoteCheckQueueTimeout,
+		OnPoll:           r.remoteCheckPollHeartbeat(checkCtx, cancel, req, nativeRuntimePhase(*req)),
 	})
 	if err != nil {
 		return AgentToolResult{Content: fmt.Sprintf("remote check job failed: %v", err), Success: false}, nil
@@ -417,22 +424,16 @@ func (r *Runner) handleRunRemoteCheck(ctx context.Context, req *RunRequest, call
 	return AgentToolResult{Content: string(encoded), Success: true}, nil
 }
 
-func (r *Runner) remoteCheckPollHeartbeat(ctx context.Context, cancel context.CancelFunc, req *RunRequest, phase string) func(context.Context, tracker.RemoteCheckJob) {
+func (r *Runner) remoteCheckPollHeartbeat(ctx context.Context, cancel context.CancelCauseFunc, req *RunRequest, phase string) func(context.Context, tracker.RemoteCheckJob) {
 	if req == nil || req.Execution == nil {
 		return nil
 	}
-	runtime, ok := req.Execution.(RuntimeExecution)
-	if !ok {
+	if _, ok := req.Execution.(RuntimeExecution); !ok {
 		return nil
 	}
 	emit := func(obsCtx context.Context, at time.Time) {
-		if err := runtime.ObserveRuntime(obsCtx, tracker.NativeRuntimeObservation{
-			LocalAttemptID: req.WorkAttemptID,
-			Generation:     req.Generation,
-			Phase:          phase,
-			HeartbeatAt:    at,
-		}); errors.Is(err, ErrExecutionAuthorityUnavailable) && cancel != nil {
-			cancel()
+		if err := r.emitRuntimeHeartbeat(obsCtx, *req, phase, at); errors.Is(err, ErrExecutionAuthorityUnavailable) && cancel != nil {
+			cancel(err)
 		}
 	}
 	nowFn := r.now
@@ -456,8 +457,8 @@ func (r *Runner) runRemoteValidationCommand(ctx context.Context, req *RunRequest
 	if head == "" {
 		return gate.CommandResult{}, errors.New("remote validation gate requires a head SHA")
 	}
-	checkCtx, cancel := context.WithTimeout(ctx, runRemoteCheckDefaultTime)
-	defer cancel()
+	checkCtx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
 
 	refID := scratchRefUnsafe.ReplaceAllString(strings.TrimSpace(issue.Identifier), "-")
 	if refID == "" {
@@ -470,10 +471,10 @@ func (r *Runner) runRemoteValidationCommand(ctx context.Context, req *RunRequest
 	scratchRef := "refs/detent/checks/" + refID + "-" + shortSHA
 	treeSHA, err := remotecheck.ResolveTreeSHA(checkCtx, info.Path, head)
 	if err != nil {
-		return gate.CommandResult{}, fmt.Errorf("resolve remote validation tree: %w", err)
+		return gate.CommandResult{}, fmt.Errorf("%w: resolve remote validation tree: %w", ErrRemoteValidationInfrastructure, err)
 	}
 	if err := remotecheck.PushScratchRef(checkCtx, info.Path, "origin", head, scratchRef); err != nil {
-		return gate.CommandResult{}, fmt.Errorf("push remote validation ref: %w", err)
+		return gate.CommandResult{}, fmt.Errorf("%w: push remote validation ref: %w", ErrRemoteValidationInfrastructure, err)
 	}
 
 	var nonce [12]byte
@@ -489,10 +490,12 @@ func (r *Runner) runRemoteValidationCommand(ctx context.Context, req *RunRequest
 		RequiredCapability: "gate",
 		AllowReceiptReuse:  true,
 	}, remotecheck.SubmitOptions{
-		OnPoll: r.remoteCheckPollHeartbeat(checkCtx, cancel, req, "validation"),
+		ExecutionTimeout: runRemoteCheckExecutionTimeout,
+		QueueTimeout:     runRemoteCheckQueueTimeout,
+		OnPoll:           r.remoteCheckPollHeartbeat(checkCtx, cancel, req, "validation"),
 	})
 	if err != nil {
-		return gate.CommandResult{}, fmt.Errorf("remote validation gate: %w", err)
+		return gate.CommandResult{}, fmt.Errorf("%w: %w", ErrRemoteValidationInfrastructure, err)
 	}
 	finishedAt := time.Now().UTC()
 	if job.StartedAt != nil && !job.StartedAt.IsZero() {
@@ -506,13 +509,13 @@ func (r *Runner) runRemoteValidationCommand(ctx context.Context, req *RunRequest
 	}
 	redactedOutput := tracker.RedactGateOutput(job.OutputSummary)
 	if job.Status == tracker.RemoteCheckJobStatusCancelled {
-		return gate.CommandResult{}, errors.New("remote validation gate cancelled")
+		return gate.CommandResult{}, fmt.Errorf("%w cancelled", ErrRemoteValidationInfrastructure)
 	}
 	if job.Status == tracker.RemoteCheckJobStatusFailed && job.FailureAttribution == tracker.RemoteCheckFailureInstance {
-		return gate.CommandResult{}, fmt.Errorf("remote validation gate instance failure: %s", redactedOutput)
+		return gate.CommandResult{}, fmt.Errorf("%w instance failure: %s", ErrRemoteValidationInfrastructure, redactedOutput)
 	}
 	if !job.ReusedReceipt && !strings.HasPrefix(strings.TrimSpace(job.ClaimedByRunnerID), "runner_") {
-		return gate.CommandResult{}, errors.New("remote validation gate completed without an enrolled runner identity")
+		return gate.CommandResult{}, fmt.Errorf("%w completed without an enrolled runner identity", ErrRemoteValidationInfrastructure)
 	}
 	exitCode := 1
 	if job.ExitCode != nil {

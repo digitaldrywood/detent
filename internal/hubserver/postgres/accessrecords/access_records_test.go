@@ -35,6 +35,7 @@ import (
 )
 
 func TestAccessTenantSchemaEnforcesIsolation(t *testing.T) {
+	t.Parallel()
 	admin := pgstoretest.Template.Database(t)
 	repository, pool := pgstoretest.RepositoryFor(t, admin, pgstoretest.SmallPool())
 	if organization, err := repository.DesignatedLocalOrganization(t.Context()); organization != "" || !errors.Is(err, corestore.ErrNotFound) {
@@ -485,6 +486,7 @@ func TestAccessTenantSchemaEnforcesIsolation(t *testing.T) {
 }
 
 func TestAccessCurrentAuthority(t *testing.T) {
+	t.Parallel()
 	admin := pgstoretest.Template.Database(t)
 	repository, _ := pgstoretest.RepositoryFor(t, admin, pgstoretest.SmallPool())
 	pgstoretest.SeedTenantAccess(t, repository, "org_first")
@@ -539,6 +541,7 @@ func TestAccessCurrentAuthority(t *testing.T) {
 }
 
 func TestAccessRevokedCredentialCannotClaim(t *testing.T) {
+	t.Parallel()
 	admin := pgstoretest.Template.Database(t)
 	repository, _ := pgstoretest.RepositoryFor(t, admin, pgstoretest.SmallPool())
 	for _, org := range []tracker.OrganizationID{"org_first", "org_second"} {
@@ -571,6 +574,7 @@ func TestAccessRevokedCredentialCannotClaim(t *testing.T) {
 }
 
 func TestAccessImportedEnvelopesAndAtomicAudit(t *testing.T) {
+	t.Parallel()
 	admin := pgstoretest.Template.Database(t)
 	repository, _ := pgstoretest.RepositoryFor(t, admin, pgstoretest.SmallPool())
 	keys := pgstoretest.AccessTestKeys(t, true)
@@ -643,6 +647,7 @@ func TestAccessImportedEnvelopesAndAtomicAudit(t *testing.T) {
 }
 
 func TestAccessSessionTombstoneAndTransactionReplay(t *testing.T) {
+	t.Parallel()
 	admin := pgstoretest.Template.Database(t)
 	repository, _ := pgstoretest.RepositoryFor(t, admin, pgstoretest.SmallPool())
 	for _, org := range []tracker.OrganizationID{"org_first", "org_second"} {
@@ -739,6 +744,7 @@ func TestAccessSessionTombstoneAndTransactionReplay(t *testing.T) {
 }
 
 func TestAccessAuditReferencesAndRewrap(t *testing.T) {
+	t.Parallel()
 	admin := pgstoretest.Template.Database(t)
 	repository, pool := pgstoretest.RepositoryFor(t, admin, pgstoretest.SmallPool())
 	objects := pgstoretest.NewHistoryObjects()
@@ -824,6 +830,7 @@ func TestAccessAuditReferencesAndRewrap(t *testing.T) {
 }
 
 func TestAccessLookupFailureIsUnavailable(t *testing.T) {
+	t.Parallel()
 	admin := pgstoretest.Template.Database(t)
 	repository, _ := pgstoretest.RepositoryFor(t, admin, pgstoretest.SmallPool())
 	now := pgstoretest.HistoryAt()
@@ -1312,6 +1319,7 @@ func checkAccessAuditForeignUpdateDenied(t *testing.T, admin *sql.DB, repository
 }
 
 func TestAuthorizeAccessRunnerProjectScope(t *testing.T) {
+	t.Parallel()
 	admin := pgstoretest.Template.Database(t)
 	repository, _ := pgstoretest.RepositoryFor(t, admin, pgstoretest.SmallPool())
 	ctx := t.Context()

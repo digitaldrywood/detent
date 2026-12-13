@@ -327,6 +327,14 @@ func (h *HTTP) StreamEvents(c echo.Context) error {
 			if errors.Is(err, ErrConversationCursorExpired) {
 				return stream.Closed(ConversationClosedCursorExpired)
 			}
+			if StreamCloseReason(err) == ConversationClosedAccessRevoked && scope.Credential.Hosted != nil && scope.Credential.EntryKey == nil {
+				recheck, cancelRecheck := context.WithTimeout(ctx, h.deps.RequestBudget)
+				refreshErr := h.deps.RefreshStream(recheck, c, &scope)
+				cancelRecheck()
+				if refreshErr != nil {
+					err = refreshErr
+				}
+			}
 			return stream.Closed(StreamCloseReason(err))
 		}
 	wait:
@@ -358,7 +366,13 @@ func (h *HTTP) ReauthorizeStream(ctx context.Context, c echo.Context, scope *hub
 	if err := h.deps.RefreshStream(ctx, c, scope); err != nil {
 		return ConversationRecord{}, err
 	}
-	return h.server().ReadPGConversation(ctx, ScopeInput(*scope), conversationID)
+	record, err := h.server().ReadPGConversation(ctx, ScopeInput(*scope), conversationID)
+	if err != nil && StreamCloseReason(err) == ConversationClosedAccessRevoked && scope.Credential.Hosted != nil && scope.Credential.EntryKey == nil {
+		if refreshErr := h.deps.RefreshStream(ctx, c, scope); refreshErr != nil {
+			return ConversationRecord{}, refreshErr
+		}
+	}
+	return record, err
 }
 
 // StreamCloseReason tells a denial apart from a failure. A
@@ -533,9 +547,11 @@ func (h *HTTP) Archive(c echo.Context) error {
 	if err != nil {
 		return h.deps.Error(c, err)
 	}
-	ref, err := h.deps.Service().Store.PublishPayload(ctx, string(scope.Organization), payload)
+	plan := &ConversationPublicationPlan{Service: h.deps.Service(), Record: record, Original: original, Now: record.UpdatedAt}
+	defer plan.ReleaseStaged(ctx)
+	ref, err := plan.Prepare(ctx, payload)
 	if err != nil {
-		return h.deps.Error(c, err)
+		return h.deps.Error(c, TranslateConversationError(err))
 	}
 	contentID := ContentArchiveID(string(scope.Organization), ref)
 	err = h.server().config().TenantRepository.WriteTenant(ctx, scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
@@ -557,7 +573,7 @@ func (h *HTTP) Archive(c echo.Context) error {
 		if _, err := w.UpdateConversation(ctx, stored, stored.Revision); err != nil {
 			return err
 		}
-		if err := w.PutConversationContent(ctx, conversationstore.ContentObject{OrganizationID: scope.Organization, ID: contentID, Reference: ref, CreatedAt: record.UpdatedAt}); err != nil {
+		if err := plan.RegisterPrepared(ctx, w, scope.Organization, record.UpdatedAt); err != nil {
 			return err
 		}
 		event, err := w.AppendConversationEvent(ctx, conversationstore.Event{OrganizationID: scope.Organization, ConversationID: id, ContentReference: contentID, Event: conversation.Event{Type: conversation.EventConversationUpdated, Data: json.RawMessage(`{}`), CreatedAt: record.UpdatedAt}})
@@ -567,6 +583,7 @@ func (h *HTTP) Archive(c echo.Context) error {
 	if err != nil {
 		return h.deps.Error(c, TranslateConversationError(err))
 	}
+	plan.MarkCommitted()
 	h.deps.Service().Committed(record)
 	return c.JSON(http.StatusOK, ProjectConversation(record))
 }

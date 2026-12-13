@@ -484,7 +484,7 @@ func startHostedBrowserInstance(t *testing.T, opts hostedBrowserOptions, stopURL
 
 func (f *browserHostedFixture) seedBoardDefaults(t *testing.T) {
 	t.Helper()
-	now := f.service.config.Clock().UTC()
+	now := f.service.config.Clock().UTC().Truncate(time.Microsecond)
 	states := []tracker.NativeState{
 		{Name: "Backlog", Transitions: []string{"Todo"}},
 		{Name: "Todo", Dispatchable: true, Transitions: []string{"In Progress", "Done"}},

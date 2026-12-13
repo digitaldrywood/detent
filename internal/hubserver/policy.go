@@ -242,7 +242,7 @@ func (s *Service) tenantProjectWorkflowHistory(ctx context.Context, organization
 	if more {
 		next = strconv.FormatInt(rows[len(rows)-1].ID, 10)
 	}
-	content := eventstore.NewContent(s.RunDetailStore())
+	content := eventstore.NewContent(s.runDetailStoreFor(ctx))
 	result := make([]policy.WorkflowApply, 0, len(rows))
 	for _, row := range rows {
 		entry := policy.WorkflowApply{
@@ -313,7 +313,7 @@ func (s *Service) readTenantProjectPolicyRevision(ctx context.Context, organizat
 }
 
 func (s *Service) decodeTenantProjectPolicy(ctx context.Context, organization tracker.OrganizationID, project tracker.ProjectID, revision policystore.Revision) (policy.Approval, error) {
-	raw, err := eventstore.NewContent(s.RunDetailStore()).Receipt(ctx, eventstore.Receipt{OrganizationID: organization, PayloadObjectKey: revision.PayloadObjectKey, PayloadSHA256: revision.PayloadSHA256, PayloadBytes: revision.PayloadBytes, PayloadContentBytes: revision.PayloadContentBytes})
+	raw, err := eventstore.NewContent(s.runDetailStoreFor(ctx)).Receipt(ctx, eventstore.Receipt{OrganizationID: organization, PayloadObjectKey: revision.PayloadObjectKey, PayloadSHA256: revision.PayloadSHA256, PayloadBytes: revision.PayloadBytes, PayloadContentBytes: revision.PayloadContentBytes})
 	if err != nil {
 		return policy.Approval{}, err
 	}
@@ -387,7 +387,7 @@ func (s *Service) approveTenantProjectPolicyWithReceipt(ctx context.Context, sco
 	if previous.Policy.ID == resolved.ID {
 		return s.reconcileTenantPolicyApproval(ctx, scope, previous, previousRevision, command)
 	}
-	content := eventstore.NewContent(s.RunDetailStore())
+	content := eventstore.NewContent(s.runDetailStoreFor(ctx))
 	revision, revisionFound, err := s.tenantProjectPolicyRevisionForDescriptor(ctx, scope.Organization, scope.Project, resolved, content)
 	if err != nil {
 		return policy.Approval{}, err
@@ -400,7 +400,7 @@ func (s *Service) approveTenantProjectPolicyWithReceipt(ctx context.Context, sco
 		}
 		revision.Compatibility = policystore.CompatibilityOf(canonical)
 	}
-	now := s.config.Clock().UTC()
+	now := s.config.Clock().UTC().Truncate(time.Microsecond)
 	if !revisionFound {
 		raw, err := json.Marshal(resolved)
 		if err != nil {
@@ -775,7 +775,7 @@ func (s *Service) observeTenantProjectPolicy(ctx context.Context, scope hubscope
 			return err
 		}
 	}
-	content := eventstore.NewContent(s.RunDetailStore())
+	content := eventstore.NewContent(s.runDetailStoreFor(ctx))
 	revision, found, err := s.tenantProjectPolicyRevisionForDescriptor(ctx, scope.Organization, scope.Project, observation.Descriptor, content)
 	if err != nil {
 		return err
@@ -814,7 +814,7 @@ func (s *Service) observeTenantProjectPolicy(ctx context.Context, scope hubscope
 	if err != nil {
 		return err
 	}
-	now := s.config.Clock().UTC()
+	now := s.config.Clock().UTC().Truncate(time.Microsecond)
 	record := policystore.Observation{
 		OrganizationID: scope.Organization,
 		ProjectID:      scope.Project,
@@ -1053,7 +1053,7 @@ func (s *Service) applyObservedTenantDefaultBranchPolicy(ctx context.Context, wr
 		}
 		return applyDefaultReviewPolicy(ctx, writer, review, previous.ApprovedBy, now)
 	}
-	if !savedGuidance && !carryover {
+	if !savedGuidance && !carryover && (descriptor.Workflow == nil || sourceUnavailable) {
 		return nil
 	}
 	actor := "repository-default-branch"
@@ -1191,7 +1191,7 @@ func (s *Service) prepareDefaultReviewPolicy(ctx context.Context, scope hubscope
 		return preparedDefaultReviewPolicy{}, err
 	}
 	var rules tracker.ChangeReviewPolicy
-	content := eventstore.NewContent(s.RunDetailStore())
+	content := eventstore.NewContent(s.runDetailStoreFor(ctx))
 	if current.ReviewPolicyID != "" {
 		if current.OrganizationID != scope.Organization || current.ProjectID != scope.Project {
 			return preparedDefaultReviewPolicy{}, corestore.ErrTenantMismatch

@@ -208,7 +208,7 @@ func (s *Service) CreateInvitation(ctx context.Context, credential hubapi.APICre
 	if err != nil || invitation.ID == "" || invitation.OrganizationID != credential.Hosted.OrganizationID || !strings.EqualFold(invitation.Email, email) || invitation.State != "pending" {
 		return InvitationView{}, errors.Join(mutation.ErrUncertain, err, NativeUnavailable("The invitation could not be sent"))
 	}
-	now := s.deps.Clock()
+	now := s.deps.Clock().UTC().Truncate(time.Microsecond)
 	expires := invitation.ExpiresAt
 	if expires.IsZero() {
 		expires = now.Add(24 * time.Hour)

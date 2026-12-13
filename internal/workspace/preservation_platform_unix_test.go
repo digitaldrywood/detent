@@ -24,7 +24,7 @@ import (
 func TestLocalGitCleanupChecksRemovalHooks(t *testing.T) {
 	for _, dirty := range []bool{false, true} {
 		t.Run(strconv.FormatBool(dirty), func(t *testing.T) {
-			t.Setenv("HOME", t.TempDir())
+			t.Setenv("HOME", privateTempDir(t))
 			pinRoot, err := PrepareExecutionScratchRoot()
 			if err != nil {
 				t.Fatal(err)

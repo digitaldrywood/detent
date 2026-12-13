@@ -419,6 +419,167 @@ func TestNativeOversizedStepReceipt(t *testing.T) {
 	}
 }
 
+func TestObserveRuntimeCoalescesBufferedObservations(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name               string
+		run                func(t *testing.T, e *nativeExecution, now *time.Time)
+		wantRequests       int
+		wantPrior          int
+		wantPhase          string
+		wantPhaseCount     int
+		wantValidation     bool
+		wantBufferedBefore int
+	}{
+		{
+			name: "coalesces phase transitions before flush",
+			run: func(t *testing.T, e *nativeExecution, now *time.Time) {
+				for _, phase := range []string{"validation", "rework", "implementation"} {
+					*now = now.Add(time.Second)
+					if err := e.ObserveRuntime(t.Context(), tracker.NativeRuntimeObservation{Phase: phase, HeartbeatAt: *now}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if len(e.observations) != 1 {
+					t.Fatalf("buffered observations=%d, want 1", len(e.observations))
+				}
+				if err := e.FlushRuntime(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantRequests:   1,
+			wantPrior:      0,
+			wantPhase:      "implementation",
+			wantPhaseCount: 4,
+		},
+		{
+			name: "coalesces dirty validation evidence in FlushRuntime",
+			run: func(t *testing.T, e *nativeExecution, now *time.Time) {
+				*now = now.Add(time.Second)
+				if err := e.ObserveRuntime(t.Context(), tracker.NativeRuntimeObservation{Phase: "validation", HeartbeatAt: *now}); err != nil {
+					t.Fatal(err)
+				}
+				if err := e.ObserveRuntime(t.Context(), tracker.NativeRuntimeObservation{Validation: &gate.CommandResult{Command: "go test ./...", HeadSHA: strings.Repeat("a", 40), TreeSHA: strings.Repeat("b", 40), DurationNS: 1}}); err != nil {
+					t.Fatal(err)
+				}
+				if err := e.FlushRuntime(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantRequests:   1,
+			wantPrior:      0,
+			wantPhase:      "validation",
+			wantPhaseCount: 2,
+			wantValidation: true,
+		},
+		{
+			name: "heartbeat flushes single coalesced observation",
+			run: func(t *testing.T, e *nativeExecution, now *time.Time) {
+				*now = now.Add(time.Second)
+				if err := e.ObserveRuntime(t.Context(), tracker.NativeRuntimeObservation{Phase: "validation", HeartbeatAt: *now}); err != nil {
+					t.Fatal(err)
+				}
+				*now = now.Add(20 * time.Second)
+				if err := e.ObserveRuntime(t.Context(), tracker.NativeRuntimeObservation{Phase: "rework", HeartbeatAt: *now}); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantRequests:   1,
+			wantPrior:      0,
+			wantPhase:      "rework",
+			wantPhaseCount: 3,
+		},
+		{
+			name: "preserves distinct usage observation",
+			run: func(t *testing.T, e *nativeExecution, now *time.Time) {
+				*now = now.Add(time.Second)
+				if err := e.ObserveRuntime(t.Context(), tracker.NativeRuntimeObservation{Phase: "validation", HeartbeatAt: *now}); err != nil {
+					t.Fatal(err)
+				}
+				if err := e.RecordUsage(t.Context(), tracker.NativeUsage{Provider: "codex", Model: "test", Input: 10, Output: 5, Currency: "USD"}); err != nil {
+					t.Fatal(err)
+				}
+				if len(e.observations) != 2 {
+					t.Fatalf("buffered observations after usage=%d, want 2", len(e.observations))
+				}
+				if err := e.FlushRuntime(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantRequests:   1,
+			wantPrior:      1,
+			wantPhase:      "validation",
+			wantPhaseCount: 2,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			now := time.Now().UTC().Truncate(time.Second)
+			var requests []tracker.NativeRunEvent
+			transport := executionRoundTrip(func(request *http.Request) (*http.Response, error) {
+				raw, err := io.ReadAll(request.Body)
+				if err != nil {
+					return nil, err
+				}
+				var event tracker.NativeRunEvent
+				if err := json.Unmarshal(raw, &event); err != nil {
+					return nil, err
+				}
+				requests = append(requests, event)
+				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"accepted":true}`)), Request: request}, nil
+			})
+			client, err := newTestClient(t, Config{URL: "http://hub.example.test", TokenSource: func() string { return "worker" }, HTTPClient: &http.Client{Transport: transport}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			native, err := client.Native("org_example", "prj_example")
+			if err != nil {
+				t.Fatal(err)
+			}
+			lease := tracker.NativeLease{RunDetailBatching: true, WorkItemID: "wi_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", ID: "lease", FencingToken: 1}
+			claim := nativeClaim{source: fixtureConnector(native), lease: lease, deadline: now.Add(time.Minute)}
+			scheduler, err := newTestScheduler(client, SchedulerConfig{Now: func() time.Time { return now }, HeartbeatInterval: time.Second, LeaseTTL: time.Minute, Machine: Machine{ID: "machine", Hostname: "host", Version: "test", Capacity: 1}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			fixtureInstallClaim(t, scheduler, claim, policy.Descriptor{}, "project")
+			supported := true
+			execution := &nativeExecution{
+				scheduler:          authority(scheduler),
+				claim:              claim,
+				runtimeSupported:   &supported,
+				runtimePublishedAt: now,
+				data: tracker.NativeRunData{
+					AttemptID:    "attempt_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+					RunID:        "run_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+					LeaseID:      lease.ID,
+					FencingToken: lease.FencingToken,
+					Sequence:     1,
+					Identity:     &tracker.NativeExecutionIdentity{Role: "code", Backend: "codex", Model: "test"},
+					Runtime:      &tracker.NativeRuntimeObservation{Phase: "implementation", HeartbeatAt: now, Phases: []tracker.NativePhase{{Name: "implementation", StartedAt: now}}},
+				},
+			}
+			test.run(t, execution, &now)
+			if len(requests) != test.wantRequests {
+				t.Fatalf("requests=%d, want %d", len(requests), test.wantRequests)
+			}
+			got := requests[len(requests)-1]
+			if len(got.PriorEvents) != test.wantPrior {
+				t.Fatalf("PriorEvents=%d, want %d", len(got.PriorEvents), test.wantPrior)
+			}
+			if got.Data.Runtime == nil || got.Data.Runtime.Phase != test.wantPhase || len(got.Data.Runtime.Phases) != test.wantPhaseCount {
+				t.Fatalf("runtime=%+v, want phase=%s count=%d", got.Data.Runtime, test.wantPhase, test.wantPhaseCount)
+			}
+			if (got.Data.Runtime.Validation != nil) != test.wantValidation {
+				t.Fatalf("validation=%v, want %t", got.Data.Runtime.Validation, test.wantValidation)
+			}
+			if len(execution.observations) != 0 || execution.pending != nil {
+				t.Fatalf("unflushed state remained: observations=%d pending=%v", len(execution.observations), execution.pending)
+			}
+		})
+	}
+}
+
 type nativeArchiveStorage struct {
 	attachment.Storage
 	data []byte

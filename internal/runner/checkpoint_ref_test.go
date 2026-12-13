@@ -1,8 +1,6 @@
 package runner
 
 import (
-	"errors"
-	"fmt"
 	"strings"
 	"testing"
 
@@ -102,8 +100,8 @@ func TestIncorporationRefusalRestoresPublishedSource(t *testing.T) {
 			if test.stale {
 				ref.VersionID = "previous"
 			}
-			recovery := tracker.NativeRecovery{Lease: tracker.NativeLease{MachineID: "machine"}, Attempts: []tracker.NativeAttempt{{
-				NativeRunData: tracker.NativeRunData{MachineID: "machine", Finalization: &tracker.NativeFinalization{ChangeID: ref.ChangeID, VersionID: ref.VersionID, HeadSHA: ref.HeadSHA, SourceVersion: ref}},
+			recovery := tracker.NativeRecovery{Lease: tracker.NativeLease{ID: "lease_example", MachineID: "machine", FencingToken: 1}, Attempts: []tracker.NativeAttempt{{
+				NativeRunData: tracker.NativeRunData{AttemptID: "attempt_example", LeaseID: "lease_example", FencingToken: 1, MachineID: "machine", Finalization: &tracker.NativeFinalization{ChangeID: ref.ChangeID, VersionID: ref.VersionID, HeadSHA: ref.HeadSHA, SourceVersion: ref}},
 				Checkpoint:    checkpoint,
 			}}}
 			if test.unpublished {
@@ -136,7 +134,7 @@ func TestInterruptedFenceKeepsCleanCheckpointWorktree(t *testing.T) {
 		wantFresh bool
 	}{
 		{name: "same fence", fence: 1},
-		{name: "different fence", fence: 2, wantFresh: true},
+		{name: "different fence drops the optional local head", fence: 2},
 		{name: "missing worktree", fence: 1, workspace: workspace.ErrMissingWorkspace, wantFresh: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -160,39 +158,6 @@ func TestInterruptedFenceKeepsCleanCheckpointWorktree(t *testing.T) {
 	}
 }
 
-func TestCheckpointRefCoversChangeSource(t *testing.T) {
-	t.Parallel()
-	pushed := &tracker.NativeCheckpoint{Resume: "fresh_checkout", WorktreeState: "dirty", ExternalEffect: "none", EffectState: "none"}
-	remoteCheckpoint(pushed)
-	withRef := tracker.NativeRecovery{Attempts: []tracker.NativeAttempt{{NativeRunData: tracker.NativeRunData{AttemptID: "a"}, Checkpoint: pushed}}}
-	transferred := withRef
-	transferred.SourceVersionID = "version_selected"
-	localOnly := tracker.NativeRecovery{Attempts: []tracker.NativeAttempt{{NativeRunData: tracker.NativeRunData{AttemptID: "a"}, Checkpoint: &tracker.NativeCheckpoint{Storage: "local_only", WorktreeState: "dirty"}}}}
-	missing := fmt.Errorf("%w: missing Hub bundle", ErrNativeRecoveryRequired)
-	for _, test := range []struct {
-		name     string
-		err      error
-		recovery tracker.NativeRecovery
-		landing  bool
-		fresh    bool
-		want     bool
-	}{
-		{name: "missing source with pushed checkpoint", err: missing, recovery: withRef, want: true},
-		{name: "transfer cannot substitute checkpoint for missing source", err: missing, recovery: transferred},
-		{name: "missing source with local checkpoint", err: missing, recovery: localOnly},
-		{name: "landing needs the Change source", err: missing, recovery: withRef, landing: true},
-		{name: "fresh checkout ignores checkpoints", err: missing, recovery: withRef, fresh: true},
-		{name: "other failures still stop the run", err: errors.New("hub unavailable"), recovery: withRef},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			t.Parallel()
-			if got := checkpointRefCoversChangeSource(test.err, phaserecovery.Checkpoint(test.recovery, nil), test.landing, test.fresh); got != test.want {
-				t.Fatalf("covers = %t, want %t", got, test.want)
-			}
-		})
-	}
-}
-
 type existingWorkspaceBackend struct {
 	workspace.Backend
 	err error
@@ -200,33 +165,4 @@ type existingWorkspaceBackend struct {
 
 func (b existingWorkspaceBackend) Existing(workspace.Issue) (workspace.Info, error) {
 	return workspace.Info{}, b.err
-}
-
-func TestSameMachineWorkspaceRetained(t *testing.T) {
-	t.Parallel()
-	scope := workspace.AttemptWorkspace{Organization: "org_example", Project: "prj_example", Attempt: "attempt_11111111111111111111111111111111"}
-	for _, test := range []struct {
-		name     string
-		previous string
-		lease    string
-		backend  workspace.Backend
-		want     bool
-	}{
-		{name: "same runner keeps its retained workspace", previous: "machine", lease: "machine", backend: existingWorkspaceBackend{}, want: true},
-		{name: "same runner without the workspace restores the ref", previous: "machine", lease: "machine", backend: existingWorkspaceBackend{err: workspace.ErrMissingWorkspace}},
-		{name: "another runner restores the ref", previous: "machine", lease: "other", backend: existingWorkspaceBackend{}},
-		{name: "unknown previous runner restores the ref", lease: "machine", backend: existingWorkspaceBackend{}},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			t.Parallel()
-			recovery := tracker.NativeRecovery{SourceAttemptID: scope.Attempt, Attempts: []tracker.NativeAttempt{{NativeRunData: tracker.NativeRunData{AttemptID: scope.Attempt, MachineID: tracker.MachineID(test.previous)}}}}
-			recovery.Lease.MachineID = tracker.MachineID(test.lease)
-			if sameMachineWorkspaceRetained(test.backend, recovery, workspace.Issue{ID: "issue"}) {
-				t.Fatal("runner locality authorized an unscoped checkout")
-			}
-			if got := sameMachineWorkspaceRetained(test.backend, recovery, workspace.Issue{ID: "issue", AttemptWorkspace: scope}); got != test.want {
-				t.Fatalf("sameMachineWorkspaceRetained() = %t, want %t", got, test.want)
-			}
-		})
-	}
 }

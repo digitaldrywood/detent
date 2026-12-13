@@ -13,6 +13,7 @@ import (
 )
 
 func TestCleanupWorkerScratchRemovesImmutablePins(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	scratch, err := PrepareWorkerScratch(t.Context(), root)
 	if err != nil {
@@ -60,6 +61,7 @@ func TestRetireReleasedScratchRepairsVerifiedCacheLinks(t *testing.T) {
 		{name: "external name", cacheLink: true, externalLink: true, batched: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
 			parent := t.TempDir()
 			scratchRoot := filepath.Join(parent, "scratch")
 			if err := os.Mkdir(scratchRoot, 0o700); err != nil {

@@ -119,7 +119,7 @@ func (r *Runner) auditNativeChange(ctx context.Context, req RunRequest) (approve
 			}
 		}
 	}
-	_, err = r.Audit(ctx, SecurityAuditRequest{usageExecution: req.Execution, Issue: req.Issue, Snapshot: snapshot, WorkspacePath: workspacePath, StartedAt: r.now(), SelectorContext: req.SelectorContext, OnUsageUpdate: req.OnUsageUpdate, evidence: publisher,
+	_, err = r.Audit(ctx, SecurityAuditRequest{usageExecution: req.Execution, workAttemptID: req.WorkAttemptID, generation: req.Generation, Issue: req.Issue, Snapshot: snapshot, WorkspacePath: workspacePath, StartedAt: r.now(), SelectorContext: req.SelectorContext, OnUsageUpdate: req.OnUsageUpdate, evidence: publisher,
 		complete: func(ctx context.Context, audit SecurityAuditExecution) error {
 			run := audit.auditRun(snapshot)
 			review := tracker.SecurityAuditReview{VersionID: input.Version.ID, Identity: audit.RuntimeIdentity, SessionID: audit.SessionID, DiffDigest: input.Diff.Digest, Run: run}
@@ -134,9 +134,6 @@ func (r *Runner) auditNativeChange(ctx context.Context, req RunRequest) (approve
 			review.Verdict = "pass"
 			if !evaluation.Allowed {
 				review.Verdict = "rework"
-				if run.HumanAction() != "" {
-					review.Verdict = "wait"
-				}
 			}
 			binding.CompletedAt, binding.SecurityAudit = r.now(), &review
 			if err := recordStep(ctx, req.Execution, binding); err != nil {
@@ -200,9 +197,6 @@ func (r *Runner) auditNativeLanding(ctx context.Context, req RunRequest, target 
 			result := &tracker.SecurityAuditReview{VersionID: target.VersionID, Landing: true, Identity: audit.RuntimeIdentity, SessionID: audit.SessionID, DiffDigest: diff.Digest, Run: run, Verdict: "pass"}
 			if !evaluation.Allowed {
 				result.Verdict = "rework"
-				if run.HumanAction() != "" {
-					result.Verdict = "wait"
-				}
 			}
 			if err := execution.RecordSecurityAudit(ctx, *result); err != nil {
 				return err

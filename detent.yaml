@@ -93,8 +93,8 @@ agents:
         permission_mode: bypassPermissions
 agent:
   max_turns: 20
-  max_turn_duration_ms: 14400000
-  max_session_duration_ms: 18000000
+  max_turn_duration_ms: 3600000
+  max_session_duration_ms: 5400000
   checkpoint_interval_ms: 0
   merge_worker_startup_timeout_ms: 240000
   merge_worker_max_duration_ms: 21600000
@@ -172,7 +172,7 @@ gate:
     block_on:
       - p1
     max_attempts: 3
-    turn_timeout_ms: 0
+    turn_timeout_ms: 1500000
     max_inline_diff_bytes: 65536
   security_audit:
     enabled: false

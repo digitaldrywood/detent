@@ -1074,6 +1074,23 @@ func (s *conversationCancelBlockingContents) PublishContent(ctx context.Context,
 	}
 }
 
+func (s *conversationCancelBlockingContents) PublishContentReference(ctx context.Context, organization string, ref attachment.ArchiveReference, content []byte) error {
+	if !s.block.Load() {
+		return s.conversationContentFixture.PublishContentReference(ctx, organization, ref, content)
+	}
+	s.calls.Add(1)
+	select {
+	case s.entered <- ctx:
+	default:
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-s.release:
+		return errors.New("released blocked cancellation storage")
+	}
+}
+
 type conversationCancelScanReader struct {
 	tenantstore.Reader
 	limit int

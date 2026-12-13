@@ -538,8 +538,7 @@ func testLocalWorkerScenario(t *testing.T, scenario string) {
 	pinRoot := filepath.Join(home, ".detent-worker-scratch", "execution")
 	t.Setenv("DETENT_TEST_REQUIRE_PIN_ROOT", pinRoot)
 	t.Cleanup(func() {
-		cleanup, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), time.Minute)
-		defer cancel()
+		cleanup := testenv.WaitContext(t, context.WithoutCancel(t.Context()))
 		if err := workspace.CleanupScratchVolumes(cleanup, pinRoot); err != nil {
 			t.Error(err)
 		}
@@ -700,7 +699,7 @@ func testLocalWorkerScenario(t *testing.T, scenario string) {
 			stop()
 			select {
 			case <-done:
-			case <-time.After(15 * time.Second):
+			case <-testenv.WaitContext(t, context.WithoutCancel(t.Context())).Done():
 				t.Errorf("local worker goroutine did not exit during cleanup for %s", issue.ID)
 			}
 			if err := scheduler.ReleaseClaim(context.WithoutCancel(ctx), issue.ID, "completed"); err != nil && !errors.Is(err, runnerpkg.ErrExecutionAuthorityUnavailable) {
@@ -737,9 +736,7 @@ func testLocalWorkerScenario(t *testing.T, scenario string) {
 		if err := scheduler.ReleaseClaim(ctx, w.issue.ID, "completed"); err != nil {
 			t.Fatal(err)
 		}
-		waitCtx, waitCancel := context.WithTimeout(ctx, 5*time.Second)
-		defer waitCancel()
-		testenv.WaitUntil(t, waitCtx, func() error {
+		testenv.WaitUntil(t, ctx, func() error {
 			alive, err := procgroup.Alive(w.identity)
 			if err != nil {
 				return err
@@ -837,9 +834,7 @@ func testLocalWorkerScenario(t *testing.T, scenario string) {
 			t.Fatalf("old artifact removed before final owner exited: %v", err)
 		}
 		finish(a, true)
-		artifactCtx, artifactCancel := context.WithTimeout(ctx, 5*time.Second)
-		defer artifactCancel()
-		testenv.WaitUntil(t, artifactCtx, func() error {
+		testenv.WaitUntil(t, ctx, func() error {
 			_, err := os.Stat(a.binary)
 			if errors.Is(err, os.ErrNotExist) {
 				return nil
@@ -871,9 +866,7 @@ func testLocalWorkerScenario(t *testing.T, scenario string) {
 	case <-ctx.Done():
 		t.Fatal("claim loss did not stop active execution")
 	}
-	lostCtx, lostCancel := context.WithTimeout(ctx, 5*time.Second)
-	defer lostCancel()
-	testenv.WaitUntil(t, lostCtx, func() error {
+	testenv.WaitUntil(t, ctx, func() error {
 		alive, err := procgroup.Alive(lost.identity)
 		if err != nil {
 			return err

@@ -139,6 +139,7 @@ func withRunnerFactoryWithProjectTokens(
 		providerUsage = usage[0]
 	}
 	var hostCache atomic.Pointer[toolcache.Report]
+	activeCheckouts := remotecheck.NewActiveTracker()
 	return func(cfg globalconfig.Project) (*project.Project, error) {
 		projectSessionStore := sessionStore
 		var native *api.NativeClient
@@ -207,7 +208,7 @@ func withRunnerFactoryWithProjectTokens(
 			}); ok {
 				identity = reporter.CommitIdentity()
 			}
-			run, err = buildRunnerWithIdentity(ctx, workflow, cfg.ID, cfg.Workdir, cfg.EffectiveMemory(), hostGoBudget(cfg.GlobalCPU.GoBuildBudget, cfg.GlobalJobSlots), projectSessionStore, deps.Logger, projectServiceConnection, identity, buildCache, providerUsage, projectGoTestReceipts(deps.Scheduling, cfg.ID, deps.Logger), projectRemoteCheckClient(deps.Scheduling, cfg.ID, isolationPolicy), isolationPolicy)
+			run, err = buildRunnerWithIdentity(ctx, workflow, cfg.ID, cfg.Workdir, cfg.EffectiveMemory(), hostGoBudget(cfg.GlobalCPU.GoBuildBudget, cfg.GlobalJobSlots), projectSessionStore, deps.Logger, projectServiceConnection, identity, buildCache, providerUsage, gotestreceipt.Config{}, projectRemoteCheckClient(deps.Scheduling, cfg.ID, isolationPolicy), isolationPolicy)
 			if local, ok := run.(*sshRunner); ok {
 				local.artifacts = artifacts
 			}
@@ -255,7 +256,7 @@ func withRunnerFactoryWithProjectTokens(
 			}
 		}
 		if projectDeps.CheckWorkerLoop == nil {
-			projectDeps.CheckWorkerLoop, projectDeps.CheckWorkerBeginDrain = projectCheckWorkerLoop(deps.Scheduling, cfg.ID, workflow.Config.Tracker.Repository, cfg.Workdir, gate.Effective(workflow.Config.Gate).Run, isolationPolicy, deps.Logger)
+			projectDeps.CheckWorkerLoop, projectDeps.CheckWorkerBeginDrain = projectCheckWorkerLoop(deps.Scheduling, cfg.ID, workflow.Config.Tracker.Repository, cfg.Workdir, gate.Effective(workflow.Config.Gate).Run, isolationPolicy, activeCheckouts, deps.Logger)
 		}
 
 		if load != nil {
@@ -323,16 +324,6 @@ func buildRunnerWithIdentity(
 	return built, nil
 }
 
-func projectGoTestReceipts(scheduling any, projectID string, logger *slog.Logger) gotestreceipt.Config {
-	source, ok := scheduling.(interface {
-		GoTestReceipts(string) gotestreceipt.Store
-	})
-	if !ok {
-		return gotestreceipt.Config{}
-	}
-	return goTestReceiptConfig(source.GoTestReceipts(projectID), projectID, logger)
-}
-
 func allowsNativeTrustedRemoteChecks(scheduling any, isolationPolicy func() (isolation.Policy, error)) bool {
 	if isolationPolicy != nil {
 		if policy, err := isolationPolicy(); err == nil {
@@ -364,7 +355,7 @@ func projectRemoteCheckClient(scheduling any, projectID string, isolationPolicy 
 	return source.RemoteCheckClient(projectID)
 }
 
-func projectCheckWorkerLoop(scheduling any, projectID, repository, projectWorkdir, approvedGateCommand string, isolationPolicy func() (isolation.Policy, error), logger *slog.Logger) (func(context.Context) error, func()) {
+func projectCheckWorkerLoop(scheduling any, projectID, repository, projectWorkdir, approvedGateCommand string, isolationPolicy func() (isolation.Policy, error), activeCheckouts *remotecheck.ActiveTracker, logger *slog.Logger) (func(context.Context) error, func()) {
 	if strings.TrimSpace(os.Getenv("DETENT_CHECK_WORKER")) != "1" {
 		return nil, nil
 	}
@@ -407,12 +398,16 @@ func projectCheckWorkerLoop(scheduling any, projectID, repository, projectWorkdi
 		}
 		return nil, nil
 	}
+	workspaceRoot := filepath.Dir(filepath.Clean(baseRoot))
 	checkout := &remotecheck.WarmCheckout{
-		Dir:          filepath.Join(checkRoot, "checkout", projectID),
-		RemoteURL:    remoteURL,
-		CacheBaseDir: filepath.Join(checkRoot, "cache", projectID),
-		GoMemLimit:   strings.TrimSpace(os.Getenv("DETENT_CHECK_GOMEMLIMIT")),
-		GoGC:         "30",
+		Dir:            filepath.Join(checkRoot, "checkout", projectID),
+		RemoteURL:      remoteURL,
+		CacheBaseDir:   filepath.Join(checkRoot, "cache", projectID),
+		WorkspaceRoot:  workspaceRoot,
+		SharedCacheDir: sharedRunnerCacheDir(workspaceRoot),
+		Active:         activeCheckouts,
+		GoMemLimit:     strings.TrimSpace(os.Getenv("DETENT_CHECK_GOMEMLIMIT")),
+		GoGC:           "30",
 	}
 	worker := &remotecheck.Worker{
 		Client:          client,
@@ -427,6 +422,21 @@ func projectCheckWorkerLoop(scheduling any, projectID, repository, projectWorkdi
 		}
 		return worker.RunLoop(ctx, 2*time.Second)
 	}, worker.BeginDrain
+}
+
+func sharedRunnerCacheDir(workspaceRoot string) string {
+	cleaned := filepath.Clean(strings.TrimSpace(workspaceRoot))
+	if cleaned == "" || cleaned == "." || cleaned == string(filepath.Separator) {
+		return ""
+	}
+	if filepath.Base(cleaned) != "work" {
+		return ""
+	}
+	parent := filepath.Dir(cleaned)
+	if parent == "" || parent == "." || parent == string(filepath.Separator) || parent == cleaned {
+		return ""
+	}
+	return filepath.Join(parent, "cache")
 }
 
 func remoteCheckRepoURL(repository string) string {
@@ -508,9 +518,7 @@ func buildRunnerDependenciesWithIdentity(
 		return runnerpkg.Dependencies{}, err
 	}
 
-	pricing, err := budget.PricingForConfig(budget.Config{
-		PricingPath: cfg.Budget.PricingPath,
-	})
+	pricing, err := resolveStartupPricing(cfg)
 	if err != nil {
 		return runnerpkg.Dependencies{}, fmt.Errorf("load pricing: %w", err)
 	}
@@ -536,6 +544,13 @@ func buildRunnerDependenciesWithIdentity(
 		Logger:             logger,
 		ServiceConnection:  serviceConnection,
 	}, nil
+}
+
+func resolveStartupPricing(cfg workflowconfig.Config) (budget.PricingTable, error) {
+	if cfg.Tracker.Kind == workflowconfig.TrackerHubNative {
+		return budget.DefaultPricingTable(), nil
+	}
+	return budget.PricingForConfig(budget.Config{PricingPath: cfg.Budget.PricingPath})
 }
 
 func buildBudgetDispatchGuards(

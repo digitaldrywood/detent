@@ -105,13 +105,13 @@ func MakeTreeRemovable(path string) error {
 	})
 }
 
-func RemoveReleased(ctx context.Context, root, path string, validatePath func(root, path string) (string, error), canonicalize func(string) (string, error), remediation string, reclaimTimeout time.Duration) error {
-	if runtime.GOOS == "darwin" {
+func RemoveReleased(ctx context.Context, root, path string, validatePath func(root, path string) (string, error), detachVolumes func(context.Context, string) error, remediation string, reclaimTimeout time.Duration) error {
+	if runtime.GOOS == "darwin" && detachVolumes != nil {
 		checked, err := validatePath(root, path)
 		if err != nil {
 			return err
 		}
-		if err := DetachVolumes(ctx, checked, canonicalize); err != nil {
+		if err := detachVolumes(ctx, checked); err != nil {
 			return err
 		}
 	}
@@ -161,6 +161,7 @@ type RetireOptions struct {
 	Canonicalize         func(string) (string, error)
 	ValidatePath         func(root, path string) (string, error)
 	ScanProcesses        func(context.Context, string) ([]int, error)
+	DetachVolumes        func(context.Context, string) error
 	Reclaimer            *toolcache.ReleasedScratchReclaimer
 	Remediation          string
 	ReclaimTimeout       time.Duration
@@ -205,15 +206,17 @@ func RetireReleased(ctx context.Context, opts RetireOptions) (bool, error) {
 		if err != nil {
 			return false, err
 		}
-		if err := DetachVolumes(ctx, path, opts.Canonicalize); err != nil {
-			return false, err
+		if opts.DetachVolumes != nil {
+			if err := opts.DetachVolumes(ctx, path); err != nil {
+				return false, err
+			}
 		}
 		if done, err := opts.Reclaimer.Reclaim(ctx, path); err != nil || !done {
 			return false, err
 		}
 		err = os.Remove(path)
 	} else {
-		err = RemoveReleased(ctx, root, path, opts.ValidatePath, opts.Canonicalize, opts.Remediation, opts.ReclaimTimeout)
+		err = RemoveReleased(ctx, root, path, opts.ValidatePath, opts.DetachVolumes, opts.Remediation, opts.ReclaimTimeout)
 	}
 	if err == nil || errors.Is(err, os.ErrNotExist) {
 		return true, nil

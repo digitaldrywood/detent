@@ -48,7 +48,6 @@ var (
 	hubOperatorResult         = runnerops.OperatorResult
 	scopeHostUsage            = runnerops.ScopeHostUsage
 	scopeProviderUsage        = runnerops.ScopeProviderUsage
-	runnerFromFleetRecord     = runnerops.RunnerFromFleetRecord
 	tenantFleetProviderViews  = runnerops.TenantFleetProviderViews
 )
 
@@ -80,6 +79,10 @@ type releasedExecutionCursorKey struct {
 	organization tracker.OrganizationID
 	project      tracker.ProjectID
 	runner       string
+}
+
+func (s *Service) runnerFromFleetRecord(record runnerstore.FleetRecord, now time.Time, urgent runnerstore.UrgentUpdate) runnerauth.Runner {
+	return runnerfleet.FromRecord(record, now, urgent, s.config.Version)
 }
 
 func (s *Service) runnerOps() *runnerops.Service {
@@ -185,6 +188,7 @@ func (s *Service) runnerOps() *runnerops.Service {
 			return s.reserveNativeLandingRenewal(ctx, w, scope, &nativeLandingRenewal{lease: p.Lease, prepared: p.Prepared}, lease, capacity)
 		},
 		CheckLegacyLeaseSelector: s.checkLegacyLeaseSelector,
+		ReadAttemptRun:           s.readNativeAttemptRunTenant,
 		ReadNativeRunCommand:     s.readNativeRunCommand,
 		WriteNativeRunCommand:    s.writeNativeRunCommand,
 		ValidateHumanLease: func(ctx context.Context, r tenantstore.Reader, authority *NativeLeaseAuthority) error {
@@ -354,7 +358,10 @@ func (s *Service) registerRunnerRoutes(e *echo.Echo) {
 	e.GET(runnerBase, s.listRunnerRouting, admin)
 	e.GET(runnerBase+"/:runner/routing", s.getRunnerRouting, s.requireAPIScope(hubapi.APIScopeWorker, hubapi.APIScopeAdmin))
 	e.PUT(runnerBase+"/:runner/routing", s.updateRunnerRouting, admin)
+	e.PUT(runnerBase+"/:runner/state", s.updateRunnerSelfState, worker)
 	e.PUT(runnerBase+"/:runner/capacity", s.updateRunnerCapacity, admin)
+	e.GET("/api/v2/organizations/:organization/provider-capacity", s.getProviderCapacityDeclarations, admin)
+	e.PUT("/api/v2/organizations/:organization/provider-capacity", s.putProviderCapacityDeclarations, admin)
 	e.PUT("/api/v2/organizations/:organization/machines/:machine/routing", s.updateRunnerHost, admin)
 	e.POST(hubapi.NativeBase+"/leases/:lease/validate", s.validateRunnerLease, s.RequireNativeScope(hubapi.APIScopeWorker))
 	e.POST(hubapi.NativeBase+"/machines/:machine/heartbeat", s.heartbeatNativeMachine, s.RequireNativeScope(hubapi.APIScopeWorker))
@@ -472,6 +479,7 @@ func (s *Service) runnerUpdateService() *runnerupdate.Service {
 		Repository: s.config.TenantRepository, Now: s.config.Clock, Version: s.config.Version,
 		ReleaseClient: s.config.RunnerReleaseClient, VerifySignature: s.config.Deps().VerifyReleaseSignature,
 		Published: &s.runnerPublishedReleases, ApplyUsage: s.ApplyRunnerTenantUsage, Details: s.RunDetailStore, ContentContext: s.ContentContext,
+		OnUrgentMarked: s.wakeSpritesForUrgentUpdate,
 	})
 }
 func minimumRunnerVersion(version string) string { return runnerupdate.MinimumVersion(version) }

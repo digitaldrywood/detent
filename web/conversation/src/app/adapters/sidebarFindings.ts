@@ -41,7 +41,9 @@ export function useSidebarFindings(projects: readonly BootstrapProject[]): reado
     const cache = labels.current;
     const refresh = async () => {
       try {
-        const findings = (read?.items ?? []).filter((finding) => finding.severity === "attention" && finding.resolved_at == null);
+        const findings = read?.last_tick_at == null
+          ? []
+          : read.items.filter((finding) => finding.severity === "attention" && finding.resolved_at == null);
         const keyOf = (subject: HealthFinding["subject"], openedAt: string) =>
           JSON.stringify([subject.project_id ?? projects[0]?.id ?? "", subject.id, openedAt]);
         const open = new Set(findings.filter((finding) => finding.subject.kind === "work_item").map((finding) => keyOf(finding.subject, finding.opened_at)));

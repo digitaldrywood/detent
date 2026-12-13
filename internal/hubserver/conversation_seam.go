@@ -3,6 +3,7 @@ package hubserver
 import (
 	"context"
 	"encoding/json"
+	"math"
 	"slices"
 	"time"
 
@@ -129,6 +130,19 @@ func (s *Service) conversationDeps() conversations.Deps {
 			limit, err := s.attachmentQuotaLimit(ctx, reader)
 			return limit, toFeatureError(err)
 		},
+		ContentQuota: func(ctx context.Context, reader tenantstore.Reader, now time.Time) (int64, error) {
+			if s.database == nil || s.database.plansService().Plans() == nil {
+				return math.MaxInt64, nil
+			}
+			entitlement, err := hubapi.FeatureResult(s.database.plansService().EntitlementRecord(ctx, reader, now))
+			if err != nil {
+				return 0, toFeatureError(err)
+			}
+			if limit, ok := entitlement.Allowances["collaboration_bytes"]; ok {
+				return limit, nil
+			}
+			return math.MaxInt64, nil
+		},
 		LimitError: func(resource string, allowance, consumption int64) error {
 			return &hostedplans.LimitError{Resource: resource, Allowance: allowance, Consumption: consumption}
 		},
@@ -189,7 +203,8 @@ func (s *Service) conversationDeps() conversations.Deps {
 		APIError: func(c echo.Context, err error) error {
 			return s.NativeAPIError(c, err)
 		},
-		InvalidRequest: s.InvalidAPIRequest,
+		InvalidRequest:    s.InvalidAPIRequest,
+		ReadActionOutcome: s.readCoordinatorActionOutcome,
 	}
 	if s.notifications != nil {
 		deps.Broker = s.notifications.Broker

@@ -11,6 +11,7 @@ import (
 
 func TestMain(m *testing.M) { os.Exit(testsupport.RunMain(m)) }
 func TestRunnerHistory(t *testing.T) {
+	t.Parallel()
 	scenariotest.Run(t, []scenariotest.Scenario{
 		{Name: "growing multi-page machine history keeps fresh conflict recovery compact", Rework: true, StaleBase: true, Land: true, WantChanged: true, WantState: "Merging", WantChanges: 1},
 	}, scenariotest.Constructors{New: nativechange.NewExecution, Recovered: nativechange.NewRecoveredExecution}, scenariotest.Checks{})
@@ -21,6 +22,7 @@ func TestNativeRunnerReconnectsRetainedAttempt(t *testing.T) {
 }
 
 func TestRunnerReconnection(t *testing.T) {
+	t.Parallel()
 	scenariotest.Run(t, []scenariotest.Scenario{
 		{Name: "same worker reconnects during a provider command and publishes once", Reconnect: true, Staged: true, WantChanged: true, WantState: "In Review", WantChanges: 1},
 	}, scenariotest.Constructors{New: nativechange.NewExecution, Recovered: nativechange.NewRecoveredExecution}, scenariotest.Checks{})

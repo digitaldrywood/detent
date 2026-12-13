@@ -1048,6 +1048,38 @@ cannot be remotely undone; loss of renewal authority cancels the local attempt.
 Routing state, project access, host capacity and individual lease ownership survive
 Hub restart. The schema migration preserves existing identities and lease history.
 
+## Runner lifecycle and update targets
+
+An enrolled runner reports process transitions to
+`POST /api/v2/organizations/{org}/runners/{runner}/lifecycle`. Update drain and
+activation reports name the selected `update_request_id` and `target_version`.
+The Hub checks the active offer again when accepting activation. An update
+shutdown refers to that accepted activation. Replaying the same process
+sequence and report returns its recorded outcome while its receipt remains in
+the bounded retention window (64 accepted transitions and 64 refusals per
+runner; adjacent identical accepted reports coalesce). Once an accepted receipt
+has been evicted from that window, a late replay returns HTTP 409 without
+changing the current process or history.
+
+Administrators read and change the target using GET and PUT on
+`/api/v2/organizations/{org}/runners/{runner}/update/target` or
+`/api/v2/organizations/{org}/runner-update/target`. A PUT contains a release
+`version` and the current `revision`, which starts at zero. An organization
+hold takes precedence over individual runner holds. Set `version` to the
+empty string to clear a hold.
+
+Runner processes report transitions with their enrolled runner credential.
+After a Hub-authorized update shutdown, the Hub pauses organization-wide
+offers for the target release when the runner reaches three consecutive
+failed starts on that release. A ready report on the same release from that
+runner clears its contribution to the pause. A different release reaching
+ready leaves the pause in effect.
+
+An administrator can reset a pause by submitting the current organization
+target with its current revision, including an empty version when there is
+no organization hold. The update advances the policy revision and keeps
+past runner reports in lifecycle history.
+
 ## Runner renewal, rotation and revocation
 
 | Endpoint | Authority | Behavior |
@@ -1480,9 +1512,10 @@ reviews the returned candidates, using supported reads such as `work_item` and
 `work_comments` when needed, and explicitly decides whether they concern the
 same problem. When filing is already authorized and the evidence clearly
 establishes a distinct problem, proceed without another human question: repeat
-`file_issue` with the same `request_id` and unchanged content, the
-`challenge_token`, and `not_duplicate_of` containing the challenged issue
-numbers. The new issue links those matches as related. For an existing problem,
+`file_issue` with the same `request_id`, unchanged content and the
+`challenge_token`, optionally passing `not_duplicate_of` for dismissed
+candidate numbers (which creates no link) and `related_to` only for specific
+challenged candidates to link as related. For an existing problem,
 use the existing issue and comment on its returned `work_item_id` within the
 caller's authorization instead of creating a duplicate. Ask the human only
 when overlap is genuinely ambiguous, a product decision is needed, or the

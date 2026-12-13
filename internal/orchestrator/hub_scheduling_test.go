@@ -763,10 +763,10 @@ func TestHubSchedulingReadinessBeforeClaim(t *testing.T) {
 			prior.State = "Blocked"
 			s.Blocked[issue.ID] = Blocked{Issue: prior, Source: BlockedSourceMergeDuration, Reason: "prior landing refused"}
 		}},
-		{name: "fresh Rework preserves same lane hold", state: "Rework", native: true, filterKnownWait: true, knownWait: dispatchSkipBlocked, setup: func(s *State, issue connector.Issue) {
+		{name: "fresh Rework ignores old landing wait", state: "Rework", native: true, filterKnownWait: true, want: true, setup: func(s *State, issue connector.Issue) {
 			s.Blocked[issue.ID] = Blocked{Issue: issue, Source: BlockedSourceMergeDuration, Reason: "current landing wait"}
 		}},
-		{name: "fresh Rework preserves ownership hold", state: "Rework", native: true, filterKnownWait: true, knownWait: dispatchSkipBlocked, setup: func(s *State, issue connector.Issue) {
+		{name: "fresh Rework rechecks ownership", state: "Rework", native: true, filterKnownWait: true, want: true, setup: func(s *State, issue connector.Issue) {
 			prior := cloneIssue(issue)
 			prior.State = "Blocked"
 			s.Blocked[issue.ID] = Blocked{Issue: prior, Source: BlockedSourceOwnership}
@@ -973,6 +973,98 @@ func TestHubSchedulingReadinessBeforeClaim(t *testing.T) {
 						t.Fatal("dispatch changed shared REST outage evidence")
 					}
 				})
+			}
+		})
+	}
+}
+
+func TestNativeCapacityAndAvailabilityCompletionsReleaseClaim(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 13, 15, 0, 0, 0, time.UTC)
+	scope := backendcapacity.Scope{BackendID: "codex", BackendKind: "codex", Provider: "openai"}
+	tests := []struct {
+		name string
+		err  error
+	}{
+		{
+			name: "backend capacity outage",
+			err:  backendcapacity.NewError(scope, backendcapacity.Details{Type: backendcapacity.ErrorTypeProviderOutage, Kind: "provider_outage", ResetAt: new(now.Add(time.Hour))}, errors.New("provider outage")),
+		},
+		{
+			name: "transient overload without instance attribution",
+			err:  backendcapacity.NewError(scope, backendcapacity.Details{Type: backendcapacity.ErrorTypeTransientOverload}, errors.New("provider overloaded")),
+		},
+		{
+			name: "ci unavailable",
+			err:  runpkg.ErrCIUnavailable,
+		},
+		{
+			name: "tracker unavailable",
+			err:  trackerAvailabilityTestError("issue_lookup", connector.TrackerAvailabilityClassTimeout),
+		},
+		{
+			name: "model permit deferred",
+			err:  runpkg.ErrModelPermitUnavailable,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			issue := dispatchTestIssue("wi-stale-claim", "In Progress")
+			source := &hubSchedulingSource{}
+			cfg := normalizeConfig(Config{
+				Project:             schedulerProjectCandidate("widgets"),
+				MaxConcurrentAgents: 1,
+				ActiveStates:        []string{"Todo", "In Progress"},
+				TerminalStates:      []string{"Done"},
+			})
+			o, err := New(cfg, Dependencies{
+				Connector:  &nativeHubSchedulingConnector{&hubSchedulingConnector{}},
+				Scheduling: source,
+				Runner:     &hubSchedulingRunner{requests: make(chan RunRequest, 1)},
+				Now:        func() time.Time { return now },
+				Logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			state := newState(o.cfg)
+			running := Running{
+				Issue:     issue,
+				Mode:      runpkg.RunModeImplement,
+				Attempt:   1,
+				TurnCount: 1,
+				StartedAt: now.Add(-time.Minute),
+			}
+			state.Running[issue.ID] = running
+			state.Claimed[issue.ID] = Claimed{Issue: issue, ClaimedAt: running.StartedAt}
+
+			o.handleRunResult(t.Context(), &state, runpkg.Completion{
+				IssueID:     issue.ID,
+				Request:     RunRequest{Issue: issue, Mode: runpkg.RunModeImplement, Attempt: 1},
+				CompletedAt: now,
+				Err:         tt.err,
+				Retryable:   true,
+				RetryDelay:  30 * time.Second,
+			})
+
+			if len(state.Running) != 0 {
+				t.Fatalf("len(state.Running) = %d, want 0", len(state.Running))
+			}
+			if _, ok := state.Claimed[issue.ID]; ok {
+				t.Fatalf("Claimed[%q] retained after %s completion", issue.ID, tt.name)
+			}
+			if got := state.UnsettledWork(); got != 0 {
+				t.Fatalf("UnsettledWork() = %d, want 0", got)
+			}
+			if source.releases != 1 {
+				t.Fatalf("scheduling releases = %d, want 1", source.releases)
+			}
+			if _, ok := state.Retry[issue.ID]; !ok {
+				t.Fatalf("Retry[%q] missing after %s completion", issue.ID, tt.name)
 			}
 		})
 	}

@@ -182,6 +182,9 @@ func TestArchiveStorageLifecycle(t *testing.T) {
 				if _, err := owner.ReadContent(t.Context(), wrongOrg, ref); err == nil {
 					t.Fatal("cross-organization archive read accepted")
 				}
+				if err := owner.DeleteContent(t.Context(), wrongOrg, ref); !errors.Is(err, ErrInvalid) {
+					t.Fatalf("cross-organization archive delete = %v; want ErrInvalid", err)
+				}
 				encoded, err := json.Marshal(ref)
 				if err != nil || strings.Contains(string(encoded), cfg.SecretAccessKey) || strings.Contains(string(encoded), "X-Amz-") {
 					t.Fatal("credentials leaked into reference")
@@ -189,6 +192,18 @@ func TestArchiveStorageLifecycle(t *testing.T) {
 			}
 			if !test.fail && !test.corrupt && (refs[0].Key == refs[1].Key || refs[0].SHA256 != refs[1].SHA256 || len(objects) != 2) {
 				t.Fatal("content deduplicated across organizations")
+			}
+			if !test.fail && !test.corrupt {
+				owner := ArchiveContents{Storage: store.(ArchiveStorage)}
+				if err := owner.DeleteContent(t.Context(), "org_alpha", refs[0]); err != nil {
+					t.Fatalf("archive content delete: %v", err)
+				}
+				if _, err := owner.ReadContent(t.Context(), "org_alpha", refs[0]); err == nil {
+					t.Fatal("deleted archive content remained readable")
+				}
+				if _, err := owner.ReadContent(t.Context(), "org_beta", refs[1]); err != nil {
+					t.Fatalf("sibling organization archive affected by delete: %v", err)
+				}
 			}
 		})
 	}
@@ -690,6 +705,44 @@ func TestArchiveEncoderPreservesIndependentPayloads(t *testing.T) {
 				if err != nil || closeErr != nil || string(decoded) != payload.want {
 					t.Fatalf("archive changed after reuse: decoded=%q read=%v close=%v", decoded, err, closeErr)
 				}
+			}
+		})
+	}
+}
+
+func TestObjectLookupValidIDs(t *testing.T) {
+	t.Parallel()
+	id1 := "att_" + strings.Repeat("0", 31) + "1"
+	id2 := "att_" + strings.Repeat("0", 31) + "2"
+	oversized := make([]string, ReferenceBatchSize+1)
+	for i := range oversized {
+		h := strconv.FormatInt(int64(i), 16)
+		oversized[i] = "att_" + strings.Repeat("0", 32-len(h)) + h
+	}
+	exact := oversized[:ReferenceBatchSize]
+	validKey, err := ArchiveKey("org_alpha", strings.Repeat("a", 64))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name   string
+		org    string
+		lookup ObjectLookup
+		want   bool
+	}{
+		{name: "valid ids", org: "org_alpha", lookup: ObjectLookup{IDs: []string{id1, id2}}, want: true},
+		{name: "exact batch boundary", org: "org_alpha", lookup: ObjectLookup{IDs: exact}, want: true},
+		{name: "invalid organization", org: "", lookup: ObjectLookup{IDs: []string{id1}}, want: false},
+		{name: "empty ids slice", org: "org_alpha", lookup: ObjectLookup{IDs: []string{}}, want: false},
+		{name: "oversized ids slice", org: "org_alpha", lookup: ObjectLookup{IDs: oversized}, want: false},
+		{name: "invalid id in slice", org: "org_alpha", lookup: ObjectLookup{IDs: []string{id1, "../escape"}}, want: false},
+		{name: "ids mixed with id", org: "org_alpha", lookup: ObjectLookup{ID: id1, IDs: []string{id1}}, want: false},
+		{name: "ids mixed with key", org: "org_alpha", lookup: ObjectLookup{Key: validKey, IDs: []string{id1}}, want: false},
+		{name: "ids mixed with keys", org: "org_alpha", lookup: ObjectLookup{Keys: []string{validKey}, IDs: []string{id1}}, want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.lookup.Valid(tc.org); got != tc.want {
+				t.Errorf("Valid(%q) = %v, want %v", tc.org, got, tc.want)
 			}
 		})
 	}

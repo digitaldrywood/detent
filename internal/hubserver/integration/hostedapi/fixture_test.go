@@ -266,7 +266,7 @@ func (p *browserHostedProvider) Invite(_ context.Context, organization, email, r
 		Email:          email,
 		OrganizationID: organization,
 		State:          "pending",
-		ExpiresAt:      time.Now().Add(24 * time.Hour),
+		ExpiresAt:      time.Now().UTC().Truncate(time.Microsecond).Add(24 * time.Hour),
 	}
 	p.invitations[id] = invitation
 	p.inviteRoles[id] = role

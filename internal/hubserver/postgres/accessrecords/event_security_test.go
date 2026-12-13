@@ -16,6 +16,7 @@ import (
 )
 
 func TestEventChangeMissingObjects(t *testing.T) {
+	t.Parallel()
 	r, _ := pgstoretest.RepositoryFor(t, pgstoretest.Template.Database(t), pgstoretest.SmallPool())
 	pgstoretest.SeedRepository(t, r, "org_first")
 	f := pgstoretest.SeedHistory(t, r, "org_first", "first")
@@ -52,6 +53,7 @@ func TestEventChangeMissingObjects(t *testing.T) {
 }
 
 func TestEventChangeRowSecurity(t *testing.T) {
+	t.Parallel()
 	admin := pgstoretest.Template.Database(t)
 	r, pool := pgstoretest.RepositoryFor(t, admin, pgstoretest.SmallPool())
 	for _, org := range []tracker.OrganizationID{"org_first", "org_second"} {
@@ -129,6 +131,7 @@ func TestEventChangeRowSecurity(t *testing.T) {
 }
 
 func TestEventChangeRelationships(t *testing.T) {
+	t.Parallel()
 	admin := pgstoretest.Template.Database(t)
 	r, pool := pgstoretest.RepositoryFor(t, admin, pgstoretest.SmallPool())
 	for _, org := range []tracker.OrganizationID{"org_first", "org_second"} {
@@ -192,6 +195,7 @@ func TestEventChangeRelationships(t *testing.T) {
 }
 
 func TestEventChangeUpdateAndPages(t *testing.T) {
+	t.Parallel()
 	r, _ := pgstoretest.RepositoryFor(t, pgstoretest.Template.Database(t), pgstoretest.SmallPool())
 	pgstoretest.SeedRepository(t, r, "org_first")
 	f := pgstoretest.SeedHistory(t, r, "org_first", "first")
@@ -270,6 +274,7 @@ func TestEventChangeUpdateAndPages(t *testing.T) {
 }
 
 func TestEventChangeLegacyDecodeRejectsInvalidPayload(t *testing.T) {
+	t.Parallel()
 	c := eventstore.NewContent(pgstoretest.NewHistoryObjects())
 	for _, tc := range []struct {
 		name    string
@@ -397,6 +402,7 @@ func TestEventChangeLegacyDecodeRejectsInvalidPayload(t *testing.T) {
 }
 
 func TestEventChangeEvidenceKinds(t *testing.T) {
+	t.Parallel()
 	r, _ := pgstoretest.RepositoryFor(t, pgstoretest.Template.Database(t), pgstoretest.SmallPool())
 	pgstoretest.SeedRepository(t, r, "org_first")
 	f := pgstoretest.SeedHistory(t, r, "org_first", "first")

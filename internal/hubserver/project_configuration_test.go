@@ -250,7 +250,8 @@ func TestCloudProjectConfigurationOwner(t *testing.T) {
 				view.Paused, view.Draining = false, true
 			}
 			if strings.HasPrefix(scenario, "settlement ") {
-				view.Diagnostics = &runnerauth.ProjectDiagnostics{Source: "runner_runtime_and_durable_attempt_owners", ObservedAt: f.service.config.Clock().UTC(), RuntimeObservedAt: f.service.config.Clock().UTC(), Counts: map[string]int{}, Unavailable: map[string]string{}}
+				diagNow := f.service.config.Clock().UTC().Truncate(time.Microsecond)
+				view.Diagnostics = &runnerauth.ProjectDiagnostics{Source: "runner_runtime_and_durable_attempt_owners", ObservedAt: diagNow, RuntimeObservedAt: diagNow, Counts: map[string]int{}, Unavailable: map[string]string{}}
 			}
 			initialDiagnostics := view.Diagnostics
 			seedHubConfiguration(t, f, r.binding.RunnerID, view)

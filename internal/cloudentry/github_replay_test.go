@@ -82,7 +82,7 @@ func TestSharedEntryGitHubStartupReplay(t *testing.T) {
 				GitHubWebhookSecret: []byte("secret"), Now: func() time.Time { return before },
 				Transport: func(organization Organization) (http.RoundTripper, error) {
 					return handlerTransport{http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-						if strings.HasPrefix(r.URL.Path, "/internal/v1/attachments/") {
+						if strings.HasPrefix(r.URL.Path, "/internal/v1/attachments/") || r.URL.Path == "/internal/v1/diff-bodies/prune" {
 							w.WriteHeader(http.StatusServiceUnavailable)
 							return
 						}

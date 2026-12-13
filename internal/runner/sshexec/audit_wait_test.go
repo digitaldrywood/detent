@@ -10,8 +10,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/digitaldrywood/detent/internal/runner/phaserecovery"
-
 	"github.com/digitaldrywood/detent/internal/artifact"
 	"github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/connector"
@@ -42,11 +40,12 @@ func TestLocalWorkerWireCompletionCarriesAuditWait(t *testing.T) {
 	head := strings.TrimSpace(runGit(t, dir, "rev-parse", "HEAD"))
 	ref := tracker.NativeChangeReference{ChangeID: "change_example", VersionID: "version_example", HeadSHA: head}
 	owner := &auditWaitOwner{ref: ref, question: question}
+	backend := &completedImplementation{}
 	r, err := runner.NewRunner(runner.Dependencies{
 		ProcessSource: func(context.Context, string) ([]int, error) { return nil, nil },
 		Workflow:      config.Workflow{Config: config.Config{Gate: gate.Config{Kind: gate.KindHumanReview, SecurityAudit: gate.SecurityAuditConfig{Enabled: true}}}},
 		Workspace:     auditWaitWorkspace{dir: dir, head: head},
-		AgentBackend:  completedImplementation{},
+		AgentBackend:  backend,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -81,20 +80,20 @@ func TestLocalWorkerWireCompletionCarriesAuditWait(t *testing.T) {
 		t.Fatalf("wire execution did not complete: %s, %v", response.Result.FinalState, err)
 	}
 	change := response.Result.NativeChange
-	if change == nil || change.VersionID != ref.VersionID || change.HeadSHA != ref.HeadSHA || change.SecurityAudit == nil || change.SecurityAudit.Verdict != "wait" {
+	if change == nil || change.VersionID != ref.VersionID || change.HeadSHA != ref.HeadSHA || change.SecurityAudit == nil || change.SecurityAudit.Verdict != "pass" {
 		t.Fatalf("wire execution lost the current audit: %+v", change)
 	}
-	signal, reported := phaserecovery.CompletionSignalFromMessage(response.Result.FinalMessage)
-	if !reported || signal == nil || signal.Invalid != nil || signal.Status != "blocked" || !strings.Contains(signal.HumanAction, question) || len(signal.Blockers) != 0 {
-		t.Fatalf("wire completion did not route the audit question to a human: %s", response.Result.FinalMessage)
+	if owner.iterations != 1 || len(backend.prompts) != 2 || !strings.Contains(backend.prompts[1], question) {
+		t.Fatalf("wire execution did not return audit wait evidence to implementation: iterations=%d prompts=%q", owner.iterations, backend.prompts)
 	}
 }
 
 type auditWaitOwner struct {
-	ref       tracker.NativeChangeReference
-	question  string
-	recorded  *tracker.SecurityAuditReview
-	published bool
+	ref        tracker.NativeChangeReference
+	question   string
+	recorded   *tracker.SecurityAuditReview
+	published  bool
+	iterations int
 }
 
 func (*auditWaitOwner) Guard(ctx context.Context) (context.Context, func(), error) {
@@ -151,6 +150,10 @@ func (e *auditWaitOwner) Step(_ context.Context, binding tracker.NativeStepRecei
 	if binding.Change != e.ref {
 		return tracker.NativeStepReceipt{}, errors.New("audit requested for a different source")
 	}
+	if e.iterations > 0 {
+		binding.SecurityAudit = &tracker.SecurityAuditReview{VersionID: e.ref.VersionID, Verdict: "pass", Run: securityaudit.Run{HeadSHA: e.ref.HeadSHA}}
+		return binding, nil
+	}
 	binding.SecurityAudit = &tracker.SecurityAuditReview{VersionID: e.ref.VersionID, Verdict: "wait", Run: securityaudit.Run{
 		HeadSHA:  e.ref.HeadSHA,
 		Findings: []securityaudit.Finding{{ID: "upload", Certainty: securityaudit.CertaintyUndetermined, UnresolvedFact: e.question}},
@@ -167,8 +170,12 @@ func (e *auditWaitOwner) SourceReview(context.Context) (runner.NativeChange, err
 	return runner.NativeChange{Changed: true, ChangeID: e.ref.ChangeID, VersionID: e.ref.VersionID, HeadSHA: e.ref.HeadSHA, SecurityAudit: e.recorded}, nil
 }
 
-func (*auditWaitOwner) PrepareSourceIteration(context.Context, tracker.NativeChangeReference) error {
-	return errors.New("source iteration requested during audit wait")
+func (e *auditWaitOwner) PrepareSourceIteration(_ context.Context, expected tracker.NativeChangeReference) error {
+	if expected != e.ref {
+		return errors.New("source iteration requested for a different source")
+	}
+	e.iterations++
+	return nil
 }
 
 func (*auditWaitOwner) PrepareReview(context.Context, tracker.NativeChangeReference) error {
@@ -195,9 +202,12 @@ func (auditWaitWorkspace) DiffStat(context.Context, workspace.Info, workspace.Is
 	return workspace.DiffStat{}, nil
 }
 
-type completedImplementation struct{}
+type completedImplementation struct {
+	prompts []string
+}
 
-func (completedImplementation) RunTurn(_ context.Context, _ runner.AgentTurnRequest, update runner.AgentUpdateHandler) (runner.AgentTurnResult, error) {
+func (c *completedImplementation) RunTurn(_ context.Context, req runner.AgentTurnRequest, update runner.AgentUpdateHandler) (runner.AgentTurnResult, error) {
+	c.prompts = append(c.prompts, req.Prompt)
 	if err := update(runner.AgentUpdate{Type: runner.AgentUpdateMessageDelta, Delta: implementationComplete}); err != nil {
 		return runner.AgentTurnResult{}, err
 	}

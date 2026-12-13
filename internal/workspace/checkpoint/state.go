@@ -367,7 +367,11 @@ func PathAllowed(path string) bool {
 	if path == "" || !filepath.IsLocal(path) || filepath.ToSlash(filepath.Clean(path)) != path || strings.ContainsAny(path, "\\\x00\r\n") {
 		return false
 	}
-	for _, part := range strings.Split(strings.ToLower(path), "/") {
+	lower := strings.ToLower(path)
+	if lower == ".detent" || (strings.HasPrefix(lower, ".detent/") && !strings.HasPrefix(lower, ".detent/skills/")) {
+		return false
+	}
+	for _, part := range strings.Split(lower, "/") {
 		if strings.HasPrefix(part, ".env") && !strings.HasSuffix(part, ".example") {
 			return false
 		}
@@ -419,7 +423,7 @@ func Snapshot(ctx context.Context, git, index GitRunner) (head, tree string, inc
 	for _, path := range strings.Split(strings.TrimSuffix(changed, "\x00"), "\x00") {
 		switch {
 		case path == "":
-		case !PathAllowed(path) || slices.ContainsFunc(gitexec.HandoffDiffExcludes, func(exclude string) bool { return strings.HasPrefix(path, exclude) }):
+		case !PathAllowed(path):
 			excluded = append(excluded, path)
 		default:
 			included = append(included, path)

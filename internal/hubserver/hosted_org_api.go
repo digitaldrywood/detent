@@ -179,7 +179,9 @@ func (s *Service) hostedMemberIdentity(ctx context.Context, member auth.Membersh
 		if err != nil {
 			return view, fmt.Errorf("read hosted member identity: %w", err)
 		}
-		view.Email, view.Name = user.Email, user.Name
+		view.Email, view.Name, view.ProfilePictureURL = user.Email, user.Name, user.ProfilePictureURL
+	} else if user, err := auth.LookupHostedUser(ctx, s.config.Hosted.Provider, member.UserID); err == nil {
+		view.Name, view.ProfilePictureURL = user.Name, user.ProfilePictureURL
 	}
 	return view, nil
 }

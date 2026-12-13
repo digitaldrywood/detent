@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/policy"
@@ -54,13 +55,37 @@ func newConversationHub(t *testing.T, timeouts ...time.Duration) (*conversationH
 	hub := &conversationHub{t: t, bindStatus: http.StatusOK, controlsWake: make(chan struct{}, 16), hangEvents: make(chan struct{})}
 	server := httptest.NewServer(hub)
 	t.Cleanup(server.Close)
-	// Released before the server is closed so a hung handler cannot block it.
 	t.Cleanup(func() { close(hub.hangEvents) })
 	httpClient := server.Client()
 	if len(timeouts) > 0 {
 		httpClient.Timeout = timeouts[0]
 	}
-	client, err := newTestClient(t, Config{URL: server.URL, TokenSource: func() string { return "test" }, HTTPClient: httpClient})
+	return hub, newConversationExecution(t, server.URL, httpClient)
+}
+
+func newInMemoryConversationHub(t *testing.T, timeout time.Duration) (*conversationHub, *nativeExecution) {
+	t.Helper()
+	hub := &conversationHub{t: t, bindStatus: http.StatusOK, controlsWake: make(chan struct{}, 16), hangEvents: make(chan struct{})}
+	t.Cleanup(func() { close(hub.hangEvents) })
+	httpClient := &http.Client{
+		Timeout: timeout,
+		Transport: executionRoundTrip(func(request *http.Request) (*http.Response, error) {
+			recorder := httptest.NewRecorder()
+			incoming := request.Clone(request.Context())
+			incoming.RequestURI = incoming.URL.RequestURI()
+			hub.ServeHTTP(recorder, incoming)
+			if err := request.Context().Err(); err != nil {
+				return nil, err
+			}
+			return recorder.Result(), nil
+		}),
+	}
+	return hub, newConversationExecution(t, "http://conversation-hub.test", httpClient)
+}
+
+func newConversationExecution(t *testing.T, baseURL string, httpClient *http.Client) *nativeExecution {
+	t.Helper()
+	client, err := newTestClient(t, Config{URL: baseURL, TokenSource: func() string { return "test" }, HTTPClient: httpClient})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -76,11 +101,10 @@ func newConversationHub(t *testing.T, timeouts ...time.Duration) (*conversationH
 	id := "wi_" + strings.Repeat("c", 32)
 	lease := tracker.NativeLease{WorkItemID: tracker.NativeWorkItemID(id), ID: "lease-1", FencingToken: 7, PolicyID: "policy"}
 	fixtureInstallClaim(t, scheduler, nativeClaim{source: source, lease: lease, deadline: time.Now().Add(time.Hour)}, policy.Descriptor{ID: "policy"}, "project")
-	execution := &nativeExecution{scheduler: authority(scheduler), claim: nativeClaim{source: source, lease: lease, deadline: time.Now().Add(time.Hour)}, data: tracker.NativeRunData{
+	return &nativeExecution{scheduler: authority(scheduler), claim: nativeClaim{source: source, lease: lease, deadline: time.Now().Add(time.Hour)}, data: tracker.NativeRunData{
 		RunID: "run_1", AttemptID: "attempt_1", LeaseID: lease.ID, FencingToken: lease.FencingToken,
 		Identity: &tracker.NativeExecutionIdentity{Role: "code", Backend: "codex", Model: "example-model"},
 	}}
-	return hub, execution
 }
 
 func (h *conversationHub) push(controls ...ConversationControl) {
@@ -451,26 +475,28 @@ func TestNativeBindConversationDoesNotHoldTheRun(t *testing.T) {
 		{name: "bind uses native request budget", script: func(h *conversationHub) { h.bindDelay = 2100 * time.Millisecond }, timeout: 5 * time.Second},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			hub, execution := newConversationHub(t, test.timeout)
-			hub.mu.Lock()
-			test.script(hub)
-			hub.mu.Unlock()
-			started := time.Now()
-			session, err := execution.BindConversation(t.Context(), runner.ConversationCapabilities{Steer: true}, "")
-			if elapsed := time.Since(started); elapsed > max(2*time.Second, test.timeout+time.Second) {
-				t.Fatalf("bind held the run for %s", elapsed)
-			}
-			if !errors.Is(err, test.wantErr) || (session != nil) != (test.wantErr == nil) {
-				t.Fatalf("bind = %v, %v, want %v", session, err, test.wantErr)
-			}
-			if session != nil {
-				if session.ConversationID() != "conv_1" {
-					t.Fatalf("bound another conversation: %s", session.ConversationID())
+			synctest.Test(t, func(t *testing.T) {
+				hub, execution := newInMemoryConversationHub(t, test.timeout)
+				hub.mu.Lock()
+				test.script(hub)
+				hub.mu.Unlock()
+				started := time.Now()
+				session, err := execution.BindConversation(t.Context(), runner.ConversationCapabilities{Steer: true}, "")
+				if elapsed := time.Since(started); elapsed > max(2*time.Second, test.timeout+time.Second) {
+					t.Fatalf("bind held the run for %s", elapsed)
 				}
-				if err := session.Close(t.Context(), runner.ConversationOutcomeSucceeded, nil); err != nil {
-					t.Fatal(err)
+				if !errors.Is(err, test.wantErr) || (session != nil) != (test.wantErr == nil) {
+					t.Fatalf("bind = %v, %v, want %v", session, err, test.wantErr)
 				}
-			}
+				if session != nil {
+					if session.ConversationID() != "conv_1" {
+						t.Fatalf("bound another conversation: %s", session.ConversationID())
+					}
+					if err := session.Close(t.Context(), runner.ConversationOutcomeSucceeded, nil); err != nil {
+						t.Fatal(err)
+					}
+				}
+			})
 		})
 	}
 }

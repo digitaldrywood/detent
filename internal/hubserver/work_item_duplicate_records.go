@@ -26,7 +26,8 @@ import (
 
 type workItemDuplicateConfirmation struct {
 	challenge corestore.DuplicateChallenge
-	selected  []corestore.DuplicateCandidate
+	checked   []corestore.DuplicateCandidate
+	related   []corestore.DuplicateCandidate
 	issues    map[tracker.NativeWorkItemID]tracker.NativeIssue
 }
 
@@ -41,6 +42,7 @@ type workItemDuplicateLink struct {
 func duplicateContentHash(request tracker.CreateIssue) (string, error) {
 	request.ChallengeToken = ""
 	request.NotDuplicateOf = nil
+	request.RelatedTo = nil
 	return hubapi.CommandHash(request)
 }
 
@@ -307,12 +309,12 @@ func (s *Service) validateWorkItemChallengeReplay(ctx context.Context, scope hub
 }
 
 func (s *Service) prepareWorkItemDuplicateLinks(ctx context.Context, scope hubscope.NativeScope, project projectstore.Record, issue tracker.NativeIssue, confirmation *workItemDuplicateConfirmation) ([]workItemDuplicateLink, error) {
-	if confirmation == nil {
+	if confirmation == nil || len(confirmation.related) == 0 {
 		return nil, nil
 	}
 	content := eventstore.NewContent(s.RunDetailStore())
-	links := make([]workItemDuplicateLink, 0, len(confirmation.selected))
-	for _, candidate := range confirmation.selected {
+	links := make([]workItemDuplicateLink, 0, len(confirmation.related))
+	for _, candidate := range confirmation.related {
 		issue.Revision++
 		related := confirmation.issues[candidate.WorkItemID]
 		issue.Related = append(slices.Clone(issue.Related), tracker.NativeDependency{ID: related.WorkItemID, ProjectID: related.ProjectID, Number: related.Number, Title: related.Title, State: related.State, Terminal: related.Terminal, Dispatchable: hubrecords.DispatchableProjectState(project, related.State), Identifier: string(related.ProjectID) + "#" + strconv.Itoa(related.Number), WebURL: related.WebURL})
@@ -342,14 +344,14 @@ func (s *Service) prepareWorkItemDuplicateLinks(ctx context.Context, scope hubsc
 }
 
 func (s *Service) prepareWorkItemDuplicateConfirmation(ctx context.Context, scope hubscope.NativeScope, request tracker.CreateIssue) (*workItemDuplicateConfirmation, error) {
-	if len(request.ChallengeToken) > 128 || len(request.NotDuplicateOf) < 1 || len(request.NotDuplicateOf) > 5 || request.GitHubIssueURL != "" || request.Provenance != nil {
-		return nil, hubapi.NativePublicInvalid("Supply a duplicate challenge token and one to five issue numbers together")
+	if len(request.ChallengeToken) > 128 || len(request.NotDuplicateOf) > 5 || len(request.RelatedTo) > 5 || request.GitHubIssueURL != "" || request.Provenance != nil {
+		return nil, hubapi.NativePublicInvalid("Duplicate challenge confirmation accepts a token and up to five issue numbers per list")
 	}
 	hash, err := duplicateContentHash(request)
 	if err != nil {
 		return nil, err
 	}
-	confirmation := &workItemDuplicateConfirmation{issues: make(map[tracker.NativeWorkItemID]tracker.NativeIssue, len(request.NotDuplicateOf))}
+	confirmation := &workItemDuplicateConfirmation{issues: make(map[tracker.NativeWorkItemID]tracker.NativeIssue, len(request.RelatedTo))}
 	err = s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(reader tenantstore.Reader) error {
 		challenges, ok := reader.(corestore.DuplicateChallengeReader)
 		if !ok {
@@ -377,15 +379,36 @@ func (s *Service) prepareWorkItemDuplicateConfirmation(ctx context.Context, scop
 		if err != nil {
 			return err
 		}
-		for _, number := range request.NotDuplicateOf {
-			if slices.ContainsFunc(confirmation.selected, func(candidate corestore.DuplicateCandidate) bool { return candidate.Number == int64(number) }) {
-				return hubapi.NativePublicInvalid("Not duplicate of must contain unique issue numbers")
+		resolveCandidates := func(numbers []int, label string) ([]corestore.DuplicateCandidate, error) {
+			resolved := make([]corestore.DuplicateCandidate, 0, len(numbers))
+			for _, number := range numbers {
+				if slices.ContainsFunc(resolved, func(candidate corestore.DuplicateCandidate) bool { return candidate.Number == int64(number) }) {
+					return nil, hubapi.NativePublicInvalid(label + " must contain unique issue numbers")
+				}
+				index := slices.IndexFunc(stored.Candidates, func(candidate corestore.DuplicateCandidate) bool { return candidate.Number == int64(number) })
+				if index < 0 {
+					return nil, hubapi.NativePublicInvalid(label + " must name a challenged issue number")
+				}
+				resolved = append(resolved, stored.Candidates[index])
 			}
-			index := slices.IndexFunc(stored.Candidates, func(candidate corestore.DuplicateCandidate) bool { return candidate.Number == int64(number) })
-			if index < 0 {
-				return hubapi.NativePublicInvalid("Not duplicate of must name a challenged issue number")
+			return resolved, nil
+		}
+		dismissed, err := resolveCandidates(request.NotDuplicateOf, "Not duplicate of")
+		if err != nil {
+			return err
+		}
+		related, err := resolveCandidates(request.RelatedTo, "Related to")
+		if err != nil {
+			return err
+		}
+		confirmation.related = related
+		confirmation.checked = append(confirmation.checked, dismissed...)
+		for _, candidate := range related {
+			if !slices.ContainsFunc(confirmation.checked, func(existing corestore.DuplicateCandidate) bool { return existing.WorkItemID == candidate.WorkItemID }) {
+				confirmation.checked = append(confirmation.checked, candidate)
 			}
-			candidate := stored.Candidates[index]
+		}
+		for _, candidate := range confirmation.checked {
 			item, err := reader.WorkItem(ctx, scope.Project, candidate.WorkItemID)
 			if err != nil || !scope.ReporterOwns(tracker.Actor{PrincipalID: hubapi.StringValue(item.ActorPrincipalID)}) {
 				if err != nil && !errors.Is(err, corestore.ErrNotFound) {
@@ -396,9 +419,10 @@ func (s *Service) prepareWorkItemDuplicateConfirmation(ctx context.Context, scop
 			if item.Archived || item.Number != candidate.Number || item.Revision != candidate.Revision {
 				return hubapi.NativeConflict(tracker.Revision(item.Revision))
 			}
-			confirmation.selected = append(confirmation.selected, candidate)
-			state := hubapi.StringValue(item.WorkflowStateName)
-			confirmation.issues[candidate.WorkItemID] = s.nativeIssueResponse(tracker.NativeIssue{NativeReference: tracker.NativeReference{OrganizationID: scope.Organization, ProjectID: scope.Project, WorkItemID: item.NativeID, Number: int(item.Number), Revision: tracker.Revision(item.Revision)}, Title: item.Title, State: state, Terminal: hubrecords.TenantProjectStateTerminal(project, state), WebURL: hubrecords.IssueBrowserPath(organization.Slug, project.Core.Slug, int(item.Number))})
+			if slices.ContainsFunc(confirmation.related, func(r corestore.DuplicateCandidate) bool { return r.WorkItemID == candidate.WorkItemID }) {
+				state := hubapi.StringValue(item.WorkflowStateName)
+				confirmation.issues[candidate.WorkItemID] = s.nativeIssueResponse(tracker.NativeIssue{NativeReference: tracker.NativeReference{OrganizationID: scope.Organization, ProjectID: scope.Project, WorkItemID: item.NativeID, Number: int(item.Number), Revision: tracker.Revision(item.Revision)}, Title: item.Title, State: state, Terminal: hubrecords.TenantProjectStateTerminal(project, state), WebURL: hubrecords.IssueBrowserPath(organization.Slug, project.Core.Slug, int(item.Number))})
+			}
 		}
 		return nil
 	})
@@ -423,7 +447,7 @@ func consumeWorkItemDuplicateConfirmation(ctx context.Context, writer tenantstor
 	if !slices.Equal(stored.Candidates, confirmation.challenge.Candidates) {
 		return corestore.ErrSerializationFailure
 	}
-	ordered := slices.Clone(confirmation.selected)
+	ordered := slices.Clone(confirmation.checked)
 	slices.SortFunc(ordered, func(a, b corestore.DuplicateCandidate) int {
 		return strings.Compare(string(a.WorkItemID), string(b.WorkItemID))
 	})

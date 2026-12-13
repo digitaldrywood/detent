@@ -181,7 +181,7 @@ func TestPostgresEntryKeyProjectCatalog(t *testing.T) {
 			}{
 				{"rename_project", fmt.Sprintf(`{"name":%q,"expected_revision":"1"}`, org+" renamed")},
 				{"update_project_integration", `{"expected_revision":"2","intake":"disabled","projection":"disabled","repository_enabled":false,"duplicate_challenge":false}`},
-				{operatortool.UpdateProjectModelSelection, fmt.Sprintf(`{"expected_revision":"1","selection":{"normal_model":%q}}`, org+"_model")},
+				{operatortool.UpdateProjectModelSelection, fmt.Sprintf(`{"expected_revision":"1","selection":{"stages":{"code":{"model":%q}}}}`, org+"_model")},
 			} {
 				t.Run(test.name, func(t *testing.T) {
 					arguments := fmt.Sprintf(`{"project_id":%q,"request_id":%q,"input":%s}`, project, org+"_"+test.name, test.input)
@@ -221,7 +221,7 @@ func TestPostgresEntryKeyProjectCatalog(t *testing.T) {
 			if err := json.Unmarshal(call(t, operatortool.GetProjectModelSelection, fmt.Sprintf(`{"project_id":%q}`, project), org+"_catalog"), &selection); err != nil {
 				t.Fatal(err)
 			}
-			if selection.Data.Effective.Model("normal") != org+"_model" || selection.Data.Revision != 2 {
+			if selection.Data.Effective.Stages["code"].Model == nil || *selection.Data.Effective.Stages["code"].Model != org+"_model" || selection.Data.Revision != 2 {
 				t.Fatalf("saved tenant model selection=%+v", selection.Data)
 			}
 		})

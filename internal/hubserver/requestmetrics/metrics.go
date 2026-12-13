@@ -92,6 +92,7 @@ type Service struct {
 	BillingPending *hostedRequestBillingBatch
 	Repository     metricsstore.Repository
 	Organization   tracker.OrganizationID
+	LargeBodies    LargeBodyAdmission
 	mu             sync.Mutex
 	flushMu        sync.Mutex
 	pending        map[Key]Latency

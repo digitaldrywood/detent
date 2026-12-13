@@ -257,12 +257,14 @@ func (s *session) FinishAttachmentDeletion(ctx context.Context, receipt attachme
 const managedAttachmentPredicate = `kind='attachment' AND NOT customer_owned AND storage_binding_id='' AND pending_content IS NULL AND object_key IN ('','orgs/' || organization_id || '/attachments/' || id)`
 const rejectedArchivePredicate = `kind='archive' AND pending_content IS NULL`
 const orphanAttachmentPredicate = `deleted_at IS NULL AND object_deleted_at IS NULL AND retention_class IN ('','expiring') AND work_item_id IS NULL AND created_at<=$2`
+const expiredAttachmentPredicate = `deleted_at IS NULL AND object_deleted_at IS NULL AND retention_class='expiring' AND work_item_id IS NOT NULL AND created_at<=$6`
 const attachmentHasReferences = `EXISTS(SELECT 1 FROM attachment_item_references r WHERE r.organization_id=attachments.organization_id AND r.attachment_id=attachments.id)`
 
 func (s *session) AttachmentDeletionCandidates(ctx context.Context, cutoff, archiveAsOf time.Time, limit int) ([]attachmentstore.Record, error) {
 	if cutoff.IsZero() || limit < 1 || limit > 100 {
 		return nil, corestore.ErrInvalidPage
 	}
+	retentionCutoff := cutoff.Add(attachment.OrphanTTL - attachment.ExpiringRetentionTTL)
 	var reservedBefore, rejectedBefore *time.Time
 	if !archiveAsOf.IsZero() {
 		reservedBefore = &archiveAsOf
@@ -274,11 +276,13 @@ func (s *session) AttachmentDeletionCandidates(ctx context.Context, cutoff, arch
  UNION ALL
  (SELECT `+attachmentRecordColumns+` FROM attachments WHERE organization_id=$1 AND `+managedAttachmentPredicate+` AND `+orphanAttachmentPredicate+` ORDER BY created_at,id LIMIT $3)
  UNION ALL
+ (SELECT `+attachmentRecordColumns+` FROM attachments WHERE organization_id=$1 AND `+managedAttachmentPredicate+` AND `+expiredAttachmentPredicate+` ORDER BY created_at,id LIMIT $3)
+ UNION ALL
  (SELECT `+attachmentRecordColumns+` FROM attachments WHERE organization_id=$1 AND `+rejectedArchivePredicate+` AND deleted_at IS NOT NULL AND deleted_at<=$5
   AND (archive_upload_expires_at IS NOT NULL OR deleted_at<=$4) AND object_deleted_at IS NULL ORDER BY deleted_at,id LIMIT $3)
  UNION ALL
  (SELECT `+attachmentRecordColumns+` FROM attachments WHERE organization_id=$1 AND `+expiringArchivePredicate+` AND archive_upload_expires_at<=$5 ORDER BY archive_upload_expires_at,id LIMIT $3)
- ) candidates ORDER BY created_at,id LIMIT $3`, s.organization, cutoff, limit, rejectedBefore, reservedBefore)
+ ) candidates ORDER BY created_at,id LIMIT $3`, s.organization, cutoff, limit, rejectedBefore, reservedBefore, retentionCutoff)
 	if err != nil {
 		return nil, mapError(ctx, err)
 	}
@@ -299,11 +303,12 @@ func (s *session) ExpireAttachment(ctx context.Context, project tracker.ProjectI
 	if err := s.db.QueryRow(ctx, `SELECT id FROM projects WHERE organization_id=$1 AND id=$2 FOR UPDATE`, s.organization, project).Scan(&locked); err != nil {
 		return false, mapError(ctx, err)
 	}
+	retentionCutoff := at.Add(-attachment.ExpiringRetentionTTL)
 	var expired bool
 	err := s.db.QueryRow(ctx, `UPDATE attachments SET
- retention_class=CASE WHEN `+attachmentHasReferences+` THEN 'work_item' ELSE retention_class END,
- deleted_at=CASE WHEN `+attachmentHasReferences+` THEN NULL ELSE $5::timestamptz END
- WHERE organization_id=$1 AND project_id=$3 AND id=$4 AND `+managedAttachmentPredicate+` AND `+orphanAttachmentPredicate+` RETURNING deleted_at IS NOT NULL`, s.organization, cutoff, project, id, at).Scan(&expired)
+ retention_class=CASE WHEN work_item_id IS NULL AND `+attachmentHasReferences+` THEN 'work_item' ELSE retention_class END,
+ deleted_at=CASE WHEN work_item_id IS NULL AND `+attachmentHasReferences+` THEN NULL ELSE $5::timestamptz END
+ WHERE organization_id=$1 AND project_id=$3 AND id=$4 AND `+managedAttachmentPredicate+` AND ((`+orphanAttachmentPredicate+`) OR (`+expiredAttachmentPredicate+`)) RETURNING deleted_at IS NOT NULL`, s.organization, cutoff, project, id, at, retentionCutoff).Scan(&expired)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, nil
 	}

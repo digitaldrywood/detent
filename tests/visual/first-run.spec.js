@@ -94,6 +94,10 @@ test("creating the first project lands on its board and the checklist advances",
   await dialog.getByRole("button", { name: "Create project" }).click();
   const projectId = new URL((await onboardingResponse).url()).pathname.split("/").at(-2);
 
+  await expect(page).toHaveURL(new RegExp(`/projects/${projectId}/setup$`));
+  await page.goto(new URL("/local-organization/example-studio", hub.fixture.url).toString(), {
+    waitUntil: "domcontentloaded",
+  });
   await expect(page).toHaveURL(/\/local-organization\/example-studio$/);
   await expect(page.getByRole("heading", { level: 1 })).toContainText("Example Studio");
   await expect(page.getByTestId("first-run-step-project")).toHaveAttribute("data-done", "true");
@@ -138,9 +142,13 @@ test("an enrolled runner does not complete an unvalidated project's setup", asyn
     /\/projects\/[^/]+\/onboarding$/.test(new URL(response.url()).pathname) && response.request().method() === "GET",
   );
   await dialog.getByRole("button", { name: "Create project" }).click();
-  await expect(page).toHaveURL(/\/local-organization\/unserved-project$/);
   const onboardingResult = await onboardingResponse;
   const projectId = new URL(onboardingResult.url()).pathname.split("/").at(-2);
+  await expect(page).toHaveURL(new RegExp(`/projects/${projectId}/setup$`));
+  await page.goto(new URL("/local-organization/unserved-project", hub.fixture.url).toString(), {
+    waitUntil: "domcontentloaded",
+  });
+  await expect(page).toHaveURL(/\/local-organization\/unserved-project$/);
   const onboarding = await onboardingResult.json();
   const fleetResponse = await page.request.get(new URL("/api/v2/organizations/org_browser_preview/fleet", hub.fixture.url).toString());
   expect(fleetResponse.ok()).toBe(true);

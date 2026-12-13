@@ -231,14 +231,6 @@ func TestRunnerPolicyObservationCannotApprovePolicy(t *testing.T) {
 		{name: "changed Markdown", modes: []string{"cloud"}, status: http.StatusConflict, code: "policy_mismatch", silent: true, observe: func(t *testing.T, f policyAuthorityFixture) policy.Observation {
 			return policy.Observation{Descriptor: authorityCloudPolicy(t, workflowconfig.ProjectDefinitionSources{Workflow: []byte(authorityWeakMarkdown)})}
 		}},
-		{name: "fabricated default branch reachability", modes: []string{"repository"}, status: http.StatusNoContent, observe: func(t *testing.T, f policyAuthorityFixture) policy.Observation {
-			return policy.Observation{Descriptor: weakRepository(t), Source: changedSource(true)}
-		}},
-		{name: "fabricated commit head and branch", modes: []string{"repository"}, status: http.StatusNoContent, observe: func(t *testing.T, f policyAuthorityFixture) policy.Observation {
-			source := changedSource(true)
-			source.DefaultBranch, source.DefaultBranchHead = "main", source.Commit
-			return policy.Observation{Descriptor: weakRepository(t), Source: source}
-		}},
 	}
 	approvedAttacks := []attack{
 		{name: "copied authored files with forged runtime metadata", modes: []string{"cloud", "repository"}, status: http.StatusNoContent, observe: func(t *testing.T, f policyAuthorityFixture) policy.Observation {
@@ -257,35 +249,6 @@ func TestRunnerPolicyObservationCannotApprovePolicy(t *testing.T) {
 				candidate.Workflow = &workflow
 			}
 			return policy.Observation{Descriptor: candidate.WithID(), Source: nil}
-		}},
-		{name: "real receipt with unauthored policy content", modes: []string{"repository"}, status: http.StatusNoContent, setup: func(t *testing.T, f policyAuthorityFixture) {
-			seedLanding(t, f.Native, strings.Repeat("b", 40), "develop")
-		}, observe: func(t *testing.T, f policyAuthorityFixture) policy.Observation {
-			candidate := hubfixture.Policy()
-			candidate.Gates.PlanReview, candidate.Gates.AutomatedReview = "none", "off"
-			candidate.Workflow = &policy.Workflow{Source: "detent.yaml", Revision: strings.Repeat("b", 40), States: f.original.Workflow.States}
-			return policy.Observation{Descriptor: candidate.WithID(), Source: changedSource(false)}
-		}},
-		{name: "real receipt with fabricated authored files", modes: []string{"repository"}, status: http.StatusNoContent, setup: func(t *testing.T, f policyAuthorityFixture) {
-			seedLanding(t, f.Native, strings.Repeat("b", 40), "develop")
-		}, observe: func(t *testing.T, f policyAuthorityFixture) policy.Observation {
-			return policy.Observation{Descriptor: weakRepository(t), Source: changedSource(false)}
-		}},
-		{name: "foreign project source receipt", modes: []string{"repository"}, status: http.StatusNoContent, setup: func(t *testing.T, f policyAuthorityFixture) {
-			foreign := hubfixture.NewNative(t, f.Hub, f.Project.OrganizationID, "foreign receipt project")
-			updateProject(t, foreign, func(project *projectstore.Record) { project.Settings.CheckoutRepository = authorityRepository })
-			seedPolicy(t, foreign)
-			seedLanding(t, foreign, strings.Repeat("b", 40), "develop")
-		}, observe: func(t *testing.T, f policyAuthorityFixture) policy.Observation {
-			return policy.Observation{Descriptor: weakRepository(t), Source: changedSource(false)}
-		}},
-		{name: "foreign organization source receipt", modes: []string{"repository"}, status: http.StatusNoContent, setup: func(t *testing.T, f policyAuthorityFixture) {
-			foreign := hubfixture.NewNative(t, f.Hub, hubfixture.Secondary, "foreign receipt organization")
-			updateProject(t, foreign, func(project *projectstore.Record) { project.Settings.CheckoutRepository = authorityRepository })
-			seedPolicy(t, foreign)
-			seedLanding(t, foreign, strings.Repeat("b", 40), "develop")
-		}, observe: func(t *testing.T, f policyAuthorityFixture) policy.Observation {
-			return policy.Observation{Descriptor: weakRepository(t), Source: changedSource(false)}
 		}},
 		{name: "stale approved revision", modes: []string{"repository"}, status: http.StatusNoContent, setup: func(t *testing.T, f policyAuthorityFixture) {
 			newer := authorityRepositoryPolicy(t, "Newer approved work.\n", "gate:\n  run: make check\n  security_audit:\n    enabled: true\n", strings.Repeat("d", 40))

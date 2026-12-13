@@ -23,6 +23,7 @@ import (
 )
 
 func TestRecordBillingCostsSerializesOppositeOrderBatches(t *testing.T) {
+	t.Parallel()
 	for _, check := range []struct {
 		name      string
 		install   func(*testing.T, *sql.DB, int64)

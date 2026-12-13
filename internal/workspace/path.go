@@ -131,6 +131,7 @@ func (a AttemptWorkspace) retireReleasedScratch(ctx context.Context, root string
 		ScanProcesses: func(ctx context.Context, path string) ([]int, error) {
 			return scanOwnedWorkspaceProcessIDs(ctx, path, workspaceProcessIDs)
 		},
+		DetachVolumes:  detachScratchVolumes,
 		Reclaimer:      reclaimer,
 		Remediation:    workspaceRemovalRemediation,
 		ReclaimTimeout: failedWorkspacePreservationTimeout,

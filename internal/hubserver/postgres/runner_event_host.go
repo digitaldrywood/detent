@@ -169,8 +169,12 @@ func (runnerEventHost) ReportEventProjectionSQL() (string, string) {
 	return reportrecords.EventProjectionSQL()
 }
 
-func (runnerEventHost) ReportEventProjectionFields(p *reportstore.EventProjection) []any {
-	return reportrecords.EventProjectionFields(p)
+func (runnerEventHost) ReportEventProjectionArgs(p *reportstore.EventProjection) []any {
+	return reportrecords.EventProjectionArgs(p)
+}
+
+func (runnerEventHost) ScanReportEventProjection(row interface{ Scan(...any) error }) (reportstore.EventProjection, error) {
+	return reportrecords.ScanEventProjection(row)
 }
 
 func (runnerEventHost) RunnerSessionColumns() string {

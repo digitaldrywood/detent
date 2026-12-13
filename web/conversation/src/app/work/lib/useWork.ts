@@ -4,7 +4,7 @@ import { subscribeProjectEvents } from "./projectEvents.ts";
 import { useClient } from "../../client.ts";
 import { useRunnerNames, shortRunnerId } from "./runnerNames.ts";
 import { toWorkItemView } from "./fromWire.ts";
-import { boardAccountKey, confirmWorkItem, getBoardRead, rejectBoardCache, retainLiveBoard, type BoardData } from "./boardStore.ts";
+import { boardAccountKey, confirmWorkItem, EMPTY_PROJECT_COUNTS, getBoardRead, getLiveBoardHandle, rejectBoardCache, type BoardData, type ProjectCountsMap } from "./boardStore.ts";
 import type { WorkItemView } from "./model.ts";
 import { makeWorkHttp, newWorkKey, type WorkHttp, WorkApiError } from "./workHttp.ts";
 import type { WorkViewState } from "./viewState.ts";
@@ -27,11 +27,18 @@ export function workHttpFor(client: ReturnType<typeof useClient>): WorkHttp {
   return http;
 }
 
-export function useLiveBoardScope(projectIds: readonly string[]): void {
+const noopSubscribe = () => () => {};
+const emptyProjectCounts = () => EMPTY_PROJECT_COUNTS;
+
+export function useLiveBoardScope(projectIds: readonly string[]): ProjectCountsMap {
   const client = useClient();
   const http = useWorkHttp();
   const key = JSON.stringify(projectIds);
-  React.useEffect(() => retainLiveBoard(client, http, JSON.parse(key) as string[]), [client, http, key]);
+  const handle = React.useMemo(() => getLiveBoardHandle(client, http, JSON.parse(key) as string[]), [client, http, key]);
+  React.useEffect(() => handle?.retain(), [handle]);
+  const subscribe = handle?.subscribe ?? noopSubscribe;
+  const snapshot = handle?.projectCounts ?? emptyProjectCounts;
+  return React.useSyncExternalStore(subscribe, snapshot, snapshot);
 }
 
 export interface BoardState extends BoardData {

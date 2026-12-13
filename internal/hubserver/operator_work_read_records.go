@@ -19,6 +19,10 @@ import (
 )
 
 func (s *Service) resolveOperatorRecordReadItem(ctx context.Context, scope hubscope.NativeScope, reference string) (tracker.NativeIssue, error) {
+	return s.resolveOperatorRecordReadItemWithSequence(ctx, scope, reference, false)
+}
+
+func (s *Service) resolveOperatorRecordReadItemWithSequence(ctx context.Context, scope hubscope.NativeScope, reference string, includeChangeSequence bool) (tracker.NativeIssue, error) {
 	if strings.Contains(reference, "/") {
 		id, err := s.readableReference(ctx, scope, reference)
 		if err != nil {
@@ -44,7 +48,8 @@ func (s *Service) resolveOperatorRecordReadItem(ctx context.Context, scope hubsc
 	}
 	var row corestore.WorkItem
 	var version eventstore.CollaborationVersion
-	err := s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
+	var changeSequence int64
+	readFn := func(r tenantstore.Reader) error {
 		if err := s.AuthorizeAccessScope(ctx, r, scope, false); err != nil {
 			return err
 		}
@@ -85,8 +90,24 @@ func (s *Service) resolveOperatorRecordReadItem(ctx context.Context, scope hubsc
 			return corestore.ErrNotFound
 		}
 		version, err = r.CollaborationVersion(ctx, string(row.NativeID), row.Revision)
-		return err
-	})
+		if err != nil {
+			return err
+		}
+		if includeChangeSequence {
+			head, seqErr := r.BoardSequence(ctx, scope.Project)
+			if seqErr != nil {
+				return seqErr
+			}
+			changeSequence = head.Sequence
+		}
+		return nil
+	}
+	var err error
+	if snapshotRepo, ok := s.config.TenantRepository.(tenantstore.SnapshotRepository); ok && includeChangeSequence {
+		err = snapshotRepo.ReadTenantSnapshot(ctx, scope.Organization, corestore.Serving, readFn)
+	} else {
+		err = s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, readFn)
+	}
 	if err != nil {
 		return tracker.NativeIssue{}, hubapi.ProjectRecordError(err)
 	}
@@ -97,6 +118,10 @@ func (s *Service) resolveOperatorRecordReadItem(ctx context.Context, scope hubsc
 	if err == nil {
 		err = s.hydrateWorkItemActorNames(ctx, scope.Organization, []*tracker.NativeIssue{&item})
 	}
-	item.OmittedFields = append(item.OmittedFields, "change_sequence")
+	if includeChangeSequence {
+		item.ChangeSequence = changeSequence
+	} else {
+		item.OmittedFields = append(item.OmittedFields, "change_sequence")
+	}
 	return scope.ReporterIssue(item), err
 }

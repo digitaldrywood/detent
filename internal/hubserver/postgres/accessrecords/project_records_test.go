@@ -21,6 +21,7 @@ import (
 )
 
 func TestProjectRecordsKeepTenantRevisionsAndClaims(t *testing.T) {
+	t.Parallel()
 	admin := pgstoretest.Template.Database(t)
 	repository, _ := pgstoretest.RepositoryFor(t, admin, pgstoretest.SmallPool())
 	ctx := t.Context()
@@ -309,6 +310,7 @@ func TestProjectRecordsKeepTenantRevisionsAndClaims(t *testing.T) {
 }
 
 func TestProjectAccessPageFiltersSelectedAndBlockedProjectsBeforeLimit(t *testing.T) {
+	t.Parallel()
 	admin := pgstoretest.Template.Database(t)
 	repository, _ := pgstoretest.RepositoryFor(t, admin, pgstoretest.SmallPool())
 	ctx := t.Context()
@@ -482,6 +484,7 @@ func TestProjectAccessPageFiltersSelectedAndBlockedProjectsBeforeLimit(t *testin
 }
 
 func TestProjectRecordMutationRollsBackRelationships(t *testing.T) {
+	t.Parallel()
 	admin := pgstoretest.Template.Database(t)
 	repository, _ := pgstoretest.RepositoryFor(t, admin, pgstoretest.SmallPool())
 	ctx := t.Context()
@@ -525,6 +528,7 @@ func TestProjectRecordMutationRollsBackRelationships(t *testing.T) {
 }
 
 func TestProjectWorkflowKeepsOccupiedStates(t *testing.T) {
+	t.Parallel()
 	admin := pgstoretest.Template.Database(t)
 	repository, _ := pgstoretest.RepositoryFor(t, admin, pgstoretest.SmallPool())
 	ctx := t.Context()
@@ -570,6 +574,7 @@ func TestProjectWorkflowKeepsOccupiedStates(t *testing.T) {
 }
 
 func TestProjectRecordMigrationKeepsExistingTenants(t *testing.T) {
+	t.Parallel()
 	admin, fixture := pgstoretest.MigrationDatabaseAtVersion(t, 20261101001936)
 	admin.SetMaxOpenConns(1)
 	provider, err := pgstoretest.MigrationProvider(admin)
@@ -621,6 +626,7 @@ func TestProjectRecordMigrationKeepsExistingTenants(t *testing.T) {
 }
 
 func TestProjectIDByNameStaysInsideTheOrganization(t *testing.T) {
+	t.Parallel()
 	admin := pgstoretest.Template.Database(t)
 	repository, _ := pgstoretest.RepositoryFor(t, admin, pgstoretest.SmallPool())
 	ctx := t.Context()
@@ -676,6 +682,45 @@ func TestProjectIDByNameStaysInsideTheOrganization(t *testing.T) {
 			}); err != nil {
 				t.Fatal(err)
 			}
+		}
+	}
+}
+
+func TestBoundProjectRecordPreservesStateAndTransitionOrder(t *testing.T) {
+	t.Parallel()
+	admin := pgstoretest.Template.Database(t)
+	repository, _ := pgstoretest.RepositoryFor(t, admin, pgstoretest.SmallPool())
+	ctx := t.Context()
+	wantStates := []tracker.NativeState{
+		{Name: "Todo", Dispatchable: true, Transitions: []string{"Review", "Blocked", "Done"}},
+		{Name: "Review", Dispatchable: false, Transitions: []string{"Done", "Todo"}},
+		{Name: "Blocked", OperatorOnly: true, Transitions: []string{}},
+		{Name: "Done", Terminal: true, Transitions: []string{}},
+	}
+	for _, org := range []tracker.OrganizationID{"org_order_a", "org_order_b"} {
+		if err := repository.WriteTenant(ctx, org, corestore.Serving, func(w tenantstore.Writer) error {
+			if err := w.CreateAccessOrganization(ctx, accessstore.Organization{OrganizationID: org, Name: string(org), Slug: strings.ReplaceAll(string(org), "_", "-"), CreatedAt: time.Now().UTC()}); err != nil {
+				return err
+			}
+			_, err := w.CreateProjectRecord(ctx, projectstore.Record{
+				Core:   corestore.Project{OrganizationID: org, ID: "prj_order", Name: "Example Order", Profile: "native"},
+				States: wantStates,
+			})
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := repository.ReadTenant(ctx, org, corestore.Serving, func(r tenantstore.Reader) error {
+			got, err := r.ProjectRecord(ctx, "prj_order")
+			if err != nil {
+				return err
+			}
+			if !reflect.DeepEqual(got.States, wantStates) {
+				t.Fatalf("%s states = %+v, want %+v", org, got.States, wantStates)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
 		}
 	}
 }

@@ -54,6 +54,7 @@ func tenantAuthorityFixture(t *testing.T, configure ...func(*pgxpool.Config)) (*
 }
 
 func TestAuthorityIsolatesTenantsAndRejectsRevokedCredentials(t *testing.T) {
+	t.Parallel()
 	db, pools := tenantAuthorityFixture(t)
 	now := time.Date(2026, 11, 6, 12, 0, 0, 0, time.UTC)
 	authority := tenantauth.New(pools, func() time.Time { return now })

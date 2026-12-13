@@ -289,6 +289,16 @@ func TestHealthRateBoundaries(t *testing.T) {
 		}, false},
 		{"stall exact minimum", "stalled_active_item", func(p *RateProject) { stalled(p, 2*time.Hour) }, false},
 		{"stall just above minimum", "stalled_active_item", func(p *RateProject) { stalled(p, 2*time.Hour+time.Nanosecond) }, true},
+		{"stall human assigned skipped", "stalled_active_item", func(p *RateProject) {
+			p.Timelines = append(p.Timelines, ResidenceTimeline{Issue: ResidenceIssue{ID: "manual", HumanAssigned: true}, State: "In Progress", Entered: now.Add(-3 * time.Hour)})
+		}, false},
+		{"throughput ignores human assigned waiting items", "throughput_collapse", func(p *RateProject) {
+			*p = RateProject{
+				ID:         "project",
+				Candidates: 1,
+				Timelines:  []ResidenceTimeline{{Issue: ResidenceIssue{ID: "manual", HumanAssigned: true}, State: "Todo", Entered: now.Add(-7 * time.Hour)}},
+			}
+		}, false},
 		{"stall lane p90", "stalled_active_item", func(p *RateProject) {
 			for i := range p.Timelines {
 				for j := range p.Timelines[i].Spans {

@@ -1070,7 +1070,7 @@ func TestTenantContentReadsReleaseAttachmentLock(t *testing.T) {
 
 			locks := &f.service.attachmentLocks
 			locks.mu.Lock()
-			entry := locks.entries[organization.ID]
+			entry := locks.entries[attachmentLockKey(organization.ID, attachmentNamespaceBlobs)]
 			locks.mu.Unlock()
 			switch {
 			case entry == nil:
@@ -1104,6 +1104,10 @@ func (s *pausedArchiveRead) Open(ctx context.Context, _ string) (io.ReadCloser, 
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
+}
+
+func (*pausedArchiveRead) Walk(context.Context, string, func(attachment.Object) error) error {
+	return nil
 }
 
 func TestHostedArchiveBindingStorage(t *testing.T) {

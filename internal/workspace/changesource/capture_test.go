@@ -97,22 +97,22 @@ func TestCaptureUpstreamMergeExcludedPath(t *testing.T) {
 		{name: "merge resolution parent order touching .detent succeeds", mode: "resolution_merge"},
 		{name: "rebased onto upstream touching .detent succeeds", mode: "rebase"},
 		{name: "retain phase history merge after rebase onto upstream .detent succeeds", mode: "retain_phase_history"},
-		{name: "retain phase history with worker .detent in old parent rejected", mode: "retain_phase_history_worker_detent", wantErr: true, wantErrContains: `excluded source path ".detent/skills/foo.md"`},
-		{name: "ours merge reverting newer upstream .detent parent rejected", mode: "ours_merge_revert_newer_parent", wantErr: true, wantErrContains: `excluded source path ".detent/skills/foo.md"`},
-		{name: "worker commit modifying .detent before merge rejected", mode: "worker_detent_before_merge", wantErr: true, wantErrContains: `excluded source path ".detent/skills/foo.md"`},
-		{name: "merge commit modifying .detent rejected", mode: "merge_modify_detent", wantErr: true, wantErrContains: `excluded source path ".detent/skills/foo.md"`},
-		{name: "merge commit reverting upstream .detent rejected", mode: "merge_revert_detent", wantErr: true, wantErrContains: `excluded source path ".detent/skills/foo.md"`},
+		{name: "retain phase history with worker .detent in old parent rejected", mode: "retain_phase_history_worker_detent", wantErr: true, wantErrContains: `excluded source path ".detent/environment.md"`},
+		{name: "ours merge reverting newer upstream .detent parent rejected", mode: "ours_merge_revert_newer_parent", wantErr: true, wantErrContains: `excluded source path ".detent/environment.md"`},
+		{name: "worker commit modifying .detent before merge rejected", mode: "worker_detent_before_merge", wantErr: true, wantErrContains: `excluded source path ".detent/environment.md"`},
+		{name: "merge commit modifying .detent rejected", mode: "merge_modify_detent", wantErr: true, wantErrContains: `excluded source path ".detent/environment.md"`},
+		{name: "merge commit reverting upstream .detent rejected", mode: "merge_revert_detent", wantErr: true, wantErrContains: `excluded source path ".detent/environment.md"`},
 		{name: "merge commit adding .env rejected", mode: "merge_add_env", wantErr: true, wantErrContains: `excluded source path ".env"`},
-		{name: "worker commit after merge modifying .detent rejected", mode: "worker_detent_after_merge", wantErr: true, wantErrContains: `excluded source path ".detent/skills/foo.md"`},
+		{name: "worker commit after merge modifying .detent rejected", mode: "worker_detent_after_merge", wantErr: true, wantErrContains: `excluded source path ".detent/environment.md"`},
 		{name: "worker commit after merge adding .env rejected", mode: "worker_env_after_merge", wantErr: true, wantErrContains: `excluded source path ".env"`},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			source := gitfixture.SourceRepo(t)
-			gitfixture.WriteFile(t, source, ".detent/skills/foo.md", "v1\n")
+			gitfixture.WriteFile(t, source, ".detent/environment.md", "v1\n")
 			gitfixture.WriteFile(t, source, "app.go", "package app\n")
-			gitfixture.Git(t, source, "add", ".detent/skills/foo.md", "app.go")
+			gitfixture.Git(t, source, "add", ".detent/environment.md", "app.go")
 			gitfixture.Git(t, source, "commit", "-m", "base commit A")
 			commitA := strings.TrimSpace(gitfixture.Git(t, source, "rev-parse", "HEAD"))
 
@@ -120,15 +120,15 @@ func TestCaptureUpstreamMergeExcludedPath(t *testing.T) {
 			gitfixture.WriteFile(t, source, "app.go", "package app\n\nfunc Feature() {}\n")
 			gitfixture.Git(t, source, "add", "app.go")
 			if tt.mode == "worker_detent_before_merge" || tt.mode == "retain_phase_history_worker_detent" {
-				gitfixture.WriteFile(t, source, ".detent/skills/foo.md", "worker edit\n")
-				gitfixture.Git(t, source, "add", ".detent/skills/foo.md")
+				gitfixture.WriteFile(t, source, ".detent/environment.md", "worker edit\n")
+				gitfixture.Git(t, source, "add", ".detent/environment.md")
 			}
 			gitfixture.Git(t, source, "commit", "-m", "worker commit W1")
 			workerW1 := strings.TrimSpace(gitfixture.Git(t, source, "rev-parse", "HEAD"))
 
 			gitfixture.Git(t, source, "checkout", "-b", "develop", commitA)
-			gitfixture.WriteFile(t, source, ".detent/skills/foo.md", "v2 upstream\n")
-			gitfixture.Git(t, source, "add", ".detent/skills/foo.md")
+			gitfixture.WriteFile(t, source, ".detent/environment.md", "v2 upstream\n")
+			gitfixture.Git(t, source, "add", ".detent/environment.md")
 			gitfixture.Git(t, source, "commit", "-m", "upstream commit B touching .detent")
 			commitB := strings.TrimSpace(gitfixture.Git(t, source, "rev-parse", "HEAD"))
 
@@ -163,14 +163,14 @@ func TestCaptureUpstreamMergeExcludedPath(t *testing.T) {
 			case "merge_modify_detent":
 				gitfixture.Git(t, source, "checkout", "feature")
 				gitfixture.Git(t, source, "merge", "--no-commit", "--no-ff", commitB)
-				gitfixture.WriteFile(t, source, ".detent/skills/foo.md", "modified in merge\n")
-				gitfixture.Git(t, source, "add", ".detent/skills/foo.md")
+				gitfixture.WriteFile(t, source, ".detent/environment.md", "modified in merge\n")
+				gitfixture.Git(t, source, "add", ".detent/environment.md")
 				gitfixture.Git(t, source, "commit", "-m", "merge commit modifying .detent")
 			case "merge_revert_detent":
 				gitfixture.Git(t, source, "checkout", "feature")
 				gitfixture.Git(t, source, "merge", "--no-commit", "--no-ff", commitB)
-				gitfixture.WriteFile(t, source, ".detent/skills/foo.md", "v1\n")
-				gitfixture.Git(t, source, "add", ".detent/skills/foo.md")
+				gitfixture.WriteFile(t, source, ".detent/environment.md", "v1\n")
+				gitfixture.Git(t, source, "add", ".detent/environment.md")
 				gitfixture.Git(t, source, "commit", "-m", "merge commit reverting upstream .detent")
 			case "merge_add_env":
 				gitfixture.Git(t, source, "checkout", "feature")
@@ -184,8 +184,8 @@ func TestCaptureUpstreamMergeExcludedPath(t *testing.T) {
 				gitfixture.WriteFile(t, source, "app.go", "package app\n\nfunc Feature() int { return 1 }\n")
 				gitfixture.Git(t, source, "add", "app.go")
 				if tt.mode == "worker_detent_after_merge" {
-					gitfixture.WriteFile(t, source, ".detent/skills/foo.md", "worker edit after merge\n")
-					gitfixture.Git(t, source, "add", ".detent/skills/foo.md")
+					gitfixture.WriteFile(t, source, ".detent/environment.md", "worker edit after merge\n")
+					gitfixture.Git(t, source, "add", ".detent/environment.md")
 				}
 				if tt.mode == "worker_env_after_merge" {
 					gitfixture.WriteFile(t, source, ".env", "KEY=1\n")
@@ -214,7 +214,7 @@ func TestCaptureUpstreamMergeExcludedPath(t *testing.T) {
 			if err := Verify(t.Context(), capture.Source, capture.Bundle); err != nil {
 				t.Fatalf("Verify() error: %v", err)
 			}
-			if strings.Contains(capture.Patch, ".detent/skills/foo.md") {
+			if strings.Contains(capture.Patch, ".detent/environment.md") {
 				t.Fatalf("Capture() patch leaked upstream .detent diff: %s", capture.Patch)
 			}
 		})

@@ -117,7 +117,7 @@ func TestDispatchPlannerFindsReadyTailBeyondKnownWaits(t *testing.T) {
 					case "running":
 						state.Running[issue.ID] = Running{Issue: issue}
 					case "blocked":
-						state.Blocked[issue.ID] = Blocked{Issue: issue, Reason: "human_action"}
+						state.Blocked[issue.ID] = Blocked{Issue: issue, Source: BlockedSourceOperatorStop, Reason: "human_action"}
 					case "claimed":
 						state.Claimed[issue.ID] = Claimed{}
 					case "completion lease":
@@ -143,7 +143,7 @@ func TestDispatchPlannerFindsReadyTailBeyondKnownWaits(t *testing.T) {
 					issue.PullRequest = &connector.PullRequest{Number: 100 + i, State: "OPEN", HeadSHA: "current", CIStatus: "green", MergeableState: "clean"}
 					if i == 0 {
 						issue.StageUpdatedAt = new(now.Add(-time.Hour))
-						state.Blocked[issue.ID] = Blocked{Issue: cloneIssue(issue), Reason: "human_action", Source: BlockedSourceProjectStatus}
+						state.Blocked[issue.ID] = Blocked{Issue: cloneIssue(issue), Reason: "operator stop", Source: BlockedSourceOperatorStop}
 					}
 				}
 				candidates = append(candidates, issue)
@@ -166,10 +166,10 @@ func TestDispatchPlannerFindsReadyTailBeyondKnownWaits(t *testing.T) {
 					return issue, true
 				},
 			})
-			if mode != "unknown waits" && mode != "due retries" && mode != "pending CI" && mode != "completed gate" && mode != "artifact wait" {
+			if mode != "unknown waits" && mode != "due retries" && mode != "completed gate" {
 				want := []string{"24", "25", "26", "27", "28", "29"}
 				switch mode {
-				case "refreshed CI", "operator rejection":
+				case "refreshed CI", "operator rejection", "pending CI", "artifact wait":
 					want = []string{"00", "01", "02", "03", "04", "05"}
 				}
 				var dispatched []string

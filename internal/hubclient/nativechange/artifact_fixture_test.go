@@ -87,6 +87,14 @@ func (s *changeEvidenceService) ServeHTTP(w http.ResponseWriter, r *http.Request
 			fail(err)
 			return
 		}
+		if r.Method == http.MethodGet && parts[3] == "objects" {
+			objects := upload.manifest.Objects
+			if objects == nil {
+				objects = []artifact.Object{}
+			}
+			_ = json.NewEncoder(w).Encode(objects)
+			return
+		}
 		if r.Method == http.MethodPut && parts[3] == "parts" {
 			var part artifact.Part
 			if err := artifact.Decode(r.Body, &part, 2*artifact.MaxChunkBytes+artifact.MaxManifestBytes); err != nil {

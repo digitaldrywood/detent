@@ -590,8 +590,7 @@ func TestRunnerProjectsKeepAssignedProjectThroughHubOutage(t *testing.T) {
 						if view := registration(t.Context(), "prj_orders", nil); !view.Registered || !view.RuntimeRegistered {
 							t.Fatalf("refresh lost native runtime registration: %+v", view)
 						}
-						_, renewErr := scheduler.RenewClaim(t.Context(), "wi_example", time.Now())
-						if test.configurationCanceled && renewErr != nil || !test.configurationCanceled && !errors.Is(renewErr, hubclient.ErrUnavailable) {
+						if _, renewErr := scheduler.RenewClaim(t.Context(), "wi_example", time.Now()); renewErr != nil {
 							t.Fatalf("claim renewal after configuration read: %v", renewErr)
 						}
 					}
@@ -1156,12 +1155,12 @@ func TestRunnerProjectsRefreshSkipsUnchangedApplyAndPreservesDeferredAllowLocalB
 				t.Fatal(err)
 			}
 			p := &runnerProjects{
-				client:  client,
-				cfg:     cfg,
-				logger:  slog.New(slog.NewTextHandler(io.Discard, nil)),
-				checks:  map[string]runnerauth.LocalChecks{"prj_orders": {Checkout: "passed", Configuration: "passed", Setup: "passed", Doctor: "passed", Provider: "passed"}},
+				client:   client,
+				cfg:      cfg,
+				logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
+				checks:   map[string]runnerauth.LocalChecks{"prj_orders": {Checkout: "passed", Configuration: "passed", Setup: "passed", Doctor: "passed", Provider: "passed"}},
 				observed: map[string]time.Time{"prj_orders": time.Now()},
-				runtime: func() globalconfig.Config { return cfg },
+				runtime:  func() globalconfig.Config { return cfg },
 				apply: func(context.Context, globalconfig.Config) error {
 					applyCalls++
 					return nil

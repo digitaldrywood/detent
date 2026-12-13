@@ -30,17 +30,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
-type shortSkippingTemplate struct{ *pgtest.Template }
-
-func (p shortSkippingTemplate) Database(t *testing.T) *sql.DB {
-	t.Helper()
-	if testing.Short() {
-		t.Skip("skipping Postgres platformstore test in -short mode")
-	}
-	return p.Template.Database(t)
-}
-
-var template = shortSkippingTemplate{pgtest.NewTemplate(func(ctx context.Context, db *sql.DB) error {
+var template = pgtest.NewTemplate(func(ctx context.Context, db *sql.DB) error {
 	roles, err := os.ReadFile("../../hubserver/postgres/roles.sql")
 	if err != nil {
 		return err
@@ -58,7 +48,7 @@ var template = shortSkippingTemplate{pgtest.NewTemplate(func(ctx context.Context
 	}
 	_, err = provider.Up(ctx)
 	return err
-})}
+})
 
 func TestMain(m *testing.M) {
 	flag.Parse()
@@ -137,6 +127,15 @@ func repository(t *testing.T, db *sql.DB, config Config) *Repository {
 	pool := rolePool(t, db, postgres.PlatformRoleName, "")
 	native := pool.Config()
 	pool.Close()
+	var currentLimit int
+	if err := db.QueryRowContext(t.Context(), `SELECT datconnlimit FROM pg_database WHERE datname = $1`, native.ConnConfig.Database).Scan(&currentLimit); err != nil {
+		t.Fatal(err)
+	}
+	if needed := config.Pool.MaxConnections + 2; currentLimit >= 0 && currentLimit < needed {
+		if _, err := db.ExecContext(t.Context(), fmt.Sprintf("ALTER DATABASE %s CONNECTION LIMIT %d", pgx.Identifier{native.ConnConfig.Database}.Sanitize(), needed)); err != nil {
+			t.Fatal(err)
+		}
+	}
 	native.MaxConns = int32(config.Pool.MaxConnections)
 	pool, err := pgxpool.NewWithConfig(t.Context(), native)
 	if err != nil {

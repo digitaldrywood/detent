@@ -8,8 +8,8 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"path"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 
@@ -131,12 +131,7 @@ func ReadStoredPayload(ctx context.Context, key string) ([]byte, error) {
 		return nil, ErrContentStorageUnconfigured
 	}
 	organization := content.ReadOrganization
-	parts := strings.Split(key, "/")
-	if len(parts) != 6 || parts[0] != "orgs" || parts[1] != organization {
-		return nil, artifact.ErrIntegrity
-	}
-	expected, err := attachment.ArchiveKey(organization, parts[5])
-	if err != nil || expected != key {
+	if !attachment.ValidArchiveBlobKey(organization, key, path.Base(key)) {
 		return nil, artifact.ErrIntegrity
 	}
 	content.Mu.Lock()
@@ -159,6 +154,7 @@ func ReadStoredPayload(ctx context.Context, key string) ([]byte, error) {
 	if content.ReadReference == nil {
 		return nil, ErrContentStorageUnconfigured
 	}
+	var err error
 	ref, err = content.ReadReference(ctx, key)
 	if err != nil {
 		return nil, fmt.Errorf("read payload reference: %w", errors.Join(artifact.ErrIntegrity, err))

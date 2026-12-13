@@ -710,4 +710,19 @@ func TestTerminalAttemptCompactionPreservesReads(t *testing.T) {
 	if history.Compaction != nil {
 		t.Fatalf("history does not disclose compaction: %+v", history.Compaction)
 	}
+	admin := conversationTestAdmin(t, a.service)
+	var remainingObservedFacts int
+	var attemptCompacted bool
+	if err := admin.QueryRowContext(t.Context(), `SELECT count(*) FROM report_event_facts f JOIN collaboration_events e ON e.organization_id=f.organization_id AND e.id=f.event_id WHERE f.organization_id=$1 AND e.attempt_id=$2 AND e.type='run.observed'`, a.scope.Organization, a.start.Data.AttemptID).Scan(&remainingObservedFacts); err != nil {
+		t.Fatal(err)
+	}
+	if remainingObservedFacts != 0 {
+		t.Fatalf("superseded intermediate run.observed report_event_facts=%d, want 0", remainingObservedFacts)
+	}
+	if err := admin.QueryRowContext(t.Context(), `SELECT events_compacted FROM report_attempt_facts WHERE organization_id=$1 AND attempt_id=$2`, a.scope.Organization, a.start.Data.AttemptID).Scan(&attemptCompacted); err != nil {
+		t.Fatal(err)
+	}
+	if !attemptCompacted {
+		t.Fatal("terminal attempt was not marked events_compacted after maintenance")
+	}
 }

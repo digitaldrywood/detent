@@ -254,7 +254,7 @@ func (s *Service) changeLanding() *changelanding.Landing {
 		ReadWorkItemRecord:      s.ReadWorkItemRecord,
 		HydrateWorkItemRecord:   s.HydrateWorkItemRecord,
 		RunnerSessionFence:      s.runnerSessionFence,
-		SelectedChangeDetail:    s.selectedChangeDetail,
+		SelectedChangeDetail:    s.selectedChangeDetailForLanding,
 	})
 }
 
@@ -672,6 +672,10 @@ func (s *Service) readChangeVersionRecord(ctx context.Context, organization trac
 
 func (s *Service) selectedChangeDetail(ctx context.Context, scope hubscope.NativeScope, item, id string, now time.Time) (tracker.ChangeDetail, error) {
 	return s.changeRecordReader().SelectedChangeDetail(ctx, scope, item, id, now)
+}
+
+func (s *Service) selectedChangeDetailForLanding(ctx context.Context, scope hubscope.NativeScope, item, id string, now time.Time) (tracker.ChangeDetail, error) {
+	return s.changeRecordReader().SelectedChangeDetailForLanding(ctx, scope, item, id, now)
 }
 
 func (s *Service) nativeClaimCurrentChangeDetail(ctx context.Context, scope hubscope.NativeScope, plan hubrecords.NativeClaimPlan, now time.Time) (tracker.ChangeDetail, error) {

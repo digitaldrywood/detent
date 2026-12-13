@@ -308,7 +308,7 @@ func (s *Service) Append(ctx context.Context, id string, p Part) (Object, error)
 			if u.Kind == "log" && u.State == "uploading" {
 				latest, err := s.command(ctx, CatalogCommand{Operation: "manifest", UploadID: id, Revision: u.ManifestRevision})
 				if errors.Is(err, ErrMissing) || err == nil && latest.Manifest.Objects <= p.Sequence {
-					if _, err := s.seal(ctx, id, "partial", nil); err != nil {
+					if _, err := s.seal(ctx, id, "partial", nil, nil); err != nil {
 						return Object{}, err
 					}
 				} else if err != nil {
@@ -371,11 +371,25 @@ func (s *Service) Append(ctx context.Context, id string, p Part) (Object, error)
 	}
 
 	if u.Kind == "log" {
-		if _, err := s.seal(ctx, id, "partial", nil); err != nil {
+		if _, err := s.seal(ctx, id, "partial", nil, nil); err != nil {
 			return obj, err
 		}
 	}
 	return obj, nil
+}
+
+func (s *Service) Objects(ctx context.Context, id string) ([]Object, error) {
+	u, err := s.Upload(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if !s.now().Before(u.ExpiresAt) {
+		return nil, ErrExpired
+	}
+	if u.State == "deleted" || u.State == "deletion_pending" {
+		return nil, ErrMissing
+	}
+	return s.objects(ctx, id)
 }
 
 func (s *Service) objects(ctx context.Context, id string) ([]Object, error) {
@@ -396,14 +410,24 @@ func (s *Service) Finalize(ctx context.Context, id, state string, capture *Captu
 	if state != "complete" && state != "interrupted" {
 		return Reference{}, ErrInvalid
 	}
-	return s.seal(ctx, id, state, capture)
+	return s.seal(ctx, id, state, capture, nil)
 }
 
-func (s *Service) seal(ctx context.Context, id, state string, capture *Capture) (Reference, error) {
-	return s.sealWithIntentBudget(ctx, id, state, capture, 32)
+func (s *Service) FinalizeWithPrefix(ctx context.Context, id, state string, capture *Capture, prefix FinalizePrefix) (Reference, error) {
+	if state != "complete" && state != "interrupted" {
+		return Reference{}, ErrInvalid
+	}
+	return s.seal(ctx, id, state, capture, &prefix)
 }
 
-func (s *Service) sealWithIntentBudget(ctx context.Context, id, state string, capture *Capture, budget int) (Reference, error) {
+func (s *Service) seal(ctx context.Context, id, state string, capture *Capture, prefix *FinalizePrefix) (Reference, error) {
+	return s.sealWithIntentBudget(ctx, id, state, capture, prefix, 32)
+}
+
+func (s *Service) sealWithIntentBudget(ctx context.Context, id, state string, capture *Capture, prefix *FinalizePrefix, budget int) (Reference, error) {
+	if prefix != nil && (prefix.Objects < 0 || prefix.Objects > MaxObjects || prefix.Bytes < 0) {
+		return Reference{}, ErrInvalid
+	}
 	u, err := s.Upload(ctx, id)
 	if err != nil {
 		return Reference{}, err
@@ -424,6 +448,9 @@ func (s *Service) sealWithIntentBudget(ctx context.Context, id, state string, ca
 			if (capture == nil) != (previous.Capture == nil) || capture != nil && *capture != *previous.Capture {
 				return Reference{}, ErrConflict
 			}
+			if prefix != nil && (len(previous.Objects) != prefix.Objects || previous.TotalBytes != prefix.Bytes) {
+				return Reference{}, ErrConflict
+			}
 			return ref, err
 		}
 		return Reference{}, ErrConflict
@@ -434,6 +461,13 @@ func (s *Service) sealWithIntentBudget(ctx context.Context, id, state string, ca
 	objects, err := s.objects(ctx, id)
 	if err != nil {
 		return Reference{}, err
+	}
+	var totalBytes int64
+	for _, obj := range objects {
+		totalBytes += obj.Size
+	}
+	if prefix != nil && (len(objects) != prefix.Objects || totalBytes != prefix.Bytes) {
+		return Reference{}, ErrConflict
 	}
 	result, err := s.command(ctx, CatalogCommand{Operation: "objects", UploadID: id, Limit: MaxObjects})
 	if err != nil {
@@ -454,10 +488,7 @@ func (s *Service) sealWithIntentBudget(ctx context.Context, id, state string, ca
 		}
 	}
 	revision := u.ManifestRevision + 1
-	m := Manifest{SchemaVersion: 1, Scope: u.Scope, ArtifactID: id, ManifestID: "", Revision: revision, Kind: u.Kind, State: state, CreatedAt: u.CreatedAt, ExpiresAt: u.ExpiresAt, RetentionPolicyID: s.config.Policy.ID, Objects: objects, Capture: capture}
-	for _, obj := range objects {
-		m.TotalBytes += obj.Size
-	}
+	m := Manifest{SchemaVersion: 1, Scope: u.Scope, ArtifactID: id, ManifestID: "", Revision: revision, Kind: u.Kind, State: state, CreatedAt: u.CreatedAt, ExpiresAt: u.ExpiresAt, RetentionPolicyID: s.config.Policy.ID, TotalBytes: totalBytes, Objects: objects, Capture: capture}
 	identity, err := json.Marshal(struct {
 		ServiceID string
 		Manifest

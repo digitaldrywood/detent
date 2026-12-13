@@ -1,0 +1,247 @@
+package workspace
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/digitaldrywood/detent/internal/workspace/gitexec"
+)
+
+func TestWithBlobRecoveryTimeoutScoping(t *testing.T) {
+	t.Parallel()
+	const oid = "0123456789abcdef0123456789abcdef01234567"
+
+	for _, tt := range []struct {
+		name              string
+		parentTimeout     time.Duration
+		prepareWait       time.Duration
+		cancelParentAfter time.Duration
+		restoreWait       time.Duration
+		wantErr           error
+		wantErrSubstr     string
+		wantOutput        string
+		wantGitCalls      int
+		wantRestoreCalls  int
+	}{
+		{
+			name:             "lock wait longer than fetch timeout does not starve restore",
+			prepareWait:      blobRecoveryTimeout + 5*time.Second,
+			restoreWait:      blobRecoveryTimeout - time.Second,
+			wantOutput:       "restored-blob",
+			wantGitCalls:     2,
+			wantRestoreCalls: 1,
+		},
+		{
+			name:             "restore exceeding fetch timeout fails with deadline exceeded",
+			restoreWait:      blobRecoveryTimeout + time.Second,
+			wantErr:          context.DeadlineExceeded,
+			wantErrSubstr:    "restore required Git blob " + oid,
+			wantGitCalls:     1,
+			wantRestoreCalls: 1,
+		},
+		{
+			name:             "parent deadline expiration during restore",
+			parentTimeout:    2 * time.Second,
+			restoreWait:      blobRecoveryTimeout,
+			wantErr:          context.DeadlineExceeded,
+			wantErrSubstr:    "restore required Git blob " + oid,
+			wantGitCalls:     1,
+			wantRestoreCalls: 1,
+		},
+		{
+			name:              "parent cancellation during lock wait aborts prepare",
+			prepareWait:       blobRecoveryTimeout + 5*time.Second,
+			cancelParentAfter: time.Second,
+			wantErr:           context.Canceled,
+			wantErrSubstr:     "prepare recovery for required Git blob " + oid,
+			wantGitCalls:      1,
+			wantRestoreCalls:  0,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				var ctx context.Context
+				var cancelParent context.CancelFunc
+				if tt.parentTimeout > 0 {
+					ctx, cancelParent = context.WithTimeout(t.Context(), tt.parentTimeout)
+				} else {
+					ctx, cancelParent = context.WithCancel(t.Context())
+				}
+				defer cancelParent()
+				if tt.cancelParentAfter > 0 {
+					go func() {
+						timer := time.NewTimer(tt.cancelParentAfter)
+						defer timer.Stop()
+						select {
+						case <-timer.C:
+							cancelParent()
+						case <-ctx.Done():
+						}
+					}()
+				}
+
+				gitCalls := 0
+				restoreCalls := 0
+				released := false
+				releasedBeforeRetry := false
+				var retryHadDeadline bool
+				var restoreRemaining time.Duration
+
+				git := func(callCtx context.Context, args ...string) (string, error) {
+					gitCalls++
+					if gitCalls == 1 {
+						return "", &gitexec.CommandError{ExitCode: 128, Err: errors.New("exit status 128")}
+					}
+					releasedBeforeRetry = released
+					_, retryHadDeadline = callCtx.Deadline()
+					return "restored-blob", nil
+				}
+
+				prepare := func(prepareCtx context.Context) (func(), error) {
+					if tt.prepareWait > 0 {
+						timer := time.NewTimer(tt.prepareWait)
+						defer timer.Stop()
+						select {
+						case <-timer.C:
+						case <-prepareCtx.Done():
+							return nil, prepareCtx.Err()
+						}
+					}
+					return func() { released = true }, nil
+				}
+
+				restore := func(fetchCtx context.Context, gotOID string) error {
+					restoreCalls++
+					if gotOID != oid {
+						t.Errorf("restore oid = %q, want %q", gotOID, oid)
+					}
+					deadline, ok := fetchCtx.Deadline()
+					if !ok {
+						t.Errorf("restore context missing deadline")
+					} else {
+						restoreRemaining = time.Until(deadline)
+					}
+					if tt.restoreWait > 0 {
+						timer := time.NewTimer(tt.restoreWait)
+						defer timer.Stop()
+						select {
+						case <-timer.C:
+						case <-fetchCtx.Done():
+							return fetchCtx.Err()
+						}
+					}
+					return nil
+				}
+
+				wrapped := withBlobRecoveryUsing(git, prepare, restore)
+				got, err := wrapped(ctx, "cat-file", "blob", oid)
+				if tt.wantErr != nil {
+					if !errors.Is(err, tt.wantErr) {
+						t.Fatalf("error = %v, want %v", err, tt.wantErr)
+					}
+					if tt.wantErrSubstr != "" && !strings.Contains(err.Error(), tt.wantErrSubstr) {
+						t.Fatalf("error = %q, want substring %q", err.Error(), tt.wantErrSubstr)
+					}
+				} else {
+					if err != nil {
+						t.Fatalf("unexpected error: %v", err)
+					}
+					if got != tt.wantOutput {
+						t.Fatalf("output = %q, want %q", got, tt.wantOutput)
+					}
+					if !releasedBeforeRetry {
+						t.Fatal("prepare lock was not released before retrying cat-file")
+					}
+					if retryHadDeadline {
+						t.Fatal("retry cat-file inherited restore fetch deadline")
+					}
+					if restoreRemaining != blobRecoveryTimeout {
+						t.Fatalf("restore remaining deadline = %v, want %v", restoreRemaining, blobRecoveryTimeout)
+					}
+				}
+				if gitCalls != tt.wantGitCalls {
+					t.Fatalf("git calls = %d, want %d", gitCalls, tt.wantGitCalls)
+				}
+				if restoreCalls != tt.wantRestoreCalls {
+					t.Fatalf("restore calls = %d, want %d", restoreCalls, tt.wantRestoreCalls)
+				}
+				if tt.wantRestoreCalls > 0 && !released {
+					t.Fatal("prepare lock was not released")
+				}
+			})
+		})
+	}
+
+	t.Run("panic during restore releases lock", func(t *testing.T) {
+		t.Parallel()
+		released := false
+		git := func(context.Context, ...string) (string, error) {
+			return "", &gitexec.CommandError{ExitCode: 128, Err: errors.New("exit status 128")}
+		}
+		prepare := func(context.Context) (func(), error) {
+			return func() { released = true }, nil
+		}
+		restore := func(context.Context, string) error {
+			panic("boom")
+		}
+		wrapped := withBlobRecoveryUsing(git, prepare, restore)
+		var recovered any
+		func() {
+			defer func() { recovered = recover() }()
+			_, _ = wrapped(t.Context(), "cat-file", "blob", oid)
+		}()
+		if recovered != "boom" {
+			t.Fatalf("recovered = %v, want boom", recovered)
+		}
+		if !released {
+			t.Fatal("prepare lock was not released after restore panic")
+		}
+	})
+}
+
+func TestRestoreGitBlobReturnsContextErrorWithoutFetching(t *testing.T) {
+	t.Parallel()
+	const oid = "0123456789abcdef0123456789abcdef01234567"
+	repo := initSourceRepo(t)
+
+	for _, tt := range []struct {
+		name    string
+		makeCtx func(context.Context) (context.Context, context.CancelFunc)
+		wantErr error
+	}{
+		{
+			name: "canceled context",
+			makeCtx: func(parent context.Context) (context.Context, context.CancelFunc) {
+				ctx, cancel := context.WithCancel(parent)
+				cancel()
+				return ctx, cancel
+			},
+			wantErr: context.Canceled,
+		},
+		{
+			name: "expired deadline",
+			makeCtx: func(parent context.Context) (context.Context, context.CancelFunc) {
+				return context.WithDeadline(parent, time.Unix(0, 0))
+			},
+			wantErr: context.DeadlineExceeded,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := tt.makeCtx(t.Context())
+			defer cancel()
+			err := restoreGitBlob(ctx, repo, oid, nil)
+			if !errors.Is(err, tt.wantErr) {
+				t.Fatalf("restoreGitBlob() error = %v, want %v", err, tt.wantErr)
+			}
+			if strings.Contains(err.Error(), "configured origin could not supply") {
+				t.Fatalf("restoreGitBlob() attempted FetchBlob on expired context: %v", err)
+			}
+		})
+	}
+}

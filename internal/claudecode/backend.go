@@ -3,6 +3,7 @@ package claudecode
 import (
 	"context"
 	"errors"
+	"net/http"
 	"os/exec"
 	"time"
 
@@ -50,6 +51,11 @@ type Options struct {
 	StallTimeout           time.Duration
 	MaxScanTokenSize       int
 	StderrTailBytes        int
+	ConfigDir              string
+	UsageURL               string
+	HTTPClient             *http.Client
+	ReadKeychain           func(ctx context.Context, service string) ([]byte, error)
+	Now                    func() time.Time
 }
 
 type AgentBackend struct {
@@ -63,6 +69,7 @@ type AgentBackend struct {
 var _ runner.AgentBackend = (*AgentBackend)(nil)
 var _ runner.AgentToolBackend = (*AgentBackend)(nil)
 var _ runner.AgentResumeVerifier = (*AgentBackend)(nil)
+var _ runner.AgentCapacityReader = (*AgentBackend)(nil)
 
 func NewAgentBackend(options Options) (*AgentBackend, error) {
 	if options.CommandFactory == nil && options.CommandFactoryWithArgs == nil {

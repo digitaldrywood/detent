@@ -67,6 +67,9 @@ func (f hostedSharedFixture) accessRole(subject string) string {
 
 func (f hostedSharedFixture) claims(user *hostedSecurityUser, kind, method, target string, body []byte) cloudassert.Claims {
 	now := time.Now()
+	if f.service != nil && f.service.config.Clock != nil {
+		now = f.service.config.Clock()
+	}
 	id, _ := cloudassert.NewID()
 	claims := cloudassert.Claims{Issuer: "entry", Audience: "org_security", Generation: 1, Kind: kind, Method: method, Path: target, BodyDigest: cloudassert.BodyDigest(body), IssuedAt: now, ExpiresAt: now.Add(20 * time.Second), ID: id}
 	if user != nil && kind == cloudassert.KindBrowser {

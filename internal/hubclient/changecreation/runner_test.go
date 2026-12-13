@@ -11,6 +11,7 @@ import (
 
 func TestMain(m *testing.M) { os.Exit(testsupport.RunMain(m)) }
 func TestRunnerCreation(t *testing.T) {
+	t.Parallel()
 	scenariotest.Run(t, []scenariotest.Scenario{
 		{Name: "enrolled runner executes beside intake-off local runtime", LocalIntakeOff: true, Staged: true, Land: true, WantChanged: true, WantState: "Merging", WantChanges: 1},
 		{Name: "commits", Commit: true, WantChanged: true, WantState: "In Review", WantChanges: 1},
@@ -29,6 +30,7 @@ func TestRunnerCreation(t *testing.T) {
 }
 
 func TestRunnerImportedVersion(t *testing.T) {
+	t.Parallel()
 	scenariotest.Run(t, []scenariotest.Scenario{
 		{Name: "imported unchanged Rework records implementing attempt before validation", ImportedVersion: true, Rework: true, Validator: "pass", Land: true, WantChanged: true, WantState: "Merging", WantChanges: 1},
 		{Name: "imported unchanged Rework cannot clear existing human rejection", ImportedVersion: true, Rework: true, Formal: true, Validator: "pass", Land: true},

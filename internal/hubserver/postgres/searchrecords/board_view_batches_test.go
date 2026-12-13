@@ -2,6 +2,7 @@ package searchrecords_test
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
@@ -164,6 +165,81 @@ WHERE kind='total' AND archive_scope='all'`
 		t.Errorf("shipped and cancelled windows = %v, want %v", got, want)
 	}
 	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := admin.ExecContext(ctx, `INSERT INTO native_board_items (
+ organization_id,project_id,work_item_id,source_revision,source_event_sequence,source_project_revision,
+ state,archived,terminal,running,dispatchable,lane_rank,priority_rank,activity_missing,identifier,closed_at,
+ execution_fence,actor_principal_id,issue_type,verification_state,created_at,updated_at,
+ payload_object_key,payload_sha256,payload_bytes,payload_content_bytes,page_ready,list_ready,page_labels
+)
+SELECT 'org_first','prj_shared','wi_ws_'||n,1,1,1,
+ 'Done',false,true,false,false,1,1,false,'EX-WS-'||n,$1::timestamptz-interval '10 minutes',
+ 0,'example','change_request','',$1,$1,'example','example',1,1,true,true,
+ CASE WHEN n=1 THEN ARRAY['detent:workspace']::text[] ELSE ARRAY['normal']::text[] END
+FROM generate_series(1,2) n`, asOf); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := admin.ExecContext(ctx, `INSERT INTO native_board_items (
+ organization_id,project_id,work_item_id,source_revision,source_event_sequence,source_project_revision,
+ state,archived,terminal,running,dispatchable,lane_rank,priority_rank,activity_missing,identifier,closed_at,
+ execution_fence,actor_principal_id,issue_type,verification_state,created_at,updated_at,
+ payload_object_key,payload_sha256,payload_bytes,payload_content_bytes,page_ready,list_ready
+)
+SELECT 'org_first','prj_shared','wi_bulk_'||n,1,1,1,
+ 'Todo',false,false,false,true,1,1,false,'EX-BK-'||n,NULL,
+ 0,'example','change_request','',$1,$1,'example','example',1,1,true,true
+FROM generate_series(1,400) n`, asOf); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := admin.ExecContext(ctx, `VACUUM ANALYZE native_board_items`); err != nil {
+		t.Fatal(err)
+	}
+
+	boardQuery := `SELECT shipped_1h,shipped_24h,shipped_7d,cancelled_1h,cancelled_24h,cancelled_7d
+FROM (` + boardviewsql.CompletionCountsSQL("$2", "$3", "true", "$4") + `) windows
+WHERE kind='total' AND archive_scope='all'`
+	tx2 := pgstoretest.TenantTx(t, runtime, pool, "org_first")
+	if err := tx2.QueryRow(ctx, boardQuery, "org_first", "prj_shared", "", asOf).Scan(&got[0], &got[1], &got[2], &got[3], &got[4], &got[5]); err != nil {
+		t.Fatal(err)
+	}
+	if want := [6]int{2, 3, 4, 1, 2, 2}; got != want {
+		t.Errorf("board completion windows (excluding workspace) = %v, want %v", got, want)
+	}
+	for _, audience := range []string{"", "example"} {
+		var plan string
+		if err := tx2.QueryRow(ctx, "EXPLAIN (FORMAT JSON) "+boardQuery, "org_first", "prj_shared", audience, asOf).Scan(&plan); err != nil {
+			t.Fatal(err)
+		}
+		var plans []struct {
+			Plan map[string]any `json:"Plan"`
+		}
+		if err := json.Unmarshal([]byte(plan), &plans); err != nil {
+			t.Fatal(err)
+		}
+		foundIndexOnly := false
+		var walk func(map[string]any)
+		walk = func(node map[string]any) {
+			if node["Node Type"] == "Index Only Scan" && node["Index Name"] == "native_board_items_completion_window_idx" {
+				foundIndexOnly = true
+			}
+			if children, ok := node["Plans"].([]any); ok {
+				for _, child := range children {
+					if m, ok := child.(map[string]any); ok {
+						walk(m)
+					}
+				}
+			}
+		}
+		for _, p := range plans {
+			walk(p.Plan)
+		}
+		if !foundIndexOnly {
+			t.Fatalf("audience=%q: expected Index Only Scan on native_board_items_completion_window_idx:\n%s", audience, plan)
+		}
+	}
+	if err := tx2.Commit(ctx); err != nil {
 		t.Fatal(err)
 	}
 }

@@ -1,10 +1,12 @@
 package runnerfleet
 
 import (
+	"context"
 	"slices"
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
+	"github.com/digitaldrywood/detent/internal/hubserver/runnerstore"
 	"github.com/digitaldrywood/detent/internal/providercapacity"
 )
 
@@ -13,6 +15,21 @@ func ValidateProviderReports(reports []providercapacity.Report) error {
 		return hubapi.NativeInvalid(err.Error())
 	}
 	return nil
+}
+
+func ApplyTenantProviderDeclarations(ctx context.Context, reader any, reports []providercapacity.Report) ([]providercapacity.Report, error) {
+	if len(reports) == 0 {
+		return reports, nil
+	}
+	store, ok := reader.(runnerstore.ProviderDeclarationReader)
+	if !ok {
+		return reports, nil
+	}
+	declarations, err := store.ProviderCapacityDeclarations(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return providercapacity.ApplyDeclarations(reports, declarations), nil
 }
 
 func MergeRunnerProviderReports(previous, reports []providercapacity.Report, now time.Time) []providercapacity.Report {

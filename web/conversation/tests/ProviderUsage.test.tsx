@@ -1,7 +1,14 @@
 // @vitest-environment jsdom
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
-import { deduplicateProviderCapacities, ProviderUsage, usageBarTone, UsageWindowCell } from "../src/app/fleet/ProviderUsage";
+import {
+  deduplicateProviderCapacities,
+  ProviderCapacityCell,
+  ProviderUsage,
+  usageBarTone,
+  UsageWindowCell,
+  windowElapsedPercent,
+} from "../src/app/fleet/ProviderUsage";
 import type { ProviderCapacity } from "../src/contracts/account";
 
 afterEach(() => {
@@ -93,16 +100,99 @@ describe("deduplicateProviderCapacities", () => {
 
 describe("usageBarTone", () => {
   it.each([
-    [0, false, "green"],
-    [59.9, false, "green"],
-    [60, false, "yellow"],
-    [84.9, false, "yellow"],
-    [85, false, "red"],
-    [100, false, "red"],
-    [40, true, "muted"],
-    [95, true, "muted"],
-    [undefined, false, "muted"],
-  ] as const)("maps percent=%s dimmed=%s to %s", (percent, dimmed, expected) => {
-    expect(usageBarTone(percent, dimmed)).toBe(expected);
+    [0, false, undefined, "green"],
+    [59.9, false, undefined, "green"],
+    [60, false, undefined, "yellow"],
+    [84.9, false, undefined, "yellow"],
+    [85, false, undefined, "red"],
+    [100, false, undefined, "red"],
+    [40, true, undefined, "muted"],
+    [95, true, undefined, "muted"],
+    [undefined, false, undefined, "muted"],
+    [80, false, 80, "green"],
+    [85, false, 80, "green"],
+    [86, false, 80, "yellow"],
+    [62, false, 43, "yellow"],
+    [63, false, 43, "red"],
+    [100, false, 99, "red"],
+    [95, true, 43, "muted"],
+  ] as const)("maps percent=%s dimmed=%s elapsed=%s to %s", (percent, dimmed, elapsed, expected) => {
+    expect(usageBarTone(percent, dimmed, elapsed)).toBe(expected);
+  });
+});
+
+describe("windowElapsedPercent and ProviderCapacityCell pace/reset display", () => {
+  it.each([
+    { kind: "weekly", resetOffsetMs: 4 * 24 * 60 * 60 * 1000, expected: 43 },
+    { kind: "seven_day", resetOffsetMs: 3.5 * 24 * 60 * 60 * 1000, expected: 50 },
+    { kind: "five_hour", resetOffsetMs: 2.5 * 60 * 60 * 1000, expected: 50 },
+    { kind: "weekly", resetOffsetMs: -1000, expected: null },
+    { kind: "weekly", resetOffsetMs: 8 * 24 * 60 * 60 * 1000, expected: null },
+    { kind: "unknown_kind", resetOffsetMs: 3 * 60 * 60 * 1000, expected: null },
+  ])("computes elapsed pace for $kind", ({ kind, resetOffsetMs, expected }) => {
+    const resetAt = new Date(now + resetOffsetMs).toISOString();
+    expect(windowElapsedPercent({ kind, reset_at: resetAt }, now)).toBe(expected);
+  });
+
+  it("renders inline pace marker and reset countdown for five_hour and weekly rows", () => {
+    const capacity = makeCapacity(undefined, {
+      usage_windows: [
+        {
+          kind: "five_hour",
+          percent_used: 20,
+          observed_at: "2026-12-04T20:59:30Z",
+          reset_at: new Date(now + 2 * 60 * 60 * 1000).toISOString(),
+        },
+        {
+          kind: "weekly",
+          percent_used: 61,
+          observed_at: "2026-12-04T20:59:30Z",
+          reset_at: new Date(now + 4 * 24 * 60 * 60 * 1000).toISOString(),
+        },
+      ],
+    });
+    const { container } = render(
+      <ProviderCapacityCell runnerName="Example host" capacity={capacity} aliases={[]} now={now} />,
+    );
+    const fiveHourRow = container.querySelector('[data-usage-window="five_hour"]')!;
+    expect(fiveHourRow.querySelector('[data-pace-marker="60"]')).toBeTruthy();
+    expect(fiveHourRow.querySelector("[data-reset-countdown]")?.textContent).toBe("2h");
+
+    const weeklyRow = container.querySelector('[data-usage-window="weekly"]')!;
+    expect(weeklyRow.querySelector('[data-pace-marker="43"]')).toBeTruthy();
+    expect(weeklyRow.querySelector("[data-reset-countdown]")?.textContent).toBe("4d");
+  });
+
+  it("pins and dismisses provider details on click/tap for touch devices", async () => {
+    const capacity = makeCapacity(42, {
+      account_label: "operator@example.com",
+      usage_windows: [
+        {
+          kind: "weekly",
+          percent_used: 42,
+          observed_at: "2026-12-04T20:59:30Z",
+          reset_at: new Date(now + 4 * 24 * 60 * 60 * 1000).toISOString(),
+        },
+      ],
+    });
+    render(
+      <ProviderCapacityCell runnerName="Example host" capacity={capacity} aliases={["claude-alt"]} now={now} />,
+    );
+    const trigger = screen.getByRole("button", {
+      name: "claude · Subscription · operator@example.com · Alias: claude-alt",
+    });
+    expect(screen.queryByText("operator@example.com")).toBeNull();
+
+    fireEvent.click(trigger);
+    expect(await screen.findByText("operator@example.com")).toBeTruthy();
+    expect(screen.getByText(/Alias: claude-alt/)).toBeTruthy();
+    expect(screen.getByText(/Resets in 4d/)).toBeTruthy();
+    expect(document.querySelector('[data-slot="popover-popup"]')).toBeTruthy();
+    expect(document.querySelector('[data-slot="tooltip-popup"]')).toBeNull();
+
+    fireEvent.click(trigger);
+    await waitFor(() => {
+      expect(screen.queryByText("operator@example.com")).toBeNull();
+    });
   });
 });

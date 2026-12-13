@@ -12,6 +12,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/receiptstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/reportstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/runnerstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/tracker"
@@ -123,6 +124,9 @@ func (s *Service) expireNativeRecords(ctx context.Context, now time.Time) error 
 				if _, err := w.PruneTerminalTurnBatches(ctx, now, commandReceiptPruneBatch); err != nil {
 					return err
 				}
+				if err := reportstore.PruneSupersededEvents(ctx, w, now); err != nil {
+					return err
+				}
 				writer, ok := w.(corestore.DuplicateChallengeWriter)
 				if !ok {
 					return hubapi.NativeWorkItemStorageUnavailable()
@@ -143,11 +147,8 @@ func (s *Service) expireNativeRecords(ctx context.Context, now time.Time) error 
 }
 
 func (s *Service) expireHostValidationSessions(ctx context.Context, now time.Time) error {
-	if s.config.TenantRepository == nil {
-		return nil
-	}
 	organization := tracker.OrganizationID(s.appOrganizationID())
-	if organization == "" {
+	if s.config.TenantRepository == nil || organization == "" {
 		return nil
 	}
 	return s.config.TenantRepository.WriteTenant(ctx, organization, corestore.Background, func(w tenantstore.Writer) error {

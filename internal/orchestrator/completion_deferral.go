@@ -667,7 +667,7 @@ func (o *Orchestrator) retryDeferredCompletion(ctx context.Context, state *State
 		if review && err == nil && completion.Result.NativeChange != nil {
 			change, evidence, readErr := o.refreshNativeChangeReview(runCtx, issueID, completion.Result.NativeChange)
 			completion.Result.NativeChange, err = change, readErr
-			if err == nil && change.VersionError == "" && !change.Reviewed && !evidence.ChangesRequested {
+			if err == nil && change.VersionError == "" && !change.Reviewed && !evidence.ChangesRequested && !evidence.CriteriaWait() {
 				err = o.continueNativeRun(runCtx, state, completion, running, true)
 				if err == nil {
 					return true

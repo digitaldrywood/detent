@@ -112,9 +112,15 @@ func (c *NativeClient) ClaimHint() bool {
 	state := c.heartbeatProject()
 	state.mu.Lock()
 	defer state.mu.Unlock()
-	allowed := state.changes == nil || state.changes.Claimable || state.freed
-	state.freed = false
-	return allowed
+	if state.freed {
+		state.freed = false
+		return true
+	}
+	if state.changes == nil || state.changes.Claimable {
+		return true
+	}
+	state.changes.Claimable = true
+	return false
 }
 
 func (c *NativeClient) HeartbeatChangesAvailable() bool {

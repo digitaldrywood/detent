@@ -107,13 +107,31 @@ func (q *Queries) BoundProjectMetadata(ctx context.Context, arg BoundProjectMeta
 	return i, err
 }
 
-const boundProjectRecord = `-- name: BoundProjectRecord :many
-SELECT p.organization_id, p.id, p.name, p.slug, p.profile, p.require_dependencies, p.scheduling_rank, p.content_settings_revision, p.workflow_source, p.workflow_source_revision, p.workflow_object_key, p.states_object_key, p.model_selection_object_key, p.created_at, p.deleted_at, p.duplicate_source_sequence,s.organization_id, s.project_id, s.revision, s.require_visual_attachments, s.model_revision, s.model_key, s.model_sha256, s.model_bytes, s.model_content_bytes, s.intake, s.projection, s.repository_enabled, s.repository, s.checkout_repository, s.aging_enabled, s.duplicate_challenge, s.archive_completed_after_days, s.archive_cancelled_after_days, s.workflow_key, s.workflow_sha256, s.workflow_bytes, s.workflow_content_bytes, s.icon_kind, s.icon_name, s.icon_color, s.icon_emoji, s.icon_image_key, s.icon_image_sha256, s.page_source_at, s.github_reconciliation_initialized,w.name AS state_name,COALESCE(w.terminal,false)::boolean AS state_terminal,COALESCE(w.dispatchable,false)::boolean AS state_dispatchable,COALESCE(w.operator_only,false)::boolean AS state_operator_only,t.target_name
-FROM projects p JOIN project_settings s ON s.organization_id=p.organization_id AND s.project_id=p.id
-LEFT JOIN project_workflow_states w ON w.organization_id=p.organization_id AND w.project_id=p.id
-LEFT JOIN project_workflow_transitions t ON t.organization_id=w.organization_id AND t.project_id=w.project_id AND t.source_name=w.name
+const boundProjectRecord = `-- name: BoundProjectRecord :one
+SELECT p.organization_id, p.id, p.name, p.slug, p.profile, p.require_dependencies, p.scheduling_rank, p.content_settings_revision, p.workflow_source, p.workflow_source_revision, p.workflow_object_key, p.states_object_key, p.model_selection_object_key, p.created_at, p.deleted_at, p.duplicate_source_sequence,s.organization_id, s.project_id, s.revision, s.require_visual_attachments, s.model_revision, s.model_key, s.model_sha256, s.model_bytes, s.model_content_bytes, s.intake, s.projection, s.repository_enabled, s.repository, s.checkout_repository, s.aging_enabled, s.duplicate_challenge, s.archive_completed_after_days, s.archive_cancelled_after_days, s.workflow_key, s.workflow_sha256, s.workflow_bytes, s.workflow_content_bytes, s.icon_kind, s.icon_name, s.icon_color, s.icon_emoji, s.icon_image_key, s.icon_image_sha256, s.page_source_at, s.github_reconciliation_initialized,
+       COALESCE(ws.state_names,ARRAY[]::text[])::text[] AS state_names,
+       COALESCE(ws.state_terminals,ARRAY[]::boolean[])::boolean[] AS state_terminals,
+       COALESCE(ws.state_dispatchables,ARRAY[]::boolean[])::boolean[] AS state_dispatchables,
+       COALESCE(ws.state_operator_onlys,ARRAY[]::boolean[])::boolean[] AS state_operator_onlys,
+       COALESCE(wt.transition_sources,ARRAY[]::text[])::text[] AS transition_sources,
+       COALESCE(wt.transition_targets,ARRAY[]::text[])::text[] AS transition_targets
+FROM projects p
+JOIN project_settings s ON s.organization_id=p.organization_id AND s.project_id=p.id
+LEFT JOIN LATERAL (
+  SELECT array_agg(w.name ORDER BY w.board_rank, w.name) AS state_names,
+         array_agg(w.terminal ORDER BY w.board_rank, w.name) AS state_terminals,
+         array_agg(w.dispatchable ORDER BY w.board_rank, w.name) AS state_dispatchables,
+         array_agg(w.operator_only ORDER BY w.board_rank, w.name) AS state_operator_onlys
+  FROM project_workflow_states w
+  WHERE w.organization_id=p.organization_id AND w.project_id=p.id
+) ws ON true
+LEFT JOIN LATERAL (
+  SELECT array_agg(t.source_name ORDER BY t.source_name, t.transition_rank, t.target_name) AS transition_sources,
+         array_agg(t.target_name ORDER BY t.source_name, t.transition_rank, t.target_name) AS transition_targets
+  FROM project_workflow_transitions t
+  WHERE t.organization_id=p.organization_id AND t.project_id=p.id
+) wt ON true
 WHERE p.organization_id=$1 AND p.id=$2 AND p.deleted_at IS NULL
-ORDER BY w.board_rank,t.transition_rank
 `
 
 type BoundProjectRecordParams struct {
@@ -122,85 +140,74 @@ type BoundProjectRecordParams struct {
 }
 
 type BoundProjectRecordRow struct {
-	Project           Project
-	ProjectSetting    ProjectSetting
-	StateName         *string
-	StateTerminal     bool
-	StateDispatchable bool
-	StateOperatorOnly bool
-	TargetName        *string
+	Project            Project
+	ProjectSetting     ProjectSetting
+	StateNames         []string
+	StateTerminals     []bool
+	StateDispatchables []bool
+	StateOperatorOnlys []bool
+	TransitionSources  []string
+	TransitionTargets  []string
 }
 
-func (q *Queries) BoundProjectRecord(ctx context.Context, arg BoundProjectRecordParams) ([]BoundProjectRecordRow, error) {
-	rows, err := q.db.Query(ctx, boundProjectRecord, arg.OrganizationID, arg.ID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	items := []BoundProjectRecordRow{}
-	for rows.Next() {
-		var i BoundProjectRecordRow
-		if err := rows.Scan(
-			&i.Project.OrganizationID,
-			&i.Project.ID,
-			&i.Project.Name,
-			&i.Project.Slug,
-			&i.Project.Profile,
-			&i.Project.RequireDependencies,
-			&i.Project.SchedulingRank,
-			&i.Project.ContentSettingsRevision,
-			&i.Project.WorkflowSource,
-			&i.Project.WorkflowSourceRevision,
-			&i.Project.WorkflowObjectKey,
-			&i.Project.StatesObjectKey,
-			&i.Project.ModelSelectionObjectKey,
-			&i.Project.CreatedAt,
-			&i.Project.DeletedAt,
-			&i.Project.DuplicateSourceSequence,
-			&i.ProjectSetting.OrganizationID,
-			&i.ProjectSetting.ProjectID,
-			&i.ProjectSetting.Revision,
-			&i.ProjectSetting.RequireVisualAttachments,
-			&i.ProjectSetting.ModelRevision,
-			&i.ProjectSetting.ModelKey,
-			&i.ProjectSetting.ModelSha256,
-			&i.ProjectSetting.ModelBytes,
-			&i.ProjectSetting.ModelContentBytes,
-			&i.ProjectSetting.Intake,
-			&i.ProjectSetting.Projection,
-			&i.ProjectSetting.RepositoryEnabled,
-			&i.ProjectSetting.Repository,
-			&i.ProjectSetting.CheckoutRepository,
-			&i.ProjectSetting.AgingEnabled,
-			&i.ProjectSetting.DuplicateChallenge,
-			&i.ProjectSetting.ArchiveCompletedAfterDays,
-			&i.ProjectSetting.ArchiveCancelledAfterDays,
-			&i.ProjectSetting.WorkflowKey,
-			&i.ProjectSetting.WorkflowSha256,
-			&i.ProjectSetting.WorkflowBytes,
-			&i.ProjectSetting.WorkflowContentBytes,
-			&i.ProjectSetting.IconKind,
-			&i.ProjectSetting.IconName,
-			&i.ProjectSetting.IconColor,
-			&i.ProjectSetting.IconEmoji,
-			&i.ProjectSetting.IconImageKey,
-			&i.ProjectSetting.IconImageSha256,
-			&i.ProjectSetting.PageSourceAt,
-			&i.ProjectSetting.GithubReconciliationInitialized,
-			&i.StateName,
-			&i.StateTerminal,
-			&i.StateDispatchable,
-			&i.StateOperatorOnly,
-			&i.TargetName,
-		); err != nil {
-			return nil, err
-		}
-		items = append(items, i)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
+func (q *Queries) BoundProjectRecord(ctx context.Context, arg BoundProjectRecordParams) (BoundProjectRecordRow, error) {
+	row := q.db.QueryRow(ctx, boundProjectRecord, arg.OrganizationID, arg.ID)
+	var i BoundProjectRecordRow
+	err := row.Scan(
+		&i.Project.OrganizationID,
+		&i.Project.ID,
+		&i.Project.Name,
+		&i.Project.Slug,
+		&i.Project.Profile,
+		&i.Project.RequireDependencies,
+		&i.Project.SchedulingRank,
+		&i.Project.ContentSettingsRevision,
+		&i.Project.WorkflowSource,
+		&i.Project.WorkflowSourceRevision,
+		&i.Project.WorkflowObjectKey,
+		&i.Project.StatesObjectKey,
+		&i.Project.ModelSelectionObjectKey,
+		&i.Project.CreatedAt,
+		&i.Project.DeletedAt,
+		&i.Project.DuplicateSourceSequence,
+		&i.ProjectSetting.OrganizationID,
+		&i.ProjectSetting.ProjectID,
+		&i.ProjectSetting.Revision,
+		&i.ProjectSetting.RequireVisualAttachments,
+		&i.ProjectSetting.ModelRevision,
+		&i.ProjectSetting.ModelKey,
+		&i.ProjectSetting.ModelSha256,
+		&i.ProjectSetting.ModelBytes,
+		&i.ProjectSetting.ModelContentBytes,
+		&i.ProjectSetting.Intake,
+		&i.ProjectSetting.Projection,
+		&i.ProjectSetting.RepositoryEnabled,
+		&i.ProjectSetting.Repository,
+		&i.ProjectSetting.CheckoutRepository,
+		&i.ProjectSetting.AgingEnabled,
+		&i.ProjectSetting.DuplicateChallenge,
+		&i.ProjectSetting.ArchiveCompletedAfterDays,
+		&i.ProjectSetting.ArchiveCancelledAfterDays,
+		&i.ProjectSetting.WorkflowKey,
+		&i.ProjectSetting.WorkflowSha256,
+		&i.ProjectSetting.WorkflowBytes,
+		&i.ProjectSetting.WorkflowContentBytes,
+		&i.ProjectSetting.IconKind,
+		&i.ProjectSetting.IconName,
+		&i.ProjectSetting.IconColor,
+		&i.ProjectSetting.IconEmoji,
+		&i.ProjectSetting.IconImageKey,
+		&i.ProjectSetting.IconImageSha256,
+		&i.ProjectSetting.PageSourceAt,
+		&i.ProjectSetting.GithubReconciliationInitialized,
+		&i.StateNames,
+		&i.StateTerminals,
+		&i.StateDispatchables,
+		&i.StateOperatorOnlys,
+		&i.TransitionSources,
+		&i.TransitionTargets,
+	)
+	return i, err
 }
 
 const boundProjectRoute = `-- name: BoundProjectRoute :one

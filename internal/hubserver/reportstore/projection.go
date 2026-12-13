@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"time"
 
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/tracker"
@@ -23,6 +24,10 @@ type EventProjection struct {
 	ProcessMachineID        string
 	DurationSeconds         float64
 	PhaseTimingStatus       string
+	RuntimePhase            string
+	PhaseStartedAt          *time.Time
+	PhasesDropped           int32
+	PhaseTimingLive         string
 	RunSequence             int64
 	RunStatus               string
 	Role                    string
@@ -50,6 +55,7 @@ func ProjectEvent(event tracker.CollaborationEvent) *EventProjection {
 	if run := event.Data.Run; run != nil {
 		out.ActivityStage, out.ActivityNoChangeStatus = activityFacts(*run)
 		out.PhaseTimingStatus = "partial"
+		out.PhaseTimingLive = "partial"
 		out.RunSequence, out.RunStatus = run.Sequence, "running"
 		if event.Type == "run.finished" {
 			out.ProcessEvidenceStatus = "unavailable"
@@ -66,15 +72,35 @@ func ProjectEvent(event tracker.CollaborationEvent) *EventProjection {
 			out.RunStatus = run.Outcome
 		}
 		if runtime := run.Runtime; runtime != nil {
+			out.RuntimePhase = runtime.Phase
+			if runtime.PhasesDropped > 0 {
+				out.PhasesDropped = int32(min(runtime.PhasesDropped, math.MaxInt32))
+			}
 			if len(runtime.Phases) > 0 && runtime.PhasesDropped == 0 {
 				out.PhaseTimingStatus = "complete"
 			}
-			for _, phase := range runtime.Phases {
+			allPriorClosed := runtime.PhasesDropped == 0
+			for i, phase := range runtime.Phases {
 				if phase.StartedAt.IsZero() || phase.FinishedAt.IsZero() || phase.FinishedAt.Before(phase.StartedAt) {
 					out.PhaseTimingStatus = "partial"
 				}
 				if !phase.FinishedAt.IsZero() {
 					out.DurationSeconds += max(0, phase.FinishedAt.Sub(phase.StartedAt).Seconds())
+				}
+				if i < len(runtime.Phases)-1 {
+					if phase.StartedAt.IsZero() || phase.FinishedAt.IsZero() || phase.FinishedAt.Before(phase.StartedAt) || phase.FinishedAt.After(runtime.Phases[i+1].StartedAt) {
+						allPriorClosed = false
+					}
+				} else if !phase.StartedAt.IsZero() {
+					startedAt := phase.StartedAt.UTC().Truncate(time.Microsecond)
+					out.PhaseStartedAt = &startedAt
+					if allPriorClosed {
+						if phase.FinishedAt.IsZero() {
+							out.PhaseTimingLive = "open"
+						} else if !phase.FinishedAt.Before(phase.StartedAt) {
+							out.PhaseTimingLive = "complete"
+						}
+					}
 				}
 			}
 			out.Role, out.Model, out.Effort = runtime.Identity.Role, runtime.Identity.Model(), runtime.Identity.ReasoningEffort.Value

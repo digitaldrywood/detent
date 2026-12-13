@@ -479,6 +479,7 @@ it("refreshes only from activity changes, shares streams and resumes visibility 
     await act(async () => ProjectEvents.sources.forEach((source) => source.dispatchEvent(new Event("open"))));
     expect(screen.getByText("Live")).toBeTruthy();
     expect(mocks.api.activity).toHaveBeenCalledOnce();
+    expect(mocks.api.activity.mock.calls[0]![0]).toEqual({ view: "issues" });
     current = report({ running_issues: [attempt(10)], finished: [], change_sequences: { detent: 100, other: 100 } });
     await act(async () => {
       for (let id = 1; id <= 100; id++) ProjectEvents.sources[0]!.dispatchEvent(new MessageEvent("activity", { data: String(id), lastEventId: String(id) }));

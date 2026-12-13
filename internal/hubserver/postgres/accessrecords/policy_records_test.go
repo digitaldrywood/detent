@@ -27,6 +27,7 @@ import (
 )
 
 func TestProjectPolicyAuthorityIsRevisionedPerTenantAndCASProtected(t *testing.T) {
+	t.Parallel()
 	admin := pgstoretest.Template.Database(t)
 	repository, _ := pgstoretest.RepositoryFor(t, admin, pgstoretest.SmallPool())
 	organizations := []tracker.OrganizationID{"org_policy_first", "org_policy_second"}
@@ -291,6 +292,7 @@ func TestProjectPolicyAuthorityIsRevisionedPerTenantAndCASProtected(t *testing.T
 }
 
 func TestProjectPolicyRevisionRetainsFrozenLandingGate(t *testing.T) {
+	t.Parallel()
 	repository, _ := pgstoretest.RepositoryFor(t, pgstoretest.Template.Database(t), pgstoretest.SmallPool())
 	organization := tracker.OrganizationID("org_policy_landing")
 	pgstoretest.SeedRepository(t, repository, organization)
@@ -326,6 +328,7 @@ func TestProjectPolicyRevisionRetainsFrozenLandingGate(t *testing.T) {
 }
 
 func TestLeasePolicyPinSharesClaimTransactionAndTenantScope(t *testing.T) {
+	t.Parallel()
 	admin := pgstoretest.Template.Database(t)
 	repository, _ := pgstoretest.RepositoryFor(t, admin, pgstoretest.SmallPool())
 	organizations := []tracker.OrganizationID{"org_lease_policy_first", "org_lease_policy_second"}
@@ -503,6 +506,7 @@ func TestLeasePolicyPinSharesClaimTransactionAndTenantScope(t *testing.T) {
 }
 
 func TestPolicyWritesWaitForSharedProjectAuthorityLock(t *testing.T) {
+	t.Parallel()
 	admin := pgstoretest.Template.Database(t)
 	repository, _ := pgstoretest.RepositoryFor(t, admin, postgres.PoolConfig{MaxConnections: 4, ServingConnections: 2, BackgroundConnections: 1})
 	now := time.Date(2026, 11, 1, 20, 0, 0, 0, time.UTC)
@@ -612,6 +616,7 @@ func reviewPolicyEqual(left, right eventstore.ReviewPolicy) bool {
 }
 
 func TestPolicyRevisionCompatibilityFactsAreImmutableCompanions(t *testing.T) {
+	t.Parallel()
 	admin := pgstoretest.Template.Database(t)
 	repository, _ := pgstoretest.RepositoryFor(t, admin, pgstoretest.SmallPool())
 	organizations := []tracker.OrganizationID{"org_compat_first", "org_compat_second"}

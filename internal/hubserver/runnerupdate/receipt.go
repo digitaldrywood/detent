@@ -69,13 +69,14 @@ func (s *Service) PutReceipt(ctx context.Context, scope hubapi.Scope, runnerID s
 		if !accepted {
 			return nil
 		}
-		now := s.deps.Now().UTC()
-		observation := runnerauth.UpdateObservation{Discovery: "unknown", Protocol: 1, Service: "detent", Supported: true, Running: request.Running, ObservedAt: now, ReceivedAt: now}
+		now := canonicalTime(s.deps.Now())
+		running := *canonicalBuild(&request.Running)
+		observation := runnerauth.UpdateObservation{Discovery: "unknown", Protocol: 1, Service: "detent", Supported: true, Running: running, ObservedAt: now, ReceivedAt: now}
 		if state.Observation != nil {
 			observation = *state.Observation
 		}
-		observation.Running = request.Running
-		observation.Receipt = &request.Receipt
+		observation.Running = running
+		observation.Receipt = canonicalReceipt(&request.Receipt)
 		observation.ObservedAt, observation.ReceivedAt = now, now
 		observation.Revision = observation.BuildRevision()
 		if err := observation.Validate(); err != nil {

@@ -5,8 +5,14 @@ import (
 	"time"
 )
 
+const (
+	ActivityViewFull   = "full"
+	ActivityViewIssues = "issues"
+)
+
 type ActivityRequest struct {
 	Hourly    bool   `json:"hourly,omitempty"`
+	View      string `json:"view,omitempty"`
 	ProjectID string `json:"project_id,omitempty"`
 	RunnerID  string `json:"runner_id,omitempty"`
 	Limit     int    `json:"limit,omitempty"`
@@ -112,7 +118,10 @@ func DecodeActivity(raw json.RawMessage, now time.Time) (ActivityRequest, Analyt
 	if ValidateFleetArguments(Activity, raw) != nil || DecodeArguments(raw, &r) != nil {
 		return r, w, ErrInvalidArguments
 	}
-	if r.Hourly && (r.ProjectID == "" || r.RunnerID != "" || r.From == "" || r.To == "") {
+	if r.View != "" && r.View != ActivityViewFull && r.View != ActivityViewIssues {
+		return r, w, ErrInvalidArguments
+	}
+	if r.Hourly && (r.ProjectID == "" || r.RunnerID != "" || r.From == "" || r.To == "" || r.View != "") {
 		return r, w, ErrInvalidArguments
 	}
 	if r.Hourly {

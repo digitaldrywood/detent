@@ -20,6 +20,9 @@ var (
 	sourceRepoSeedDir  string
 	sourceRepoSeedOnce sync.Once
 	sourceRepoSeedErr  error
+	bareRemoteSeedDir  string
+	bareRemoteSeedOnce sync.Once
+	bareRemoteSeedErr  error
 )
 
 func ClearManagedGoEnvironment(t *testing.T) {
@@ -86,6 +89,16 @@ func RunTests(m *testing.M) int {
 	defer func() {
 		if err := os.RemoveAll(sourceRepoSeedDir); err != nil {
 			fmt.Fprintf(os.Stderr, "remove source repo seed: %v\n", err)
+		}
+	}()
+	bareRemoteSeedDir, err = os.MkdirTemp("", "workspace-bare-seed-")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	defer func() {
+		if err := os.RemoveAll(bareRemoteSeedDir); err != nil {
+			fmt.Fprintf(os.Stderr, "remove bare remote seed: %v\n", err)
 		}
 	}()
 	return m.Run()
@@ -170,16 +183,49 @@ func SourceRepoAt(t *testing.T, dir string) {
 	}
 }
 
+func buildBareRemoteSeed(ctx context.Context, dir string) error {
+	_, err := runGit(ctx, dir, "init", "--bare", "-b", "main")
+	return err
+}
+
 func BareRemote(t *testing.T) string {
 	t.Helper()
 
+	bareRemoteSeedOnce.Do(func() {
+		bareRemoteSeedErr = buildBareRemoteSeed(context.Background(), bareRemoteSeedDir)
+	})
+	if bareRemoteSeedErr != nil {
+		t.Fatalf("build bare remote seed: %v", bareRemoteSeedErr)
+	}
 	root := testenv.TempDir(t)
 	dir := filepath.Join(root, "origin.git")
 	if err := os.Mkdir(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	Git(t, dir, "init", "--bare", "-b", "main")
+	if err := os.CopyFS(dir, bareSeedCopyFS{os.DirFS(bareRemoteSeedDir)}); err != nil {
+		t.Fatalf("copy bare remote seed: %v", err)
+	}
 	return dir
+}
+
+type bareSeedCopyFS struct{ fs.FS }
+
+func (f bareSeedCopyFS) ReadDir(name string) ([]fs.DirEntry, error) {
+	entries, err := fs.ReadDir(f.FS, name)
+	if err != nil {
+		return nil, err
+	}
+	filtered := make([]fs.DirEntry, 0, len(entries))
+	for _, entry := range entries {
+		if !entry.IsDir() && strings.HasSuffix(entry.Name(), ".lock") {
+			continue
+		}
+		if name == "hooks" && !entry.IsDir() && strings.HasSuffix(entry.Name(), ".sample") {
+			continue
+		}
+		filtered = append(filtered, entry)
+	}
+	return filtered, nil
 }
 
 func Git(t *testing.T, dir string, args ...string) string {

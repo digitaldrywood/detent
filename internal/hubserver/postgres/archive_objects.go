@@ -39,13 +39,12 @@ func (s *session) ArchiveObject(ctx context.Context, id string) (artifactstore.A
 
 func (s *session) ArchiveObjectByKey(ctx context.Context, key string) (artifactstore.ArchiveObject, error) {
 	digest := path.Base(key)
-	expected, err := attachment.ArchiveKey(string(s.organization), digest)
-	if err != nil || expected != key {
+	if !attachment.ValidArchiveBlobKey(string(s.organization), key, digest) {
 		return artifactstore.ArchiveObject{}, artifact.ErrIntegrity
 	}
 	var object artifactstore.ArchiveObject
 	var ref attachment.ArchiveReference
-	err = s.db.QueryRow(ctx, `SELECT organization_id,id,object_key,sha256,compressed_size,uncompressed_size,codec,schema_version,kind,retention,binding_id,customer_owned,created_at,collaboration_bytes FROM archive_objects WHERE organization_id=$1 AND object_key=$2 AND sha256=$3`, s.organization, key, digest).Scan(
+	err := s.db.QueryRow(ctx, `SELECT organization_id,id,object_key,sha256,compressed_size,uncompressed_size,codec,schema_version,kind,retention,binding_id,customer_owned,created_at,collaboration_bytes FROM archive_objects WHERE organization_id=$1 AND object_key=$2 AND sha256=$3`, s.organization, key, digest).Scan(
 		&object.OrganizationID, &object.ID, &ref.Key, &ref.SHA256, &ref.CompressedSize, &ref.UncompressedSize, &ref.Codec, &ref.SchemaVersion, &ref.Kind, &ref.Retention, &ref.BindingID, &ref.CustomerOwned, &object.CreatedAt, &object.CollaborationBytes)
 	if err != nil {
 		return artifactstore.ArchiveObject{}, mapError(ctx, err)
@@ -113,13 +112,22 @@ func (s *session) RegisterArchiveObject(ctx context.Context, object artifactstor
 	err := scan(s.db.QueryRow(ctx, `INSERT INTO archive_objects (organization_id,id,object_key,sha256,compressed_size,uncompressed_size,codec,schema_version,kind,retention,binding_id,customer_owned,created_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) ON CONFLICT (organization_id,object_key,sha256) DO NOTHING RETURNING organization_id,id,object_key,sha256,compressed_size,uncompressed_size,codec,schema_version,kind,retention,binding_id,customer_owned,created_at,collaboration_bytes`, object.OrganizationID, object.ID, ref.Key, ref.SHA256, ref.CompressedSize, ref.UncompressedSize, ref.Codec, ref.SchemaVersion, ref.Kind, ref.Retention, ref.BindingID, ref.CustomerOwned, object.CreatedAt))
 	inserted := err == nil
 	if errors.Is(err, pgx.ErrNoRows) {
-		err = scan(s.db.QueryRow(ctx, `SELECT organization_id,id,object_key,sha256,compressed_size,uncompressed_size,codec,schema_version,kind,retention,binding_id,customer_owned,created_at,collaboration_bytes FROM archive_objects WHERE organization_id=$1 AND object_key=$2 AND sha256=$3`, s.organization, ref.Key, ref.SHA256))
+		err = scan(s.db.QueryRow(ctx, `SELECT organization_id,id,object_key,sha256,compressed_size,uncompressed_size,codec,schema_version,kind,retention,binding_id,customer_owned,created_at,collaboration_bytes FROM archive_objects WHERE organization_id=$1 AND object_key=$2 AND sha256=$3 FOR UPDATE`, s.organization, ref.Key, ref.SHA256))
 	}
 	if err != nil {
 		return artifactstore.ArchiveObject{}, mapError(ctx, err)
 	}
 	if storedRef != ref {
 		return artifactstore.ArchiveObject{}, corestore.ErrUniqueViolation
+	}
+	if !inserted {
+		var reclaiming bool
+		if err := s.db.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM archive_object_owners WHERE organization_id=$1 AND archive_id=$2 AND owner_kind='conversation-attachment-reclaim')`, s.organization, stored.ID).Scan(&reclaiming); err != nil {
+			return artifactstore.ArchiveObject{}, mapError(ctx, err)
+		}
+		if reclaiming {
+			return artifactstore.ArchiveObject{}, corestore.ErrRevisionConflict
+		}
 	}
 	stored.Reference = storedRef
 	s.insertedArchive = nil
@@ -143,6 +151,15 @@ func (s *session) AddArchiveOwner(ctx context.Context, owner artifactstore.Archi
 	err := s.db.QueryRow(ctx, `SELECT compressed_size,customer_owned FROM archive_objects WHERE organization_id=$1 AND id=$2 FOR UPDATE`, s.organization, owner.ArchiveID).Scan(&size, &customerOwned)
 	if err != nil {
 		return mapError(ctx, err)
+	}
+	if owner.Kind != "conversation-attachment-reclaim" {
+		var reclaiming bool
+		if err := s.db.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM archive_object_owners WHERE organization_id=$1 AND archive_id=$2 AND owner_kind='conversation-attachment-reclaim')`, s.organization, owner.ArchiveID).Scan(&reclaiming); err != nil {
+			return mapError(ctx, err)
+		}
+		if reclaiming {
+			return corestore.ErrRevisionConflict
+		}
 	}
 	var alreadyOwned bool
 	if err := s.db.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM archive_object_owners WHERE organization_id=$1 AND archive_id=$2)`, s.organization, owner.ArchiveID).Scan(&alreadyOwned); err != nil {
@@ -202,6 +219,14 @@ func (s *session) RemoveArchiveOwner(ctx context.Context, owner artifactstore.Ar
 			return fmt.Errorf("archive byte counter underflow: %w", corestore.ErrInvalidPage)
 		}
 	}
+	contentID := conversationrecords.ContentID(string(s.organization), object.Reference)
+	referenced, err := conversationrecords.ConversationContentReferenced(ctx, s.transactionHandle(), contentID, "")
+	if err != nil {
+		return err
+	}
+	if referenced {
+		return nil
+	}
 	if object.CollaborationBytes != 0 {
 		if !s.archiveBillingPresent {
 			return corestore.ErrNotFound
@@ -210,7 +235,6 @@ func (s *session) RemoveArchiveOwner(ctx context.Context, owner artifactstore.Ar
 			return err
 		}
 	}
-	contentID := conversationrecords.ContentID(string(s.organization), object.Reference)
 	if _, err := s.db.Exec(ctx, `DELETE FROM conversation_content_objects WHERE organization_id=$1 AND id=$2 AND archive_id=$3`, s.organization, contentID, owner.ArchiveID); err != nil {
 		return mapError(ctx, err)
 	}

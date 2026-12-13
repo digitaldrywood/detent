@@ -67,6 +67,11 @@ type Capture struct {
 	WorkingTree  bool   `json:"working_tree"`
 }
 
+type FinalizePrefix struct {
+	Objects int   `json:"objects"`
+	Bytes   int64 `json:"bytes"`
+}
+
 type Manifest struct {
 	SchemaVersion int `json:"schema_version"`
 	Scope
@@ -98,6 +103,14 @@ type Reference struct {
 	Objects      int       `json:"objects"`
 	ExpiresAt    time.Time `json:"expires_at"`
 	ObservedAt   time.Time `json:"observed_at"`
+}
+
+type PendingUpload struct {
+	Scope
+	ServiceID  string `json:"service_id"`
+	ArtifactID string `json:"artifact_id,omitempty"`
+	Kind       string `json:"kind"`
+	State      string `json:"state"`
 }
 
 func NewID(prefix string) string { return prefix + "_" + strings.ReplaceAll(uuid.NewString(), "-", "") }

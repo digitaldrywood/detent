@@ -387,6 +387,183 @@ func TestSubmitAndWaitInvokesOnPollWhileRunning(t *testing.T) {
 	}
 }
 
+type timedJobStage struct {
+	at      time.Duration
+	status  string
+	attempt int
+}
+
+type timedHubClient struct {
+	fakeHubClient
+	startAt   time.Time
+	runAfter  time.Duration
+	finishAt  time.Duration
+	hasRun    bool
+	hasFinish bool
+	stages    []timedJobStage
+}
+
+func (c *timedHubClient) SubmitRemoteCheckJob(_ context.Context, req tracker.RemoteCheckJobSubmitRequest) (tracker.RemoteCheckJob, error) {
+	c.startAt = time.Now()
+	c.job = tracker.RemoteCheckJob{
+		JobID:   "chk_timed",
+		HeadSHA: req.HeadSHA,
+		Command: req.Command,
+		Status:  tracker.RemoteCheckJobStatusQueued,
+	}
+	return c.job, nil
+}
+
+func (c *timedHubClient) GetRemoteCheckJob(_ context.Context, _ string) (tracker.RemoteCheckJob, error) {
+	elapsed := time.Since(c.startAt)
+	job := c.job
+	if len(c.stages) > 0 {
+		for _, stage := range c.stages {
+			if elapsed >= stage.at {
+				job.Status = stage.status
+				job.Attempt = stage.attempt
+				if stage.status == tracker.RemoteCheckJobStatusCompleted {
+					code := 0
+					job.ExitCode = &code
+				}
+			}
+		}
+		return job, nil
+	}
+	if c.hasFinish && elapsed >= c.finishAt {
+		code := 0
+		job.Status = tracker.RemoteCheckJobStatusCompleted
+		job.ExitCode = &code
+		return job, nil
+	}
+	if c.hasRun && elapsed >= c.runAfter {
+		job.Status = tracker.RemoteCheckJobStatusRunning
+		job.Attempt = 1
+		return job, nil
+	}
+	job.Status = tracker.RemoteCheckJobStatusQueued
+	return job, nil
+}
+
+func TestSubmitAndWaitTimeouts(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name          string
+		queueTimeout  time.Duration
+		execTimeout   time.Duration
+		hasRun        bool
+		runAfter      time.Duration
+		hasFinish     bool
+		finishAt      time.Duration
+		stages        []timedJobStage
+		wantErr       error
+		wantErrSubstr string
+		wantStatus    string
+		wantCancelled bool
+	}{
+		{
+			name:         "queued wait does not eat into execution budget",
+			queueTimeout: 30 * time.Minute,
+			execTimeout:  30 * time.Minute,
+			hasRun:       true,
+			runAfter:     15 * time.Minute,
+			hasFinish:    true,
+			finishAt:     40 * time.Minute,
+			wantStatus:   tracker.RemoteCheckJobStatusCompleted,
+		},
+		{
+			name:          "execution exceeding budget times out and cancels remote job",
+			queueTimeout:  30 * time.Minute,
+			execTimeout:   30 * time.Minute,
+			hasRun:        true,
+			runAfter:      10 * time.Minute,
+			wantErr:       context.DeadlineExceeded,
+			wantErrSubstr: "remote check execution exceeded 30m0s",
+			wantCancelled: true,
+		},
+		{
+			name:          "queue wait exceeding budget times out and cancels remote job",
+			queueTimeout:  30 * time.Minute,
+			execTimeout:   30 * time.Minute,
+			wantErr:       context.DeadlineExceeded,
+			wantErrSubstr: "remote check queue wait exceeded 30m0s",
+			wantCancelled: true,
+		},
+		{
+			name:         "requeued job after instance failure resets queue and execution budgets",
+			queueTimeout: 30 * time.Minute,
+			execTimeout:  30 * time.Minute,
+			stages: []timedJobStage{
+				{at: 5 * time.Minute, status: tracker.RemoteCheckJobStatusRunning, attempt: 1},
+				{at: 25 * time.Minute, status: tracker.RemoteCheckJobStatusQueued, attempt: 1},
+				{at: 40 * time.Minute, status: tracker.RemoteCheckJobStatusRunning, attempt: 2},
+				{at: 60 * time.Minute, status: tracker.RemoteCheckJobStatusCompleted, attempt: 2},
+			},
+			wantStatus: tracker.RemoteCheckJobStatusCompleted,
+		},
+		{
+			name:         "reclaimed job on higher attempt resets execution budget",
+			queueTimeout: 30 * time.Minute,
+			execTimeout:  30 * time.Minute,
+			stages: []timedJobStage{
+				{at: 5 * time.Minute, status: tracker.RemoteCheckJobStatusRunning, attempt: 1},
+				{at: 28 * time.Minute, status: tracker.RemoteCheckJobStatusRunning, attempt: 2},
+				{at: 50 * time.Minute, status: tracker.RemoteCheckJobStatusCompleted, attempt: 2},
+			},
+			wantStatus: tracker.RemoteCheckJobStatusCompleted,
+		},
+		{
+			name:         "requeued job between polls resets queue budget when attempt increases",
+			queueTimeout: 30 * time.Minute,
+			execTimeout:  30 * time.Minute,
+			stages: []timedJobStage{
+				{at: 20 * time.Minute, status: tracker.RemoteCheckJobStatusQueued, attempt: 1},
+				{at: 40 * time.Minute, status: tracker.RemoteCheckJobStatusRunning, attempt: 2},
+				{at: 55 * time.Minute, status: tracker.RemoteCheckJobStatusCompleted, attempt: 2},
+			},
+			wantStatus: tracker.RemoteCheckJobStatusCompleted,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				hub := &timedHubClient{
+					hasRun:    tc.hasRun,
+					runAfter:  tc.runAfter,
+					hasFinish: tc.hasFinish,
+					finishAt:  tc.finishAt,
+					stages:    tc.stages,
+				}
+				job, err := SubmitAndWait(t.Context(), hub, tracker.RemoteCheckJobSubmitRequest{
+					IdempotencyKey: "idem-timeout-" + tc.name,
+					HeadSHA:        strings.Repeat("d", 40),
+					Command:        "make check-landing",
+				}, SubmitOptions{
+					PollInitial:      5 * time.Second,
+					PollMax:          30 * time.Second,
+					QueueTimeout:     tc.queueTimeout,
+					ExecutionTimeout: tc.execTimeout,
+				})
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("SubmitAndWait() error = %v, want %v", err, tc.wantErr)
+				}
+				if tc.wantErrSubstr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErrSubstr)) {
+					t.Fatalf("SubmitAndWait() error = %v, want substring %q", err, tc.wantErrSubstr)
+				}
+				if tc.wantStatus != "" && job.Status != tc.wantStatus {
+					t.Fatalf("job.Status = %q, want %q", job.Status, tc.wantStatus)
+				}
+				cancelled := len(hub.cancelledIDs) == 1 && hub.cancelledIDs[0] == "chk_timed"
+				if cancelled != tc.wantCancelled {
+					t.Fatalf("cancelledIDs = %v, wantCancelled = %v", hub.cancelledIDs, tc.wantCancelled)
+				}
+			})
+		})
+	}
+}
+
 func TestWarmCheckoutInitializesFromRemoteURL(t *testing.T) {
 	t.Parallel()
 	bareDir, workDir := initTestRepo(t)
@@ -782,7 +959,7 @@ func TestWarmCheckoutPrunesCachesAndScratch(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(goTmp, "after.tmp"), []byte("x"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	wc.CleanScratch()
+	wc.CleanScratch(t.Context())
 	if _, err := os.Stat(goTmp); !os.IsNotExist(err) {
 		t.Fatalf("CleanScratch should remove gotmp: %v", err)
 	}

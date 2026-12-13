@@ -30,7 +30,6 @@ import (
 	commandshell "github.com/digitaldrywood/detent/internal/shell"
 	"github.com/digitaldrywood/detent/internal/toolcache"
 	"github.com/digitaldrywood/detent/internal/tracker"
-	"github.com/digitaldrywood/detent/internal/workspace/gitexec"
 	"github.com/digitaldrywood/detent/internal/workspace/phasegit"
 	"github.com/digitaldrywood/detent/internal/workspace/scratch"
 )
@@ -253,6 +252,7 @@ type Issue struct {
 	Landing                 *LandOptions
 	NoChangeNeeded          bool
 	NativeRework            bool
+	RequireCurrentBase      bool
 	FreshCheckout           bool
 	ProjectID               string
 	ID                      string
@@ -300,19 +300,22 @@ type LocalGitOptions struct {
 type LocalGit struct {
 	cleanupInventory *cleanupInventoryScanner
 
-	commits               commitPolicy
-	uses                  *workspaceUses
-	root                  string
-	sourceRoot            string
-	autoBranch            bool
-	hooks                 Hooks
-	logger                *slog.Logger
-	createMu              *sync.Mutex
-	removeOwnedPath       func(string, string) error
-	scanWorkspacePaths    workspaceProcessScanner
-	retentionCursorMu     sync.Mutex
-	attemptCheckoutCursor string
-	attemptExecCursor     string
+	commits                      commitPolicy
+	uses                         *workspaceUses
+	root                         string
+	sourceRoot                   string
+	autoBranch                   bool
+	hooks                        Hooks
+	logger                       *slog.Logger
+	createMu                     *sync.Mutex
+	removeOwnedPath              func(string, string) error
+	scanWorkspacePaths           workspaceProcessScanner
+	retentionCursorMu            sync.Mutex
+	attemptCheckoutCursor        string
+	attemptExecCursor            string
+	reworkAfterResetHook         func(context.Context) error
+	reworkBeforeBranchUpdateHook func(context.Context) error
+	reworkAfterRebaseHook        func(context.Context) error
 }
 
 type PathError = workpath.PathError
@@ -515,7 +518,7 @@ func newSourceOperationLock() *sourceOperationLock {
 }
 
 func ResolveRetainedRoot(ctx context.Context, sourceRoot, fallback string) (string, error) {
-	output, err := runGitAt(ctx, sourceRoot, "worktree", "list", "--porcelain", "-z")
+	output, err := readGitAt(ctx, sourceRoot, "worktree", "list", "--porcelain", "-z")
 	if err != nil {
 		return "", withCommandOutput(err)
 	}
@@ -572,16 +575,31 @@ func (l *sourceOperationLock) acquire(ctx context.Context) (func(), error) {
 	}
 }
 
+func (l *LocalGit) ProjectSourcePath() string {
+	return l.sourceRoot
+}
+
 func (l *LocalGit) acquireSourceOperation(ctx context.Context) (func(), error) {
-	key := l.sourceRoot
-	if key != "" {
-		commonDir, err := gitCommonDir(ctx, key)
-		if err != nil {
-			return nil, fmt.Errorf("source git common dir: %w", err)
-		}
-		key = commonDir
+	if l.sourceRoot == "" {
+		return sourceOperationLockFor("").acquire(ctx)
 	}
-	return sourceOperationLockFor(key).acquire(ctx)
+	return AcquireGitCommonDirLock(ctx, l.sourceRoot)
+}
+
+func AcquireGitCommonDirLock(ctx context.Context, dir string) (func(), error) {
+	commonDir, err := gitCommonDir(ctx, dir)
+	if err != nil {
+		return nil, fmt.Errorf("source git common dir: %w", err)
+	}
+	return sourceOperationLockFor(commonDir).acquire(ctx)
+}
+
+func AcquireGitCommonDirLockForPath(ctx context.Context, commonDir string) (func(), error) {
+	resolved, err := canonicalExistingPath(commonDir)
+	if err != nil {
+		return nil, fmt.Errorf("source git common dir: %w", err)
+	}
+	return sourceOperationLockFor(resolved).acquire(ctx)
 }
 
 type worktreeOperationLock struct {
@@ -795,6 +813,14 @@ func (l *LocalGit) Create(ctx context.Context, issue Issue) (result Info, return
 	if err != nil {
 		return Info{}, err
 	}
+	if localHead != "" && issue.VerifyPhaseBranch && info.RecoveredPhase.HeadSHA == "" {
+		_, err := l.Existing(issue)
+		if err == nil {
+			issue.FreshCheckout = false
+		} else if !errors.Is(err, ErrMissingWorkspace) {
+			return Info{}, err
+		}
+	}
 	if issue.Source != nil {
 		if err := l.importWorkspaceChangeSource(ctx, issue); err != nil {
 			return Info{}, err
@@ -817,12 +843,20 @@ func (l *LocalGit) Create(ctx context.Context, issue Issue) (result Info, return
 		if issue.AttemptWorkspace.Key() != "" && !ownsCheckpointRef(issue, checkpoint.Ref) {
 			return Info{}, fmt.Errorf("%w: checkpoint belongs to another attempt", ErrCheckpointUnsafe)
 		}
-		if err := l.fetchCheckpointRef(ctx, &checkpoint); err != nil {
-			if errors.Is(err, errLegacyPausedRebaseCheckpoint) && !issue.RequireCheckpoint {
-				issue.Checkpoint, issue.FreshCheckout = nil, true
-			} else {
+		release, err := l.acquireSourceOperation(ctx)
+		if err != nil {
+			return Info{}, err
+		}
+		err = l.fetchCheckpointRef(ctx, &checkpoint)
+		release()
+		if err == nil && issue.Source != nil && checkpoint.HeadSHA != issue.Source.Version.HeadSHA {
+			err = fmt.Errorf("%w: checkpoint differs from the selected Change head", ErrCheckpointUnsafe)
+		}
+		if err != nil {
+			if issue.RequireCheckpoint || ctx.Err() != nil {
 				return Info{}, err
 			}
+			issue.Checkpoint, issue.FreshCheckout = nil, true
 		} else {
 			retainProgress := issue.Checkpoint == nil
 			if _, isDir, err := pathExists(info.Path); err != nil {
@@ -937,7 +971,7 @@ func (l *LocalGit) Create(ctx context.Context, issue Issue) (result Info, return
 		}
 	}
 	if issue.Checkpoint != nil {
-		observed, err := runGitAt(ctx, info.Path, "rev-parse", "HEAD")
+		observed, err := readGitAt(ctx, info.Path, "rev-parse", "HEAD")
 		if err != nil || strings.TrimSpace(observed) != issue.Checkpoint.HeadSHA {
 			return Info{}, errors.Join(fmt.Errorf("restored worktree head differs from checkpoint %s", issue.Checkpoint.Ref), err)
 		}
@@ -993,7 +1027,7 @@ func (l *LocalGit) createWorktree(ctx context.Context, info *Info, issue Issue, 
 	}
 	if baseRef == "HEAD" {
 		switch {
-		case issue.VerifyPhaseBranch:
+		case issue.VerifyPhaseBranch || issue.FreshCheckout && issue.PinStartHead:
 			baseRef, err = l.newBranchBaseRef(ctx)
 			if err == nil {
 				baseRef, err = l.resolveWorktreeStartHead(ctx, baseRef)
@@ -1019,6 +1053,11 @@ func (l *LocalGit) createWorktree(ctx context.Context, info *Info, issue Issue, 
 			}
 		}
 		if exists {
+			if issue.AttemptWorkspace.Key() != "" {
+				if err := l.checkWorkspaceCleanup(ctx, *info, issue); err != nil {
+					return false, err
+				}
+			}
 			if err := l.removeWorktreeForce(ctx, path); err != nil {
 				return false, err
 			}
@@ -1033,7 +1072,7 @@ func (l *LocalGit) createWorktree(ctx context.Context, info *Info, issue Issue, 
 }
 
 func (l *LocalGit) resolveWorktreeStartHead(ctx context.Context, ref string) (string, error) {
-	head, err := l.runGit(ctx, "rev-parse", "--verify", "--end-of-options", ref+"^{commit}")
+	head, err := readGitAt(ctx, l.sourceRoot, "rev-parse", "--verify", "--end-of-options", ref+"^{commit}")
 	if err != nil {
 		return "", fmt.Errorf("resolve workspace start commit: %w", withCommandOutput(err))
 	}
@@ -1462,7 +1501,7 @@ func (l *LocalGit) validateCreatedWorktree(ctx context.Context, path string) err
 }
 
 func (l *LocalGit) sourceWorktreeRegistered(ctx context.Context, path string) (bool, error) {
-	output, err := l.runGit(ctx, "worktree", "list", "--porcelain", "-z")
+	output, err := readGitAt(ctx, l.sourceRoot, "worktree", "list", "--porcelain", "-z")
 	if err != nil {
 		return false, withCommandOutput(err)
 	}
@@ -1525,7 +1564,7 @@ func (l *LocalGit) addBranchedWorktree(ctx context.Context, path string, branch 
 }
 
 func (l *LocalGit) branchWorktreePath(ctx context.Context, branch string, targetPath string) (string, bool, error) {
-	output, err := l.runGit(ctx, "worktree", "list", "--porcelain", "-z")
+	output, err := readGitAt(ctx, l.sourceRoot, "worktree", "list", "--porcelain", "-z")
 	if err != nil {
 		return "", false, withCommandOutput(err)
 	}
@@ -1549,7 +1588,7 @@ func (l *LocalGit) releaseBranchHolders(ctx context.Context, branch string, targ
 	if _, err := l.runGit(ctx, "worktree", "prune"); err != nil {
 		return fmt.Errorf("prune worktrees before releasing %s: %w", branch, withCommandOutput(err))
 	}
-	output, err := l.runGit(ctx, "worktree", "list", "--porcelain", "-z")
+	output, err := readGitAt(ctx, l.sourceRoot, "worktree", "list", "--porcelain", "-z")
 	if err != nil {
 		return withCommandOutput(err)
 	}
@@ -1603,7 +1642,7 @@ func (l *LocalGit) releaseBranchHolders(ctx context.Context, branch string, targ
 
 func worktreeRebasingRef(ctx context.Context, path string) string {
 	for _, state := range []string{"rebase-merge/head-name", "rebase-apply/head-name"} {
-		location, err := runGitAt(ctx, path, "rev-parse", "--git-path", state)
+		location, err := readGitAt(ctx, path, "rev-parse", "--git-path", state)
 		if err != nil {
 			return ""
 		}
@@ -1703,7 +1742,7 @@ func (l *LocalGit) newBranchBaseRef(ctx context.Context) (string, error) {
 }
 
 func (l *LocalGit) gitRemotes(ctx context.Context) (string, error) {
-	return gitexec.WithEnvCapture(ctx, l.sourceRoot, nil, true, "remote")
+	return readGitAt(ctx, l.sourceRoot, "remote")
 }
 
 func stringListContains(list string, want string) bool {
@@ -1721,7 +1760,7 @@ func (l *LocalGit) workspaceOnExpectedBranch(ctx context.Context, path string, b
 		return true, "", nil
 	}
 
-	output, err := runGitAt(ctx, path, "branch", "--show-current")
+	output, err := readGitAt(ctx, path, "branch", "--show-current")
 	if err != nil {
 		return false, "", fmt.Errorf("inspect workspace branch: %w", err)
 	}
@@ -1743,7 +1782,7 @@ func (l *LocalGit) recoverStaleSourceWorktree(ctx context.Context, path string, 
 }
 
 func (l *LocalGit) worktreeHasChanges(ctx context.Context, path string) (bool, error) {
-	output, err := runGitAt(ctx, path, "status", "--porcelain", "--untracked-files=all")
+	output, err := readGitAt(ctx, path, "status", "--porcelain", "--untracked-files=all")
 	if err != nil {
 		return false, fmt.Errorf("inspect workspace status: %w", err)
 	}
@@ -1916,7 +1955,7 @@ func (l *LocalGit) deleteBranch(ctx context.Context, branch string, session bool
 }
 
 func (l *LocalGit) isGitWorkspace(ctx context.Context, path string) bool {
-	output, err := runGitAtWithEnv(ctx, path, gitDiscoveryBoundary(path), "rev-parse", "--is-inside-work-tree")
+	output, err := readGitAtWithEnv(ctx, path, gitDiscoveryBoundary(path), "rev-parse", "--is-inside-work-tree")
 	return err == nil && strings.TrimSpace(output) == "true"
 }
 
@@ -2031,6 +2070,12 @@ func prepareWorkerScratch(ctx context.Context, workspacePath, validationBase str
 	}
 	base, scratchRoot := workerScratchBase(), WorkerScratchRoot(workspacePath)
 	if validationBase != "" {
+		group := workerScratchGroupIn(validationBase, filepath.Dir(workspacePath))
+		release, useErr := executionUses.Use(ctx, group)
+		if useErr != nil {
+			return "", fmt.Errorf("create worker scratch: %w", useErr)
+		}
+		defer release()
 		base, scratchRoot = validationBase, validationScratchRoot(validationBase, workspacePath)
 	}
 	key := AttemptWorkspaceFromContext(ctx).Key()
@@ -2136,7 +2181,7 @@ func CleanupOwnedPath(ctx context.Context, root, path string) error {
 }
 
 func removeReleasedScratch(ctx context.Context, root, path string) error {
-	return scratch.RemoveReleased(ctx, root, path, validateWorkspacePath, canonicalExistingPath, workspaceRemovalRemediation, failedWorkspacePreservationTimeout)
+	return scratch.RemoveReleased(ctx, root, path, validateWorkspacePath, detachScratchVolumes, workspaceRemovalRemediation, failedWorkspacePreservationTimeout)
 }
 
 func ReapWorkerArtifactPathProcesses(ctx context.Context, root string, path string, grace time.Duration) (int, error) {
@@ -2340,7 +2385,7 @@ func gitCommonDirWithinRoot(ctx context.Context, dir string) (string, error) {
 }
 
 func gitCommonDirWithEnv(ctx context.Context, dir string, env []string) (string, error) {
-	output, err := gitexec.WithEnvCapture(ctx, dir, env, true, "rev-parse", "--git-common-dir")
+	output, err := readGitAtWithEnv(ctx, dir, env, "rev-parse", "--git-common-dir")
 	if err != nil {
 		return "", err
 	}
@@ -2408,7 +2453,7 @@ type gitMetadata struct {
 }
 
 func inspectGitMetadata(ctx context.Context, dir string) (gitMetadata, error) {
-	output, err := runGitAtWithEnv(
+	output, err := readGitAtWithEnv(
 		ctx,
 		dir,
 		gitDiscoveryBoundary(dir),

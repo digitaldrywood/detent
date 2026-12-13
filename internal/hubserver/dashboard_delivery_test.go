@@ -18,12 +18,15 @@ import (
 
 	"github.com/labstack/echo/v4"
 
+	"github.com/digitaldrywood/detent/internal/apikey"
+	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/actionstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
 	"github.com/digitaldrywood/detent/internal/hubserver/internal/hubdeps"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
+	"github.com/digitaldrywood/detent/internal/operatortool"
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workspacesession"
 )
@@ -807,4 +810,157 @@ func TestHostedEventsWriteDeadlineFailureClosesBeforeWrite(t *testing.T) {
 			}
 		})
 	}
+}
+
+type countingSnapshotRepository struct {
+	tenantstore.Repository
+	snapshot      tenantstore.SnapshotRepository
+	readCalls     atomic.Int64
+	snapshotCalls atomic.Int64
+}
+
+func (r *countingSnapshotRepository) ReadTenant(ctx context.Context, org tracker.OrganizationID, workload corestore.Workload, fn func(tenantstore.Reader) error) error {
+	r.readCalls.Add(1)
+	return r.Repository.ReadTenant(ctx, org, workload, fn)
+}
+
+func (r *countingSnapshotRepository) ReadTenantSnapshot(ctx context.Context, org tracker.OrganizationID, workload corestore.Workload, fn func(tenantstore.Reader) error) error {
+	r.snapshotCalls.Add(1)
+	return r.snapshot.ReadTenantSnapshot(ctx, org, workload, fn)
+}
+
+func TestDashboardDeliveryIdleWaitersShareReadsPastAuthInterval(t *testing.T) {
+	t.Parallel()
+	const waiters = 16
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	var clockMu sync.Mutex
+	registered := make(chan struct{}, waiters)
+	waitSec := operatortool.DefaultWaitSeconds
+
+	f, user, d := controlledHostedDelivery(t, hubdeps.DashboardDelivery{}, func(cfg *Config) {
+		cfg.Clock = func() time.Time {
+			clockMu.Lock()
+			defer clockMu.Unlock()
+			return now
+		}
+	})
+	d.config.NewTimer = func(dur time.Duration) hubdeps.Timer {
+		if dur == time.Duration(waitSec)*time.Second {
+			registered <- struct{}{}
+		}
+		return hubdeps.Timer{C: make(chan time.Time), Reset: func(time.Duration) {}, Stop: func() {}}
+	}
+	item := f.seedIssue(t, 1)
+
+	rawToken := "wait_past_auth_tok"
+	if err := f.service.config.TenantRepository.WriteTenant(t.Context(), "org_security", corestore.Serving, func(w tenantstore.Writer) error {
+		member, err := w.AccessMember(t.Context(), user.identity.Subject)
+		if err != nil {
+			return err
+		}
+		return w.CreateAccessCredential(t.Context(), accessstore.Credential{
+			OrganizationID: "org_security",
+			ID:             "key_" + rawToken,
+			Name:           "Example waiter key",
+			Hash:           apikey.HashToken(rawToken),
+			Scope:          "operator",
+			KeyScope:       "read",
+			ProjectAccess:  "all",
+			Kind:           "personal",
+			UserID:         member.UserID,
+			MembershipID:   member.MembershipID,
+			CreatedAt:      now.Add(-time.Minute),
+			UpdatedAt:      now.Add(-time.Minute),
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	counter := &countingSnapshotRepository{
+		Repository: f.service.config.TenantRepository,
+		snapshot:   f.service.config.TenantRepository.(tenantstore.SnapshotRepository),
+	}
+	f.service.config.TenantRepository = counter
+
+	frame, err := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"_meta": json.RawMessage(`{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"test","version":"1"}}`),
+			"name":  operatortool.WaitForChanges,
+			"arguments": operatortool.WaitForChangesArguments{
+				ProjectID:      string(f.project),
+				WorkItemIDs:    []string{string(item)},
+				TimeoutSeconds: &waitSec,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(cancel)
+	done := make(chan string, waiters)
+	var wg sync.WaitGroup
+	for range waiters {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/api/v2/organizations/org_security/mcp", strings.NewReader(string(frame)))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Authorization", "Bearer "+rawToken)
+			req.Header.Set("Mcp-Protocol-Version", "2026-07-28")
+			req.Header.Set("Mcp-Method", "tools/call")
+			req.Header.Set("Mcp-Name", operatortool.WaitForChanges)
+			rec := httptest.NewRecorder()
+			f.service.Handler().ServeHTTP(rec, req)
+			done <- rec.Body.String()
+		}()
+	}
+	for range waiters {
+		select {
+		case <-registered:
+		case body := <-done:
+			t.Fatalf("waiter exited before registering: %s", body)
+		}
+	}
+
+	counter.readCalls.Store(0)
+	counter.snapshotCalls.Store(0)
+
+	tickOffsets := []time.Duration{5 * time.Second, 15 * time.Second, 21 * time.Second, 25 * time.Second, 29 * time.Second}
+	baseNow := now
+	for _, offset := range tickOffsets {
+		clockMu.Lock()
+		now = baseNow.Add(offset)
+		clockMu.Unlock()
+		pumpHostedDelivery(t, d)
+	}
+	if got := counter.snapshotCalls.Load(); got != 0 {
+		t.Fatalf("ReadTenantSnapshot calls during %d idle ticks past 20s across %d waiters = %d, want 0", len(tickOffsets), waiters, got)
+	}
+	if got := counter.readCalls.Load(); got != int64(len(tickOffsets)) {
+		t.Fatalf("shared ReadTenant calls during %d idle ticks across %d waiters = %d, want %d", len(tickOffsets), waiters, got, len(tickOffsets))
+	}
+
+	// Revoking the token after 20s must still be detected on the next shared tick.
+	clockMu.Lock()
+	now = baseNow.Add(30 * time.Second)
+	revokedAt := now
+	clockMu.Unlock()
+	if err := f.service.config.TenantRepository.WriteTenant(t.Context(), "org_security", corestore.Serving, func(w tenantstore.Writer) error {
+		return w.RevokeAccessCredential(t.Context(), "key_"+rawToken, revokedAt)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	pumpHostedDelivery(t, d)
+	for range waiters {
+		body := <-done
+		if !strings.Contains(body, `"isError":true`) {
+			t.Fatalf("revoked waiter after 20s did not fail closed: %s", body)
+		}
+	}
+	wg.Wait()
 }

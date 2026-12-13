@@ -220,11 +220,11 @@ func TestResumeVerifyFatalErrorsAbortCorrectionAndOrphanPaths(t *testing.T) {
 					},
 				}
 				result := RunResult{TurnStarted: true, FinalState: FinalStateCompleted}
-				verdictAttempted := false
+
 				ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 				defer cancel()
 
-				_, _, continueRepair, repairErr := run.prepareAndHandleSourceRepair(ctx, ctx, ctx, execState, &result, nil, &verdictAttempted)
+				_, continueRepair, repairErr := run.prepareAndHandleSourceRepair(ctx, ctx, ctx, execState, &result, nil)
 				if continueRepair {
 					t.Fatal("prepareAndHandleSourceRepair() returned continueRepair=true, want false")
 				}
@@ -365,6 +365,9 @@ func TestCorrectionResumeUnavailableRecordsBoundedReasonBeforeFreshTurn(t *testi
 		if !agentResumeEmpty(freshTurnReq.Resume) {
 			t.Fatalf("fresh review correction turn kept resume = %+v", freshTurnReq.Resume)
 		}
+		if !strings.Contains(freshTurnReq.Prompt, "Fix the issue") || !strings.Contains(freshTurnReq.Prompt, "p1: fix the defect") {
+			t.Fatalf("fresh review correction prompt lost issue context or findings: %q", freshTurnReq.Prompt)
+		}
 		assertBoundedResumeTargetNotFound(t, observedBeforeFresh)
 	})
 
@@ -470,11 +473,11 @@ func TestCorrectionResumeUnavailableRecordsBoundedReasonBeforeFreshTurn(t *testi
 			},
 		}
 		result := RunResult{TurnStarted: true, FinalState: FinalStateCompleted}
-		verdictAttempted := false
+
 		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 		defer cancel()
 
-		_, _, continueRepair, repairErr := run.prepareAndHandleSourceRepair(ctx, ctx, ctx, execState, &result, nil, &verdictAttempted)
+		_, continueRepair, repairErr := run.prepareAndHandleSourceRepair(ctx, ctx, ctx, execState, &result, nil)
 		if repairErr != nil || !continueRepair {
 			t.Fatalf("prepareAndHandleSourceRepair() = continue:%t err:%v, want true/nil", continueRepair, repairErr)
 		}

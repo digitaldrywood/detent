@@ -16,12 +16,15 @@ import (
 	connectorgithub "github.com/digitaldrywood/detent/internal/connector/github"
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/hubserver/githubcontract"
+	"github.com/digitaldrywood/detent/internal/progresscheck"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
 type Importer struct{ client restClient }
 
 func NewImporter(client restClient) *Importer { return &Importer{client: client} }
+
+const scheduledClassificationRESTReserve = 1000
 
 func (i *Importer) FetchImportPage(ctx context.Context, request githubcontract.GitHubImportRequest) (result githubcontract.GitHubImportPage, resultErr error) {
 	defer func() {
@@ -34,6 +37,9 @@ func (i *Importer) FetchImportPage(ctx context.Context, request githubcontract.G
 		}
 	}()
 	ctx = scopedRequests(ctx, request.Profile, "import", request.Repository)
+	if request.Stage == githubcontract.ScheduledClassificationStage {
+		ctx = connectorgithub.WithRESTCoreReserve(ctx, scheduledClassificationRESTReserve)
+	}
 	if i == nil || i.client == nil {
 		return result, errors.New("github importer is not configured")
 	}
@@ -43,7 +49,7 @@ func (i *Importer) FetchImportPage(ctx context.Context, request githubcontract.G
 	if request.Stage == "batch" {
 		return i.fetchBatch(ctx, request)
 	}
-	if request.Stage == "scheduled" {
+	if request.Stage == "scheduled" || request.Stage == githubcontract.ScheduledClassificationStage {
 		return i.fetchScheduledOccurrence(ctx, request)
 	}
 	if request.Stage == "edits" {
@@ -190,7 +196,12 @@ func (i *Importer) fetchScheduledOccurrence(ctx context.Context, request githubc
 		return githubcontract.GitHubImportPage{}, errors.New("scheduled occurrence is required")
 	}
 	evidence := *request.Scheduled
-	parsed := gate.ParseScheduledEvidence(evidence.Stamp())
+	identity := evidence
+	classification := request.Stage == githubcontract.ScheduledClassificationStage
+	if classification && len(identity.JobName) <= progresscheck.MaxCIJobNameBytes {
+		identity.JobName = ""
+	}
+	parsed := gate.ParseScheduledEvidence(identity.Stamp())
 	if len(parsed) != 1 || evidence.Repository != request.Repository || evidence.JobID == "0" {
 		return githubcontract.GitHubImportPage{}, errors.New("scheduled occurrence is invalid")
 	}
@@ -215,30 +226,84 @@ func (i *Importer) fetchScheduledOccurrence(ctx context.Context, request githubc
 	if strconv.FormatInt(run.ID, 10) != evidence.RunID || strconv.FormatInt(run.Attempt, 10) != evidence.RunAttempt || !matchesScheduledCIWorkflow(request, run.Path, run.HeadBranch) || run.HeadSHA != evidence.HeadSHA || !strings.EqualFold(run.Repository.Name, request.Repository) || !strings.EqualFold(run.HeadRepository.Name, request.Repository) || (run.Event != "schedule" && run.Event != "push" && run.Event != "workflow_dispatch") {
 		return githubcontract.GitHubImportPage{}, errors.New("scheduled occurrence does not match the repository CI run attempt")
 	}
-	var jobs struct {
-		Jobs []struct {
-			ID          int64     `json:"id"`
-			RunID       int64     `json:"run_id"`
-			Name        string    `json:"name"`
-			HeadSHA     string    `json:"head_sha"`
-			Status      string    `json:"status"`
-			Conclusion  string    `json:"conclusion"`
-			StartedAt   time.Time `json:"started_at"`
-			CompletedAt time.Time `json:"completed_at"`
-		} `json:"jobs"`
+	var job struct {
+		ID          int64     `json:"id"`
+		RunID       int64     `json:"run_id"`
+		Attempt     *int64    `json:"run_attempt"`
+		Name        string    `json:"name"`
+		HeadSHA     string    `json:"head_sha"`
+		Status      string    `json:"status"`
+		Conclusion  string    `json:"conclusion"`
+		StartedAt   time.Time `json:"started_at"`
+		CompletedAt time.Time `json:"completed_at"`
 	}
-	if err := i.client.REST(ctx, http.MethodGet, path+"/jobs?per_page=100", nil, &jobs); err != nil {
+	jobPath := "/repos/" + request.Repository + "/actions/jobs/" + evidence.JobID
+	if err := i.client.REST(ctx, http.MethodGet, jobPath, nil, &job); err != nil {
 		return githubcontract.GitHubImportPage{}, err
 	}
-	for _, job := range jobs.Jobs {
-		if strconv.FormatInt(job.ID, 10) == evidence.JobID && job.RunID == run.ID && job.HeadSHA == evidence.HeadSHA && job.Name == evidence.JobName && job.Status == "completed" && job.Conclusion == evidence.Conclusion && (job.Conclusion == "failure" || job.Conclusion == "timed_out") {
-			evidence.Checks = nil
-			evidence.StartedAt, evidence.FinishedAt = job.StartedAt, job.CompletedAt
-			evidence.JobURL = "https://github.com/" + request.Repository + "/actions/jobs/" + evidence.JobID
-			return githubcontract.GitHubImportPage{Scheduled: &evidence}, nil
-		}
+	name := job.Name
+	if classification {
+		name = progresscheck.BoundCIJobName(name)
 	}
-	return githubcontract.GitHubImportPage{}, errors.New("scheduled occurrence does not match a failed job in the run attempt")
+	mismatch := errors.New("scheduled occurrence does not match a failed job in the run attempt")
+	if strconv.FormatInt(job.ID, 10) != evidence.JobID || job.RunID != run.ID || job.HeadSHA != run.HeadSHA || name != evidence.JobName || job.Status != "completed" || job.Conclusion != evidence.Conclusion || !matchesScheduledJobConclusion(request.Stage, job.Conclusion) {
+		return githubcontract.GitHubImportPage{}, mismatch
+	}
+	if job.Attempt == nil {
+		pages := 1
+		if classification {
+			pages = 10
+		}
+		matched, err := i.scheduledAttemptContainsJob(ctx, path, job.ID, pages)
+		if err != nil {
+			return githubcontract.GitHubImportPage{}, err
+		}
+		if !matched {
+			return githubcontract.GitHubImportPage{}, mismatch
+		}
+	} else if *job.Attempt != run.Attempt {
+		return githubcontract.GitHubImportPage{}, mismatch
+	}
+	evidence.Checks = nil
+	evidence.StartedAt, evidence.FinishedAt = job.StartedAt, job.CompletedAt
+	evidence.JobURL = "https://github.com/" + request.Repository + "/actions/jobs/" + evidence.JobID
+	return githubcontract.GitHubImportPage{Scheduled: &evidence}, nil
+}
+
+func (i *Importer) scheduledAttemptContainsJob(ctx context.Context, attemptPath string, jobID int64, pages int) (bool, error) {
+	endpoint := attemptPath + "/jobs?per_page=100"
+	pagePath := endpoint
+	for pageNumber := 1; pageNumber <= pages; pageNumber++ {
+		var page struct {
+			Jobs []struct {
+				ID int64 `json:"id"`
+			} `json:"jobs"`
+		}
+		next, err := i.client.RESTPage(ctx, pagePath, &page)
+		if err != nil {
+			return false, err
+		}
+		if len(page.Jobs) > 100 {
+			return false, errors.New("scheduled job page exceeds its size limit")
+		}
+		for _, job := range page.Jobs {
+			if job.ID == jobID {
+				return true, nil
+			}
+		}
+		if next == "" {
+			break
+		}
+		pagePath = endpoint + "&page=" + strconv.Itoa(pageNumber+1)
+	}
+	return false, nil
+}
+
+func matchesScheduledJobConclusion(stage, conclusion string) bool {
+	if stage == githubcontract.ScheduledClassificationStage {
+		return conclusion != "" && conclusion != "success"
+	}
+	return conclusion == "failure" || conclusion == "timed_out"
 }
 
 func matchesScheduledCIWorkflow(request githubcontract.GitHubImportRequest, workflow, branch string) bool {

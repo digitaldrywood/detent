@@ -186,7 +186,7 @@ func (p *browserHostedProvider) Invite(_ context.Context, organization, email, r
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.sequence++
-	invitation := auth.Invitation{ID: fmt.Sprintf("invitation_browser_%d", p.sequence), Email: email, OrganizationID: organization, State: "pending", ExpiresAt: time.Now().Add(time.Hour)}
+	invitation := auth.Invitation{ID: fmt.Sprintf("invitation_browser_%d", p.sequence), Email: email, OrganizationID: organization, State: "pending", ExpiresAt: time.Now().UTC().Truncate(time.Microsecond).Add(time.Hour)}
 	p.invitations[invitation.ID], p.inviteRoles[invitation.ID] = invitation, role
 	return invitation, nil
 }

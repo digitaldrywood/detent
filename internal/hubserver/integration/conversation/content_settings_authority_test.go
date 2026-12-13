@@ -4,7 +4,7 @@ import (
 	"net/http"
 	"testing"
 
-	"github.com/digitaldrywood/detent/internal/hubserver/conversations"
+	"github.com/digitaldrywood/detent/internal/hubserver/conversations/contenthttp"
 	"github.com/digitaldrywood/detent/internal/hubserver/integration/hubfixture"
 	"github.com/digitaldrywood/detent/internal/projectsettings"
 	"github.com/digitaldrywood/detent/internal/tracker"
@@ -17,7 +17,7 @@ func TestCloudContentSettingsAdministration(t *testing.T) {
 	for _, role := range []string{"viewer", "member", "reporter"} {
 		t.Run(role, func(t *testing.T) {
 			user := h.User(t, "settings-"+role, role, role+"@example.test", "write", "")
-			request := conversations.ContentSettingsRequest{Mutation: tracker.Mutation{IdempotencyKey: role}, ContentChange: projectsettings.ContentChange{RequireVisualAttachments: true}}
+			request := contenthttp.ContentSettingsRequest{Mutation: tracker.Mutation{IdempotencyKey: role}, ContentChange: projectsettings.ContentChange{RequireVisualAttachments: true}}
 			response := h.BrowserRequest(t, user, role, http.MethodPut, path, request)
 			if response.Code != http.StatusUnauthorized && response.Code != http.StatusForbidden && response.Code != http.StatusNotFound {
 				t.Fatalf("non-administrator status=%d %s", response.Code, response.Body)
@@ -31,7 +31,7 @@ func TestCloudContentSettingsAdministration(t *testing.T) {
 	}{{"owner", true}, {"admin", false}} {
 		t.Run(test.role, func(t *testing.T) {
 			user := h.User(t, "settings-"+test.role, test.role, test.role+"@example.test", "write", "")
-			request := conversations.ContentSettingsRequest{
+			request := contenthttp.ContentSettingsRequest{
 				Mutation:      tracker.Mutation{IdempotencyKey: test.role},
 				ContentChange: projectsettings.ContentChange{ExpectedRevision: revision, RequireVisualAttachments: test.require},
 			}

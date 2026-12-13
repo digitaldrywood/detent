@@ -4,7 +4,6 @@ import (
 	"container/list"
 	"context"
 	"errors"
-	"fmt"
 	"net/http"
 	"net/url"
 	"sync"
@@ -13,6 +12,7 @@ import (
 
 	"github.com/labstack/echo/v4"
 
+	"github.com/digitaldrywood/detent/internal/hubserver/boardops"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
@@ -27,10 +27,6 @@ type dashboardCredentialWriter struct{ header http.Header }
 func (w *dashboardCredentialWriter) Header() http.Header         { return w.header }
 func (w *dashboardCredentialWriter) Write(p []byte) (int, error) { return len(p), nil }
 func (w *dashboardCredentialWriter) WriteHeader(int)             {}
-
-func dashboardJitter(d time.Duration) time.Duration {
-	return d - d/10 + time.Duration(float64(d/5)*hubdeps.RandomJitter())
-}
 
 type dashboardFrame struct {
 	sequence int64
@@ -61,6 +57,7 @@ type dashboardSubscription struct {
 	closed       atomic.Bool
 	closeOnce    sync.Once
 	element      *list.Element
+	waiter       *boardops.Waiter
 }
 
 func (s *dashboardSubscription) close() {
@@ -131,26 +128,9 @@ type dashboardDelivery struct {
 }
 
 func newDashboardDelivery(s *Service) *dashboardDelivery {
-	cfg := hubdeps.DashboardDelivery{NewTimer: hubdeps.NewTimer, PageSize: 64, QueueSize: 128, TenantLimit: 128, Budget: 32}
-	if override := s.config.Deps().DashboardDelivery; override != nil {
-		if override.NewTimer != nil {
-			cfg.NewTimer = override.NewTimer
-		}
-		if override.PageSize > 0 {
-			cfg.PageSize = override.PageSize
-		}
-		if override.QueueSize > 0 {
-			cfg.QueueSize = override.QueueSize
-		}
-		if override.TenantLimit > 0 {
-			cfg.TenantLimit = override.TenantLimit
-		}
-		if override.Budget > 0 {
-			cfg.Budget = override.Budget
-		}
-	}
 	return &dashboardDelivery{
-		service: s, config: cfg, tenants: make(map[tracker.OrganizationID]int),
+		service: s, config: boardops.DeliveryConfig(s.config.Deps().DashboardDelivery),
+		tenants:  make(map[tracker.OrganizationID]int),
 		projects: make(map[dashboardProjectKey]map[*dashboardSubscription]struct{}),
 		states:   make(map[dashboardProjectKey]dashboardProjectState), wake: make(chan struct{}, 1), done: make(chan struct{}),
 	}
@@ -183,7 +163,9 @@ func (d *dashboardDelivery) add(sub *dashboardSubscription) bool {
 	}
 	sub.frames = make(chan dashboardFrame, d.config.QueueSize)
 	sub.done = make(chan struct{})
-	sub.more = true
+	if sub.waiter == nil {
+		sub.more = true
+	}
 	sub.element = d.subs.PushBack(sub)
 	key := sub.projectKey()
 	if d.projects[key] == nil {
@@ -300,11 +282,11 @@ func (d *dashboardDelivery) run(ctx context.Context) {
 			d.remove(sub)
 		}
 	}()
-	timer := d.config.NewTimer(dashboardJitter(time.Second))
+	timer := d.config.NewTimer(boardops.DeliveryJitter(time.Second))
 	timer.Stop()
 	var recoveryTicks <-chan time.Time
 	defer timer.Stop()
-	continuation := d.config.NewTimer(dashboardJitter(10 * time.Millisecond))
+	continuation := d.config.NewTimer(boardops.DeliveryJitter(10 * time.Millisecond))
 	continuation.Stop()
 	var continuationTicks <-chan time.Time
 	defer continuation.Stop()
@@ -322,7 +304,7 @@ func (d *dashboardDelivery) run(ctx context.Context) {
 		case <-continuationTicks:
 		case <-recoveryTicks:
 			recoverTick = true
-			timer.Reset(dashboardJitter(time.Second))
+			timer.Reset(boardops.DeliveryJitter(time.Second))
 		}
 		d.mu.Lock()
 		active := d.subs.Len() > 0
@@ -335,7 +317,7 @@ func (d *dashboardDelivery) run(ctx context.Context) {
 		}
 		if recoveryTicks == nil {
 			recoveryTicks = timer.C
-			timer.Reset(dashboardJitter(time.Second))
+			timer.Reset(boardops.DeliveryJitter(time.Second))
 			recoverTick = true
 		}
 		if recoverTick {
@@ -346,7 +328,7 @@ func (d *dashboardDelivery) run(ctx context.Context) {
 		d.deliver(tick)
 		cancel()
 		if d.remaining > 0 {
-			continuation.Reset(dashboardJitter(10 * time.Millisecond))
+			continuation.Reset(boardops.DeliveryJitter(10 * time.Millisecond))
 			continuationTicks = continuation.C
 		} else {
 			continuation.Stop()
@@ -384,18 +366,27 @@ func (d *dashboardDelivery) deliver(ctx context.Context) {
 		now := d.service.config.Clock()
 		state := d.projectState(ctx, sub.projectKey(), now)
 		access, observed := state.access[sub]
+		if !observed && state.err == nil && sub.waiter != nil {
+			delete(d.states, sub.projectKey())
+			state = d.projectState(ctx, sub.projectKey(), now)
+			access, observed = state.access[sub]
+		}
 		if state.err == nil && observed && !sub.more && !sub.initial && state.live &&
 			sub.sequence == state.head.Sequence && sub.sequence >= state.head.ReplayFloor &&
 			access.Live && access == sub.access && (access.ExpiresAt.IsZero() || now.Before(access.ExpiresAt)) &&
-			now.Before(sub.authAt) {
+			(sub.waiter != nil || now.Before(sub.authAt)) {
 			sub.epoch = d.epoch
 			continue
 		}
 		more, err := false, state.err
 		if err == nil {
-			more, err = d.service.dashboardPage(ctx, d, sub)
+			if sub.waiter != nil {
+				more, err = d.service.deliverBoardWaiter(ctx, d, sub)
+			} else {
+				more, err = d.service.dashboardPage(ctx, d, sub)
+			}
 			if err == nil && observed {
-				if !now.Before(sub.authAt) || access != sub.access {
+				if sub.waiter == nil && (!now.Before(sub.authAt) || access != sub.access) {
 					sub.authAt = now.Add(20 * time.Second)
 				}
 				sub.access = access
@@ -408,10 +399,15 @@ func (d *dashboardDelivery) deliver(ctx context.Context) {
 				d.mu.Unlock()
 				return
 			}
-			if !errors.Is(err, context.Canceled) {
-				d.service.config.Logger.ErrorContext(ctx, "deliver dashboard page", "error", err)
+			if sub.waiter != nil {
+				sub.terminal = true
+				sub.waiter.Deliver(boardops.WaitOutcome{Err: err})
+			} else {
+				if !errors.Is(err, context.Canceled) {
+					d.service.config.Logger.ErrorContext(ctx, "deliver dashboard page", "error", err)
+				}
+				sub.reset(sub.sequence)
 			}
-			sub.reset(sub.sequence)
 			more = false
 		}
 		sub.epoch, sub.more = d.epoch, more
@@ -431,57 +427,24 @@ func (s *Service) serveDashboardEvents(c echo.Context, scope hubscope.NativeScop
 	sub := &dashboardSubscription{request: c.Request().Clone(c.Request().Context()), claims: c.Get(hostedSharedClaimsKey), scope: scope, params: c.QueryParams(), workspace: workspace, item: item, board: board, initial: initial, sequence: sequence}
 	sub.params.Del("board")
 	sub.params.Del("since")
-	controller := http.NewResponseController(c.Response().Writer)
-	setDeadline := func(at time.Time) bool {
-		if err := controller.SetWriteDeadline(at); err != nil && !errors.Is(err, http.ErrNotSupported) {
-			s.config.Logger.ErrorContext(c.Request().Context(), "set dashboard write deadline", "error", err)
-			return false
-		}
-		return true
-	}
+	setDeadline := boardops.NewSSEDeadline(c, s.config.Logger)
 	sub.abort = func() { setDeadline(time.Now()) }
 	if !d.add(sub) {
 		return c.NoContent(http.StatusTooManyRequests)
 	}
-	defer func() { d.remove(sub); setDeadline(time.Time{}) }()
-	c.Response().Header().Set(echo.HeaderContentType, "text/event-stream")
-	c.Response().Header().Set("Cache-Control", "no-cache")
-	c.Response().Header().Set("X-Accel-Buffering", "no")
-	timer := d.config.NewTimer(dashboardJitter(20 * time.Second))
-	defer timer.Stop()
-	c.Response().WriteHeader(http.StatusOK)
-	c.Response().Flush()
-	for {
-		select {
-		case <-hubapi.ConnectionContext(c.Request().Context()).Done():
-			return nil
-		case <-sub.done:
-			return nil
-		case frame := <-sub.frames:
-			if sub.closed.Load() {
-				return nil
-			}
-			if !setDeadline(time.Now().Add(5 * time.Second)) {
-				return nil
-			}
-			if _, err := fmt.Fprintf(c.Response(), "id: %d\nevent: %s\ndata: %s\n\n", frame.sequence, frame.event, frame.data); err != nil {
-				return nil
-			}
-			c.Response().Flush()
-			if frame.terminal {
-				return nil
-			}
-		case <-timer.C:
-			if !setDeadline(time.Now().Add(5 * time.Second)) {
-				return nil
-			}
-			if _, err := fmt.Fprint(c.Response(), ": heartbeat\n\n"); err != nil {
-				return nil
-			}
-			c.Response().Flush()
-			timer.Reset(dashboardJitter(20 * time.Second))
-		}
-	}
+	return boardops.ServeSSE(c, boardops.SSEStream[dashboardFrame]{
+		Frames:      sub.frames,
+		Decode:      func(f dashboardFrame) (int64, string, string, bool) { return f.sequence, f.event, f.data, f.terminal },
+		Done:        sub.done,
+		Closed:      sub.closed.Load,
+		Remove:      func() { d.remove(sub) },
+		SetDeadline: setDeadline,
+		NewTimer: func(dur time.Duration) (<-chan time.Time, func(time.Duration), func()) {
+			t := d.config.NewTimer(dur)
+			return t.C, t.Reset, t.Stop
+		},
+		HeartbeatDur: func() time.Duration { return boardops.DeliveryJitter(20 * time.Second) },
+	})
 }
 
 func (s *Service) dashboardPage(ctx context.Context, d *dashboardDelivery, sub *dashboardSubscription) (bool, error) {

@@ -72,6 +72,7 @@ func TestNativeOptionalReportsNegotiateHubSupport(t *testing.T) {
 		Architecture          string          `json:"architecture"`
 		WorkspaceCapabilities json.RawMessage `json:"workspace_capabilities"`
 		WorkspaceIsolation    string          `json:"workspace_isolation"`
+		SpriteName            string          `json:"sprite_name,omitempty"`
 	}
 	type checkoutHeartbeat struct {
 		originalHeartbeat
@@ -389,9 +390,9 @@ func TestNativeOptionalReportsNegotiateHubSupport(t *testing.T) {
 		landingCapacity  int
 		landingSupported bool
 	}{
-		{name: "old Hub state ranking", states: []string{"Merging"}, wantWait: true},
-		{name: "old Hub label ranking", labels: []string{"hotfix"}, wantWait: true},
-		{name: "old Hub unblocker ranking", unblocker: true, preview: true, wantWait: true},
+		{name: "old Hub state ranking", states: []string{"Merging"}},
+		{name: "old Hub label ranking", labels: []string{"hotfix"}},
+		{name: "old Hub unblocker ranking", unblocker: true, preview: true},
 		{name: "old Hub without ranking"},
 		{name: "compatible Hub claim", supported: true, states: []string{"Merging"}, labels: []string{"hotfix"}, unblocker: true},
 		{name: "compatible Hub preview", supported: true, preview: true, states: []string{"Merging"}, labels: []string{"hotfix"}, unblocker: true},
@@ -638,7 +639,7 @@ func TestSchedulerDispatchCycleUsesHub(t *testing.T) {
 			"GET /api/v2/organizations/" + string(h.organization) + "/runners/" + identity.Identity.RunnerID + "/routing": 1,
 			"POST " + base + "/claims": 1,
 			"GET " + base + "/work-items/" + string(item.WorkItemID) + "?view=recovery": 1,
-			"POST " + leasePath + "/validate":                                           2,
+			"POST " + leasePath + "/validate":                                           1,
 			"POST " + leasePath + "/renew":                                              2,
 			"POST " + leasePath + "/release":                                            1,
 		}

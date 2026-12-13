@@ -17,6 +17,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/attachment"
 	"github.com/digitaldrywood/detent/internal/conversation"
 	"github.com/digitaldrywood/detent/internal/entryauthority"
+	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/billingstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/conversationstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
@@ -24,12 +25,15 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres"
+	"github.com/digitaldrywood/detent/internal/hubserver/projectstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
+	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
 type conversationContentFixture struct {
 	mu             sync.Mutex
 	content        map[string][]byte
+	uploaded       []attachment.ArchiveReference
 	fail           bool
 	commitThenFail bool
 	onIO           func() error
@@ -38,34 +42,45 @@ type conversationContentFixture struct {
 }
 
 func (s *conversationContentFixture) PublishContent(ctx context.Context, organization string, content []byte) (attachment.ArchiveReference, error) {
+	ref, _, err := attachment.PrepareArchive(organization, 1, bytes.NewReader(content))
+	if err != nil {
+		return ref, err
+	}
+	if err := s.PublishContentReference(ctx, organization, ref, content); err != nil {
+		return attachment.ArchiveReference{}, err
+	}
+	return ref, nil
+}
+
+func (s *conversationContentFixture) PublishContentReference(ctx context.Context, organization string, ref attachment.ArchiveReference, content []byte) error {
 	if s.onContextIO != nil {
 		if err := s.onContextIO(ctx); err != nil {
-			return attachment.ArchiveReference{}, err
+			return err
 		}
 	}
 	if s.onIO != nil {
 		if err := s.onIO(); err != nil {
-			return attachment.ArchiveReference{}, err
+			return err
 		}
+	}
+	if ref.Validate(organization) != nil {
+		return attachment.ErrInvalid
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.publications++
 	if s.fail {
-		return attachment.ArchiveReference{}, errors.New("object store unavailable")
-	}
-	ref, _, err := attachment.PrepareArchive(organization, 1, bytes.NewReader(content))
-	if err != nil {
-		return ref, err
+		return errors.New("object store unavailable")
 	}
 	if s.content == nil {
 		s.content = map[string][]byte{}
 	}
 	s.content[ref.Key] = bytes.Clone(content)
+	s.uploaded = append(s.uploaded, ref)
 	if s.commitThenFail {
-		return attachment.ArchiveReference{}, errors.New("upload response lost")
+		return errors.New("upload response lost")
 	}
-	return ref, nil
+	return nil
 }
 
 func (s *conversationContentFixture) ReadContent(ctx context.Context, organization string, ref attachment.ArchiveReference) ([]byte, error) {
@@ -89,6 +104,32 @@ func (s *conversationContentFixture) ReadContent(ctx context.Context, organizati
 		return nil, errors.New("object missing")
 	}
 	return bytes.Clone(content), nil
+}
+
+func (s *conversationContentFixture) DeleteContent(ctx context.Context, organization string, ref attachment.ArchiveReference) error {
+	if s.onContextIO != nil {
+		if err := s.onContextIO(ctx); err != nil {
+			return err
+		}
+	}
+	if s.onIO != nil {
+		if err := s.onIO(); err != nil {
+			return err
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if ref.Validate(organization) != nil {
+		return attachment.ErrInvalid
+	}
+	if s.fail {
+		return errors.New("object store unavailable")
+	}
+	if err := attachment.CheckDeleteGuard(ctx); err != nil {
+		return err
+	}
+	delete(s.content, ref.Key)
+	return nil
 }
 
 func (s *conversationContentFixture) setFail(fail bool) {
@@ -424,6 +465,15 @@ func TestConversationPublicationRechecksTokenExpiry(t *testing.T) {
 		return now
 	})
 	record := f.create(t, f.token, map[string]any{"title": "publication expiry"}).Conversation
+	var beforeBytes int64
+	if err := f.service.config.TenantRepository.ReadTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(r tenantstore.Reader) error {
+		var err error
+		beforeBytes, err = r.CollaborationBytes(t.Context())
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	beforeUploaded := len(objects.uploaded)
 	if result, err := nativeAttemptTestDatabase(t, f.nativeFixture).ExecContext(t.Context(), "UPDATE api_tokens SET expires_at=$1 WHERE organization_id=$2 AND id=$3", now.Add(time.Minute), f.project.OrganizationID, f.ownerID); err != nil {
 		t.Fatal(err)
 	} else if count, err := result.RowsAffected(); err != nil || count != 1 {
@@ -446,29 +496,227 @@ func TestConversationPublicationRechecksTokenExpiry(t *testing.T) {
 	if calls < 1 {
 		t.Fatal("fixture did not advance the clock during publication")
 	}
+	uploaded := objects.uploaded[beforeUploaded:]
+	if len(uploaded) == 0 {
+		t.Fatal("expired publication uploaded no objects")
+	}
+	wantBytes := beforeBytes
+	if err := f.service.config.TenantRepository.ReadTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(r tenantstore.Reader) error {
+		for _, ref := range uploaded {
+			object, err := r.ArchiveObjectByReference(t.Context(), ref)
+			if err != nil {
+				return err
+			}
+			if object.Reference != ref || object.CollaborationBytes != ref.CompressedSize {
+				t.Errorf("uploaded object %s collaboration_bytes=%d want %d", ref.Key, object.CollaborationBytes, ref.CompressedSize)
+			}
+			wantBytes += ref.CompressedSize
+		}
+		used, err := r.CollaborationBytes(t.Context())
+		if err != nil {
+			return err
+		}
+		if used != wantBytes {
+			t.Errorf("collaboration_bytes after expired token = %d, want %d", used, wantBytes)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 	var messages, events int
 	if err := nativeAttemptTestDatabase(t, f.nativeFixture).QueryRowContext(t.Context(), "SELECT (SELECT count(*) FROM conversation_messages WHERE organization_id=$1 AND conversation_id=$2),(SELECT count(*) FROM conversation_events WHERE organization_id=$1 AND conversation_id=$2)", f.project.OrganizationID, record.ID).Scan(&messages, &events); err != nil || messages != 0 || events != 0 {
 		t.Fatalf("expired write left messages=%d events=%d error=%v", messages, events, err)
 	}
 }
 
+func TestConversationQuotaRejectionChargesUploadedObjects(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 11, 1, 12, 0, 0, 0, time.UTC)
+	objects := &conversationContentFixture{}
+	f := newConversationAPIFixture(t, &ConversationConfig{Enabled: true, ArchiveContents: objects}, func() time.Time { return now })
+	f.service.database.hostedOrganization = f.project.OrganizationID
+	planRef := billingstore.PlanReference{ID: "conversation-quota", Version: 1}
+	setAllowance := func(limit int64) {
+		t.Helper()
+		if err := f.service.config.TenantRepository.WriteTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(w tenantstore.Writer) error {
+			plan := billingstore.Plan{
+				OrganizationID: f.project.OrganizationID,
+				PlanReference:  planRef,
+				Name:           "Conversation quota",
+				Features:       []string{"collaboration"},
+				Allowances:     map[string]int64{"collaboration_bytes": limit},
+			}
+			_, err := w.BillingPlan(t.Context(), planRef)
+			if errors.Is(err, corestore.ErrNotFound) {
+				if err := w.CreateBillingPlan(t.Context(), plan); err != nil {
+					return err
+				}
+				return w.SetBillingAssignment(t.Context(), billingstore.Assignment{OrganizationID: f.project.OrganizationID, Base: planRef}, 0)
+			}
+			if err != nil {
+				return err
+			}
+			return w.ReplaceBillingPlan(t.Context(), plan)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		f.service.database.hostedRuntime.Store(&hostedplans.RuntimeConfig{
+			Plans: hostedplans.HostedPlansConfig{
+				Base:             hostedplans.PlanReference{ID: planRef.ID, Version: planRef.Version},
+				WindowSeconds:    60,
+				RetentionWindows: 10,
+			},
+		})
+	}
+	readBytes := func() int64 {
+		t.Helper()
+		var used int64
+		if err := f.service.config.TenantRepository.ReadTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(r tenantstore.Reader) error {
+			var err error
+			used, err = r.CollaborationBytes(t.Context())
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return used
+	}
+
+	// Zero headroom refuses before any upload.
+	before := readBytes()
+	setAllowance(before)
+	beforePubs := objects.publications
+	resp := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/conversations", f.token, map[string]any{
+		"key":           "quota-zero-headroom",
+		"title":         "Quota refused",
+		"first_message": map[string]string{"key": "msg-zero", "text": "must not upload"},
+	})
+	requireNativeStatus(t, resp, http.StatusTooManyRequests)
+	if objects.publications != beforePubs {
+		t.Fatalf("zero-headroom quota refusal uploaded %d objects; want 0", objects.publications-beforePubs)
+	}
+	if used := readBytes(); used != before {
+		t.Fatalf("zero-headroom quota refusal changed collaboration_bytes to %d; want %d", used, before)
+	}
+
+	// Headroom for the conversation record payload but not the opening message:
+	// the first uploaded object stays registered and charged, and the second is not uploaded.
+	probeRecord := conversationRecord{ID: conversation.NewConversationID(), OrganizationID: f.project.OrganizationID, ProjectID: f.project.ID, OwnerPrincipalID: f.ownerID, Origin: "user", Title: "Partial quota", Visibility: conversation.VisibilityPrivate, Status: conversation.StatusActive, Execution: conversation.Execution{Status: conversation.ExecutionIdle, UpdatedAt: now}, CreatedAt: now, UpdatedAt: now, Revision: 1}
+	probePayload, err := recordPayload(probeRecord)
+	if err != nil {
+		t.Fatal(err)
+	}
+	probeArchive, err := messageContent(conversationMessageRecord{Data: probePayload})
+	if err != nil {
+		t.Fatal(err)
+	}
+	probeRef, _, err := attachment.PrepareArchive(string(f.project.OrganizationID), 1, bytes.NewReader(probeArchive))
+	if err != nil {
+		t.Fatal(err)
+	}
+	setAllowance(before + probeRef.CompressedSize + 8)
+	beforePubs = objects.publications
+	beforeUploaded := len(objects.uploaded)
+	resp = performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/conversations", f.token, map[string]any{
+		"key":           "quota-after-first-upload",
+		"title":         "Partial quota",
+		"first_message": map[string]string{"key": "msg-partial", "text": strings.Repeat("quota overflow payload ", 40)},
+	})
+	requireNativeStatus(t, resp, http.StatusTooManyRequests)
+	uploaded := objects.uploaded[beforeUploaded:]
+	if len(uploaded) != 1 || objects.publications-beforePubs != 1 {
+		t.Fatalf("partial quota refusal uploaded %d objects (publications=%d); want 1", len(uploaded), objects.publications-beforePubs)
+	}
+	if err := f.service.config.TenantRepository.ReadTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(r tenantstore.Reader) error {
+		object, err := r.ArchiveObjectByReference(t.Context(), uploaded[0])
+		if err != nil {
+			return err
+		}
+		if object.Reference != uploaded[0] || object.CollaborationBytes != uploaded[0].CompressedSize {
+			t.Errorf("uploaded object collaboration_bytes=%d want %d", object.CollaborationBytes, uploaded[0].CompressedSize)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if used := readBytes(); used != before+uploaded[0].CompressedSize {
+		t.Fatalf("collaboration_bytes after partial quota refusal = %d, want %d", used, before+uploaded[0].CompressedSize)
+	}
+
+	// Archive endpoint refuses before upload when quota is exhausted.
+	setAllowance(before + 1<<20)
+	created := f.create(t, f.token, map[string]any{"title": "Archive quota"}).Conversation
+	afterCreate := readBytes()
+	setAllowance(afterCreate)
+	beforePubs = objects.publications
+	archiveResp := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/conversations/"+created.ID+"/archive", f.token, nil)
+	requireNativeStatus(t, archiveResp, http.StatusTooManyRequests)
+	if objects.publications != beforePubs {
+		t.Fatalf("archive quota refusal uploaded %d objects; want 0", objects.publications-beforePubs)
+	}
+}
+
 func TestConversationRejectedCreateDoesNotPublish(t *testing.T) {
 	t.Parallel()
 	for _, test := range []struct {
-		name      string
-		key       string
-		subject   string
-		noFeature bool
-		status    int
+		name               string
+		key                string
+		subject            string
+		noFeature          bool
+		conflict           bool
+		crossProjectReplay bool
+		restrictedAudience bool
+		status             int
 	}{
 		{name: "missing feature", key: "create-feature", noFeature: true, status: http.StatusTooManyRequests},
 		{name: "missing key", status: http.StatusUnprocessableEntity},
 		{name: "long key", key: strings.Repeat("k", 129), status: http.StatusUnprocessableEntity},
 		{name: "missing subject", key: "create-subject", subject: "wi_missing", status: http.StatusNotFound},
+		{name: "idempotency conflict", key: "create-conflict", conflict: true, status: http.StatusConflict},
+		{name: "cross-project key replay", key: "create-cross-project", crossProjectReplay: true, status: http.StatusConflict},
+		{name: "restricted read audience replay", key: "create-restricted-audience", restrictedAudience: true, status: http.StatusNotFound},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			objects := &conversationContentFixture{}
 			f := newConversationAPIFixture(t, &ConversationConfig{Enabled: true, ArchiveContents: objects})
+			requestBody := map[string]any{
+				"key": test.key, "subject_work_item_id": test.subject,
+				"first_message": map[string]string{"key": "first-message", "text": "rejected opening message"},
+			}
+			targetBase := f.base
+			if test.conflict {
+				initial := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/conversations", f.token, map[string]any{
+					"key":   test.key,
+					"title": "Original conversation",
+				})
+				requireNativeStatus(t, initial, http.StatusCreated)
+			}
+			if test.crossProjectReplay {
+				initial := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/conversations", f.token, requestBody)
+				requireNativeStatus(t, initial, http.StatusCreated)
+				otherProject := tracker.ProjectID(hubapi.NewID("prj"))
+				if err := f.service.config.TenantRepository.WriteTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(w tenantstore.Writer) error {
+					if _, err := w.CreateProjectRecord(t.Context(), projectstore.Record{Core: corestore.Project{OrganizationID: f.project.OrganizationID, ID: otherProject, Name: "Other project", Profile: "native", RequireDependencies: true}, States: nativeFixtureStates()}); err != nil {
+						return err
+					}
+					return w.CreateAccessTokenGrant(t.Context(), accessstore.TokenGrant{OrganizationID: f.project.OrganizationID, TokenID: f.ownerID, ProjectID: otherProject})
+				}); err != nil {
+					t.Fatal(err)
+				}
+				targetBase = "/api/v2/organizations/" + string(f.project.OrganizationID) + "/projects/" + string(otherProject)
+			}
+			if test.restrictedAudience {
+				initial := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/conversations", f.token, requestBody)
+				requireNativeStatus(t, initial, http.StatusCreated)
+				var created conversationCreateResponse
+				if err := json.Unmarshal(initial.Body.Bytes(), &created); err != nil {
+					t.Fatal(err)
+				}
+				if result, err := nativeAttemptTestDatabase(t, f.nativeFixture).ExecContext(t.Context(), `UPDATE conversations SET read_audience='different-audience' WHERE organization_id=$1 AND id=$2`, f.project.OrganizationID, created.Conversation.ID); err != nil {
+					t.Fatal(err)
+				} else if count, err := result.RowsAffected(); err != nil || count != 1 {
+					t.Fatalf("read_audience update rows=%d, error=%v", count, err)
+				}
+			}
 			if test.noFeature {
 				featureless := billingstore.PlanReference{ID: "example-featureless", Version: 1}
 				if err := f.service.config.TenantRepository.WriteTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(w tenantstore.Writer) error {
@@ -507,14 +755,30 @@ func TestConversationRejectedCreateDoesNotPublish(t *testing.T) {
 					f.service.database.hostedRuntime.Store(&hostedplans.RuntimeConfig{Plans: hostedplans.HostedPlansConfig{Base: hostedplans.PlanReference{ID: featureless.ID, Version: featureless.Version}, WindowSeconds: 60, RetentionWindows: 10}})
 				}
 			}
+			var beforeBytes int64
+			if err := f.service.config.TenantRepository.ReadTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(r tenantstore.Reader) error {
+				var err error
+				beforeBytes, err = r.CollaborationBytes(t.Context())
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
 			before := objects.publications
-			response := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/conversations", f.token, map[string]any{
-				"key": test.key, "subject_work_item_id": test.subject,
-				"first_message": map[string]string{"key": "first-message", "text": "rejected opening message"},
-			})
+			response := performHubAPIRequest(t, f.service, http.MethodPost, targetBase+"/conversations", f.token, requestBody)
 			requireNativeStatus(t, response, test.status)
 			if objects.publications != before {
 				t.Fatalf("rejected conversation published %d objects; want 0", objects.publications-before)
+			}
+			var afterBytes int64
+			if err := f.service.config.TenantRepository.ReadTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(r tenantstore.Reader) error {
+				var err error
+				afterBytes, err = r.CollaborationBytes(t.Context())
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if afterBytes != beforeBytes {
+				t.Fatalf("rejected conversation changed collaboration_bytes from %d to %d", beforeBytes, afterBytes)
 			}
 		})
 	}

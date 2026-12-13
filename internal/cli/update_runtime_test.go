@@ -15,6 +15,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/cli/remoterunner"
 	workflowconfig "github.com/digitaldrywood/detent/internal/config"
 	globalconfig "github.com/digitaldrywood/detent/internal/config/global"
 	"github.com/digitaldrywood/detent/internal/connector"
@@ -605,7 +606,19 @@ func TestEnrolledUpdateOwnerKeepsHeartbeatsAvailable(t *testing.T) {
 	}
 }
 
-func TestHubRuntimeUpdateSchedule(t *testing.T) {
+func TestRuntimeUpdateScheduleAndDrain(t *testing.T) {
+	t.Parallel()
+	t.Run("hub schedule", testHubRuntimeUpdateSchedule)
+	t.Run("idle is conservative", testRuntimeUpdateIdleIsConservative)
+	t.Run("idle reservation blocks dispatch", testRuntimeUpdateIdleReservationBlocksDispatch)
+	t.Run("request update restart uses shutdown drain state", testRequestUpdateRestartUsesShutdownDrainState)
+	t.Run("exec failure preserves claiming", testUpdateRestartExecFailurePreservesClaiming)
+	t.Run("wait for idle honors ceiling", testWaitForRuntimeUpdateIdleHonorsCeiling)
+	t.Run("races manual drain without overwriting owner", testRequestUpdateRestartRacesManualDrainWithoutOverwritingOwner)
+	t.Run("drain ceiling includes configured session duration", testDrainCeilingIncludesConfiguredSessionDuration)
+}
+
+func testHubRuntimeUpdateSchedule(t *testing.T) {
 	t.Parallel()
 	identityPath := filepath.Join(t.TempDir(), "private", "runner.json")
 	identity, err := runnerauth.Initialize(identityPath, "https://hub.example.test")
@@ -665,7 +678,7 @@ func TestHubRuntimeUpdateSchedule(t *testing.T) {
 	}
 }
 
-func TestRuntimeUpdateIdleIsConservative(t *testing.T) {
+func testRuntimeUpdateIdleIsConservative(t *testing.T) {
 	t.Parallel()
 
 	if runtimeUpdateIdle(context.Background(), nil) {
@@ -737,7 +750,7 @@ func TestRuntimeUpdateIdleIsConservative(t *testing.T) {
 	})
 }
 
-func TestRuntimeUpdateIdleReservationBlocksDispatch(t *testing.T) {
+func testRuntimeUpdateIdleReservationBlocksDispatch(t *testing.T) {
 	t.Parallel()
 
 	candidates := []scheduler.ProjectCandidate{{ID: "detent"}, {ID: "video", Pool: "video"}}
@@ -779,7 +792,7 @@ func TestRuntimeUpdateIdleReservationBlocksDispatch(t *testing.T) {
 	}
 }
 
-func TestRequestUpdateRestartUsesShutdownDrainState(t *testing.T) {
+func testRequestUpdateRestartUsesShutdownDrainState(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
@@ -836,7 +849,7 @@ func TestRequestUpdateRestartUsesShutdownDrainState(t *testing.T) {
 	}
 }
 
-func TestUpdateRestartExecFailurePreservesClaiming(t *testing.T) {
+func testUpdateRestartExecFailurePreservesClaiming(t *testing.T) {
 	t.Parallel()
 	for _, test := range []struct {
 		name          string
@@ -927,7 +940,7 @@ func TestUpdateRestartExecFailurePreservesClaiming(t *testing.T) {
 	}
 }
 
-func TestWaitForRuntimeUpdateIdleHonorsCeiling(t *testing.T) {
+func testWaitForRuntimeUpdateIdleHonorsCeiling(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
@@ -968,7 +981,105 @@ func TestWaitForRuntimeUpdateIdleHonorsCeiling(t *testing.T) {
 	}
 }
 
-func TestRequestUpdateRestartRacesManualDrainWithoutOverwritingOwner(t *testing.T) {
+func TestDrainRuntimeForUpdateInterruptsAfterGrace(t *testing.T) {
+	t.Parallel()
+
+	interruptFailure := errors.New("interrupt failed")
+
+	tests := []struct {
+		name               string
+		idleBeforeInt      time.Duration
+		idleAfterInt       time.Duration
+		cancelAt           time.Duration
+		interruptErr       error
+		wantInterruptCalls int
+		wantErr            error
+	}{
+		{
+			name:               "finishes naturally before drain ceiling",
+			idleBeforeInt:      time.Second,
+			wantInterruptCalls: 0,
+		},
+		{
+			name:               "interrupts after ceiling and settles within grace",
+			idleBeforeInt:      time.Hour,
+			idleAfterInt:       time.Second,
+			wantInterruptCalls: 1,
+		},
+		{
+			name:               "returns timeout if still busy after interrupt grace",
+			idleBeforeInt:      time.Hour,
+			idleAfterInt:       time.Hour,
+			wantInterruptCalls: 1,
+			wantErr:            ErrRuntimeUpdateDrainTimeout,
+		},
+		{
+			name:               "wraps interrupt failure with drain timeout",
+			idleBeforeInt:      time.Hour,
+			interruptErr:       interruptFailure,
+			wantInterruptCalls: 1,
+			wantErr:            interruptFailure,
+		},
+		{
+			name:               "context cancel stops without interrupting",
+			idleBeforeInt:      time.Hour,
+			cancelAt:           time.Second,
+			wantInterruptCalls: 0,
+			wantErr:            context.Canceled,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			startedAt := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+			now := startedAt
+			var interruptedAt time.Time
+			interruptCalls := 0
+
+			err := drainRuntimeForUpdate(
+				ctx,
+				func(context.Context) bool {
+					if !interruptedAt.IsZero() {
+						return now.Sub(interruptedAt) >= tt.idleAfterInt
+					}
+					return now.Sub(startedAt) >= tt.idleBeforeInt
+				},
+				func(interruptCtx context.Context) error {
+					interruptCalls++
+					if _, hasDeadline := interruptCtx.Deadline(); !hasDeadline {
+						t.Error("interrupt context missing bounded deadline")
+					}
+					interruptedAt = now
+					return tt.interruptErr
+				},
+				3*time.Second,
+				2*time.Second,
+				func() time.Time { return now },
+				func(waitCtx context.Context, delay time.Duration) bool {
+					now = now.Add(delay)
+					if tt.cancelAt > 0 && now.Sub(startedAt) >= tt.cancelAt {
+						cancel()
+						return false
+					}
+					return waitCtx.Err() == nil
+				},
+			)
+			if !errors.Is(err, tt.wantErr) {
+				t.Fatalf("drainRuntimeForUpdate() error = %v, want %v", err, tt.wantErr)
+			}
+			if interruptCalls != tt.wantInterruptCalls {
+				t.Fatalf("interruptCalls = %d, want %d", interruptCalls, tt.wantInterruptCalls)
+			}
+		})
+	}
+}
+
+func testRequestUpdateRestartRacesManualDrainWithoutOverwritingOwner(t *testing.T) {
 	t.Parallel()
 
 	for range 100 {
@@ -997,21 +1108,21 @@ func TestRequestUpdateRestartRacesManualDrainWithoutOverwritingOwner(t *testing.
 	}
 }
 
-func TestDrainCeilingIncludesSelectedSessionLevels(t *testing.T) {
+func testDrainCeilingIncludesConfiguredSessionDuration(t *testing.T) {
 	t.Parallel()
 	for _, hours := range []int{12, 24} {
 		t.Run((time.Duration(hours) * time.Hour).String(), func(t *testing.T) {
 			cfg := workflowconfig.Default()
 			cfg.Tracker.Kind = workflowconfig.TrackerHubNative
 			duration := hours * 60 * 60 * 1000
-			cfg.Agents.ModelSelection.Levels = map[string]workflowconfig.ModelSelectionDefaults{"high": {MaxSessionDurationMS: &duration}}
+			cfg.Agent.MaxSessionDurationMS = duration
 			tracked := newShutdownRuntimeProjectWithConfig(t, "fixture", cfg, orchestrator.FakeRunner{})
 			registry := project.NewRegistry()
 			if err := registry.Set(tracked); err != nil {
 				t.Fatal(err)
 			}
-			if got := shutdownDrainTimeout(registry); got != time.Duration(duration)*time.Millisecond {
-				t.Fatalf("ceiling = %s", got)
+			if got := shutdownDrainTimeout(registry); got != remoterunner.DefaultUpdateDrainTimeout {
+				t.Fatalf("ceiling = %s, want %s", got, remoterunner.DefaultUpdateDrainTimeout)
 			}
 		})
 	}
@@ -1194,5 +1305,148 @@ func TestExceptionalUpdateDrainStopsNativeClaims(t *testing.T) {
 				t.Fatal(err)
 			}
 		})
+	}
+}
+
+func TestEnrolledUpdateCoordinatorCoalescesWithoutBlockingHeartbeats(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 12, 16, 30, 0, 0, time.UTC)
+	running := runnerauth.BuildEvidence{
+		Version:         "1.2.1",
+		Commit:          strings.Repeat("a", 40),
+		Source:          "release",
+		SHA256:          strings.Repeat("b", 64),
+		OS:              "linux",
+		Architecture:    "amd64",
+		VerifiedRelease: true,
+		ObservedAt:      now,
+	}
+	drainStarted := make(chan struct{})
+	releaseDrain := make(chan struct{})
+	appliedCh := make(chan struct{}, 2)
+	var appliedVersions []string
+	var appliedMu sync.Mutex
+	var drainCount atomic.Int32
+	var restartCalls atomic.Int32
+	firstRestartDeclined := make(chan struct{})
+	secondRestartSucceeded := make(chan struct{})
+
+	updater := urgentRuntimeUpdater{
+		apply: func(_ context.Context, opts detentupdate.ApplyOptions) (detentupdate.Status, error) {
+			appliedMu.Lock()
+			appliedVersions = append(appliedVersions, opts.ExpectedVersion)
+			appliedMu.Unlock()
+			appliedCh <- struct{}{}
+			return detentupdate.Status{
+				Action:          detentupdate.ActionUpdated,
+				LatestVersion:   opts.ExpectedVersion,
+				LatestCommit:    strings.Repeat("c", 40),
+				BinarySHA256:    strings.Repeat("d", 64),
+				VerifiedRelease: true,
+				Binary:          "installed-runner",
+			}, nil
+		},
+	}
+	scheduler, err := detentupdate.NewScheduler(detentupdate.SchedulerConfig{
+		CheckInterval: time.Hour,
+		Updater:       updater,
+		RunningBuild:  running,
+		StatePath:     filepath.Join(t.TempDir(), "state.json"),
+		Now:           func() time.Time { return now },
+		ReserveIdle:   func(context.Context) (func(), bool) { return func() {}, true },
+		ReserveDrain: func(ctx context.Context) (func(), error) {
+			if drainCount.Add(1) == 1 {
+				close(drainStarted)
+				select {
+				case <-releaseDrain:
+					return func() {}, errors.New("first drain timed out")
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			}
+			return func() {}, nil
+		},
+		RequestRestart: func(string) bool {
+			if restartCalls.Add(1) == 1 {
+				close(firstRestartDeclined)
+				return false
+			}
+			close(secondRestartSucceeded)
+			return true
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewScheduler() error = %v", err)
+	}
+	scheduler.SetLifecycleReporter(func(context.Context, runnerauth.LifecycleState, string, string, string) error {
+		return nil
+	})
+
+	coordinator := newEnrolledUpdateCoordinator(scheduler)
+	runCtx, cancelRun := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		coordinator.Run(runCtx)
+	}()
+	t.Cleanup(func() {
+		cancelRun()
+		<-done
+	})
+
+	obs := coordinator.Handle(t.Context(), nil)
+	if obs == nil {
+		t.Fatal("initial Handle(nil) = nil")
+	}
+	firstReq := runnerauth.UpdateRequest{
+		ID:                    "update_ordinary_1",
+		Service:               "detent",
+		Version:               "1.2.2",
+		ExpectedBuildRevision: obs.Revision,
+		Release:               true,
+		RequestedAt:           now,
+	}
+	if got := coordinator.Handle(t.Context(), &firstReq); got == nil {
+		t.Fatal("Handle(firstReq) = nil")
+	}
+	<-drainStarted
+
+	secondReq := firstReq
+	secondReq.ID = "update_ordinary_2"
+	secondReq.Version = "1.2.3"
+	secondReq.RequestedAt = now.Add(time.Second)
+	thirdReq := secondReq
+	thirdReq.ID = "update_urgent_3"
+	thirdReq.Version = "1.2.4"
+	thirdReq.Urgent = true
+	thirdReq.ExpectedBuildRevision = ""
+	thirdReq.RequestedAt = now.Add(2 * time.Second)
+
+	if got := coordinator.Handle(t.Context(), &secondReq); got == nil {
+		t.Fatal("Handle(secondReq) blocked or returned nil")
+	}
+	if got := coordinator.Handle(t.Context(), &thirdReq); got == nil {
+		t.Fatal("Handle(thirdReq) blocked or returned nil")
+	}
+	if got := coordinator.Handle(t.Context(), nil); got == nil {
+		t.Fatal("Handle(nil) during drain blocked or returned nil")
+	}
+	close(releaseDrain)
+
+	<-appliedCh
+	<-firstRestartDeclined
+	<-secondRestartSucceeded
+
+	cancelRun()
+	<-done
+
+	appliedMu.Lock()
+	gotVersions := append([]string(nil), appliedVersions...)
+	appliedMu.Unlock()
+	if len(gotVersions) != 1 || gotVersions[0] != "1.2.4" {
+		t.Fatalf("appliedVersions = %v, want [1.2.4]", gotVersions)
+	}
+	if got := restartCalls.Load(); got != 2 {
+		t.Fatalf("restartCalls = %d, want 2", got)
 	}
 }

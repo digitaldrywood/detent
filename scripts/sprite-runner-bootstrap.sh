@@ -578,13 +578,20 @@ for tool in bwrap socat; do
     "$tool" "$tool_version_flag" >/dev/null 2>&1 || die "Codex sandbox prerequisite $tool cannot run"
 done
 psql_package_version=
+pg_server_package_version=
 for psql_major in 18 17; do
     psql_package="postgresql-client-$psql_major"
+    pg_server_package="postgresql-$psql_major"
     psql_package_version=$(LC_ALL=C apt-cache policy "$psql_package" | awk '$1 == "Candidate:" && !found++ {print $2}')
-    [[ -z $psql_package_version || $psql_package_version == '(none)' ]] || break
+    pg_server_package_version=$(LC_ALL=C apt-cache policy "$pg_server_package" | awk '$1 == "Candidate:" && !found++ {print $2}')
+    if [[ -n $psql_package_version && $psql_package_version != '(none)' && -n $pg_server_package_version && $pg_server_package_version != '(none)' ]]; then
+        break
+    fi
+    psql_package_version=
+    pg_server_package_version=
 done
-[[ $psql_package_version =~ ^[0-9][a-zA-Z0-9.+:~_-]*$ ]] ||
-    die "configured APT repositories provide no supported PostgreSQL client (18 or 17); configure repositories matching this distribution"
+[[ $psql_package_version =~ ^[0-9][a-zA-Z0-9.+:~_-]*$ && $pg_server_package_version =~ ^[0-9][a-zA-Z0-9.+:~_-]*$ ]] ||
+    die "configured APT repositories provide no supported PostgreSQL client and server (18 or 17); configure repositories matching this distribution"
 
 docker_root=/var/lib/docker
 docker_launcher="$lib_dir/start-docker"
@@ -634,8 +641,8 @@ elif command -v unshare >/dev/null && as_root unshare --mount --net --pid --fork
     docker_install=true
 fi
 last_completed='distribution package candidates checked'
-printf 'Package compatibility checked: %s=%s; Docker: %s\n' \
-    "$psql_package" "$psql_package_version" "$docker_state"
+printf 'Package compatibility checked: %s=%s, %s=%s; Docker: %s\n' \
+    "$psql_package" "$psql_package_version" "$pg_server_package" "$pg_server_package_version" "$docker_state"
 
 if [[ -n $source_root ]]; then
     source_root=$(cd -- "$source_root" && pwd)
@@ -730,7 +737,26 @@ psql_path=$(dpkg-query -L "$psql_package" | awk '/\/bin\/psql$/ && !found++ {pri
 [[ $psql_path == /* && -x $psql_path ]] || die "$psql_package did not install an executable psql"
 [[ $("$psql_path" --version) == "psql (PostgreSQL) $psql_major."* ]] || die "$psql_package installed an incompatible psql"
 ln -sfn -- "$psql_path" "$bin_dir/psql"
-last_completed='PostgreSQL client installed and executable verified'
+
+pg_server_bin_dir="/usr/lib/postgresql/$psql_major/bin"
+initdb_path=$(dpkg-query -L "$pg_server_package" 2>/dev/null | awk '/\/bin\/initdb$/ && !found++ {print}' || true)
+postgres_path=$(dpkg-query -L "$pg_server_package" 2>/dev/null | awk '/\/bin\/postgres$/ && !found++ {print}' || true)
+if [[ $(dpkg-query -W -f='${Status} ${Version}' "$pg_server_package" 2>/dev/null || true) != "install ok installed $pg_server_package_version" || ! -x $initdb_path || ! -x $postgres_path ]]; then
+    printf 'Installing PostgreSQL server %s\n' "$pg_server_package_version"
+    apt_install --reinstall "$pg_server_package=$pg_server_package_version"
+fi
+initdb_path=$(dpkg-query -L "$pg_server_package" | awk '/\/bin\/initdb$/ && !found++ {print}')
+postgres_path=$(dpkg-query -L "$pg_server_package" | awk '/\/bin\/postgres$/ && !found++ {print}')
+[[ $initdb_path == "$pg_server_bin_dir/initdb" || $initdb_path == /*"$pg_server_bin_dir/initdb" ]] || die "$pg_server_package did not install initdb under $pg_server_bin_dir"
+[[ -x $initdb_path ]] || die "$pg_server_package did not install an executable initdb"
+[[ $("$initdb_path" --version) == "initdb (PostgreSQL) $psql_major."* ]] || die "$pg_server_package installed an incompatible initdb"
+[[ $postgres_path == "$pg_server_bin_dir/postgres" || $postgres_path == /*"$pg_server_bin_dir/postgres" ]] || die "$pg_server_package did not install postgres under $pg_server_bin_dir"
+[[ -x $postgres_path ]] || die "$pg_server_package did not install an executable postgres"
+case ":$PATH:" in
+    *:"$pg_server_bin_dir":*) ;;
+    *) export PATH="$pg_server_bin_dir:$PATH" ;;
+esac
+last_completed='PostgreSQL client and server installed and executables verified'
 
 npm_prefix="$HOME/.local/share/detent-runner/npm"
 codex_version=0.160.0
@@ -955,6 +981,9 @@ launcher="$lib_dir/start"
     printf ' %q' "$workspace_root/.tmp" "$launch_dir" "${local_caches[@]}"
     printf '\n'
     printf 'cd -- %q\n' "$launch_dir"
+    printf 'if command -v setpriv >/dev/null 2>&1 && setpriv --inh-caps=-dac_override,-dac_read_search --ambient-caps=-dac_override,-dac_read_search --bounding-set=-dac_override,-dac_read_search -- true >/dev/null 2>&1; then\n'
+    printf '    exec setpriv --inh-caps=-dac_override,-dac_read_search --ambient-caps=-dac_override,-dac_read_search --bounding-set=-dac_override,-dac_read_search -- %q --config %q --headless\n' "$bin_dir/detent" "$config_path"
+    printf 'fi\n'
     printf 'exec %q --config %q --headless\n' "$bin_dir/detent" "$config_path"
 } > "$launcher"
 chmod 700 "$launcher"

@@ -25,7 +25,7 @@ func testHostSummary(now time.Time) hostmetrics.Summary {
 }
 
 func TestRunnerHostSummaries(t *testing.T) {
-	now := time.Now().UTC()
+	now := time.Now().UTC().Truncate(time.Microsecond)
 	f := hubfixture.NewDefaultNative(t, hubfixture.Config{Clock: func() time.Time { return now }})
 	r := hubfixture.PrepareRunner(t, f, runnerauth.Read, runnerauth.Heartbeat, runnerauth.Claim, runnerauth.Events)
 	r.Enroll(t)

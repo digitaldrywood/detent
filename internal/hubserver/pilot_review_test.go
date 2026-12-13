@@ -126,6 +126,7 @@ func pilotReviewVersions(t *testing.T, f *browserHostedFixture) []pilotReviewVer
 		finish.Type, finish.IdempotencyKey, finish.Data.Sequence, finish.Data.Outcome = "run.finished", "finish", 2, "succeeded"
 		if human {
 			finish.Data.Disposition = &tracker.NativeDisposition{Status: "blocked", HumanAction: true}
+			finish.Data.CompletionBody = "```detent-status\nschema: 1\nstatus: blocked\nblockers: []\nhuman_action: Review and approve the change.\n```"
 		}
 		item := base + "/work-items/" + string(issue.WorkItemID)
 		requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, item+"/events", runner.Credential, finish), http.StatusOK)

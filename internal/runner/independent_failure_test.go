@@ -10,6 +10,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/failureattribution"
 	"github.com/digitaldrywood/detent/internal/gate"
+	"github.com/digitaldrywood/detent/internal/progresscheck"
 	"github.com/digitaldrywood/detent/internal/runner/phaserecovery"
 	sessionmodel "github.com/digitaldrywood/detent/internal/runnersession/model"
 	"github.com/digitaldrywood/detent/internal/store"
@@ -77,7 +78,6 @@ func TestIndependentFailureReviewResume(t *testing.T) {
 				review.RepairRefusal = "Dependencies cannot form a cycle"
 			}
 			recovery.ChangeDetail.Reviews = append(recovery.ChangeDetail.Reviews, review)
-			recovery.ChangeDetail.Summary.NativeReview = "changes_requested"
 			if test.humanFeedback {
 				recovery.Discussion = []tracker.NativeComment{{ID: "feedback", Actor: tracker.Actor{Kind: "human", PrincipalID: "human_example"}, Body: "Revise the implementation", CreatedAt: now, UpdatedAt: now}}
 			}
@@ -114,6 +114,14 @@ func TestIndependentFailureReviewResume(t *testing.T) {
 					reworkArtifactsExecution: reworkArtifactsExecution{base: base, testExecution: testExecution{recovery: recovery}},
 				},
 				receipts: retryStepExecution{finalizingTestExecution: &finalizingTestExecution{}},
+			}
+			criteriaRev, revErr := progresscheck.CriteriaRevision(nil)
+			if revErr != nil {
+				t.Fatal(revErr)
+			}
+			owner.latestVerdict = &progresscheck.RoundVerdict{
+				RoundInput: progresscheck.RoundInput{CriteriaRevision: criteriaRev, HeadSHA: head},
+				AttemptID:  version.AttemptID,
 			}
 			owner.Source = *current
 			input := NativeValidation{Version: &version, Diff: &connector.ValidationDiff{Repository: version.Repository, BaseSHA: base, HeadSHA: head, Digest: "fixture-diff"}}

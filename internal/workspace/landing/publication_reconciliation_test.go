@@ -27,6 +27,7 @@ func TestPublicationReconciliationBeforeForgeRead(t *testing.T) {
 		{name: "absent retained PR branch permits uncertain publication reconciliation", external: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
 			f := newLandingFixture(t)
 			repository := "https://github.com/example/repo"
 			testenv.UseGitHubFixtureRemote(t, f.source, f.remote, repository)

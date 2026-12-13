@@ -13,6 +13,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/artifact"
 	"github.com/digitaldrywood/detent/internal/attachment"
 	"github.com/digitaldrywood/detent/internal/conversation"
+	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 )
 
@@ -91,6 +92,14 @@ func NewConversationArchiveReads(ctx context.Context) context.Context {
 }
 
 func (s *ConversationStore) PublishPayload(ctx context.Context, organization string, content []byte) (attachment.ArchiveReference, error) {
+	return s.publishPayload(ctx, organization, content, corestore.Serving)
+}
+
+func (s *ConversationStore) PublishBackgroundPayload(ctx context.Context, organization string, content []byte) (attachment.ArchiveReference, error) {
+	return s.publishPayload(ctx, organization, content, corestore.Background)
+}
+
+func (s *ConversationStore) publishPayload(ctx context.Context, organization string, content []byte, workload corestore.Workload) (attachment.ArchiveReference, error) {
 	if s.Contents == nil {
 		return attachment.ArchiveReference{}, errors.New("conversation content storage is unavailable")
 	}
@@ -98,6 +107,15 @@ func (s *ConversationStore) PublishPayload(ctx context.Context, organization str
 	if err != nil {
 		return attachment.ArchiveReference{}, err
 	}
+	if s.Register != nil {
+		if err := s.Register(ctx, organization, expected, workload); err != nil {
+			return attachment.ArchiveReference{}, err
+		}
+	}
+	return s.publishContent(ctx, organization, expected, content)
+}
+
+func (s *ConversationStore) publishContent(ctx context.Context, organization string, expected attachment.ArchiveReference, content []byte) (attachment.ArchiveReference, error) {
 	ref, publishErr := s.Contents.PublishContent(ctx, organization, content)
 	if publishErr != nil {
 		reconcileCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), hubapi.DefaultCleanupBudget)
@@ -112,6 +130,28 @@ func (s *ConversationStore) PublishPayload(ctx context.Context, organization str
 		return attachment.ArchiveReference{}, errors.New("conversation archive reference changed during publication")
 	}
 	return ref, nil
+}
+
+func (s *ConversationStore) PublishPayloadReference(ctx context.Context, organization string, expected attachment.ArchiveReference, content []byte) (attachment.ArchiveReference, error) {
+	if s.Contents == nil {
+		return attachment.ArchiveReference{}, errors.New("conversation content storage is unavailable")
+	}
+	publisher, ok := s.Contents.(attachment.ArchiveContentReferencePublisher)
+	if !ok {
+		if expected.ExecutionScoped(organization) {
+			return attachment.ArchiveReference{}, errors.New("conversation content storage does not support scoped archive keys")
+		}
+		return s.publishContent(ctx, organization, expected, content)
+	}
+	if publishErr := publisher.PublishContentReference(ctx, organization, expected, content); publishErr != nil {
+		reconcileCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), hubapi.DefaultCleanupBudget)
+		defer cancel()
+		stored, readErr := s.Contents.ReadContent(reconcileCtx, organization, expected)
+		if readErr != nil || !bytes.Equal(stored, content) {
+			return attachment.ArchiveReference{}, errors.Join(errConversationPublicationUncertain, publishErr, readErr)
+		}
+	}
+	return expected, nil
 }
 
 func (s *ConversationStore) PreparePayloads(ctx context.Context, organization string, contents ...[]byte) (context.Context, error) {

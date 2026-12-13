@@ -181,6 +181,22 @@ func TestWorkspaceBranchHoldPollAutoResumesOnRelease(t *testing.T) {
 	}
 }
 
+func TestNativeWorkspaceBranchHoldDoesNotVetoADueRetry(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 8, 24, 14, 0, 0, 0, time.UTC)
+	issue := dispatchTestIssue("issue-example", "In Progress")
+	inspector := &workspaceHoldInspectorStub{results: []runpkg.WorkspaceBranchHold{{Held: true}}}
+	cfg := normalizeConfig(Config{ActiveStates: []string{"In Progress"}, MaxConcurrentAgents: 1})
+	orch := Orchestrator{cfg: cfg, connector: nativeModeStubConnector{}, workspaceHoldInspector: inspector}
+	state := newState(cfg)
+	retry := Retry{Issue: issue, Attempt: 3, DueAt: now, Wait: RetryWait{Kind: retryWaitWorkspaceBranchHeld}}
+	state.Retry[issue.ID] = retry
+	got, skip, reason := orch.pollWorkspaceBranchHold(t.Context(), &state, issue, retry, now)
+	if skip || reason != "" || got.Wait.Kind != "" || state.Retry[issue.ID].Wait.Kind != "" || inspector.calls != 0 {
+		t.Fatalf("historical workspace branch prevented native retry: retry=%+v skip=%t reason=%s inspections=%d", got, skip, reason, inspector.calls)
+	}
+}
+
 func TestRecoverWorkspaceBranchHoldUsesLatestAttempt(t *testing.T) {
 	t.Parallel()
 

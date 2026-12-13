@@ -11,6 +11,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/diffbody"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
+	"github.com/digitaldrywood/detent/internal/hubserver/leasestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
@@ -68,4 +69,59 @@ func (d DiffDeps) ManifestDiffBodyExists(ctx context.Context, key string) (bool,
 		return false, d.Unavailable("Diff body references are not fully indexed")
 	}
 	return referenced, nil
+}
+
+func (d DiffDeps) PruneSupersededAttemptDiffs(c echo.Context) error {
+	ctx := c.Request().Context()
+	if !d.diffBodyService(c) {
+		return d.HTTPError(c, hubapi.NativeNotFound())
+	}
+	var input struct {
+		Limit int `json:"limit"`
+	}
+	if err := hubapi.DecodeAPIJSON(c, &input); err != nil {
+		return d.InvalidRequest(c, err)
+	}
+	if input.Limit <= 0 {
+		input.Limit = 50
+	}
+	if input.Limit > 100 {
+		input.Limit = 100
+	}
+	if d.Repository == nil {
+		return d.HTTPError(c, d.Unavailable("Diff storage is unavailable"))
+	}
+	claims, _ := d.ServiceClaims(c)
+	organization := tracker.OrganizationID(claims.Audience)
+	var diffIDs []string
+	if err := d.Repository.ReadTenant(ctx, organization, corestore.Background, func(r tenantstore.Reader) error {
+		reader, ok := r.(leasestore.DiffExpiryReader)
+		if !ok {
+			return nil
+		}
+		var err error
+		diffIDs, err = reader.SupersededAttemptDiffCandidates(ctx, input.Limit)
+		return err
+	}); err != nil {
+		return d.HTTPError(c, err)
+	}
+	pruned := 0
+	for _, diffID := range diffIDs {
+		var removed bool
+		if err := d.Repository.WriteTenant(ctx, organization, corestore.Background, func(w tenantstore.Writer) error {
+			writer, ok := w.(leasestore.DiffExpiryWriter)
+			if !ok {
+				return nil
+			}
+			var err error
+			removed, err = writer.PruneSupersededAttemptDiff(ctx, diffID)
+			return err
+		}); err != nil {
+			return d.HTTPError(c, err)
+		}
+		if removed {
+			pruned++
+		}
+	}
+	return c.JSON(http.StatusOK, map[string]int{"pruned": pruned})
 }

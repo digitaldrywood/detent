@@ -208,7 +208,7 @@ func memoryMembershipPath(membership string) (string, error) {
 			return "", errors.New("invalid Linux scratch cgroup membership")
 		}
 		if slices.Contains(strings.Split(fields[1], ","), "memory") {
-			return "", errors.New("Linux scratch memory accounting requires a cgroup v2 memory controller")
+			return "", errors.New("linux scratch memory accounting requires a cgroup v2 memory controller")
 		}
 		if fields[0] == "0" && fields[1] == "" {
 			path = fields[2]
@@ -249,13 +249,13 @@ func visitMemoryMount(readMounts func() (string, error), visit func(string) erro
 func hierarchyMemory(root, path string, total, available uint64) (uint64, uint64, error) {
 	controllers, err := os.ReadFile(filepath.Join(root, "cgroup.controllers"))
 	if err != nil || !slices.Contains(strings.Fields(string(controllers)), "memory") {
-		return 0, 0, errors.Join(errors.New("Linux scratch root memory controller is unavailable"), err)
+		return 0, 0, errors.Join(errors.New("linux scratch root memory controller is unavailable"), err)
 	}
 	if _, err := os.Stat(filepath.Join(root, "cgroup.type")); !errors.Is(err, os.ErrNotExist) {
-		return 0, 0, errors.Join(errors.New("Linux scratch cgroup mount hides ancestor limits"), err)
+		return 0, 0, errors.Join(errors.New("linux scratch cgroup mount hides ancestor limits"), err)
 	}
 	if _, err := os.Stat(filepath.Join(root, "memory.max")); !errors.Is(err, os.ErrNotExist) {
-		return 0, 0, errors.Join(errors.New("Linux scratch cgroup root has unverified ancestors"), err)
+		return 0, 0, errors.Join(errors.New("linux scratch cgroup root has unverified ancestors"), err)
 	}
 	for dir := filepath.Join(root, path); dir != root; dir = filepath.Dir(dir) {
 		limit, err := os.ReadFile(filepath.Join(dir, "memory.max"))

@@ -11,6 +11,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/digitaldrywood/detent/internal/gotestreceipt"
+	"github.com/digitaldrywood/detent/internal/hubclient/api/validationclient"
 	"github.com/digitaldrywood/detent/internal/procgroup"
 	commandshell "github.com/digitaldrywood/detent/internal/shell"
 )
@@ -37,7 +38,7 @@ func newValidateCommand(lookup func(string) string, httpClient *http.Client, ins
 				return fmt.Errorf("resolve validation directory: %w", err)
 			}
 			ctx := cmd.Context()
-			session, err := gotestreceipt.Start(ctx, native.GoTestReceipts(), nil, os.TempDir(), root)
+			session, err := gotestreceipt.Start(ctx, validationclient.New(native).GoTestReceipts(), nil, os.TempDir(), root)
 			if err != nil {
 				return err
 			}
@@ -90,6 +91,7 @@ func validationEnvironment(environ []string) []string {
 			"NODE_PATH", "NVM_BIN", "NVM_DIR", "NPM_CONFIG_CACHE", "NPM_CONFIG_PREFIX",
 			"PLAYWRIGHT_BROWSERS_PATH", "PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD",
 			"GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_SYSTEM", "GIT_TERMINAL_PROMPT",
+			"GOLANGCI_LINT_CACHE", "DETENT_TOOLS_CACHE",
 			"TEST_PROCS":
 			env = append(env, entry)
 		}

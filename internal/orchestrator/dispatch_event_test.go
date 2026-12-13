@@ -19,7 +19,7 @@ func TestCompletionRefillsProjectSlotWithoutRefresh(t *testing.T) {
 		{name: "ready next candidate", wantNextID: "second"},
 		{name: "new candidate identity", staleKind: "identity", wantNextID: "newly-ready"},
 		{name: "changed lane skipped", staleKind: "lane", wantNextID: "third"},
-		{name: "changed Workpad skipped", staleKind: "workpad", wantNextID: "third"},
+		{name: "changed Workpad alone permits repair", staleKind: "workpad", wantNextID: "second"},
 		{name: "changed dependency skipped", staleKind: "dependency", wantNextID: "third"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {

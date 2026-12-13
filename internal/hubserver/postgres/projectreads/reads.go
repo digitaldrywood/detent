@@ -109,30 +109,28 @@ func (r *Reader) readWorkflow(ctx context.Context, q *pgquery.Queries, org track
 			}
 		}
 	}
-	rows, err := q.BoundProjectRecord(ctx, pgquery.BoundProjectRecordParams{OrganizationID: org, ID: id})
+	row, err := q.BoundProjectRecord(ctx, pgquery.BoundProjectRecordParams{OrganizationID: org, ID: id})
 	if err != nil {
 		return projectWorkflow{}, pgcore.MapError(ctx, err)
 	}
-	if len(rows) == 0 {
-		return projectWorkflow{}, corestore.ErrNotFound
+	states := make([]tracker.NativeState, 0, len(row.StateNames))
+	positions := make(map[string]int, len(row.StateNames))
+	for i, name := range row.StateNames {
+		positions[name] = len(states)
+		states = append(states, tracker.NativeState{
+			Name:         name,
+			Terminal:     row.StateTerminals[i],
+			Dispatchable: row.StateDispatchables[i],
+			OperatorOnly: row.StateOperatorOnlys[i],
+			Transitions:  []string{},
+		})
 	}
-	states := []tracker.NativeState{}
-	positions := make(map[string]int)
-	for _, row := range rows {
-		if row.StateName == nil {
-			continue
-		}
-		i, found := positions[*row.StateName]
-		if !found {
-			i = len(states)
-			positions[*row.StateName] = i
-			states = append(states, tracker.NativeState{Name: *row.StateName, Terminal: row.StateTerminal, Dispatchable: row.StateDispatchable, OperatorOnly: row.StateOperatorOnly, Transitions: []string{}})
-		}
-		if row.TargetName != nil {
-			states[i].Transitions = append(states[i].Transitions, *row.TargetName)
+	for i, src := range row.TransitionSources {
+		if pos, ok := positions[src]; ok {
+			states[pos].Transitions = append(states[pos].Transitions, row.TransitionTargets[i])
 		}
 	}
-	record := projectWorkflow{project: rows[0].Project, settings: rows[0].ProjectSetting, states: states}
+	record := projectWorkflow{project: row.Project, settings: row.ProjectSetting, states: states}
 	if r.readOnly && r.scope != nil {
 		r.scope.remember(key, record)
 	}

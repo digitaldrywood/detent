@@ -12,9 +12,17 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres/projectreads"
 	"github.com/digitaldrywood/detent/internal/hubserver/runnerstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
+	"github.com/digitaldrywood/detent/internal/providercapacity"
 	"github.com/digitaldrywood/detent/internal/runnersession"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
+
+func (f *Session) ProviderCapacityDeclarations(ctx context.Context) ([]providercapacity.Declaration, error) {
+	if store, ok := f.Writer.(runnerstore.ProviderDeclarationReader); ok {
+		return store.ProviderCapacityDeclarations(ctx)
+	}
+	return nil, nil
+}
 
 func (f *Session) Project(ctx context.Context, id tracker.ProjectID) (corestore.Project, error) {
 	if id != f.command.Project {

@@ -8,6 +8,7 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
+	"github.com/digitaldrywood/detent/internal/hubserver/runnerfleet"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/providercapacity"
 	"github.com/digitaldrywood/detent/internal/tracker"
@@ -70,6 +71,10 @@ func ValidateTenantProviderAttempt(ctx context.Context, reader tenantstore.Reade
 		return ProviderWait("provider_incompatible", "Execution identity must match the reserved role and backend")
 	}
 	reports, err := reader.RunnerProviderReports(ctx, runnerID)
+	if err != nil {
+		return err
+	}
+	reports, err = runnerfleet.ApplyTenantProviderDeclarations(ctx, reader, reports)
 	if err != nil {
 		return err
 	}

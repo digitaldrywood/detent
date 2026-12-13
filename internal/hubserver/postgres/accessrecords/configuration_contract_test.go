@@ -17,6 +17,7 @@ import (
 )
 
 func TestConfigurationContractFencesProjectionPolicyAndCurrentGrants(t *testing.T) {
+	t.Parallel()
 	admin := pgstoretest.Template.Database(t)
 	repository, _ := pgstoretest.RepositoryFor(t, admin, pgstoretest.SmallPool())
 	now := pgstoretest.HistoryAt()
@@ -105,6 +106,9 @@ func TestConfigurationContractFencesProjectionPolicyAndCurrentGrants(t *testing.
 				for _, project := range change.Projects {
 					if _, err := w.ObserveConfiguration(t.Context(), postgres.ConfigurationObservation{OrganizationID: org, RunnerID: runner, ProjectID: project.ProjectID, ConfigRevision: project.ConfigRevision, PolicyID: project.PolicyID, Registered: true, ObservedAt: new(now.Add(time.Minute))}, authority); err != nil {
 						return err
+					}
+					if observed, err := w.ObserveConfiguration(t.Context(), postgres.ConfigurationObservation{OrganizationID: org, RunnerID: runner, ProjectID: project.ProjectID, ConfigRevision: project.ConfigRevision, PolicyID: project.PolicyID, Registered: true, ObservedAt: new(now.Add(30 * time.Second))}, authority); err != nil || observed.ObservedAt == nil || !observed.ObservedAt.Equal(now.Add(time.Minute)) {
+						t.Fatalf("older observed_at should not conflict: observed=%+v err=%v", observed, err)
 					}
 				}
 				return nil

@@ -1,6 +1,7 @@
 package entryauthority
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"net/rpc"
@@ -152,7 +153,7 @@ func Start(ctx context.Context, binding Binding, budget, requestBudget time.Dura
 	ctx, cancel := context.WithCancel(ctx)
 	p := &Parent{Files: []*os.File{childRead, childWrite}, stream: channel{reader: parentRead, writer: parentWrite, budget: budget}, cancel: cancel, done: make(chan struct{})}
 	server := rpc.NewServer()
-	authority := newAuthorityServer(ctx, binding, budget, resolve, archives)
+	authority := newAuthorityServer(ctx, binding, budget, requestBudget, resolve, archives)
 	if err := server.RegisterName("Authority", authority); err != nil {
 		close(p.done)
 		return nil, errors.Join(err, p.Close())
@@ -164,9 +165,13 @@ func Start(ctx context.Context, binding Binding, budget, requestBudget time.Dura
 	return p, nil
 }
 
-func newAuthorityServer(ctx context.Context, binding Binding, budget time.Duration, resolve Resolver, archives []Archives) *authorityServer {
+func newAuthorityServer(ctx context.Context, binding Binding, budget, requestBudget time.Duration, resolve Resolver, archives []Archives) *authorityServer {
+	contentBudget := requestBudget
+	if contentBudget <= 0 {
+		contentBudget = DefaultTenantRequestBudget
+	}
 	authority := &authorityServer{binding: binding, budget: budget, resolve: resolve, contentContext: func(deadline time.Time) (context.Context, context.CancelFunc) {
-		lookup, cancel := context.WithTimeout(ctx, budget)
+		lookup, cancel := context.WithTimeout(ctx, contentBudget)
 		lookup, end := context.WithDeadline(lookup, deadline)
 		return lookup, func() { end(); cancel() }
 	}}
@@ -207,7 +212,7 @@ func newAuthorityServer(ctx context.Context, binding Binding, budget time.Durati
 		}
 
 		authority.storeDetail = func(request DetailRequest) (attachment.ArchiveReference, error) {
-			lookup, stop := context.WithTimeout(ctx, budget)
+			lookup, stop := context.WithTimeout(ctx, contentBudget)
 			defer stop()
 			lookup, end := context.WithDeadline(lookup, request.Deadline)
 			defer end()
@@ -332,6 +337,7 @@ type ContentRequest struct {
 	Content      []byte
 	Data         []byte
 	Write        bool
+	Delete       bool
 	Reference    attachment.ArchiveReference
 	Deadline     time.Time
 }
@@ -372,10 +378,31 @@ func (s *authorityServer) ReadContent(request ContentRequest, content *[]byte) e
 	return nil
 }
 func (c *Client) PublishContent(ctx context.Context, organization string, content []byte) (attachment.ArchiveReference, error) {
-	ctx, cancel := context.WithTimeout(ctx, c.budget)
+	ctx, cancel := c.readContext(ctx)
 	defer cancel()
 	deadline, _ := ctx.Deadline()
-	return callAuthority[attachment.ArchiveReference](ctx, c, "PublishContent", ContentRequest{Organization: organization, Content: content, Deadline: deadline})
+	return callAuthorityContext[attachment.ArchiveReference](ctx, c.client, "PublishContent", ContentRequest{Organization: organization, Content: content, Deadline: deadline})
+}
+func (c *Client) PublishContentReference(ctx context.Context, organization string, ref attachment.ArchiveReference, content []byte) error {
+	if organization != c.organization || ref.Validate(organization) != nil {
+		return attachment.ErrInvalid
+	}
+	prepared, compressed, err := attachment.PrepareArchive(organization, ref.SchemaVersion, bytes.NewReader(content))
+	if err != nil {
+		return err
+	}
+	if prepared.SHA256 != ref.SHA256 || prepared.CompressedSize != ref.CompressedSize || prepared.UncompressedSize != ref.UncompressedSize || prepared.Codec != ref.Codec || prepared.Kind != ref.Kind || prepared.Retention != ref.Retention {
+		return attachment.ErrInvalid
+	}
+	_, err = c.Content(ctx, ContentRequest{Organization: organization, Reference: ref, Data: compressed, Write: true})
+	return err
+}
+func (c *Client) DeleteContent(ctx context.Context, organization string, ref attachment.ArchiveReference) error {
+	if err := attachment.CheckDeleteGuard(ctx); err != nil {
+		return err
+	}
+	_, err := c.Content(ctx, ContentRequest{Organization: organization, Reference: ref, Delete: true})
+	return err
 }
 func (c *Client) ReadContent(ctx context.Context, organization string, ref attachment.ArchiveReference) ([]byte, error) {
 	ctx, cancel := c.readContext(ctx)
@@ -392,7 +419,7 @@ func (s *authorityServer) Content(request ContentRequest, result *[]byte) error 
 	ctx, cancel := request.start()
 	defer cancel()
 	started := time.Now()
-	if s.content == nil || request.Organization != s.binding.Organization || request.Deadline.IsZero() || len(request.Data) > attachment.MaxArchiveBytes || request.Reference.Validate(s.binding.Organization) != nil {
+	if s.content == nil || request.Organization != s.binding.Organization || request.Deadline.IsZero() || (request.Write && request.Delete) || len(request.Data) > attachment.MaxArchiveBytes || request.Reference.Validate(s.binding.Organization) != nil {
 		return cloudassert.ErrInvalid
 	}
 	data, err := s.content(ctx, request)
@@ -408,7 +435,7 @@ func (c *Client) Content(ctx context.Context, request ContentRequest) ([]byte, e
 	defer cancel()
 	request.Deadline, _ = ctx.Deadline()
 	request.ReadID = 0
-	if !request.Write {
+	if !request.Write && !request.Delete {
 		request.ReadID = c.readID.Add(1)
 	}
 	data, err := callAuthorityRPC[[]byte](ctx, c.client, "Content", request, request.ReadID)
@@ -463,10 +490,10 @@ func (c *Client) StoreDetail(ctx context.Context, organization string, data []by
 	if organization != c.organization || len(data) == 0 || len(data) > attachment.MaxArchiveBytes {
 		return attachment.ArchiveReference{}, attachment.ErrInvalid
 	}
-	ctx, cancel := context.WithTimeout(ctx, c.budget)
+	ctx, cancel := c.readContext(ctx)
 	defer cancel()
 	deadline, _ := ctx.Deadline()
-	return callAuthority[attachment.ArchiveReference](ctx, c, "StoreDetail", DetailRequest{Organization: organization, Data: data, Deadline: deadline})
+	return callAuthorityContext[attachment.ArchiveReference](ctx, c.client, "StoreDetail", DetailRequest{Organization: organization, Data: data, Deadline: deadline})
 }
 
 func (c *Client) ReadDetail(ctx context.Context, organization string, ref attachment.ArchiveReference) ([]byte, error) {

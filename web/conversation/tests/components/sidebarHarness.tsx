@@ -37,6 +37,7 @@ export interface SidebarHarness {
   readonly onNavigate: ReturnType<typeof vi.fn>;
   readonly navigated: string[];
   readonly setOrganization: (name: string) => void;
+  readonly setCounts: (counts: ProjectCounts) => void;
 }
 
 /** Every shelf and override the sidebar persists, back to its first-run state. */
@@ -92,6 +93,7 @@ export async function renderSidebar(
     "/chat",
     "/chat/c/$conversationId",
     "/chat/p/$projectId",
+    "/diagnostics",
     "/settings",
     "/usage",
     "/work",
@@ -109,13 +111,18 @@ export async function renderSidebar(
   // The router resolves its first match asynchronously; without this the
   // provider's first paint is the pending frame and nothing is in the DOM.
   await (router as unknown as { load: () => Promise<void> }).load();
-  const mounted = render(<SidebarDataProvider value={data}><RouterProvider router={router as never} /></SidebarDataProvider>);
+  let providedCounts: ProjectCounts | undefined;
+  const mounted = render(<SidebarDataProvider value={data} counts={providedCounts}><RouterProvider router={router as never} /></SidebarDataProvider>);
   const setOrganization = (organizationName: string) => {
     data = { ...data, organizationName };
     publishSidebarData(data);
-    mounted.rerender(<SidebarDataProvider value={data}><RouterProvider router={router as never} /></SidebarDataProvider>);
+    mounted.rerender(<SidebarDataProvider value={data} counts={providedCounts}><RouterProvider router={router as never} /></SidebarDataProvider>);
   };
-  return { onSelect, onNewChat, onNavigate, navigated, setOrganization };
+  const setCounts = (counts: ProjectCounts) => {
+    providedCounts = counts;
+    mounted.rerender(<SidebarDataProvider value={data} counts={providedCounts}><RouterProvider router={router as never} /></SidebarDataProvider>);
+  };
+  return { onSelect, onNewChat, onNavigate, navigated, setOrganization, setCounts };
 }
 
 /** The row for a conversation, card or slim, as the copied sidebar renders it. */

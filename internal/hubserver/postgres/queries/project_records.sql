@@ -1,10 +1,28 @@
--- name: BoundProjectRecord :many
-SELECT sqlc.embed(p),sqlc.embed(s),w.name AS state_name,COALESCE(w.terminal,false)::boolean AS state_terminal,COALESCE(w.dispatchable,false)::boolean AS state_dispatchable,COALESCE(w.operator_only,false)::boolean AS state_operator_only,t.target_name
-FROM projects p JOIN project_settings s ON s.organization_id=p.organization_id AND s.project_id=p.id
-LEFT JOIN project_workflow_states w ON w.organization_id=p.organization_id AND w.project_id=p.id
-LEFT JOIN project_workflow_transitions t ON t.organization_id=w.organization_id AND t.project_id=w.project_id AND t.source_name=w.name
-WHERE p.organization_id=sqlc.arg(organization_id) AND p.id=sqlc.arg(id) AND p.deleted_at IS NULL
-ORDER BY w.board_rank,t.transition_rank;
+-- name: BoundProjectRecord :one
+SELECT sqlc.embed(p),sqlc.embed(s),
+       COALESCE(ws.state_names,ARRAY[]::text[])::text[] AS state_names,
+       COALESCE(ws.state_terminals,ARRAY[]::boolean[])::boolean[] AS state_terminals,
+       COALESCE(ws.state_dispatchables,ARRAY[]::boolean[])::boolean[] AS state_dispatchables,
+       COALESCE(ws.state_operator_onlys,ARRAY[]::boolean[])::boolean[] AS state_operator_onlys,
+       COALESCE(wt.transition_sources,ARRAY[]::text[])::text[] AS transition_sources,
+       COALESCE(wt.transition_targets,ARRAY[]::text[])::text[] AS transition_targets
+FROM projects p
+JOIN project_settings s ON s.organization_id=p.organization_id AND s.project_id=p.id
+LEFT JOIN LATERAL (
+  SELECT array_agg(w.name ORDER BY w.board_rank, w.name) AS state_names,
+         array_agg(w.terminal ORDER BY w.board_rank, w.name) AS state_terminals,
+         array_agg(w.dispatchable ORDER BY w.board_rank, w.name) AS state_dispatchables,
+         array_agg(w.operator_only ORDER BY w.board_rank, w.name) AS state_operator_onlys
+  FROM project_workflow_states w
+  WHERE w.organization_id=p.organization_id AND w.project_id=p.id
+) ws ON true
+LEFT JOIN LATERAL (
+  SELECT array_agg(t.source_name ORDER BY t.source_name, t.transition_rank, t.target_name) AS transition_sources,
+         array_agg(t.target_name ORDER BY t.source_name, t.transition_rank, t.target_name) AS transition_targets
+  FROM project_workflow_transitions t
+  WHERE t.organization_id=p.organization_id AND t.project_id=p.id
+) wt ON true
+WHERE p.organization_id=sqlc.arg(organization_id) AND p.id=sqlc.arg(id) AND p.deleted_at IS NULL;
 
 -- name: BoundProjectMetadata :one
 SELECT sqlc.embed(p),sqlc.embed(s)

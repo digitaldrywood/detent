@@ -239,7 +239,7 @@ func (s *turnState) applyRateLimit(event claudeEvent, onUpdate runner.AgentUpdat
 		bucket.Remaining = 100 - bucket.Used
 	}
 	limitType := strings.TrimSpace(info.RateLimitType)
-	bucket.WindowKind = limitType
+	bucket.WindowKind = normalizeClaudeWindowKind(limitType)
 	limits := &telemetry.RateLimits{LimitID: "claude", LimitName: "Claude"}
 	if strings.EqualFold(strings.TrimSpace(info.Status), "rejected") {
 		limits.ReachedType = limitType

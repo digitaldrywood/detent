@@ -10,6 +10,7 @@ import (
 )
 
 func TestDailySummaryTimestampMigrationPreservesOrdering(t *testing.T) {
+	t.Parallel()
 	admin := pgstoretest.Template.Database(t)
 	for table, columns := range map[string][]string{"daily_summary_preferences": {"window_end", "due_at"}, "daily_summary_receipts": {"window_end", "recorded_at"}} {
 		for _, column := range columns {

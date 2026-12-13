@@ -15,6 +15,7 @@ import (
 )
 
 func TestTenantTransactionConcurrentRevisions(t *testing.T) {
+	t.Parallel()
 	for _, isolated := range []bool{false, true} {
 		t.Run(map[bool]string{false: "same tenant", true: "two tenants"}[isolated], func(t *testing.T) {
 			r, _ := pgstoretest.RepositoryFor(t, pgstoretest.Template.Database(t), pgstoretest.SmallPool())
@@ -96,6 +97,7 @@ func TestTenantTransactionConcurrentRevisions(t *testing.T) {
 }
 
 func TestTenantTransactionReadScope(t *testing.T) {
+	t.Parallel()
 	admin := pgstoretest.Template.Database(t)
 	r, pool := pgstoretest.RepositoryFor(t, admin, pgstoretest.SmallPool())
 	pgstoretest.SeedRepository(t, r, "org_first")

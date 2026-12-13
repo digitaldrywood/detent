@@ -553,7 +553,7 @@ func testPostgresArtifactReceipts(t *testing.T, admin *sql.DB, service *Service,
 		if err != nil || len(bindings) != 1 || bindings[0].PublisherTokenID != "" {
 			t.Fatalf("artifact service bindings = %+v, error = %v", bindings, err)
 		}
-		references, err := reader.readArtifactReferences(t.Context(), hubscope.NativeScope{Organization: organization, Project: project}, reference.WorkItemID)
+		references, err := reader.readArtifactReferences(t.Context(), hubscope.NativeScope{Organization: organization, Project: project}, reference.WorkItemID, "")
 		if err != nil {
 			t.Fatal(err)
 		}

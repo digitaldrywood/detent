@@ -20,6 +20,7 @@ import (
 )
 
 func TestBillingCreditsKeepTenantBalancesAndReceipts(t *testing.T) {
+	t.Parallel()
 	admin := pgstoretest.Template.Database(t)
 	repository, _ := pgstoretest.RepositoryFor(t, admin, pgstoretest.SmallPool())
 	for _, org := range []tracker.OrganizationID{"org_first", "org_second"} {
@@ -82,6 +83,7 @@ func TestBillingCreditsKeepTenantBalancesAndReceipts(t *testing.T) {
 }
 
 func TestBillingCreditReasonUsesImmutableObjectReference(t *testing.T) {
+	t.Parallel()
 	admin := pgstoretest.Template.Database(t)
 	repository, _ := pgstoretest.RepositoryFor(t, admin, pgstoretest.SmallPool())
 	org := tracker.OrganizationID("org_credit_reason")
@@ -147,6 +149,7 @@ func TestBillingCreditReasonUsesImmutableObjectReference(t *testing.T) {
 }
 
 func TestBillingIncludedCreditsSerializeSpending(t *testing.T) {
+	t.Parallel()
 	admin := pgstoretest.Template.Database(t)
 	repository, _ := pgstoretest.RepositoryFor(t, admin, pgstoretest.SmallPool())
 	org := tracker.OrganizationID("org_first")
@@ -193,6 +196,7 @@ func TestBillingIncludedCreditsSerializeSpending(t *testing.T) {
 }
 
 func TestBillingUsageCreditReplayKeepsAllowanceAndLedgerAtomic(t *testing.T) {
+	t.Parallel()
 	admin := pgstoretest.Template.Database(t)
 	repository, _ := pgstoretest.RepositoryFor(t, admin, pgstoretest.SmallPool())
 	org := tracker.OrganizationID("org_usage_receipts")
@@ -295,6 +299,7 @@ func TestBillingUsageCreditReplayKeepsAllowanceAndLedgerAtomic(t *testing.T) {
 }
 
 func TestBillingUsageReceiptAppliesAllowanceOnce(t *testing.T) {
+	t.Parallel()
 	admin := pgstoretest.Template.Database(t)
 	repository, _ := pgstoretest.RepositoryFor(t, admin, pgstoretest.SmallPool())
 	org := tracker.OrganizationID("org_first")

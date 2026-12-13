@@ -13,14 +13,8 @@ import (
 )
 
 func TestReplaceBinaryVersionStart(t *testing.T) {
-	candidate, err := os.ReadFile("/bin/cat")
-	if err != nil {
-		t.Fatal(err)
-	}
-	old, err := os.ReadFile("/bin/true")
-	if err != nil {
-		t.Fatal(err)
-	}
+	candidate := []byte("#!/bin/sh\nexec /bin/cat \"$@\"\n")
+	old := []byte("#!/bin/sh\nexit 0\n")
 
 	for _, tt := range []struct {
 		name        string

@@ -563,9 +563,11 @@ Native `verify_fix` answers a Done issue whose `verification.state` is `pending`
 Native `file_issue` accepts `type: bug` or `type: change_request`. Reporters must provide one; other roles may omit it. `edit_item` changes the type for members, and `work_item` and `work_list` return it when set. `work_list type=change_request` filters by the stored classification independently of labels.
 
 Native `file_issue` may return `possible_duplicates` and a `challenge_token`
-without creating an issue. Repeating `file_issue` with the same `request_id` and
-content, the returned `challenge_token` and `not_duplicate_of` listing the
-challenged issue numbers creates the issue. The challenge grants no filing or
+without creating an issue. Repeating `file_issue` with the same `request_id`,
+content and the returned `challenge_token` creates the issue; optional
+`not_duplicate_of` records dismissed candidate numbers without creating any
+link, and optional `related_to` links only the specifically named candidates as
+related. The challenge grants no filing or
 issue-contract confirmation authority. See the [native filing challenge contract](hub-api.md#native-collaboration-protocol)
 for expiry, replay and related-history behavior.
 
@@ -783,6 +785,45 @@ Existing tools retain their limits and response shapes.
 ## Whole-board reads
 
 `work_board` reads the organization's whole native board in one call, for auditing whether work is moving. Arguments are optional: `project_ids` (default every readable project), `lanes` (`open`, `active` or `all`), `lane` and `exclude_lane` lists, `archived`, `completed_window` and `cursor`. The result matches `GET /api/v2/organizations/{organization}/work-board?format=compact`; see the Hub API work board section for the fields. Use `lanes: "active"` to see only dispatchable work, or `exclude_lane: ["Backlog"]` to drop a large lane while keeping its count. When a continuation has a `next_cursor`, call again with `lane: [that state]` and the cursor. Read permission is enough; worker credentials cannot call it.
+
+## Waiting for work item changes
+
+`wait_for_changes` performs a bounded read-only wait (default `timeout_seconds: 25`, maximum `30`; `0` returns immediately) on up to 32 canonical `work_item_ids` in one authorized project, reusing the hosted board change feed and permission checks without holding a database connection while idle.
+
+To avoid a race between an initial snapshot read and the first wait, call `wait_for_changes` with `timeout_seconds: 0` first to obtain a cursor at the current head, read initial snapshots with `work_list` or `work_item`, and then wait using the returned `cursor`. When bootstrapping from a single `work_item` read, you may also pass its snapshot-consistent `change_sequence` as `after_sequence`. Pass the returned `cursor` on subsequent calls and across reconnects (`cursor` and `after_sequence` are mutually exclusive). If `has_more` is `true` (even when `changes` is empty on a `timeout_seconds: 0` scan), follow the returned `cursor` to finish catching up.
+
+Request example:
+
+```json
+{
+  "project_id": "prj_example",
+  "work_item_ids": ["wi_example_1", "wi_example_2"],
+  "after_sequence": 412,
+  "timeout_seconds": 25
+}
+```
+
+Result example when a selected item changes:
+
+```json
+{
+  "project_id": "prj_example",
+  "cursor": "<signed-resumable-cursor>",
+  "sequence": 415,
+  "changes": [
+    {
+      "work_item_id": "wi_example_2",
+      "sequence": 415,
+      "topic": "work_item",
+      "kind": "upsert",
+      "state": "In Progress",
+      "entity_revision": 3
+    }
+  ]
+}
+```
+
+An idle wait returns `changes: []`, `timed_out: true`, and a fresh `cursor`. When the cursor has expired (`resync_reason: "cursor_expired"`), history was trimmed or reset past the cursor (`resync_reason: "history_gap"`), or the caller's grant version changed (`resync_reason: "permissions_changed"`), the response sets `resync_required: true` with `changes: []` and a fresh `cursor` at the current head so the client can re-read snapshots and resume. Access revocation or project deletion fails closed with an access or not-found error.
 
 ## Publish a prepared release-pick PR
 

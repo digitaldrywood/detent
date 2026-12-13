@@ -109,3 +109,12 @@ export function runnerReason(runner: FleetRunner): string | undefined {
   if (runner.health !== "healthy" && runner.health !== "online") return "Needs attention";
   return undefined;
 }
+
+const SAFE_SHELL_TOKEN = /^[A-Za-z0-9_./:@%+=,-]+$/;
+
+export function antigravitySwitchAccountCommand(home?: string): string {
+  const trimmed = home?.trim() ?? "";
+  if (trimmed === "") return "";
+  const formatted = SAFE_SHELL_TOKEN.test(trimmed) ? trimmed : `'${trimmed.replace(/'/g, "'\\''")}'`;
+  return `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 HOME=${formatted} agy`;
+}

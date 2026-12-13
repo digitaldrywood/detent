@@ -77,7 +77,7 @@ func clihangPostgresHub(t *testing.T, token string, content entryauthority.Conte
 	connection := pgtransport.Connection{User: "example_" + strings.ReplaceAll(uuid.NewString(), "-", ""), Password: uuid.NewString(), SSLMode: "disable"}
 	var address, directory string
 	if err := admin.QueryRowContext(t.Context(), `SELECT current_database(), current_setting('port')::integer,
-		COALESCE(inet_server_addr()::text, current_setting('unix_socket_directories')), current_setting('data_directory')`).Scan(
+		COALESCE(host(inet_server_addr()), current_setting('unix_socket_directories')), current_setting('data_directory')`).Scan(
 		&connection.Database, &connection.Port, &address, &directory); err != nil {
 		t.Fatal(err)
 	}
@@ -197,7 +197,11 @@ func clihangPostgresHub(t *testing.T, token string, content entryauthority.Conte
 			if err := w.RedeemRunnerEnrollment(t.Context(), enrollmentID, binding.RunnerID, binding.MachineID, now); err != nil {
 				return err
 			}
-			if err := w.RegisterMachine(t.Context(), leasestore.Machine{OrganizationID: organization, ID: string(binding.MachineID), Hostname: "example", Capacity: 2, Version: "1.0.0"}); err != nil {
+			hostname, _ := os.Hostname()
+			if hostname == "" {
+				hostname = "example"
+			}
+			if err := w.RegisterMachine(t.Context(), leasestore.Machine{OrganizationID: organization, ID: string(binding.MachineID), Hostname: hostname, Capacity: 2, Version: "1.0.0"}); err != nil {
 				return err
 			}
 			if err := w.CreateRunnerIdentity(t.Context(), runnerstore.Identity{OrganizationID: organization, RunnerID: binding.RunnerID, MachineID: binding.MachineID, TokenID: workerID, EnrollmentID: enrollmentID, DisplayName: "Example runner", Scope: "projects", State: "active", IsolationTier: string(isolation.NativeTrusted), Operations: operations, CapacityLimit: 2, ReportedCapacity: 2, ProjectIDs: []tracker.ProjectID{project}, CreatedAt: now, ExpiresAt: expires, LastHeartbeatAt: now}); err != nil {

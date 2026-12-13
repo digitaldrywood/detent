@@ -14,12 +14,16 @@ import (
 type queuedPullRequestConnector struct {
 	hydratingDispatchConnector
 	hydrated bool
+	fail     bool
 	input    connector.Issue
 }
 
 func (c *queuedPullRequestConnector) HydratePullRequest(_ context.Context, issue connector.Issue) (connector.Issue, error) {
 	c.hydrated = true
 	c.input = cloneIssue(issue)
+	if c.fail {
+		return connector.Issue{}, errors.New("PR read unavailable")
+	}
 	if issue.PullRequest != nil {
 		issue.PullRequest.HeadSHA = "current-head"
 	}
@@ -27,13 +31,24 @@ func (c *queuedPullRequestConnector) HydratePullRequest(_ context.Context, issue
 }
 
 func TestQueuedDispatchPreservesPullRequestEnrichment(t *testing.T) {
-	for _, stateName := range []string{"Rework", ""} {
-		t.Run(map[string]string{"Rework": "active lane", "": "lane removed"}[stateName], func(t *testing.T) {
+	for _, tc := range []struct {
+		name, state                 string
+		unavailable, removed, start bool
+	}{
+		{name: "active lane", state: "Rework", start: true},
+		{name: "lane removed"},
+		{name: "PR read failed during implementation", state: "Rework", unavailable: true, start: true},
+		{name: "PR read failed during landing", state: "Merging", unavailable: true},
+		{name: "current read removed the PR", state: "Rework", removed: true, start: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stateName := tc.state
 			now := time.Now()
-			cfg := normalizeConfig(Config{Project: scheduler.ProjectCandidate{ID: "project"}, MaxConcurrentAgents: 1, ActiveStates: []string{"Rework"}, TerminalStates: []string{"Done"}})
+			cfg := normalizeConfig(Config{Project: scheduler.ProjectCandidate{ID: "project"}, MaxConcurrentAgents: 1, ActiveStates: []string{"Rework", "Merging"}, TerminalStates: []string{"Done"}})
 			issue := retryTestIssue("queued", "digitaldrywood/detent#30")
 			issue.State = "Rework"
 			issue.BranchName = "detent/queued"
+			issue.PRHeadSHA = "prior-head"
 			issue.PullRequest = &connector.PullRequest{Number: 30, HeadSHA: "prior-head", State: "open"}
 			fresh := cloneIssue(issue)
 			fresh.PullRequest = nil
@@ -53,21 +68,31 @@ func TestQueuedDispatchPreservesPullRequestEnrichment(t *testing.T) {
 				t.Fatalf("request was not queued; decisions: %+v", state.SchedulerDecisions)
 			}
 			tracker.issue.State = stateName
+			tracker.fail = tc.unavailable
+			if tc.removed {
+				tracker.issue.PRVerifiedAt, tracker.issue.PRHeadSHA = now, ""
+			}
 			if err := gate.Release(held); err != nil {
 				t.Fatal(err)
 			}
 			o.dispatchGrantedRequests(t.Context(), &state, now.Add(time.Second))
-			if !tracker.hydrated || tracker.input.PullRequest == nil || tracker.input.PullRequest.HeadSHA != "prior-head" || tracker.input.BranchName != issue.BranchName {
+			if !tc.removed && (!tracker.hydrated || tracker.input.PullRequest == nil || tracker.input.PullRequest.HeadSHA != "prior-head" || tracker.input.BranchName != issue.BranchName) {
 				t.Fatalf("PR identity lost before hydration: %+v", tracker.input)
 			}
-			if tracker.input.State != stateName {
+			if !tc.removed && tracker.input.State != stateName {
 				t.Fatalf("fresh state = %q, want %q", tracker.input.State, stateName)
 			}
 			running, started := state.Running[issue.ID]
-			if started != (stateName != "") {
+			if started != tc.start {
 				t.Fatalf("started = %t for state %q", started, stateName)
 			}
-			if started && (running.Issue.PullRequest == nil || running.Issue.PullRequest.HeadSHA != "current-head") {
+			if tc.removed && (tracker.hydrated || running.Issue.PullRequest != nil || running.Issue.PRNumber != nil || running.Issue.PRHeadSHA != "") {
+				t.Fatal("grant restored a removed PR")
+			}
+			if started && tc.unavailable && (running.Issue.PRHeadSHA != "" || running.Issue.PullRequest != nil && running.Issue.PullRequest.HeadSHA != "") {
+				t.Fatal("worker inherited an unverified PR head")
+			}
+			if started && !tc.removed && !tc.unavailable && (running.Issue.PullRequest == nil || running.Issue.PullRequest.HeadSHA != "current-head") {
 				t.Fatalf("run did not receive fresh PR: %+v", running.Issue)
 			}
 			if !started && gate.PoolSnapshot().Used != 0 {

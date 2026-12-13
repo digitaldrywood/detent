@@ -2,8 +2,12 @@ package postgres
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
+	"github.com/jackc/pgx/v5"
+
+	"github.com/digitaldrywood/detent/internal/hubserver/artifactstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/leasestore"
 	"github.com/digitaldrywood/detent/internal/tracker"
@@ -38,7 +42,7 @@ func (s *session) LatestWorkItemAttemptDiff(ctx context.Context, project tracker
 	if project == "" || item == "" || source == "" {
 		return leasestore.AttemptDiff{}, corestore.ErrInvalidPage
 	}
-	return scanAttemptDiff(ctx, s.db.QueryRow(ctx, `SELECT `+attemptDiffColumns+` FROM attempt_diffs WHERE organization_id=$1 AND project_id=$2 AND work_item_id=$3 AND source=$4 ORDER BY created_at DESC,id DESC LIMIT 1`, s.organization, project, item, source))
+	return scanAttemptDiff(ctx, s.db.QueryRow(ctx, `SELECT `+attemptDiffColumns+` FROM attempt_diffs WHERE organization_id=$1 AND project_id=$2 AND work_item_id=$3 AND source=$4 AND superseded_at IS NULL ORDER BY created_at DESC,id DESC LIMIT 1`, s.organization, project, item, source))
 }
 
 func (s *session) LatestAttemptDiffSequence(ctx context.Context, attemptID, source, sourceID string) (int64, error) {
@@ -69,8 +73,91 @@ func (s *session) CreateAttemptDiff(ctx context.Context, diff leasestore.Attempt
 	if err != nil {
 		return mapError(ctx, fmt.Errorf("insert attempt diff: %w", err))
 	}
+	if _, err := s.db.Exec(ctx, `WITH active AS (
+ SELECT id,producer_fencing_token,sequence,created_at FROM attempt_diffs
+ WHERE organization_id=$1
+  AND project_id=$2
+  AND work_item_id=$3
+  AND source=$4
+  AND source_id=$5
+  AND superseded_at IS NULL
+ ORDER BY producer_fencing_token DESC,sequence DESC,created_at DESC,id DESC
+ LIMIT 17
+),
+ranked AS (
+ SELECT id,row_number() OVER (ORDER BY producer_fencing_token DESC,sequence DESC,created_at DESC,id DESC) AS rn
+ FROM active
+)
+UPDATE attempt_diffs d
+SET superseded_at=$6
+FROM ranked r
+WHERE d.organization_id=$1 AND d.id=r.id AND r.rn>1 AND d.superseded_at IS NULL`, diff.OrganizationID, diff.ProjectID, diff.WorkItemID, diff.Generation.Source, diff.Generation.ID, diff.CreatedAt); err != nil {
+		return mapError(ctx, fmt.Errorf("mark superseded attempt diffs: %w", err))
+	}
 	return nil
+}
+
+func (s *session) SupersededAttemptDiffCandidates(ctx context.Context, limit int) ([]string, error) {
+	if limit < 1 || limit > 100 {
+		return nil, corestore.ErrInvalidPage
+	}
+	rows, err := s.db.Query(ctx, `SELECT id FROM attempt_diffs
+ WHERE organization_id=$1 AND superseded_at IS NOT NULL
+ ORDER BY superseded_at ASC,id ASC
+ LIMIT $2`, s.organization, limit)
+	if err != nil {
+		return nil, mapError(ctx, err)
+	}
+	defer rows.Close()
+	ids := []string{}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, mapError(ctx, err)
+		}
+		ids = append(ids, id)
+	}
+	return ids, mapError(ctx, rows.Err())
+}
+
+func (s *session) PruneSupersededAttemptDiff(ctx context.Context, diffID string) (bool, error) {
+	if s.readOnly || diffID == "" {
+		return false, corestore.ErrInvalidPage
+	}
+	if err := s.LockArchiveAccounting(ctx); err != nil {
+		return false, err
+	}
+	var archiveID string
+	err := s.db.QueryRow(ctx, `SELECT archive_id FROM attempt_diffs
+ WHERE organization_id=$1 AND id=$2 AND superseded_at IS NOT NULL
+ FOR UPDATE`, s.organization, diffID).Scan(&archiveID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, mapError(ctx, err)
+	}
+	result, err := s.db.Exec(ctx, `DELETE FROM attempt_diffs WHERE organization_id=$1 AND id=$2`, s.organization, diffID)
+	if err != nil {
+		return false, mapError(ctx, err)
+	}
+	if result.RowsAffected() != 1 {
+		return false, nil
+	}
+	if archiveID != "" {
+		if err := s.RemoveArchiveOwner(ctx, artifactstore.ArchiveOwner{
+			OrganizationID: s.organization,
+			ArchiveID:      archiveID,
+			Kind:           "attempt-diff",
+			ID:             diffID,
+		}); err != nil {
+			return false, err
+		}
+	}
+	return true, nil
 }
 
 var _ leasestore.Reader = (*session)(nil)
 var _ leasestore.Writer = (*session)(nil)
+var _ leasestore.DiffExpiryReader = (*session)(nil)
+var _ leasestore.DiffExpiryWriter = (*session)(nil)

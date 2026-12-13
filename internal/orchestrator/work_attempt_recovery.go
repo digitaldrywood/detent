@@ -365,10 +365,6 @@ func (o *Orchestrator) queueWorkAttemptRetry(state *State, issue connector.Issue
 		RetryMode:         retryMode,
 		ResumeState:       resumeState,
 	}
-	state.Claimed[issue.ID] = Claimed{
-		Issue:     issue,
-		ClaimedAt: now,
-	}
 	receipt.Action = request.Action
 	receipt.Status = "queued"
 	receipt.Queued = true

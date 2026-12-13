@@ -86,7 +86,7 @@ func (c *authorityCodec) ReadRequestBody(body any) error {
 	}:
 		control := request.readControl()
 		id := control.ReadID
-		if content, ok := body.(*ContentRequest); ok && content.Write {
+		if content, ok := body.(*ContentRequest); ok && (content.Write || content.Delete) {
 			id = 0
 		}
 		c.mu.Lock()

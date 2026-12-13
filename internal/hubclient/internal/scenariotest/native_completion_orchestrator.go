@@ -3,6 +3,7 @@ package scenariotest
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"strings"
@@ -78,10 +79,10 @@ func RunNativeCompletionBackend(t *testing.T, h *NativeChangeHub, backend *Nativ
 	source := &NativeCompletionScheduling{Scheduler: h.Scheduler, Issue: request.Issue, Released: make(chan error, 1)}
 	orch, err := orchestrator.New(orchestrator.Config{
 		Project: scheduler.ProjectCandidate{ID: "local"}, Policy: h.Descriptor,
-		PollInterval: time.Hour, MaxConcurrentAgents: 1,
+		PollInterval: time.Hour, FailureRetryBaseDelay: time.Hour, ContinuationRetryDelay: time.Hour, MaxConcurrentAgents: 1,
 		ActiveStates: []string{"Rework", "In Progress", "Merging"}, TerminalStates: []string{"Done"},
 		AutoPromote: orchestrator.AutoPromoteConfig{HumanReview: new(false), Gate: backend.Gate},
-	}, orchestrator.Dependencies{Connector: h.Connector, Scheduling: source, Runner: backend, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	}, orchestrator.Dependencies{Connector: h.Connector, Scheduling: source, Runner: backend, Now: h.Clock, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -101,7 +102,20 @@ func RunNativeCompletionBackend(t *testing.T, h *NativeChangeHub, backend *Nativ
 			t.Fatalf("native completion runner failed: result=%+v error=%v", completed.result, completed.Err)
 		}
 	case <-testenv.WaitContext(t, t.Context()).Done():
-		t.Fatal("native completion runner did not return")
+		state, _ := orch.State(t.Context())
+		itemID := request.Execution.Recovery().Issue.WorkItemID
+		receipts, _ := h.Admin.ItemPhaseReceipts(t.Context(), itemID)
+		recovery, _ := h.Admin.Recovery(t.Context(), itemID)
+		lastPhase := "none"
+		if len(receipts) > 0 {
+			lastPhase = receipts[len(receipts)-1].Phase
+		}
+		lastAttempt := "none"
+		if len(recovery.Attempts) > 0 {
+			a := recovery.Attempts[len(recovery.Attempts)-1]
+			lastAttempt = fmt.Sprintf("id=%s status=%s failure=%+v", a.AttemptID, a.Status, a.TerminalFailure)
+		}
+		t.Fatalf("native completion runner did not return: running=%v retry=%v blocked=%v lane=%s last_phase=%s last_attempt=(%s) events=%+v", len(state.Running), state.Retry, state.Blocked, recovery.Issue.State, lastPhase, lastAttempt, state.RecentEvents)
 	}
 	select {
 	case err := <-source.Released:
@@ -301,4 +315,14 @@ func (s *NativeCompletionScheduling) ReleaseClaim(ctx context.Context, id, reaso
 	default:
 	}
 	return err
+}
+
+func TestDeadlineFinalizationContext(t *testing.T) func(context.Context, time.Duration, error) (context.Context, context.CancelFunc) {
+	t.Helper()
+	return func(ctx context.Context, _ time.Duration, cause error) (context.Context, context.CancelFunc) {
+		if deadline, ok := t.Deadline(); ok {
+			return context.WithDeadlineCause(ctx, deadline, cause)
+		}
+		return context.WithCancel(ctx)
+	}
 }

@@ -107,6 +107,14 @@ func (s *session) ArtifactReferences(ctx context.Context, project tracker.Projec
 	return artifactrecords.References(ctx, s.transactionHandle(), project, item, limit)
 }
 
+func (s *session) ArtifactReferencesByAttempt(ctx context.Context, project tracker.ProjectID, item tracker.NativeWorkItemID, attemptID string, limit int) ([]artifact.Reference, error) {
+	return artifactrecords.ReferencesByAttempt(ctx, s.transactionHandle(), project, item, attemptID, limit)
+}
+
+func (s *session) ArtifactPendingUploadsByAttempt(ctx context.Context, project tracker.ProjectID, item tracker.NativeWorkItemID, attemptID string, now time.Time, limit int) ([]artifact.PendingUpload, error) {
+	return artifactrecords.PendingUploadsByAttempt(ctx, s.transactionHandle(), project, item, attemptID, now, limit)
+}
+
 func (s *session) AppendArtifactReference(ctx context.Context, reference artifact.Reference) (artifact.Reference, error) {
 	return artifactrecords.AppendReference(ctx, s.transactionHandle(), reference)
 }

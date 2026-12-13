@@ -113,6 +113,7 @@ func finishMetricImport(t *testing.T, r *postgres.Repository, source postgres.Me
 }
 
 func TestRequestMetricImportRetainsHistoryAcrossRestart(t *testing.T) {
+	t.Parallel()
 	db := pgstoretest.Template.Database(t)
 	r, _ := pgstoretest.RepositoryFor(t, db, pgstoretest.SmallPool())
 	for index, organization := range []tracker.OrganizationID{"org_first", "org_second"} {
@@ -177,6 +178,7 @@ func TestRequestMetricImportRetainsHistoryAcrossRestart(t *testing.T) {
 }
 
 func TestRequestMetricImportRollsBackPageAndCheckpoint(t *testing.T) {
+	t.Parallel()
 	db := pgstoretest.Template.Database(t)
 	r, _ := pgstoretest.RepositoryFor(t, db, pgstoretest.SmallPool())
 	source := metricImportSource(t, db, "raw_metrics", "org_first")
@@ -228,6 +230,7 @@ func TestRequestMetricImportRollsBackPageAndCheckpoint(t *testing.T) {
 }
 
 func TestRequestMetricImportConcurrentReplay(t *testing.T) {
+	t.Parallel()
 	db := pgstoretest.Template.Database(t)
 	r, _ := pgstoretest.RepositoryFor(t, db, postgres.PoolConfig{MaxConnections: 5, ServingConnections: 1, BackgroundConnections: 3})
 	source := metricImportSource(t, db, "raw_metrics", "org_first")
@@ -287,6 +290,7 @@ func TestRequestMetricImportConcurrentReplay(t *testing.T) {
 }
 
 func TestRequestMetricImportRejectsChangedSource(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name   string
 		change func(*testing.T, *postgres.MetricsImportSource)
@@ -347,6 +351,7 @@ func TestRequestMetricImportRejectsChangedSource(t *testing.T) {
 }
 
 func TestRequestMetricImportRejectsMalformedPage(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct{ name, column, value string }{
 		{"histogram length", "histogram", "[4]"},
 		{"histogram mismatch", "count", "5"},
@@ -388,6 +393,7 @@ func TestRequestMetricImportRejectsMalformedPage(t *testing.T) {
 }
 
 func TestRequestMetricImportCheckpointIsolation(t *testing.T) {
+	t.Parallel()
 	db := pgstoretest.Template.Database(t)
 	r, pool := pgstoretest.RepositoryFor(t, db, pgstoretest.SmallPool())
 	for _, organization := range []tracker.OrganizationID{"org_first", "org_second"} {
@@ -426,6 +432,7 @@ func TestRequestMetricImportCheckpointIsolation(t *testing.T) {
 }
 
 func TestRequestMetricImportRejectsExistingHistoryAndInvalidPage(t *testing.T) {
+	t.Parallel()
 	db := pgstoretest.Template.Database(t)
 	r, _ := pgstoretest.RepositoryFor(t, db, pgstoretest.SmallPool())
 	source := metricImportSource(t, db, "raw_metrics", "org_first")

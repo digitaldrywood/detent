@@ -208,8 +208,14 @@ func TestRetiredControllerRenewsClaimsWithoutReportingOldBuild(t *testing.T) {
 		if _, err := h.scheduler.RenewClaim(t.Context(), issue.ID, time.Now()); err != nil {
 			t.Fatalf("renew active lease while resumed=%t: %v", resumed, err)
 		}
+		if reports.Load() != before {
+			t.Fatal("lease renewal triggered a machine report")
+		}
+		if err := h.scheduler.ensureNativeMachine(t.Context(), source); err != nil {
+			t.Fatal(err)
+		}
 		if sent := reports.Load() > before; sent != resumed {
-			t.Fatalf("controller machine reports after renewal: sent=%t resumed=%t", sent, resumed)
+			t.Fatalf("controller machine reports: sent=%t resumed=%t", sent, resumed)
 		}
 	}
 	resume = h.scheduler.PauseController()
@@ -678,6 +684,9 @@ func TestNativeGuardDeadlineAndRenewal(t *testing.T) {
 						return nil, errors.New("renewal disconnected")
 					}
 					body := []byte(`{}`)
+					if request.Method == http.MethodGet && strings.HasSuffix(request.URL.Path, "/artifacts") {
+						body = []byte(`[]`)
+					}
 					if strings.HasSuffix(request.URL.Path, "/renew") {
 						if budgetWait.Load() {
 							budgetRenewals.Add(1)
@@ -867,13 +876,11 @@ func TestNativeGuardDeadlineAndRenewal(t *testing.T) {
 					})
 					fixtureClient(client).requests.Store(mockTransport)
 					fixtureClient(client).renewals.Store(mockTransport)
-					if name == "guard during native finish" {
-						guarded, stopGuard, err = execution.Guard(t.Context())
-						if err != nil {
-							t.Fatal(err)
-						}
-						synctest.Wait()
+					guarded, stopGuard, err = execution.Guard(t.Context())
+					if err != nil {
+						t.Fatal(err)
 					}
+					synctest.Wait()
 					finished := make(chan error, 1)
 					go func() { finished <- scheduler.ReleaseClaim(guarded, id, "released") }()
 					<-started
@@ -1186,9 +1193,13 @@ func TestNativeDelayedResponsesPreserveSuccessor(t *testing.T) {
 			transport := executionRoundTrip(func(request *http.Request) (*http.Response, error) {
 				var payload any = policy.Approval{Policy: descriptor}
 				if request.Method == http.MethodGet && strings.Contains(request.URL.Path, "/work-items/") {
-					payload = tracker.NativeIssue{SchedulingEligible: new(true), DependencyReady: true}
-					if operation == "renew_landed" {
-						payload = tracker.NativeIssue{Terminal: true, SchedulingEligible: new(false), DependencyReady: true}
+					if strings.HasSuffix(request.URL.Path, "/artifacts") {
+						payload = []any{}
+					} else {
+						payload = tracker.NativeIssue{SchedulingEligible: new(true), DependencyReady: true}
+						if operation == "renew_landed" {
+							payload = tracker.NativeIssue{Terminal: true, SchedulingEligible: new(false), DependencyReady: true}
+						}
 					}
 				}
 				if strings.HasSuffix(request.URL.Path, "/events") {

@@ -45,7 +45,7 @@ func (s ScheduledAttributionDeps) Attribute(ctx context.Context, scope hubscope.
 	if scope.Credential.Scope == hubapi.APIScopeWorker || scope.Credential.HostedRole == "reporter" {
 		return nil, &hubapi.NativeError{Code: "insufficient_scope", Message: "Scheduled reporting requires operator authority", Status: http.StatusForbidden, PublicMessage: true}
 	}
-	if failure == nil || len(failure.PreviousGreenSHA) != 40 || len(request.Body) == 0 || len(request.Body) > 32<<10 || request.ScheduledValidation != nil || request.State != "" || request.Title != "" || request.Type != "" || request.ReportContext != nil || len(request.Assignees) != 0 || request.ChallengeToken != "" || len(request.NotDuplicateOf) != 0 || request.Priority != nil || len(request.Labels) != 0 || request.Provenance != nil || request.GitHubIssueURL != "" {
+	if failure == nil || len(failure.PreviousGreenSHA) != 40 || len(request.Body) == 0 || len(request.Body) > 32<<10 || request.ScheduledValidation != nil || request.State != "" || request.Title != "" || request.Type != "" || request.ReportContext != nil || len(request.Assignees) != 0 || request.ChallengeToken != "" || len(request.NotDuplicateOf) != 0 || len(request.RelatedTo) != 0 || request.Priority != nil || len(request.Labels) != 0 || request.Provenance != nil || request.GitHubIssueURL != "" {
 		return nil, hubapi.NativePublicInvalid("Invalid scheduled failure attribution")
 	}
 	for _, ch := range failure.PreviousGreenSHA {

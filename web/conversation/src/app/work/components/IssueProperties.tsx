@@ -27,6 +27,7 @@ import {
   managedLabels,
   prioritySections,
   relatedSections,
+  resolveAssignee,
   statusSections,
   userLabels,
   type MemberOption,
@@ -245,7 +246,7 @@ export function IssueProperties(props: IssuePropertiesProps): React.ReactElement
           />
         ) : (
           <div className={ROW_CLASS} data-testid="issue-assignee">
-            <AssigneeRowContent runner={props.runner} assignees={item.assignees} />
+            <AssigneeRowContent runner={props.runner} assignees={item.assignees} members={props.members} viewer={props.viewer} />
           </div>
         )}
 
@@ -405,9 +406,13 @@ export function IssueProperties(props: IssuePropertiesProps): React.ReactElement
 function AssigneeRowContent({
   runner,
   assignees,
+  members,
+  viewer,
 }: {
   readonly runner: string | null;
   readonly assignees: readonly string[];
+  readonly members: readonly MemberOption[];
+  readonly viewer: MemberOption | null;
 }): React.ReactElement {
   if (runner !== null) {
     return (
@@ -420,10 +425,12 @@ function AssigneeRowContent({
     );
   }
   if (assignees.length > 0) {
+    const resolved = assignees.map((assignee) => resolveAssignee(assignee, members, viewer));
+    const primary = resolved[0]!;
     return (
       <>
-        <AssigneeAvatar name={assignees[0]!} />
-        <span className="truncate">{assignees.join(", ")}</span>
+        <AssigneeAvatar name={primary.label} src={primary.avatarUrl} />
+        <span className="truncate">{resolved.map((entry) => entry.label).join(", ")}</span>
       </>
     );
   }
@@ -572,7 +579,10 @@ function AssigneePicker(props: PickerProps): React.ReactElement {
         ) : option.key === "none" ? (
           <NoAssigneeGlyph />
         ) : (
-          <AssigneeAvatar name={option.label} />
+          <AssigneeAvatar
+            name={option.label}
+            src={resolveAssignee(option.key, props.members, props.viewer).avatarUrl}
+          />
         ),
         (action) => {
           props.onOpenChange(false);
@@ -589,7 +599,7 @@ function AssigneePicker(props: PickerProps): React.ReactElement {
       triggerTestId="issue-assignee"
       triggerClassName={ROW_ACTION_CLASS}
       triggerDisabled={props.saving}
-      trigger={<AssigneeRowContent runner={props.runner} assignees={props.item.assignees} />}
+      trigger={<AssigneeRowContent runner={props.runner} assignees={props.item.assignees} members={props.members} viewer={props.viewer} />}
       placeholder="Assign to…"
       hint="A"
       label="Assign"

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/changerequest"
+	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
@@ -162,15 +163,19 @@ func (s *RecordReader) ReadChangeVersionRecord(ctx context.Context, organization
 }
 
 func (s *RecordReader) SelectedChangeDetail(ctx context.Context, scope hubscope.NativeScope, item, id string, now time.Time) (tracker.ChangeDetail, error) {
-	return s.selectedChangeDetail(ctx, scope, item, id, now, false)
+	return s.selectedChangeDetail(ctx, scope, item, id, now, false, false)
+}
+
+func (s *RecordReader) SelectedChangeDetailForLanding(ctx context.Context, scope hubscope.NativeScope, item, id string, now time.Time) (tracker.ChangeDetail, error) {
+	return s.selectedChangeDetail(ctx, scope, item, id, now, false, scope.Credential.Scope == hubapi.APIScopeWorker)
 }
 
 func (s *RecordReader) SelectedCandidateChangeSummary(ctx context.Context, scope hubscope.NativeScope, item, id string, now time.Time) (tracker.ChangeSummary, error) {
-	detail, err := s.selectedChangeDetail(ctx, scope, item, id, now, true)
+	detail, err := s.selectedChangeDetail(ctx, scope, item, id, now, true, scope.Credential.Scope == hubapi.APIScopeWorker)
 	return detail.Summary, err
 }
 
-func (s *RecordReader) selectedChangeDetail(ctx context.Context, scope hubscope.NativeScope, item, id string, now time.Time, candidateOnly bool) (tracker.ChangeDetail, error) {
+func (s *RecordReader) selectedChangeDetail(ctx context.Context, scope hubscope.NativeScope, item, id string, now time.Time, candidateOnly, useVersionPolicy bool) (tracker.ChangeDetail, error) {
 	change, err := s.ReadChangeRecord(ctx, scope, item, id)
 	if err != nil {
 		return tracker.ChangeDetail{}, err
@@ -243,6 +248,7 @@ func (s *RecordReader) selectedChangeDetail(ctx context.Context, scope hubscope.
 			version.LandingQuality = landed.Quality
 		}
 		result.Versions = append(result.Versions, version)
+		describeImplementation(&result.Change, version)
 	}
 	for _, row := range evidence {
 		raw, err := content.Evidence(ctx, row)
@@ -284,6 +290,9 @@ func (s *RecordReader) selectedChangeDetail(ctx context.Context, scope hubscope.
 		return tracker.ChangeDetail{}, hubapi.ProjectRecordError(err)
 	}
 	policyID, reviewPolicyID := changerequest.CurrentPolicyIdentities(current, currentApproval.Policy, currentApproval.ReviewPolicy)
+	if useVersionPolicy && current != nil && current.PolicyID != "" && current.ReviewPolicy.ID != "" && current.Policy.Gates.LandingMode != gate.LandingRollingBarrier {
+		policyID, reviewPolicyID = current.PolicyID, current.ReviewPolicy.ID
+	}
 	result.Summary, err = s.deps.SummarizeChangeWithAuditDispositions(ctx, scope, result, policyID, reviewPolicyID, now, false)
 	if err == nil {
 		err = s.LoadChangeExternalRecord(ctx, scope, tracker.NativeWorkItemID(item), &result)
@@ -427,6 +436,7 @@ func (s *RecordReader) HydrateCurrentChangeDetailSelection(ctx context.Context, 
 		return tracker.ChangeDetail{}, corestore.ErrInvalidPage
 	}
 	detail := tracker.ChangeDetail{Change: change, Versions: []tracker.ChangeVersion{ChangeVersionResponse(version)}}
+	describeImplementation(&detail.Change, version)
 	for _, row := range evidence {
 		if row.OrganizationID != scope.Organization || row.ChangeID != changeRecord.ID {
 			return tracker.ChangeDetail{}, corestore.ErrTenantMismatch

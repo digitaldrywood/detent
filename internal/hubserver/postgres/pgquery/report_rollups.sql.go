@@ -12,6 +12,24 @@ import (
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
+const deleteActivityTypicalRollups = `-- name: DeleteActivityTypicalRollups :exec
+DELETE FROM report_activity_typical_rollups
+WHERE organization_id = $1
+  AND project_id = $2
+  AND window_days = $3
+`
+
+type DeleteActivityTypicalRollupsParams struct {
+	OrganizationID tracker.OrganizationID
+	ProjectID      tracker.ProjectID
+	WindowDays     int32
+}
+
+func (q *Queries) DeleteActivityTypicalRollups(ctx context.Context, arg DeleteActivityTypicalRollupsParams) error {
+	_, err := q.db.Exec(ctx, deleteActivityTypicalRollups, arg.OrganizationID, arg.ProjectID, arg.WindowDays)
+	return err
+}
+
 const deleteReportHourlyActorsRange = `-- name: DeleteReportHourlyActorsRange :exec
 DELETE FROM report_hourly_actors
 WHERE organization_id = $1
@@ -58,6 +76,43 @@ func (q *Queries) DeleteReportHourlyRollupsRange(ctx context.Context, arg Delete
 		arg.ProjectID,
 		arg.RangeFrom,
 		arg.RangeTo,
+	)
+	return err
+}
+
+const insertActivityTypicalRollup = `-- name: InsertActivityTypicalRollup :exec
+INSERT INTO report_activity_typical_rollups (
+    organization_id, project_id, window_days, lane_name,
+    sample_count, seconds_sum, p50_seconds, p90_seconds, partial, refreshed_at
+)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+`
+
+type InsertActivityTypicalRollupParams struct {
+	OrganizationID tracker.OrganizationID
+	ProjectID      tracker.ProjectID
+	WindowDays     int32
+	LaneName       string
+	SampleCount    int32
+	SecondsSum     float64
+	P50Seconds     float64
+	P90Seconds     float64
+	Partial        bool
+	RefreshedAt    time.Time
+}
+
+func (q *Queries) InsertActivityTypicalRollup(ctx context.Context, arg InsertActivityTypicalRollupParams) error {
+	_, err := q.db.Exec(ctx, insertActivityTypicalRollup,
+		arg.OrganizationID,
+		arg.ProjectID,
+		arg.WindowDays,
+		arg.LaneName,
+		arg.SampleCount,
+		arg.SecondsSum,
+		arg.P50Seconds,
+		arg.P90Seconds,
+		arg.Partial,
+		arg.RefreshedAt,
 	)
 	return err
 }
@@ -284,6 +339,61 @@ func (q *Queries) ListActiveReportProjects(ctx context.Context, arg ListActiveRe
 			return nil, err
 		}
 		items = append(items, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listActivityTypicalRollups = `-- name: ListActivityTypicalRollups :many
+SELECT project_id, lane_name, sample_count, seconds_sum, p50_seconds, p90_seconds, partial, refreshed_at
+FROM report_activity_typical_rollups
+WHERE organization_id = $1
+  AND project_id = ANY($2::text[])
+  AND window_days = $3
+ORDER BY project_id, lane_name
+`
+
+type ListActivityTypicalRollupsParams struct {
+	OrganizationID tracker.OrganizationID
+	ProjectIds     []string
+	WindowDays     int32
+}
+
+type ListActivityTypicalRollupsRow struct {
+	ProjectID   tracker.ProjectID
+	LaneName    string
+	SampleCount int32
+	SecondsSum  float64
+	P50Seconds  float64
+	P90Seconds  float64
+	Partial     bool
+	RefreshedAt time.Time
+}
+
+func (q *Queries) ListActivityTypicalRollups(ctx context.Context, arg ListActivityTypicalRollupsParams) ([]ListActivityTypicalRollupsRow, error) {
+	rows, err := q.db.Query(ctx, listActivityTypicalRollups, arg.OrganizationID, arg.ProjectIds, arg.WindowDays)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListActivityTypicalRollupsRow{}
+	for rows.Next() {
+		var i ListActivityTypicalRollupsRow
+		if err := rows.Scan(
+			&i.ProjectID,
+			&i.LaneName,
+			&i.SampleCount,
+			&i.SecondsSum,
+			&i.P50Seconds,
+			&i.P90Seconds,
+			&i.Partial,
+			&i.RefreshedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err

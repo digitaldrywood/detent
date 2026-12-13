@@ -100,6 +100,7 @@ func (m tenantMutation) check(t *testing.T, r *postgres.Repository, committed bo
 }
 
 func TestTenantTransactionClaimAndCompletionAtomicity(t *testing.T) {
+	t.Parallel()
 	for _, phase := range []string{"claim", "completion"} {
 		for _, stop := range []string{"item", "event", "receipt", "cancellation", "canceled failure", "stale fence", "commit"} {
 			t.Run(phase+"/"+stop, func(t *testing.T) {
@@ -208,6 +209,7 @@ func TestTenantTransactionClaimAndCompletionAtomicity(t *testing.T) {
 }
 
 func TestTenantTransactionIsolation(t *testing.T) {
+	t.Parallel()
 	r, _ := pgstoretest.RepositoryFor(t, pgstoretest.Template.Database(t), pgstoretest.SmallPool())
 	for _, org := range []tracker.OrganizationID{"org_first", "org_second"} {
 		pgstoretest.SeedRepository(t, r, org)
@@ -253,6 +255,7 @@ func TestTenantTransactionIsolation(t *testing.T) {
 }
 
 func TestTenantTransactionPrimaryFailure(t *testing.T) {
+	t.Parallel()
 	for _, code := range []string{"40001", "40P01"} {
 		for _, stage := range []string{"statement", "commit"} {
 			t.Run(code+"/"+stage, func(t *testing.T) {

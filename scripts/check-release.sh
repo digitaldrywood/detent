@@ -12,7 +12,13 @@ if ! [[ "$procs" =~ ^[1-9][0-9]*$ ]]; then
 fi
 if [ "$#" -gt 1 ]; then
     case "$2" in
-        assets) make assets ;;
+        assets)
+            if [ "${ASSETS_PREPARED:-false}" = true ] && [ -f static/app/conversation/app.js ] && [ -f static/css/output.css ] && [ -f static/release-notes.json ]; then
+                printf 'Assets already prepared; skipping rebuild.\n'
+            else
+                make assets
+            fi
+            ;;
         app) make check-app APP_PREPARED=true TEST_PROCS="$procs" ;;
         generated) make check-generated TEST_PROCS="$procs" ;;
         migrations) make check-migrations ;;
@@ -24,19 +30,36 @@ if [ "$#" -gt 1 ]; then
         lint) make lint TEST_PROCS="$procs" ;;
         race)
             trap cleanup_disposable_postgres EXIT
-            start_disposable_postgres release 1024
-            make -o generate-docs test-race TEST_PROCS="$procs" RACE_TEST_TIMEOUT=15m
+            start_disposable_postgres race 1024
+            race_pkgs=(./...)
+            if [ -n "${DETENT_RACE_SHARD:-}" ] && ordered=$(python3 scripts/check-release.py race-packages) && [ -n "$ordered" ]; then
+                race_pkgs=()
+                while IFS= read -r pkg; do race_pkgs+=("$pkg"); done <<< "$ordered"
+            fi
+            make -o generate-docs test-race TEST_PROCS="$procs" TEST_PARALLEL="${TEST_PARALLEL:-$procs}" RACE_TEST_TIMEOUT="${RACE_TEST_TIMEOUT:-14m}" RACE_PKGS="${race_pkgs[*]}"
+            ;;
+        hubserver-shard)
+            trap cleanup_disposable_postgres EXIT
+            start_disposable_postgres hubserver 2048
+            pattern=$(python3 scripts/check-release.py hubserver-shard "${DETENT_HUBSERVER_SHARD:?DETENT_HUBSERVER_SHARD required}")
+            env -u DETENT_API_TOKEN go test -p 1 -parallel "${TEST_PARALLEL:-12}" -timeout="${HUBSERVER_TEST_TIMEOUT:-5m}" -run "$pattern" ./internal/hubserver
             ;;
         subprocess-lifecycle) env -u DETENT_API_TOKEN go test -race ./internal/claudecode ./internal/codex -run '^(TestRunTurnCancellationKillsChildProcessGroup|TestRunTurnDetectsExitedParentWithInheritedStdout|TestLocalTransportCloseKillsChildProcessGroup|TestLocalTransportReapsChildAfterParentExits)$' -count=20 -timeout=5m ;;
         full)
             trap cleanup_disposable_postgres EXIT
-            start_disposable_postgres release 1024
-            make -o generate-docs test TEST_PROCS="$procs" TEST_TIMEOUT=25m
+            start_disposable_postgres release 2048
+            pkgs=()
+            if ordered=$(python3 scripts/check-release.py full-packages) && [ -n "$ordered" ]; then
+                while IFS= read -r pkg; do pkgs+=("$pkg"); done <<< "$ordered"
+            else
+                pkgs=(./...)
+            fi
+            make -o generate-docs test TEST_PROCS="$procs" TEST_PARALLEL="${TEST_PARALLEL:-$procs}" TEST_TIMEOUT="${TEST_TIMEOUT:-14m}" TEST_PKGS="${pkgs[*]}"
             ;;
         security) make security ;;
         browser)
             trap cleanup_disposable_postgres EXIT
-            start_disposable_postgres release 1024
+            start_disposable_postgres browser 1024
             specs=()
             if selection=$(python3 scripts/check-release.py browser-specs) && [ -n "$selection" ]; then
                 while IFS= read -r spec; do specs+=("$spec"); done <<< "$selection"
@@ -53,9 +76,7 @@ fi
 started=$SECONDS
 finish_release() {
     local result=$1
-    cleanup_disposable_postgres
     printf 'check-release finished: exit=%s wall=%ss\n' "$result" "$((SECONDS - started))"
 }
 trap 'finish_release "$?"' EXIT
-start_disposable_postgres release 1024
 python3 scripts/check-release.py "$procs"

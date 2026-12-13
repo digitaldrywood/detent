@@ -125,6 +125,13 @@ func NormalizeCriterionEvidence(result *ValidatorResult, criteria []string, tree
 		entry.Reference = strings.TrimSpace(entry.Reference)
 		entry.Behavior = strings.TrimSpace(entry.Behavior)
 
+		if entry.RestatesImplementation {
+			entry.Kind = EvidenceNotVerified
+			if entry.Behavior == "" {
+				entry.Behavior = "Test restates the implementation instead of asserting the criterion's behavior"
+			}
+		}
+
 		if entry.Kind == EvidenceReceipt {
 			for _, id := range entry.ReceiptIDs {
 				if _, isAttachment := attachments[id]; isAttachment {
@@ -155,16 +162,17 @@ func NormalizeCriterionEvidence(result *ValidatorResult, criteria []string, tree
 				}
 			}
 		case EvidenceReceipt:
-			bound := false
-			if len(entry.ReceiptIDs) > 0 && result.HeadSHA != "" {
+			bound := len(entry.ReceiptIDs) > 0 && result.HeadSHA != ""
+			if bound {
 				for _, id := range entry.ReceiptIDs {
-					if cmd, ok := commands[id]; ok && cmd.Command != "" && cmd.ExitCode == 0 && !cmd.InstanceFailure() &&
-						cmd.HeadSHA == result.HeadSHA && cmd.TreeSHA != "" && (tree == "" || cmd.TreeSHA == tree) {
-						entry.HeadSHA = cmd.HeadSHA
-						entry.TreeSHA = cmd.TreeSHA
-						bound = true
+					cmd, ok := commands[id]
+					if !ok || cmd.Command == "" || cmd.ExitCode != 0 || cmd.InstanceFailure() ||
+						cmd.HeadSHA != result.HeadSHA || cmd.TreeSHA == "" || (tree != "" && cmd.TreeSHA != tree) {
+						bound = false
 						break
 					}
+					entry.HeadSHA = cmd.HeadSHA
+					entry.TreeSHA = cmd.TreeSHA
 				}
 			}
 			if !bound {

@@ -13,7 +13,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/digitaldrywood/detent/internal/hubserver/conversations"
+	"github.com/digitaldrywood/detent/internal/hubserver/conversations/contenthttp"
 
 	"github.com/labstack/echo/v4"
 
@@ -562,7 +562,7 @@ func (s AttachmentRecords) PrepareWorkItemAttachmentReferences(ctx context.Conte
 		body string
 		ids  *[]string
 	}{{plan.PreviousContent, &result.Previous}, {body, &result.Current}} {
-		references, err := conversations.CloudContentAttachmentReferences(source.body, scope)
+		references, err := contenthttp.CloudContentAttachmentReferences(source.body, scope)
 		if err != nil {
 			return result, err
 		}

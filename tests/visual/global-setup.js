@@ -1,13 +1,19 @@
 const { startHostedHubController } = require("./hosted-hub");
+const { startEntryPreviewController } = require("./entry-preview");
 
 module.exports = async function globalSetup() {
-  if (process.env.DETENT_HOSTED_PREVIEW_CONTROLLER) {
-    return async () => {};
+  const [hubController, entryController] = await Promise.all([
+    process.env.DETENT_HOSTED_PREVIEW_CONTROLLER ? Promise.resolve(null) : startHostedHubController(),
+    process.env.DETENT_ENTRY_PREVIEW_CONTROLLER ? Promise.resolve(null) : startEntryPreviewController(),
+  ]);
+  if (hubController) {
+    process.env.DETENT_HOSTED_PREVIEW_CONTROLLER = hubController.url;
+    process.env.DETENT_HOSTED_PREVIEW_CONTROLLER_LOG = hubController.logPath;
   }
-  const controller = await startHostedHubController();
-  process.env.DETENT_HOSTED_PREVIEW_CONTROLLER = controller.url;
-  process.env.DETENT_HOSTED_PREVIEW_CONTROLLER_LOG = controller.logPath;
+  if (entryController) {
+    process.env.DETENT_ENTRY_PREVIEW_CONTROLLER = entryController.url;
+  }
   return async () => {
-    await controller.stop();
+    await Promise.all([hubController?.stop(), entryController?.stop()]);
   };
 };

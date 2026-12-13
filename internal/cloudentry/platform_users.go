@@ -33,7 +33,7 @@ func (s *Service) platformUsersJSON(c echo.Context) error {
 	if err != nil {
 		return c.JSON(http.StatusServiceUnavailable, map[string]string{"code": "unavailable", "message": "User search is temporarily unavailable"})
 	}
-	return c.JSON(http.StatusOK, pagePlatformUsers(result, c.QueryParams()))
+	return c.JSON(http.StatusOK, platformusers.Page(result, c.QueryParams()))
 }
 
 func (s *Service) searchPlatformUsers(ctx context.Context, query platformusers.Query) (_ platformusers.Result, resultErr error) {

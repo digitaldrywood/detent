@@ -124,15 +124,16 @@ func TestPlatformAuthorization(t *testing.T) {
 			name     string
 			browser  *browser
 			subject  string
+			email    string
 			status   int
 			location string
 		}{
-			{"anonymous", anonymous, "", map[bool]int{true: http.StatusSeeOther, false: http.StatusUnauthorized}[page], map[bool]string{true: "/auth/oidc/start?return=%2Fplatform"}[page]},
-			{"customer", customer, "user_alice", http.StatusForbidden, ""},
-			{"support session identity", impersonation, "user_alice", http.StatusForbidden, ""},
-			{"staff organization session", scoped, "user_staff", http.StatusOK, ""},
-			{"staff", staff, "user_staff", http.StatusOK, ""},
-			{"support staff", support, "user_support", http.StatusOK, ""},
+			{"anonymous", anonymous, "", "", map[bool]int{true: http.StatusSeeOther, false: http.StatusUnauthorized}[page], map[bool]string{true: "/auth/oidc/start?return=%2Fplatform"}[page]},
+			{"customer", customer, "user_alice", "alice@example.test", http.StatusForbidden, ""},
+			{"support session identity", impersonation, "user_alice", "support@example.test", http.StatusForbidden, ""},
+			{"staff organization session", scoped, "user_staff", "staff@example.test", http.StatusOK, ""},
+			{"staff", staff, "user_staff", "staff@example.test", http.StatusOK, ""},
+			{"support staff", support, "user_support", "support@example.test", http.StatusOK, ""},
 		} {
 			t.Run(test.name+" "+route, func(t *testing.T) {
 				response, body := test.browser.Get(route)
@@ -140,7 +141,7 @@ func TestPlatformAuthorization(t *testing.T) {
 					t.Fatalf("GET %s = %d %q: %s", route, response.StatusCode, response.Header.Get("Location"), body)
 				}
 				if page && test.status == http.StatusForbidden {
-					assertEntryFallback(t, test.browser, body)
+					assertEntryFallback(t, test.browser, body, test.email)
 					for _, action := range []string{`href="/organizations" class="entry-button entry-primary">Return to organization`, `href="/organizations" class="entry-button">Sign in again`} {
 						if !strings.Contains(body, action) {
 							t.Fatalf("denied page lost action %s: %s", action, body)
@@ -503,7 +504,7 @@ type fanOutTransport struct {
 }
 
 func (f *fanOutTransport) RoundTrip(request *http.Request) (*http.Response, error) {
-	if strings.HasPrefix(request.URL.Path, "/internal/v1/attachments/") {
+	if strings.HasPrefix(request.URL.Path, "/internal/v1/attachments/") || request.URL.Path == "/internal/v1/diff-bodies/prune" {
 		recorder := httptest.NewRecorder()
 		recorder.WriteHeader(http.StatusServiceUnavailable)
 		return recorder.Result(), nil

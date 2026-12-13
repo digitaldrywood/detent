@@ -142,6 +142,14 @@ it("joins reported versions by runner ID and keeps capacity and slot tones intac
   expect(screen.getByText("1 runner behind the Hub")).toBeTruthy();
   expect(screen.queryByText("unused fleet version")).toBeNull();
   const slots = [...view.container.querySelectorAll("[data-slot-state]")].map((slot) => slot.getAttribute("data-slot-state"));
+  const freeSlot = view.container.querySelector('[data-slot-state="free"]')!;
+  const freeLegendSwatch = within(screen.getByLabelText("Slot legend")).getByText("Free").querySelector("span")!;
+  for (const indicator of [freeSlot, freeLegendSwatch]) {
+    expect(indicator.className).toContain("border-muted-foreground");
+    expect(indicator.className).toContain("bg-muted-foreground/20");
+    expect(indicator.className).not.toContain("border-border");
+    expect(indicator.className).not.toContain("bg-background");
+  }
   view.rerender(<CapacityPanel runners={capacityRunners} appUpdates={null} />);
   expect(screen.queryByText("v1.2.3")).toBeNull();
   expect(screen.queryByText(/behind the Hub/)).toBeNull();
@@ -541,4 +549,52 @@ it.each(["success", "failure"] as const)("keeps pending fleet capacity out of th
   } else {
     expect(await screen.findByText("Runner capacity is unavailable. Refresh to try again.")).toBeTruthy();
   }
+});
+
+it("keeps sidebar badge and Diagnostics page in sync when last_tick_at is null or partial across projects", async () => {
+  const twoProjects = [
+    { id: "prj_ticked", name: "Ticked project", profile: "native", can_write: true },
+    { id: "prj_unticked", name: "Unticked project", profile: "native", can_write: true },
+  ];
+  mocks.bootstrap.projects = twoProjects;
+  const tickedFinding = { ...original, id: "hf_ticked", severity: "attention", summary: "Ticked attention finding", subject: { kind: "project", id: "prj_ticked", project_id: "prj_ticked" }, resolved_at: null };
+  const staleFinding = { ...original, id: "hf_stale", severity: "attention", summary: "Unticked stale finding", subject: { kind: "project", id: "prj_unticked", project_id: "prj_unticked" }, resolved_at: null };
+
+  // Case 1: every project has last_tick_at: null — neither Diagnostics nor sidebar shows findings.
+  mocks.http.listHealthFindings.mockImplementation(async (projectId: string) => ({
+    items: projectId === "prj_ticked" ? [tickedFinding] : [staleFinding],
+    last_tick_at: null,
+    change_sequence: 1,
+  }));
+  function SidebarBadgeProbe() {
+    const items = useSidebarFindings(twoProjects);
+    return <span data-testid="sidebar-badge-count">{items.length}</span>;
+  }
+  const view = render(
+    <HealthFindingsProvider projects={twoProjects}>
+      <SidebarBadgeProbe />
+      <DiagnosticsRoute />
+    </HealthFindingsProvider>,
+  );
+  await screen.findByText(/Findings have not been checked yet\./);
+  expect(screen.getByTestId("sidebar-badge-count").textContent).toBe("0");
+  expect(screen.queryByText(tickedFinding.summary)).toBeNull();
+  expect(screen.queryByText(staleFinding.summary)).toBeNull();
+  view.unmount();
+
+  // Case 2: one project has a tick and another has last_tick_at: null — both show the ticked project's finding.
+  mocks.http.listHealthFindings.mockImplementation(async (projectId: string) => ({
+    items: projectId === "prj_ticked" ? [tickedFinding] : [staleFinding],
+    last_tick_at: projectId === "prj_ticked" ? health.last_tick_at : null,
+    change_sequence: 2,
+  }));
+  render(
+    <HealthFindingsProvider projects={twoProjects}>
+      <SidebarBadgeProbe />
+      <DiagnosticsRoute />
+    </HealthFindingsProvider>,
+  );
+  await screen.findByText(tickedFinding.summary);
+  await waitFor(() => expect(screen.getByTestId("sidebar-badge-count").textContent).toBe("1"));
+  expect(screen.queryByText(staleFinding.summary)).toBeNull();
 });

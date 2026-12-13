@@ -2,6 +2,7 @@ package executionapi
 
 import (
 	"context"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
@@ -20,6 +21,7 @@ import (
 type DiffDeps struct {
 	Repository     tenantstore.Repository
 	Now            func() time.Time
+	Logger         *slog.Logger
 	HTTPError      func(echo.Context, error, ...any) error
 	InvalidRequest func(echo.Context, error) error
 	Details        func() attachment.DetailStore

@@ -167,14 +167,14 @@ func ImportEscapes(ctx context.Context, tx pgcore.Transaction, records []eventst
 }
 
 func ImportEvents(ctx context.Context, tx pgcore.Transaction, records []EventProjectionImport) (int, error) {
-	b := NewBatch(tx.Organization, "event_id,run_id,attempt_id,project_id,work_item_id,payload_object_key,payload_sha256,legacy_key,legacy_sha,"+reportEventProjectionColumns, "text", "text", "text", "text", "text", "text", "text", "text", "text", "bigint", "text", "text", "text", "text", "boolean", "text", "text", "boolean", "boolean", "text", "text", "text", "double precision", "text", "text", "bigint", "double precision", "double precision", "double precision", "text", "bigint", "text", "text", "text", "text")
+	b := NewBatch(tx.Organization, "event_id,run_id,attempt_id,project_id,work_item_id,payload_object_key,payload_sha256,legacy_key,legacy_sha,"+reportEventProjectionColumns, "text", "text", "text", "text", "text", "text", "text", "text", "text", "bigint", "text", "text", "text", "text", "boolean", "text", "text", "boolean", "boolean", "text", "text", "text", "double precision", "text", "text", "bigint", "double precision", "double precision", "double precision", "text", "bigint", "text", "text", "text", "text", "text", "timestamptz", "integer", "text")
 	for _, r := range records {
 		e, p := r.Event, r.Event.Report
 		legacyKey, legacySHA := "", ""
 		if r.Legacy != nil {
 			legacyKey, legacySHA = r.Legacy.PayloadObjectKey, r.Legacy.PayloadSHA256
 		}
-		b.Add(append([]any{e.ID, e.RunID, e.AttemptID, e.ProjectID, e.WorkItemID, e.PayloadObjectKey, e.PayloadSHA256, legacyKey, legacySHA}, EventProjectionFields(p)...)...)
+		b.Add(append([]any{e.ID, e.RunID, e.AttemptID, e.ProjectID, e.WorkItemID, e.PayloadObjectKey, e.PayloadSHA256, legacyKey, legacySHA}, EventProjectionArgs(p)...)...)
 	}
 	var count, legacy, hydrated int
 	err := tx.DB.QueryRow(ctx, b.Source()+`, anchors AS MATERIALIZED (
@@ -192,9 +192,13 @@ UPDATE report_event_facts f SET process_evidence_status=source.process_evidence_
 	}
 	if _, err := tx.DB.Exec(ctx, b.Source()+`UPDATE report_event_facts f SET phase_timing_status=CASE WHEN f.phase_timing_status='' THEN source.phase_timing_status ELSE f.phase_timing_status END,
  activity_stage=CASE WHEN f.activity_stage='' THEN source.activity_stage ELSE f.activity_stage END,
- activity_no_change_status=CASE WHEN f.activity_stage='' THEN source.activity_no_change_status ELSE f.activity_no_change_status END
+ activity_no_change_status=CASE WHEN f.activity_stage='' THEN source.activity_no_change_status ELSE f.activity_no_change_status END,
+ runtime_phase=CASE WHEN f.phase_timing_live='' THEN source.runtime_phase ELSE f.runtime_phase END,
+ phase_started_at=CASE WHEN f.phase_timing_live='' THEN source.phase_started_at ELSE f.phase_started_at END,
+ phases_dropped=CASE WHEN f.phase_timing_live='' THEN source.phases_dropped ELSE f.phases_dropped END,
+ phase_timing_live=CASE WHEN f.phase_timing_live='' THEN source.phase_timing_live ELSE f.phase_timing_live END
  FROM source JOIN collaboration_events e ON e.organization_id=$1 AND e.id=source.event_id AND e.project_id=source.project_id AND e.work_item_id=source.work_item_id AND e.run_id=source.run_id AND e.attempt_id=source.attempt_id
- WHERE f.organization_id=$1 AND f.event_id=source.event_id AND ((f.phase_timing_status='' AND source.phase_timing_status<>'') OR (f.activity_stage='' AND source.activity_stage<>'')) AND ((e.payload_object_key,e.payload_sha256)=(source.payload_object_key,source.payload_sha256) OR (source.legacy_sha<>'' AND (e.payload_object_key,e.payload_sha256)=(source.legacy_key,source.legacy_sha)))`, b.args...); err != nil {
+ WHERE f.organization_id=$1 AND f.event_id=source.event_id AND ((f.phase_timing_status='' AND source.phase_timing_status<>'') OR (f.activity_stage='' AND source.activity_stage<>'') OR (f.phase_timing_live='' AND source.phase_timing_live<>'')) AND ((e.payload_object_key,e.payload_sha256)=(source.payload_object_key,source.payload_sha256) OR (source.legacy_sha<>'' AND (e.payload_object_key,e.payload_sha256)=(source.legacy_key,source.legacy_sha)))`, b.args...); err != nil {
 		return 0, pgcore.MapError(ctx, err)
 	}
 	if err := mergeReportFacts(ctx, tx, b, "report_event_facts", "event_id,"+reportEventProjectionColumns, "event_id"); err != nil {
@@ -208,7 +212,8 @@ UPDATE report_event_facts f SET process_evidence_status=source.process_evidence_
  SELECT * FROM incoming ORDER BY attempt_id ON CONFLICT(organization_id,attempt_id) DO UPDATE SET
  first_event_id=CASE WHEN (SELECT sequence FROM collaboration_events WHERE organization_id=$1 AND id=EXCLUDED.first_event_id)<(SELECT sequence FROM collaboration_events WHERE organization_id=$1 AND id=report_attempt_facts.first_event_id) THEN EXCLUDED.first_event_id ELSE report_attempt_facts.first_event_id END,
  latest_event_id=CASE WHEN (SELECT sequence FROM collaboration_events WHERE organization_id=$1 AND id=EXCLUDED.latest_event_id)>(SELECT sequence FROM collaboration_events WHERE organization_id=$1 AND id=report_attempt_facts.latest_event_id) THEN EXCLUDED.latest_event_id ELSE report_attempt_facts.latest_event_id END,
- outcome_event_id=CASE WHEN report_attempt_facts.outcome_event_id IS NULL THEN EXCLUDED.outcome_event_id WHEN EXCLUDED.outcome_event_id IS NOT NULL AND (SELECT (recorded_at,sequence) FROM collaboration_events WHERE organization_id=$1 AND id=EXCLUDED.outcome_event_id)<(SELECT (recorded_at,sequence) FROM collaboration_events WHERE organization_id=$1 AND id=report_attempt_facts.outcome_event_id) THEN EXCLUDED.outcome_event_id ELSE report_attempt_facts.outcome_event_id END`, b.args...)
+ outcome_event_id=CASE WHEN report_attempt_facts.outcome_event_id IS NULL THEN EXCLUDED.outcome_event_id WHEN EXCLUDED.outcome_event_id IS NOT NULL AND (SELECT (recorded_at,sequence) FROM collaboration_events WHERE organization_id=$1 AND id=EXCLUDED.outcome_event_id)<(SELECT (recorded_at,sequence) FROM collaboration_events WHERE organization_id=$1 AND id=report_attempt_facts.outcome_event_id) THEN EXCLUDED.outcome_event_id ELSE report_attempt_facts.outcome_event_id END,
+ events_compacted=CASE WHEN (SELECT sequence FROM collaboration_events WHERE organization_id=$1 AND id=EXCLUDED.latest_event_id)>(SELECT sequence FROM collaboration_events WHERE organization_id=$1 AND id=report_attempt_facts.latest_event_id) THEN false ELSE report_attempt_facts.events_compacted END`, b.args...)
 	return legacy, pgcore.MapError(ctx, err)
 }
 

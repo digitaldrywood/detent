@@ -2,7 +2,9 @@ package nativechange
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"strings"
 
 	"github.com/digitaldrywood/detent/internal/hubclient/changesource"
 	"github.com/digitaldrywood/detent/internal/hubclient/checkpoint"
@@ -44,6 +46,31 @@ func (e *nativeExecution) RecoverChangeSource(ctx context.Context) (workspace.Ch
 	return changesource.Recover(ctx, e.claim.source.NativeClient(), e.claim.lease.WorkItemID, sourceAuthority{e}, phase)
 }
 
+func (e *nativeExecution) PriorChangeDiff(ctx context.Context, version tracker.ChangeVersion) string {
+	if version.AttemptID == "" {
+		return ""
+	}
+	diff, err := e.claim.source.NativeClient().StoredDiff(ctx, e.claim.lease.WorkItemID, version.AttemptID, tracker.DiffSourceAttempt, 0)
+	if err != nil || diff == nil || diff.BaseSHA != version.BaseSHA || diff.HeadSHA != version.HeadSHA {
+		return ""
+	}
+	const limit = 16 << 10
+	var body strings.Builder
+	for _, file := range diff.Files {
+		if len(file.Patch) > 4<<10 {
+			file.Patch = ""
+			file.Truncated = true
+		}
+		raw, err := json.Marshal(file)
+		if err != nil || body.Len()+len(raw)+1 > limit {
+			break
+		}
+		body.Write(raw)
+		body.WriteByte('\n')
+	}
+	return body.String()
+}
+
 func publishedChangeSourceSupersedes(detail tracker.ChangeDetail, selected string, recovery tracker.NativeRecovery) bool {
 	return checkpoint.SourceSupersedes(detail, selected, recovery)
 }
@@ -52,9 +79,21 @@ func (e *nativeExecution) requireRecoveredSource(detail tracker.ChangeDetail, di
 	if e.recoveredSource == nil || detail.Change.ID == e.recoveredSource.ChangeID && detail.Change.CurrentVersion == e.recoveredSource.VersionID {
 		return nil
 	}
+	if detail.Change.ID != e.recoveredSource.ChangeID {
+		return errors.New("the current Change version differs from the recovered source; reconcile the newer version before publishing")
+	}
+	expectedBase := diff.BaseSHA
+	if diff.HeadSHA != "" && diff.HeadSHA == diff.BaseSHA && len(diff.Files) == 0 {
+		for _, recovered := range detail.Versions {
+			if recovered.ID == e.recoveredSource.VersionID && recovered.HeadSHA == diff.HeadSHA && recovered.BaseSHA != "" && recovered.BaseSHA != recovered.HeadSHA {
+				expectedBase = recovered.BaseSHA
+				break
+			}
+		}
+	}
 	for _, version := range detail.Versions {
-		if detail.Change.ID == e.recoveredSource.ChangeID && version.ID == detail.Change.CurrentVersion && version.AttemptID == e.data.AttemptID && version.RunID == e.data.RunID &&
-			version.HeadSHA == diff.HeadSHA && version.BaseSHA == diff.BaseSHA && version.PolicyID == e.data.PolicyID {
+		if version.ID == detail.Change.CurrentVersion && version.AttemptID == e.data.AttemptID && version.RunID == e.data.RunID &&
+			version.HeadSHA == diff.HeadSHA && version.BaseSHA == expectedBase && version.PolicyID == e.data.PolicyID {
 			return nil
 		}
 	}
@@ -62,10 +101,8 @@ func (e *nativeExecution) requireRecoveredSource(detail tracker.ChangeDetail, di
 }
 
 func (e *nativeExecution) recoverLocalChangeSource(ctx context.Context, version tracker.ChangeVersion) (tracker.ChangeSourceCapture, error) {
-	recovery := e.Recovery()
-	owner := recovery.SourceAttempt()
-	if owner == nil || owner.Checkpoint == nil || owner.MachineID != recovery.Lease.MachineID || owner.Checkpoint.HeadSHA != version.HeadSHA || owner.Checkpoint.Availability != "available" || owner.Checkpoint.Storage != "local_only" && !owner.Checkpoint.GitRef() || e.changeSource == nil {
-		return tracker.ChangeSourceCapture{}, errors.New("retained source is unavailable; verify the exact local checkpoint on its source runner before recapture")
+	if e.changeSource == nil {
+		return tracker.ChangeSourceCapture{}, errors.New("exact local Change source is unavailable")
 	}
 	capture, err := e.changeSource(ctx, version.BaseSHA, version.HeadSHA)
 	if err != nil {

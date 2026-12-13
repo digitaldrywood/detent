@@ -14,6 +14,7 @@ import (
 )
 
 func TestBillingEventOwnersAdvancePastCompletedPage(t *testing.T) {
+	t.Parallel()
 	admin := pgstoretest.Template.Database(t)
 	repository, _ := pgstoretest.RepositoryFor(t, admin, pgstoretest.SmallPool())
 	org := tracker.OrganizationID("org_billing_events")

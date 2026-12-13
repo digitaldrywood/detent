@@ -104,13 +104,15 @@ func (s *Landing) LandChangeRecord(c echo.Context) error {
 		return s.deps.NativeAPIError(c, err)
 	}
 	var reviewedPolicy hubrecords.CurrentChangePolicyRows
-	err = s.deps.Repository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
-		var err error
-		reviewedPolicy, err = changerules.ReadCurrentChangePolicyRows(ctx, r, scope)
-		return err
-	})
-	if err != nil {
-		return s.deps.NativeAPIError(c, hubapi.ProjectRecordError(err))
+	if scope.Credential.Scope != hubapi.APIScopeWorker {
+		err = s.deps.Repository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
+			var err error
+			reviewedPolicy, err = changerules.ReadCurrentChangePolicyRows(ctx, r, scope)
+			return err
+		})
+		if err != nil {
+			return s.deps.NativeAPIError(c, hubapi.ProjectRecordError(err))
+		}
 	}
 	detail, err := s.deps.SelectedChangeDetail(ctx, scope, c.Param("item"), change.ID, now)
 	if err != nil {
@@ -295,12 +297,14 @@ func (s *Landing) LandChangeRecord(c echo.Context) error {
 			if !reflect.DeepEqual(currentProject, project) {
 				return corestore.ErrRevisionConflict
 			}
-			policyRows, err := changerules.ReadCurrentChangePolicyRows(ctx, w, scope)
-			if err != nil {
-				return err
-			}
-			if !reflect.DeepEqual(policyRows, reviewedPolicy) {
-				return hubapi.PolicyMismatch("Current approved policy changed; the reviewed version must be republished")
+			if scope.Credential.Scope != hubapi.APIScopeWorker {
+				policyRows, err := changerules.ReadCurrentChangePolicyRows(ctx, w, scope)
+				if err != nil {
+					return err
+				}
+				if !reflect.DeepEqual(policyRows, reviewedPolicy) {
+					return hubapi.PolicyMismatch("Current approved policy changed; the reviewed version must be republished")
+				}
 			}
 			if scope.Credential.Scope == hubapi.APIScopeWorker {
 				locker, ok := w.(leasestore.FencedLeaseLocker)

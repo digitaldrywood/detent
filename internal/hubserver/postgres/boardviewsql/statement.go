@@ -145,6 +145,10 @@ func boardViewStateRows() string {
 
 func CompletionCountsSQL(project, audience, excludeWorkspace, at string) string {
 	clock := "coalesce(" + at + "::timestamptz,statement_timestamp())"
+	workspaceFilter := "AND (NOT " + excludeWorkspace + "::boolean OR NOT 'detent:workspace'=ANY(coalesce(b.page_labels,'{}')))"
+	if excludeWorkspace == "true" {
+		workspaceFilter = "AND NOT ('detent:workspace'=ANY(coalesce(b.page_labels,'{}'::text[])))"
+	}
 	return `SELECT CASE WHEN GROUPING(b.state)=1 THEN 'total' ELSE 'lane' END AS kind,coalesce(b.state,'') AS state,
  CASE WHEN GROUPING(b.archived)=1 THEN 'all' ELSE b.archived::text END AS archive_scope,
  count(*) FILTER (WHERE b.state='Done' AND b.closed_at >= ` + clock + `-interval '1 hour') AS shipped_1h,
@@ -157,7 +161,7 @@ func CompletionCountsSQL(project, audience, excludeWorkspace, at string) string 
  WHERE b.organization_id=$1 AND b.project_id=` + project + ` AND b.page_ready AND b.terminal AND b.state IN ('Done','Cancelled')
  AND b.closed_at>=` + clock + `-interval '168 hours'
  AND b.closed_at<=` + clock + `
- AND (NOT ` + excludeWorkspace + `::boolean OR NOT 'detent:workspace'=ANY(coalesce(b.page_labels,'{}')))
+ ` + workspaceFilter + `
  AND (` + audience + `::text='' OR b.actor_principal_id=` + audience + ` AND EXISTS(SELECT 1 FROM issues i
   WHERE i.organization_id=$1 AND i.project_id=b.project_id AND i.native_id=b.work_item_id AND i.actor_principal_id=` + audience + ` OFFSET 0))
  GROUP BY GROUPING SETS ((),(b.state),(b.archived),(b.archived,b.state))`

@@ -98,12 +98,6 @@ type workflowLaneBlockedRecoveryMetadata struct {
 	WorkAttemptID           int64     `json:"work_attempt_id,omitempty"`
 	AttemptNumber           int       `json:"attempt_number,omitempty"`
 	AttemptError            string    `json:"attempt_error,omitempty"`
-
-	StaleRework *staleReworkEvidence `json:"stale_rework,omitempty"`
-}
-
-func (m workflowLaneBlockedRecoveryMetadata) intentResumable() bool {
-	return m.IntentResumable || m.Resumable
 }
 
 type workflowLaneActionSignatureMetadata struct {
@@ -203,10 +197,14 @@ func (o *Orchestrator) updateIssueStateByIDWithMetadataMode(
 			return err
 		}
 	}
-	if normalizeState(targetState) == normalizeState(blockedStatusState) && reason != string(store.WorkAttemptTerminalOperatorStopped) && reason != "operator_move" {
+	if normalizeState(targetState) == normalizeState(blockedStatusState) {
 		action := explicitHumanAction(issue)
 		if signal, ok := workpad.SignalFromComment(metadata.ReasonDetail, "", ""); ok && signal != nil && signal.Invalid == nil {
 			action = signal.HumanAction
+		}
+		stopped := reason == string(store.WorkAttemptTerminalOperatorStopped) && metadata.BlockedRecovery != nil && metadata.BlockedRecovery.Owner == blockedRecoveryOwnerOperator
+		if stopped || reason == "operator_move" && metadata.Provenance.Basis == provenance.BasisAuthenticatedHuman {
+			action = "An operator stopped this work. Resume it when ready."
 		}
 		if strings.TrimSpace(action) == "" {
 			return errors.New("Blocked requires an explicit typed human action or operator stop")

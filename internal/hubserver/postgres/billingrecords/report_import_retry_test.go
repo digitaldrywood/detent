@@ -36,6 +36,7 @@ func (trace *deadlockVictimTrace) TraceQueryEnd(_ context.Context, _ *pgx.Conn, 
 }
 
 func TestReportUsageImportRetriesDeadlockVictim(t *testing.T) {
+	t.Parallel()
 	admin := pgstoretest.Template.Database(t)
 	config := pgstoretest.SmallPool()
 	repository, pool := pgstoretest.RepositoryFor(t, admin, config)

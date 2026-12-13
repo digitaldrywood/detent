@@ -86,7 +86,7 @@ func (s *session) createWorkItem(ctx context.Context, record corestore.WorkItem,
 		return corestore.WorkItem{}, mapError(ctx, err)
 	}
 	created := corestore.WorkItem(row)
-	if err := s.recordBoardDelta(created.ProjectID, viewstore.BoardDelta{WorkItemID: created.NativeID, Topic: "work_item", EntityID: string(created.NativeID), EntityRevision: new(created.Revision), Kind: "upsert", RelatedID: string(created.NativeID)}); err != nil {
+	if err := s.recordBoardDelta(created.ProjectID, viewstore.BoardDelta{WorkItemID: created.NativeID, Topic: "work_item", EntityID: string(created.NativeID), EntityRevision: new(created.Revision), Kind: "upsert", Status: workItemStateStatus(created.WorkflowStateName), RelatedID: string(created.NativeID)}); err != nil {
 		return corestore.WorkItem{}, err
 	}
 	if err := s.recordBoardDelta(created.ProjectID, viewstore.BoardDelta{Topic: "human_action", EntityID: string(created.NativeID), EntityRevision: new(created.Revision), Kind: "upsert", RelatedID: string(created.NativeID)}); err != nil {
@@ -163,7 +163,7 @@ func (s *session) updateWorkItem(ctx context.Context, record corestore.WorkItem,
 		}
 	}
 	if !reflect.DeepEqual(workItemDeliveryValues(previous), workItemDeliveryValues(current)) {
-		if err := s.recordBoardDelta(current.ProjectID, viewstore.BoardDelta{WorkItemID: current.NativeID, Topic: "work_item", EntityID: string(current.NativeID), EntityRevision: new(current.Revision), Kind: "upsert", RelatedID: string(current.NativeID)}); err != nil {
+		if err := s.recordBoardDelta(current.ProjectID, viewstore.BoardDelta{WorkItemID: current.NativeID, Topic: "work_item", EntityID: string(current.NativeID), EntityRevision: new(current.Revision), Kind: "upsert", Status: workItemStateStatus(current.WorkflowStateName), RelatedID: string(current.NativeID)}); err != nil {
 			return corestore.WorkItem{}, err
 		}
 	}
@@ -256,6 +256,13 @@ func optionalTime(value time.Time) *time.Time {
 		return nil
 	}
 	return &value
+}
+
+func workItemStateStatus(state *string) string {
+	if state == nil {
+		return ""
+	}
+	return *state
 }
 
 func (s *session) CompareAndSwapSourceRecovery(ctx context.Context, item corestore.WorkItem, runner, version string) error {

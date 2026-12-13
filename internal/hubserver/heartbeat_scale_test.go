@@ -767,8 +767,15 @@ func TestHeartbeatClaimSkipsUnknownLegacySource(t *testing.T) {
 	requireNativeStatus(t, response, http.StatusOK)
 	var lease tracker.NativeLease
 	decodeHubResponse(t, response, &lease)
+	if lease.WorkItemID != unknown.WorkItemID {
+		t.Fatalf("claimed %s, want %s", lease.WorkItemID, unknown.WorkItemID)
+	}
+	requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/leases/"+string(lease.ID)+"/release", r.redemption.Credential, tracker.NativeLeaseMutation{FencingToken: lease.FencingToken, Reason: "released"}), http.StatusNoContent)
+	response = performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/claims", r.redemption.Credential, providerClaim(r, known, "known-candidate"))
+	requireNativeStatus(t, response, http.StatusOK)
+	decodeHubResponse(t, response, &lease)
 	if lease.WorkItemID != known.WorkItemID {
-		t.Fatalf("claimed %s, want %s", lease.WorkItemID, known.WorkItemID)
+		t.Fatalf("known dirty source was not eligible: got=%s want=%s", lease.WorkItemID, known.WorkItemID)
 	}
 	requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/leases/"+string(lease.ID)+"/release", r.redemption.Credential, tracker.NativeLeaseMutation{FencingToken: lease.FencingToken, Reason: "released"}), http.StatusNoContent)
 	response = performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/claims", r.redemption.Credential, providerClaim(r, clean, "clean-candidate"))
@@ -843,7 +850,7 @@ func TestReleasedExecutionPollingPaginatesPendingCleanup(t *testing.T) {
 				previous := runnerFromRoutingRecord(record, now, urgent)
 				expectedRouting, expectedRevision = previous.Routing, previous.Revision
 				var direct runnerauth.RoutingSnapshot
-				if err := readRunnerResponseRouting(t.Context(), reader, record.Record.Identity, &direct); err != nil {
+				if err := runnerfleet.ReadRunnerResponseRouting(t.Context(), reader, record.Record.Identity, &direct, ""); err != nil {
 					return err
 				}
 				if direct.Revision != expectedRevision || !reflect.DeepEqual(direct.Routing, expectedRouting) || direct.RepositoryListRequest != repositoryRequest.RequestID {

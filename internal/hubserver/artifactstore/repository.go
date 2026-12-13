@@ -54,6 +54,8 @@ type Reader interface {
 	ArtifactServices(context.Context, tracker.ProjectID) ([]artifact.Binding, error)
 	ArtifactReference(context.Context, tracker.ProjectID, tracker.NativeWorkItemID, string, int64) (artifact.Reference, error)
 	ArtifactReferences(context.Context, tracker.ProjectID, tracker.NativeWorkItemID, int) ([]artifact.Reference, error)
+	ArtifactReferencesByAttempt(context.Context, tracker.ProjectID, tracker.NativeWorkItemID, string, int) ([]artifact.Reference, error)
+	ArtifactPendingUploadsByAttempt(context.Context, tracker.ProjectID, tracker.NativeWorkItemID, string, time.Time, int) ([]artifact.PendingUpload, error)
 	ArchiveObject(context.Context, string) (ArchiveObject, error)
 	ArchiveObjectByReference(context.Context, attachment.ArchiveReference) (ArchiveObject, error)
 	ArchiveBytes(context.Context) (int64, error)

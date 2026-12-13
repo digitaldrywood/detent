@@ -99,6 +99,12 @@ func TestNativeSourceRework(t *testing.T) {
 		{name: "implementation rework", want: true, change: func(c *NativeChange) { c.ImplementationReview, c.Validator = c.Validator, nil }},
 		{name: "audit rework", want: true, change: func(c *NativeChange) {
 			c.Validator = nil
+			c.SecurityAudit = &tracker.SecurityAuditReview{VersionID: "v2", Verdict: "rework", Run: securityaudit.Run{HeadSHA: "head2",
+				Findings: []securityaudit.Finding{{ID: "finding_example", Severity: "high", Path: "example.go", Body: "Correct the authorization check"}},
+			}}
+		}},
+		{name: "current audit verdict without details requests another review", want: true, change: func(c *NativeChange) {
+			c.Validator = nil
 			c.SecurityAudit = &tracker.SecurityAuditReview{VersionID: "v2", Verdict: "rework", Run: securityaudit.Run{HeadSHA: "head2"}}
 		}},
 		{name: "wait", change: func(c *NativeChange) { c.Validator.Verdict = "wait" }},
@@ -277,6 +283,7 @@ func TestReplacementImplementationVerifiesCheckoutAfterHook(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping slow checkout hook verification test in -short mode")
 	}
+	t.Parallel()
 	for _, tc := range []struct {
 		name      string
 		hook      string
@@ -299,6 +306,7 @@ func TestReplacementImplementationVerifiesCheckoutAfterHook(t *testing.T) {
 		{name: "hook hid a skip-worktree edit", hook: "git update-index --skip-worktree README.md && printf 'hidden\\n' >> README.md"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			source := initRunnerSourceRepo(t)
 			remote := gitfixture.AddOrigin(t, source, runRunnerGit)
 			base := strings.TrimSpace(runRunnerGit(t, source, "rev-parse", "HEAD"))

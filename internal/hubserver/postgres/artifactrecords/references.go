@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 
@@ -36,6 +37,55 @@ func References(ctx context.Context, tx pgcore.Transaction, project tracker.Proj
 	result := make([]artifact.Reference, 0, len(rows))
 	for _, row := range rows {
 		result = append(result, artifactReferenceRecord(row))
+	}
+	return result, nil
+}
+
+func ReferencesByAttempt(ctx context.Context, tx pgcore.Transaction, project tracker.ProjectID, item tracker.NativeWorkItemID, attemptID string, limit int) ([]artifact.Reference, error) {
+	if project == "" || item == "" || !artifact.ValidID(attemptID, "attempt") || limit < 1 || limit > 64 {
+		return nil, corestore.ErrInvalidPage
+	}
+	rows, err := tx.Queries.ArtifactReferenceListLatestByAttempt(ctx, pgquery.ArtifactReferenceListLatestByAttemptParams{OrganizationID: tx.Organization, ProjectID: project, WorkItemID: string(item), AttemptID: attemptID, PageLimit: int32(limit)})
+	if err != nil {
+		return nil, pgcore.MapError(ctx, err)
+	}
+	result := make([]artifact.Reference, 0, len(rows))
+	for _, row := range rows {
+		result = append(result, artifactReferenceRecord(row))
+	}
+	return result, nil
+}
+
+func PendingUploadsByAttempt(ctx context.Context, tx pgcore.Transaction, project tracker.ProjectID, item tracker.NativeWorkItemID, attemptID string, now time.Time, limit int) ([]artifact.PendingUpload, error) {
+	if project == "" || item == "" || !artifact.ValidID(attemptID, "attempt") || now.IsZero() || limit < 1 || limit > 64 {
+		return nil, corestore.ErrInvalidPage
+	}
+	rows, err := tx.Queries.ArtifactAttemptPendingUploads(ctx, pgquery.ArtifactAttemptPendingUploadsParams{
+		OrganizationID: tx.Organization,
+		ProjectID:      project,
+		WorkItemID:     string(item),
+		AttemptID:      attemptID,
+		Now:            recordTime(now),
+		PageLimit:      int32(limit),
+	})
+	if err != nil {
+		return nil, pgcore.MapError(ctx, err)
+	}
+	result := make([]artifact.PendingUpload, 0, len(rows))
+	for _, row := range rows {
+		result = append(result, artifact.PendingUpload{
+			Scope: artifact.Scope{
+				OrganizationID: string(row.OrganizationID),
+				ProjectID:      string(row.ProjectID),
+				WorkItemID:     row.WorkItemID,
+				RunID:          row.RunID,
+				AttemptID:      row.AttemptID,
+			},
+			ServiceID:  row.ServiceID,
+			ArtifactID: row.ArtifactID,
+			Kind:       row.Kind,
+			State:      row.State,
+		})
 	}
 	return result, nil
 }

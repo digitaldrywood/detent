@@ -13,7 +13,7 @@ import (
 
 func TestLeaseStartRefusalTenantIsolationAndContract(t *testing.T) {
 	t.Parallel()
-	admin := pgstoretest.Template.Template.Database(t)
+	admin := pgstoretest.Template.Database(t)
 	r, _ := pgstoretest.RepositoryFor(t, admin, pgstoretest.SmallPool())
 
 	baseAt := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)

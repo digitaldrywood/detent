@@ -356,7 +356,6 @@ test("open chat reconnects after a Hub restart and replays the gap once", async 
   await expect(page.getByTestId("user-turn")).toHaveCount(2);
   await expect(page.getByTestId("assistant-turn")).toHaveCount(2);
   await expect(page.getByTestId("message-retry")).toHaveCount(0);
-  await page.screenshot({ path: test.info().outputPath("chat-reconnected.png") });
 });
 
 test("a Luna turn abandoned by restart offers Retry and clears sending", async ({ page }) => {
@@ -372,7 +371,6 @@ test("a Luna turn abandoned by restart offers Retry and clears sending", async (
   expect(response.status).toBe(204);
   const retry = page.getByTestId("message-retry");
   await expect(retry).toBeVisible();
-  await page.screenshot({ path: test.info().outputPath("chat-retry-after-restart.png") });
   expect(page.url()).toBe(url);
   expect(await page.evaluate(() => window.restartMarker)).toBe(true);
   const snapshot = await hubAPI(page, "GET", conversationPath(currentConversation(page)));
@@ -695,7 +693,7 @@ test.describe("first-slice review corrections", () => {
   });
 });
 
-test("archives native work, finds retained history, and restores from the archived list", async ({ page }, testInfo) => {
+test("archives native work, finds retained history, and restores from the archived list", async ({ page }) => {
   const errors = watchConsole(page);
   await openChat(page);
   const project = `/projects/${hub.fixture.project_id}`;
@@ -713,7 +711,6 @@ test("archives native work, finds retained history, and restores from the archiv
   await expect(page.getByRole("button", { name: "Restore issue", exact: true })).toBeEnabled();
   await expect(page.getByTestId("issue-identifier")).toContainText("Archived");
   await expect(page.getByText("This issue remains readable after archive.", { exact: true })).toBeVisible();
-  await page.screenshot({ path: testInfo.outputPath("archived-issue.png") });
   const history = await hubAPI(page, "GET", `${project}/work-items/${item}/history`);
   expect(history.status).toBe(200);
   expect(JSON.stringify(history.payload)).toContain('"operation":"archive"');
@@ -727,7 +724,6 @@ test("archives native work, finds retained history, and restores from the archiv
   await page.reload();
   await expect(page.getByTestId("work-archived")).toHaveAttribute("aria-pressed", "true");
   await expect(page.getByTestId("list-tab-closed")).toHaveAttribute("aria-pressed", "true");
-  await page.screenshot({ path: testInfo.outputPath("archived-list.png") });
   await page.getByText("Retain completed archive history", { exact: true }).click();
   await page.getByRole("button", { name: "Restore issue", exact: true }).click();
   await expect(page.getByRole("button", { name: "Archive issue", exact: true })).toBeEnabled();

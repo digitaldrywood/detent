@@ -12,6 +12,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubrecords"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
+	"github.com/digitaldrywood/detent/internal/hubserver/policystore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/policy"
 	"github.com/digitaldrywood/detent/internal/tracker"
@@ -26,17 +27,26 @@ type VersionAuthority struct {
 
 func (a VersionAuthority) Prepare(ctx context.Context, scope hubscope.NativeScope, change tracker.ChangeRequest, request tracker.PublishChangeVersion, _ time.Time) (hubrecords.ChangeVersionApproval, error) {
 	var rows hubrecords.CurrentChangePolicyRows
+	var pinnedRevision policystore.Revision
+	hasPinnedRevision := false
 	unreported := false
 	err := a.Repository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
 		var err error
-		rows, err = ReadCurrentChangePolicyRows(ctx, r, scope)
+		if scope.Credential.Scope == hubapi.APIScopeWorker {
+			rows, err = hubrecords.ReadChangeSummaryPolicyRows(ctx, r, scope)
+		} else {
+			rows, err = ReadCurrentChangePolicyRows(ctx, r, scope)
+		}
 		if err != nil || request.PolicyID == "" || request.PolicyID == rows.Project.PolicyID {
 			return err
 		}
-		_, err = r.ProjectPolicyRevision(ctx, scope.Project, request.PolicyID)
+		pinnedRevision, err = r.ProjectPolicyRevision(ctx, scope.Project, request.PolicyID)
 		if errors.Is(err, corestore.ErrNotFound) {
 			unreported = true
 			return nil
+		}
+		if err == nil {
+			hasPinnedRevision = true
 		}
 		return err
 	})
@@ -45,6 +55,14 @@ func (a VersionAuthority) Prepare(ctx context.Context, scope hubscope.NativeScop
 	}
 	if unreported {
 		return hubrecords.ChangeVersionApproval{}, a.Reject(hubapi.NativePublicInvalid("Change configuration has not been reported for this project"), "version_validation", "policy_id")
+	}
+	if scope.Credential.Scope == hubapi.APIScopeWorker {
+		if hasPinnedRevision {
+			rows.Project = pinnedRevision
+		}
+		if rows.HasReview && rows.Review.PolicyRevisionID != rows.Project.PolicyID {
+			rows.HasReview = false
+		}
 	}
 	result, err := HydrateCurrentChangeVersionApproval(ctx, a.Content, scope, rows, request.PolicyID, a.DefaultReviewPolicy)
 	if err != nil {
@@ -57,14 +75,19 @@ func (a VersionAuthority) Prepare(ctx context.Context, scope hubscope.NativeScop
 }
 
 func (a VersionAuthority) Authorize(ctx context.Context, w tenantstore.Writer, scope hubscope.NativeScope, change tracker.ChangeRequest, request tracker.PublishChangeVersion, prepared hubrecords.ChangeVersionApproval, _ time.Time) error {
-	rows, err := ReadCurrentChangePolicyRows(ctx, w, scope)
-	if err != nil {
-		return err
+	if scope.Credential.Scope != hubapi.APIScopeWorker {
+		rows, err := ReadCurrentChangePolicyRows(ctx, w, scope)
+		if err != nil {
+			return err
+		}
+		if rows.Project.PolicyID != prepared.Policy.ID || rows.HasReview && rows.Review.ReviewPolicyID != prepared.ReviewPolicy.ID || !rows.HasReview && a.DefaultReviewPolicy(prepared.Policy).ID != prepared.ReviewPolicy.ID {
+			return hubapi.PolicyMismatch("Current approved Change policy changed during publication")
+		}
+		if request.PolicyID != prepared.Policy.ID {
+			return corestore.ErrTenantMismatch
+		}
 	}
-	if rows.Project.PolicyID != prepared.Policy.ID || rows.HasReview && rows.Review.ReviewPolicyID != prepared.ReviewPolicy.ID || !rows.HasReview && a.DefaultReviewPolicy(prepared.Policy).ID != prepared.ReviewPolicy.ID {
-		return hubapi.PolicyMismatch("Current approved Change policy changed during publication")
-	}
-	if change.OrganizationID != scope.Organization || change.ProjectID != scope.Project || change.WorkItemID == "" || request.PolicyID != prepared.Policy.ID {
+	if change.OrganizationID != scope.Organization || change.ProjectID != scope.Project || change.WorkItemID == "" {
 		return corestore.ErrTenantMismatch
 	}
 	return nil

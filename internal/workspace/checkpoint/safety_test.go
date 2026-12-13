@@ -327,3 +327,49 @@ func TestBlobEncodedPEMPrivateKeys(t *testing.T) {
 		})
 	}
 }
+
+func TestPathAllowed(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name string
+		path string
+		want bool
+	}{
+		{name: "ordinary source file", path: "internal/workspace/change_source.go", want: true},
+		{name: "tracked skill document", path: ".detent/skills/refresh-openapi-consumers.md", want: true},
+		{name: "nested skill document", path: ".detent/skills/nested/guide.md", want: true},
+		{name: "skill env example", path: ".detent/skills/.env.example", want: true},
+		{name: "detent root", path: ".detent", want: false},
+		{name: "detent environment", path: ".detent/environment.md", want: false},
+		{name: "detent environment uppercase", path: ".DETENT/ENVIRONMENT.MD", want: false},
+		{name: "detent tmp", path: ".detent/tmp/scratch.txt", want: false},
+		{name: "detent worker tmp", path: ".detent/worker-tmp/attempt/scratch.txt", want: false},
+		{name: "detent notes", path: ".detent/notes.md", want: false},
+		{name: "detent lessons", path: ".detent/lessons.md", want: false},
+		{name: "detent quarantine", path: ".detent/quarantine/old/file.txt", want: false},
+		{name: "detent hook logs", path: ".detent/hook-logs/run.log", want: false},
+		{name: "detent validation", path: ".detent/validation/1/test.png", want: false},
+		{name: "skill env secret", path: ".detent/skills/.env", want: false},
+		{name: "skill env local", path: ".detent/skills/.env.local", want: false},
+		{name: "skill ssh key", path: ".detent/skills/id_rsa", want: false},
+		{name: "skill pem", path: ".detent/skills/cert.pem", want: false},
+		{name: "skill key", path: ".detent/skills/tls.key", want: false},
+		{name: "skill p12", path: ".detent/skills/store.p12", want: false},
+		{name: "skill tmp", path: ".detent/skills/tmp/scratch.md", want: false},
+		{name: "skill node_modules", path: ".detent/skills/node_modules/pkg/index.js", want: false},
+		{name: "skill git", path: ".detent/skills/.git/config", want: false},
+		{name: "skill ssh dir", path: ".detent/skills/.ssh/config", want: false},
+		{name: "skill secrets dir", path: ".detent/skills/secrets/token.txt", want: false},
+		{name: "skill credentials", path: ".detent/skills/credentials.json", want: false},
+		{name: "skill traversal", path: ".detent/skills/../environment.md", want: false},
+		{name: "parent traversal", path: "../.detent/skills/foo.md", want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			if got := PathAllowed(tt.path); got != tt.want {
+				t.Fatalf("PathAllowed(%q) = %v, want %v", tt.path, got, tt.want)
+			}
+		})
+	}
+}

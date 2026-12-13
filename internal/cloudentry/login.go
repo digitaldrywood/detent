@@ -24,6 +24,12 @@ func validReturnPath(path, organization string) bool {
 	if path == "" {
 		return true
 	}
+	if organization == "" && path == devicePath {
+		return true
+	}
+	if code, found := strings.CutPrefix(path, devicePath+"?user_code="); organization == "" && found {
+		return path == deviceEntryPath(code)
+	}
 	if len(path) > 512 || !strings.HasPrefix(path, "/") || strings.HasPrefix(path, "//") || strings.ContainsAny(path, "\\?#") {
 		return false
 	}

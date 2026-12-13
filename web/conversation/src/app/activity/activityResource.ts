@@ -77,7 +77,10 @@ function readActivity(api: AccountApi, project: string) {
     try {
       const [report, fleet] = await Promise.race([
         Promise.allSettled([
-          api.activity(project ? { project_id: project } : {}, controller.signal),
+          api.activity(
+            project ? { project_id: project, view: "issues" } : { view: "issues" },
+            controller.signal,
+          ),
           api.fleet(controller.signal),
         ]),
         deadline,

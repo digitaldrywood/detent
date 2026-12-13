@@ -157,3 +157,30 @@ func (s *Details) StoreDetail(ctx context.Context, organization string, raw []by
 	}
 	return ref, storeError(err)
 }
+
+func (s *Details) ReferencePublisher() attachment.ArchiveContentReferencePublisher {
+	if s == nil || s.store == nil {
+		return nil
+	}
+	owner, ok := s.store.(attachment.ArchiveContentReferencePublisher)
+	if !ok {
+		return nil
+	}
+	return limitedReferencePublisher{owner: owner}
+}
+
+type limitedReferencePublisher struct {
+	owner attachment.ArchiveContentReferencePublisher
+}
+
+func (p limitedReferencePublisher) PublishContentReference(ctx context.Context, organization string, ref attachment.ArchiveReference, raw []byte) error {
+	size := int64(len(raw))
+	compressedLimit := size + size/100 + 1024
+	if size <= 0 || size > attachment.MaxArchiveBytes || ref.UncompressedSize != size || ref.CompressedSize <= 0 || ref.CompressedSize > compressedLimit {
+		return artifact.ErrIntegrity
+	}
+	if err := charge(ctx, organization, size+compressedLimit); err != nil {
+		return err
+	}
+	return storeError(p.owner.PublishContentReference(ctx, organization, ref, raw))
+}
