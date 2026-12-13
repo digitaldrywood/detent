@@ -61,6 +61,30 @@ func (w probeClaimReleaseRaceWriter) ClaimProviderOutageProbe(ctx context.Contex
 	return w.Writer.ClaimProviderOutageProbe(ctx, claim)
 }
 
+type listOutagesClockAdvanceRepository struct {
+	tenantstore.Repository
+	onAfterList func()
+}
+
+func (r *listOutagesClockAdvanceRepository) ReadTenant(ctx context.Context, organization tracker.OrganizationID, workload corestore.Workload, fn func(tenantstore.Reader) error) error {
+	return r.Repository.ReadTenant(ctx, organization, workload, func(reader tenantstore.Reader) error {
+		return fn(listOutagesClockAdvanceReader{Reader: reader, onAfterList: r.onAfterList})
+	})
+}
+
+type listOutagesClockAdvanceReader struct {
+	tenantstore.Reader
+	onAfterList func()
+}
+
+func (r listOutagesClockAdvanceReader) ListProviderOutages(ctx context.Context) ([]providercapacity.Outage, error) {
+	rows, err := r.Reader.ListProviderOutages(ctx)
+	if err == nil && r.onAfterList != nil {
+		r.onAfterList()
+	}
+	return rows, err
+}
+
 func TestProviderOutagesAndProbeRecoveryAcrossRunnersAndTenantsPostgres(t *testing.T) {
 	t.Parallel()
 
@@ -1625,6 +1649,80 @@ func TestProviderOutagesAndProbeRecoveryAcrossRunnersAndTenantsPostgres(t *testi
 		}
 		requireNativeStatus(t, performHubAPIRequest(t, tenantA.service, http.MethodPost, tenantA.base+"/leases/"+string(boundaryLease.ID)+"/release", runnerA2.redemption.Credential, tracker.NativeLeaseMutation{
 			FencingToken: boundaryLease.FencingToken,
+			Reason:       "released",
+		}), http.StatusNoContent)
+		requireNativeStatus(t, performHubAPIRequest(t, tenantA.service, http.MethodPost, tenantA.base+"/provider-outages", runnerA1.redemption.Credential, tracker.ProviderOutageMutation{
+			Action: "clear",
+		}), http.StatusOK)
+	})
+
+	t.Run("list read crossing probe deadline evaluates and stamps server time after read", func(t *testing.T) {
+		requireNativeStatus(t, performHubAPIRequest(t, tenantA.service, http.MethodPost, tenantA.base+"/provider-outages", runnerA1.redemption.Credential, tracker.ProviderOutageMutation{
+			Action: "clear",
+		}), http.StatusOK)
+
+		outageAt := getNow()
+		initial := performHubAPIRequest(t, tenantA.service, http.MethodPost, tenantA.base+"/provider-outages", runnerA1.redemption.Credential, tracker.ProviderOutageMutation{
+			Action:     "report",
+			Scope:      codexScope,
+			Kind:       "http_503",
+			ErrorType:  "provider_outage",
+			Reason:     "503 before slow list read",
+			ObservedAt: &outageAt,
+		})
+		requireNativeStatus(t, initial, http.StatusOK)
+		var reported tracker.ProviderOutageMutationResponse
+		decodeHubResponse(t, initial, &reported)
+		if reported.Outage == nil || reported.Outage.NextProbeAt.IsZero() {
+			t.Fatalf("initial report response = %+v, want non-zero NextProbeAt", reported.Outage)
+		}
+		probeDeadline := reported.Outage.NextProbeAt
+
+		readStartedAt := probeDeadline.Add(-3 * time.Second)
+		readFinishedAt := probeDeadline.Add(2 * time.Second)
+		setNow(readStartedAt)
+		publishAll()
+
+		var advanced sync.Once
+		listService := cloneServiceWithTenantRepository(t, tenantA.service, &listOutagesClockAdvanceRepository{
+			Repository: tenantA.service.config.TenantRepository,
+			onAfterList: func() {
+				advanced.Do(func() {
+					setNow(readFinishedAt)
+				})
+			},
+		})
+
+		var listed tracker.ProviderOutageList
+		decodeHubResponse(t, performHubAPIRequest(t, listService, http.MethodGet, tenantA.base+"/provider-outages", runnerA2.redemption.Credential, nil), &listed)
+		if !listed.ServerTime.Equal(readFinishedAt) {
+			t.Fatalf("listed ServerTime = %s, want post-read Hub time %s (read started at %s)", listed.ServerTime, readFinishedAt, readStartedAt)
+		}
+		if len(listed.Items) != 1 {
+			t.Fatalf("listed Items len = %d, want 1", len(listed.Items))
+		}
+		got := listed.Items[0]
+		if !got.ProbeEligible || got.ProbeDueReason != "next_probe_due" || !got.ProbeDueAt.Equal(probeDeadline) {
+			t.Fatalf("listed probe decision = (eligible=%t, due=%s, reason=%q), want (true, %s, next_probe_due)", got.ProbeEligible, got.ProbeDueAt, got.ProbeDueReason, probeDeadline)
+		}
+		reevaluated := got.EvaluateProbe(listed.ServerTime)
+		if !reevaluated.ProbeEligible || reevaluated.ProbeDueReason != "next_probe_due" || !reevaluated.ProbeDueAt.Equal(probeDeadline) {
+			t.Fatalf("replacement evaluation at ServerTime = (eligible=%t, due=%s, reason=%q), want (true, %s, next_probe_due)", reevaluated.ProbeEligible, reevaluated.ProbeDueAt, reevaluated.ProbeDueReason, probeDeadline)
+		}
+
+		publishAll()
+		issue := tenantA.create(t, "tenant-a-slow-list-crosses-deadline")
+		claimResp := claimFor(tenantA, runnerA2, issue, "codex", "test-model", "slow-list-claim-at-read-finish")
+		defer claimResp.Body.Close()
+		if claimResp.StatusCode != http.StatusOK {
+			t.Fatalf("replacement claim at read finish %s = %d, want 200", readFinishedAt, claimResp.StatusCode)
+		}
+		var lease tracker.NativeLease
+		if err := json.NewDecoder(claimResp.Body).Decode(&lease); err != nil {
+			t.Fatal(err)
+		}
+		requireNativeStatus(t, performHubAPIRequest(t, tenantA.service, http.MethodPost, tenantA.base+"/leases/"+string(lease.ID)+"/release", runnerA2.redemption.Credential, tracker.NativeLeaseMutation{
+			FencingToken: lease.FencingToken,
 			Reason:       "released",
 		}), http.StatusNoContent)
 		requireNativeStatus(t, performHubAPIRequest(t, tenantA.service, http.MethodPost, tenantA.base+"/provider-outages", runnerA1.redemption.Credential, tracker.ProviderOutageMutation{

@@ -26,8 +26,7 @@ const (
 )
 
 func (d HTTPDeps) ListProviderOutages(c echo.Context) error {
-	now := d.Now().UTC()
-	list, err := d.ListOutages(c.Request().Context(), hubscope.NativeRequestScope(c), now)
+	list, err := d.ListOutages(c.Request().Context(), hubscope.NativeRequestScope(c))
 	if err != nil {
 		return d.HTTPError(c, err)
 	}
@@ -49,26 +48,28 @@ func (d HTTPDeps) MutateProviderOutage(c echo.Context) error {
 	return c.JSON(http.StatusOK, response)
 }
 
-func (d Deps) ListProviderOutagesTenant(ctx context.Context, scope hubscope.NativeScope, now time.Time) (tracker.ProviderOutageList, error) {
-	items := []providercapacity.Outage{}
+func (d Deps) ListProviderOutagesTenant(ctx context.Context, scope hubscope.NativeScope) (tracker.ProviderOutageList, error) {
+	var rows []providercapacity.Outage
 	err := d.Repository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
 		if err := d.AuthorizeAccess(ctx, r, scope, false); err != nil {
 			return err
 		}
-		rows, err := r.ListProviderOutages(ctx)
-		if err != nil {
-			return err
-		}
-		items = make([]providercapacity.Outage, 0, len(rows))
-		for _, row := range rows {
-			items = append(items, row.EvaluateProbe(now))
-		}
-		return nil
+		var readErr error
+		rows, readErr = r.ListProviderOutages(ctx)
+		return readErr
 	})
 	if err != nil {
 		return tracker.ProviderOutageList{}, err
 	}
-	return tracker.ProviderOutageList{Items: items, ServerTime: now}, nil
+	evaluatedAt := time.Now().UTC()
+	if d.Now != nil {
+		evaluatedAt = d.Now().UTC()
+	}
+	items := make([]providercapacity.Outage, 0, len(rows))
+	for _, row := range rows {
+		items = append(items, row.EvaluateProbe(evaluatedAt))
+	}
+	return tracker.ProviderOutageList{Items: items, ServerTime: evaluatedAt}, nil
 }
 
 func isSubscriptionUsageOutage(mutation tracker.ProviderOutageMutation) bool {

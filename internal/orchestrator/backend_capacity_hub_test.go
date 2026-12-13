@@ -2974,4 +2974,45 @@ func TestSyncProviderOutagesFromHubDelayedListPreservesHubDeadline(t *testing.T)
 	if !claimed || claimedOutage.ProbeIssueID != "wi_due" {
 		t.Fatalf("runnerB claim at deadline = (claimed=%t, outage=%+v), want claimed for wi_due", claimed, claimedOutage)
 	}
+
+	t.Run("read crossing probe deadline reports next_probe_due immediately", func(t *testing.T) {
+		crossNow := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+		crossDeadline := crossNow.Add(3 * time.Second)
+		crossHub := &memoryHubProviderOutageScheduling{
+			now: func() time.Time { return crossNow },
+			onList: func() error {
+				crossNow = crossNow.Add(5 * time.Second)
+				return nil
+			},
+			outages: map[string]providercapacity.Outage{
+				hubKey: {
+					Scope:          hubScope,
+					Kind:           "http_503",
+					Reason:         "provider outage",
+					DetectedAt:     crossNow.Add(-time.Minute),
+					LastObservedAt: crossNow.Add(-time.Minute),
+					ResumeAt:       crossDeadline,
+					NextProbeAt:    crossDeadline,
+					UpdatedAt:      crossNow.Add(-time.Minute),
+				},
+			},
+		}
+		replacement := &Orchestrator{
+			cfg:                cfg,
+			scheduling:         crossHub,
+			capacityController: controller,
+			now:                func() time.Time { return crossNow },
+		}
+		replacementState := newState(cfg)
+		replacement.refreshBackendCapacity(t.Context(), &replacementState, crossNow)
+		outage := replacementState.BackendOutages[scope.Key()]
+		eligible, due, reason, _ := outage.ProbeDecision(crossNow)
+		if !eligible || reason != "next_probe_due" || !due.Equal(crossDeadline) {
+			t.Fatalf("replacement after crossing-deadline read = (eligible=%t, due=%s, reason=%q), want (true, %s, next_probe_due)", eligible, due, reason, crossDeadline)
+		}
+		claimedCross, ok := replacement.markBackendCapacityProbeWithLease(t.Context(), &replacementState, scope.Key(), "wi_cross", "lease-cross", 1, crossNow)
+		if !ok || claimedCross.ProbeIssueID != "wi_cross" {
+			t.Fatalf("replacement claim after crossing-deadline read = (claimed=%t, outage=%+v), want claimed for wi_cross", ok, claimedCross)
+		}
+	})
 }
