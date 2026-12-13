@@ -39,13 +39,19 @@ func (d HTTPDeps) MutateProviderOutage(c echo.Context) error {
 	if err := hubapi.DecodeAPIJSON(c, &request); err != nil {
 		return d.InvalidRequest(c, err)
 	}
-	now := d.Now().UTC()
-	response, err := d.MutateOutage(c.Request().Context(), hubscope.NativeRequestScope(c), request, now)
+	response, err := d.MutateOutage(c.Request().Context(), hubscope.NativeRequestScope(c), request)
 	if err != nil {
 		return d.HTTPError(c, err)
 	}
 	c.Response().Header().Set("Cache-Control", "no-store")
 	return c.JSON(http.StatusOK, response)
+}
+
+func (d Deps) nowUTC() time.Time {
+	if d.Now != nil {
+		return d.Now().UTC()
+	}
+	return time.Now().UTC()
 }
 
 func (d Deps) ListProviderOutagesTenant(ctx context.Context, scope hubscope.NativeScope) (tracker.ProviderOutageList, error) {
@@ -61,10 +67,7 @@ func (d Deps) ListProviderOutagesTenant(ctx context.Context, scope hubscope.Nati
 	if err != nil {
 		return tracker.ProviderOutageList{}, err
 	}
-	evaluatedAt := time.Now().UTC()
-	if d.Now != nil {
-		evaluatedAt = d.Now().UTC()
-	}
+	evaluatedAt := d.nowUTC()
 	items := make([]providercapacity.Outage, 0, len(rows))
 	for _, row := range rows {
 		items = append(items, row.EvaluateProbe(evaluatedAt))
@@ -85,7 +88,7 @@ func isSubscriptionUsageOutage(mutation tracker.ProviderOutageMutation) bool {
 	return false
 }
 
-func (d Deps) MutateProviderOutageTenant(ctx context.Context, scope hubscope.NativeScope, mutation tracker.ProviderOutageMutation, now time.Time) (tracker.ProviderOutageMutationResponse, error) {
+func (d Deps) MutateProviderOutageTenant(ctx context.Context, scope hubscope.NativeScope, mutation tracker.ProviderOutageMutation) (tracker.ProviderOutageMutationResponse, error) {
 	action := strings.ToLower(strings.TrimSpace(mutation.Action))
 	switch action {
 	case "report", "observe_status", "credential_changed", "claim_probe", "defer_probe", "release_probe", "recover", "clear":
@@ -97,12 +100,17 @@ func (d Deps) MutateProviderOutageTenant(ctx context.Context, scope hubscope.Nat
 			return tracker.ProviderOutageMutationResponse{}, hubapi.NativePublicInvalid(err.Error())
 		}
 	}
-	var response tracker.ProviderOutageMutationResponse
-	response.ServerTime = now
+	var (
+		response  tracker.ProviderOutageMutationResponse
+		persisted *providercapacity.Outage
+	)
 	err := d.Repository.WriteTenant(ctx, scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
+		persisted = nil
+		response.Cleared = nil
 		if err := d.AuthorizeAccess(ctx, w, scope, true); err != nil {
 			return err
 		}
+		now := d.nowUTC()
 		runnerID := strings.TrimSpace(scope.Credential.Runner.RunnerID)
 		if runnerID == "" && scope.Credential.ID != "" {
 			if identity, err := w.RunnerIdentityByCredential(ctx, scope.Credential.ID); err == nil {
@@ -165,8 +173,8 @@ func (d Deps) MutateProviderOutageTenant(ctx context.Context, scope hubscope.Nat
 				if err != nil {
 					return err
 				}
-				evaluated := saved.EvaluateProbe(now)
-				response.Outage = &evaluated
+				savedCopy := saved
+				persisted = &savedCopy
 				return nil
 			}
 			existing, found, err := w.ProviderOutage(ctx, outageScope)
@@ -177,8 +185,8 @@ func (d Deps) MutateProviderOutageTenant(ctx context.Context, scope hubscope.Nat
 			priorNextProbeAt := existing.NextProbeAt
 			priorResumeAt := existing.ResumeAt
 			if found && observedAt.Before(existing.LastObservedAt) {
-				evaluated := existing.EvaluateProbe(now)
-				response.Outage = &evaluated
+				existingCopy := existing
+				persisted = &existingCopy
 				return nil
 			}
 			if !found {
@@ -225,8 +233,8 @@ func (d Deps) MutateProviderOutageTenant(ctx context.Context, scope hubscope.Nat
 			if err != nil {
 				return err
 			}
-			evaluated := saved.EvaluateProbe(now)
-			response.Outage = &evaluated
+			savedCopy := saved
+			persisted = &savedCopy
 			return nil
 
 		case "observe_status":
@@ -239,8 +247,8 @@ func (d Deps) MutateProviderOutageTenant(ctx context.Context, scope hubscope.Nat
 				return err
 			}
 			if existing.ProbeClaimActive(now) || !matchesObservedOutage(existing, observed) {
-				evaluated := existing.EvaluateProbe(now)
-				response.Outage = &evaluated
+				existingCopy := existing
+				persisted = &existingCopy
 				return nil
 			}
 			clearProbeClaim(&existing)
@@ -266,12 +274,12 @@ func (d Deps) MutateProviderOutageTenant(ctx context.Context, scope hubscope.Nat
 				if readErr != nil || !stillFound {
 					return readErr
 				}
-				evaluated := current.EvaluateProbe(now)
-				response.Outage = &evaluated
+				currentCopy := current
+				persisted = &currentCopy
 				return nil
 			}
-			evaluated := saved.EvaluateProbe(now)
-			response.Outage = &evaluated
+			savedCopy := saved
+			persisted = &savedCopy
 			return nil
 
 		case "credential_changed":
@@ -282,8 +290,8 @@ func (d Deps) MutateProviderOutageTenant(ctx context.Context, scope hubscope.Nat
 			if !ok {
 				return nil
 			}
-			evaluated := scheduled.EvaluateProbe(now)
-			response.Outage = &evaluated
+			scheduledCopy := scheduled
+			persisted = &scheduledCopy
 			return nil
 
 		case "claim_probe":
@@ -350,8 +358,8 @@ func (d Deps) MutateProviderOutageTenant(ctx context.Context, scope hubscope.Nat
 			if err != nil {
 				return err
 			}
-			evaluated := claimed.EvaluateProbe(now)
-			response.Outage = &evaluated
+			claimedCopy := claimed
+			persisted = &claimedCopy
 			return nil
 
 		case "defer_probe":
@@ -383,8 +391,8 @@ func (d Deps) MutateProviderOutageTenant(ctx context.Context, scope hubscope.Nat
 			if err != nil {
 				return err
 			}
-			evaluated := saved.EvaluateProbe(now)
-			response.Outage = &evaluated
+			savedCopy := saved
+			persisted = &savedCopy
 			return nil
 
 		case "release_probe":
@@ -398,8 +406,8 @@ func (d Deps) MutateProviderOutageTenant(ctx context.Context, scope hubscope.Nat
 			if err != nil {
 				return err
 			}
-			evaluated := released.EvaluateProbe(now)
-			response.Outage = &evaluated
+			releasedCopy := released
+			persisted = &releasedCopy
 			return nil
 
 		case "recover":
@@ -440,6 +448,12 @@ func (d Deps) MutateProviderOutageTenant(ctx context.Context, scope hubscope.Nat
 	})
 	if err != nil {
 		return tracker.ProviderOutageMutationResponse{}, err
+	}
+	evaluatedAt := d.nowUTC()
+	response.ServerTime = evaluatedAt
+	if persisted != nil {
+		evaluated := persisted.EvaluateProbe(evaluatedAt)
+		response.Outage = &evaluated
 	}
 	return response, nil
 }

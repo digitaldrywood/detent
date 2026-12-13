@@ -63,13 +63,22 @@ func (w probeClaimReleaseRaceWriter) ClaimProviderOutageProbe(ctx context.Contex
 
 type listOutagesClockAdvanceRepository struct {
 	tenantstore.Repository
-	onAfterList func()
+	onAfterList  func()
+	onAfterWrite func()
 }
 
 func (r *listOutagesClockAdvanceRepository) ReadTenant(ctx context.Context, organization tracker.OrganizationID, workload corestore.Workload, fn func(tenantstore.Reader) error) error {
 	return r.Repository.ReadTenant(ctx, organization, workload, func(reader tenantstore.Reader) error {
 		return fn(listOutagesClockAdvanceReader{Reader: reader, onAfterList: r.onAfterList})
 	})
+}
+
+func (r *listOutagesClockAdvanceRepository) WriteTenant(ctx context.Context, organization tracker.OrganizationID, workload corestore.Workload, fn func(tenantstore.Writer) error) error {
+	err := r.Repository.WriteTenant(ctx, organization, workload, fn)
+	if err == nil && r.onAfterWrite != nil {
+		r.onAfterWrite()
+	}
+	return err
 }
 
 type listOutagesClockAdvanceReader struct {
@@ -1725,6 +1734,94 @@ func TestProviderOutagesAndProbeRecoveryAcrossRunnersAndTenantsPostgres(t *testi
 			FencingToken: lease.FencingToken,
 			Reason:       "released",
 		}), http.StatusNoContent)
+		requireNativeStatus(t, performHubAPIRequest(t, tenantA.service, http.MethodPost, tenantA.base+"/provider-outages", runnerA1.redemption.Credential, tracker.ProviderOutageMutation{
+			Action: "clear",
+		}), http.StatusOK)
+	})
+
+	t.Run("slow mutation write stamps post-write hub time and re-evaluates probe decision", func(t *testing.T) {
+		requireNativeStatus(t, performHubAPIRequest(t, tenantA.service, http.MethodPost, tenantA.base+"/provider-outages", runnerA1.redemption.Credential, tracker.ProviderOutageMutation{
+			Action: "clear",
+		}), http.StatusOK)
+
+		writeStartedAt := getNow()
+		writeFinishedAt := writeStartedAt.Add(5 * time.Second)
+		var reportAdvanced sync.Once
+		writeService := cloneServiceWithTenantRepository(t, tenantA.service, &listOutagesClockAdvanceRepository{
+			Repository: tenantA.service.config.TenantRepository,
+			onAfterWrite: func() {
+				reportAdvanced.Do(func() {
+					setNow(writeFinishedAt)
+				})
+			},
+		})
+
+		reportResp := performHubAPIRequest(t, writeService, http.MethodPost, tenantA.base+"/provider-outages", runnerA1.redemption.Credential, tracker.ProviderOutageMutation{
+			Action:     "report",
+			Scope:      codexScope,
+			Kind:       "http_503",
+			ErrorType:  "provider_outage",
+			Reason:     "503 with slow commit",
+			ObservedAt: &writeStartedAt,
+			ReportedAt: &writeStartedAt,
+		})
+		requireNativeStatus(t, reportResp, http.StatusOK)
+		var reported tracker.ProviderOutageMutationResponse
+		decodeHubResponse(t, reportResp, &reported)
+		if !reported.ServerTime.Equal(writeFinishedAt) {
+			t.Fatalf("reported ServerTime = %s, want post-write Hub time %s (write started at %s)", reported.ServerTime, writeFinishedAt, writeStartedAt)
+		}
+		if reported.Outage == nil || reported.Outage.NextProbeAt.IsZero() {
+			t.Fatalf("reported Outage = %+v, want non-zero NextProbeAt", reported.Outage)
+		}
+		committedDeadline := writeStartedAt.Add(providercapacity.OutageProbeDelay)
+		if !reported.Outage.NextProbeAt.Equal(committedDeadline) {
+			t.Fatalf("reported NextProbeAt = %s, want %s", reported.Outage.NextProbeAt, committedDeadline)
+		}
+
+		localSkew := -10 * time.Second
+		reportingLocalNow := writeFinishedAt.Add(localSkew)
+		reportingLocalDeadline := reported.Outage.NextProbeAt.Add(reportingLocalNow.Sub(reported.ServerTime))
+
+		var listed tracker.ProviderOutageList
+		decodeHubResponse(t, performHubAPIRequest(t, tenantA.service, http.MethodGet, tenantA.base+"/provider-outages", runnerA2.redemption.Credential, nil), &listed)
+		if len(listed.Items) != 1 {
+			t.Fatalf("listed Items len = %d, want 1", len(listed.Items))
+		}
+		replacementLocalNow := writeFinishedAt.Add(localSkew)
+		replacementLocalDeadline := listed.Items[0].NextProbeAt.Add(replacementLocalNow.Sub(listed.ServerTime))
+		if !reportingLocalDeadline.Equal(replacementLocalDeadline) {
+			t.Fatalf("reporting local deadline = %s, want replacement local deadline %s (serverTime=%s vs %s)", reportingLocalDeadline, replacementLocalDeadline, reported.ServerTime, listed.ServerTime)
+		}
+
+		setNow(committedDeadline)
+		claimStartedAt := committedDeadline
+		claimFinishedAt := claimStartedAt.Add(3 * time.Second)
+		var claimAdvanced sync.Once
+		claimWriteService := cloneServiceWithTenantRepository(t, tenantA.service, &listOutagesClockAdvanceRepository{
+			Repository: tenantA.service.config.TenantRepository,
+			onAfterWrite: func() {
+				claimAdvanced.Do(func() {
+					setNow(claimFinishedAt)
+				})
+			},
+		})
+		claimResp := performHubAPIRequest(t, claimWriteService, http.MethodPost, tenantA.base+"/provider-outages", runnerA1.redemption.Credential, tracker.ProviderOutageMutation{
+			Action:          "claim_probe",
+			Scope:           codexScope,
+			ProbeIssueID:    "wi_slow_claim",
+			ProbeTTLSeconds: 2,
+		})
+		requireNativeStatus(t, claimResp, http.StatusOK)
+		var claimed tracker.ProviderOutageMutationResponse
+		decodeHubResponse(t, claimResp, &claimed)
+		if !claimed.ServerTime.Equal(claimFinishedAt) {
+			t.Fatalf("claimed ServerTime = %s, want post-write Hub time %s (claim started at %s)", claimed.ServerTime, claimFinishedAt, claimStartedAt)
+		}
+		if claimed.Outage == nil || !claimed.Outage.ProbeEligible || claimed.Outage.ProbeDueReason != "probe_claim_expired" {
+			t.Fatalf("claimed Outage after slow commit crossing TTL = %+v, want ProbeEligible=true reason=probe_claim_expired", claimed.Outage)
+		}
+
 		requireNativeStatus(t, performHubAPIRequest(t, tenantA.service, http.MethodPost, tenantA.base+"/provider-outages", runnerA1.redemption.Credential, tracker.ProviderOutageMutation{
 			Action: "clear",
 		}), http.StatusOK)
