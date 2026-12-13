@@ -524,12 +524,12 @@ func VerifyNoChangeBase(ctx context.Context, repository, target, reviewedBase st
 	return LandResult{BaseBefore: reviewedBase, BaseRef: target}, nil
 }
 
-func remoteBranchContainsCommit(ctx context.Context, repository, target, reviewedBase string) (bool, string, error) {
+func remoteBranchContainsCommit(ctx context.Context, repository, target, reviewedBase string) (contained bool, currentBase string, err error) {
 	scratch, err := changeSourceScratch()
 	if err != nil {
 		return false, "", err
 	}
-	defer func() { _ = os.RemoveAll(scratch) }()
+	defer func() { err = errors.Join(err, os.RemoveAll(scratch)) }()
 	if err := gitexec.InitScratch(ctx, scratch, "--bare"); err != nil {
 		return false, "", fmt.Errorf("initialize no-change base check: %w", err)
 	}
@@ -544,7 +544,7 @@ func remoteBranchContainsCommit(ctx context.Context, repository, target, reviewe
 	if err != nil {
 		return false, "", fmt.Errorf("resolve no-change base head: %w", err)
 	}
-	currentBase := strings.TrimSpace(headOut)
+	currentBase = strings.TrimSpace(headOut)
 	if currentBase == reviewedBase {
 		return true, currentBase, nil
 	}
