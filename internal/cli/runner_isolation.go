@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/antigravity"
 	"github.com/digitaldrywood/detent/internal/claudecode"
 	"github.com/digitaldrywood/detent/internal/cli/codexprofile"
 	"github.com/digitaldrywood/detent/internal/codex"
@@ -350,7 +351,7 @@ func backendReadinessProblem(subject, kind, tier, goos string, err error) runner
 		case workflowconfig.AgentBackendAntigravity:
 			if check != nil && check.SignedOut {
 				p.FixCommand = "agy"
-				p.FixHint = "Run agy once and sign in (with HOME set to options.home if configured), then wait for the runner's next heartbeat."
+				p.FixHint = "Run agy once and sign in (with AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 HOME=<options.home> agy if options.home is configured), then wait for the runner's next heartbeat."
 			}
 		}
 		if code == "tier_unavailable" && (check == nil || !strings.HasSuffix(check.Check, " --version")) {
@@ -408,7 +409,10 @@ func probeBackendSignIn(ctx context.Context, backend workflowconfig.AgentBackend
 		shell = options.Shell
 		args = []string{"models"}
 		if options.Home != "" {
-			environment = map[string]string{"HOME": options.Home}
+			environment = map[string]string{
+				"HOME":                               options.Home,
+				antigravity.ForceFileTokenStorageEnv: "1",
+			}
 		}
 	default:
 		return nil

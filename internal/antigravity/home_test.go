@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -544,5 +545,97 @@ func TestReadCapacityPreservesDarwinKeychains(t *testing.T) {
 	}
 	if gotHome != wantHome {
 		t.Fatalf("keychains target = %q, want %q", gotHome, wantHome)
+	}
+}
+
+func TestApplyHomeEnvironmentForceFileTokenStorage(t *testing.T) {
+	t.Parallel()
+
+	envMap := func(env []string) map[string]string {
+		out := make(map[string]string, len(env))
+		for _, entry := range env {
+			if k, v, ok := strings.Cut(entry, "="); ok {
+				out[k] = v
+			}
+		}
+		return out
+	}
+
+	tests := []struct {
+		name             string
+		configureHome    bool
+		baseEnv          []string
+		wantForceStorage string
+		wantHasForceKey  bool
+		wantCustomHome   bool
+	}{
+		{
+			name:             "isolated home injects HOME and AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1",
+			configureHome:    true,
+			baseEnv:          []string{"PATH=/usr/bin", "HOME=/original/home"},
+			wantForceStorage: "1",
+			wantHasForceKey:  true,
+			wantCustomHome:   true,
+		},
+		{
+			name:             "isolated home overrides existing AGY_CLI_FORCE_FILE_TOKEN_STORAGE",
+			configureHome:    true,
+			baseEnv:          []string{"PATH=/usr/bin", "HOME=/original/home", ForceFileTokenStorageEnv + "=0"},
+			wantForceStorage: "1",
+			wantHasForceKey:  true,
+			wantCustomHome:   true,
+		},
+		{
+			name:             "empty home does not inject AGY_CLI_FORCE_FILE_TOKEN_STORAGE",
+			configureHome:    false,
+			baseEnv:          []string{"PATH=/usr/bin", "HOME=/original/home"},
+			wantForceStorage: "",
+			wantHasForceKey:  false,
+			wantCustomHome:   false,
+		},
+		{
+			name:             "empty home preserves pre-existing AGY_CLI_FORCE_FILE_TOKEN_STORAGE",
+			configureHome:    false,
+			baseEnv:          []string{"PATH=/usr/bin", "HOME=/original/home", ForceFileTokenStorageEnv + "=0"},
+			wantForceStorage: "0",
+			wantHasForceKey:  true,
+			wantCustomHome:   false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			customHome := ""
+			if tt.configureHome {
+				customHome = t.TempDir()
+			}
+			backend, err := NewAgentBackend(Options{
+				Home: customHome,
+				CommandFactory: func(ctx context.Context, args []string) *exec.Cmd {
+					return exec.CommandContext(ctx, "true", args...)
+				},
+			})
+			if err != nil {
+				t.Fatalf("NewAgentBackend() error = %v", err)
+			}
+			cmd := exec.CommandContext(t.Context(), "true")
+			cmd.Env = append([]string(nil), tt.baseEnv...)
+			if err := backend.applyHomeEnvironment(cmd); err != nil {
+				t.Fatalf("applyHomeEnvironment() error = %v", err)
+			}
+			got := envMap(cmd.Env)
+			if tt.wantCustomHome {
+				if got["HOME"] != customHome {
+					t.Fatalf("HOME = %q, want %q", got["HOME"], customHome)
+				}
+			} else if got["HOME"] != "/original/home" {
+				t.Fatalf("HOME = %q, want %q", got["HOME"], "/original/home")
+			}
+			val, ok := got[ForceFileTokenStorageEnv]
+			if ok != tt.wantHasForceKey || val != tt.wantForceStorage {
+				t.Fatalf("%s = (%q, %v), want (%q, %v)", ForceFileTokenStorageEnv, val, ok, tt.wantForceStorage, tt.wantHasForceKey)
+			}
+		})
 	}
 }

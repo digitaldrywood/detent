@@ -133,6 +133,7 @@ func (d RoutingDeps) ValidateRunnerLeaseTenant(ctx context.Context, scope hubsco
 			LastHeartbeatAt:  identity.LastHeartbeatAt,
 			OS:               identity.OS,
 			Architecture:     identity.Architecture,
+			AntigravityHome:  identity.AntigravityHome,
 			Health:           "online",
 			ConnectionHealth: "online",
 			Operations:       slices.Clone(identity.Operations),

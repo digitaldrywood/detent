@@ -211,7 +211,7 @@ func RunnerIdentityRow(ctx context.Context, tx pgcore.Transaction, readOnly bool
 	return ScanIdentity(ctx, tx.DB.QueryRow(ctx, query, tx.Organization, value))
 }
 
-const IdentitySelect = `SELECT organization_id,runner_id,machine_id,token_id,enrollment_id,scope,state,revision,tags,machine_use,isolation_tier,host_services,availability_timezone,availability_hard_deadline,operations,display_name,capacity_limit,reported_capacity,os,architecture,created_at,expires_at,last_heartbeat_at,removed_at,capacity_config_revision,capacity_config_local_limit,capacity_config_client_limit,capacity_config_runtime_limit,capacity_config_manageable,capacity_config_constraint,capacity_config_observed_at,capacity_request_revision,capacity_request_limit,capacity_request_backend FROM runner_identities WHERE organization_id=$1 AND `
+const IdentitySelect = `SELECT organization_id,runner_id,machine_id,token_id,enrollment_id,scope,state,revision,tags,machine_use,isolation_tier,host_services,availability_timezone,availability_hard_deadline,operations,display_name,capacity_limit,reported_capacity,os,architecture,antigravity_home,created_at,expires_at,last_heartbeat_at,removed_at,capacity_config_revision,capacity_config_local_limit,capacity_config_client_limit,capacity_config_runtime_limit,capacity_config_manageable,capacity_config_constraint,capacity_config_observed_at,capacity_request_revision,capacity_request_limit,capacity_request_backend FROM runner_identities WHERE organization_id=$1 AND `
 
 func ScanIdentity(ctx context.Context, result interface{ Scan(...any) error }) (runnerstore.Identity, error) {
 	var row runnerstore.Identity
@@ -224,7 +224,7 @@ func ScanIdentity(ctx context.Context, result interface{ Scan(...any) error }) (
 	var capacityManageable pgtype.Bool
 	var capacityObserved pgtype.Timestamptz
 	var application runnerauth.CapacityRequest
-	err := result.Scan(&row.OrganizationID, &row.RunnerID, &machineID, &row.TokenID, &row.EnrollmentID, &row.Scope, &row.State, &row.Revision, &tags, &row.MachineUse, &row.IsolationTier, &hostServices, &row.Availability.Timezone, &row.Availability.HardDeadline, &operations, &row.DisplayName, &row.CapacityLimit, &row.ReportedCapacity, &row.OS, &row.Architecture, &row.CreatedAt, &row.ExpiresAt, &row.LastHeartbeatAt, &removedAt, &capacityRevision, &capacityLocal, &capacityClient, &capacityRuntime, &capacityManageable, &capacityConstraint, &capacityObserved, &application.ExpectedConfigRevision, &application.Capacity, &application.Backend)
+	err := result.Scan(&row.OrganizationID, &row.RunnerID, &machineID, &row.TokenID, &row.EnrollmentID, &row.Scope, &row.State, &row.Revision, &tags, &row.MachineUse, &row.IsolationTier, &hostServices, &row.Availability.Timezone, &row.Availability.HardDeadline, &operations, &row.DisplayName, &row.CapacityLimit, &row.ReportedCapacity, &row.OS, &row.Architecture, &row.AntigravityHome, &row.CreatedAt, &row.ExpiresAt, &row.LastHeartbeatAt, &removedAt, &capacityRevision, &capacityLocal, &capacityClient, &capacityRuntime, &capacityManageable, &capacityConstraint, &capacityObserved, &application.ExpectedConfigRevision, &application.Capacity, &application.Backend)
 	if err != nil {
 		return runnerstore.Identity{}, pgcore.MapError(ctx, err)
 	}
@@ -547,7 +547,7 @@ func CreateRunnerIdentity(ctx context.Context, tx pgcore.Transaction, row runner
 		return err
 	}
 	row = row.Normalized()
-	_, err := tx.DB.Exec(ctx, `INSERT INTO runner_identities (organization_id,runner_id,machine_id,token_id,enrollment_id,scope,state,revision,tags,machine_use,isolation_tier,host_services,availability_timezone,availability_hard_deadline,operations,display_name,capacity_limit,reported_capacity,os,architecture,created_at,expires_at,last_heartbeat_at,removed_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24)`, row.OrganizationID, row.RunnerID, row.MachineID, row.TokenID, row.EnrollmentID, row.Scope, row.State, row.Revision, row.Tags, row.MachineUse, row.IsolationTier, row.HostServices, row.Availability.Timezone, row.Availability.HardDeadline, row.Operations, row.DisplayName, row.CapacityLimit, row.ReportedCapacity, row.OS, row.Architecture, row.CreatedAt, row.ExpiresAt, row.LastHeartbeatAt, row.RemovedAt)
+	_, err := tx.DB.Exec(ctx, `INSERT INTO runner_identities (organization_id,runner_id,machine_id,token_id,enrollment_id,scope,state,revision,tags,machine_use,isolation_tier,host_services,availability_timezone,availability_hard_deadline,operations,display_name,capacity_limit,reported_capacity,os,architecture,antigravity_home,created_at,expires_at,last_heartbeat_at,removed_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25)`, row.OrganizationID, row.RunnerID, row.MachineID, row.TokenID, row.EnrollmentID, row.Scope, row.State, row.Revision, row.Tags, row.MachineUse, row.IsolationTier, row.HostServices, row.Availability.Timezone, row.Availability.HardDeadline, row.Operations, row.DisplayName, row.CapacityLimit, row.ReportedCapacity, row.OS, row.Architecture, row.AntigravityHome, row.CreatedAt, row.ExpiresAt, row.LastHeartbeatAt, row.RemovedAt)
 	if err != nil {
 		return pgcore.MapError(ctx, err)
 	}
@@ -612,7 +612,7 @@ func UpdateRunnerIdentity(ctx context.Context, tx pgcore.Transaction, row runner
 	if err := tx.CheckOrganization(row.OrganizationID); err != nil {
 		return err
 	}
-	result, err := tx.DB.Exec(ctx, `UPDATE runner_identities SET display_name=$3,capacity_limit=$4,reported_capacity=$5,os=$6,architecture=$7,last_heartbeat_at=$8,expires_at=$9 WHERE organization_id=$1 AND runner_id=$2 AND removed_at IS NULL`, row.OrganizationID, row.RunnerID, row.DisplayName, row.CapacityLimit, row.ReportedCapacity, row.OS, row.Architecture, row.LastHeartbeatAt, row.ExpiresAt)
+	result, err := tx.DB.Exec(ctx, `UPDATE runner_identities SET display_name=$3,capacity_limit=$4,reported_capacity=$5,os=$6,architecture=$7,antigravity_home=$8,last_heartbeat_at=$9,expires_at=$10 WHERE organization_id=$1 AND runner_id=$2 AND removed_at IS NULL`, row.OrganizationID, row.RunnerID, row.DisplayName, row.CapacityLimit, row.ReportedCapacity, row.OS, row.Architecture, row.AntigravityHome, row.LastHeartbeatAt, row.ExpiresAt)
 	return updateOwned(ctx, result, err)
 }
 

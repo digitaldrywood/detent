@@ -798,6 +798,7 @@ type MachineHeartbeatReport struct {
 	Version              string                              `json:"version"`
 	OS                   string                              `json:"os"`
 	Architecture         string                              `json:"architecture"`
+	AntigravityHome      *string                             `json:"antigravity_home,omitempty"`
 	// The workspace claim gate matches these against a workspace's
 	// requires set and checks the heartbeat that carried them is fresh.
 	WorkspaceCapabilities *workspacesession.Capabilities `json:"workspace_capabilities,omitempty"`
@@ -809,7 +810,7 @@ type MachineHeartbeatReport struct {
 
 func HeartbeatPayload(machine Machine, problems []runnerauth.Problem, rejected bool) MachineHeartbeatReport {
 	capabilities, isolation := machine.workspaceReport()
-	return MachineHeartbeatReport{machine.HostMetrics, machine.Admission, runnerSpriteName(machine.Hostname), machine.Update, machine.CapacityConfig, machine.ProjectConfiguration, machine.LocalChecks, problems, 2, rejected, machine.BackendIsolation, machine.ProviderReports, machine.DisplayName, machine.Capacity, machine.Version, runtime.GOOS, runtime.GOARCH, capabilities, isolation, machine.Skills, machine.CheckoutRepository, nil}
+	return MachineHeartbeatReport{machine.HostMetrics, machine.Admission, runnerSpriteName(machine.Hostname), machine.Update, machine.CapacityConfig, machine.ProjectConfiguration, machine.LocalChecks, problems, 2, rejected, machine.BackendIsolation, machine.ProviderReports, machine.DisplayName, machine.Capacity, machine.Version, runtime.GOOS, runtime.GOARCH, machine.antigravityHome(), capabilities, isolation, machine.Skills, machine.CheckoutRepository, nil}
 }
 
 func (c *NativeClient) hostMetricsSupported() bool {

@@ -46,7 +46,7 @@ func (l *Layout) add(t reflect.Type, name string) *field {
 		t == reflect.TypeFor[[]providercapacity.View]() {
 		return nil
 	}
-	f := &field{typeOf: t, column: -1, legacyEmpty: name == "page_runners_item_runner_check_only"}
+	f := &field{typeOf: t, column: -1, legacyEmpty: name == "page_runners_item_runner_check_only" || name == "page_runners_item_runner_antigravity_home"}
 	kind := ""
 	switch {
 	case t == reflect.TypeFor[time.Time]():

@@ -174,6 +174,7 @@ type Runner struct {
 	Used             int                    `json:"used"`
 	OS               string                 `json:"os"`
 	Architecture     string                 `json:"architecture"`
+	AntigravityHome  string                 `json:"antigravity_home,omitempty"`
 	Health           string                 `json:"health"`
 	ConnectionHealth string                 `json:"connection_health"`
 	LastHeartbeatAt  time.Time              `json:"last_heartbeat_at"`
