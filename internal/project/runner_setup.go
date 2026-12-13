@@ -70,6 +70,7 @@ var (
 	runnerSetupSafePathExtension       = regexp.MustCompile(`(?i)\.(?:ts|tsx|js|jsx|mjs|cjs|json|sh|bash|zsh|py|go|yaml|yml|toml|lock|txt|md)$`)
 	runnerSetupSecretPathFragment      = regexp.MustCompile(`(?i)(?:token|secret|password|passphrase|passwd|credential|auth|cookie|apikey|api[_-]key|private[_-]key)`)
 	runnerSetupSourceLock              = workspace.AcquireGitCommonDirLockForPath
+	runnerSetupRemoveRetiredTree       = os.RemoveAll
 )
 
 type runnerSetupOutput struct {
@@ -1949,19 +1950,26 @@ func prepareRunnerSetupRevisionCheckout(ctx context.Context, repoDir, gitCommonD
 		}
 		return "", nil, fmt.Errorf("lock runner project repository: %s", sanitizeRunnerSetupOutput(err.Error()))
 	}
-	removeRunnerSetupWorktreeLocked(ctx, repoDir, worktreeDir, gitCommonDir, "", logger)
-	addErr := runRunnerSetupGit(ctx, repoDir, "-c", "core.hooksPath="+os.DevNull, "-c", "core.sparseCheckout=false", "worktree", "add", "--no-checkout", "--detach", worktreeDir, revision)
+	retiredDir, detachErr := detachRunnerSetupWorktreeLocked(ctx, worktreeDir, gitCommonDir, "", logger)
+	var addErr error
 	var worktreeAdminDir string
-	if addErr == nil {
-		worktreeAdminDir = runnerSetupWorktreeAdminDir(ctx, worktreeDir, gitCommonDir, logger)
+	if detachErr == nil {
+		addErr = runRunnerSetupGit(ctx, repoDir, "-c", "core.hooksPath="+os.DevNull, "-c", "core.sparseCheckout=false", "worktree", "add", "--no-checkout", "--detach", worktreeDir, revision)
+		if addErr == nil {
+			worktreeAdminDir = runnerSetupWorktreeAdminDir(ctx, worktreeDir, gitCommonDir, logger)
+		}
 	}
 	unlock()
+	removeRetiredRunnerSetupWorktree(retiredDir, logger)
+	if detachErr != nil {
+		return "", nil, fmt.Errorf("prepare runner project setup checkout: %w", detachErr)
+	}
 	if addErr != nil {
 		return "", nil, fmt.Errorf("prepare runner project setup checkout: %w", addErr)
 	}
 
 	cleanup := func() {
-		cleanupManagedRunnerSetupWorktree(ctx, repoDir, worktreeDir, gitCommonDir, worktreeAdminDir, logger)
+		cleanupManagedRunnerSetupWorktree(ctx, worktreeDir, gitCommonDir, worktreeAdminDir, logger)
 	}
 
 	var resetErr error
@@ -2188,52 +2196,83 @@ func checkoutRunnerSetupSubmoduleCommit(ctx context.Context, subGitDir, targetDi
 	return nil
 }
 
-func cleanupManagedRunnerSetupWorktree(ctx context.Context, repoDir, worktreeDir, gitCommonDir, worktreeAdminDir string, logger *slog.Logger) {
+func cleanupManagedRunnerSetupWorktree(ctx context.Context, worktreeDir, gitCommonDir, worktreeAdminDir string, logger *slog.Logger) {
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), runnerSetupCleanupTimeout)
 	defer cancel()
 	unlockCleanup, lockErr := runnerSetupSourceLock(cleanupCtx, gitCommonDir)
 	if lockErr == nil {
-		removeRunnerSetupWorktreeLocked(cleanupCtx, repoDir, worktreeDir, gitCommonDir, worktreeAdminDir, logger)
+		retiredDir, detachErr := detachRunnerSetupWorktreeLocked(cleanupCtx, worktreeDir, gitCommonDir, worktreeAdminDir, logger)
 		unlockCleanup()
+		removeRetiredRunnerSetupWorktree(retiredDir, logger)
+		if detachErr != nil {
+			if logger != nil {
+				logger.Warn("detach runner project setup checkout failed", "error", detachErr)
+			}
+			removeRetiredRunnerSetupWorktree(worktreeDir, logger)
+		}
 		return
 	}
 	if logger != nil {
 		logger.Warn("lock runner project setup worktree cleanup failed", "error", sanitizeRunnerSetupOutput(lockErr.Error()))
 	}
-	if removeErr := os.RemoveAll(worktreeDir); removeErr != nil && logger != nil {
-		logger.Warn("remove runner project setup checkout failed", "error", removeErr)
-	}
+	removeRetiredRunnerSetupWorktree(worktreeDir, logger)
 }
 
-func removeRunnerSetupWorktreeLocked(ctx context.Context, repoDir, worktreeDir, gitCommonDir, worktreeAdminDir string, logger *slog.Logger) {
+func detachRunnerSetupWorktreeLocked(ctx context.Context, worktreeDir, gitCommonDir, worktreeAdminDir string, logger *slog.Logger) (string, error) {
 	info, lstatErr := os.Lstat(worktreeDir)
-	isSymlink := lstatErr == nil && info.Mode()&os.ModeSymlink != 0
+	if lstatErr != nil && !errors.Is(lstatErr, os.ErrNotExist) {
+		return "", lstatErr
+	}
+	exists := lstatErr == nil
+	isSymlink := exists && info.Mode()&os.ModeSymlink != 0
 	if worktreeAdminDir == "" {
 		worktreeAdminDir = runnerSetupFindWorktreeAdminDir(ctx, worktreeDir, gitCommonDir, logger)
 	}
-	if lstatErr != nil && worktreeAdminDir == "" {
-		return
+	if !exists && worktreeAdminDir == "" {
+		return "", nil
 	}
-	var removeErr error
-	if isSymlink {
-		if err := os.Remove(worktreeDir); err != nil && !errors.Is(err, os.ErrNotExist) && logger != nil {
-			logger.Warn("remove runner project setup checkout failed", "error", err)
-		}
-	} else {
-		removeErr = runRunnerSetupGit(ctx, repoDir, "worktree", "remove", "--force", worktreeDir)
-		if removeErr == nil && !runnerSetupEntryExists(worktreeDir) && (worktreeAdminDir == "" || !runnerSetupEntryExists(worktreeAdminDir)) {
-			return
-		}
-		if err := os.RemoveAll(worktreeDir); err != nil && logger != nil {
-			logger.Warn("remove runner project setup checkout failed", "error", err)
+	var retiredDir string
+	var detachErr error
+	if exists {
+		if isSymlink {
+			if err := os.Remove(worktreeDir); err != nil && !errors.Is(err, os.ErrNotExist) {
+				detachErr = err
+			}
+		} else {
+			retiredDir, detachErr = retireRunnerSetupWorktreePath(worktreeDir, logger)
 		}
 	}
 	if worktreeAdminDir != "" {
 		if adminErr := os.RemoveAll(worktreeAdminDir); adminErr != nil && logger != nil {
 			logger.Warn("remove runner project setup worktree registration failed", "error", adminErr)
 		}
-	} else if removeErr != nil && logger != nil {
-		logger.Warn("remove runner project setup worktree failed", "error", removeErr)
+	}
+	return retiredDir, detachErr
+}
+
+func retireRunnerSetupWorktreePath(worktreeDir string, logger *slog.Logger) (string, error) {
+	retiredDir, err := os.MkdirTemp(filepath.Dir(worktreeDir), filepath.Base(worktreeDir)+".retiring-*")
+	if err != nil {
+		return "", err
+	}
+	if err := os.Rename(worktreeDir, filepath.Join(retiredDir, "worktree")); err != nil {
+		if removeErr := os.Remove(retiredDir); removeErr != nil && logger != nil {
+			logger.Warn("remove unused runner project setup staging dir failed", "error", removeErr)
+		}
+		if errors.Is(err, os.ErrNotExist) {
+			return "", nil
+		}
+		return "", err
+	}
+	return retiredDir, nil
+}
+
+func removeRetiredRunnerSetupWorktree(retiredDir string, logger *slog.Logger) {
+	if retiredDir == "" {
+		return
+	}
+	if removeErr := runnerSetupRemoveRetiredTree(retiredDir); removeErr != nil && logger != nil {
+		logger.Warn("remove runner project setup checkout failed", "error", removeErr)
 	}
 }
 

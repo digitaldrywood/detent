@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 
@@ -3150,5 +3151,185 @@ func TestRunnerSetupReleasesSourceLockDuringCheckoutFilter(t *testing.T) {
 
 	if err := <-done; err != nil {
 		t.Fatalf("Prepare() error = %v", err)
+	}
+}
+
+func TestRunnerSetupReleasesSourceLockWhenDeletingRetiredCheckout(t *testing.T) {
+	for _, entry := range os.Environ() {
+		key, _, _ := strings.Cut(entry, "=")
+		if strings.HasPrefix(key, "GIT_") {
+			t.Setenv(key, "")
+			if err := os.Unsetenv(key); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	gitConfig := filepath.Join(t.TempDir(), "gitconfig")
+	if err := os.WriteFile(gitConfig, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GIT_CONFIG_GLOBAL", gitConfig)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+	for _, tc := range []struct {
+		name           string
+		replaceRev     bool
+		expectErr      bool
+		wantWorktrees  int
+		expectedMarker string
+		expectedBody   string
+	}{
+		{
+			name:           "replace existing checkout on revision change",
+			replaceRev:     true,
+			wantWorktrees:  1,
+			expectedMarker: filepath.Join("worktree", "node_modules", "pkg", "index.js"),
+			expectedBody:   "v1\n",
+		},
+		{
+			name:           "cleanup managed checkout after failing hook",
+			expectErr:      true,
+			wantWorktrees:  0,
+			expectedMarker: filepath.Join("worktree", "node_modules", "failed", "index.js"),
+			expectedBody:   "failed\n",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := initWorkflowSourceRepo(t)
+			if err := os.WriteFile(filepath.Join(repo, "base.txt"), []byte("base\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			runWorkflowSourceGit(t, repo, "add", "base.txt")
+			runWorkflowSourceGit(t, repo, "commit", "-m", "base commit")
+			baseHead := strings.TrimSpace(runWorkflowSourceGit(t, repo, "rev-parse", "HEAD"))
+			runWorkflowSourceGit(t, repo, "checkout", "-b", "newer-setup")
+			if err := os.WriteFile(filepath.Join(repo, "WORKFLOW.md"), []byte("---\ntracker:\n  kind: hub_native\nhooks:\n  runner_setup: setup.sh\n  shell: sh\n---\nRun work.\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if tc.replaceRev {
+				if err := os.WriteFile(filepath.Join(repo, "setup.sh"), []byte("#!/bin/sh\nset -eu\nmkdir -p node_modules/pkg\nprintf 'v1\\n' > node_modules/pkg/index.js\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if err := os.WriteFile(filepath.Join(repo, "setup.sh"), []byte("#!/bin/sh\nset -eu\nmkdir -p node_modules/failed\nprintf 'failed\\n' > node_modules/failed/index.js\nexit 1\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			runWorkflowSourceGit(t, repo, "add", "WORKFLOW.md", "setup.sh")
+			runWorkflowSourceGit(t, repo, "commit", "-m", "initial setup revision")
+			runWorkflowSourceGit(t, repo, "checkout", baseHead)
+
+			repoCommonDir, err := runnerSetupGitCommonDir(t.Context(), repo)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			setup := NewRunnerSetup("runner-retire-lock", nil, nil)
+			cfg := globalconfig.Project{
+				ID:          "project-retire-lock",
+				Workdir:     repo,
+				Workflow:    "WORKFLOW.md",
+				WorkflowRef: "refs/heads/newer-setup",
+			}
+
+			if tc.replaceRev {
+				if err := setup.Prepare(t.Context(), cfg); err != nil {
+					t.Fatalf("initial Prepare() error = %v", err)
+				}
+				updateDir := filepath.Join(t.TempDir(), "update-ref")
+				runWorkflowSourceGit(t, repo, "worktree", "add", updateDir, "newer-setup")
+				if err := os.WriteFile(filepath.Join(updateDir, "rev2.txt"), []byte("rev2\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(updateDir, "setup.sh"), []byte("#!/bin/sh\nset -eu\ntest -f rev2.txt\nmkdir -p node_modules/pkg\nprintf 'v2\\n' > node_modules/pkg/index.js\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				runWorkflowSourceGit(t, updateDir, "add", "rev2.txt", "setup.sh")
+				runWorkflowSourceGit(t, updateDir, "commit", "-m", "second setup revision")
+				runWorkflowSourceGit(t, repo, "worktree", "remove", "--force", updateDir)
+			}
+
+			prevLock := runnerSetupSourceLock
+			prevRemove := runnerSetupRemoveRetiredTree
+			t.Cleanup(func() {
+				runnerSetupSourceLock = prevLock
+				runnerSetupRemoveRetiredTree = prevRemove
+			})
+
+			var lockHeld atomic.Int32
+			runnerSetupSourceLock = func(ctx context.Context, dir string) (func(), error) {
+				unlock, lockErr := prevLock(ctx, dir)
+				if lockErr != nil {
+					return nil, lockErr
+				}
+				lockHeld.Add(1)
+				var once sync.Once
+				return func() {
+					once.Do(func() {
+						lockHeld.Add(-1)
+						unlock()
+					})
+				}, nil
+			}
+
+			var retiredRemovals atomic.Int32
+			var observedMarker atomic.Bool
+			var lockWasHeld atomic.Bool
+			var lockProbeErr error
+			runnerSetupRemoveRetiredTree = func(path string) error {
+				retiredRemovals.Add(1)
+				if lockHeld.Load() != 0 {
+					lockWasHeld.Store(true)
+				} else {
+					unlockProbe, err := workspace.AcquireGitCommonDirLockForPath(t.Context(), repoCommonDir)
+					if err != nil {
+						lockProbeErr = err
+					} else {
+						unlockProbe()
+					}
+				}
+				if got, err := os.ReadFile(filepath.Join(path, tc.expectedMarker)); err == nil && string(got) == tc.expectedBody {
+					observedMarker.Store(true)
+				}
+				return prevRemove(path)
+			}
+
+			err = setup.Prepare(t.Context(), cfg)
+			if tc.expectErr {
+				if err == nil {
+					t.Fatal("Prepare() succeeded despite failing setup hook")
+				}
+			} else if err != nil {
+				t.Fatalf("Prepare() error = %v", err)
+			}
+
+			if got := retiredRemovals.Load(); got != 1 {
+				t.Fatalf("retired tree removals = %d, want 1", got)
+			}
+			if lockWasHeld.Load() {
+				t.Fatal("runnerSetupRemoveRetiredTree ran while repository common-dir lock was held")
+			}
+			if lockProbeErr != nil {
+				t.Fatalf("AcquireGitCommonDirLockForPath during retired tree removal failed: %v", lockProbeErr)
+			}
+			if !observedMarker.Load() {
+				t.Fatalf("retired tree did not contain expected previous installation %q", tc.expectedMarker)
+			}
+
+			worktrees := runWorkflowSourceGit(t, repo, "worktree", "list", "--porcelain")
+			if got := strings.Count(worktrees, "detent-runner-setup-"); got != tc.wantWorktrees {
+				t.Fatalf("managed setup worktree count = %d, want %d:\n%s", got, tc.wantWorktrees, worktrees)
+			}
+			if retiring, err := filepath.Glob(filepath.Join(repoCommonDir, "*.retiring-*")); err != nil || len(retiring) != 0 {
+				t.Fatalf("retired checkout directories remained: %v (err=%v)", retiring, err)
+			}
+			if tc.replaceRev {
+				managedDir := runnerSetupManagedWorktreeDir(repoCommonDir, "runner-retire-lock", "project-retire-lock")
+				got, err := os.ReadFile(filepath.Join(managedDir, "node_modules", "pkg", "index.js"))
+				if err != nil || string(got) != "v2\n" {
+					t.Fatalf("replaced checkout dependency = %q, err = %v; want v2", got, err)
+				}
+			}
+		})
 	}
 }
