@@ -790,6 +790,48 @@ func parseClaudeCommandProfile(command string, lookupEnv func(string) (string, b
 		recordAssignment(words[i])
 		i++
 	}
+	if i < len(words) && words[i].text == "exec" {
+		i++
+		for i < len(words) {
+			tok := words[i].text
+			if tok == "--" {
+				i++
+				break
+			}
+			if !strings.HasPrefix(tok, "-") || len(tok) == 1 {
+				break
+			}
+			flagOK := true
+			consumedArg := false
+			for j := 1; j < len(tok); j++ {
+				switch tok[j] {
+				case 'c':
+					clearVar("CLAUDE_CONFIG_DIR")
+					clearVar("HOME")
+				case 'l':
+				case 'a':
+					if j+1 < len(tok) {
+						consumedArg = true
+						break
+					}
+					if i+1 >= len(words) {
+						return claudeCommandProfile{disableDefaultConfigDir: true}
+					}
+					i++
+					consumedArg = true
+				default:
+					flagOK = false
+				}
+				if !flagOK || consumedArg {
+					break
+				}
+			}
+			if !flagOK {
+				return claudeCommandProfile{disableDefaultConfigDir: true}
+			}
+			i++
+		}
+	}
 	for i < len(words) && isEnvCommand(words[i].text) {
 		i++
 		optionsEnded := false

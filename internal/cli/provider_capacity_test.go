@@ -1443,6 +1443,46 @@ func TestParseClaudeCommandProfileHomeOverride(t *testing.T) {
 			wantDir:     "",
 			wantDisable: true,
 		},
+		{
+			name:        "exec claude preserves inherited CLAUDE_CONFIG_DIR",
+			command:     "exec claude",
+			ambientEnv:  map[string]string{"CLAUDE_CONFIG_DIR": explicitDir},
+			wantDir:     "",
+			wantDisable: false,
+		},
+		{
+			name:        "exec with -l and -a preserves inherited CLAUDE_CONFIG_DIR",
+			command:     "exec -l -a claude-design -- claude",
+			ambientEnv:  map[string]string{"CLAUDE_CONFIG_DIR": explicitDir},
+			wantDir:     "",
+			wantDisable: false,
+		},
+		{
+			name:        "exec with -c clears environment and disables default fallback",
+			command:     "exec -c claude",
+			ambientEnv:  map[string]string{"CLAUDE_CONFIG_DIR": explicitDir},
+			wantDir:     "",
+			wantDisable: true,
+		},
+		{
+			name:        "exec -c env with explicit CLAUDE_CONFIG_DIR resolves profile",
+			command:     fmt.Sprintf("exec -c env CLAUDE_CONFIG_DIR=%q claude", explicitDir),
+			wantDir:     explicitDir,
+			wantDisable: false,
+		},
+		{
+			name:        "exec with leading CLAUDE_CONFIG_DIR resolves profile",
+			command:     fmt.Sprintf("CLAUDE_CONFIG_DIR=%q exec claude", explicitDir),
+			wantDir:     explicitDir,
+			wantDisable: false,
+		},
+		{
+			name:        "exec with unknown flag disables default fallback",
+			command:     "exec -x claude",
+			ambientEnv:  map[string]string{"CLAUDE_CONFIG_DIR": explicitDir},
+			wantDir:     "",
+			wantDisable: true,
+		},
 	}
 
 	for _, tc := range cases {
@@ -1488,12 +1528,13 @@ func TestClaudeHomeOverrideReadsMatchingAccountAndUsage(t *testing.T) {
 	t.Setenv("HOME", runnerHome)
 	t.Setenv("CLAUDE_CONFIG_DIR", "")
 
+	ambientConfigDir := filepath.Join(root, "ambient-config")
 	binDir := filepath.Join(root, "bin")
 	if err := os.MkdirAll(binDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
 	claudeBin := filepath.Join(binDir, "claude")
-	script := fmt.Sprintf("#!/bin/sh\nif [ \"$HOME\" = %q ]; then\n  printf '{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"email\":\"runner@example.com\"}'\nelif [ \"$HOME\" = %q ]; then\n  printf '{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"email\":\"design@example.com\"}'\nelse\n  exit 1\nfi\n", runnerHome, designHome)
+	script := fmt.Sprintf("#!/bin/sh\nif [ \"$CLAUDE_CONFIG_DIR\" = %q ]; then\n  printf '{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"email\":\"design@example.com\"}'\nelif [ \"$HOME\" = %q ]; then\n  printf '{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"email\":\"runner@example.com\"}'\nelif [ \"$HOME\" = %q ]; then\n  printf '{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"email\":\"design@example.com\"}'\nelse\n  exit 1\nfi\n", ambientConfigDir, runnerHome, designHome)
 	if err := os.WriteFile(claudeBin, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -1549,7 +1590,6 @@ func TestClaudeHomeOverrideReadsMatchingAccountAndUsage(t *testing.T) {
 		t.Fatalf("design observation = %+v, want design@example.com with 75%%/88%%", designObs)
 	}
 
-	ambientConfigDir := filepath.Join(root, "ambient-config")
 	if err := os.MkdirAll(ambientConfigDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -1558,6 +1598,21 @@ func TestClaudeHomeOverrideReadsMatchingAccountAndUsage(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("CLAUDE_CONFIG_DIR", ambientConfigDir)
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	execBackend, err := buildClaudeAgentBackendWithOptions("exec claude", workflowconfig.ClaudeCodeOptions{}, overrides)
+	if err != nil {
+		t.Fatalf("buildClaudeAgentBackendWithOptions(exec claude) error = %v", err)
+	}
+	execObs, err := execBackend.(runner.AgentCapacityReader).ReadCapacity(t.Context())
+	if err != nil {
+		t.Fatalf("exec claude ReadCapacity() error = %v", err)
+	}
+	if execObs.AccountLabel != "design@example.com" || execObs.AccountState != "signed_in" ||
+		execObs.RateLimits == nil || execObs.RateLimits.Primary == nil || execObs.RateLimits.Secondary == nil ||
+		*execObs.RateLimits.Primary.PercentUsed != 75 || *execObs.RateLimits.Secondary.PercentUsed != 88 {
+		t.Fatalf("exec claude observation = %+v, want design@example.com with 75%%/88%%", execObs)
+	}
 
 	unsetBackend, err := buildClaudeAgentBackendWithOptions(fmt.Sprintf("env -u CLAUDE_CONFIG_DIR %q", claudeBin), workflowconfig.ClaudeCodeOptions{}, overrides)
 	if err != nil {
