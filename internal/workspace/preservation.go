@@ -120,7 +120,7 @@ func (l *LocalGit) checkWorkspaceCleanup(ctx context.Context, info Info, issue I
 		return fmt.Errorf("%w at %s: uncommitted files remain", ErrWorkspacePreserved, info.Path)
 	}
 	if deliveredCleanupHead(issue) != "" {
-		head, err := runGitAt(ctx, info.Path, "rev-parse", "HEAD")
+		head, err := readGitAt(ctx, info.Path, "rev-parse", "HEAD")
 		if err != nil {
 			return fmt.Errorf("%w at %s: inspect landed workspace head: %w", ErrWorkspacePreserved, info.Path, err)
 		}
@@ -147,7 +147,7 @@ func (l *LocalGit) checkWorkspaceSessionCommits(ctx context.Context, path string
 		// Without the head the session opened on, HEAD is measured against
 		// every branch, tag and remote-tracking ref: a commit made on a
 		// detached HEAD in the terminal is reachable from none of them.
-		output, err := runGitAt(ctx, path, "rev-list", "--count", "HEAD", "--not", "--branches", "--tags", "--remotes")
+		output, err := readGitAt(ctx, path, "rev-list", "--count", "HEAD", "--not", "--branches", "--tags", "--remotes")
 		if err != nil {
 			return fmt.Errorf("%w at %s: inspect workspace session head: %w", ErrWorkspacePreserved, path, err)
 		}
@@ -156,7 +156,7 @@ func (l *LocalGit) checkWorkspaceSessionCommits(ctx context.Context, path string
 		}
 		return nil
 	}
-	output, err := runGitAt(ctx, path, "rev-list", "--count", "HEAD", "--not", headSHA)
+	output, err := readGitAt(ctx, path, "rev-list", "--count", "HEAD", "--not", headSHA)
 	if err != nil {
 		return fmt.Errorf("%w at %s: compare workspace session with %s: %w", ErrWorkspacePreserved, path, headSHA, err)
 	}
@@ -199,7 +199,7 @@ func (l *LocalGit) checkCleanupBranch(ctx context.Context, branch string, sessio
 		// --single-worktree keeps --all from counting the session worktree's
 		// own detached HEAD as another ref holding the commit.
 		ref := "refs/heads/" + branch
-		output, err := l.runGit(ctx, "rev-list", "--count", "--single-worktree", ref, "--not", "--exclude="+ref, "--all")
+		output, err := readGitAt(ctx, l.sourceRoot, "rev-list", "--count", "--single-worktree", ref, "--not", "--exclude="+ref, "--all")
 		if err != nil {
 			return fmt.Errorf("inspect workspace session branch: %w", err)
 		}
@@ -209,7 +209,7 @@ func (l *LocalGit) checkCleanupBranch(ctx context.Context, branch string, sessio
 		return nil
 	}
 	if deliveredCleanupHead(issue) != "" {
-		head, err := l.runGit(ctx, "rev-parse", "refs/heads/"+branch)
+		head, err := readGitAt(ctx, l.sourceRoot, "rev-parse", "refs/heads/"+branch)
 		if err != nil {
 			return fmt.Errorf("inspect landed cleanup branch: %w", err)
 		}
@@ -245,7 +245,7 @@ func (l *LocalGit) beginWorkspaceCleanup(ctx context.Context, info Info, issue I
 func retainedGitCommitCount(ctx context.Context, path, revision, branch string) (int, error) {
 	ctx, cancel := context.WithTimeout(ctx, failedWorkspacePreservationTimeout)
 	defer cancel()
-	remotesOut, err := runGitAt(ctx, path, "remote")
+	remotesOut, err := readGitAt(ctx, path, "remote")
 	if err != nil {
 		return 0, fmt.Errorf("list git remotes: %w", err)
 	}
@@ -261,7 +261,7 @@ func retainedGitCommitCount(ctx context.Context, path, revision, branch string) 
 		}
 		return strings.Compare(a, b)
 	})
-	refsOut, err := runGitAt(ctx, path, "for-each-ref", "--format=%(refname) %(objectname)", "refs/remotes/")
+	refsOut, err := readGitAt(ctx, path, "for-each-ref", "--format=%(refname) %(objectname)", "refs/remotes/")
 	if err != nil {
 		return 0, fmt.Errorf("inspect remote tracking refs: %w", err)
 	}
@@ -309,7 +309,7 @@ func retainedGitCommitCount(ctx context.Context, path, revision, branch string) 
 			lsArgs = append(lsArgs, track.headRef)
 			expected[track.headRef] = track.tip
 		}
-		out, err := runGitAtWithEnv(ctx, path, []string{"GIT_TERMINAL_PROMPT=0"}, lsArgs...)
+		out, err := readGitAtWithEnv(ctx, path, []string{"GIT_TERMINAL_PROMPT=0"}, lsArgs...)
 		if err != nil {
 			continue
 		}
@@ -324,7 +324,7 @@ func retainedGitCommitCount(ctx context.Context, path, revision, branch string) 
 			}
 		}
 	}
-	output, err := runGitAt(ctx, path, args...)
+	output, err := readGitAt(ctx, path, args...)
 	if err != nil {
 		return 0, fmt.Errorf("inspect retained commits: %w", err)
 	}

@@ -19,7 +19,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/workspace"
 )
 
-func (r *Runner) runPlanPhase(ctx context.Context, req RunRequest, workflow config.Workflow, runtime agentRuntime, backend workspace.Backend, info workspace.Info, issue workspace.Issue, checker BudgetChecker, estimator DispatchEstimator) (string, string, RunResult, error) {
+func (r *Runner) runPlanPhase(ctx context.Context, req RunRequest, workflow config.Workflow, runtime agentRuntime, backend workspace.Backend, info workspace.Info, issue workspace.Issue, checker BudgetChecker, estimator DispatchEstimator, resolvedInputs PromptOptions) (string, string, RunResult, error) {
 	if !workflow.Config.Plan.Enabled {
 		return "", "", RunResult{}, errors.New("native plan state requires planning to be enabled")
 	}
@@ -30,18 +30,33 @@ func (r *Runner) runPlanPhase(ctx context.Context, req RunRequest, workflow conf
 	planConfig := gate.EffectivePlan(workflow.Config.Plan)
 	review := planConfig.Review
 	var admission RunResult
+	duration := durationFromMillis(workflow.Config.Agent.MaxSessionDurationMS)
+	if duration <= 0 {
+		duration = durationFromMillis(config.DefaultMaxSessionDurationMS)
+	}
+	phaseCtx, cancel := r.sessionLimit(ctx, duration, ErrSessionDurationExceeded)
+	defer cancel()
 	plan, wait, err := planphase.Run(ctx, planphase.Request{
 		Execution: execution, Continuation: req.phaseContinuation, Backend: backend, Info: info, Issue: issue,
 		PublishedSource: req.publishedPhaseSource,
 		Description:     req.Issue.Description, HumanReview: review != gate.PlanReviewAutomated, AutomatedReview: review != gate.PlanReviewHuman, Now: r.now,
 		Prompt: func() (string, error) {
-			return buildRunPrompt(workflow, &req, RunModePlan, PromptOptions{PlanOnly: true, WorkspacePath: info.Path, Branch: info.Branch}, workspace.MergePrepareResult{})
+			opts := resolvedInputs
+			opts.PlanOnly = true
+			opts.WorkspacePath = info.Path
+			opts.Branch = info.Branch
+			return buildRunPrompt(workflow, &req, RunModePlan, opts, workspace.MergePrepareResult{})
 		},
 		OpenAgent: func() (func(context.Context, string) (string, error), error) {
 			var generate func(context.Context, string) (string, error)
 			var err error
-			generate, admission, err = r.planPhaseAgent(ctx, req, workflow, runtime, info, checker, estimator)
-			return generate, err
+			generate, admission, err = r.planPhaseAgent(phaseCtx, req, workflow, runtime, info, checker, estimator)
+			if err != nil {
+				return nil, err
+			}
+			return func(_ context.Context, prompt string) (string, error) {
+				return generate(phaseCtx, prompt)
+			}, nil
 		},
 	})
 	return plan, wait, admission, err
@@ -79,7 +94,6 @@ func (r *Runner) planPhaseAgent(ctx context.Context, req RunRequest, workflow co
 	model := agentselect.EffectiveModel("", selected.Model, base)
 	requirement := providercapacity.Requirement{Role: RolePlan, Backend: selection.BackendID, Model: agentselect.ProviderCapacityModel(model)}
 	budgetModel := agentselect.EffectiveModel("", model, "provider_default")
-	var projection *dispatchBudgetProjection
 	if workflow.Config.Budget.EffectiveBillingMode() != config.BillingModeSubscription {
 		admission, refused, err := r.checkDispatchBudget(ctx, checker, estimator, req.Issue, budgetModel, r.now())
 		if err != nil {
@@ -88,12 +102,11 @@ func (r *Runner) planPhaseAgent(ctx context.Context, req RunRequest, workflow co
 		if refused {
 			return nil, admission, errors.New("planner budget refused")
 		}
-		projection = admission.budgetProjection
 	}
 	if err := req.setPhaseProvider(ctx, requirement); err != nil {
 		return nil, RunResult{}, err
 	}
-	agentConfig := workflow.Config.EffectiveModelSelection().SessionAgent(workflow.Config.Agent, selected.Selection.Level)
+	agentConfig := workflow.Config.Agent
 	timeout := durationFromMillis(workflow.Config.Agent.MaxTurnDurationMS)
 	if timeout <= 0 {
 		timeout = sessiontimeout.DefaultTurn
@@ -102,7 +115,6 @@ func (r *Runner) planPhaseAgent(ctx context.Context, req RunRequest, workflow co
 		Model: model, ModelProvider: modelProvider, ServiceTier: tier, ReasoningEffort: effort, Environment: environment,
 		MaxRSSBytes: r.maxAgentRSSBytes, RSSPollInterval: r.rssPollInterval, processRSS: r.processRSS}
 	var totalTokens int64
-	var totalCost float64
 	generate := func(ctx context.Context, prompt string) (string, error) {
 		if err := req.Execution.Validate(ctx); err != nil {
 			return "", err
@@ -116,15 +128,10 @@ func (r *Runner) planPhaseAgent(ctx context.Context, req RunRequest, workflow co
 			}
 			turnTokens = update.Tokens
 			update.Tokens.TotalTokens += totalTokens
-			if err := r.enforceSessionTokenCeiling(agentConfig, req.Issue, update); err != nil {
-				return err
-			}
-			return r.enforceSessionBudgetProjection(projection, totalCost, budgetModel, provider.Kind, update)
+			return r.enforceSessionTokenCeiling(agentConfig, req.Issue, update)
 		})
 		totalTokens += turnTokens.TotalTokens
-		if projection != nil {
-			totalCost += r.usageCostUSD(budgetModel, turnTokens.InputTokens, turnTokens.CachedInputTokens, turnTokens.OutputTokens, provider.Kind)
-		}
+
 		return text, err
 	}
 	return generate, RunResult{}, nil

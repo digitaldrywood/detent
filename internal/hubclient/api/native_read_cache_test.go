@@ -54,7 +54,17 @@ func TestNativeRefreshRereadsItemEvidenceOnlyWhenItChanges(t *testing.T) {
 			result = tracker.Page[tracker.NativeAttempt]{}
 		case strings.HasSuffix(r.URL.Path, "/history"):
 			got.history++
-			result = tracker.Page[tracker.CollaborationEvent]{}
+			hold := tracker.CollaborationEvent{
+				OrganizationID: native.OrganizationID, ProjectID: native.ProjectID, AggregateID: native.WorkItemID, AggregateSequence: 1,
+				Type: "workflow.transitioned", Actor: tracker.Actor{Kind: "human"}, Data: tracker.CollaborationData{ToState: "Blocked"},
+			}
+			events := []tracker.CollaborationEvent{hold}
+			if native.LastActivityAt.After(start) {
+				newer := hold
+				newer.AggregateSequence, newer.Actor.Kind = 2, "runner"
+				events = append(events, newer)
+			}
+			result = tracker.Page[tracker.CollaborationEvent]{Items: events}
 		case strings.HasSuffix(r.URL.Path, "/changes"):
 			got.changes++
 			result = []tracker.ChangeRequest{}
@@ -123,6 +133,9 @@ func TestNativeRefreshRereadsItemEvidenceOnlyWhenItChanges(t *testing.T) {
 		issues, err := c.FetchIssuesByStates(t.Context(), []string{step.state})
 		if err != nil || len(issues) != 1 {
 			t.Fatalf("%s: refresh count=%d error=%v", step.name, len(issues), err)
+		}
+		if stopped := issues[0].Metadata["hub_operator_stop"] == "true"; stopped != step.activity.Equal(start) {
+			t.Fatalf("%s: operator stop projected = %t", step.name, stopped)
 		}
 		comments, err := c.FetchIssueComments(t.Context(), connector.Issue{ID: string(native.WorkItemID)})
 		if err != nil || len(comments) != max(1, step.commentCount) {

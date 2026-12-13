@@ -2,7 +2,6 @@ package hubserver
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"time"
 
@@ -54,10 +53,6 @@ func conversationTime(p0 time.Time) string { return conversations.ConversationTi
 
 func coordinatorConnectionData(p0 context.Context) json.RawMessage {
 	return conversations.CoordinatorConnectionData(p0)
-}
-
-func newConversationStore(p0 *sql.DB) *conversations.ConversationStore {
-	return conversations.NewConversationStore(p0)
 }
 
 func questionPayload(p0 conversations.ConversationQuestionRecord) ([]byte, error) {

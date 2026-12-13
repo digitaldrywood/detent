@@ -35,11 +35,12 @@ func RunnerIdentityMatchesHeldLease(identity runnerstore.Identity, organization 
 	return identity.OrganizationID == organization && identity.RunnerID == runnerID && identity.TokenID == tokenID && identity.MachineID == machine && identity.RemovedAt == nil && identity.ExpiresAt.After(now)
 }
 
-func (d RoutingDeps) ValidateRunnerLeaseTenant(ctx context.Context, scope hubscope.NativeScope, leaseID tracker.LeaseID, fencing tracker.FencingToken) (runnerauth.Runner, error) {
+func (d RoutingDeps) ValidateRunnerLeaseTenant(ctx context.Context, scope hubscope.NativeScope, leaseID tracker.LeaseID, fencing tracker.FencingToken) (runnerauth.LeaseValidation, error) {
 	if d.Repository == nil || scope.Credential.Runner.RunnerID == "" || scope.Credential.EntryKey != nil {
-		return runnerauth.Runner{}, hubscope.RunnerUnauthorized()
+		return runnerauth.LeaseValidation{}, hubscope.RunnerUnauthorized()
 	}
 	now := d.Now().UTC()
+	var validated tracker.NativeLease
 	var runner runnerauth.Runner
 	var policyRevision policystore.Revision
 	var selector *policy.Requirements
@@ -103,20 +104,27 @@ func (d RoutingDeps) ValidateRunnerLeaseTenant(ctx context.Context, scope hubsco
 		if pinned.OrganizationID != scope.Organization || pinned.ProjectID != scope.Project || pinned.LeaseID != leaseID || pinned.PolicyID == "" {
 			return hubapi.PolicyMismatch("Lease policy is missing or outside the authorized project")
 		}
-		policyRevision, err = reader.ProjectPolicyRevision(ctx, scope.Project, pinned.PolicyID)
-		if err != nil {
-			return err
-		}
-		if policyRevision.OrganizationID != scope.Organization || policyRevision.ProjectID != scope.Project || policyRevision.PolicyID != pinned.PolicyID {
-			return hubapi.PolicyMismatch("Lease policy is missing or outside the authorized project")
-		}
 		selector = pinned.Selector
+		if selector == nil {
+			policyRevision, err = reader.ProjectPolicyRevision(ctx, scope.Project, pinned.PolicyID)
+			if err != nil {
+				return err
+			}
+			if policyRevision.OrganizationID != scope.Organization || policyRevision.ProjectID != scope.Project || policyRevision.PolicyID != pinned.PolicyID {
+				return hubapi.PolicyMismatch("Lease policy is missing or outside the authorized project")
+			}
+		}
 		projects, err := reader.RunnerProjects(ctx, identity.RunnerID, runnerstore.MaxRunnerProjectList)
 		if err != nil {
 			return err
 		}
 		if !slices.Contains(projects, scope.Project) {
 			projects = append(projects, scope.Project)
+		}
+		validated = tracker.NativeLease{
+			ID: tracker.LeaseID(lease.LeaseID), WorkItemID: item.NativeID, FencingToken: tracker.FencingToken(lease.FencingToken),
+			MachineID: tracker.MachineID(lease.MachineID), SessionID: lease.SessionID, PolicyID: pinned.PolicyID,
+			ServerTime: now, AcquiredAt: lease.AcquiredAt, RenewedAt: lease.RenewedAt, ExpiresAt: lease.ExpiresAt,
 		}
 		runner = runnerauth.Runner{
 			Binding:          runnerauth.Binding{RunnerID: identity.RunnerID, MachineID: identity.MachineID},
@@ -152,19 +160,19 @@ func (d RoutingDeps) ValidateRunnerLeaseTenant(ctx context.Context, scope hubsco
 		return nil
 	})
 	if err != nil {
-		return runnerauth.Runner{}, err
+		return runnerauth.LeaseValidation{}, err
 	}
 	if selector == nil {
 		requirements, err := d.legacyLeaseRequirements(ctx, policyRevision)
 		if err != nil {
-			return runnerauth.Runner{}, err
+			return runnerauth.LeaseValidation{}, err
 		}
 		selector = &requirements
 	}
 	if err := RunnerExcluded(runner.Exclusions(scope.Project, *selector, true)); err != nil {
-		return runnerauth.Runner{}, err
+		return runnerauth.LeaseValidation{}, err
 	}
-	return runner, nil
+	return runnerauth.LeaseValidation{Runner: runner, Lease: validated}, nil
 }
 
 var ErrLeaseSelectorUnbound = errors.New("lease selector is not bound")

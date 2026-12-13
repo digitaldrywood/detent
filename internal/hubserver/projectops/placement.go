@@ -295,7 +295,7 @@ func (c *PlacementCapacity) Available(r hubrecords.PlacementRunner, project trac
 	if !PlacementRunnerCompatible(r, project, requirements, now, false) {
 		return 0
 	}
-	free := max(min(r.CapacityLimit, r.ReportedCapacity)-r.Used-c.runners[r.RunnerID], 0)
+	free := max(r.RemainingCapacity(project)-c.runners[r.RunnerID], 0)
 	free = min(free, max(r.HostCapacity-r.HostUsed-c.hosts[r.MachineID], 0))
 	var selected providercapacity.Report
 	providerFree := 0
@@ -362,7 +362,6 @@ func (p *PlacementService) readPlacementSnapshotWithCapacity(ctx context.Context
 	if err != nil {
 		return result, err
 	}
-	result.Resolver = resolver
 	exposure := budget.CostExposure{SpriteInfrastructure: true, RunnerAPI: workflow.Config.Budget.EffectiveBillingMode() == config.BillingModeMetered}
 	decision, err := p.deps.CheckMonthlyBudget(ctx, scope, exposure, false, now)
 	if err != nil {
@@ -375,9 +374,6 @@ func (p *PlacementService) readPlacementSnapshotWithCapacity(ctx context.Context
 	var ids []tracker.WorkItemID
 	issues := map[tracker.WorkItemID]tracker.NativeIssue{}
 	for _, row := range source.items {
-		if decision.Allowed && !strings.EqualFold(row.candidate.State, "Todo") {
-			continue
-		}
 		if !decision.Allowed && (!continuation.Allowed || !row.admitted || slices.Contains([]string{"blocked", "backlog", "cancelled"}, strings.ToLower(row.candidate.State))) {
 			continue
 		}
@@ -389,7 +385,6 @@ func (p *PlacementService) readPlacementSnapshotWithCapacity(ctx context.Context
 		ids = append(ids, id)
 		issues[id] = issue
 	}
-	localAssigned := make(map[tracker.WorkItemID]bool)
 	for _, id := range ids {
 		issue := issues[id]
 		identity, err := resolver.Identity(connector.Issue{Title: issue.Title, Description: issue.Body, Labels: issue.Labels, State: issue.State})
@@ -403,6 +398,17 @@ func (p *PlacementService) readPlacementSnapshotWithCapacity(ctx context.Context
 			}
 		}
 		if requirement.Validate() != nil {
+			continue
+		}
+		if placement.Mode != "sprites_only" {
+			for _, r := range result.Runners {
+				if !r.Sprite && localCapacity.Available(r, scope.Project, result.Requirements, requirement, now, true) > 0 {
+					result.Local[id] = 1
+					break
+				}
+			}
+		}
+		if !strings.EqualFold(issue.State, "Todo") {
 			continue
 		}
 		compatible := ceiling > 0 && result.Requirements.RunnerID == "" && result.Requirements.MachineID == "" && len(result.Requirements.RequiredTags) == 0
@@ -424,21 +430,7 @@ func (p *PlacementService) readPlacementSnapshotWithCapacity(ctx context.Context
 		}
 		result.Items[id] = requirement
 		result.ReadyTodo++
-		for _, r := range result.Runners {
-			if r.Sprite {
-				continue
-			}
-			result.Local[id] += NewPlacementCapacity().Available(r, scope.Project, result.Requirements, requirement, now, false)
-		}
-		if placement.Mode != "sprites_only" {
-			for _, r := range result.Runners {
-				if !r.Sprite && localCapacity.Available(r, scope.Project, result.Requirements, requirement, now, true) > 0 {
-					result.LocalFree++
-					localAssigned[id] = true
-					break
-				}
-			}
-		}
+		result.LocalFree += result.Local[id]
 	}
 	spriteCapacity := localCapacity
 	for _, id := range ids {
@@ -446,7 +438,7 @@ func (p *PlacementService) readPlacementSnapshotWithCapacity(ctx context.Context
 			break
 		}
 		requirement, compatible := result.Items[id]
-		if !compatible || localAssigned[id] || placement.Mode == "local_first" && result.Local[id] > 0 {
+		if !compatible || result.Local[id] > 0 {
 			continue
 		}
 		for _, r := range result.Runners {
@@ -568,7 +560,7 @@ func (p *PlacementService) readPlacementSnapshotWithCapacity(ctx context.Context
 
 var ErrClaimPlacementSnapshotRequired = errors.New("local-first claim placement requires a placement snapshot")
 
-func (p *PlacementService) ClaimPlacementAllowed(ctx context.Context, r tenantstore.Reader, scope hubscope.NativeScope, identity runnerstore.Identity, machine leasestore.Machine, plan hubrecords.NativeClaimPlan, overrides []tracker.NativeCapacityCandidate, workspace bool, now time.Time, snapshot *hubrecords.PlacementSnapshot) (bool, string, error) {
+func (p *PlacementService) ClaimPlacementAllowed(ctx context.Context, r tenantstore.Reader, scope hubscope.NativeScope, identity runnerstore.Identity, machine leasestore.Machine, plan hubrecords.NativeClaimPlan, _ []tracker.NativeCapacityCandidate, workspace bool, now time.Time, snapshot *hubrecords.PlacementSnapshot) (bool, string, error) {
 	allowed, err := SpriteAllocationRunnerAllowedFacts(ctx, r, scope, identity, machine, true)
 	if err != nil {
 		return false, "", err
@@ -603,27 +595,7 @@ func (p *PlacementService) ClaimPlacementAllowed(ctx context.Context, r tenantst
 	if snapshot.Local[id] > 0 {
 		return false, "Local-first placement has compatible free local capacity", nil
 	}
-	_, ready := snapshot.Items[id]
-	if !ready && snapshot.Resolver != nil {
-		issue := plan.Issue
-		identity, err := snapshot.Resolver.Identity(connector.Issue{Title: issue.Title, Description: issue.Body, Labels: issue.Labels, State: issue.State})
-		if err != nil {
-			return false, "Configured provider requirement is unavailable", nil
-		}
-		requirement := providercapacity.Requirement{Role: identity.Role, Backend: cmp.Or(identity.BackendID, identity.BackendKind), Model: cmp.Or(identity.RequestedModel.Value, "provider_default")}
-		for _, candidate := range overrides {
-			if candidate.WorkItemID == plan.Item.NativeID && int64(candidate.Revision) == plan.Item.Revision {
-				requirement = candidate.Requirement
-			}
-		}
-		for _, rview := range snapshot.Runners {
-			if !rview.Sprite && NewPlacementCapacity().Available(rview, scope.Project, snapshot.Requirements, requirement, now, false) > 0 {
-				return false, "Local-first placement has compatible free local capacity", nil
-			}
-		}
-		ready = !strings.EqualFold(issue.State, "Todo") && snapshot.ReadyTodo >= placement.TodoThreshold && used < placement.OverflowSlots
-	}
-	allowed = ready && snapshot.ReadyTodo >= placement.TodoThreshold && used < placement.SpriteLimit()
+	allowed = snapshot.ReadyTodo >= placement.TodoThreshold && used < placement.OverflowSlots
 	reason := snapshot.Reason
 	if allowed {
 		reason = "Local-first overflow is eligible for this candidate"

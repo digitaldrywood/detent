@@ -40,6 +40,7 @@ type WorkArguments struct {
 	Title               *string   `json:"title,omitempty"`
 	Body                *string   `json:"body,omitempty"`
 	Labels              *[]string `json:"labels,omitempty"`
+	Assignees           *[]string `json:"assignees,omitempty"`
 	Priority            *int      `json:"priority,omitempty"`
 	Target              string    `json:"target,omitempty"`
 	CommentID           string    `json:"comment_id,omitempty"`
@@ -70,7 +71,7 @@ func WorkCatalog() []Definition {
 	definitions := []Definition{
 		commandDefinition(TransferItem, "Select a recovery runner for a verified retained source version after the owner finishes and releases its lease. Requires runner management. Forced transfer of active or partitioned execution and uncaptured pending source is refused. Omit destination_runner_id to restore automatic routing. Workflow and delivery holds remain.", selector+revision+`,"version_id":{"type":"string","minLength":1,"maxLength":256},"destination_runner_id":{"type":"string","minLength":1,"maxLength":256}`, `"identifier","expected_revision","version_id"`, true),
 		commandDefinition(SetQueuePriority, "Set a compatibility work-item queue priority using the existing dashboard command.", selector+`,"queue_scope":{"type":"string","minLength":1,"maxLength":256},"state":{"type":"string","minLength":1,"maxLength":256},"queue_priority":{"type":"string","enum":["urgent","high","normal","low","none"]}`, `"identifier","queue_scope","state","queue_priority"`, false),
-		commandDefinition(EditItem, "Edit native work-item type, content, labels and priority with an expected revision. Supply the complete reviewed body to replace it; no truncation or partial merge occurs. Body is limited to 64 KiB of UTF-8; all serialized JSON arguments together, including escaping, must fit 64 KiB. For larger native replacements, use the supported PATCH /api/v2/organizations/{organization_id}/projects/{project_id}/work-items/{work_item_id} with idempotency_key, expected_revision and the complete body (256 KiB body, 1 MiB request), using existing write authority and project grants. Reporters may edit only their own title, body and attachments while in Triage; once with the team, add a comment for more details. Reporter edits never confirm engineering issue-contract sections. Other personal keys confirm the supplied body's issue-contract sections; service and worker keys do not. GitHub-backed editing is unavailable when the dashboard does not offer it.", selector+revision+editBody+`,"type":{"type":"string","enum":["bug","change_request"]},"title":{"type":"string","minLength":1,"maxLength":500},"labels":{"type":"array","maxItems":64,"items":{"type":"string","minLength":1,"maxLength":200}},"priority":{"type":"integer","minimum":0,"maximum":3}`, `"identifier","expected_revision"`, true),
+		commandDefinition(EditItem, "Edit native work-item type, content, labels, assignees and priority with an expected revision. Assigning an item holds it for human ownership so automated runners skip it (and stall alerts ignore it); pass assignees: [] to clear assignees and return it to automated dispatch. Supply the complete reviewed body to replace it; no truncation or partial merge occurs. Body is limited to 64 KiB of UTF-8; all serialized JSON arguments together, including escaping, must fit 64 KiB. For larger native replacements, use the supported PATCH /api/v2/organizations/{organization_id}/projects/{project_id}/work-items/{work_item_id} with idempotency_key, expected_revision and the complete body (256 KiB body, 1 MiB request), using existing write authority and project grants. Reporters may edit only their own title, body and attachments while in Triage; once with the team, add a comment for more details. Reporter edits never confirm engineering issue-contract sections. Other personal keys confirm the supplied body's issue-contract sections; service and worker keys do not. GitHub-backed editing is unavailable when the dashboard does not offer it.", selector+revision+editBody+`,"type":{"type":"string","enum":["bug","change_request"]},"title":{"type":"string","minLength":1,"maxLength":500},"labels":{"type":"array","maxItems":64,"items":{"type":"string","minLength":1,"maxLength":200}},"assignees":{"type":"array","maxItems":100,"items":{"type":"string","minLength":1,"maxLength":200}},"priority":{"type":"integer","minimum":0,"maximum":3}`, `"identifier","expected_revision"`, true),
 		commandDefinition(AddComment, "Add an issue or supported pull-request comment through the dashboard application command. Embed upload_attachment reference in body to attach a file.", selector+body+`,"target":{"type":"string","enum":["issue","pr"]},"repository":{"type":"string","minLength":1,"maxLength":256},"pull_request":{"type":"integer","minimum":1}`, `"identifier","body"`, false),
 		commandDefinition(EditComment, "Edit a permitted comment; native comments require their expected revision.", selector+revision+body+comment, `"identifier","comment_id","body"`, false),
 		commandDefinition(DeleteComment, "Delete a permitted local comment using current write authority. Native comment deletion is unavailable.", selector+comment, `"identifier","comment_id"`, true),
@@ -152,8 +153,15 @@ func DecodeWorkArguments(name string, raw json.RawMessage) (WorkArguments, error
 			}
 		}
 	}
-	if name == EditItem && request.Type == nil && request.Title == nil && request.Body == nil && request.Labels == nil && request.Priority == nil {
-		return request, invalidArgument("type, title, body, labels, priority", "at least one field is required")
+	if request.Assignees != nil {
+		for i, assignee := range *request.Assignees {
+			if strings.TrimSpace(assignee) == "" {
+				return request, invalidArgument(fmt.Sprintf("assignees[%d]", i), "must not be blank")
+			}
+		}
+	}
+	if name == EditItem && request.Type == nil && request.Title == nil && request.Body == nil && request.Labels == nil && request.Assignees == nil && request.Priority == nil {
+		return request, invalidArgument("type, title, body, labels, assignees, priority", "at least one field is required")
 	}
 	if name == VerifyFix && request.Result == "not_fixed" && request.Comment == "" {
 		return request, invalidArgument("comment", "is required when result is not_fixed")

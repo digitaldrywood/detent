@@ -117,17 +117,8 @@ func (o *Orchestrator) autoUnblockDependencyIssues(
 			o.recordDependencyAutoUnblockError(state, issue, err, now)
 			continue
 		}
-		hydrated, workpadRefs, workpadCurrent := o.issueWithCurrentWorkpadDependencyRefs(ctx, hydrated)
-		if dependencyAutoUnblockWorkpadHold(hydrated, workpadCurrent) {
-			o.logDependencyAutoUnblockDecision(hydrated, "hold", "workpad_status_not_blocked", nil, "")
-			continue
-		}
-		if reason := o.blockedCauseHoldReason(hydrated, state, nil, cfg, workpadCurrent); reason != "" {
-			o.logDependencyAutoUnblockDecision(hydrated, "hold", reason, nil, "")
-			continue
-		}
-		if o.currentBlockedOperatorStop(ctx, state, hydrated) {
-			o.logDependencyAutoUnblockDecision(hydrated, "hold", "operator_stop", nil, "")
+		if o.currentBlockedOperatorStop(ctx, state, hydrated) || o.currentBlockedHumanIntent(ctx, state, hydrated) {
+			o.logDependencyAutoUnblockDecision(hydrated, "hold", "human_intent", nil, "")
 			continue
 		}
 		if len(hydrated.BlockedBy) == 0 {
@@ -141,11 +132,6 @@ func (o *Orchestrator) autoUnblockDependencyIssues(
 		}
 		if slices.ContainsFunc(blockers, func(blocker dependencyBlocker) bool { return !blocker.Resolved }) {
 			o.logDependencyAutoUnblockDecision(hydrated, "hold", "blockers_not_ready", blockers, "")
-			continue
-		}
-		workpadBlockers := dependencyBlockersMatchingRefs(blockers, workpadRefs)
-		if reason := o.blockedCauseHoldReason(hydrated, state, workpadBlockers, cfg, workpadCurrent); reason != "" {
-			o.logDependencyAutoUnblockDecision(hydrated, "hold", reason, blockers, "")
 			continue
 		}
 		if !dependencyBlockersReady(blockers, cfg, o.cfg.TerminalStates) {
@@ -196,12 +182,6 @@ func dependencyAutoUnblockOrder(issues []connector.Issue, sourceStates []string,
 		return ordered
 	}
 	return append(append([]connector.Issue(nil), ordered[index:]...), ordered[:index]...)
-}
-
-func dependencyAutoUnblockWorkpadHold(issue connector.Issue, current bool) bool {
-	signal := issue.WorkpadSignal
-	return current && signal != nil && signal.Invalid == nil && signal.Source == workpad.SourceStructured &&
-		strings.TrimSpace(signal.Status) != "" && strings.TrimSpace(signal.Status) != workpad.StatusBlocked
 }
 
 func (o *Orchestrator) autoPromoteBlockerIssues(
@@ -426,74 +406,16 @@ func (o *Orchestrator) refreshDependencyAutoUnblockComments(ctx context.Context,
 		return connector.Issue{}, err
 	}
 	issue.Comments = comments
-	if issue.Metadata["hub_disposition_attempt_id"] == "" {
+	if issue.Metadata["hub_profile"] != "native" && issue.Metadata["hub_disposition_attempt_id"] == "" {
 		issue.WorkpadSignal = nil
 		issue.BlockerReason = ""
 	}
-	issue.WorkpadSignal, _ = rawIssueWorkpadSignal(issue)
 	return o.issueWithDependencyRefs(issue), nil
 }
 
 func (o *Orchestrator) issueWithDependencyRefs(issue connector.Issue) connector.Issue {
 	issue = issue.WithNativeWorkpadAuthority()
 	return issueWithoutSelfDependencies(issue)
-}
-
-func (o *Orchestrator) issueWithCurrentWorkpadDependencyRefs(
-	ctx context.Context,
-	issue connector.Issue,
-) (connector.Issue, []connector.BlockedRef, bool) {
-	issue = issue.WithNativeWorkpadAuthority()
-	current := o.workpadSignalMatchesCurrentBlockedEntry(ctx, issue)
-	if !current || issue.WorkpadSignal == nil || strings.TrimSpace(issue.WorkpadSignal.Status) != workpad.StatusBlocked ||
-		len(issue.WorkpadSignal.Blockers) == 0 {
-		return issue, nil, current
-	}
-	refs := workpadDependencyRefs(issue)
-	if issue.DependencySource != connector.BlockedRefSourceNative {
-		issue.BlockedBy = mergeDependencyBlockedRefs(issue.BlockedBy, refs)
-	}
-	issue.BlockedBy = dependencyBlockedRefsWithoutSelf(issue.BlockedBy, issue.Identifier)
-	refs = dependencyBlockedRefsWithoutSelf(refs, issue.Identifier)
-	return issue, refs, true
-}
-
-func (o *Orchestrator) workpadSignalMatchesCurrentBlockedEntry(ctx context.Context, issue connector.Issue) bool {
-	signal := issue.WorkpadSignal
-	if signal == nil || signal.Invalid != nil || signal.Source != workpad.SourceStructured {
-		return false
-	}
-	commentAt, ok := workpadSignalCommentTime(issue, signal)
-	if !ok {
-		return true
-	}
-	timeline, ok := o.issueWorkflowTimeline(ctx, issue)
-	if !ok {
-		return true
-	}
-	currentIndex := -1
-	for index := len(timeline.Events) - 1; index >= 0; index-- {
-		event := timeline.Events[index]
-		if event.PhaseType != store.WorkflowPhaseTypeLane || !strings.EqualFold(strings.TrimSpace(event.Status), "entered") {
-			continue
-		}
-		if normalizeState(event.PhaseName) != normalizeState(blockedStatusState) || !workflowLaneEntryMatchesCurrent(issue, event) {
-			return false
-		}
-		currentIndex = index
-		break
-	}
-	if currentIndex < 0 {
-		return true
-	}
-	for index := currentIndex - 1; index >= 0; index-- {
-		event := timeline.Events[index]
-		if event.PhaseType != store.WorkflowPhaseTypeLane || !strings.EqualFold(strings.TrimSpace(event.Status), "entered") {
-			continue
-		}
-		return !commentAt.Before(event.StartedAt.Add(-reworkBreakerStageUpdateSkew))
-	}
-	return true
 }
 
 func workpadSignalCommentTime(issue connector.Issue, signal *workpad.Signal) (time.Time, bool) {
@@ -524,39 +446,6 @@ func workpadSignalCommentTime(issue connector.Issue, signal *workpad.Signal) (ti
 		return signal.RecordedAt.UTC(), true
 	}
 	return time.Time{}, false
-}
-
-func workpadDependencyRefs(issue connector.Issue) []connector.BlockedRef {
-	signal := issue.WorkpadSignal
-	if signal == nil {
-		return nil
-	}
-	repo := dependencyIssueRepo(issue.Identifier)
-	refs := make([]connector.BlockedRef, 0, len(signal.Blockers))
-	for _, blocker := range signal.Blockers {
-		if blocker.Predicate != nil {
-			if blocker.Predicate.Type != workpad.PredicateIssueState ||
-				(len(blocker.Predicate.States) > 0 && !stateIn("open", blocker.Predicate.States)) {
-				continue
-			}
-		}
-		identifier := strings.TrimSpace(blocker.Identifier)
-		if identifier == "" && blocker.Predicate != nil {
-			identifier = strings.TrimSpace(blocker.Predicate.Identifier)
-		}
-		if identifier == "" {
-			parsed, err := workpad.ParseRef(blocker.Ref, repo)
-			if err != nil {
-				continue
-			}
-			identifier = parsed
-		}
-		refs = append(refs, connector.BlockedRef{
-			Identifier: identifier,
-			Source:     connector.BlockedRefSourceWorkpad,
-		})
-	}
-	return refs
 }
 
 func issueWithoutSelfDependencies(issue connector.Issue) connector.Issue {
@@ -727,24 +616,6 @@ func dependencyBlockersReady(blockers []dependencyBlocker, cfg DependencyAutoUnb
 		}
 	}
 	return true
-}
-
-func dependencyBlockersMatchingRefs(blockers []dependencyBlocker, refs []connector.BlockedRef) []dependencyBlocker {
-	wanted := make(map[string]struct{}, len(refs))
-	for _, ref := range refs {
-		key := strings.ToLower(strings.TrimSpace(firstNonBlank(ref.Identifier, ref.ID)))
-		if key != "" {
-			wanted[key] = struct{}{}
-		}
-	}
-	filtered := make([]dependencyBlocker, 0, len(wanted))
-	for _, blocker := range blockers {
-		key := dependencyAutoUnblockBlockerKey(blocker)
-		if _, ok := wanted[key]; ok {
-			filtered = append(filtered, blocker)
-		}
-	}
-	return filtered
 }
 
 func dependencyBlockersTerminal(blockers []dependencyBlocker, terminalStates []string) bool {

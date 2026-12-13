@@ -18,15 +18,51 @@ import (
 func TestExecutionConfigurationProtocol(t *testing.T) {
 	t.Parallel()
 	for _, test := range []struct {
-		name      string
-		change    func(*policy.Approval)
-		wantError string
+		name           string
+		storedPolicy   string
+		localBackends  []config.AgentBackend
+		change         func(*policy.Approval)
+		wantError      string
+		wantReviewBack string
 	}{
 		{name: "server values bypass authored resolver"},
 		{name: "previous Hub refuses explicitly", change: func(a *policy.Approval) { a.ExecutionConfiguration = nil }, wantError: "unsupported execution configuration version"},
 		{name: "future version refuses explicitly", change: func(a *policy.Approval) { a.ExecutionConfiguration.Version++ }, wantError: "unsupported execution configuration version"},
 		{name: "wrong policy refuses explicitly", change: func(a *policy.Approval) { a.ExecutionConfiguration.PolicyID = "policy_other" }, wantError: "policy_mismatch"},
 		{name: "missing values refuses explicitly", change: func(a *policy.Approval) { a.ExecutionConfiguration.Values = json.RawMessage(`{}`) }, wantError: "execution configuration"},
+		{
+			name:           "stored legacy configured backend id loads through execution configuration",
+			storedPolicy:   `{"enabled":true,"normal_model":"server-model","default_level":"normal","levels":{"normal":{"model":"normal","effort":"medium"}},"stages":{"code":{"issue_complexity":false},"review":{"backend":"agy-review","model":"gemini-4-neon-medium"}}}`,
+			localBackends:  []config.AgentBackend{{ID: "agy-review", Kind: config.AgentBackendAntigravity}},
+			wantReviewBack: "agy-review",
+		},
+		{
+			name:          "stored legacy unknown backend id fails closed",
+			storedPolicy:  `{"enabled":true,"normal_model":"server-model","default_level":"normal","levels":{"normal":{"model":"normal","effort":"medium"}},"stages":{"code":{"issue_complexity":false},"review":{"backend":"unknown-review","model":"gemini-4-neon-medium"}}}`,
+			localBackends: []config.AgentBackend{{ID: "agy-review", Kind: config.AgentBackendAntigravity}},
+			wantError:     "invalid Cloud model selection",
+		},
+		{
+			name:          "execution configuration with unknown backend id fails closed",
+			localBackends: []config.AgentBackend{{ID: "agy-review", Kind: config.AgentBackendAntigravity}},
+			change: func(a *policy.Approval) {
+				bad := config.ResolveCloudModelSelection(config.ModelSelection{}, config.ModelSelection{
+					Enabled: new(true),
+					Stages:  map[string]config.ModelSelectionStage{"review": {Backend: new("unknown-review"), Model: new("gemini-4-neon-medium")}},
+				})
+				var values map[string]any
+				if err := json.Unmarshal(a.ExecutionConfiguration.Values, &values); err != nil {
+					t.Fatal(err)
+				}
+				values["model_selection"] = bad
+				raw, err := json.Marshal(values)
+				if err != nil {
+					t.Fatal(err)
+				}
+				a.ExecutionConfiguration.Values = raw
+			},
+			wantError: "execution configuration has invalid model selection",
+		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			cfg := config.Default().ForNativeTracker()
@@ -51,7 +87,14 @@ func TestExecutionConfigurationProtocol(t *testing.T) {
 			if _, err := config.ApplyNativePolicy(config.Workflow{Config: config.Default()}, descriptor); err == nil {
 				t.Fatal("fixture must reject authored policy resolution")
 			}
-			selection := config.ResolveCloudModelSelection(config.ModelSelection{}, config.ModelSelection{NormalModel: new("server-model"), Stages: map[string]config.ModelSelectionStage{"code": {Effort: new("medium")}}})
+			selection := config.ResolveCloudModelSelection(config.ModelSelection{}, config.ModelSelection{Enabled: new(true), Stages: map[string]config.ModelSelectionStage{"code": {Model: new("server-model"), Effort: new("medium")}}})
+			if test.storedPolicy != "" {
+				recovered, err := config.UnmarshalStoredModelSelection([]byte(test.storedPolicy))
+				if err != nil {
+					t.Fatalf("UnmarshalStoredModelSelection() error = %v", err)
+				}
+				selection = config.ResolveCloudModelSelection(recovered, config.ModelSelection{})
+			}
 			execution, err := config.NewExecutionConfiguration(shared, descriptor, selection)
 			if err != nil {
 				t.Fatal(err)
@@ -81,6 +124,7 @@ func TestExecutionConfigurationProtocol(t *testing.T) {
 				t.Fatal(err)
 			}
 			local := config.Workflow{Config: config.Default()}
+			local.Config.Agents.Backends = test.localBackends
 			local.Config.Worker.GitHubToken = "local-credential"
 			local.Config.Workspace.Root = "local-workspaces"
 			local.Config.Hooks.BeforeRun = "local-hook"
@@ -98,8 +142,14 @@ func TestExecutionConfigurationProtocol(t *testing.T) {
 			if resolved.Config.Gate.Run != "printf server-command" || !resolved.Config.Gate.Validator.Enabled || !resolved.Config.Gate.SecurityAudit.Enabled || resolved.Config.Agent.MaxTurns != 23 || !resolved.Config.Worker.EffectiveAllowLocalBinding() || !reflect.DeepEqual(resolved.Config.Worker.ExtraNetworkDomains, []string{"example.test"}) || resolved.Prompt != "Server instructions." {
 				t.Fatal("runner replaced server execution values")
 			}
-			if resolved.Config.EffectiveModelSelection().Model("normal") != "server-model" || *resolved.Config.EffectiveModelSelection().Stages["code"].Effort != "medium" {
+			if resolved.Config.EffectiveModelSelection().Stages["code"].Model == nil || *resolved.Config.EffectiveModelSelection().Stages["code"].Model != "server-model" || *resolved.Config.EffectiveModelSelection().Stages["code"].Effort != "medium" {
 				t.Fatal("runner replaced server model or effort")
+			}
+			if test.wantReviewBack != "" {
+				reviewStage := resolved.Config.EffectiveModelSelection().Stages["review"]
+				if reviewStage.Backend == nil || *reviewStage.Backend != test.wantReviewBack || reviewStage.Model == nil || *reviewStage.Model != "gemini-4-neon-medium" {
+					t.Fatalf("runner lost recovered review backend id: %+v", reviewStage)
+				}
 			}
 			if resolved.Config.Worker.GitHubToken != "local-credential" || resolved.Config.Workspace.Root != "local-workspaces" || resolved.Config.Hooks.BeforeRun != "local-hook" || resolved.Config.Agent.MaxConcurrentAgents != 7 {
 				t.Fatal("runner lost local execution inputs")
@@ -121,17 +171,86 @@ func TestExecutionConfigurationProtocol(t *testing.T) {
 			state.approval, state.approvalSet = approval, true
 			state.mu.Unlock()
 			shared.Config.Gate.Run = "printf updated-command"
-			nextSelection := config.ResolveCloudModelSelection(config.ModelSelection{}, config.ModelSelection{NormalModel: new("updated-model")})
+			nextSelection := config.ResolveCloudModelSelection(config.ModelSelection{}, config.ModelSelection{Enabled: new(true), Stages: map[string]config.ModelSelectionStage{"code": {Model: new("updated-model")}}})
 			approval.ExecutionConfiguration, err = config.NewExecutionConfiguration(shared, descriptor, nextSelection)
 			if err != nil {
 				t.Fatal(err)
 			}
 			updated, err := native.ResolveProjectWorkflow(t.Context(), local, nil)
-			if err != nil || updated.Config.EffectiveModelSelection().Model("normal") != "updated-model" || updated.Config.Gate.Run != "printf updated-command" {
+			if err != nil || updated.Config.EffectiveModelSelection().Stages["code"].Model == nil || *updated.Config.EffectiveModelSelection().Stages["code"].Model != "updated-model" || updated.Config.Gate.Run != "printf updated-command" {
 				t.Fatalf("new execution reused cached configuration: %v", err)
 			}
-			if resolved.Config.EffectiveModelSelection().Model("normal") != "server-model" || resolved.Config.Gate.Run != "printf server-command" {
+			if resolved.Config.EffectiveModelSelection().Stages["code"].Model == nil || *resolved.Config.EffectiveModelSelection().Stages["code"].Model != "server-model" || resolved.Config.Gate.Run != "printf server-command" {
 				t.Fatal("configuration refresh changed a running attempt")
+			}
+		})
+	}
+}
+
+func TestReplacementClientResolvesApprovedInputPaths(t *testing.T) {
+	t.Parallel()
+	sources := config.ProjectDefinitionSources{
+		Workflow:  []byte("Run the approved work.\n"),
+		Config:    []byte("schema: 1\ntracker:\n  kind: hub_native\n  repository: example-org/example-project\nbudget:\n  pricing_path: config/approved.yaml\n"),
+		HasConfig: true, WorkflowPath: "WORKFLOW.md", ConfigPath: "detent.yaml",
+	}
+	shared, err := config.ParseProjectDefinition(sources)
+	if err != nil {
+		t.Fatal(err)
+	}
+	revision := strings.Repeat("a", 40)
+	shared.Definition.Revision = revision
+	descriptor, err := config.ResolvePolicy(shared)
+	if err != nil {
+		t.Fatal(err)
+	}
+	selection := config.ResolveCloudModelSelection(config.ModelSelection{}, config.ModelSelection{})
+	execution, err := config.NewExecutionConfiguration(shared, descriptor, selection)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, overlay string
+	}{
+		{name: "original client"},
+		{name: "replacement client", overlay: "schema: 1\nbudget:\n  pricing_path: config/conflicting.yaml\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			localSources := sources
+			localSources.LocalConfig, localSources.HasLocalConfig = []byte(tc.overlay), tc.overlay != ""
+			local, err := config.ParseProjectDefinition(localSources)
+			if err != nil {
+				t.Fatal(err)
+			}
+			client, err := New(Config{
+				URL: "https://execution.example.test", TokenSource: func() string { return "worker" },
+				HTTPClient: &http.Client{Transport: executionRoundTrip(func(req *http.Request) (*http.Response, error) {
+					w := httptest.NewRecorder()
+					switch req.URL.Path {
+					case "/api/v2/organizations/org_example/projects/prj_example":
+						_ = json.NewEncoder(w).Encode(tracker.NativeProject{})
+					case "/api/v2/organizations/org_example/projects/prj_example/policy":
+						_ = json.NewEncoder(w).Encode(policy.Approval{Policy: descriptor, ExecutionConfiguration: execution})
+					default:
+						t.Errorf("unexpected request %s", req.URL.Path)
+						w.WriteHeader(http.StatusNotFound)
+					}
+					return w.Result(), nil
+				})},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			native, err := client.Native("org_example", "prj_example")
+			if err != nil {
+				t.Fatal(err)
+			}
+			resolved, err := native.ResolveProjectWorkflow(t.Context(), local, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if resolved.Config.Budget.PricingPath != "config/approved.yaml" || resolved.Definition.Revision != revision || resolved.Config.Policy.ID != descriptor.ID {
+				t.Fatalf("resolved pricing path %q, revision %q, policy %q", resolved.Config.Budget.PricingPath, resolved.Definition.Revision, resolved.Config.Policy.ID)
 			}
 		})
 	}

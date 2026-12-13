@@ -59,28 +59,30 @@ func TestNativeRecoveredSourceRequiresCurrentVersion(t *testing.T) {
 	}
 }
 
-func TestNativeChangeSourceRecoversOnlyVerifiedOwner(t *testing.T) {
+func TestNativeChangeSourceRecoversExactVersion(t *testing.T) {
 	t.Parallel()
 	for _, test := range []struct {
 		name                                       string
 		status                                     int
 		foreign, wrongHead, lostLease, wrongDiff   bool
 		missingCapture, wrongWorktree              bool
-		wantError                                  bool
+		wantError, gitFallback                     bool
 		transferred, staleTransfer, recovered      bool
 		foreignChange, dirty, unpublished, unknown bool
 		available, retained, activePublication     bool
 		uncertain                                  bool
 		currentCheckpoint, cleanCheckpoint         bool
 	}{
-		{name: "owner recaptures missing artifact", status: http.StatusInternalServerError},
+		{name: "exact local recapture can repair a transient source read", status: http.StatusInternalServerError},
+		{name: "transient archive outage never permits base fallback", status: http.StatusServiceUnavailable, missingCapture: true, wantError: true},
+		{name: "confirmed lost artifact uses exact Git verification", status: http.StatusGone, missingCapture: true, gitFallback: true},
 		{name: "transferred version retains exact selection during recapture", status: http.StatusInternalServerError, transferred: true},
 		{name: "stale transfer advances to current published source", transferred: true, staleTransfer: true, available: true},
 		{name: "stale transfer with current unpushed checkpoint advances", transferred: true, staleTransfer: true, currentCheckpoint: true, available: true},
 		{name: "stale transfer with current clean checkpoint advances", transferred: true, staleTransfer: true, currentCheckpoint: true, cleanCheckpoint: true, available: true},
 		{name: "current dirty checkpoint refuses substitution", transferred: true, staleTransfer: true, currentCheckpoint: true, dirty: true, available: true, wantError: true},
 		{name: "current uncertain checkpoint refuses substitution", transferred: true, staleTransfer: true, currentCheckpoint: true, uncertain: true, available: true, wantError: true},
-		{name: "current checkpoint cannot accept corrupt current bundle", transferred: true, staleTransfer: true, currentCheckpoint: true, missingCapture: true, wantError: true},
+		{name: "current checkpoint with corrupt bundle needs exact Git verification", transferred: true, staleTransfer: true, currentCheckpoint: true, missingCapture: true, gitFallback: true},
 		{name: "recovered source advances without transfer selection", staleTransfer: true, recovered: true, available: true},
 		{name: "recovered transfer advances to current published source", transferred: true, staleTransfer: true, recovered: true, available: true},
 		{name: "different Change transfer refuses substitution", transferred: true, staleTransfer: true, foreignChange: true, available: true, wantError: true},
@@ -91,13 +93,13 @@ func TestNativeChangeSourceRecoversOnlyVerifiedOwner(t *testing.T) {
 		{name: "unpublished checkpoint refuses substitution", transferred: true, staleTransfer: true, unpublished: true, available: true, wantError: true},
 		{name: "retained unpublished source refuses substitution", transferred: true, staleTransfer: true, retained: true, available: true, wantError: true},
 		{name: "active publication refuses substitution", transferred: true, staleTransfer: true, activePublication: true, available: true, wantError: true},
-		{name: "stale selection cannot accept corrupt current bundle", transferred: true, staleTransfer: true, missingCapture: true, wantError: true},
+		{name: "stale selection with corrupt bundle requires exact Git verification", transferred: true, staleTransfer: true, missingCapture: true, gitFallback: true},
 		{name: "owner recaptures corrupt artifact"},
-		{name: "foreign runner cannot recapture", foreign: true, wantError: true},
-		{name: "wrong local checkpoint cannot recapture", wrongHead: true, wantError: true},
-		{name: "changed immutable diff cannot recapture", wrongDiff: true, wantError: true},
-		{name: "owner workspace cannot be read", missingCapture: true, wantError: true},
-		{name: "local worktree differs from checkpoint", wrongWorktree: true, wantError: true},
+		{name: "replacement runner with exact local source can recapture", foreign: true},
+		{name: "obsolete checkpoint does not obstruct exact recapture", wrongHead: true},
+		{name: "changed immutable diff requires exact Git verification", wrongDiff: true, gitFallback: true},
+		{name: "missing workspace uses exact Git verification", missingCapture: true, gitFallback: true},
+		{name: "different worktree uses exact Git verification", wrongWorktree: true, gitFallback: true},
 		{name: "lease lost during capture", lostLease: true, wantError: true},
 		{name: "authorization denial cannot recapture", status: http.StatusForbidden, wantError: true},
 	} {
@@ -230,12 +232,14 @@ func TestNativeChangeSourceRecoversOnlyVerifiedOwner(t *testing.T) {
 					if test.available {
 						body = capture.Bundle
 					}
-					if status != 0 {
+					if status == http.StatusGone {
+						body = []byte(`{"code":"change_source_unavailable","message":"source missing"}`)
+					} else if status != 0 {
 						body = []byte(`{"error":{"code":"internal_error","message":"source unavailable"}}`)
 					} else {
 						status = http.StatusOK
 					}
-					return &http.Response{StatusCode: status, Header: make(http.Header), Body: io.NopCloser(bytes.NewReader(body)), Request: request}, nil
+					return &http.Response{StatusCode: status, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(bytes.NewReader(body)), Request: request}, nil
 				}
 				return original.RoundTrip(request)
 			}))
@@ -284,10 +288,14 @@ func TestNativeChangeSourceRecoversOnlyVerifiedOwner(t *testing.T) {
 				}
 			}
 			wantCalls := 1
-			if test.available {
+			if test.available || test.missingCapture {
 				wantCalls = 0
 			}
-			if !test.wantError && (calls != wantCalls || recovered.Version.ID != version.ID || recovered.Version.BaseSHA != base || recovered.Version.HeadSHA != version.HeadSHA || !bytes.Equal(recovered.Bundle, capture.Bundle)) {
+			expectedBundle := capture.Bundle
+			if test.gitFallback {
+				expectedBundle = nil
+			}
+			if !test.wantError && (calls != wantCalls || recovered.Version.ID != version.ID || recovered.Version.BaseSHA != base || recovered.Version.HeadSHA != version.HeadSHA || !bytes.Equal(recovered.Bundle, expectedBundle)) {
 				t.Fatalf("exact source not recovered: %+v calls=%d", recovered.Version, calls)
 			}
 			if !test.wantError && recovered.Transferred != (test.transferred && !test.staleTransfer) {
@@ -299,13 +307,13 @@ func TestNativeChangeSourceRecoversOnlyVerifiedOwner(t *testing.T) {
 			if !test.wantError && (execution.recoveredSource == nil || execution.recoveredSource.ChangeID != change.ID || execution.recoveredSource.VersionID != version.ID || execution.recoveredSource.HeadSHA != version.HeadSHA) {
 				t.Fatal("recovery did not retain the validated current publication identity")
 			}
-			if test.currentCheckpoint && !test.wantError {
+			if test.currentCheckpoint && !test.wantError && !test.gitFallback {
 				retried, err := execution.RecoverChangeSource(t.Context())
 				if err != nil || retried.Version.ID != version.ID || !bytes.Equal(retried.Bundle, capture.Bundle) {
 					t.Fatalf("repeated recovery did not retain current published source: %q, %v", retried.Version.ID, err)
 				}
 			}
-			if test.foreign || test.wrongHead || test.status == http.StatusForbidden {
+			if test.status == http.StatusForbidden {
 				if calls != 0 {
 					t.Fatal("denied recovery read local source")
 				}

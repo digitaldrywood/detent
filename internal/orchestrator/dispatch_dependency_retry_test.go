@@ -3,7 +3,6 @@ package orchestrator
 import (
 	"context"
 	"errors"
-	"strings"
 	"testing"
 	"time"
 
@@ -12,7 +11,7 @@ import (
 
 func TestDispatchDependencyRetry(t *testing.T) {
 	t.Parallel()
-	for _, source := range []string{"native", "typed edge", "github body", "workpad"} {
+	for _, source := range []string{"native", "typed edge", "github body"} {
 		for _, retry := range []bool{false, true} {
 			name := source + "/stranded"
 			if retry {
@@ -35,8 +34,6 @@ func TestDispatchDependencyRetry(t *testing.T) {
 					issue.Description = "**Depends on:** #2680\n- Depends on #2680 so the helpers exist."
 					issue.DependencySource = connector.BlockedRefSourceNative
 					issue.BlockedBy = []connector.BlockedRef{{Identifier: ref, Source: connector.BlockedRefSourceProse}}
-				case "workpad":
-					issue.Comments = []connector.IssueComment{{Body: "## Codex Workpad\n\n```detent-status\nschema: 1\nstatus: in_progress\nblockers:\n  - ref: 'digitaldrywood/detent#2680'\n    predicate: {type: issue_state, ref: 'digitaldrywood/detent#2680', states: [open]}\n    recheck_interval: tick\n```"}}
 				}
 				state := newState(cfg)
 				now := time.Now()
@@ -76,25 +73,29 @@ func TestDispatchDependencyRetry(t *testing.T) {
 	}
 }
 
-func TestDispatchWorkpadDependencySelection(t *testing.T) {
+func TestDispatchUsesCurrentEdgesInsteadOfWorkpadPredicates(t *testing.T) {
 	t.Parallel()
 	for _, tt := range []struct {
 		name, status, predicate, source string
-		wantBlocked                     bool
+		currentEdge, wantBlocked        bool
 	}{
-		{name: "open in progress", status: "in_progress", predicate: "{type: issue_state, states: [open]}", wantBlocked: true},
-		{name: "open blocked", status: "blocked", predicate: "{type: issue_state, states: [open]}", wantBlocked: true},
-		{name: "legacy issue predicate", status: "blocked", predicate: "{type: issue_state}", wantBlocked: true},
+		{name: "open in progress", status: "in_progress", predicate: "{type: issue_state, states: [open]}"},
+		{name: "open blocked", status: "blocked", predicate: "{type: issue_state, states: [open]}"},
+		{name: "legacy issue predicate", status: "blocked", predicate: "{type: issue_state}"},
 		{name: "closed predicate", status: "in_progress", predicate: "{type: issue_state, states: [closed]}"},
 		{name: "pull request predicate", status: "in_progress", predicate: "{type: pull_request_state, states: [open]}"},
 		{name: "completed workpad", status: "complete", predicate: "{type: issue_state, states: [open]}"},
 		{name: "native removal", status: "in_progress", predicate: "{type: issue_state, states: [open]}", source: connector.BlockedRefSourceNative},
+		{name: "authoritative open edge", status: "complete", predicate: "{type: issue_state, states: [closed]}", source: connector.BlockedRefSourceNative, currentEdge: true, wantBlocked: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			issue := dispatchTestIssue("issue", "In Progress")
 			issue.Identifier = "digitaldrywood/detent#2699"
 			issue.DependencySource = tt.source
+			if tt.currentEdge {
+				issue.BlockedBy = []connector.BlockedRef{{Identifier: "digitaldrywood/detent#2680", Source: tt.source}}
+			}
 			issue.Comments = []connector.IssueComment{{Body: "## Codex Workpad\n\n```detent-status\nschema: 1\nstatus: " + tt.status + "\nblockers:\n  - ref: '#2680'\n    predicate: " + tt.predicate + "\n```"}}
 			cfg := normalizeConfig(Config{})
 			o := &Orchestrator{cfg: cfg, connector: hydratingDispatchConnector{blockers: []connector.Issue{{ID: "blocker", Identifier: "digitaldrywood/detent#2680", State: "Todo"}}}}
@@ -106,22 +107,19 @@ func TestDispatchWorkpadDependencySelection(t *testing.T) {
 	}
 }
 
-func TestDispatchWorkpadDependencyEvidence(t *testing.T) {
+func TestDispatchRetriesAuthoritativeDependencyRead(t *testing.T) {
 	t.Parallel()
 	for _, tt := range []struct {
-		name            string
-		blockers        []connector.Issue
-		err             error
-		body            bool
-		legacyPredicate bool
-		wantBlocked     bool
+		name        string
+		blockers    []connector.Issue
+		err         error
+		wantBlocked bool
 	}{
 		{name: "lookup error", err: errors.New("lookup unavailable"), wantBlocked: true},
 		{name: "missing issue", wantBlocked: true},
-		{name: "body and workpad open terminal lane", body: true, blockers: []connector.Issue{{Identifier: "digitaldrywood/detent#2680", State: "Done"}}, wantBlocked: true},
-		{name: "open terminal lane", blockers: []connector.Issue{{Identifier: "digitaldrywood/detent#2680", State: "Done"}}, wantBlocked: true},
+		{name: "terminal workflow resolves dependency", blockers: []connector.Issue{{Identifier: "digitaldrywood/detent#2680", State: "Done"}}},
 		{name: "normalized actual identifier", blockers: []connector.Issue{{Identifier: " DigitalDrywood/Detent#2680 ", State: "Done", Closed: true}}},
-		{name: "closed human without verification", legacyPredicate: true, blockers: []connector.Issue{{Identifier: "digitaldrywood/detent#2680", State: "Done", Closed: true, Labels: []string{"human-owned"}}}, wantBlocked: true},
+		{name: "closed human without verification", blockers: []connector.Issue{{Identifier: "digitaldrywood/detent#2680", State: "Done", Closed: true, Labels: []string{"human-owned"}}}, wantBlocked: true},
 		{name: "closed terminal lane", blockers: []connector.Issue{{Identifier: "digitaldrywood/detent#2680", State: "Done", Closed: true}}},
 		{name: "open empty lane", blockers: []connector.Issue{{Identifier: "digitaldrywood/detent#2680"}}, wantBlocked: true},
 	} {
@@ -131,12 +129,8 @@ func TestDispatchWorkpadDependencyEvidence(t *testing.T) {
 			issue := dispatchTestIssue("issue", "In Progress")
 			issue.Identifier = "digitaldrywood/detent#2699"
 			issue.Comments = []connector.IssueComment{{Body: "## Codex Workpad\n\n```detent-status\nschema: 1\nstatus: blocked\nblockers:\n  - ref: '#2680'\n    predicate: {type: issue_state, states: [open]}\n```"}}
-			if tt.legacyPredicate {
-				issue.Comments[0].Body = strings.ReplaceAll(issue.Comments[0].Body, ", states: [open]", "")
-			}
-			if tt.body {
-				issue.Description = "Depends on: digitaldrywood/detent#2680"
-			}
+			issue.BlockedBy = []connector.BlockedRef{{Identifier: "digitaldrywood/detent#2680", Source: connector.BlockedRefSourceNative}}
+
 			reads := 0
 			o := &Orchestrator{cfg: cfg, connector: dispatchEvidenceConnector{hydratingDispatchConnector: hydratingDispatchConnector{blockers: tt.blockers}, err: tt.err, reads: &reads}}
 			cache := make(map[string]dependencyBlocker)
@@ -145,17 +139,8 @@ func TestDispatchWorkpadDependencyEvidence(t *testing.T) {
 				t.Fatalf("blocked=%t, want %t; refs=%+v", got, tt.wantBlocked, hydrated.BlockedBy)
 			}
 
-			predicateState := newState(cfg)
-			evaluation, err := o.liveDispatchPlanner(t.Context(), cache).recordedBlockers(hydrated, &predicateState, time.Now())
-			if err != nil || !evaluation.Found || (evaluation.Holds || evaluation.Unverifiable) != tt.wantBlocked {
-				t.Fatalf("predicate evidence = %+v, err=%v, want blocked=%t", evaluation, err, tt.wantBlocked)
-			}
-			wantReads := 1
-			if tt.err != nil || len(tt.blockers) == 0 {
-				wantReads = 2
-			}
-			if reads != wantReads {
-				t.Fatalf("reference reads = %d, want %d", reads, wantReads)
+			if reads != 1 {
+				t.Fatalf("reference reads = %d, want 1", reads)
 			}
 
 			for _, retry := range []bool{false, true} {

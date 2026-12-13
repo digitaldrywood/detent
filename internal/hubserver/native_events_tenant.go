@@ -1000,7 +1000,7 @@ func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope
 							eligibleAt = existing.RetryEligibleAt.UTC()
 						} else {
 							streak = 1
-							if found && existing.FailureSignature == sig {
+							if found {
 								streak = existing.Streak + 1
 							}
 							delay := tracker.JitteredFailureRetryDelay(

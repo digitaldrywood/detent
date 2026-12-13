@@ -457,7 +457,7 @@ func TestResolveCallerDeadline(t *testing.T) {
 					return cloudassert.Claims{Subject: got.Subject}, err
 				}
 				server := rpc.NewServer()
-				if err := server.RegisterName("Authority", newAuthorityServer(t.Context(), binding, transportBudget, resolve, nil)); err != nil {
+				if err := server.RegisterName("Authority", newAuthorityServer(t.Context(), binding, transportBudget, DefaultTenantRequestBudget, resolve, nil)); err != nil {
 					t.Fatal(err)
 				}
 				serverConn, clientConn := net.Pipe()
@@ -573,5 +573,88 @@ func TestResolvePreservesErrorClass(t *testing.T) {
 				t.Fatalf("context class lost: %v", err)
 			}
 		})
+	}
+}
+
+type deadlineObservingStore struct {
+	gotDeadline time.Time
+}
+
+func (s *deadlineObservingStore) StoreDetail(ctx context.Context, organization string, data []byte) (attachment.ArchiveReference, error) {
+	s.gotDeadline, _ = ctx.Deadline()
+	ref, _, err := attachment.PrepareArchive(organization, 1, bytes.NewReader(data))
+	return ref, err
+}
+
+func (s *deadlineObservingStore) ReadDetail(context.Context, string, attachment.ArchiveReference) ([]byte, error) {
+	return nil, errors.New("unused")
+}
+
+func (s *deadlineObservingStore) PublishContent(ctx context.Context, organization string, content []byte) (attachment.ArchiveReference, error) {
+	s.gotDeadline, _ = ctx.Deadline()
+	ref, _, err := attachment.PrepareArchive(organization, 1, bytes.NewReader(content))
+	return ref, err
+}
+
+func (s *deadlineObservingStore) ReadContent(context.Context, string, attachment.ArchiveReference) ([]byte, error) {
+	return nil, errors.New("unused")
+}
+
+func TestStorageWritesHonorRequestBudget(t *testing.T) {
+	const shortBudget = 50 * time.Millisecond
+	const longRequestBudget = 5 * time.Second
+	for _, kind := range []string{"StoreDetail", "PublishContent"} {
+		for _, tc := range []struct {
+			name         string
+			callerWindow time.Duration
+			wantClamped  bool
+		}{
+			{name: "caller deadline within request budget", callerWindow: 2 * time.Second},
+			{name: "caller deadline exceeds request budget", callerWindow: longRequestBudget + 5*time.Second, wantClamped: true},
+		} {
+			t.Run(kind+"/"+tc.name, func(t *testing.T) {
+				binding := Binding{Issuer: "entry", Organization: "org_example", Generation: 1}
+				store := &deadlineObservingStore{}
+				parent, err := Start(t.Context(), binding, shortBudget, longRequestBudget, nil, Archives{Details: store, Contents: store})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() {
+					if err := parent.Close(); err != nil {
+						t.Error(err)
+					}
+				}()
+				client := &Client{organization: binding.Organization, client: rpc.NewClient(channel{reader: parent.Files[0], writer: parent.Files[1], budget: shortBudget}), budget: shortBudget}
+				defer func() {
+					if err := client.Close(); err != nil {
+						t.Error(err)
+					}
+				}()
+				started := time.Now()
+				callerDeadline := started.Add(tc.callerWindow)
+				ctx, cancel := context.WithDeadline(t.Context(), callerDeadline)
+				defer cancel()
+				if kind == "StoreDetail" {
+					_, err = client.StoreDetail(ctx, binding.Organization, []byte("validator payload"))
+				} else {
+					_, err = client.PublishContent(ctx, binding.Organization, []byte("archive payload"))
+				}
+				if err != nil {
+					t.Fatalf("%s: %v", kind, err)
+				}
+				if tc.wantClamped {
+					if !store.gotDeadline.Before(callerDeadline) {
+						t.Fatalf("%s did not clamp deadline exceeding requestBudget: got %v, caller %v", kind, store.gotDeadline, callerDeadline)
+					}
+					if store.gotDeadline.Before(started.Add(longRequestBudget - time.Second)) {
+						t.Fatalf("%s clamped deadline too aggressively: got %v (started %v, requestBudget %v)", kind, store.gotDeadline, started, longRequestBudget)
+					}
+					return
+				}
+				if !store.gotDeadline.Equal(callerDeadline) {
+					t.Fatalf("%s deadline = %v, want exact caller deadline %v", kind, store.gotDeadline, callerDeadline)
+				}
+			})
+		}
 	}
 }

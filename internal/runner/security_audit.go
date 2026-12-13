@@ -31,11 +31,18 @@ func (r *Runner) audit(ctx context.Context, req SecurityAuditRequest) (SecurityA
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	workflow, _, _, _ := r.runtimeSnapshot()
+	workflow, _, _, _, backend := r.runtimeSnapshotWithWorkspace()
 	if timeout := durationFromMillis(gateSecurityAuditConfig(workflow.Config).TurnTimeoutMS); timeout > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, timeout)
 		defer cancel()
+	}
+	if req.usageExecution != nil {
+		defer r.startRuntimeHeartbeat(ctx, RunRequest{Execution: req.usageExecution, WorkAttemptID: req.workAttemptID, Generation: req.generation}, "validation")()
+	}
+	ctx, err := withNativePricing(ctx, workflow, backend, req.WorkspacePath)
+	if err != nil {
+		return SecurityAuditExecution{}, err
 	}
 	originalComplete := req.complete
 	originalUsage := req.OnUsageUpdate
@@ -171,12 +178,6 @@ func (r *Runner) auditSession(ctx context.Context, req SecurityAuditRequest, ver
 	baseModel := selection.Model
 	if reservation == nil {
 		baseModel = agentselect.EffectiveModel("", baseModel, agentselect.DefaultModelForSelection(agentRuntime.router, RoleSecurityAudit, selection))
-		if verification {
-			baseModel = workflow.Config.EffectiveModelSelection().Model("complex")
-			if baseModel == "" {
-				return execution, errors.New("security audit complex model is not configured")
-			}
-		}
 	}
 	selectionIssue := req.Issue
 	selectionIssue.Description = ""
@@ -197,22 +198,6 @@ func (r *Runner) auditSession(ctx context.Context, req SecurityAuditRequest, ver
 	resolvedSelection := agentselect.Selection{ResolvedOverride: agentselect.ResolvedOverride{Model: baseModel}}
 	if reservation == nil {
 		resolvedSelection = agentselect.Resolve(ctx, agentselect.ResolveRequest[AgentProcessRequest]{SelectionRequest: agentselect.SelectionRequest{Issue: selectionIssue}, Process: processRequest, BaseModel: baseModel, Role: RoleSecurityAudit, Config: workflow.Config, BackendConfig: backendConfig, Backend: backend})
-	}
-	if reservation == nil && verification && resolvedSelection.Err == nil {
-		provider, ok := backend.(AgentModelCatalogProvider)
-		if !ok {
-			resolvedSelection.Err = errors.New("security audit verification requires a backend model catalog")
-		} else {
-			models, catalogErr := provider.ListModels(ctx, processRequest)
-			if catalogErr != nil {
-				resolvedSelection.Err = fmt.Errorf("security audit verification model catalog: %w", catalogErr)
-			} else if model, available := agentselect.AvailableSelectionModel(models, baseModel); !available {
-				resolvedSelection.Err = errors.New("security audit complex model is unavailable or retired")
-			} else {
-				resolvedSelection.Model = agentselect.CanonicalAgentModel(model, baseModel)
-				resolvedSelection.Selection.ModelSource = agentselect.SelectionSource(workflow.Config.EffectiveModelSelection(), "complex_model", "complex")
-			}
-		}
 	}
 	if err := r.agentPreflightError(resolvedSelection.Err, cleanupPreflight()); err != nil {
 		return execution, err
@@ -373,7 +358,7 @@ func (r *Runner) auditSession(ctx context.Context, req SecurityAuditRequest, ver
 		usageCtx, usageCancel := context.WithTimeout(context.WithoutCancel(ctx), r.afterRunTimeout)
 		usageResult := runResult
 		usageResult.TurnStarted = turnStarted
-		turnErr = errors.Join(turnErr, usageReport.report(usageCtx, req.usageExecution, usageResult, sessionModel, backendConfig.Kind, r.usageCostUSD, true))
+		turnErr = errors.Join(turnErr, usageReport.report(usageCtx, req.usageExecution, usageResult, sessionModel, backendConfig.Kind, r.usagePricerForContext(ctx), true))
 		usageCancel()
 		execution.RuntimeIdentity = runResult.RuntimeIdentity
 		execution.SessionID = sessionID

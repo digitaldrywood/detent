@@ -23,7 +23,7 @@ func (o *Orchestrator) issueContractApplies(issue connector.Issue) bool {
 }
 
 func (o *Orchestrator) enforceIssueContract(_ context.Context, _ *State, issue connector.Issue, _ string, _ time.Time) (bool, error) {
-	if strings.Contains(strings.ToLower(issue.Description), "detent:no-dispatch") {
+	if connector.DispatchOptOut(issue.Description) {
 		return false, nil
 	}
 	return true, nil

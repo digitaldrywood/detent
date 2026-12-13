@@ -213,7 +213,7 @@ func TestConversationAttachmentPostgresHTTP(t *testing.T) {
 		t.Run(string(f.org)+"_delete_retains_blob_charges", func(t *testing.T) {
 			retainObjects := &conversationContentFixture{}
 			plans := hostedplans.PilotPlans()
-			plans.Plans[0].Allowances["collaboration_bytes"] = 36
+			plans.Plans[0].Allowances["collaboration_bytes"] = 1 << 20
 			cfg := hubfixture.HostedSecurityConfig(hubfixture.NewHostedProvider())
 			cfg.Hosted.OrganizationID = string(f.org)
 			cfg.Hosted.Plans = &plans
@@ -228,14 +228,33 @@ func TestConversationAttachmentPostgresHTTP(t *testing.T) {
 			var createdResp conversations.ConversationCreatedResponse
 			hubfixture.Decode(t, createResp, &createdResp)
 			created := createdResp.Conversation
-			var want, baseArchive int64
+			var baseCollab, baseArchive int64
 			if err := hosted.Repository.ReadTenant(t.Context(), f.org, corestore.Serving, func(r tenantstore.Reader) error {
 				var err error
+				baseCollab, err = r.CollaborationBytes(t.Context())
+				if err != nil {
+					return err
+				}
 				baseArchive, err = r.ArchiveBytes(t.Context())
 				return err
 			}); err != nil {
 				t.Fatal(err)
 			}
+			if err := hosted.Repository.WriteTenant(t.Context(), f.org, corestore.Serving, func(w tenantstore.Writer) error {
+				assignment, err := w.BillingAssignment(t.Context())
+				if err != nil {
+					return err
+				}
+				plan, err := w.BillingPlan(t.Context(), assignment.Base)
+				if err != nil {
+					return err
+				}
+				plan.Allowances["collaboration_bytes"] = baseCollab + 36
+				return w.ReplaceBillingPlan(t.Context(), plan)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			want := baseCollab
 			charged := map[string]bool{}
 			var objects []conversationstore.ContentObject
 			for _, cycle := range []int{0, 0, 0, 1} {
@@ -316,8 +335,8 @@ func TestConversationAttachmentPostgresHTTP(t *testing.T) {
 			}
 			if err := hosted.Repository.ReadTenant(t.Context(), f.org, corestore.Serving, func(r tenantstore.Reader) error {
 				used, err := r.CollaborationBytes(t.Context())
-				if err == nil && used != 0 {
-					t.Errorf("post-reclaim collaboration bytes = %d, want 0", used)
+				if err == nil && used != baseCollab {
+					t.Errorf("post-reclaim collaboration bytes = %d, want %d", used, baseCollab)
 				}
 				stored, err := r.ArchiveBytes(t.Context())
 				if err == nil && stored != baseArchive {
@@ -2188,14 +2207,14 @@ func TestConversationAttachmentPostgresReclaim(t *testing.T) {
 	if err := <-finalizeErrCh; err != nil || !finalizeDone {
 		t.Fatalf("takeover finalize after legacy delayed delete = %v, %v; want true, nil", finalizeDone, err)
 	}
-	if collab, _ := readCharges(t, fixtures[1].org); collab != legacyCollabBefore {
-		t.Fatalf("charge after legacy delayed delete reclaim = %d; want %d", collab, legacyCollabBefore)
-	}
 	preparedLegacy := <-legacyPrepareCh
 	if preparedLegacy.err != nil {
 		t.Fatalf("prepare replacement message matching legacy key: %v", preparedLegacy.err)
 	}
 	legacyPubRef := preparedLegacy.ref
+	if collab, _ := readCharges(t, fixtures[1].org); collab != legacyCollabBefore+legacyPubRef.CompressedSize {
+		t.Fatalf("charge after legacy delayed delete reclaim and replacement prepare = %d; want %d", collab, legacyCollabBefore+legacyPubRef.CompressedSize)
+	}
 	if !legacyPubRef.ExecutionScoped(string(fixtures[1].org)) || legacyPubRef.Key == legacyRef.Key {
 		t.Fatalf("replacement message key = %q; want scoped key distinct from %q", legacyPubRef.Key, legacyRef.Key)
 	}
@@ -3930,14 +3949,19 @@ func TestConversationAttachmentPostgresReclaimRunnerEventOverlap(t *testing.T) {
 				Receipt: func(context.Context, string, string, string) (json.RawMessage, bool, error) { return nil, false, nil },
 			})
 			wantModel := fmt.Sprintf("%s-model-%d", org, i)
-			modelSelection := &config.ModelSelection{Enabled: new(true), Preset: new("sol_first"), NormalModel: new(wantModel)}
+			modelSelection := &config.ModelSelection{
+				Enabled: new(true),
+				Stages: map[string]config.ModelSelectionStage{
+					"code": {Model: new(wantModel)},
+				},
+			}
 			if _, err := orgSettings.UpdateModels(t.Context(), orgScope, "models", orgsettings.ModelRequest{
 				Mutation:  tracker.Mutation{IdempotencyKey: fmt.Sprintf("models-overlap-%d", i)},
 				Selection: modelSelection,
 			}); err != nil {
 				t.Fatalf("update organization models: %v", err)
 			}
-			modelRaw, err := json.Marshal(modelSelection)
+			_, modelRaw, err := orgSettings.ReadModelsRaw(t.Context(), org)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -3949,8 +3973,8 @@ func TestConversationAttachmentPostgresReclaimRunnerEventOverlap(t *testing.T) {
 				t.Fatalf("organization model selection blob deleted by sweep: %v", err)
 			}
 			gotModels, err := orgSettings.ReadModels(t.Context(), org)
-			if err != nil || gotModels.Selection == nil || gotModels.Selection.NormalModel == nil || *gotModels.Selection.NormalModel != wantModel {
-				t.Fatalf("ReadModels after sweeping matching attachment = %+v, %v; want NormalModel=%q", gotModels, err, wantModel)
+			if err != nil || gotModels.Selection == nil || gotModels.Selection.Stages["code"].Model == nil || *gotModels.Selection.Stages["code"].Model != wantModel {
+				t.Fatalf("ReadModels after sweeping matching attachment = %+v, %v; want Stages[code].Model=%q", gotModels, err, wantModel)
 			}
 
 			// Coordinator PrepareAnswerComment protects publication through commit against a sweep between prepare and commit.

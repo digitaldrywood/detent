@@ -5,12 +5,14 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httputil"
 	"net/url"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -226,7 +228,15 @@ func TestOAuthEndpointAuthorityFailures(t *testing.T) {
 							if response.StatusCode != want || outage && response.Header.Get("WWW-Authenticate") != "" || outage && response.Header.Get("Location") != "" {
 								t.Fatalf("browser status=%d want=%d challenge=%q redirect=%q body=%s", response.StatusCode, want, response.Header.Get("WWW-Authenticate"), response.Header.Get("Location"), response.Body)
 							}
-							if outage && response.Body != "{\"error\":\"server_error\"}\n" {
+							if (endpoint == "consent" || endpoint == "approve") && want >= http.StatusBadRequest {
+								title := "This approval could not be completed"
+								if outage {
+									title = "Please try again shortly"
+								}
+								if !strings.HasPrefix(response.Header.Get("Content-Type"), "text/html") || !strings.Contains(response.Body, title) {
+									t.Fatalf("consent refusal content type=%q body=%s", response.Header.Get("Content-Type"), response.Body)
+								}
+							} else if outage && response.Body != "{\"error\":\"server_error\"}\n" {
 								t.Fatalf("outage body=%s", response.Body)
 							}
 						} else if endpoint == "bearer" {
@@ -574,6 +584,7 @@ func testOAuthCodeExchangeAndRotation(t *testing.T, configureStorage func(*cloud
 
 func TestOAuthConsentBinding(t *testing.T) {
 	t.Parallel()
+	const retryInstructions = "It expired, was already used, or a newer sign-in replaced it. Start the connection again from where you began."
 	f := entryfixture.New(t)
 	b := harness.NewBrowser(t, f.Service.Handler())
 	client := harness.RegisterOAuth(t, b, "Assistant", "none")
@@ -587,7 +598,7 @@ func TestOAuthConsentBinding(t *testing.T) {
 			}
 		})
 	}
-	for _, scenario := range []string{"tampered cookie", "expired request", "oversized cookie", "wrong request"} {
+	for _, scenario := range []string{"tampered cookie", "expired request", "oversized cookie", "wrong request", "replaced request"} {
 		t.Run(scenario, func(t *testing.T) {
 			browser := harness.NewBrowser(t, f.Service.Handler())
 			start := browser.Do(http.MethodGet, "/oauth/authorize?"+q.Encode(), nil, nil)
@@ -614,9 +625,12 @@ func TestOAuthConsentBinding(t *testing.T) {
 				defer func() { f.Seams.SetNow(now) }()
 			case "wrong request":
 				path += "x"
+			case "replaced request":
+				browser.Do(http.MethodGet, "/oauth/authorize?"+q.Encode(), nil, nil)
 			}
-			if response := browser.Do(http.MethodGet, path, nil, nil); response.StatusCode != http.StatusBadRequest {
-				t.Fatalf("invalid pending request=%+v", response)
+			response := browser.Do(http.MethodGet, path, nil, nil)
+			if response.StatusCode != http.StatusBadRequest || !strings.HasPrefix(response.Header.Get("Content-Type"), "text/html") || !strings.Contains(response.Body, "This approval link is no longer valid") || !strings.Contains(response.Body, retryInstructions) || strings.Contains(response.Body, "Sign in</a>") {
+				t.Errorf("invalid pending request=%+v", response)
 			}
 		})
 	}
@@ -644,9 +658,12 @@ func TestOAuthConsentBinding(t *testing.T) {
 		t.Fatal("cross-origin consent accepted")
 	}
 	bad := url.Values{"csrf": {"bad"}, "organization": {"org_alpha"}, "decision": {"allow"}}
-	if p := b.Do(http.MethodPost, path, bad, nil); p.StatusCode != 403 {
-		t.Fatal("CSRF accepted")
-	}
+	t.Run("CSRF refusal", func(t *testing.T) {
+		response := b.Do(http.MethodPost, path, bad, nil)
+		if response.StatusCode != http.StatusForbidden || !strings.HasPrefix(response.Header.Get("Content-Type"), "text/html") || !strings.Contains(response.Body, "This approval could not be completed") {
+			t.Errorf("CSRF refusal=%+v", response)
+		}
+	})
 	form.Set("organization", "org_missing")
 	if p := b.Do(http.MethodPost, path, form, nil); p.StatusCode != 403 {
 		t.Fatal("foreign workspace accepted")
@@ -661,6 +678,15 @@ func TestOAuthConsentBinding(t *testing.T) {
 	path = start.Header.Get("Location")
 	consent = b.Do(http.MethodGet, path, nil, nil)
 	form = url.Values{"csrf": {harness.CSRF(t, consent.Body)}, "organization": {"org_alpha"}, "decision": {"allow"}}
+	t.Run("service unavailable", func(t *testing.T) {
+		generate := f.Seams.GenerateTokenFunc()
+		f.Seams.SetGenerateToken(func() (string, error) { return "", errors.New("example failure") })
+		t.Cleanup(func() { f.Seams.SetGenerateToken(generate) })
+		response := b.Do(http.MethodPost, path, form, nil)
+		if response.StatusCode != http.StatusServiceUnavailable || !strings.HasPrefix(response.Header.Get("Content-Type"), "text/html") || !strings.Contains(response.Body, "Please try again shortly") {
+			t.Errorf("unavailable consent=%+v", response)
+		}
+	})
 	if response := b.Do(http.MethodPost, path, form, nil); response.StatusCode != http.StatusSeeOther {
 		t.Fatalf("consent=%+v", response)
 	}
@@ -668,9 +694,16 @@ func TestOAuthConsentBinding(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	b.Jar.SetCookies(base, (&http.Response{Header: start.Header}).Cookies())
-	if response := b.Do(http.MethodPost, path, form, nil); response.StatusCode != http.StatusBadRequest {
-		t.Fatalf("consent replay=%+v", response)
+	for _, replay := range []string{"after cookie cleared", "with original cookie"} {
+		t.Run(replay, func(t *testing.T) {
+			if replay == "with original cookie" {
+				b.Jar.SetCookies(base, (&http.Response{Header: start.Header}).Cookies())
+			}
+			response := b.Do(http.MethodPost, path, form, nil)
+			if response.StatusCode != http.StatusBadRequest || !strings.HasPrefix(response.Header.Get("Content-Type"), "text/html") || !strings.Contains(response.Body, retryInstructions) {
+				t.Errorf("consent replay=%+v", response)
+			}
+		})
 	}
 	var grants int
 	if err := f.DB.QueryRowContext(t.Context(), "SELECT count(*) FROM platform.oauth_grants").Scan(&grants); err != nil || grants != 1 {
@@ -1091,7 +1124,7 @@ func TestOAuthCLISecurityBoundary(t *testing.T) {
 	}
 	consentPath := authResp.Header.Get("Location")
 	consent := b.Do(http.MethodGet, consentPath, nil, nil)
-	if consent.StatusCode != http.StatusOK || !strings.Contains(consent.Body, "Connect local CLI") {
+	if consent.StatusCode != http.StatusOK || !strings.Contains(consent.Body, "Connect local CLI") || strings.Contains(consent.Body, `name="runner_scope"`) {
 		t.Fatalf("cli consent status=%d body=%s", consent.StatusCode, consent.Body)
 	}
 	if csp := consent.Header.Get("Content-Security-Policy"); !strings.Contains(csp, "form-action ") || !strings.Contains(csp, "http://127.0.0.1:41235") {
@@ -1125,7 +1158,7 @@ func TestOAuthCLISecurityBoundary(t *testing.T) {
 	if err := json.Unmarshal([]byte(tokenResp.Body), &cliToken); err != nil {
 		t.Fatal(err)
 	}
-	if cliToken.OrganizationID != "org_alpha" || cliToken.OrganizationURL != harness.PublicURL+"/organizations/org_alpha" || cliToken.Scope != oauth.ScopeCLI {
+	if cliToken.OrganizationID != "org_alpha" || cliToken.OrganizationURL != harness.PublicURL+"/organizations/org_alpha" || cliToken.Scope != oauth.ScopeCLI || cliToken.RunnerScope != "" {
 		t.Fatalf("unexpected cli token metadata: %+v", cliToken)
 	}
 
@@ -1150,5 +1183,176 @@ func TestOAuthCLISecurityBoundary(t *testing.T) {
 	}
 	if resp := b.Do(http.MethodPost, "/oauth/token", crossRefresh, nil); resp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("refresh switched /cli to /mcp: status=%d body=%s", resp.StatusCode, resp.Body)
+	}
+}
+
+func TestOAuthCLIRunnerScope(t *testing.T) {
+	t.Parallel()
+	f := entryfixture.New(t, entryfixture.PostgresConfig(t, harness.PostgresDatabase(t)))
+	<-f.Service.OAuthBackfillDone()
+	b := harness.NewBrowser(t, f.Service.Handler())
+	b.Login("/organizations", "user_alice:")
+
+	raw, err := json.Marshal(oauth.Client{Name: "Detent CLI (build-box)", RedirectURIs: []string{"http://127.0.0.1:41237/callback"}, AuthMethod: "none"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/oauth/register", bytes.NewReader(raw))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	f.Service.Handler().ServeHTTP(rec, req)
+	var client oauth.Client
+	if err := json.Unmarshal(rec.Body.Bytes(), &client); err != nil || rec.Code != http.StatusCreated {
+		t.Fatalf("register status=%d err=%v body=%s", rec.Code, err, rec.Body.String())
+	}
+	begin := func(state string) string {
+		t.Helper()
+		resp := b.Do(http.MethodGet, "/oauth/authorize?"+url.Values{
+			"client_id":             {client.ID},
+			"redirect_uri":          {client.RedirectURIs[0]},
+			"response_type":         {"code"},
+			"state":                 {state},
+			"code_challenge":        {harness.OAuthChallenge},
+			"code_challenge_method": {"S256"},
+			"resource":              {harness.PublicURL + "/cli"},
+			"scope":                 {oauth.ScopeCLI},
+			"runner_scope":          {"choose"},
+		}.Encode(), nil, nil)
+		if resp.StatusCode != http.StatusSeeOther {
+			t.Fatalf("authorize status=%d body=%s", resp.StatusCode, resp.Body)
+		}
+		return resp.Header.Get("Location")
+	}
+	projectIn := func(body string) string {
+		t.Helper()
+		_, rest, found := strings.Cut(body, `name="project" value="`)
+		id, _, closed := strings.Cut(rest, `"`)
+		if !found || !closed || id == "" {
+			t.Fatalf("consent lists no project: %s", body)
+		}
+		return id
+	}
+	exchange := func(form url.Values) oauth.TokenResponse {
+		t.Helper()
+		form.Set("client_id", client.ID)
+		form.Set("resource", harness.PublicURL+"/cli")
+		resp := b.Do(http.MethodPost, "/oauth/token", form, nil)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("token status=%d body=%s", resp.StatusCode, resp.Body)
+		}
+		var token oauth.TokenResponse
+		if err := json.Unmarshal([]byte(resp.Body), &token); err != nil {
+			t.Fatal(err)
+		}
+		return token
+	}
+	approve := func(consentPath string, form url.Values) oauth.TokenResponse {
+		t.Helper()
+		page := b.Do(http.MethodGet, consentPath+"?organization=org_alpha", nil, nil)
+		form.Set("csrf", harness.CSRF(t, page.Body))
+		form.Set("organization", "org_alpha")
+		form.Set("decision", "allow")
+		approval := b.Do(http.MethodPost, consentPath, form, nil)
+		callback, err := url.Parse(approval.Header.Get("Location"))
+		if err != nil || approval.StatusCode != http.StatusSeeOther || callback.Query().Get("code") == "" || callback.Query().Get("runner_scope") == "" {
+			t.Fatalf("approval status=%d location=%q err=%v body=%s", approval.StatusCode, approval.Header.Get("Location"), err, approval.Body)
+		}
+		token := exchange(url.Values{"grant_type": {"authorization_code"}, "code": {callback.Query().Get("code")}, "redirect_uri": {client.RedirectURIs[0]}, "code_verifier": {harness.OAuthVerifier}, "scope": {oauth.ScopeCLI}})
+		if token.RunnerScope != callback.Query().Get("runner_scope") {
+			t.Fatalf("callback runner scope=%q, token runner scope=%q", callback.Query().Get("runner_scope"), token.RunnerScope)
+		}
+		return token
+	}
+
+	consentPath := begin("state-projects")
+	for _, test := range []struct {
+		name string
+		path string
+		age  time.Duration
+		want string
+	}{
+		{"expired CLI request", consentPath, 11 * time.Minute, "Run detent connect again for a fresh link."},
+		{"unmatched CLI cookie", consentPath + "x", 0, "Start the connection again from where you began."},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			now := f.Seams.NowFunc()
+			f.Seams.SetNow(func() time.Time { return now().Add(test.age) })
+			t.Cleanup(func() { f.Seams.SetNow(now) })
+			page := b.Do(http.MethodGet, test.path, nil, nil)
+			if page.StatusCode != http.StatusBadRequest || !strings.Contains(page.Body, test.want) {
+				t.Errorf("CLI consent status=%d, want recovery message %q", page.StatusCode, test.want)
+			}
+		})
+	}
+	workspaces := b.Do(http.MethodGet, consentPath, nil, nil)
+	if workspaces.StatusCode != http.StatusOK || !strings.Contains(workspaces.Body, "?organization=org_alpha") || !strings.Contains(workspaces.Body, "?organization=org_beta") || strings.Contains(workspaces.Body, `name="runner_scope"`) {
+		t.Fatalf("workspace step status=%d body=%s", workspaces.StatusCode, workspaces.Body)
+	}
+	alpha := b.Do(http.MethodGet, consentPath+"?organization=org_alpha", nil, nil)
+	if !strings.Contains(alpha.Body, "Alpha secret project") || strings.Contains(alpha.Body, "Beta secret project") {
+		t.Fatalf("alpha project step body=%s", alpha.Body)
+	}
+	alphaProject := projectIn(alpha.Body)
+	betaProject := projectIn(b.Do(http.MethodGet, consentPath+"?organization=org_beta", nil, nil).Body)
+
+	for name, choice := range map[string]url.Values{
+		"no project":                   {"runner_scope": {"projects"}},
+		"another workspace's project":  {"runner_scope": {"projects"}, "project": {betaProject}},
+		"repeated project":             {"runner_scope": {"projects"}, "project": {alphaProject, alphaProject}},
+		"all projects with one ticked": {"runner_scope": {"organization"}, "project": {alphaProject}},
+	} {
+		choice.Set("csrf", harness.CSRF(t, alpha.Body))
+		choice.Set("organization", "org_alpha")
+		choice.Set("decision", "allow")
+		refused := b.Do(http.MethodPost, consentPath, choice, nil)
+		if refused.StatusCode != http.StatusSeeOther || !strings.HasPrefix(refused.Header.Get("Location"), consentPath+"?") {
+			t.Fatalf("%s: status=%d location=%q, want a return to the consent page", name, refused.StatusCode, refused.Header.Get("Location"))
+		}
+		if again := b.Do(http.MethodGet, refused.Header.Get("Location"), nil, nil); !strings.Contains(again.Body, "tick between 1 and 100") {
+			t.Fatalf("%s: consent after refusal body=%s", name, again.Body)
+		}
+	}
+	if unknown := b.Do(http.MethodPost, consentPath, url.Values{"csrf": {harness.CSRF(t, alpha.Body)}, "organization": {"org_alpha"}, "decision": {"allow"}, "runner_scope": {"everything"}}, nil); unknown.StatusCode != http.StatusBadRequest {
+		t.Fatalf("unknown runner scope status=%d body=%s", unknown.StatusCode, unknown.Body)
+	}
+
+	selected := approve(consentPath, url.Values{"runner_scope": {"projects"}, "project": {alphaProject}})
+	if selected.RunnerScope != "projects" || !slices.Equal(selected.RunnerProjectIDs, []string{alphaProject}) {
+		t.Fatalf("selected token scope=%q projects=%v, want only %s", selected.RunnerScope, selected.RunnerProjectIDs, alphaProject)
+	}
+	refreshed := exchange(url.Values{"grant_type": {"refresh_token"}, "refresh_token": {selected.RefreshToken}})
+	if refreshed.RunnerScope != "projects" || !slices.Equal(refreshed.RunnerProjectIDs, []string{alphaProject}) {
+		t.Fatalf("refreshed token scope=%q projects=%v, want only %s", refreshed.RunnerScope, refreshed.RunnerProjectIDs, alphaProject)
+	}
+
+	everything := approve(begin("state-organization"), url.Values{"runner_scope": {"organization"}})
+	if everything.RunnerScope != "organization" || len(everything.RunnerProjectIDs) != 0 {
+		t.Fatalf("organization token scope=%q projects=%v, want every project", everything.RunnerScope, everything.RunnerProjectIDs)
+	}
+
+	for _, test := range []struct {
+		name     string
+		token    string
+		scope    string
+		projects []string
+		want     int
+	}{
+		{"organization sign-in enrolls the organization", everything.AccessToken, "organization", []string{}, http.StatusCreated},
+		{"selected sign-in enrolls its approved project", refreshed.AccessToken, "projects", []string{alphaProject}, http.StatusCreated},
+		{"selected sign-in cannot enroll the organization", refreshed.AccessToken, "organization", []string{}, http.StatusForbidden},
+		{"selected sign-in cannot enroll another project", refreshed.AccessToken, "projects", []string{betaProject}, http.StatusForbidden},
+	} {
+		body, err := json.Marshal(map[string]any{"scope": test.scope, "project_ids": test.projects, "operations": []string{"read", "claim", "heartbeat"}, "ttl_seconds": 900})
+		if err != nil {
+			t.Fatal(err)
+		}
+		request := httptest.NewRequest(http.MethodPost, harness.PublicURL+"/organizations/org_alpha/api/v2/organizations/org_alpha/runner-enrollments", bytes.NewReader(body))
+		request.Header.Set("Content-Type", "application/json")
+		request.Header.Set("Authorization", "Bearer "+test.token)
+		recorder := httptest.NewRecorder()
+		f.Service.Handler().ServeHTTP(recorder, request)
+		if recorder.Code != test.want {
+			t.Fatalf("%s: status=%d body=%s, want %d", test.name, recorder.Code, recorder.Body.String(), test.want)
+		}
 	}
 }

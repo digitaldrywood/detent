@@ -495,9 +495,13 @@ func (s *Service) refreshBoardRecord(ctx context.Context, organization tracker.O
 		}
 		var changeProvenance *viewstore.BoardChangeProvenance
 		if card.Change != nil {
+			changeCtx := ctx
+			if s.deps.RequestDetails != nil {
+				changeCtx = s.deps.RequestDetails(changeCtx)
+			}
 			scope := hubscope.NativeScope{Organization: organization, Project: candidate.ProjectID}
 			step = "change_rows"
-			changes, supported := s.prepareBoardChangeRowsFor(ctx, scope, []tracker.NativeBoardCard{card}, corestore.Background)
+			changes, supported := s.prepareBoardChangeRowsFor(changeCtx, scope, []tracker.NativeBoardCard{card}, corestore.Background)
 			if changes.err != nil {
 				return changes.err
 			}
@@ -508,7 +512,7 @@ func (s *Service) refreshBoardRecord(ctx context.Context, organization tracker.O
 				card.Change, snapshot.changePrincipalID = nil, ""
 			} else {
 				step = "change_summary"
-				summary, provenance, err := changes.evaluate(ctx, s, scope, candidate.WorkItemID, card.Change.ID, now)
+				summary, provenance, err := changes.evaluate(changeCtx, s, scope, candidate.WorkItemID, card.Change.ID, now)
 				if err != nil {
 					return err
 				}

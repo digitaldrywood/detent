@@ -27,6 +27,7 @@ type Deps struct {
 	Scope          func(echo.Context) hubapi.Scope
 	Error          func(echo.Context, error) error
 	InvalidRequest func(echo.Context, error) error
+	OnSourceRead   func(context.Context, tracker.OrganizationID, eventstore.Version, bool)
 }
 
 type Service struct{ deps Deps }

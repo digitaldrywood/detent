@@ -24,11 +24,14 @@ import (
 	"github.com/digitaldrywood/detent/internal/progresscheck"
 	"github.com/digitaldrywood/detent/internal/runner/internal/runobserve"
 	"github.com/digitaldrywood/detent/internal/runner/phaserecovery"
+	"github.com/digitaldrywood/detent/internal/runner/planphase"
 	"github.com/digitaldrywood/detent/internal/runner/prompt"
 	"github.com/digitaldrywood/detent/internal/runner/workergithub"
 	sessionmodel "github.com/digitaldrywood/detent/internal/runnersession/model"
+	"github.com/digitaldrywood/detent/internal/runtimeoutput"
 	"github.com/digitaldrywood/detent/internal/store"
 	"github.com/digitaldrywood/detent/internal/tracker"
+	"github.com/digitaldrywood/detent/internal/workpad"
 	"github.com/digitaldrywood/detent/internal/workspace"
 	"github.com/digitaldrywood/detent/internal/workspace/checkpoint"
 	"github.com/digitaldrywood/detent/internal/workspace/gitexec"
@@ -275,6 +278,14 @@ type PublicationSourceExecution interface {
 	SetPublicationSource(func(context.Context, tracker.ChangeVersion, workspace.LandOptions) (workspace.GitHubPublication, error))
 }
 
+type PublicationReconciliationExecution interface {
+	ReconcilePublication(context.Context, tracker.NativeCheckpoint) error
+}
+
+type RecoveryRefreshExecution interface {
+	RefreshRecovery(context.Context) (tracker.NativeRecovery, error)
+}
+
 type ChangeSourceExecution interface {
 	SetChangeSource(func(context.Context, string, string) (tracker.ChangeSourceCapture, error))
 	RecoverChangeSource(context.Context) (workspace.ChangeSource, error)
@@ -467,20 +478,14 @@ func (r *Runner) runExecution(ctx context.Context, req RunRequest) (RunResult, e
 	workflow, _, _, _, phaseWorkspace := r.runtimeSnapshotWithWorkspace()
 	_, gitPhases := phaseWorkspace.(itemPhaseWorkspace)
 	mode := runworkspace.NormalizeRunMode(req.Mode)
-	legacyPublishedSource := false
 	if phase, ok := req.Execution.(PhaseReceiptExecution); ok && gitPhases && req.Admission == nil && (mode == RunModeImplement || mode == RunModeMerge) {
 		command := gate.Effective(workflow.Config.Gate).Run
 		req.phaseContinuation, err = phase.PhaseReceipts(guarded, command)
 		if err != nil && !errors.Is(err, ErrPhaseReceiptsUnsupported) {
 			return RunResult{}, failedStep("publication", err)
 		}
-		if mode == RunModeImplement && req.NativeLandingRework == nil && req.phaseContinuation != nil {
-			recovery := req.Execution.Recovery()
-			legacyPublishedSource = requiresPublishedChangeRecovery(recovery, req.phaseContinuation)
-			if plan := req.phaseContinuation.Plan; !legacyPublishedSource && (plan == nil || plan.Accepted) {
-				legacyPublishedSource = nativeReviewResumeAttempt(recovery, command) != nil
-			}
-		}
+		legacyPublishedSource := mode == RunModeImplement && req.NativeLandingRework == nil && req.phaseContinuation != nil &&
+			requiresPublishedChangeRecovery(req.Execution.Recovery(), req.phaseContinuation, command)
 		req.phaseReceipts = req.phaseContinuation != nil && !legacyPublishedSource && (mode == RunModeImplement || req.RetainItemWorkspace)
 		if req.phaseReceipts || legacyPublishedSource {
 			req.publishedPhaseSource = &workspace.PhaseSource{}
@@ -495,13 +500,26 @@ func (r *Runner) runExecution(ctx context.Context, req RunRequest) (RunResult, e
 			return RunResult{}, err
 		}
 	}
-	if workflow.Config.Plan.Enabled && mode == RunModeImplement && req.Execution != nil && req.Admission == nil {
+	_, hasPlanPhase := req.Execution.(planphase.Execution)
+	if hasPlanPhase && workflow.Config.Plan.Enabled && mode == RunModeImplement && req.Execution != nil && req.Admission == nil {
 		if req.phaseContinuation == nil {
 			return RunResult{}, failedStep("publication", errors.New("native planning requires Git phase receipts"))
 		}
 		if gate.EffectivePlan(workflow.Config.Plan).Review != gate.PlanReviewAutomated && req.phaseContinuation.Plan == nil {
 			return RunResult{}, failedStep("publication", errors.New("native human plan approval is unavailable"))
 		}
+	}
+	if !hasPlanPhase && mode == RunModeImplement && req.Execution != nil && req.Admission == nil &&
+		req.phaseContinuation != nil && req.phaseContinuation.Plan != nil &&
+		!req.phaseContinuation.Plan.Accepted &&
+		strings.TrimSpace(req.phaseContinuation.Plan.Draft) != "" &&
+		strings.TrimSpace(req.phaseContinuation.Plan.Answer) == "" &&
+		gate.EffectivePlan(workflow.Config.Plan).Review != gate.PlanReviewAutomated {
+		return RunResult{
+			FinalState:   FinalStateCompleted,
+			Output:       RunOutputPlanApprovalWait,
+			FinalMessage: workpad.BlockedDetail(req.phaseContinuation.Plan.Draft, tracker.PlanApprovalQuestion),
+		}, nil
 	}
 	sourceReviewed := false
 	if runworkspace.NormalizeRunMode(req.Mode) == RunModeImplement {
@@ -532,10 +550,32 @@ func (r *Runner) runExecution(ctx context.Context, req RunRequest) (RunResult, e
 	var result RunResult
 	var runErr error
 	if continuation := req.NativeReviewContinuation; continuation != nil {
+		checkRun := &runnerRun{
+			r:        r,
+			workflow: workflow,
+			mode:     mode,
+			req:      req,
+		}
+		if mustImpl, checkErr := checkRun.mustScheduleImplementationForContinuation(guarded, continuation.Source); checkErr != nil {
+			runErr = checkErr
+		} else if mustImpl {
+			req.NativeReviewContinuation = nil
+		}
+	}
+	if runErr == nil && req.NativeReviewContinuation != nil {
+		continuation := req.NativeReviewContinuation
 		result = RunResult{FinalState: FinalStateCompleted, FinalMessage: continuation.FinalMessage}
 		if execution, ok := req.Execution.(NativeReviewContinuationExecution); ok {
 			runErr = execution.PrepareReview(guarded, continuation.Source)
 			if runErr == nil {
+				if invalidated, checkErr := r.reviewContinuationInvalidated(guarded, workflow, mode, &req, continuation.Source); checkErr != nil {
+					runErr = checkErr
+				} else if invalidated {
+					req.NativeReviewContinuation = nil
+					result = RunResult{}
+				}
+			}
+			if runErr == nil && req.NativeReviewContinuation != nil {
 				var release func()
 				req.retainedReview, release = r.existingReviewWorkspace(guarded, req, phaseWorkspace)
 				defer release()
@@ -543,20 +583,24 @@ func (r *Runner) runExecution(ctx context.Context, req RunRequest) (RunResult, e
 		} else {
 			runErr = fmt.Errorf("%w: native review continuation is unavailable", ErrNativeRecoveryRequired)
 		}
-		if runErr == nil && (req.AttemptWorkspace.Key() != "" || supportsResumeReviewWorkspace(phaseWorkspace)) {
+		if runErr == nil && req.NativeReviewContinuation != nil && (req.AttemptWorkspace.Key() != "" || supportsResumeReviewWorkspace(phaseWorkspace)) {
 			result.retainedReview = req.retainedReview
 			if result.retainedReview == nil {
 				var release func()
 				result.retainedReview, release, runErr = r.resumeReviewWorkspace(guarded, req, phaseWorkspace, *continuation)
 				if runErr == nil {
 					defer release()
+				} else if mode == RunModeImplement && errors.Is(runErr, workspace.ErrChangeSourceUnavailable) && !req.publicationRecovery(mode) {
+					req.NativeReviewContinuation, req.phaseReceipts, req.retainedReview = nil, false, nil
+					result, runErr = RunResult{}, nil
 				}
 			}
 			if result.retainedReview != nil {
 				result.WorkspaceBranch = result.retainedReview.info.Branch
 			}
 		}
-	} else {
+	}
+	if runErr == nil && req.NativeReviewContinuation == nil {
 		retryDelay := roundRetryDelay(workflow.Config.Agent.MaxRetryBackoffMS)
 		var retries progresscheck.RoundDeadlines
 		for {
@@ -605,10 +649,19 @@ func (r *Runner) runExecution(ctx context.Context, req RunRequest) (RunResult, e
 		outcome = "interrupted"
 		runErr = errors.Join(runErr, context.Cause(guarded))
 	}
+	disposition := NativeDispositionFromMessage(result.FinalMessage)
+	blocked := disposition != nil && disposition.Status == "blocked"
+	_, hasCompletion := req.Execution.(CompletionExecution)
+	willValidate := hasCompletion && outcome == "succeeded" && !blocked && !sourceReviewed && !result.sourceReviewed &&
+		result.Output != RunOutputPlanApprovalWait && result.NativeLanding == nil
 	finishCtx, cancel := r.finalizationContext(context.WithoutCancel(guarded), r.afterRunTimeout, context.DeadlineExceeded)
 	defer cancel()
 	if runtime, ok := req.Execution.(RuntimeExecution); ok {
-		observation := tracker.NativeRuntimeObservation{LocalAttemptID: req.WorkAttemptID, Generation: req.Generation, Phase: "completed", HeartbeatAt: r.now(), Identity: result.RuntimeIdentity}
+		phase := "completed"
+		if willValidate {
+			phase = "validation"
+		}
+		observation := tracker.NativeRuntimeObservation{LocalAttemptID: req.WorkAttemptID, Generation: req.Generation, Phase: phase, HeartbeatAt: r.now(), Identity: result.RuntimeIdentity}
 		if result.GitHubRESTUsage != nil {
 			observation.REST = runobserve.RESTEvidence(*result.GitHubRESTUsage, r.now())
 		}
@@ -622,8 +675,6 @@ func (r *Runner) runExecution(ctx context.Context, req RunRequest) (RunResult, e
 			runErr = errors.Join(runErr, err)
 		}
 	}
-	disposition := NativeDispositionFromMessage(result.FinalMessage)
-	blocked := disposition != nil && disposition.Status == "blocked"
 	sourceUnavailable := errors.Is(runErr, ErrNativeRecoveryRequired) && errors.Is(runErr, connector.ErrTrackerUnavailable)
 	if prepared, ok := req.Execution.(CompletionExecution); ok {
 		prepareCtx, prepareCancel := finishCtx, func() {}
@@ -652,13 +703,13 @@ func (r *Runner) runExecution(ctx context.Context, req RunRequest) (RunResult, e
 			runErr = errors.Join(runErr, failedStep("publication", err))
 			outcome = "failed"
 		} else if outcome == "succeeded" && !blocked && !sourceReviewed && !result.sourceReviewed &&
-			!result.planApprovalWait && result.NativeLanding == nil {
+			result.Output != RunOutputPlanApprovalWait && result.NativeLanding == nil {
 			if err := r.validateNativeChange(guarded, req); err != nil {
 				runErr = errors.Join(runErr, err)
 				sourceUnavailable = errors.Is(err, ErrNativeRecoveryRequired) && errors.Is(err, connector.ErrTrackerUnavailable)
 				outcome = "failed"
 				var reviewErr *NativeImplementationReviewError
-				if errors.As(err, &reviewErr) {
+				if errors.As(err, &reviewErr) || guarded.Err() != nil || errors.Is(err, ErrOperatorStopped) {
 					outcome = "interrupted"
 				}
 				// Deferred lease release publishes the prepared outcome after Run returns.
@@ -688,16 +739,24 @@ func (r *Runner) runExecution(ctx context.Context, req RunRequest) (RunResult, e
 		if change, ok := req.Execution.(ChangeExecution); ok {
 			result.NativeChange = change.NativeChange()
 		}
-		assessment, err := r.decideRound(guarded, req, retained.backend, retained.info, retained.issue, "project_gate", "", result, runErr, false, nil)
-		if err == nil && runErr == nil && (assessment.Action == progresscheck.RoundBlocked || assessment.Action == progresscheck.RoundHumanAction || assessment.HumanAction != "") {
-			applyRoundHumanAction(&result, assessment)
-			if prepared, ok := req.Execution.(CompletionExecution); ok {
-				err = prepared.PrepareFinish(finishCtx, outcome, result.FinalMessage, nil)
-			}
-		}
-		if err != nil {
+		if err := r.recordRound(guarded, req, retained.backend, retained.info, retained.issue, "project_gate", "", result, runErr); err != nil {
 			runErr = errors.Join(runErr, err)
 			outcome = "interrupted"
+		}
+	}
+	if willValidate {
+		if runtime, ok := req.Execution.(RuntimeExecution); ok {
+			completedCtx, completedCancel := r.finalizationContext(context.WithoutCancel(guarded), r.afterRunTimeout, context.DeadlineExceeded)
+			if err := runtime.ObserveRuntime(completedCtx, tracker.NativeRuntimeObservation{
+				LocalAttemptID: req.WorkAttemptID,
+				Generation:     req.Generation,
+				Phase:          "completed",
+				HeartbeatAt:    r.now(),
+				Identity:       result.RuntimeIdentity,
+			}); err != nil {
+				r.logger.Warn("native runtime observation unavailable", "issue_id", req.Issue.ID, "error", err)
+			}
+			completedCancel()
 		}
 	}
 	_, prepared := req.Execution.(CompletionExecution)
@@ -735,9 +794,7 @@ func (r *Runner) runExecution(ctx context.Context, req RunRequest) (RunResult, e
 		}
 		result.NativeChange.VersionCode, result.NativeChange.VersionError = phaseRefusal.Kind, phaseRefusal.Reason
 	}
-	if change := result.NativeChange; change != nil && change.SecurityAudit != nil && change.SecurityAudit.Verdict == "wait" {
-		result.FinalMessage = change.SecurityAudit.Run.CompletionMessage(result.FinalMessage)
-	}
+
 	if runErr == nil && result.FinalState == FinalStateCompleted {
 		readCtx, readCancel := context.WithTimeout(context.WithoutCancel(guarded), r.afterRunTimeout)
 		cleared, err := r.nativeReviewConversationsCleared(readCtx, req, result.NativeChange)
@@ -824,6 +881,62 @@ func executionCheckpointPreservingPublication(execution Execution, state *worksp
 	return executionCheckpoint(state)
 }
 
+func (r *Runner) reviewContinuationInvalidated(ctx context.Context, workflow config.Workflow, mode string, req *RunRequest, source tracker.NativeChangeReference) (bool, error) {
+	if phase, ok := req.Execution.(PhaseReceiptExecution); ok {
+		liveContinuation, err := phase.PhaseReceipts(ctx, gate.Effective(workflow.Config.Gate).Run)
+		if err != nil && !errors.Is(err, ErrPhaseReceiptsUnsupported) {
+			return false, err
+		}
+		if liveContinuation != nil && liveContinuation.NextPhase == RunModeImplement {
+			return true, nil
+		}
+	}
+	if _, ok := req.Execution.(RecoveryRefreshExecution); ok {
+		checkRun := &runnerRun{
+			r:        r,
+			workflow: workflow,
+			mode:     mode,
+			req:      *req,
+		}
+		if mustImpl, err := checkRun.mustScheduleImplementationForContinuation(ctx, source); err != nil || mustImpl {
+			return mustImpl, err
+		}
+	}
+	checkValidation := func(validation NativeValidation) bool {
+		if validation.Version == nil && len(validation.Discussion.Issue) == 0 && len(validation.Discussion.Change) == 0 {
+			return false
+		}
+		var since time.Time
+		if validation.Version != nil {
+			since = validation.Version.CreatedAt
+		}
+		if since.IsZero() {
+			if recovery := req.Execution.Recovery(); recovery.ChangeDetail != nil {
+				for _, v := range recovery.ChangeDetail.Versions {
+					if source.VersionID != "" && v.ID == source.VersionID {
+						since = v.CreatedAt
+						break
+					}
+				}
+			}
+		}
+		if since.IsZero() {
+			return len(validation.Discussion.Issue) > 0 || len(validation.Discussion.Change) > 0
+		}
+		return validation.Discussion.HumanFeedbackSince(since)
+	}
+	if reviewExec, ok := req.Execution.(NativeReviewExecution); ok {
+		validation, err := reviewExec.ReviewVersion(ctx)
+		if err != nil {
+			return false, err
+		}
+		if validation.Version != nil || len(validation.Discussion.Issue) > 0 || len(validation.Discussion.Change) > 0 {
+			return checkValidation(validation), nil
+		}
+	}
+	return false, nil
+}
+
 func (req RunRequest) publicationRecovery(mode string) bool {
 	if req.Execution != nil && mode == RunModeImplement && isImplementationRole(req.executionRole()) {
 		if previous := req.Execution.Recovery().SourceAttempt(); previous != nil {
@@ -841,8 +954,7 @@ func nativePublicationRecovery(recovery tracker.NativeRecovery, local *workspace
 	checkpoint, version := previous.Checkpoint, current.Version
 	if version.Policy.ID != version.PolicyID || !version.Policy.Gates.GitHubPullRequest || version.ID == "" || version.ChangeID == "" || version.Repository == "" ||
 		checkpoint.Change == nil || *checkpoint.Change != (tracker.NativeChangeReference{ChangeID: version.ChangeID, VersionID: version.ID, HeadSHA: version.HeadSHA}) ||
-		checkpoint.HeadSHA != version.HeadSHA || checkpoint.EffectID == "" || checkpoint.Availability != "available" || checkpoint.Storage != "local_only" && !checkpoint.GitRef() ||
-		(checkpoint.WorktreeState != "clean" && checkpoint.WorktreeState != "unpushed") || local.HeadSHA != version.HeadSHA ||
+		checkpoint.HeadSHA != version.HeadSHA || checkpoint.EffectID == "" || local.HeadSHA != version.HeadSHA ||
 		len(local.TrackedPaths) != 0 || len(local.UntrackedPaths) != 0 {
 		return false
 	}
@@ -958,7 +1070,7 @@ func (r *Runner) prepareExecutionCompletion(ctx context.Context, req RunRequest,
 					PrepareGitHubPublication(context.Context, workspace.Info, workspace.Issue, workspace.LandOptions) (workspace.GitHubPublication, error)
 				})
 				if !ok {
-					return workspace.GitHubPublication{}, errors.New("workspace cannot prepare the required GitHub PR; resume on the source-owning runner with publication support")
+					return workspace.GitHubPublication{}, errors.New("workspace cannot prepare the required GitHub pull request")
 				}
 				opts, err := publicationOptions(ctx, version, opts)
 				if err != nil {
@@ -977,6 +1089,7 @@ func (r *Runner) prepareExecutionCompletion(ctx context.Context, req RunRequest,
 			diagnostics.HostOperation("workspace.finalize_native_work", r.now(), resultErr, false)
 		}()
 	}
+	defer r.startRuntimeHeartbeat(ctx, req, nativeRuntimePhase(req))()
 	finalizationErr := executionCancellation(req)
 	var incomplete *workspace.SourceFinalizationIncomplete
 	if req.finalizeNativeWork && !req.reviewOnly && finalizationErr == nil && ctx.Err() == nil && !req.retainCheckpoint {
@@ -1132,7 +1245,7 @@ func (r *Runner) prepareExecutionCompletion(ctx context.Context, req RunRequest,
 				if head := superseded.Load(); head != nil {
 					return tracker.AttemptDiffRequest{HeadSHA: *head}, false
 				}
-				output, err := gitexec.Run(ctx, info.Path, "rev-parse", "--verify", "HEAD^{commit}")
+				output, err := gitexec.ReadPublicationSource(ctx, info.Path, "rev-parse", "--verify", "HEAD^{commit}")
 				if err == nil {
 					head := strings.TrimSpace(output)
 					if head != request.HeadSHA {
@@ -1217,7 +1330,7 @@ func nativeInterruptedResumeAttempt(recovery tracker.NativeRecovery) *tracker.Na
 func (r *Runner) nativeSessionResumeState(ctx context.Context, req RunRequest, runtime agentRuntime) (store.AgentResumeState, error) {
 	recovery := req.Execution.Recovery()
 	previous := recovery.SourceAttempt()
-	if previous == nil || previous.Checkpoint == nil || previous.Checkpoint.Resume != "resume_session" || previous.Status == "running" && nativeInterruptedResumeAttempt(recovery) == nil {
+	if previous == nil || previous.Checkpoint == nil || previous.Checkpoint.Resume != "resume_session" || previous.Status == "running" && !sameLeaseAttempt(recovery.Lease, previous) {
 		return store.AgentResumeState{}, nil
 	}
 	state, err := r.lookupNativeResumeState(ctx, req, runtime, previous)
@@ -1237,7 +1350,7 @@ func (r *Runner) resumeRestoredTurnCorrection(ctx context.Context, req *RunReque
 	if err != nil || agentResumeStateEmpty(state) {
 		return state, err
 	}
-	action, _ := nativeRecoveryAction(recovery, restored, true, state, identity, false, nil, issue.AttemptWorkspace.Attempt, info.StartHeadSHA)
+	action, _ := nativeRecoveryAction(recovery, restored, true, state, identity, false, nil, issue.AttemptWorkspace.Attempt)
 	if action != "resume_session" {
 		return store.AgentResumeState{}, nil
 	}
@@ -1272,10 +1385,16 @@ func (r *Runner) lookupNativeResumeState(ctx context.Context, req RunRequest, ru
 		return store.AgentResumeState{}, nil
 	}
 	if err != nil {
-		return store.AgentResumeState{}, fmt.Errorf("%w: persisted native session: %w", ErrNativeRecoveryRequired, err)
+		if ctx.Err() != nil {
+			return store.AgentResumeState{}, context.Cause(ctx)
+		}
+		return store.AgentResumeState{}, nil
 	}
 	if err := r.checkResumePolicy(ctx, req, state); err != nil {
-		return store.AgentResumeState{}, fmt.Errorf("%w: %w", ErrNativeRecoveryRequired, err)
+		if ctx.Err() != nil {
+			return store.AgentResumeState{}, context.Cause(ctx)
+		}
+		return store.AgentResumeState{}, nil
 	}
 	if capacity, ok := req.Execution.(ProviderCapacityExecution); ok && req.RecoveryAttemptID == 0 && !state.RuntimeIdentity.IsZero() {
 		reserved := capacity.ProviderCapacity()
@@ -1299,13 +1418,13 @@ func replacesReleasedDirtyCheckout(previous *tracker.NativeAttempt, lease tracke
 		previous.Checkpoint.Storage == "local_only" && previous.Checkpoint.WorktreeState == "dirty"
 }
 
-func nativeRecoveryAction(recovery tracker.NativeRecovery, local *workspace.RecoveryState, sessionAvailable bool, state store.AgentResumeState, identity tracker.NativeExecutionIdentity, operatorFresh bool, current *workspace.ChangeSource, checkoutAttempt, startHead string) (string, string) {
-	if len(recovery.Attempts) == 0 && recovery.SourceAttemptID == "" {
-		return "fresh_checkout", "no_prior_attempt"
-	}
+func nativeRecoveryAction(recovery tracker.NativeRecovery, local *workspace.RecoveryState, sessionAvailable bool, state store.AgentResumeState, identity tracker.NativeExecutionIdentity, operatorFresh bool, current *workspace.ChangeSource, checkoutAttempt string) (string, string) {
 	previous := recovery.SourceAttempt()
 	if previous == nil {
-		return "manual_recovery", "checkpoint_unavailable"
+		if len(recovery.Attempts) == 0 && recovery.SourceAttemptID == "" {
+			return "fresh_checkout", "no_prior_attempt"
+		}
+		return "fresh_checkout", "checkpoint_unavailable"
 	}
 	checkpoint := previous.Checkpoint
 	if checkpoint == nil {
@@ -1314,85 +1433,45 @@ func nativeRecoveryAction(recovery tracker.NativeRecovery, local *workspace.Reco
 	if checkpoint.UncertainForgeEffect() {
 		return "fresh_checkout", "publication_reconciliation_required"
 	}
-	if current != nil && current.Version.ID != "" && current.Version.Source != nil && current.Version.Source.Validate(current.Version.BaseSHA, current.Version.HeadSHA, current.Bundle) == nil && !checkpoint.GitRef() {
-		return "fresh_checkout", "verified_hub_source"
+	if !checkpoint.GitRef() && (checkpoint.Availability != "available" || checkpoint.Storage != "local_only") {
+		return "fresh_checkout", "checkpoint_unavailable"
 	}
-	if current != nil && current.Version.ID != "" && local != nil && local.HeadSHA == current.Version.HeadSHA && checkpoint.HeadSHA != current.Version.HeadSHA &&
-		len(local.TrackedPaths) == 0 && len(local.UntrackedPaths) == 0 &&
-		(checkpoint.WorktreeState == "clean" || checkpoint.WorktreeState == "unpushed") {
+	if operatorFresh || checkpoint.Resume != "resume_session" {
 		return "fresh_checkout", "session_restart_required"
 	}
-	identityMatches := false
-	if previous.Identity != nil {
+	if local == nil || previous.Status == "running" && !sameLeaseAttempt(recovery.Lease, previous) {
+		return "fresh_checkout", "checkpoint_unavailable"
+	}
+	if checkpoint.Storage == "local_only" && previous.MachineID != recovery.Lease.MachineID {
+		return "fresh_checkout", "session_restart_required"
+	}
+	if checkpoint.WorktreeState == "dirty" && !checkpoint.GitRef() && (!sameLeaseAttempt(recovery.Lease, previous) || checkoutAttempt != previous.AttemptID) && !phaserecovery.TurnMatches(nativeTurnResumeAttempt(recovery), local) {
+		return "fresh_checkout", "checkpoint_unavailable"
+	}
+	if current != nil && current.Version.ID != "" && checkpoint.HeadSHA != current.Version.HeadSHA {
+		return "fresh_checkout", "session_restart_required"
+	}
+	if !phaserecovery.TurnMatches(previous, local) {
+		return "fresh_checkout", "local_checkpoint_changed"
+	}
+	if sessionAvailable && previous.Identity != nil {
 		previousIdentity := *previous.Identity
-		if previousIdentity.ReasoningEffort == "" && identity.ReasoningEffort != "" && state.DetentSessionID > 0 && sessionAvailable &&
+		if previousIdentity.ReasoningEffort == "" && identity.ReasoningEffort != "" && state.DetentSessionID > 0 &&
 			state.RuntimeIdentity.ReasoningEffort.Value == identity.ReasoningEffort &&
 			agentResumeStateMatches(state, identity.Model, identity.Backend, state.RuntimeIdentity.BackendKind, identity.Role) {
 			previousIdentity.ReasoningEffort = identity.ReasoningEffort
 		}
-		identityMatches = previousIdentity == identity
-	}
-	sameMachine := previous.MachineID == recovery.Lease.MachineID
-	localAvailable := sameMachine && local != nil
-	if replacesReleasedDirtyCheckout(previous, recovery.Lease, checkoutAttempt) {
-		if local == nil {
-			return "manual_recovery", "local_checkpoint_changed"
-		}
-		if local.DiffStat.IsEmpty() && len(local.TrackedPaths) == 0 && len(local.UntrackedPaths) == 0 && local.UnpushedCommits == 0 {
-			if startHead == "" || local.HeadSHA != startHead {
-				return "manual_recovery", "local_checkpoint_changed"
-			}
-			localAvailable = false
-		}
-	}
-	checkpointMatches := localAvailable && checkpoint.HeadSHA == local.HeadSHA && checkpoint.WorkspaceDigest != "" && checkpoint.WorkspaceDigest == local.WorkspaceFingerprint
-	if checkpoint.GitRef() {
-		if !operatorFresh && checkpointMatches && sessionAvailable && checkpoint.Resume == "resume_session" && identityMatches {
+		if previousIdentity == identity {
 			return "resume_session", "verified_local_session"
 		}
-		return "fresh_checkout", "session_restart_required"
-	}
-	if identity.Role == RoleRework && checkpoint.WorktreeState == "dirty" && checkpoint.Resume == "fresh_checkout" {
-		return "manual_recovery", "checkpoint_unavailable"
-	}
-	if localAvailable && checkpoint.WorktreeState != "clean" && (checkpoint.HeadSHA != local.HeadSHA || checkpoint.WorkspaceDigest != "" && checkpoint.WorkspaceDigest != local.WorkspaceFingerprint) {
-		if nativeInterruptedResumeAttempt(recovery) == nil && (len(local.TrackedPaths) != 0 || len(local.UntrackedPaths) != 0 || local.UnpushedCommits > 0) {
-			return "fresh_checkout", "local_work_preserved"
-		}
-		return "manual_recovery", "local_checkpoint_changed"
-	}
-	if !localAvailable && checkpoint.WorktreeState != "clean" {
-		if nativeInterruptedResumeAttempt(recovery) != nil && !operatorFresh {
-			return "manual_recovery", "checkpoint_unavailable"
-		}
-		return "fresh_checkout", "checkpoint_unavailable"
-	}
-	if checkpoint.Availability == "missing" || checkpoint.Availability == "inaccessible" || checkpoint.Storage == "customer_store" {
-		if checkpoint.WorktreeState != "clean" || nativeInterruptedResumeAttempt(recovery) != nil {
-			return "manual_recovery", "checkpoint_unavailable"
-		}
-		return "fresh_checkout", "checkpoint_unavailable"
-	}
-	interrupted := nativeInterruptedResumeAttempt(recovery) != nil
-	if !operatorFresh && checkpointMatches && checkpoint.Resume == "resume_session" && identityMatches {
-		if sessionAvailable {
-			return "resume_session", "verified_local_session"
-		}
-		if state.DetentSessionID > 0 && agentResumeStateEmpty(state) && checkpoint.WorktreeState == "clean" && checkpoint.ExternalEffect == "none" && checkpoint.EffectState == "none" {
-			interrupted = false
-		}
-	}
-	if cleanLocalCheckpoint(checkpoint) {
-		return "fresh_checkout", "session_restart_required"
-	}
-	if !sessionAvailable && (checkpointMatches || !localAvailable && checkpoint.WorktreeState == "clean") &&
-		(!agentResumeStateEmpty(state) || state.DetentSessionID == 0 && checkpoint.ExternalEffect == "none" && checkpoint.EffectState == "none") {
-		return "fresh_checkout", "session_restart_required"
-	}
-	if interrupted && !operatorFresh {
-		return "manual_recovery", "session_restart_required"
 	}
 	return "fresh_checkout", "session_restart_required"
+}
+
+func sameLeaseAttempt(lease tracker.NativeLease, attempt *tracker.NativeAttempt) bool {
+	return attempt != nil && attempt.AttemptID != "" && lease.ID != "" && lease.FencingToken != 0 && lease.MachineID != "" &&
+		attempt.LeaseID == lease.ID && attempt.FencingToken == lease.FencingToken &&
+		attempt.ClaimReleasedAt == nil && attempt.MachineID == lease.MachineID
 }
 
 func (r *Runner) nativeResume(ctx context.Context, req *RunRequest, backend AgentBackend, process AgentProcessRequest, local *workspace.RecoveryState, state store.AgentResumeState, identity tracker.NativeExecutionIdentity, resumeIdentityComplete bool, source workspace.Backend, info workspace.Info, issue workspace.Issue) (store.AgentResumeState, error) {
@@ -1412,11 +1491,10 @@ func (r *Runner) nativeResume(ctx context.Context, req *RunRequest, backend Agen
 			return store.AgentResumeState{}, err
 		}
 	}
-	startHead := info.StartHeadSHA
 	recovery := req.Execution.Recovery()
 	operatorFresh := req.operatorFreshRetry() || !resumeIdentityComplete
 	resolveAction := func(currentRecovery tracker.NativeRecovery) (string, string, error) {
-		action, reason := nativeRecoveryAction(currentRecovery, local, candidateSession, state, identity, operatorFresh, issue.Source, issue.AttemptWorkspace.Attempt, startHead)
+		action, reason := nativeRecoveryAction(currentRecovery, local, candidateSession, state, identity, operatorFresh, issue.Source, issue.AttemptWorkspace.Attempt)
 		if action != "resume_session" {
 			return action, reason, nil
 		}
@@ -1430,7 +1508,7 @@ func (r *Runner) nativeResume(ctx context.Context, req *RunRequest, backend Agen
 		if verifyErr == nil {
 			return action, reason, nil
 		}
-		action, reason = nativeRecoveryAction(currentRecovery, local, false, state, identity, operatorFresh, issue.Source, issue.AttemptWorkspace.Attempt, startHead)
+		action, reason = nativeRecoveryAction(currentRecovery, local, false, state, identity, operatorFresh, issue.Source, issue.AttemptWorkspace.Attempt)
 		if reason == "session_restart_required" {
 			reason = resumeUnavailableRecoveryReason(verifyErr)
 		}
@@ -1444,8 +1522,8 @@ func (r *Runner) nativeResume(ctx context.Context, req *RunRequest, backend Agen
 		return store.AgentResumeState{}, fmt.Errorf("%w: publication requires verified current source before reconciliation", ErrNativeRecoveryRequired)
 	}
 	r.logWorkerEvent(req.Issue, "worker_native_recovery", "action", action, "reason", reason)
-	if action == "manual_recovery" {
-		return store.AgentResumeState{}, fmt.Errorf("%w: %s", ErrNativeRecoveryRequired, reason)
+	if reason == "local_checkpoint_changed" && (len(local.TrackedPaths) != 0 || len(local.UntrackedPaths) != 0 || local.UnpushedCommits != 0) {
+		return store.AgentResumeState{}, fmt.Errorf("%w: retained checkout differs from its recorded source", workspace.ErrWorkspacePreserved)
 	}
 	if runtime, ok := req.Execution.(RuntimeExecution); ok {
 		if err := runtime.ObserveRuntime(ctx, tracker.NativeRuntimeObservation{LocalAttemptID: req.WorkAttemptID, Generation: req.Generation, Phase: nativeRuntimePhase(*req), HeartbeatAt: r.now(), Recovery: &tracker.NativeRecoveryDecision{Action: action, Reason: reason}}); err != nil {
@@ -1498,11 +1576,37 @@ func nativeRecoveryPrompt(execution Execution) (string, error) {
 	recovery.Issue.Body = ""
 	recovery.History = nil
 	recovery.Attempts = slices.Clone(recovery.Attempts)
+	latestFailingValidationIdx := -1
+	for i := len(recovery.Attempts) - 1; i >= 0; i-- {
+		if runtime := recovery.Attempts[i].Runtime; runtime != nil && runtime.Validation != nil && runtime.Validation.ExitCode != 0 {
+			latestFailingValidationIdx = i
+			break
+		}
+	}
 	for i := range recovery.Attempts {
 		runtime := recovery.Attempts[i].Runtime
 		recovery.Attempts[i].Runtime = nil
-		if runtime != nil && runtime.Landing != nil {
-			recovery.Attempts[i].Runtime = &tracker.NativeRuntimeObservation{Landing: runtime.Landing}
+		if runtime == nil {
+			continue
+		}
+		var retained tracker.NativeRuntimeObservation
+		hasRetained := false
+		if runtime.Landing != nil {
+			retained.Landing = runtime.Landing
+			hasRetained = true
+		}
+		if i == latestFailingValidationIdx {
+			validation := *runtime.Validation
+			bounded, truncated := runtimeoutput.Diagnostic(validation.Output, 4<<10)
+			validation.Output = bounded
+			if truncated {
+				validation.OutputTruncated = true
+			}
+			retained.Validation = &validation
+			hasRetained = true
+		}
+		if hasRetained {
+			recovery.Attempts[i].Runtime = &retained
 		}
 	}
 	detailInstructions := ""
@@ -1518,7 +1622,7 @@ func nativeRecoveryPrompt(execution Execution) (string, error) {
 		"change_detail identifies the current version and preserves each feedback record's version, actor and provenance. " +
 		"Discussion is not formal approval. Feedback on other versions is historical context, not current approval or rejection. " +
 		"Prior local-only checkpoints do not establish workspace or provider-session availability on this host. " +
-		"Verify local state before resuming. Missing or inaccessible dirty/unpushed checkpoints require recovery; preserve existing work. " +
+		"Verify local state before resuming. Start from verified durable source when an earlier checkout or provider session is unavailable. Preserve existing work. " +
 		"A pending or ambiguous external effect requires reconciliation: inspect the remote ref/head or existing PR before retrying. " +
 		detailInstructions + "This is current recovery context, not a complete history. Use work_comments, work_runs, work_history and get_change for older evidence through their supported bounded reads. " +
 		"The issue body is already supplied above; attempt runtime diagnostics and historical events are omitted here and remain available through those reads. " +
@@ -1579,6 +1683,52 @@ func prepareNoChangeReviewWorkspace(ctx context.Context, req RunRequest, input N
 	return &cloned, cleanup, nil
 }
 
+const finalizationHeartbeatInterval = time.Minute
+
+func (r *Runner) emitRuntimeHeartbeat(ctx context.Context, req RunRequest, phase string, at time.Time) error {
+	runtime, ok := req.Execution.(RuntimeExecution)
+	if !ok {
+		return nil
+	}
+	return runtime.ObserveRuntime(ctx, tracker.NativeRuntimeObservation{
+		LocalAttemptID: req.WorkAttemptID,
+		Generation:     req.Generation,
+		Phase:          phase,
+		HeartbeatAt:    at,
+	})
+}
+
+func (r *Runner) startRuntimeHeartbeat(ctx context.Context, req RunRequest, phase string) func() {
+	if _, ok := req.Execution.(RuntimeExecution); !ok {
+		return func() {}
+	}
+	nowFn := r.now
+	if nowFn == nil {
+		nowFn = func() time.Time { return time.Now().UTC() }
+	}
+	beatCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(finalizationHeartbeatInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-beatCtx.Done():
+				return
+			case <-ticker.C:
+				if err := r.emitRuntimeHeartbeat(beatCtx, req, phase, nowFn()); errors.Is(err, ErrExecutionAuthorityUnavailable) {
+					return
+				}
+			}
+		}
+	}()
+	return func() {
+		cancel()
+		<-done
+	}
+}
+
 func (r *Runner) validateNativeChange(ctx context.Context, req RunRequest) (err error) {
 	defer func() { err = failedStep("validator", err) }()
 	if approved, err := r.auditNativeChange(ctx, req); err != nil || !approved {
@@ -1607,6 +1757,7 @@ func (r *Runner) validateNativeChange(ctx context.Context, req RunRequest) (err 
 	_, _, backend, routeErr := agentselect.SelectBackendForRole(runtime.backendSet(), req.Issue, runworkspace.SelectorContext(req.SelectorContext, workflow), RoleValidator)
 	ctx, cancel := r.finalizationContext(ctx, r.nativeWorkTimeout(workflow.Config, backend, durationFromMillis(cfg.TurnTimeoutMS)), NewCancellationCause(context.DeadlineExceeded, "runner.finalization"))
 	defer cancel()
+	defer r.startRuntimeHeartbeat(ctx, req, "validation")()
 	input, err := execution.ValidatorVersion(ctx)
 	if err != nil || input.Version == nil {
 		if err != nil {
@@ -1681,6 +1832,7 @@ func (r *Runner) reviewNativeChange(ctx context.Context, req RunRequest) (approv
 	_, _, backend, routeErr := agentselect.SelectBackendForRole(runtime.backendSet(), req.Issue, runworkspace.SelectorContext(req.SelectorContext, workflow), RoleReview)
 	ctx, cancel := r.finalizationContext(ctx, r.nativeWorkTimeout(workflow.Config, backend, 0), NewCancellationCause(context.DeadlineExceeded, "runner.finalization"))
 	defer cancel()
+	defer r.startRuntimeHeartbeat(ctx, req, "validation")()
 	input, err := execution.ReviewVersion(ctx)
 	if err != nil || input.Version == nil {
 		return err == nil, err
@@ -1766,9 +1918,9 @@ func nativeReviewResumeAttempt(recovery tracker.NativeRecovery, command string) 
 	}, completedSourceDisposition)
 }
 
-func sameMachineWorkspaceRetained(backend workspace.Backend, recovery tracker.NativeRecovery, issue workspace.Issue) bool {
+func sameLeaseWorkspaceRetained(backend workspace.Backend, recovery tracker.NativeRecovery, issue workspace.Issue) bool {
 	previous := recovery.SourceAttempt()
-	if previous == nil || previous.MachineID == "" || previous.MachineID != recovery.Lease.MachineID {
+	if !sameLeaseAttempt(recovery.Lease, previous) {
 		return false
 	}
 	local, ok := backend.(interface {
@@ -1786,8 +1938,4 @@ func sameMachineWorkspaceRetained(backend workspace.Backend, recovery tracker.Na
 
 func cleanLocalCheckpoint(checkpoint *tracker.NativeCheckpoint) bool {
 	return checkpoint != nil && checkpoint.Storage == "local_only" && checkpoint.WorktreeState == "clean" && checkpoint.HeadSHA != "" && checkpoint.ExternalEffect == "none" && checkpoint.EffectState == "none"
-}
-
-func checkpointRefCoversChangeSource(err error, checkpoint *workspace.CheckpointRef, landing, fresh bool) bool {
-	return !landing && !fresh && errors.Is(err, ErrNativeRecoveryRequired) && checkpoint != nil
 }

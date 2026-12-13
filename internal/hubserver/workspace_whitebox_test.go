@@ -422,12 +422,8 @@ func TestWorkspaceClaimableWhitebox(t *testing.T) {
 				t.Fatalf("workspace lane claimed=%s want=%s", claimed.WorkItemID, goodItem)
 			}
 			if err := original.ReadTenant(t.Context(), scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
-				cursor, err := r.SelectionCursor(t.Context(), f.runner.binding.RunnerID, scope.Project)
-				if err != nil {
-					return err
-				}
-				if cursor.Position.WorkItemID != tracker.NativeWorkItemID(badItem) {
-					t.Fatalf("skipped workspace did not advance selection: %+v", cursor)
+				if cursor, err := r.SelectionCursor(t.Context(), f.runner.binding.RunnerID, scope.Project); !errors.Is(err, corestore.ErrNotFound) {
+					t.Fatalf("hot-path claim wrote selection cursor: %+v err=%v", cursor, err)
 				}
 				row, err := r.WorkItem(t.Context(), scope.Project, tracker.NativeWorkItemID(badItem))
 				if err != nil {

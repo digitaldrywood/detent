@@ -34,7 +34,6 @@ func TestWorkerBlockedMoveRecordsCurrentContractHumanAction(t *testing.T) {
 	}{
 		{name: "untyped with current attempt question", evidence: "attempt", status: http.StatusOK},
 		{name: "typed current attempt", evidence: "attempt", typed: true, status: http.StatusOK},
-		{name: "expired session holds on round blocked", evidence: progresscheck.RoundBlocked, typed: true, status: http.StatusOK},
 		{name: "expired session holds on round human action", evidence: progresscheck.RoundHumanAction, typed: true, status: http.StatusOK},
 		{name: "untyped records current contract action", evidence: "contract", status: http.StatusOK, source: "issue_contract"},
 		{name: "typed current contract", evidence: "contract", typed: true, status: http.StatusOK},
@@ -70,7 +69,7 @@ func TestWorkerBlockedMoveRecordsCurrentContractHumanAction(t *testing.T) {
 					finish := start
 					finish.Type, finish.IdempotencyKey, finish.Data.Sequence, finish.Data.Outcome = "run.finished", "finish", 2, "succeeded"
 					switch test.evidence {
-					case progresscheck.RoundBlocked, progresscheck.RoundHumanAction:
+					case progresscheck.RoundHumanAction:
 						criteriaRev, revErr := progresscheck.CriteriaRevision([]string{"Complete the requested work."})
 						if revErr != nil {
 							t.Fatal(revErr)
@@ -78,10 +77,7 @@ func TestWorkerBlockedMoveRecordsCurrentContractHumanAction(t *testing.T) {
 						round := progresscheck.Publication{
 							Mutation:  tracker.Mutation{IdempotencyKey: "session-ceiling", LeaseID: lease.ID, FencingToken: lease.FencingToken},
 							AttemptID: start.Data.AttemptID, PolicyID: lease.PolicyID,
-							RoundInput: progresscheck.RoundInput{RoundID: "session-ceiling", Phase: "implement", Action: test.evidence, Reason: action, CriteriaRevision: criteriaRev},
-						}
-						if test.evidence == progresscheck.RoundHumanAction {
-							round.HumanAction = action
+							RoundInput: progresscheck.RoundInput{RoundID: "session-ceiling", Phase: "implement", Action: test.evidence, Reason: action, HumanAction: action, CriteriaRevision: criteriaRev},
 						}
 						requireNativeStatus(t, performHubAPIRequest(t, service, http.MethodPost, path+"/progress", worker, round), http.StatusOK)
 						fallthrough
@@ -143,9 +139,9 @@ func TestWorkerBlockedMoveRecordsCurrentContractHumanAction(t *testing.T) {
 						}
 						return
 					}
-					if test.evidence == "failure" {
+					if !test.typed && test.source == "" {
 						if after.State != current.State || after.Revision != current.Revision {
-							t.Fatalf("instance failure moved the item: state=%q revision=%d", after.State, after.Revision)
+							t.Fatalf("untyped worker reason moved the item: state=%q revision=%d", after.State, after.Revision)
 						}
 						return
 					}
@@ -166,24 +162,18 @@ func TestWorkerBlockedMoveRecordsCurrentContractHumanAction(t *testing.T) {
 						t.Fatalf("missing Blocked transition in %+v", page.Items)
 					}
 					signal, reported := workpad.SignalFromComment(recorded.Data.ReasonDetail, "", "")
-					if !test.typed && test.source == "" {
-						if recorded.Data.ReasonDetail != detail || reported && signal != nil && signal.HumanAction != "" {
-							t.Fatalf("untyped hold without a current contract action was not stored as sent: %q", recorded.Data.ReasonDetail)
-						}
-					} else {
-						if !reported || signal == nil || signal.Invalid != nil || signal.Status != workpad.StatusBlocked || signal.HumanAction != action {
-							t.Fatalf("stored transition lacks the typed human action: %q", recorded.Data.ReasonDetail)
-						}
-						if !strings.HasPrefix(recorded.Data.ReasonDetail, "The provider turn completed.") {
-							t.Fatalf("stored transition lost the worker summary: %q", recorded.Data.ReasonDetail)
-						}
-						wantSourceID := ""
-						if test.source == "issue_contract" {
-							wantSourceID = strconv.FormatInt(int64(current.Revision), 10)
-						}
-						if signal.Fields["human_action_source"] != test.source || signal.Fields["human_action_source_id"] != wantSourceID {
-							t.Fatalf("stored provenance = %+v, want %q %q", signal.Fields, test.source, wantSourceID)
-						}
+					if !reported || signal == nil || signal.Invalid != nil || signal.Status != workpad.StatusBlocked || signal.HumanAction != action {
+						t.Fatalf("stored transition lacks the typed human action: %q", recorded.Data.ReasonDetail)
+					}
+					if !strings.HasPrefix(recorded.Data.ReasonDetail, "The provider turn completed.") {
+						t.Fatalf("stored transition lost the worker summary: %q", recorded.Data.ReasonDetail)
+					}
+					wantSourceID := ""
+					if test.source == "issue_contract" {
+						wantSourceID = strconv.FormatInt(int64(current.Revision), 10)
+					}
+					if signal.Fields["human_action_source"] != test.source || signal.Fields["human_action_source_id"] != wantSourceID {
+						t.Fatalf("stored provenance = %+v, want %q %q", signal.Fields, test.source, wantSourceID)
 					}
 					switch test.evidence {
 					case "old_runner_order":

@@ -144,9 +144,6 @@ func ValidateValidatorReviewEvidence(scope hubscope.NativeScope, change tracker.
 		verdict := gate.ValidatorVerdictPass
 		if evaluation.Reason == securityaudit.ReasonUnresolvedFindings {
 			verdict = gate.ValidatorVerdictRework
-			if run.HumanAction() != "" {
-				verdict = gate.ValidatorVerdictWait
-			}
 		} else if !evaluation.Allowed {
 			return "", auditInvalid("security audit evidence is incomplete: "+evaluation.Diagnostic(), SecurityAuditEvaluationField(evaluation))
 		}

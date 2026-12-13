@@ -23,6 +23,16 @@ import (
 	"github.com/digitaldrywood/detent/internal/workspace"
 )
 
+type nativeLandingHandoffExecution struct {
+	nativeLandingJourneyExecution
+	observed runpkg.NativeLanding
+}
+
+func (e *nativeLandingHandoffExecution) ObserveLanding(_ context.Context, landing runpkg.NativeLanding) error {
+	e.observed = landing
+	return nil
+}
+
 type nativeWorkflowConnector struct {
 	*autoPromoteTickConnector
 	states       []connector.WorkflowState
@@ -75,8 +85,9 @@ func TestNativeInstanceBlockerCompletion(t *testing.T) {
 		wantHuman  bool
 		historyErr error
 	}{
-		{name: "repeated blocker on unchanged source", wantHuman: true},
-		{name: "multiple blockers reordered", first: multiple, second: reordered, wantHuman: true},
+		{name: "repeated blocker on unchanged source"},
+		{name: "multiple blockers reordered", first: multiple, second: reordered},
+		{name: "explicit question survives repeated blocker", second: strings.Replace(report, "human_action: null", "human_action: May I access the CI job logs?", 1), wantHuman: true},
 		{name: "typed instance predicate keeps retry owner", first: predicateReport, second: predicateReport},
 		{name: "changed head", diff: DiffStats{Status: "clean", HeadSHA: "new-head", TreeSHA: "tree"}},
 		{name: "changed tree", diff: DiffStats{Status: "clean", HeadSHA: "head", TreeSHA: "new-tree"}},
@@ -115,11 +126,8 @@ func TestNativeInstanceBlockerCompletion(t *testing.T) {
 				state.Running[issue.ID] = Running{Issue: issue, Mode: runpkg.RunModeImplement, WorkAttemptID: int64(turn + 1), TurnCount: 1, Attempt: turn + 1}
 				state.Claimed[issue.ID] = Claimed{Issue: issue}
 				o.handleRunResult(t.Context(), &state, runpkg.Completion{IssueID: issue.ID, CompletedAt: now.Add(time.Duration(turn) * time.Minute), Result: runpkg.RunResult{FinalState: FinalStateCompleted, FinalMessage: message, DiffStats: diff}})
-				if turn == 1 && tt.historyErr != nil {
-					if _, deferred := state.deferredCompletions[issue.ID]; !deferred || len(attempts.completions) != 1 {
-						t.Fatalf("history failure lost completion: deferred=%v receipts=%v", state.deferredCompletions, attempts.completions)
-					}
-					return
+				if _, deferred := state.deferredCompletions[issue.ID]; deferred {
+					t.Fatalf("turn %d deferred for instance blocker history", turn)
 				}
 				wantHuman := turn == 1 && tt.wantHuman
 				blocked, held := state.Blocked[issue.ID]
@@ -131,7 +139,7 @@ func TestNativeInstanceBlockerCompletion(t *testing.T) {
 					if explicitHumanAction(blocked.Issue) == "" || !strings.Contains(explicitHumanAction(blocked.Issue), "CI job logs") || len(tick.updates) != 1 || tick.updates[0].state != "Blocked" {
 						t.Fatalf("human action lost: blocked=%+v updates=%+v", blocked, tick.updates)
 					}
-					decision := o.liveDispatchPlanner(t.Context(), nil).dispatchableIssueDecision(blocked.Issue, &state, false, now.Add(time.Hour), "")
+					decision := o.liveDispatchPlanner(t.Context()).dispatchableIssueDecision(blocked.Issue, &state, false, now.Add(time.Hour), "")
 					if decision.dispatchable {
 						t.Fatal("human action dispatched another provider turn")
 					}
@@ -304,7 +312,6 @@ func TestNativeChangeRunCompletion(t *testing.T) {
 			History:  []tracker.CollaborationEvent{{Type: "workflow.transitioned", Data: tracker.CollaborationData{FromState: "Merging", ToState: "Rework", ReasonDetail: reviewConversations}}},
 		}
 	}
-	connectorAction := "Rewrite each of these acceptance criteria as a pre-merge check or remove it; no repository change can satisfy them before merge:\n- " + chatGPTCriterion + "\n- " + claudeCriterion
 	deliveryErr := &runpkg.DeliverableRecoveryError{Err: &runpkg.DeliverableCommandError{OperationClass: "pull_request", Message: "pull request publication failed"}}
 	for _, test := range []struct {
 		machineAttempt   int
@@ -318,7 +325,6 @@ func TestNativeChangeRunCompletion(t *testing.T) {
 		wantHuman        bool
 		wantHumanDetails []string
 		delegated        bool
-		wantQuestion     string
 		wantAction       string
 		wantWaitKind     string
 		noUsage          bool
@@ -337,6 +343,7 @@ func TestNativeChangeRunCompletion(t *testing.T) {
 		wantSameState    bool
 		repeatRetry      bool
 		retryCycles      bool
+		landingHandoff   bool
 		wantDirect       bool
 		directLane       string
 		diffStats        DiffStats
@@ -344,6 +351,7 @@ func TestNativeChangeRunCompletion(t *testing.T) {
 		wantInstance     bool
 		wantSettled      bool
 		wantParked       bool
+		retryDetails     []string
 		wantFindings     bool
 		auditFindings    bool
 		humanReview      *bool
@@ -445,12 +453,14 @@ func TestNativeChangeRunCompletion(t *testing.T) {
 		{name: "timed out validation retains completed native result", lifecycle: "interrupted", validationErr: context.DeadlineExceeded, republish: true, change: &runpkg.NativeChange{Changed: true, Error: "native publication unavailable"}, states: landing, reviewed: &no, wantState: "In Review"},
 		{name: "deferred native publication loses fencing authority", lifecycle: "lost", republish: true, change: &runpkg.NativeChange{Changed: true, Error: "native publication unavailable"}, states: landing, reviewed: &yes},
 		{name: "true provider cancellation retires renewal", lifecycle: "cancel", runErr: context.Canceled, states: workflow, wantState: "In Review", wantTerminal: store.WorkAttemptTerminalCancelled},
+		{name: "reviewed change hands off landing in current lane without a supervisor", change: accepted, states: fourLanes, humanReview: &no, landingHandoff: true, wantState: "In Progress", wantSameState: true},
+		{name: "reviewed change hands off landing in Merging without a supervisor", change: accepted, states: landingRequired, humanReview: &no, landingHandoff: true, wantState: "Merging"},
 		{name: "four lane reviewed change lands from current lane", change: accepted, states: fourLanes, humanReview: &no, wantDirect: true},
 		{name: "four lane reviewed change lands during drain", change: accepted, states: fourLanes, humanReview: &no, draining: true, wantDirect: true},
 		{name: "four lane reviewed optout waits for human review", change: accepted, states: fourLanes, reviewed: &yes, optout: true, humanReview: &no, wantState: "Human Review"},
 		{name: "native token ceiling uses growing retry", machineAttempt: 8, change: accepted, states: fourLanes, humanReview: &no, runErr: runpkg.ErrSessionTokenCeilingExceeded, turnStarted: true, wantContinue: true, wantState: "Todo"},
 		{name: "four lane failed run returns to Todo", diffStats: DiffStats{Status: "clean", HeadSHA: head, TreeSHA: "changed-tree"}, machineAttempt: 5, lifecycle: "settle", roundTrip: true, change: accepted, states: fourLanes, humanReview: &no, runErr: errors.New("provider failed"), wantContinue: true, wantState: "Todo"},
-		{name: "four lane unreviewed version retains completion", change: waiting, states: fourLanes, humanReview: &no, wantDeferred: true},
+		{name: "four lane unreviewed version hands off to review", change: waiting, states: fourLanes, humanReview: &no, lifecycle: "review_wait"},
 		{name: "four lane unfinished source settles without a Rework move", change: accepted, states: fourLanes, humanReview: &no, finalMessage: unfinishedReport, wantSettled: true, wantContinue: true},
 		{name: "reason only report settles without acceptance", change: accepted, states: unfinishedWorkflow, humanReview: &no, finalMessage: "Source conflicts remain unresolved.\n```detent-status\nschema: 1\nstatus: blocked\nreason_code: merge_conflict\nblockers: []\nhuman_action: null\n```", wantSettled: true, wantContinue: true},
 		{name: "human action comment retains agent reason and summary", change: accepted, states: workflow, finalMessage: "The operator must approve the migration.\n```detent-status\nschema: 1\nstatus: blocked\nreason_code: permission_wait\nblockers: []\nhuman_action: Approve the migration\n```", wantHuman: true, wantAction: "Approve the migration", wantReason: "permission_wait", wantSummary: "The operator must approve the migration."},
@@ -473,12 +483,12 @@ func TestNativeChangeRunCompletion(t *testing.T) {
 		{name: "commits move to the configured review lane", change: waiting, states: workflow, wantState: "In Review", wantComment: "opened Change Request change_1"},
 		{name: "MergeResolution changed source returns from merge to review", mode: runpkg.RunModeMerge, sourceState: "Merging", change: &runpkg.NativeChange{MergeResolution: true, Changed: true, ChangeID: "change_1", VersionID: "version_1", HeadSHA: head}, states: landing, wantState: "In Review", wantComment: "opened Change Request change_1"},
 		{name: "a version waiting for a reviewer goes to review", change: waiting, states: landing, wantState: "In Review", wantComment: "opened Change Request change_1"},
-		{name: "published passing version waits for review without implementation redispatch", lifecycle: "review_wait", change: waiting, states: unfinishedWorkflow, humanReview: &no, reviewed: &no, finalMessage: strings.Replace(unfinishedReport, "in_progress", "complete", 1)},
+		{name: "published passing version hands off to review", lifecycle: "review_wait", change: waiting, states: unfinishedWorkflow, humanReview: &no, reviewed: &no, finalMessage: strings.Replace(unfinishedReport, "in_progress", "complete", 1)},
 		{name: "published version retains audit infrastructure failure", lifecycle: "review_audit", runErr: fmt.Errorf("%w: landing security audit: unavailable", runpkg.ErrValidatorInfrastructure), finalState: runpkg.FinalStateFailed, change: waiting, states: unfinishedWorkflow, humanReview: &no, reviewed: &no, finalMessage: strings.Replace(unfinishedReport, "in_progress", "complete", 1)},
 		{name: "published version retains unparseable validator output", lifecycle: "review_validator", runErr: fmt.Errorf("%w: parse validator result: invalid character", runpkg.ErrValidatorInfrastructure), finalState: runpkg.FinalStateFailed, change: waiting, states: unfinishedWorkflow, sourceState: "Rework", humanReview: &no, reviewed: &no, finalMessage: strings.Replace(unfinishedReport, "in_progress", "complete", 1)},
 		{name: "unretired validator cannot resume review under the same lease", runErr: errors.Join(runpkg.ErrValidatorInfrastructure, runpkg.ErrProviderSessionUnretired), finalState: runpkg.FinalStateFailed, change: waiting, states: unfinishedWorkflow, sourceState: "Rework", humanReview: &no, reviewed: &no, finalMessage: strings.Replace(unfinishedReport, "in_progress", "complete", 1), wantAbandoned: true},
 		{name: "published version retries unparseable validator without completion report", runErr: fmt.Errorf("%w: parse validator result: invalid character", runpkg.ErrValidatorInfrastructure), finalState: runpkg.FinalStateFailed, change: waiting, states: unfinishedWorkflow, sourceState: "Rework", humanReview: &no, wantState: "Rework", wantSameState: true, wantContinue: true},
-		{name: "verified empty Rework retains published review ownership without implementation redispatch", lifecycle: "review_wait", change: &runpkg.NativeChange{Changed: true, ChangeID: "change_1", VersionID: "version_1", BaseSHA: strings.Repeat("b", 40), HeadSHA: head, Files: 0}, states: unfinishedWorkflow, sourceState: "Rework", humanReview: &no, reviewed: &no, finalMessage: strings.Replace(unfinishedReport, "in_progress", "complete", 1)},
+		{name: "verified empty Rework hands off retained source to review", lifecycle: "review_wait", change: &runpkg.NativeChange{Changed: true, ChangeID: "change_1", VersionID: "version_1", BaseSHA: strings.Repeat("b", 40), HeadSHA: head, Files: 0}, states: unfinishedWorkflow, sourceState: "Rework", humanReview: &no, reviewed: &no, finalMessage: strings.Replace(unfinishedReport, "in_progress", "complete", 1)},
 		{name: "published review wait resumes after Hub timeout", lifecycle: "review_timeout", change: waiting, states: unfinishedWorkflow, sourceState: "In Progress", humanReview: &no, reviewed: &no, finalMessage: strings.Replace(unfinishedReport, "in_progress", "complete", 1)},
 		{name: "published review wait receives actionable findings", lifecycle: "review_rework", change: waiting, states: unfinishedWorkflow, sourceState: "In Progress", humanReview: &no, reviewed: &no, finalMessage: strings.Replace(unfinishedReport, "in_progress", "complete", 1)},
 		{name: "published review wait refuses changed head", lifecycle: "review_head", change: waiting, states: unfinishedWorkflow, sourceState: "In Progress", humanReview: &no, reviewed: &no, finalMessage: strings.Replace(unfinishedReport, "in_progress", "complete", 1)},
@@ -505,15 +515,19 @@ func TestNativeChangeRunCompletion(t *testing.T) {
 		{name: "unsatisfiable criterion preserves minimum score", change: criterionReview("wait", .2), states: unfinishedWorkflow, humanReview: &no, wantState: "Rework", wantComment: "validator requested changes"},
 		{name: "unsatisfiable criterion preserves explicit source rework", change: criterionReview("rework", 1), states: unfinishedWorkflow, humanReview: &no, wantState: "Rework", wantComment: "validator requested changes"},
 		{name: "unsatisfiable criterion preserves published review findings", change: criterionReview("wait", 1), reviewState: &connector.ChangeReview{Current: true, ChangesRequested: true}, states: unfinishedWorkflow, humanReview: &no, wantState: "Rework", wantComment: "opened Change Request"},
-		{name: "undecidable security audit uses existing human park", wantHuman: true, wantAction: "Decide the security audit leads from the supplied evidence: auth: first verdict undetermined; higher-model verdict undetermined; unresolved fact: Whether caller authenticates", wantHumanDetails: []string{"auth", "first verdict undetermined", "higher-model verdict undetermined", "Whether caller authenticates"}, change: waiting, states: unfinishedWorkflow, humanReview: &no, finalMessage: (securityaudit.Run{Findings: []securityaudit.Finding{{ID: "auth", Certainty: securityaudit.CertaintyUndetermined, Body: "Potential p2 access", UnresolvedFact: "Whether caller authenticates"}}}).CompletionMessage("Source complete"), wantState: "Blocked", wantComment: "Whether caller authenticates"},
+		{name: "undecidable security audit asks implementation to gather evidence", change: &runpkg.NativeChange{Changed: true, ChangeID: "change_1", VersionID: "version_1", HeadSHA: head, SecurityAudit: &tracker.SecurityAuditReview{Verdict: "wait", Run: securityaudit.Run{Findings: []securityaudit.Finding{{ID: "auth", Certainty: securityaudit.CertaintyUndetermined, Body: "Potential p2 access", UnresolvedFact: "Whether caller authenticates"}}}}}, states: unfinishedWorkflow, humanReview: &no, wantState: "Rework", wantComment: "Whether caller authenticates"},
 		{name: "unsatisfiable criterion preserves reported human action", change: criterionReview("wait", 1), states: unfinishedWorkflow, humanReview: &no, finalMessage: strings.ReplaceAll(unfinishedReport, "human_action: null", "human_action: Approve the consumer rollout"), wantState: "Blocked", wantComment: "issue acceptance is not recorded"},
+		{name: "rejected review with worker human_action parks in Blocked", change: criterionReview("wait", 1), reviewState: &connector.ChangeReview{Current: true, ChangesRequested: true}, states: unfinishedWorkflow, humanReview: &no, finalMessage: "Criterion requires a deleted file.\n```detent-status\nschema: 1\nstatus: blocked\nblockers: []\nhuman_action: Decide whether to drop the deleted file criterion\n```", wantHuman: true, wantAction: "Decide whether to drop the deleted file criterion"},
 		{name: "unsatisfiable criterion preserves prerequisite owner", change: criterionReview("wait", 1), states: unfinishedWorkflow, humanReview: &no, finalMessage: prerequisiteReport, wantState: "Rework", wantComment: "prerequisite must finish"},
 		{name: "fixable criterion keeps Rework", change: criterionChange(gate.CriterionEvidence{Criterion: "Missing screenshot", Kind: gate.EvidenceNotVerified, UnverifiedClass: gate.CriterionReworkFixable}), states: unfinishedWorkflow, humanReview: &no, wantState: "Rework", wantComment: "validator requested changes"},
-		{name: "delegated external verification returns to source rework", delegated: true, change: criterionChange(gate.CriterionEvidence{Criterion: chatGPTCriterion, Kind: gate.EvidenceNotVerified, UnverifiedClass: gate.CriterionUnsatisfiable}), states: unfinishedWorkflow, humanReview: &no, wantState: "Rework", laneReason: "validator_rework", wantComment: "Record equivalent pre-merge criteria", details: []string{chatGPTCriterion}},
+		{name: "delegated external verification returns to source rework", delegated: true, change: criterionChange(gate.CriterionEvidence{Criterion: chatGPTCriterion, Kind: gate.EvidenceNotVerified, UnverifiedClass: gate.CriterionUnsatisfiable}), states: unfinishedWorkflow, humanReview: &no, wantState: "Rework", laneReason: "validator_rework", wantComment: "Propose equivalent pre-merge criteria", details: []string{chatGPTCriterion}},
 		{name: "delegated policy preserves actual human action", delegated: true, change: criterionReview("wait", 1), states: unfinishedWorkflow, humanReview: &no, finalMessage: strings.ReplaceAll(unfinishedReport, "human_action: null", "human_action: Approve the consumer rollout"), wantState: "Blocked", wantComment: "issue acceptance is not recorded"},
-		{name: "1245 production connectors block on first validator run", change: criterionChange(gate.CriterionEvidence{Criterion: chatGPTCriterion, Kind: gate.EvidenceNotVerified, UnverifiedClass: gate.CriterionUnsatisfiable}, gate.CriterionEvidence{Criterion: claudeCriterion, Kind: gate.EvidenceNotVerified, UnverifiedClass: gate.CriterionUnsatisfiable}), states: unfinishedWorkflow, humanReview: &no, wantState: "Rework", roundTrip: true},
-		{name: "criteria gate lane outage defers without a generic permission wait", change: criterionChange(gate.CriterionEvidence{Criterion: chatGPTCriterion, Kind: gate.EvidenceNotVerified, UnverifiedClass: gate.CriterionUnsatisfiable}, gate.CriterionEvidence{Criterion: claudeCriterion, Kind: gate.EvidenceNotVerified, UnverifiedClass: gate.CriterionUnsatisfiable}), states: unfinishedWorkflow, humanReview: &no, updateErr: errors.New("native lane write unavailable"), wantDeferred: true, wantState: "Blocked", wantQuestion: connectorAction},
-		{name: "mixed criteria block with only unsatisfiable actions", change: criterionChange(gate.CriterionEvidence{Criterion: "Missing regression test", Kind: gate.EvidenceNotVerified, UnverifiedClass: gate.CriterionReworkFixable}, gate.CriterionEvidence{Criterion: chatGPTCriterion, Kind: gate.EvidenceNotVerified, UnverifiedClass: gate.CriterionUnsatisfiable}, gate.CriterionEvidence{Criterion: claudeCriterion, Kind: gate.EvidenceNotVerified, UnverifiedClass: gate.CriterionUnsatisfiable}), states: unfinishedWorkflow, humanReview: &no, finalMessage: unfinishedReport, wantState: "Rework"},
+		{name: "production criteria route to Rework without a contract", change: criterionChange(gate.CriterionEvidence{Criterion: chatGPTCriterion, Kind: gate.EvidenceNotVerified, UnverifiedClass: gate.CriterionUnsatisfiable}, gate.CriterionEvidence{Criterion: claudeCriterion, Kind: gate.EvidenceNotVerified, UnverifiedClass: gate.CriterionUnsatisfiable}), states: unfinishedWorkflow, humanReview: &no, wantState: "Rework", laneReason: "validator_rework", wantComment: "Preserve the original acceptance requirement", details: []string{chatGPTCriterion, claudeCriterion}},
+		{name: "unchanged Rework with unsatisfiable criteria retries with the evidence", sourceState: "Rework", startHead: head, change: criterionChange(gate.CriterionEvidence{Criterion: chatGPTCriterion, Kind: gate.EvidenceNotVerified, UnverifiedClass: gate.CriterionUnsatisfiable}, gate.CriterionEvidence{Criterion: claudeCriterion, Kind: gate.EvidenceNotVerified, UnverifiedClass: gate.CriterionUnsatisfiable}), reviewState: &connector.ChangeReview{Current: true, UnsatisfiableCriteria: []string{chatGPTCriterion, claudeCriterion}}, states: unfinishedWorkflow, humanReview: &no, finalMessage: strings.Replace(unfinishedReport, "in_progress", "complete", 1), wantState: "Rework", wantContinue: true, wantSettled: true, wantSameState: true, retryDetails: []string{chatGPTCriterion, claudeCriterion}},
+		{name: "restored completion with unverified criteria goes to Rework", change: waiting, reviewState: &connector.ChangeReview{Current: true, UnsatisfiableCriteria: []string{chatGPTCriterion, claudeCriterion}}, states: unfinishedWorkflow, humanReview: &no, finalMessage: strings.Replace(unfinishedReport, "in_progress", "complete", 1), wantState: "Rework", laneReason: "validator_rework", wantComment: "Preserve the original acceptance requirement", details: []string{chatGPTCriterion, claudeCriterion}},
+		{name: "restored delegated completion with review criteria wait returns to Rework without inline validator", delegated: true, change: waiting, reviewState: &connector.ChangeReview{Current: true, UnsatisfiableCriteria: []string{chatGPTCriterion}}, states: unfinishedWorkflow, humanReview: &no, finalMessage: strings.Replace(unfinishedReport, "in_progress", "complete", 1), wantState: "Rework", laneReason: "validator_rework", wantComment: "Propose equivalent pre-merge criteria", details: []string{chatGPTCriterion}},
+		{name: "criteria gate lane outage defers without a generic permission wait", change: criterionChange(gate.CriterionEvidence{Criterion: chatGPTCriterion, Kind: gate.EvidenceNotVerified, UnverifiedClass: gate.CriterionUnsatisfiable}, gate.CriterionEvidence{Criterion: claudeCriterion, Kind: gate.EvidenceNotVerified, UnverifiedClass: gate.CriterionUnsatisfiable}), states: unfinishedWorkflow, humanReview: &no, updateErr: errors.New("native lane write unavailable"), wantDeferred: true, wantState: "Rework"},
+		{name: "mixed criteria retain original acceptance requirements", change: criterionChange(gate.CriterionEvidence{Criterion: "Missing regression test", Kind: gate.EvidenceNotVerified, UnverifiedClass: gate.CriterionReworkFixable}, gate.CriterionEvidence{Criterion: chatGPTCriterion, Kind: gate.EvidenceNotVerified, UnverifiedClass: gate.CriterionUnsatisfiable}, gate.CriterionEvidence{Criterion: claudeCriterion, Kind: gate.EvidenceNotVerified, UnverifiedClass: gate.CriterionUnsatisfiable}), states: unfinishedWorkflow, humanReview: &no, finalMessage: unfinishedReport, wantState: "Rework", laneReason: "validator_rework", wantComment: "Preserve the original acceptance requirement", details: []string{chatGPTCriterion, claudeCriterion}},
 		{name: "rewritten connector criterion reuses retained source and passes", change: criterionChange(gate.CriterionEvidence{Criterion: "Connector sign-in covered by local regression", Kind: gate.EvidenceTest, Reference: "connector_test.go:TestSignIn", Behavior: "The local client signs in successfully"}), states: rework, sourceState: "Rework", humanReview: &no, wantDirect: true, directLane: "Merging"},
 		{name: "IndependentFailure repair dependency retains dispatchable lane", change: attributed("validator", "independent"), reviewState: &connector.ChangeReview{Current: true, ChangesRequested: true, RepairPending: true}, states: unfinishedWorkflow, humanReview: &no, wantState: "In Progress", wantSameState: true, wantContinue: true},
 		{name: "Attribution validator independent retains Rework", change: attributed("validator", "independent"), wantAttribution: "independent", states: unfinishedWorkflow, humanReview: &no, wantState: "Rework"},
@@ -531,13 +545,13 @@ func TestNativeChangeRunCompletion(t *testing.T) {
 		{name: "validator rework without findings explains gate", change: &runpkg.NativeChange{Changed: true, ChangeID: "change", VersionID: "version", HeadSHA: head, Validator: &gate.ValidatorResult{Verdict: "rework"}}, states: unfinishedWorkflow, finalMessage: unfinishedReport, humanReview: &no, wantState: "Rework", wantComment: "validator requested changes", laneReason: "validator_rework", details: []string{"The validator requested changes"}},
 		{name: "source review rework routes to Rework", diffStats: DiffStats{Status: "clean", HeadSHA: head, TreeSHA: "changed-tree"}, change: &runpkg.NativeChange{Changed: true, ChangeID: "change", VersionID: "version", HeadSHA: head, ImplementationReview: &gate.ValidatorResult{Verdict: "rework"}}, states: unfinishedWorkflow, humanReview: &no, wantState: "Rework"},
 		{name: "acknowledged current source rework outranks summary evidence error", change: &runpkg.NativeChange{Changed: true, ChangeID: "change", VersionID: "version", HeadSHA: head, ImplementationReview: &gate.ValidatorResult{VersionID: "version", HeadSHA: head, Verdict: "rework"}, ImplementationReviewError: "summary unavailable"}, states: unfinishedWorkflow, humanReview: &no, finalMessage: "```detent-status\nschema: 1\nstatus: complete\nblockers: []\nhuman_action: null\n```", wantState: "Rework"},
-		{name: "source review wait retains completion ownership", change: sourceWait(), states: unfinishedWorkflow, sourceState: "Rework", humanReview: &no, finalMessage: "```detent-status\nschema: 1\nstatus: complete\nblockers: []\nhuman_action: null\n```", wantDeferred: true, roundTrip: true},
-		{name: "source review producer failure resumes from retained completion", lifecycle: "review_source", change: &runpkg.NativeChange{Changed: true, ChangeID: "change_1", VersionID: "version_1", HeadSHA: head, ImplementationReviewError: "required source review backend unavailable"}, states: unfinishedWorkflow, sourceState: "Rework", humanReview: &no, finalMessage: "```detent-status\nschema: 1\nstatus: complete\nblockers: []\nhuman_action: null\n```", runErr: runpkg.NewSSHRunResponse(runpkg.RunResult{}, &runpkg.NativeImplementationReviewError{Err: errors.New("required source review backend unavailable")}).Err(), wantDeferred: true, roundTrip: true},
-		{name: "source review evidence hold publication refusal retains completion", change: sourceWait(), states: unfinishedWorkflow, sourceState: "Rework", humanReview: &no, finalMessage: "```detent-status\nschema: 1\nstatus: complete\nblockers: []\nhuman_action: null\n```", updateErr: errors.New("tracker unavailable"), wantDeferred: true},
-		{name: "source review evidence hold needs an executable recovery destination", change: sourceWait(), states: append(append([]connector.WorkflowState(nil), unfinishedWorkflow[:len(unfinishedWorkflow)-2]...), connector.WorkflowState{Name: "Blocked"}, unfinishedWorkflow[len(unfinishedWorkflow)-1]), sourceState: "Rework", humanReview: &no, finalMessage: "```detent-status\nschema: 1\nstatus: complete\nblockers: []\nhuman_action: null\n```", wantDeferred: true},
-		{name: "source review wait respects custom Rework", change: sourceWait(), states: customRework, reworkState: "Fixing", humanReview: &no, wantDeferred: true},
-		{name: "source review wait with disabled Rework settles", change: sourceWait(), states: noDispatchRework, humanReview: &no, wantDeferred: true},
-		{name: "source review wait without Rework settles", change: sourceWait(), states: fourLanes, humanReview: &no, wantDeferred: true},
+		{name: "source review wait releases completion ownership", change: sourceWait(), states: unfinishedWorkflow, sourceState: "Rework", humanReview: &no, finalMessage: "```detent-status\nschema: 1\nstatus: complete\nblockers: []\nhuman_action: null\n```", lifecycle: "review_wait", roundTrip: true},
+		{name: "source review producer failure hands off retained source", lifecycle: "review_source", change: &runpkg.NativeChange{Changed: true, ChangeID: "change_1", VersionID: "version_1", HeadSHA: head, ImplementationReviewError: "required source review backend unavailable"}, states: unfinishedWorkflow, sourceState: "Rework", humanReview: &no, finalMessage: "```detent-status\nschema: 1\nstatus: complete\nblockers: []\nhuman_action: null\n```", runErr: runpkg.NewSSHRunResponse(runpkg.RunResult{}, &runpkg.NativeImplementationReviewError{Err: errors.New("required source review backend unavailable")}).Err(), roundTrip: true},
+		{name: "source review handoff does not need a lane write", change: sourceWait(), states: unfinishedWorkflow, sourceState: "Rework", humanReview: &no, finalMessage: "```detent-status\nschema: 1\nstatus: complete\nblockers: []\nhuman_action: null\n```", updateErr: errors.New("tracker unavailable"), lifecycle: "review_wait"},
+		{name: "source review handoff keeps a dispatchable lane without a Rework transition", change: sourceWait(), states: append(append([]connector.WorkflowState(nil), unfinishedWorkflow[:len(unfinishedWorkflow)-2]...), connector.WorkflowState{Name: "Blocked"}, unfinishedWorkflow[len(unfinishedWorkflow)-1]), sourceState: "Rework", humanReview: &no, finalMessage: "```detent-status\nschema: 1\nstatus: complete\nblockers: []\nhuman_action: null\n```", lifecycle: "review_wait"},
+		{name: "source review wait respects custom Rework", change: sourceWait(), states: customRework, reworkState: "Fixing", humanReview: &no, lifecycle: "review_wait"},
+		{name: "source review wait with disabled Rework settles", change: sourceWait(), states: noDispatchRework, humanReview: &no, lifecycle: "review_wait"},
+		{name: "source review wait without Rework settles", change: sourceWait(), states: fourLanes, humanReview: &no, lifecycle: "review_wait"},
 		{name: "source review wait retains human review lane", change: sourceWait(), states: unfinishedWorkflow, wantState: "In Review"},
 		{name: "source review wait without review destination defers", change: sourceWait(), states: hosted, wantDeferred: true},
 		{name: "source review wait preserves prerequisite authority", change: sourceWait(), states: unfinishedWorkflow, humanReview: &no, finalMessage: prerequisiteReport, wantState: "Rework", wantComment: "prerequisite must finish"},
@@ -869,6 +883,10 @@ func TestNativeChangeRunCompletion(t *testing.T) {
 				event.Result.TokenUSD = 0.25
 				event.Request.OnActivityUpdate = func(runpkg.AgentActivityUpdate) error { return context.Canceled }
 			}
+			landingHandoff := &nativeLandingHandoffExecution{}
+			if test.landingHandoff {
+				event.Request.Execution = landingHandoff
+			}
 			if test.roundTrip {
 				data, err := json.Marshal(newDeferredCompletion(event, state.Running[issue.ID], errors.New("lane unavailable"), now))
 				if err != nil {
@@ -883,7 +901,12 @@ func TestNativeChangeRunCompletion(t *testing.T) {
 			if test.wantOrdinary && orch.completeNativeChangeRun(t.Context(), &state, event, state.Running[issue.ID], finalState) {
 				t.Fatal("nil native result bypassed ordinary continuation ownership")
 			}
-			orch.handleRunResult(t.Context(), &state, event)
+			legacyReviewReplay := test.lifecycle == "review_timeout" || test.lifecycle == "review_rework" || test.lifecycle == "review_head" || test.lifecycle == "review_operator" || test.lifecycle == "review_expired"
+			if legacyReviewReplay {
+				orch.deferTrackerUnavailableCompletion(t.Context(), &state, event, state.Running[issue.ID], errNativeReviewPending)
+			} else {
+				orch.handleRunResult(t.Context(), &state, event)
+			}
 			if change := event.Result.NativeChange; change != nil && (change.VersionID != "" || change.ChangeID != "" && change.Changed && change.HeadSHA != "") {
 				if native, ok := tracker.(*nativeWorkflowConnector); ok {
 					for _, reason := range native.reasonCodes {
@@ -905,20 +928,23 @@ func TestNativeChangeRunCompletion(t *testing.T) {
 					t.Fatalf("lease releases = %d, want 1", scheduling.releases)
 				}
 			}
-			if strings.HasPrefix(test.lifecycle, "review_") {
+			if test.landingHandoff {
+				retry := state.Retry[issue.ID]
+				receipt := landingHandoff.observed
+				if len(state.deferredCompletions) != 0 || scheduling.releases != 1 || len(attempts.completions) != 1 || len(state.Completed) != 0 || retry.Issue.State != test.wantState {
+					t.Fatalf("landing retained the old owner or wrong lane: retry=%#v releases=%d completions=%#v", retry, scheduling.releases, attempts.completions)
+				}
+				if !receipt.Waiting || receipt.HeadSHA != head || receipt.VersionID != test.change.VersionID || retry.Issue.NativeLandingHeadSHA != head || orch.dispatchMode(t.Context(), &state, retry.Issue) != runpkg.RunModeMerge {
+					t.Fatalf("handed-off landing lost its exact reviewed source: receipt=%#v retry=%#v", receipt, retry)
+				}
+				return
+			}
+			if legacyReviewReplay {
 				if len(state.deferredCompletions) != 1 || !state.Retry[issue.ID].CompletionDeferred || scheduling.releases != 0 || len(attempts.completions) != 0 || tick.stateIssues[0].State != issue.State {
 					t.Fatalf("published unreviewed version lost completion ownership: deferred=%d releases=%d completions=%d lane=%s", len(state.deferredCompletions), scheduling.releases, len(attempts.completions), tick.stateIssues[0].State)
 				}
 				native := tracker.(*nativeWorkflowConnector)
-				for range 3 {
-					now = now.Add(time.Minute)
-					if orch.retryDeferredCompletions(t.Context(), &state, now) {
-						t.Fatal("unreviewed version settled")
-					}
-					if reason := knownDispatchWaitReason(issue, &state, nil, orch.cfg.TerminalStates); reason != dispatchSkipRetryPending {
-						t.Fatalf("review wait allowed implementation: %q", reason)
-					}
-				}
+
 				last := attempts.heartbeats[len(attempts.heartbeats)-1]
 				if last.WaitReason != string(gate.ReasonAutomatedReviewMissing) || !strings.Contains(last.StatusMessage, "waiting on review evidence") || strings.Contains(last.StatusMessage, "without work product") {
 					t.Fatalf("missing review cause: %+v", last)
@@ -998,6 +1024,16 @@ func TestNativeChangeRunCompletion(t *testing.T) {
 				}
 				if tick.stateIssues[0].State != expected || len(attempts.completions) != 1 {
 					t.Fatalf("review replay: lane=%s want=%s completions=%d", tick.stateIssues[0].State, expected, len(attempts.completions))
+				}
+				return
+			}
+			if strings.HasPrefix(test.lifecycle, "review_") {
+				retry := state.Retry[issue.ID]
+				if len(state.deferredCompletions) != 0 || retry.CompletionDeferred || scheduling.releases != 1 || len(attempts.completions) != 1 || tick.stateIssues[0].State != issue.State {
+					t.Fatalf("published review did not hand off: retry=%#v releases=%d completions=%d lane=%s", retry, scheduling.releases, len(attempts.completions), tick.stateIssues[0].State)
+				}
+				if !strings.Contains(retry.Error, "Review the published Change version") || retry.Attempt != 2 {
+					t.Fatalf("review retry lost its source-bound next step: %#v", retry)
 				}
 				return
 			}
@@ -1204,6 +1240,11 @@ func TestNativeChangeRunCompletion(t *testing.T) {
 				if test.auditFindings && (!strings.Contains(state.Retry[issue.ID].Error, "audit-finding-1") || !strings.Contains(state.Retry[issue.ID].Error, "audit-finding-2") || strings.Contains(state.Retry[issue.ID].Error, "resolved-finding")) {
 					t.Fatalf("retry omitted current audit evidence: %+v", state.Retry[issue.ID])
 				}
+				for _, detail := range test.retryDetails {
+					if !strings.Contains(state.Retry[issue.ID].Error, detail) {
+						t.Fatalf("retry omitted %q: %+v", detail, state.Retry[issue.ID])
+					}
+				}
 				wantTerminal := test.wantTerminal
 				if wantTerminal == "" {
 					wantTerminal = terminalStateForRun(test.runErr, finalState)
@@ -1405,12 +1446,6 @@ func TestNativeChangeRunCompletion(t *testing.T) {
 				if wait.WorkAttemptID != 42 || wait.SessionID != "native-session" || wait.Question == "" {
 					t.Fatalf("human outcome provenance = %#v", wait)
 				}
-				if test.wantQuestion != "" && (wait.Question != test.wantQuestion || wait.Kind != permissionWaitCriteriaUnsatisfiable || wait.Source != "acceptance_validator" || len(wait.Criteria) == 0 || blocked.Recovery.OperatorRemedy != test.wantQuestion+"\nThen move the issue to Rework.") {
-					t.Fatalf("criterion wait = %#v, remedy = %q, want %q", wait, blocked.Recovery.OperatorRemedy, test.wantQuestion)
-				}
-				if test.wantQuestion == "" && wait.Kind == permissionWaitCriteriaUnsatisfiable {
-					t.Fatalf("worker permission wait recorded as criteria gate: %#v", wait)
-				}
 				if state.TokenTotals.TotalTokens != 42 || state.DiffStats[issue.ID].HeadSHA != head {
 					t.Fatalf("telemetry lost: tokens = %#v, diff = %#v", state.TokenTotals, state.DiffStats[issue.ID])
 				}
@@ -1423,6 +1458,17 @@ func TestNativeChangeRunCompletion(t *testing.T) {
 				}
 				if orch.recoverBlockedIssue(t.Context(), &state, blocked.Issue, now.Add(24*time.Hour)) {
 					t.Fatal("human outcome automatically recovered")
+				}
+				if test.wantAction != "" && len(tick.comments) > 0 {
+					freshState := newState(cfg)
+					persistedIssue := issue
+					persistedIssue.State = "Blocked"
+					for _, c := range tick.comments {
+						persistedIssue.Comments = append(persistedIssue.Comments, connector.IssueComment{Body: c.body})
+					}
+					if orch.recoverBlockedIssue(t.Context(), &freshState, persistedIssue, now.Add(24*time.Hour)) {
+						t.Fatal("human outcome automatically recovered from persisted comments on fresh state")
+					}
 				}
 				return
 			}
@@ -1515,12 +1561,6 @@ func TestNativeChangeRunCompletion(t *testing.T) {
 				}
 				if test.wantDeferred && (state.deferredCompletions[issue.ID].Result.FinalMessage != event.Result.FinalMessage || state.deferredCompletions[issue.ID].Result.FinalState != event.Result.FinalState) {
 					t.Fatal("deferred completion lost the worker disposition")
-				}
-				if test.wantDeferred && test.wantQuestion != "" {
-					if orch.handlePermissionWaitCompletion(t.Context(), nil, state.deferredCompletions[issue.ID].completion(), Running{}) {
-						t.Fatal("deferred criteria gate replays as a generic permission wait")
-					}
-					return
 				}
 				if test.wantDeferred && test.change != nil && test.change.VersionError != "" {
 					preserved := state.deferredCompletions[issue.ID].Result.NativeChange

@@ -3,13 +3,16 @@ package runnerfleet_test
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	hubclientapi "github.com/digitaldrywood/detent/internal/hubclient/api"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/integration/hubfixture"
 	"github.com/digitaldrywood/detent/internal/hubserver/runnerupdate"
@@ -392,5 +395,220 @@ func TestRunnerIsolationPolicyPinnedToClaim(t *testing.T) {
 		if renewed.IsolationPolicy == nil || renewed.IsolationPolicy.Tier != isolation.Sandbox {
 			t.Fatalf("claim downgraded: %#v", renewed.IsolationPolicy)
 		}
+	}
+}
+
+func TestRunnerIsolationHostServicesLeaseBudget(t *testing.T) {
+	t.Parallel()
+	boundaryServices := func(targetEncodedBytes int) []string {
+		const count = 4
+		const prefix = "unix:/var/run/example-"
+		overhead := len(`,"host_services":[]`) + (count - 1) + count*2
+		totalRaw := targetEncodedBytes - overhead
+		perService := totalRaw / count
+		remainder := totalRaw % count
+		services := make([]string, count)
+		for i := range count {
+			length := perService
+			if i == count-1 {
+				length += remainder
+			}
+			tag := fmt.Sprintf("%02d-", i)
+			services[i] = prefix + tag + strings.Repeat("a", length-len(prefix)-len(tag))
+		}
+		return services
+	}
+	exactBoundary := boundaryServices(runnerauth.MaxHostServicesEncodedBytes)
+	overBoundary := boundaryServices(runnerauth.MaxHostServicesEncodedBytes + 1)
+	overTransport := boundaryServices((1 << 20) + 4096)
+
+	for _, test := range []struct {
+		name        string
+		services    []string
+		seedDirect  bool
+		explicitID  bool
+		wantAllowed bool
+	}{
+		{name: "ordinary host services", services: []string{"unix:/var/run/example-a.sock", "unix:/var/run/example-b.sock"}, explicitID: true, wantAllowed: true},
+		{name: "boundary-sized host services", services: exactBoundary, explicitID: true, wantAllowed: true},
+		{name: "existing configuration one byte over budget explicit claim", services: overBoundary, seedDirect: true, explicitID: true, wantAllowed: false},
+		{name: "existing configuration over transport limit explicit claim", services: overTransport, seedDirect: true, explicitID: true, wantAllowed: false},
+		{name: "existing configuration over transport limit candidate scan", services: overTransport, seedDirect: true, explicitID: false, wantAllowed: false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			service := hubfixture.Open(t, hubfixture.Config{})
+			server := httptest.NewServer(service.Handler())
+			t.Cleanup(server.Close)
+
+			f := hubfixture.NewNative(t, service, "org_budget_primary", "Example project")
+			r := hubfixture.PrepareRunner(t, f, runnerauth.Read, runnerauth.Claim, runnerauth.Heartbeat)
+			r.Enroll(t)
+			r.ReportCapacity(t)
+			issue := f.Create(t, "queued")
+			descriptor := hubfixture.Policy()
+			hubfixture.ApprovePolicy(t, f.Hub, f.Base+"/policy", descriptor)
+
+			if test.seedDirect {
+				if err := service.Repository.WriteTenant(t.Context(), f.Project.OrganizationID, corestore.Serving, func(w tenantstore.Writer) error {
+					identity, err := w.RunnerIdentity(t.Context(), r.Binding.RunnerID)
+					if err != nil {
+						return err
+					}
+					identity.HostServices = slices.Clone(test.services)
+					return w.UpdateRunnerRouting(t.Context(), identity.Revision, identity)
+				}); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				var current runnerauth.Runner
+				hubfixture.Decode(t, f.Hub.Request(t, http.MethodGet, r.IdentityPath()+"/routing", hubfixture.AdminToken, nil), &current)
+				update := runnerRoutingRequest{
+					RoutingChange: runnerauth.RoutingChange{ExpectedRevision: current.Revision, Routing: current.Routing},
+					HostServices:  &test.services,
+				}
+				hubfixture.RequireStatus(t, f.Hub.Request(t, http.MethodPut, r.IdentityPath()+"/routing", hubfixture.AdminToken, update), http.StatusOK)
+
+				if test.name == "boundary-sized host services" {
+					var after runnerauth.Runner
+					hubfixture.Decode(t, f.Hub.Request(t, http.MethodGet, r.IdentityPath()+"/routing", hubfixture.AdminToken, nil), &after)
+					rejected := runnerRoutingRequest{
+						RoutingChange: runnerauth.RoutingChange{ExpectedRevision: after.Revision, Routing: after.Routing},
+						HostServices:  &overBoundary,
+					}
+					hubfixture.RequireStatus(t, f.Hub.Request(t, http.MethodPut, r.IdentityPath()+"/routing", hubfixture.AdminToken, rejected), http.StatusUnprocessableEntity)
+					escaped := slices.Clone(exactBoundary)
+					escaped[len(escaped)-1] = escaped[len(escaped)-1][:len(escaped[len(escaped)-1])-1] + "<"
+					rejectedEscaped := runnerRoutingRequest{
+						RoutingChange: runnerauth.RoutingChange{ExpectedRevision: after.Revision, Routing: after.Routing},
+						HostServices:  &escaped,
+					}
+					hubfixture.RequireStatus(t, f.Hub.Request(t, http.MethodPut, r.IdentityPath()+"/routing", hubfixture.AdminToken, rejectedEscaped), http.StatusUnprocessableEntity)
+				}
+			}
+
+			transport := &http.Transport{}
+			t.Cleanup(transport.CloseIdleConnections)
+			client, err := hubclientapi.New(hubclientapi.Config{
+				URL:         server.URL,
+				TokenSource: func() string { return r.Redemption.Credential },
+				HTTPClient:  &http.Client{Transport: transport},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			nativeClient, err := client.Native(f.Project.OrganizationID, f.Project.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			claim := tracker.NativeClaim{
+				PolicyID:      descriptor.ID,
+				MachineID:     r.Binding.MachineID,
+				SessionID:     "budget-claim",
+				TTLSeconds:    90,
+				ProtocolMajor: 2,
+				Capabilities:  []string{"native_issues", "scoped_collaboration"},
+			}
+			if test.explicitID {
+				claim.WorkItemID = issue.WorkItemID
+			}
+
+			lease, err := nativeClient.Claim(t.Context(), claim)
+			var storedItemID int64
+			if readErr := service.Repository.ReadTenant(t.Context(), f.Project.OrganizationID, corestore.Serving, func(reader tenantstore.Reader) error {
+				row, err := reader.WorkItem(t.Context(), f.Project.ID, issue.WorkItemID)
+				if err != nil {
+					return err
+				}
+				storedItemID = row.ID
+				return nil
+			}); readErr != nil {
+				t.Fatal(readErr)
+			}
+
+			if test.wantAllowed {
+				if err != nil {
+					t.Fatalf("Claim() error = %v", err)
+				}
+				if lease.ID == "" || lease.FencingToken <= 0 || lease.WorkItemID != issue.WorkItemID {
+					t.Fatalf("accepted lease fence = %+v", lease)
+				}
+				if lease.IsolationPolicy == nil || lease.IsolationPolicy.Tier != isolation.Sandbox || !slices.Equal(lease.IsolationPolicy.HostServices, test.services) {
+					t.Fatalf("returned isolation policy = %+v, want tier=%s with %d services", lease.IsolationPolicy, isolation.Sandbox, len(test.services))
+				}
+				if readErr := service.Repository.ReadTenant(t.Context(), f.Project.OrganizationID, corestore.Serving, func(reader tenantstore.Reader) error {
+					active, err := reader.ActiveLeaseForIssue(t.Context(), storedItemID)
+					if err != nil {
+						return err
+					}
+					if tracker.LeaseID(active.LeaseID) != lease.ID || tracker.FencingToken(active.FencingToken) != lease.FencingToken {
+						t.Fatalf("stored lease = (%s, %d), want (%s, %d)", active.LeaseID, active.FencingToken, lease.ID, lease.FencingToken)
+					}
+					return nil
+				}); readErr != nil {
+					t.Fatal(readErr)
+				}
+				return
+			}
+
+			var apiErr *hubclientapi.APIError
+			if !errors.As(err, &apiErr) || apiErr.Status != http.StatusUnprocessableEntity || apiErr.Code != "invalid_request" {
+				t.Fatalf("Claim() error = %v, want 422 invalid_request", err)
+			}
+			if readErr := service.Repository.ReadTenant(t.Context(), f.Project.OrganizationID, corestore.Serving, func(reader tenantstore.Reader) error {
+				active, err := reader.ActiveLeaseForIssue(t.Context(), storedItemID)
+				if !errors.Is(err, corestore.ErrNotFound) {
+					t.Fatalf("ActiveLeaseForIssue() = (%+v, %v), want ErrNotFound", active, err)
+				}
+				return nil
+			}); readErr != nil {
+				t.Fatal(readErr)
+			}
+
+			other := hubfixture.NewNative(t, service, "org_budget_secondary", "Other project")
+			otherRunner := hubfixture.PrepareRunner(t, other, runnerauth.Read, runnerauth.Claim, runnerauth.Heartbeat)
+			otherRunner.Enroll(t)
+			otherRunner.ReportCapacity(t)
+			otherIssue := other.Create(t, "queued")
+			otherPolicy := hubfixture.Policy()
+			hubfixture.ApprovePolicy(t, other.Hub, other.Base+"/policy", otherPolicy)
+			otherServices := []string{"unix:/var/run/other.sock"}
+			var otherCurrent runnerauth.Runner
+			hubfixture.Decode(t, other.Hub.Request(t, http.MethodGet, otherRunner.IdentityPath()+"/routing", hubfixture.AdminToken, nil), &otherCurrent)
+			hubfixture.RequireStatus(t, other.Hub.Request(t, http.MethodPut, otherRunner.IdentityPath()+"/routing", hubfixture.AdminToken, runnerRoutingRequest{
+				RoutingChange: runnerauth.RoutingChange{ExpectedRevision: otherCurrent.Revision, Routing: otherCurrent.Routing},
+				HostServices:  &otherServices,
+			}), http.StatusOK)
+
+			otherTransport := &http.Transport{}
+			t.Cleanup(otherTransport.CloseIdleConnections)
+			otherClient, err := hubclientapi.New(hubclientapi.Config{
+				URL:         server.URL,
+				TokenSource: func() string { return otherRunner.Redemption.Credential },
+				HTTPClient:  &http.Client{Transport: otherTransport},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			otherNative, err := otherClient.Native(other.Project.OrganizationID, other.Project.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			otherLease, err := otherNative.Claim(t.Context(), tracker.NativeClaim{
+				PolicyID:      otherPolicy.ID,
+				WorkItemID:    otherIssue.WorkItemID,
+				MachineID:     otherRunner.Binding.MachineID,
+				SessionID:     "other-tenant-claim",
+				TTLSeconds:    90,
+				ProtocolMajor: 2,
+				Capabilities:  []string{"native_issues", "scoped_collaboration"},
+			})
+			if err != nil {
+				t.Fatalf("secondary tenant Claim() error = %v", err)
+			}
+			if otherLease.ID == "" || otherLease.FencingToken <= 0 || otherLease.IsolationPolicy == nil || !slices.Equal(otherLease.IsolationPolicy.HostServices, otherServices) {
+				t.Fatalf("secondary tenant lease = %+v", otherLease)
+			}
+		})
 	}
 }

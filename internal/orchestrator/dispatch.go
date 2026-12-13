@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/activity"
+	"github.com/digitaldrywood/detent/internal/backendcapacity"
 	"github.com/digitaldrywood/detent/internal/budget"
 	workflowconfig "github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/connector"
@@ -20,7 +21,6 @@ import (
 	"github.com/digitaldrywood/detent/internal/selector"
 	"github.com/digitaldrywood/detent/internal/store"
 	"github.com/digitaldrywood/detent/internal/telemetry"
-	"github.com/digitaldrywood/detent/internal/workpad"
 )
 
 func (o *Orchestrator) dispatchPlanner() dispatchPlanner {
@@ -33,12 +33,20 @@ func (o *Orchestrator) dispatchPlanner() dispatchPlanner {
 	})
 	_, targetBound := o.connector.(connector.PullRequestMerger)
 	planner.headOnlyMerge = headOnly && !targetBound
+	if o.capacityController != nil {
+		planner.capacityScope = func(_ *State, issue connector.Issue) backendcapacity.Scope {
+			mode := o.issueDispatchMode(issue)
+			scope, ok := o.backendCapacityScope(runpkg.RunRequest{Issue: issue, Mode: mode, SelectorContext: o.selectorContext()})
+			if !ok {
+				return backendcapacity.Scope{}
+			}
+			return scope
+		}
+	}
 	return planner
 }
 
-// liveDispatchPlanner shares recorded blocker evidence with recovery. The plain
-// planner remains usable for previews that cannot perform remote reads.
-func (o *Orchestrator) liveDispatchPlanner(ctx context.Context, blockerCache map[string]dependencyBlocker) dispatchPlanner {
+func (o *Orchestrator) liveDispatchPlanner(ctx context.Context) dispatchPlanner {
 	planner := o.dispatchPlanner()
 	if o.workerHostChecker != nil {
 		planner.workerHostAvailable = func(host string) bool { return o.workerHostChecker.WorkerHostAvailable(ctx, host) }
@@ -46,23 +54,12 @@ func (o *Orchestrator) liveDispatchPlanner(ctx context.Context, blockerCache map
 	planner.operatorRejectedHead = func(issue connector.Issue) (bool, error) {
 		return o.operatorRejectedHead(ctx, issue)
 	}
-	planner.recordedBlockers = func(issue connector.Issue, state *State, now time.Time) (recordedBlockerEvaluation, error) {
-		issue, err := o.refreshDependencyAutoUnblockComments(ctx, issue)
-		if err != nil {
-			o.observeTrackerReadFailure(state, telemetry.RefreshSourceCandidates, err, now)
-			markRefreshError(state, "fetch dispatch Workpad comments failed: "+err.Error(), now)
-			return recordedBlockerEvaluation{}, err
+	planner.humanAction = func(issue connector.Issue) string {
+		action := explicitHumanAction(issue)
+		if action != "" && o.workpadHoldSupersededByLaneEntry(ctx, issue) {
+			return ""
 		}
-		if o.workpadHoldSupersededByLaneEntry(ctx, issue) {
-			return recordedBlockerEvaluation{}, nil
-		}
-		resolved := make(map[string]connector.Issue, len(blockerCache))
-		for _, blocker := range blockerCache {
-			if identifier := normalizedIssueIdentifier(blocker.Issue.Identifier); blocker.Resolved && identifier != "" {
-				resolved[identifier] = blocker.Issue
-			}
-		}
-		return o.evaluateRecordedBlockers(ctx, state, issue, resolved, now, false), nil
+		return action
 	}
 	return planner
 }
@@ -195,7 +192,7 @@ func (o *Orchestrator) dispatchReadyIssues(ctx context.Context, state *State, is
 	issues = slices.DeleteFunc(slices.Clone(issues), func(issue connector.Issue) bool { return issue.Closed })
 	issues = o.prepareDispatchCandidates(ctx, state, issues, now)
 	blockerCache := make(map[string]dependencyBlocker)
-	planner := o.liveDispatchPlanner(ctx, blockerCache)
+	planner := o.liveDispatchPlanner(ctx)
 	o.logOwnershipEligibilityStartup(planner, issues)
 	var lastDispatchFailure string
 	decisions := make([]dispatchPlanDecision, 0, len(issues))
@@ -411,15 +408,9 @@ func (o *Orchestrator) preserveMissingDueRetry(state *State, retry Retry) bool {
 // hydrateDispatchDependencies shares blocker reads across candidates in one dispatch refresh.
 func (o *Orchestrator) hydrateDispatchDependencies(ctx context.Context, issue connector.Issue, cache map[string]dependencyBlocker) connector.Issue {
 	issue = cloneIssue(o.issueWithDependencyRefs(issue))
-	if signal, ok := autoPromoteIssueWorkpadSignal(issue); ok && signal != nil && signal.Invalid == nil && signal.Source == workpad.SourceStructured &&
-		(signal.Status == workpad.StatusInProgress || signal.Status == workpad.StatusBlocked) && issue.DependencySource != connector.BlockedRefSourceNative {
-		issue.WorkpadSignal = signal
-		issue.BlockedBy = mergeDependencyBlockedRefs(issue.BlockedBy, workpadDependencyRefs(issue))
-		issue.BlockedBy = dependencyBlockedRefsWithoutSelf(issue.BlockedBy, issue.Identifier)
-	}
 	pending := connector.Issue{ID: issue.ID, Identifier: issue.Identifier}
 	for _, ref := range issue.BlockedBy {
-		if len(dispatchWorkpadDependencyStates(issue, ref)) == 0 && dependencyBlockerReady(dependencyBlocker{Ref: ref}, DependencyAutoUnblockConfig{Readiness: DependencyReadinessTerminal}, o.cfg.TerminalStates) {
+		if dependencyBlockerReady(dependencyBlocker{Ref: ref}, DependencyAutoUnblockConfig{Readiness: DependencyReadinessTerminal}, o.cfg.TerminalStates) {
 			continue
 		}
 		key := strings.ToLower(strings.TrimSpace(firstNonBlank(ref.Identifier, ref.ID)))
@@ -468,10 +459,25 @@ func (o *Orchestrator) hydrateDispatchIssue(ctx context.Context, state *State, i
 	}
 	for _, hydrated := range issues {
 		if hydrated.ID == issue.ID {
-			return mergeIssueTrackerFields(issue, hydrated), true
+			merged := mergeIssueTrackerFields(issue, hydrated)
+			association := hydrated
+			if issue.PRVerifiedAt.After(hydrated.PRVerifiedAt) {
+				association = issue
+			}
+			if !association.PRVerifiedAt.IsZero() {
+				applyDispatchAssociation(&merged, association)
+			}
+			return merged, true
 		}
 	}
 	return issue, false
+}
+
+func applyDispatchAssociation(issue *connector.Issue, association connector.Issue) {
+	current := cloneIssue(association)
+	issue.PRNumber, issue.PullRequest = current.PRNumber, current.PullRequest
+	issue.PRRepository, issue.PRSource, issue.PRVerifiedAt = current.PRRepository, current.PRSource, current.PRVerifiedAt
+	issue.PRHeadSHA, issue.PRHeadCommittedAt = current.PRHeadSHA, current.PRHeadCommittedAt
 }
 
 func (o *Orchestrator) dispatchCandidates(ctx context.Context, state *State, issues []connector.Issue, now time.Time) {
@@ -492,7 +498,7 @@ func (o *Orchestrator) dispatchCandidates(ctx context.Context, state *State, iss
 			continue
 		}
 		issue = o.hydrateDispatchDependencies(ctx, issue, blockerCache)
-		if !o.liveDispatchPlanner(ctx, nil).dispatchable(issue, state, now) {
+		if !o.liveDispatchPlanner(ctx).dispatchable(issue, state, now) {
 			continue
 		}
 
@@ -527,7 +533,6 @@ const (
 	dispatchIssueFailureGitHubLookupPaused    = "github_lookup_backoff"
 	dispatchIssueFailureTrackerUnavailable    = "tracker_unavailable"
 	dispatchIssueFailureForgeUnavailable      = "forge_unavailable"
-	dispatchIssueFailureCIUnavailable         = "ci_unavailable"
 	dispatchIssueFailureMemoryPressure        = "memory_pressure_high"
 	dispatchIssueFailureIOPressure            = "io_pressure_high"
 	dispatchIssueFailureCPUPressure           = "cpu_pressure_high"
@@ -676,9 +681,6 @@ func (o *Orchestrator) dispatchIssueWithGlobalGrant(
 	if activeTrackerUnavailable(state) && (trackerDependentDispatch(issue) || trackerUnavailableRetry(state, issue.ID)) {
 		return dispatchIssueOutcome{reason: dispatchIssueFailureTrackerUnavailable}
 	}
-	if activeCIUnavailable(state) && (ciDependentDispatch(issue) || ciUnavailableRetry(state, issue.ID)) {
-		return dispatchIssueOutcome{reason: dispatchIssueFailureCIUnavailable}
-	}
 	if o.dispatchPlanner().forgeAvailabilityBlocks(state, issue, queuedRetry, now) {
 		return dispatchIssueOutcome{reason: dispatchIssueFailureForgeUnavailable}
 	}
@@ -702,13 +704,13 @@ func (o *Orchestrator) dispatchIssueWithGlobalGrant(
 		}
 	}
 	pressureConstraint, pressureConstrained := activeHostPressureConstraint(state)
-	if reason := dispatchRecoveryBlockReason(state, now); reason != "" {
-		return dispatchIssueOutcome{reason: reason}
-	}
 	runMode := o.dispatchMode(ctx, state, issue)
 	capacityRequest := runpkg.RunRequest{Issue: issue, Mode: runMode, SelectorContext: o.selectorContext()}
 	capacityScope, capacityProbeKey, capacityPaused := o.backendCapacityDispatch(state, capacityRequest, now)
-	if o.scheduling == nil && !githubLookupBackoffAllowsDispatch(state, capacityProbeKey) {
+	if reason := dispatchRecoveryBlockReasonForScope(state, capacityScope, now); reason != "" {
+		return dispatchIssueOutcome{reason: reason}
+	}
+	if o.scheduling == nil && !githubLookupBackoffAllowsDispatch(state) {
 		return dispatchIssueOutcome{reason: dispatchIssueFailureGitHubLookupPaused}
 	}
 	if capacityPaused {
@@ -734,7 +736,7 @@ func (o *Orchestrator) dispatchIssueWithGlobalGrant(
 	}
 	projectStats := o.projectStateSlotStats(slotIssue, state)
 
-	workerHost, ok := o.liveDispatchPlanner(ctx, nil).selectWorkerHost(state, preferredWorkerHost)
+	workerHost, ok := o.liveDispatchPlanner(ctx).selectWorkerHost(state, preferredWorkerHost)
 	if !ok && !mergeControlEligible {
 		o.logMergeWorkerFailure(issue, "worker_host_unavailable", nil)
 		o.recordMergeFailed(state, issue, now, "worker_host_unavailable", nil)
@@ -812,7 +814,7 @@ func (o *Orchestrator) dispatchIssueWithGlobalGrant(
 		"attempt", attempt,
 		"worker_host", strings.TrimSpace(workerHost),
 	)
-	recovery, allowed, recoveryReason := tryReserveDispatchRecovery(state, issue.ID, now)
+	recovery, allowed, recoveryReason := tryReserveDispatchRecoveryForScope(state, issue.ID, capacityScope, now)
 	if !allowed {
 		o.releaseGlobalDispatchSlot(globalSlot)
 		if recoveryReason == "" {
@@ -1148,6 +1150,10 @@ func dispatchStartTransitionState(issue connector.Issue, mode string, activeStat
 }
 
 func (o *Orchestrator) dispatchMode(ctx context.Context, state *State, issue connector.Issue) string {
+	return o.issueDispatchMode(issue)
+}
+
+func (o *Orchestrator) issueDispatchMode(issue connector.Issue) string {
 	if o.nativeWorkflow() {
 		if issue.NativeLandingHeadSHA != "" {
 			return runpkg.RunModeMerge
@@ -1157,8 +1163,6 @@ func (o *Orchestrator) dispatchMode(ctx context.Context, state *State, issue con
 	if normalizeState(issue.State) == normalizeState(autoPromoteMergingState) && o.cfg.MergeFastPathEnabled {
 		return runpkg.RunModeMerge
 	}
-	// Conflict repair uses the merge precheck and verified fallback even before
-	// the card is ready for Merging, independently of programmatic merge policy.
 	switch normalizeState(issue.State) {
 	case "in progress":
 		if issue.PullRequest != nil && !issue.PullRequest.Draft && connector.PullRequestConflicts(issue.PullRequest.MergeableState) {
@@ -1441,18 +1445,9 @@ func validCandidate(issue connector.Issue) bool {
 	return dispatchplan.ValidCandidate(issue)
 }
 
-func (p dispatchPlanner) duplicatePullRequestWork(issue connector.Issue) bool {
-	if issue.PullRequest == nil {
-		return false
-	}
-	switch normalizePullRequestState(issue.PullRequest.State) {
-	case "merged":
-		return !staleMergedPullRequestHasFailedCIEvidence(issue.PullRequest, staleMergedPullRequestSummaryFromIssue(issue))
-	case "open":
-		return !p.nativeWorkflow && normalizeState(issue.State) == "todo" && !issue.PullRequest.HasMissingLocalStatus(gate.Effective(p.cfg.AutoPromote.Gate).LocalStatus)
-	default:
-		return false
-	}
+func duplicatePullRequestWork(issue connector.Issue) bool {
+	return issue.PullRequest != nil && normalizePullRequestState(issue.PullRequest.State) == "merged" &&
+		!staleMergedPullRequestHasFailedCIEvidence(issue.PullRequest, staleMergedPullRequestSummaryFromIssue(issue))
 }
 
 func mergedPullRequestReconciliationPending(issue connector.Issue, cfg Config) bool {
@@ -1493,51 +1488,13 @@ func waitForDispatchBackoff(ctx context.Context, delay time.Duration) bool {
 	}
 }
 
-// dispatchWorkpadDependencyStates preserves explicit open predicates alongside
-// ordinary dependency refs, including refs also declared in the issue body.
-func dispatchWorkpadDependencyStates(issue connector.Issue, ref connector.BlockedRef) []string {
-	if issue.DependencySource == connector.BlockedRefSourceNative || issue.WorkpadSignal == nil ||
-		issue.WorkpadSignal.Invalid != nil || issue.WorkpadSignal.Source != workpad.SourceStructured ||
-		(issue.WorkpadSignal.Status != workpad.StatusInProgress && issue.WorkpadSignal.Status != workpad.StatusBlocked) {
-		return nil
-	}
-	for _, blocker := range issue.WorkpadSignal.Blockers {
-		if blocker.Predicate == nil || blocker.Predicate.Type != workpad.PredicateIssueState || !stateIn("open", blocker.Predicate.States) {
-			continue
-		}
-		identifier := firstNonBlank(blocker.Identifier, blocker.Predicate.Identifier)
-		if identifier == "" {
-			parsed, err := workpad.ParseRef(blocker.Ref, dependencyIssueRepo(issue.Identifier))
-			if err != nil {
-				continue
-			}
-			identifier = parsed
-		}
-		if strings.EqualFold(strings.TrimSpace(identifier), strings.TrimSpace(ref.Identifier)) {
-			return blocker.Predicate.States
-		}
-	}
-	return nil
-}
-
 func issueBlockedByNonTerminal(issue connector.Issue, terminalStates []string) bool {
 	for _, blocker := range issue.BlockedBy {
-		if states := dispatchWorkpadDependencyStates(issue, blocker); len(states) > 0 {
-			if blocker.TrackerState == "" || issueStateMatches(connector.Issue{State: blocker.State, Closed: blocker.TrackerState == connector.BlockedRefTrackerStateClosed}, states) {
-				return true
-			}
-			continue
-		}
 		if blocker.HumanOwned {
 			if !blocker.HumanCompletionReady {
 				return true
 			}
 			continue
-		}
-		if strings.TrimSpace(blocker.State) == "" {
-			// An unresolved dependency is still waiting, including when its
-			// state lookup failed transiently during candidate refresh.
-			return true
 		}
 		if !dependencyBlockerReady(dependencyBlocker{Ref: blocker}, DependencyAutoUnblockConfig{Readiness: DependencyReadinessTerminal}, terminalStates) {
 			return true

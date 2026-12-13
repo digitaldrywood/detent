@@ -423,7 +423,13 @@ func (s *Service) CutoverProjectRecordCommand(ctx context.Context, scope hubscop
 		}
 		queues := make([]postgres.CutoverQueueItem, len(prepared))
 		for i, item := range prepared {
-			queues[i] = postgres.CutoverQueueItem{WorkItemID: item.current.NativeID, ExpectedRevision: item.current.Revision, State: item.issue.State}
+			var waitSince *time.Time
+			if slices.ContainsFunc(request.States, func(state tracker.NativeState) bool {
+				return state.Name == item.issue.State && state.Dispatchable && !state.Terminal && !state.OperatorOnly
+			}) {
+				waitSince = &now
+			}
+			queues[i] = postgres.CutoverQueueItem{WorkItemID: item.current.NativeID, ExpectedRevision: item.current.Revision, State: item.issue.State, DispatchWaitSince: waitSince}
 		}
 		outbox, ok := w.(projectstore.GitHubOutboxWriter)
 		if !ok {

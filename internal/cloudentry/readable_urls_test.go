@@ -148,17 +148,21 @@ func TestSharedEntryReadableIssueURLs(t *testing.T) {
 		{"beta", "alpha", bootstrap.CSRF, http.StatusConflict},
 		{"example-organization", "alpha", "bad-csrf", http.StatusForbidden},
 		{"example-organization", "alpha", bootstrap.CSRF, http.StatusOK},
-		{"second-name", "alpha", bootstrap.CSRF, http.StatusConflict},
-		{"second-name", "example-organization", bootstrap.CSRF, http.StatusOK},
+		{"device", "alpha", bootstrap.CSRF, http.StatusConflict},
+		{"device", "example-organization", bootstrap.CSRF, http.StatusOK},
 	} {
 		response := send(http.MethodPut, slugPath, map[string]string{"slug": test.slug, "expected_slug": test.expected}, test.csrf)
 		if response.Code != test.status {
 			t.Fatalf("slug %s status=%d want=%d body=%s", test.slug, response.Code, test.status, response.Body.String())
 		}
 	}
+	root, _ := alice.Get("/device")
+	if root.StatusCode != http.StatusSeeOther || root.Header.Get("Location") != "/device/work" {
+		t.Fatalf("device organization root status=%d location=%q", root.StatusCode, root.Header.Get("Location"))
+	}
 	for _, old := range []string{"alpha", "example-organization"} {
 		response, _ := alice.Get("/" + old + "/alpha-secret-project/issues/1")
-		if response.StatusCode != http.StatusPermanentRedirect || response.Header.Get("Location") != "/second-name/alpha-secret-project/issues/1" {
+		if response.StatusCode != http.StatusPermanentRedirect || response.Header.Get("Location") != "/device/alpha-secret-project/issues/1" {
 			t.Fatalf("old %s=%+v", old, response)
 		}
 	}
@@ -166,7 +170,7 @@ func TestSharedEntryReadableIssueURLs(t *testing.T) {
 	if err := json.Unmarshal(response.Body.Bytes(), &issue); err != nil {
 		t.Fatal(err)
 	}
-	if issue.WebURL != testPublicURL+"/second-name/alpha-secret-project/issues/1" {
+	if issue.WebURL != testPublicURL+"/device/alpha-secret-project/issues/1" {
 		t.Fatalf("edited URL=%q", issue.WebURL)
 	}
 	for _, state := range []string{"requested", "allocating", "failed", "disabled", "deleting", "deleted"} {
@@ -180,7 +184,7 @@ func TestSharedEntryReadableIssueURLs(t *testing.T) {
 					name    string
 					browser *browser
 				}{{"anonymous", anonymous}, {"member", alice}} {
-					response := visitor.browser.Do(method, "/second-name/alpha-secret-project/issues/1", nil, nil)
+					response := visitor.browser.Do(method, "/device/alpha-secret-project/issues/1", nil, nil)
 					if response.StatusCode != http.StatusNotFound || response.Body != missing.Body || response.Header.Get("Location") != "" || response.Header.Get("Content-Type") != missing.Header.Get("Content-Type") {
 						t.Errorf("%s %s response=%+v missing=%+v", visitor.name, method, response, missing)
 					}

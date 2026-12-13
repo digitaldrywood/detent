@@ -692,12 +692,16 @@ func rawIssueWorkpadSignal(issue connector.Issue) (*workpad.Signal, bool) {
 }
 
 func currentWorkpadCommentIndex(comments []connector.IssueComment) int {
+	return latestWorkpadCommentIndex(comments, false)
+}
+
+func latestWorkpadCommentIndex(comments []connector.IssueComment, authorizedOnly bool) int {
 	selected := -1
 	fallback := -1
 	var recordedAt time.Time
 	for index := len(comments) - 1; index >= 0; index-- {
 		comment := comments[index]
-		if !autoPromoteIsWorkpadComment(comment.Body) {
+		if authorizedOnly && !comment.AuthorAuthorized || !autoPromoteIsWorkpadComment(comment.Body) {
 			continue
 		}
 		if fallback < 0 {

@@ -1012,6 +1012,12 @@ func normalizeRESTBudgetPolicy(policy RESTBudgetPolicy) RESTBudgetPolicy {
 	return policy
 }
 
+type restCoreReserveKey struct{}
+
+func WithRESTCoreReserve(ctx context.Context, reserve int64) context.Context {
+	return context.WithValue(ctx, restCoreReserveKey{}, RESTResourceReserve("core", reserve))
+}
+
 func (c *Client) restBudgetPolicyError(ctx context.Context, credentialIdentity string, method string, path string, conditional bool, now time.Time) error {
 	family := restEndpointFamily(method, path)
 	if !restFanoutEndpointFamily(family) {
@@ -1024,6 +1030,9 @@ func (c *Client) restBudgetPolicyError(ctx context.Context, credentialIdentity s
 	resource := restEndpointRateLimitResource(family)
 	rateLimit, hasRateLimit := c.restRateLimitForFamilyLocked(credentialIdentity, family)
 	reserve := RESTResourceReserve(resource, c.restPolicy.MinRemainingReserve)
+	if ctxReserve, ok := ctx.Value(restCoreReserveKey{}).(int64); ok && rateLimit.Limit > 0 {
+		reserve = max(reserve, min(RESTResourceReserve(resource, ctxReserve), rateLimit.Limit/5))
+	}
 	requestCost := restFanoutCostUnitsPerRequest
 	if conditional {
 		requestCost = restConditionalFanoutCostUnits
@@ -1079,6 +1088,7 @@ func (c *Client) restBudgetPolicyError(ctx context.Context, credentialIdentity s
 			StatusCode: http.StatusTooManyRequests,
 			Body:       "REST remaining budget is reserved for shared GitHub work",
 			Err:        ErrRESTBudgetReserved,
+			ResetAt:    rateLimit.ResetAt,
 		}
 	}
 	if !scoped {
@@ -2489,7 +2499,7 @@ func restEndpointFamily(method string, path string) string {
 		return "reviews"
 	case len(segments) == 6 && segments[3] == "pulls" && segments[5] == "merge":
 		return "mutations"
-	case len(segments) == 6 && segments[3] == "actions" && segments[4] == "runs":
+	case len(segments) >= 6 && segments[3] == "actions" && (segments[4] == "runs" || segments[4] == "jobs"):
 		return "workflow runs"
 	case len(segments) == 6 && segments[3] == "check-runs" && segments[5] == "annotations":
 		return "check run annotations"

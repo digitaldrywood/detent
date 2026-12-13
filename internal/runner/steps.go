@@ -77,7 +77,7 @@ func loadStep(ctx context.Context, execution Execution, binding tracker.NativeSt
 }
 
 func nativeTurnResumeAttempt(recovery tracker.NativeRecovery) *tracker.NativeAttempt {
-	return phaserecovery.TurnAttempt(recovery, nativeIndependentGateResume(recovery), phaserecovery.LandingNeedsRework(recovery) || NativeReviewConversationRefusal(recovery) != "", completedSourceDisposition)
+	return phaserecovery.TurnAttempt(recovery, nativeIndependentGateResume(recovery), phaserecovery.CurrentBaseRework(recovery) || NativeReviewConversationRefusal(recovery) != "", completedSourceDisposition)
 }
 
 func nativePhaseTurnResumeAttempt(recovery tracker.NativeRecovery, phase tracker.NativePhaseReceipt) *tracker.NativeAttempt {
@@ -120,7 +120,7 @@ func (r *Runner) finalizeNativeCommit(ctx context.Context, req RunRequest, backe
 		return "", err
 	}
 	previous, err := loadStep(ctx, req.Execution, binding)
-	if err != nil || previous.Step != "" && previous.Source.WorktreeState != "dirty" && binding.Source.WorktreeState != "dirty" && !req.repairResume && !issue.NoChangeNeeded {
+	if err != nil || previous.Step != "" && previous.Source.WorktreeState != "dirty" && binding.Source.WorktreeState != "dirty" && !req.repairResume && !issue.NoChangeNeeded && !req.publicationRecovery(RunModeImplement) {
 		return previous.FinalizedBaseSHA, err
 	}
 	agentBinding := binding

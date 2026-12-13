@@ -29,8 +29,13 @@ func newBoardSearchFixture(t *testing.T) searchFixture {
 
 func newBoardSearchFixtureWithBudget(t *testing.T, searchBudget time.Duration) searchFixture {
 	t.Helper()
+	return newBoardSearchFixtureWithPool(t, postgres.PoolConfig{MaxConnections: 4, ServingConnections: 2, BackgroundConnections: 1, SearchBudget: searchBudget})
+}
+
+func newBoardSearchFixtureWithPool(t *testing.T, poolConfig postgres.PoolConfig) searchFixture {
+	t.Helper()
 	admin := pgstoretest.Template.Database(t)
-	repository, pool := pgstoretest.RepositoryFor(t, admin, postgres.PoolConfig{MaxConnections: 4, ServingConnections: 2, BackgroundConnections: 1, SearchBudget: searchBudget})
+	repository, pool := pgstoretest.RepositoryFor(t, admin, poolConfig)
 	objects := pgstoretest.NewHistoryObjects()
 	f := searchFixture{repository: repository, pool: pool, admin: admin, objects: objects}
 

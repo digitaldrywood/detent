@@ -15,6 +15,3 @@ func (a versionAuthority) Retained() *tracker.ChangeSourceCapture { return a.exe
 func (a versionAuthority) SetDiscussion(discussion []tracker.NativeComment) {
 	a.execution.stepDiscussion = discussion
 }
-func (a versionAuthority) ApplyAuditHumanAction(audit *tracker.SecurityAuditReview) {
-	a.execution.applySecurityAuditHumanAction(audit)
-}

@@ -42,6 +42,10 @@ const (
 	LandRefusalNothing              = landing.LandRefusalNothing
 	LandRefusalProtected            = landing.LandRefusalProtected
 	LandRefusalBaseMoved            = landing.LandRefusalBaseMoved
+	LandRefusalChecksPending        = landing.LandRefusalChecksPending
+	LandRefusalChecksFailed         = landing.LandRefusalChecksFailed
+	LandRefusalHook                 = landing.LandRefusalHook
+	LandRefusalSecurityAudit        = landing.LandRefusalSecurityAudit
 	ReviewConversationsRefusalText  = landing.ReviewConversationsRefusalText
 	ReviewConversationsResolvedText = landing.ReviewConversationsResolvedText
 	landingConflictOpenFlags        = landing.ConflictOpenFlags

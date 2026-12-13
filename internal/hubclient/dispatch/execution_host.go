@@ -115,7 +115,7 @@ func (s *Scheduler) RegisterExecution(ctx context.Context, request orchestrator.
 	}
 	s.nativeClaims[issue.ID] = nativeClaim{source: view.Source, lease: view.Lease, recovery: view.Recovery, deadline: view.Deadline, execution: execution}
 	s.claims[issue.ID] = nativeTrackerLease(view.Lease)
-	s.claimPolicies[issue.ID] = claimPolicy{project: request.ProjectID, repository: request.Repository, descriptor: request.Policy}
+	s.claimPolicies[issue.ID] = claimPolicy{project: request.ProjectID, descriptor: request.Policy}
 	s.mu.Unlock()
 	s.client.RememberLease(view.Source.NativeClient().Scope(), tracker.NativeWorkItemID(issue.ID), view.Lease)
 	s.syncLeaseHold(ctx)

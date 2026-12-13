@@ -145,7 +145,7 @@ func (h *HTTPHarness) apiOptions() hubauth.APIOptions {
 			return func(c echo.Context) error { return HTTPError(c, operatortool.ErrAccessDenied) }
 		},
 		ArtifactPublisher: func(echo.Context, hubauth.Credential) bool { return false }, ChangePrincipal: func(echo.Context, hubauth.Credential) bool { return false }, ConfigurationRank: func(echo.Context) bool { return false },
-		CompatibilityResource: func(echo.Context) error { return operatortool.ErrAccessDenied }, AdmitRunner: func(echo.Context, hubauth.Credential) error { return nil },
+		CompatibilityResource: func(echo.Context) error { return operatortool.ErrAccessDenied }, AdmitRunner: func(echo.Context, hubauth.Credential) (func(), error) { return nil, nil },
 	}
 }
 func (h *HTTPHarness) nativeOptions(c echo.Context) hubauth.NativeOptions {

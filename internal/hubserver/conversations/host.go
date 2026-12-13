@@ -4,7 +4,9 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"log/slog"
+	"math"
 	"time"
 
 	"github.com/labstack/echo/v4"
@@ -12,6 +14,8 @@ import (
 	"github.com/digitaldrywood/detent/internal/attachment"
 	"github.com/digitaldrywood/detent/internal/conversation"
 	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/artifactstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventbroker"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
@@ -75,6 +79,7 @@ type Deps struct {
 	WithArchive                    func(context.Context, []byte) ([]byte, error)
 	BindCoordinatorConnection      func(context.Context, string) (context.Context, error)
 	AttachmentQuota                func(context.Context, tenantstore.Reader) (int64, error)
+	ContentQuota                   func(context.Context, tenantstore.Reader, time.Time) (int64, error)
 	LimitError                     func(resource string, allowance, consumption int64) error
 	ReadProject                    func(context.Context, hubauth.Input) (tracker.NativeProject, error)
 	ReadWorkItem                   func(context.Context, hubauth.Input, string) (tracker.NativeIssue, error)
@@ -175,6 +180,69 @@ func (s *Server) bindCoordinatorConnection(ctx context.Context, key string) (con
 
 func (s *Server) attachmentQuotaLimit(ctx context.Context, reader tenantstore.Reader) (int64, error) {
 	return s.deps.AttachmentQuota(ctx, reader)
+}
+
+func (s *Server) contentQuotaLimit(ctx context.Context, reader tenantstore.Reader, now time.Time) (int64, error) {
+	if s == nil || s.deps.ContentQuota == nil {
+		return math.MaxInt64, nil
+	}
+	return s.deps.ContentQuota(ctx, reader, now)
+}
+
+func (s *Server) chargeConversationArchiveObject(ctx context.Context, w tenantstore.Writer, archiveID string, workload corestore.Workload, now time.Time) error {
+	limit := int64(math.MaxInt64)
+	if workload != corestore.Background {
+		var err error
+		limit, err = s.contentQuotaLimit(ctx, w, now)
+		if err != nil {
+			return err
+		}
+	}
+	usage, err := w.ChargeArchiveObject(ctx, archiveID, limit)
+	if errors.Is(err, corestore.ErrNotFound) {
+		return attachmentAccountingUnavailable()
+	}
+	if err != nil {
+		return err
+	}
+	if !usage.Allowed {
+		return s.deps.LimitError("collaboration_bytes", limit, usage.Used)
+	}
+	return nil
+}
+
+func (s *Server) registerConversationContent(ctx context.Context, organization string, ref attachment.ArchiveReference, workload corestore.Workload) error {
+	if s == nil || organization == "" {
+		return nil
+	}
+	repo := s.config().TenantRepository
+	if repo == nil {
+		return nil
+	}
+	if workload == 0 {
+		workload = corestore.Serving
+	}
+	nowFn := s.config().Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	now := nowFn().UTC().Truncate(time.Microsecond)
+	org := tracker.OrganizationID(organization)
+	return repo.WriteTenant(ctx, org, workload, func(w tenantstore.Writer) error {
+		if err := w.LockArchiveAccounting(ctx); err != nil {
+			return err
+		}
+		object, err := w.RegisterArchiveObject(ctx, artifactstore.ArchiveObject{
+			OrganizationID: org,
+			ID:             ContentArchiveID(organization, ref),
+			Reference:      ref,
+			CreatedAt:      now,
+		})
+		if err != nil {
+			return err
+		}
+		return s.chargeConversationArchiveObject(ctx, w, object.ID, workload, now)
+	})
 }
 
 func (s *Server) readNativeRuntime(ctx context.Context, scope hubauth.Input, item, _ string) (tracker.NativeRuntimeEvidence, error) {

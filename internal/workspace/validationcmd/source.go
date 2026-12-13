@@ -91,7 +91,19 @@ func RunBase(ctx context.Context, source, base string, prepare func() (string, e
 }
 
 func VerifyCleanReview(ctx context.Context, path string) error {
-	return verifyCleanReview(func(args ...string) (string, error) { return gitexec.Run(ctx, path, args...) })
+	head, err := gitexec.Run(ctx, path, "rev-parse", "--verify", "HEAD")
+	if err != nil {
+		return err
+	}
+	indexPath, err := gitexec.PathFor(ctx, path, "index")
+	if err != nil {
+		return err
+	}
+	return gitexec.WithDiffInspection(ctx, path, indexPath, strings.TrimSpace(head), func(inspectionCtx context.Context) error {
+		return verifyCleanReview(func(args ...string) (string, error) {
+			return gitexec.Run(inspectionCtx, path, args...)
+		})
+	})
 }
 
 func VerifyPublicationTree(ctx context.Context, path string, read func(...string) (string, error)) error {

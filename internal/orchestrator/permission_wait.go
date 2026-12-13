@@ -11,18 +11,14 @@ import (
 	"github.com/digitaldrywood/detent/internal/workpad"
 )
 
-const (
-	permissionWaitReason                = "permission_wait"
-	permissionWaitCriteriaUnsatisfiable = "acceptance_criteria_unsatisfiable"
-)
+const permissionWaitReason = "permission_wait"
 
 type permissionWaitRecord struct {
-	Question      string   `json:"question"`
-	Kind          string   `json:"kind"`
-	Source        string   `json:"source"`
-	WorkAttemptID int64    `json:"work_attempt_id"`
-	SessionID     string   `json:"session_id,omitempty"`
-	Criteria      []string `json:"criteria,omitempty"`
+	Question      string `json:"question"`
+	Kind          string `json:"kind"`
+	Source        string `json:"source"`
+	WorkAttemptID int64  `json:"work_attempt_id"`
+	SessionID     string `json:"session_id,omitempty"`
 }
 
 func terminalPermissionWait(output string) (permissionWaitRecord, bool) {
@@ -63,24 +59,17 @@ func (o *Orchestrator) parkPermissionWait(ctx context.Context, state *State, eve
 	detail := fmt.Sprintf("%s (source: %s, work attempt: %d, session: %s, kind: %s)", wait.Question, wait.Source, wait.WorkAttemptID, wait.SessionID, wait.Kind)
 	report, _ := workpad.SignalFromComment(event.Result.FinalMessage, "", "")
 	detail = nativeCompletionReason(detail, report, event.Result.FinalMessage, nil)
-	remedy := "Record direction for this question, then move the issue to Rework: " + wait.Question
-	switch wait.Kind {
-	case "implementation_permission":
-		remedy = "The worker requested implementation permission. Check the assigned scope and record direction, preserving explicit approval gates, then move the issue to Rework: " + wait.Question
-	case permissionWaitCriteriaUnsatisfiable:
-		remedy = wait.Question + "\nThen move the issue to Rework."
-	}
 	cause := permissionWaitReason
 	if wait.Source == "terminal_detent_status" {
 		cause = "human_action"
-		remedy = wait.Question
 	}
+
 	if diffStatsPresent(event.Result.DiffStats) {
 		running.DiffStats = event.Result.DiffStats
 	}
 	parkEvent := event
 	parkEvent.Err = errors.New(detail)
-	if !o.blockHumanOwnedWorkerFailure(ctx, state, parkEvent, running, cause, detail, remedy, "worker_permission_wait") {
+	if !o.blockHumanOwnedWorkerFailure(ctx, state, parkEvent, running, cause, detail, "worker_permission_wait") {
 		o.deferTrackerUnavailableCompletion(ctx, state, event, running, errors.New("persist permission-wait hold failed"))
 		return true
 	}

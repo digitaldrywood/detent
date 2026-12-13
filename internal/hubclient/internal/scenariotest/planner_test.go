@@ -726,10 +726,7 @@ func testNativePlannerHandoff(t *testing.T, planReview string, answerHistory, lo
 		if preserved == nil {
 			t.Fatal("checkpoint recovery preserved no source")
 		}
-		wantVerdicts := int64(1)
-		if cleanCheckpoint {
-			wantVerdicts = 0
-		}
+		wantVerdicts := int64(0)
 		if current.Issue.State != "Human Review" || provider.calls.Load() != 1 || provider.verdictCalls.Load() != wantVerdicts || len(changes) != 1 || changes[0].CurrentVersion == "" {
 			t.Fatalf("historical judgment prevented delivery or lost source: state=%s attempts=%d work_turns=%d verdict_turns=%d changes=%d error=%v", current.Issue.State, len(current.Attempts), provider.calls.Load(), provider.verdictCalls.Load(), len(changes), err)
 		}

@@ -359,7 +359,7 @@ func TestWorkItemAPIUsesStableFilteredCursorsAndDetailTimeline(t *testing.T) {
 	now := f.service.config.Clock()
 	requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/machines/"+string(runner.binding.MachineID)+"/heartbeat", runner.redemption.Credential, map[string]any{"display_name": "Example runner", "capacity": 8, "version": "test", "backend_isolation": runner.redemption.BackendIsolation, "provider_reports": []any{}, "capacity_configuration": runnerauth.CapacityConfig{Revision: strings.Repeat("c", 64), LocalLimit: 8, ClientLimit: 8, RuntimeLimit: 8, Manageable: true, ObservedAt: now}, "admission": tracker.NativeAdmissionObservation{RunnerRevision: 1, Context: tracker.NativeAdmissionContext{ObservedAt: now, PolicyID: descriptor.ID, WorkflowStates: []string{"In Progress"}}}}), http.StatusOK)
 	list := f.base + "/work-items"
-	firstPath := list + "?repository=example-org%2Fexample-project&queue_scope=fleet&readiness=ready&priority=urgent&limit=1"
+	firstPath := list + "?repository=example-org%2Fexample-project&queue_scope=fleet&priority=urgent&limit=1"
 	first := performHubAPIRequest(t, f.service, http.MethodGet, firstPath, testHubAdminToken, nil)
 	requireNativeStatus(t, first, http.StatusOK)
 	var page tracker.NativeIssuePage
@@ -510,6 +510,7 @@ func TestClaimNextAPIIsAtomicAndFenced(t *testing.T) {
 	request := providerClaim(runner, tracker.NativeIssue{NativeReference: tracker.NativeReference{WorkItemID: ids[2], Revision: 1}}, "")
 	request.WorkItemID = ""
 	request.LabelInclude = []string{"api"}
+	request.Assignees = []string{"worker-a"}
 	const attempts = 10
 	type claimResult struct {
 		status int
@@ -608,6 +609,7 @@ func TestClaimNextAPIIsAtomicAndFenced(t *testing.T) {
 	}
 	requireNativeStatus(t, heartbeat(4, "v2", true), http.StatusOK)
 	specific := providerClaim(runner, tracker.NativeIssue{NativeReference: tracker.NativeReference{WorkItemID: ids[2], Revision: 1}}, "specific-session")
+	specific.Assignees = []string{"worker-a"}
 	requireNativeStatus(t, performHubAPIRequest(t, service, http.MethodPost, f.base+"/claims", runner.redemption.Credential, specific), http.StatusOK)
 	mismatch := providerClaim(runner, tracker.NativeIssue{NativeReference: tracker.NativeReference{WorkItemID: ids[1], Revision: 1}}, "specific-session")
 	requireNativeStatus(t, performHubAPIRequest(t, service, http.MethodPost, f.base+"/claims", runner.redemption.Credential, mismatch), http.StatusConflict)
