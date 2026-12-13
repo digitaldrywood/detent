@@ -1469,10 +1469,11 @@ type runEventContentFlightKey struct {
 }
 
 type runEventContentFlightEntry struct {
-	active   int
-	waiters  int
-	deleting bool
-	done     chan struct{}
+	active         int
+	waiters        int
+	deleting       bool
+	needsReconcile bool
+	done           chan struct{}
 }
 
 type runEventContentFlight struct {
@@ -1555,6 +1556,15 @@ func (f *runEventContentFlight) release(org tracker.OrganizationID, key string) 
 	}
 }
 
+func (f *runEventContentFlight) hasUncertainLocked(org tracker.OrganizationID, key string) bool {
+	orgMap := f.uncertain[org]
+	if orgMap == nil {
+		return false
+	}
+	_, ok := orgMap[key]
+	return ok
+}
+
 func (f *runEventContentFlight) deleteUncertainLocked(org tracker.OrganizationID, key string) {
 	orgMap := f.uncertain[org]
 	if orgMap == nil {
@@ -1597,6 +1607,31 @@ func (f *runEventContentFlight) beginDelete(org tracker.OrganizationID, key stri
 	}
 	entry.active--
 	if entry.active > 0 || entry.deleting {
+		entry.needsReconcile = true
+		return false
+	}
+	entry.deleting = true
+	entry.done = make(chan struct{})
+	return true
+}
+
+func (f *runEventContentFlight) beginDeleteUnattempted(org tracker.OrganizationID, key string) bool {
+	if f == nil || key == "" {
+		return true
+	}
+	k := runEventContentFlightKey{org: org, key: key}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	entry := f.entries[k]
+	if entry == nil {
+		return false
+	}
+	entry.active--
+	if entry.active > 0 || entry.deleting {
+		return false
+	}
+	if entry.needsReconcile || f.hasUncertainLocked(org, key) {
+		delete(f.entries, k)
 		return false
 	}
 	entry.deleting = true
@@ -1764,7 +1799,8 @@ type uncertainContentDeleter interface {
 }
 
 type uncertainContentWriter interface {
-	RecordUncertainContentObjects(ctx context.Context, refs []attachment.ArchiveReference, now time.Time) error
+	RecordUncertainContentObjects(ctx context.Context, refs []attachment.ArchiveReference, ownerToken string, now time.Time) error
+	DeleteOwnedUncertainContentObjects(ctx context.Context, keys []string, ownerToken string) error
 	uncertainContentDeleter
 }
 
@@ -1778,6 +1814,7 @@ type runEventArchiveProtector struct {
 	now                 func() time.Time
 	logger              *slog.Logger
 	stageID             string
+	ownerToken          string
 	checked             map[string]struct{}
 	held                map[string]struct{}
 	ambiguous           map[string]struct{}
@@ -1975,7 +2012,10 @@ func (p *runEventArchiveProtector) FlushExternalUploads(ctx context.Context) err
 		}
 	}
 	if p.repo != nil && len(newRefs) > 0 {
-		persisted, err := recordUncertainRunEventContent(ctx, p.repo, corestore.Serving, p.org, newRefs, p.now().UTC())
+		if p.ownerToken == "" {
+			p.ownerToken = hubapi.NewID("unc")
+		}
+		persisted, err := recordUncertainRunEventContent(ctx, p.repo, corestore.Serving, p.org, newRefs, p.ownerToken, p.now().UTC())
 		if err != nil {
 			return err
 		}
@@ -2069,7 +2109,10 @@ func (p *runEventArchiveProtector) trackUpload(ctx context.Context, ref attachme
 		p.held[ref.Key] = struct{}{}
 		p.uploaded = append(p.uploaded, ref)
 		if p.repo != nil {
-			persisted, err := recordUncertainRunEventContent(ctx, p.repo, corestore.Serving, p.org, []attachment.ArchiveReference{ref}, p.now().UTC())
+			if p.ownerToken == "" {
+				p.ownerToken = hubapi.NewID("unc")
+			}
+			persisted, err := recordUncertainRunEventContent(ctx, p.repo, corestore.Serving, p.org, []attachment.ArchiveReference{ref}, p.ownerToken, p.now().UTC())
 			if err != nil {
 				p.unattempted[ref.Key] = struct{}{}
 				return err
@@ -2394,8 +2437,8 @@ func (p *runEventArchiveProtector) releaseUnreferenced(ctx context.Context, cand
 			delete(p.durable, ref.Key)
 			if _, ok := p.held[ref.Key]; ok {
 				delete(p.held, ref.Key)
-				if isDurable {
-					if p.inFlight.beginDelete(p.org, ref.Key) {
+				if isDurable && p.ownerToken != "" {
+					if p.inFlight.beginDeleteUnattempted(p.org, ref.Key) {
 						clearUnattempted = append(clearUnattempted, ref.Key)
 					}
 				} else {
@@ -2407,7 +2450,7 @@ func (p *runEventArchiveProtector) releaseUnreferenced(ctx context.Context, cand
 		activeCandidates = append(activeCandidates, ref)
 	}
 	if len(clearUnattempted) > 0 {
-		if err := deleteUncertainRunEventContent(ctx, p.repo, corestore.Serving, p.org, clearUnattempted); err != nil && p.logger != nil {
+		if err := deleteOwnedUncertainRunEventContent(ctx, p.repo, corestore.Serving, p.org, clearUnattempted, p.ownerToken); err != nil && p.logger != nil {
 			p.logger.WarnContext(ctx, "delete unattempted run event content", "organization_id", p.org, "count", len(clearUnattempted), "error", err)
 		}
 		for _, key := range clearUnattempted {
@@ -2457,7 +2500,7 @@ func (p *runEventArchiveProtector) releaseUnreferenced(ctx context.Context, cand
 	missingPersisted := false
 	if len(missingDurableAmbiguous) > 0 {
 		var err error
-		missingPersisted, err = recordUncertainRunEventContent(ctx, p.repo, corestore.Serving, p.org, missingDurableAmbiguous, p.now().UTC())
+		missingPersisted, err = recordUncertainRunEventContent(ctx, p.repo, corestore.Serving, p.org, missingDurableAmbiguous, "", p.now().UTC())
 		if err != nil && p.logger != nil {
 			p.logger.WarnContext(ctx, "record ambiguous run event content", "organization_id", p.org, "count", len(missingDurableAmbiguous), "error", err)
 		}
@@ -2483,7 +2526,7 @@ func (p *runEventArchiveProtector) releaseUnreferenced(ctx context.Context, cand
 	}
 }
 
-func recordUncertainRunEventContent(ctx context.Context, repo tenantstore.Repository, workload corestore.Workload, org tracker.OrganizationID, refs []attachment.ArchiveReference, now time.Time) (bool, error) {
+func recordUncertainRunEventContent(ctx context.Context, repo tenantstore.Repository, workload corestore.Workload, org tracker.OrganizationID, refs []attachment.ArchiveReference, ownerToken string, now time.Time) (bool, error) {
 	if repo == nil || len(refs) == 0 {
 		return false, nil
 	}
@@ -2493,7 +2536,7 @@ func recordUncertainRunEventContent(ctx context.Context, repo tenantstore.Reposi
 		if !ok {
 			return nil
 		}
-		if err := writer.RecordUncertainContentObjects(ctx, refs, now); err != nil {
+		if err := writer.RecordUncertainContentObjects(ctx, refs, ownerToken, now); err != nil {
 			return err
 		}
 		persisted = true
@@ -2515,6 +2558,19 @@ func deleteUncertainRunEventContent(ctx context.Context, repo tenantstore.Reposi
 			return nil
 		}
 		return writer.DeleteUncertainContentObjects(ctx, keys)
+	})
+}
+
+func deleteOwnedUncertainRunEventContent(ctx context.Context, repo tenantstore.Repository, workload corestore.Workload, org tracker.OrganizationID, keys []string, ownerToken string) error {
+	if repo == nil || len(keys) == 0 || ownerToken == "" {
+		return nil
+	}
+	return repo.WriteTenant(ctx, org, workload, func(w tenantstore.Writer) error {
+		writer, ok := w.(uncertainContentWriter)
+		if !ok {
+			return nil
+		}
+		return writer.DeleteOwnedUncertainContentObjects(ctx, keys, ownerToken)
 	})
 }
 
@@ -2625,7 +2681,7 @@ func reconcileOwnedRunEventContent(ctx context.Context, repo tenantstore.Reposit
 	persistedFailed := false
 	if len(failedRefs) > 0 {
 		var recordErr error
-		persistedFailed, recordErr = recordUncertainRunEventContent(ctx, repo, workload, org, failedRefs, now)
+		persistedFailed, recordErr = recordUncertainRunEventContent(ctx, repo, workload, org, failedRefs, "", now)
 		if recordErr != nil {
 			reconcileErr = errors.Join(reconcileErr, fmt.Errorf("record uncertain run event content: %w", recordErr))
 		}

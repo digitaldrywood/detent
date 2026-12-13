@@ -92,7 +92,7 @@ WHERE stored.sha256=excluded.sha256 AND stored.content=excluded.content`, s.orga
 	return nil
 }
 
-func (s *session) RecordUncertainContentObjects(ctx context.Context, refs []attachment.ArchiveReference, now time.Time) error {
+func (s *session) RecordUncertainContentObjects(ctx context.Context, refs []attachment.ArchiveReference, ownerToken string, now time.Time) error {
 	if len(refs) == 0 {
 		return nil
 	}
@@ -130,10 +130,10 @@ func (s *session) RecordUncertainContentObjects(ctx context.Context, refs []atta
 		bindings[i] = ref.BindingID
 		customerOwned[i] = ref.CustomerOwned
 	}
-	_, err := s.db.Exec(ctx, `INSERT INTO hub_uncertain_content_objects(organization_id,object_key,sha256,compressed_bytes,uncompressed_bytes,codec,schema_version,kind,retention,binding_id,customer_owned,recorded_at)
-SELECT $1,u.object_key,u.sha256,u.compressed_bytes,u.uncompressed_bytes,u.codec,u.schema_version,u.kind,u.retention,u.binding_id,u.customer_owned,$12
+	_, err := s.db.Exec(ctx, `INSERT INTO hub_uncertain_content_objects AS stored(organization_id,object_key,sha256,compressed_bytes,uncompressed_bytes,codec,schema_version,kind,retention,binding_id,customer_owned,owner_token,recorded_at)
+SELECT $1,u.object_key,u.sha256,u.compressed_bytes,u.uncompressed_bytes,u.codec,u.schema_version,u.kind,u.retention,u.binding_id,u.customer_owned,$12,$13
 FROM unnest($2::text[],$3::text[],$4::bigint[],$5::bigint[],$6::text[],$7::integer[],$8::text[],$9::text[],$10::text[],$11::boolean[]) AS u(object_key,sha256,compressed_bytes,uncompressed_bytes,codec,schema_version,kind,retention,binding_id,customer_owned)
-ON CONFLICT(organization_id,object_key) DO NOTHING`, s.organization, keys, shas, compSizes, rawSizes, codecs, versions, kinds, retentions, bindings, customerOwned, now.UTC())
+ON CONFLICT(organization_id,object_key) DO UPDATE SET owner_token='' WHERE stored.owner_token<>''`, s.organization, keys, shas, compSizes, rawSizes, codecs, versions, kinds, retentions, bindings, customerOwned, ownerToken, now.UTC())
 	return mapError(ctx, err)
 }
 
@@ -169,6 +169,14 @@ func (s *session) DeleteUncertainContentObjects(ctx context.Context, keys []stri
 		return nil
 	}
 	_, err := s.db.Exec(ctx, `DELETE FROM hub_uncertain_content_objects WHERE organization_id=$1 AND object_key = ANY($2::text[])`, s.organization, keys)
+	return mapError(ctx, err)
+}
+
+func (s *session) DeleteOwnedUncertainContentObjects(ctx context.Context, keys []string, ownerToken string) error {
+	if len(keys) == 0 || ownerToken == "" {
+		return nil
+	}
+	_, err := s.db.Exec(ctx, `DELETE FROM hub_uncertain_content_objects WHERE organization_id=$1 AND object_key = ANY($2::text[]) AND owner_token<>'' AND owner_token=$3`, s.organization, keys, ownerToken)
 	return mapError(ctx, err)
 }
 

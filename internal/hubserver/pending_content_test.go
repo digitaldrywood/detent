@@ -1384,9 +1384,8 @@ func TestNativeRetentionReconcilesUncertainRunEventContentAtFixedClock(t *testin
 		service := newClockedPostgresNativeService(t, Config{Clock: func() time.Time { return fixedNow }})
 		f := newChangeFixture(t, service)
 		org := f.project.OrganizationID
-		objects := service.config.TenantRepository.(*postgres.Repository).DetailStore(func() time.Time { return fixedNow })
-		external := &flakyDeleteDetailStore{DetailStore: objects, deleter: objects}
-		service.config.RunDetails = external
+		objects := &memoryExternalDetailStore{blobs: map[string][]byte{}}
+		service.config.RunDetails = objects
 
 		type seeded struct {
 			ref     attachment.ArchiveReference
@@ -1410,10 +1409,10 @@ func TestNativeRetentionReconcilesUncertainRunEventContentAtFixedClock(t *testin
 		for i, item := range absent {
 			absentRefs[i] = item.ref
 		}
-		if persisted, err := recordUncertainRunEventContent(t.Context(), service.config.TenantRepository, corestore.Serving, org, absentRefs, fixedNow); err != nil || !persisted {
+		if persisted, err := recordUncertainRunEventContent(t.Context(), service.config.TenantRepository, corestore.Serving, org, absentRefs, "", fixedNow); err != nil || !persisted {
 			t.Fatalf("record absent uncertain batch: persisted=%v err=%v", persisted, err)
 		}
-		if persisted, err := recordUncertainRunEventContent(t.Context(), service.config.TenantRepository, corestore.Serving, org, []attachment.ArchiveReference{presentOrphan.ref}, fixedNow); err != nil || !persisted {
+		if persisted, err := recordUncertainRunEventContent(t.Context(), service.config.TenantRepository, corestore.Serving, org, []attachment.ArchiveReference{presentOrphan.ref}, "", fixedNow); err != nil || !persisted {
 			t.Fatalf("record present orphan: persisted=%v err=%v", persisted, err)
 		}
 		if err := objects.PublishContentReference(t.Context(), string(org), presentOrphan.ref, presentOrphan.payload); err != nil {
@@ -1467,6 +1466,155 @@ func TestNativeRetentionReconcilesUncertainRunEventContentAtFixedClock(t *testin
 			t.Fatalf("third sweep expireNativeRecords: %v", err)
 		}
 	})
+
+	t.Run("unattempted_batch_retry_preserves_prior_delayed_put_across_restart", func(t *testing.T) {
+		t.Parallel()
+		fixedNow := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+		service := newClockedPostgresNativeService(t, Config{Clock: func() time.Time { return fixedNow }})
+		f := newChangeFixture(t, service)
+		org := f.project.OrganizationID
+		objects := service.config.TenantRepository.(*postgres.Repository).DetailStore(func() time.Time { return fixedNow })
+		delayed := &delayedAmbiguousDetailStore{DetailStore: objects, publisher: objects, deleter: objects}
+		service.config.RunDetails = delayed
+
+		delayedPayload := []byte(`{"example":"delayed-put-shared-key"}`)
+		delayedRef, _, err := attachment.PrepareArchive(string(org), 1, bytes.NewReader(delayedPayload))
+		if err != nil {
+			t.Fatalf("PrepareArchive delayed: %v", err)
+		}
+		precedingPayload := []byte(`{"example":"preceding-batch-failure"}`)
+		precedingRef, _, err := attachment.PrepareArchive(string(org), 1, bytes.NewReader(precedingPayload))
+		if err != nil {
+			t.Fatalf("PrepareArchive preceding: %v", err)
+		}
+
+		first := newRunEventArchiveProtector(delayed, delayed, service.config.TenantRepository, org, func() time.Time { return fixedNow }, nil)
+		first.inFlight = &service.runEventInFlight
+		first.stageExternal = true
+		if err := first.ReferencePublisher().PublishContentReference(t.Context(), string(org), delayedRef, delayedPayload); err != nil {
+			t.Fatalf("stage first delayed ref: %v", err)
+		}
+		if err := first.FlushExternalUploads(t.Context()); err == nil {
+			t.Fatal("expected first FlushExternalUploads to return ambiguous timeout")
+		}
+		first.Release(t.Context())
+
+		retry := newRunEventArchiveProtector(delayed, delayed, service.config.TenantRepository, org, func() time.Time { return fixedNow }, nil)
+		retry.inFlight = &service.runEventInFlight
+		retry.stageExternal = true
+		if err := retry.ReferencePublisher().PublishContentReference(t.Context(), string(org), precedingRef, precedingPayload); err != nil {
+			t.Fatalf("stage retry preceding ref: %v", err)
+		}
+		if err := retry.ReferencePublisher().PublishContentReference(t.Context(), string(org), delayedRef, delayedPayload); err != nil {
+			t.Fatalf("stage retry delayed ref: %v", err)
+		}
+		if err := retry.FlushExternalUploads(t.Context()); err == nil {
+			t.Fatal("expected retry FlushExternalUploads to fail on preceding PUT")
+		}
+		retry.Release(t.Context())
+
+		var durableKeys []string
+		if err := service.config.TenantRepository.ReadTenant(t.Context(), org, corestore.Background, func(r tenantstore.Reader) error {
+			refs, err := r.(uncertainContentReader).ListUncertainContentObjects(t.Context(), "", attachment.ReferenceBatchSize)
+			if err != nil {
+				return err
+			}
+			for _, ref := range refs {
+				durableKeys = append(durableKeys, ref.Key)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Contains(durableKeys, delayedRef.Key) {
+			t.Fatalf("expected prior uncertain key %q to survive rejected batch retry, got %v", delayedRef.Key, durableKeys)
+		}
+
+		if err := objects.PublishContentReference(t.Context(), string(org), delayedRef, delayedPayload); err != nil {
+			t.Fatalf("complete delayed PUT: %v", err)
+		}
+		if got, err := objects.ReadDetail(t.Context(), string(org), delayedRef); err != nil || !bytes.Equal(got, delayedPayload) {
+			t.Fatalf("expected delayed PUT blob in storage before restart, got err=%v", err)
+		}
+
+		restarted := &Service{
+			config: Config{
+				TenantRepository: service.config.TenantRepository,
+				RunDetails:       delayed,
+				Clock:            func() time.Time { return fixedNow },
+			},
+			localOrganization: string(org),
+		}
+		if err := restarted.expireNativeRecords(t.Context(), fixedNow); err != nil {
+			t.Fatalf("expireNativeRecords after restart: %v", err)
+		}
+		if _, err := objects.ReadDetail(t.Context(), string(org), delayedRef); !errors.Is(err, artifact.ErrMissing) {
+			t.Fatalf("expected delayed PUT blob to be reclaimed after restart, got err=%v", err)
+		}
+		var durableRemaining []attachment.ArchiveReference
+		if err := service.config.TenantRepository.ReadTenant(t.Context(), org, corestore.Background, func(r tenantstore.Reader) error {
+			var err error
+			durableRemaining, err = r.(uncertainContentReader).ListUncertainContentObjects(t.Context(), "", attachment.ReferenceBatchSize)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		for _, ref := range durableRemaining {
+			if ref.Key == delayedRef.Key {
+				t.Fatalf("expected reclaimed key %q to be deleted from durable uncertain table", delayedRef.Key)
+			}
+		}
+	})
+}
+
+type memoryExternalDetailStore struct {
+	mu    sync.Mutex
+	blobs map[string][]byte
+}
+
+func (s *memoryExternalDetailStore) StoreDetail(_ context.Context, organization string, raw []byte) (attachment.ArchiveReference, error) {
+	ref, _, err := attachment.PrepareArchive(organization, 1, bytes.NewReader(raw))
+	if err != nil {
+		return attachment.ArchiveReference{}, err
+	}
+	s.mu.Lock()
+	s.blobs[ref.Key] = bytes.Clone(raw)
+	s.mu.Unlock()
+	return ref, nil
+}
+
+func (s *memoryExternalDetailStore) ReadDetail(_ context.Context, _ string, ref attachment.ArchiveReference) ([]byte, error) {
+	s.mu.Lock()
+	raw, ok := s.blobs[ref.Key]
+	s.mu.Unlock()
+	if !ok {
+		return nil, artifact.ErrMissing
+	}
+	return bytes.Clone(raw), nil
+}
+
+func (s *memoryExternalDetailStore) PublishContentReference(_ context.Context, _ string, ref attachment.ArchiveReference, raw []byte) error {
+	s.mu.Lock()
+	s.blobs[ref.Key] = bytes.Clone(raw)
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *memoryExternalDetailStore) DeleteContent(_ context.Context, _ string, ref attachment.ArchiveReference) error {
+	s.mu.Lock()
+	delete(s.blobs, ref.Key)
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *memoryExternalDetailStore) DeleteContentIfPresent(_ context.Context, _ string, ref attachment.ArchiveReference) (bool, error) {
+	s.mu.Lock()
+	_, ok := s.blobs[ref.Key]
+	if ok {
+		delete(s.blobs, ref.Key)
+	}
+	s.mu.Unlock()
+	return ok, nil
 }
 
 type pausingUncertainDeleteRepo struct {
