@@ -120,6 +120,16 @@ func (e *sandboxHandshakeError) Unwrap() error {
 	return e.err
 }
 
+func sandboxHandshakeContextErr(ctx context.Context) error {
+	if ctx == nil || ctx.Err() == nil {
+		return nil
+	}
+	if cause := context.Cause(ctx); cause != nil {
+		return cause
+	}
+	return ctx.Err()
+}
+
 func verifySandboxProcess(ctx context.Context, input io.Writer, output io.Reader, settings map[string]any) (*bufio.Reader, error) {
 	ctx = contextOrBackground(ctx)
 	reader := bufio.NewReaderSize(output, maxControlHandshakeLineBytes)
@@ -129,9 +139,14 @@ func verifySandboxProcess(ctx context.Context, input io.Writer, output io.Reader
 	}()
 	select {
 	case err := <-done:
+		if err != nil {
+			if ctxErr := sandboxHandshakeContextErr(ctx); ctxErr != nil {
+				return nil, &sandboxHandshakeError{err: errors.Join(ctxErr, err)}
+			}
+		}
 		return reader, err
 	case <-ctx.Done():
-		return nil, &sandboxHandshakeError{err: ctx.Err()}
+		return nil, &sandboxHandshakeError{err: sandboxHandshakeContextErr(ctx)}
 	}
 }
 

@@ -302,13 +302,18 @@ func TestIsolationProbeRecoversAfterTimeouts(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		scheduler.isolationProbeJitter = func(time.Duration) time.Duration { return 0 }
 		source := scheduler.nativeProject("native")
 		backoffs := []time.Duration{30 * time.Second, 60 * time.Second, 120 * time.Second}
 		for attempt := 1; attempt <= 4; attempt++ {
 			before := len(published)
-			if hbErr := scheduler.Heartbeat(t.Context()); hbErr != nil {
-				t.Fatalf("attempt %d: Heartbeat() error = %v, want nil when Hub accepts heartbeat", attempt, hbErr)
+			hbErr := scheduler.Heartbeat(t.Context())
+			if attempt < 4 {
+				if !errors.Is(hbErr, orchestrator.ErrSchedulingUnavailable) || !errors.Is(hbErr, context.DeadlineExceeded) {
+					t.Fatalf("attempt %d: Heartbeat() error = %v, want ErrSchedulingUnavailable + DeadlineExceeded", attempt, hbErr)
+				}
+				scheduler.SetHeartbeatBackoff(backoffs[attempt-1])
+			} else if hbErr != nil {
+				t.Fatalf("attempt %d: recovered Heartbeat() error = %v, want nil", attempt, hbErr)
 			}
 			if len(published) <= before {
 				t.Fatalf("attempt %d: expected heartbeat publication, got %d total", attempt, len(published))
@@ -618,11 +623,10 @@ func TestIsolationProbePartialTimeoutPreservesVerifiedBackendClaims(t *testing.T
 		if err != nil {
 			t.Fatal(err)
 		}
-		scheduler.isolationProbeJitter = func(time.Duration) time.Duration { return 0 }
-
-		if err := scheduler.Heartbeat(t.Context()); err != nil {
-			t.Fatalf("Heartbeat() with partial probe failure error = %v, want nil", err)
+		if err := scheduler.Heartbeat(t.Context()); !errors.Is(err, orchestrator.ErrSchedulingUnavailable) {
+			t.Fatalf("Heartbeat() with partial probe failure error = %v, want ErrSchedulingUnavailable", err)
 		}
+		scheduler.SetHeartbeatBackoff(30 * time.Second)
 		if probeCalls != 1 || len(published) == 0 {
 			t.Fatalf("after initial heartbeat: probeCalls=%d published=%d, want 1 probe and >=1 heartbeat", probeCalls, len(published))
 		}

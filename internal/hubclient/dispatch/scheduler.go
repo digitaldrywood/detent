@@ -76,56 +76,53 @@ type Scheduler struct {
 
 	storageConstraint func(context.Context) string
 
-	hostMetrics              *hostmetrics.Collector
-	hostMetricsMu            sync.Mutex
-	refreshProjects          func(context.Context, *Scheduler) error
-	projectsMu               sync.RWMutex
-	skills                   func(project string) []skills.ProviderSkill
-	projectConfiguration     func(context.Context, string, *runnerauth.ProjectConfigurationRequest) runnerauth.ProjectConfiguration
-	prepareProject           func(context.Context, string) error
-	runnerSetupDeclared      func(context.Context, string) *bool
-	claimAdmission           func() (func(), bool)
-	updateOnHeartbeat        bool
-	updateOwner              func(context.Context, *runnerauth.UpdateRequest) *runnerauth.UpdateObservation
-	capacityConfiguration    func(context.Context, *runnerauth.CapacityRequest) *runnerauth.CapacityConfig
-	localChecks              map[string]runnerauth.LocalChecks
-	nativeAdmissions         map[string]tracker.NativeAdmissionObservation
-	githubDiscovery          func(context.Context, tracker.GitHubDiscovery) (tracker.GitHubDiscoveryPage, error)
-	githubIntake             func(context.Context, string) (tracker.GitHubIssueSnapshot, error)
-	problems                 func() []runnerauth.Problem
-	isolationReport          func(context.Context) (isolationpolicy.Report, []runnerauth.Problem)
-	lastIsolationAt          time.Time
-	lastIsolation            isolationpolicy.Report
-	isolationProbeAttempts   int
-	isolationProbeRetryAfter time.Time
-	isolationProbeReport     isolationpolicy.Report
-	isolationProbeProblems   []runnerauth.Problem
-	isolationProbeErr        error
-	isolationProbeJitter     func(time.Duration) time.Duration
-	providerReports          func() ([]providercapacity.Report, error)
-	claimPolicies            map[string]claimPolicy
-	nativeProjects           map[string]*NativeConnector
-	nativeClaims             map[string]nativeClaim
-	nativeHeartbeats         map[tracker.ProjectID]time.Time
-	nativeHeartbeatErrors    map[tracker.ProjectID]error
-	heartbeatRetryAfter      time.Time
-	configHeartbeats         map[tracker.ProjectID]time.Time
-	checkoutRepository       func(project string) string
-	reportedPolicies         map[string]string
-	client                   *Client
-	machine                  Machine
-	heartbeatInterval        time.Duration
-	leaseTTL                 time.Duration
-	now                      func() time.Time
-	sessionID                func() (string, error)
-	mu                       sync.Mutex
-	nativeHeartbeatMu        map[tracker.ProjectID]*sync.Mutex
-	claims                   map[string]tracker.Lease
-	leaseHold                func(context.Context) (func(), error)
-	leaseHoldRelease         func()
-	leaseHoldPending         chan struct{}
-	nativeFetches            int
-	githubBatchRunning       bool
+	hostMetrics            *hostmetrics.Collector
+	hostMetricsMu          sync.Mutex
+	refreshProjects        func(context.Context, *Scheduler) error
+	projectsMu             sync.RWMutex
+	skills                 func(project string) []skills.ProviderSkill
+	projectConfiguration   func(context.Context, string, *runnerauth.ProjectConfigurationRequest) runnerauth.ProjectConfiguration
+	prepareProject         func(context.Context, string) error
+	runnerSetupDeclared    func(context.Context, string) *bool
+	claimAdmission         func() (func(), bool)
+	updateOnHeartbeat      bool
+	updateOwner            func(context.Context, *runnerauth.UpdateRequest) *runnerauth.UpdateObservation
+	capacityConfiguration  func(context.Context, *runnerauth.CapacityRequest) *runnerauth.CapacityConfig
+	localChecks            map[string]runnerauth.LocalChecks
+	nativeAdmissions       map[string]tracker.NativeAdmissionObservation
+	githubDiscovery        func(context.Context, tracker.GitHubDiscovery) (tracker.GitHubDiscoveryPage, error)
+	githubIntake           func(context.Context, string) (tracker.GitHubIssueSnapshot, error)
+	problems               func() []runnerauth.Problem
+	isolationReport        func(context.Context) (isolationpolicy.Report, []runnerauth.Problem)
+	lastIsolationAt        time.Time
+	lastIsolation          isolationpolicy.Report
+	isolationProbeReport   isolationpolicy.Report
+	isolationProbeProblems []runnerauth.Problem
+	isolationProbeErr      error
+	providerReports        func() ([]providercapacity.Report, error)
+	claimPolicies          map[string]claimPolicy
+	nativeProjects         map[string]*NativeConnector
+	nativeClaims           map[string]nativeClaim
+	nativeHeartbeats       map[tracker.ProjectID]time.Time
+	nativeHeartbeatErrors  map[tracker.ProjectID]error
+	heartbeatRetryAfter    time.Time
+	configHeartbeats       map[tracker.ProjectID]time.Time
+	checkoutRepository     func(project string) string
+	reportedPolicies       map[string]string
+	client                 *Client
+	machine                Machine
+	heartbeatInterval      time.Duration
+	leaseTTL               time.Duration
+	now                    func() time.Time
+	sessionID              func() (string, error)
+	mu                     sync.Mutex
+	nativeHeartbeatMu      map[tracker.ProjectID]*sync.Mutex
+	claims                 map[string]tracker.Lease
+	leaseHold              func(context.Context) (func(), error)
+	leaseHoldRelease       func()
+	leaseHoldPending       chan struct{}
+	nativeFetches          int
+	githubBatchRunning     bool
 }
 
 func (s *Scheduler) PauseController() func() {

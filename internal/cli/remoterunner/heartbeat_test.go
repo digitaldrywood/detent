@@ -418,8 +418,8 @@ func TestRunHeartbeatsAllowsActiveClaimRenewalDuringProbeBackoff(t *testing.T) {
 
 		var probeMu sync.Mutex
 		var probeStarts []time.Time
-		expireProbes := false
-		probeExpired := make(chan time.Time, 1)
+		expireCount := 0
+		probeExpired := make(chan time.Time, 4)
 		recovered := make(chan struct{}, 1)
 		scheduler, err := dispatch.NewScheduler(client, dispatch.SchedulerConfig{
 			OrganizationID:    "org_test",
@@ -431,21 +431,33 @@ func TestRunHeartbeatsAllowsActiveClaimRenewalDuringProbeBackoff(t *testing.T) {
 			IsolationReport: func(probeCtx context.Context) (isolation.Report, []runnerauth.Problem) {
 				probeMu.Lock()
 				probeStarts = append(probeStarts, time.Now())
-				shouldExpire := expireProbes
+				remainingExpiries := expireCount
+				if remainingExpiries > 0 {
+					expireCount--
+				}
 				probeMu.Unlock()
-				if shouldExpire {
+				if remainingExpiries > 0 {
 					<-probeCtx.Done()
 					select {
 					case probeExpired <- time.Now():
 					default:
 					}
-					return isolation.Report{"example-project/codex": {}}, nil
+					return isolation.Report{"example-project/codex": {isolation.NativeTrusted}, "example-project/claude": {}}, []runnerauth.Problem{{
+						Code:        "backend_probe_failed",
+						Subject:     "example-project/claude/sandbox",
+						Check:       "claude sandbox verification",
+						ErrorOutput: context.DeadlineExceeded.Error(),
+						ReportedAt:  time.Now().UTC(),
+					}}
 				}
 				select {
 				case recovered <- struct{}{}:
 				default:
 				}
-				return isolation.Report{"example-project/codex": {isolation.NativeTrusted}}, nil
+				return isolation.Report{
+					"example-project/codex":  {isolation.NativeTrusted},
+					"example-project/claude": {isolation.NativeTrusted},
+				}, nil
 			},
 		})
 		if err != nil {
@@ -467,7 +479,7 @@ func TestRunHeartbeatsAllowsActiveClaimRenewalDuringProbeBackoff(t *testing.T) {
 		}
 
 		probeMu.Lock()
-		expireProbes = true
+		expireCount = 2
 		probeMu.Unlock()
 
 		ctx, cancel := context.WithCancel(t.Context())
@@ -478,42 +490,46 @@ func TestRunHeartbeatsAllowsActiveClaimRenewalDuringProbeBackoff(t *testing.T) {
 			runHeartbeats(ctx, scheduler, nil, func(time.Duration) time.Duration { return 0 }, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
 		}()
 
-		expiredAt := <-probeExpired
+		expiredAt1 := <-probeExpired
 		synctest.Wait()
 		time.Sleep(10 * time.Second)
 
 		if _, err := scheduler.RenewClaim(ctx, issues[0].ID, time.Now()); err != nil {
-			t.Fatalf("RenewClaim() during probe backoff error = %v, want Hub renewal", err)
+			t.Fatalf("RenewClaim() during first probe backoff error = %v, want Hub renewal", err)
 		}
-		if err := scheduler.CheckProjectPolicyWithSource(ctx, "native", "", approved, nil); !errors.Is(err, orchestrator.ErrSchedulingUnavailable) {
-			t.Fatalf("CheckProjectPolicyWithSource() during probe backoff error = %v, want ErrSchedulingUnavailable", err)
-		}
-		if _, err := scheduler.FetchCandidateIssues(ctx, orchestrator.SchedulingRequest{
-			ProjectID:      "native",
-			Policy:         approved,
-			AdmissionLimit: 1,
-			WorkflowStates: []string{"Todo", "In Progress"},
-		}); !errors.Is(err, orchestrator.ErrSchedulingUnavailable) {
-			t.Fatalf("FetchCandidateIssues() during probe backoff error = %v, want ErrSchedulingUnavailable", err)
+		if _, err := scheduler.RenewClaimHeartbeat(ctx, issues[0].ID, time.Now()); err != nil {
+			t.Fatalf("RenewClaimHeartbeat() during first probe backoff error = %v, want Hub renewal", err)
 		}
 
 		mu.Lock()
 		gotRenewals := renewals
-		gotClaimsDuringBackoff := claims
+		firstBackoffPublish := published[len(published)-1]
 		mu.Unlock()
-		if gotRenewals != 1 {
-			t.Fatalf("Hub renewals during probe backoff = %d, want 1", gotRenewals)
+		if gotRenewals != 2 {
+			t.Fatalf("Hub renewals during first probe backoff = %d, want 2", gotRenewals)
 		}
-		if gotClaimsDuringBackoff != 1 {
-			t.Fatalf("Hub claims during probe backoff = %d, want 1 (no claim while probe is backing off)", gotClaimsDuringBackoff)
+		codexReport := isolation.Report{"example-project/codex": firstBackoffPublish.BackendIsolation["example-project/codex"]}
+		claudeReport := isolation.Report{"example-project/claude": firstBackoffPublish.BackendIsolation["example-project/claude"]}
+		if !codexReport.Supports(isolation.NativeTrusted) {
+			t.Fatalf("verified Codex capability lost during Claude backoff: %+v", firstBackoffPublish.BackendIsolation)
+		}
+		if claudeReport.Supports(isolation.NativeTrusted) || len(firstBackoffPublish.Problems) == 0 {
+			t.Fatalf("unverified Claude capability advertised during backoff: %+v", firstBackoffPublish)
 		}
 
-		probeMu.Lock()
-		gotProbesDuringBackoff := len(probeStarts)
-		expireProbes = false
-		probeMu.Unlock()
-		if gotProbesDuringBackoff != 2 {
-			t.Fatalf("probeCount during backoff = %d, want 2 (no second probe before retry is due)", gotProbesDuringBackoff)
+		expiredAt2 := <-probeExpired
+		synctest.Wait()
+		time.Sleep(35 * time.Second)
+
+		if _, err := scheduler.RenewClaimHeartbeat(ctx, issues[0].ID, time.Now()); err != nil {
+			t.Fatalf("RenewClaimHeartbeat() during second probe backoff error = %v, want Hub renewal", err)
+		}
+		mu.Lock()
+		secondBackoffPublish := published[len(published)-1]
+		mu.Unlock()
+		codexSecond := isolation.Report{"example-project/codex": secondBackoffPublish.BackendIsolation["example-project/codex"]}
+		if !codexSecond.Supports(isolation.NativeTrusted) || len(secondBackoffPublish.Problems) == 0 {
+			t.Fatalf("liveness heartbeat during second backoff lost verified Codex capability: %+v", secondBackoffPublish)
 		}
 
 		<-recovered
@@ -546,11 +562,14 @@ func TestRunHeartbeatsAllowsActiveClaimRenewalDuringProbeBackoff(t *testing.T) {
 
 		probeMu.Lock()
 		defer probeMu.Unlock()
-		if len(probeStarts) != 3 {
-			t.Fatalf("total probes = %d, want 3", len(probeStarts))
+		if len(probeStarts) != 4 {
+			t.Fatalf("total probes = %d, want 4", len(probeStarts))
 		}
-		if retryWait := probeStarts[2].Sub(expiredAt); retryWait != 30*time.Second {
-			t.Fatalf("retry probe waited %s after expiry, want 30s", retryWait)
+		if retryWait1 := probeStarts[2].Sub(expiredAt1); retryWait1 != 30*time.Second {
+			t.Fatalf("first retry probe waited %s after expiry, want 30s", retryWait1)
+		}
+		if retryWait2 := probeStarts[3].Sub(expiredAt2); retryWait2 != 60*time.Second {
+			t.Fatalf("second retry probe waited %s after expiry, want 60s", retryWait2)
 		}
 	})
 }

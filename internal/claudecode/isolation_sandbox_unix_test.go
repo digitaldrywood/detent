@@ -17,6 +17,7 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/backendcapacity"
 	"github.com/digitaldrywood/detent/internal/isolation"
+	"github.com/digitaldrywood/detent/internal/runner"
 )
 
 func TestEffectiveIsolationRejectsWeakenedSettings(t *testing.T) {
@@ -198,6 +199,70 @@ func TestSandboxHandshakeSlowProcessDerivesFromCallerContext(t *testing.T) {
 		err := VerifySandboxCommand(ctx, cmd, settings)
 		if !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("VerifySandboxCommand() error = %v, want context.DeadlineExceeded", err)
+		}
+	})
+
+	t.Run("pipe closure interrupted by deadline preserves startup timeout classification", func(t *testing.T) {
+		for range 32 {
+			synctest.Test(t, func(t *testing.T) {
+				inReader, inWriter := io.Pipe()
+				outReader, outWriter := io.Pipe()
+				defer inReader.Close()
+				defer inWriter.Close()
+				defer outReader.Close()
+				defer outWriter.Close()
+
+				go func() {
+					_, _ = io.Copy(io.Discard, inReader)
+				}()
+
+				ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+				defer cancel()
+				go func() {
+					<-ctx.Done()
+					_ = outWriter.Close()
+				}()
+
+				_, err := verifySandboxProcess(ctx, inWriter, outReader, settings)
+				if !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("verifySandboxProcess() error = %v, want context.DeadlineExceeded", err)
+				}
+				details, ok := ClassifyCapacityError(err, nil, time.Now())
+				if !ok || details.Type != backendcapacity.ErrorTypeTransientOverload || details.Kind != backendcapacity.StartupTimeoutKind {
+					t.Fatalf("ClassifyCapacityError() = %+v, %v, want transient startup timeout", details, ok)
+				}
+			})
+		}
+	})
+
+	t.Run("turn caller attributes stalled sandbox handshake expiry to instance", func(t *testing.T) {
+		workspace := t.TempDir()
+		backend := newTestBackend(t, Options{
+			IsolationPolicy: func() (isolation.Policy, error) {
+				return isolation.Policy{Tier: isolation.Sandbox, WritableRoots: []string{workspace}}, nil
+			},
+			CommandFactoryWithArgs: func(ctx context.Context, _ []string) *exec.Cmd {
+				return exec.CommandContext(ctx, "sh", "-c", "IFS= read -r _ && sleep 30")
+			},
+		})
+		ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+		defer cancel()
+		_, err := backend.RunTurn(ctx, runner.AgentTurnRequest{
+			Workspace: workspace,
+			TempDir:   t.TempDir(),
+			Prompt:    "test prompt",
+		}, nil)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("RunTurn() error = %v, want context.DeadlineExceeded", err)
+		}
+		details, ok := backend.ClassifyCapacityError(err, nil, time.Now())
+		if !ok || details.Type != backendcapacity.ErrorTypeTransientOverload || details.Kind != backendcapacity.StartupTimeoutKind {
+			t.Fatalf("ClassifyCapacityError() = %+v, %v, want transient startup timeout", details, ok)
+		}
+		capErr := backendcapacity.NewError(backendcapacity.Scope{Provider: "claude"}, details, err)
+		decision, hasDecision := runner.FailureDecision(capErr)
+		if !hasDecision || decision.Outcome != "instance" {
+			t.Fatalf("FailureDecision() = (%+v, %v), want instance outcome", decision, hasDecision)
 		}
 	})
 }

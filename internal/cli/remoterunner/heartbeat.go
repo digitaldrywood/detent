@@ -19,6 +19,11 @@ type heartbeatBackoffObserver interface {
 	SetHeartbeatBackoff(time.Duration)
 }
 
+type heartbeatLivenessRefresher interface {
+	HeartbeatLivenessPending() bool
+	RefreshHeartbeatLiveness(context.Context) error
+}
+
 type Ticker func(time.Duration) (<-chan time.Time, func())
 
 func RunHeartbeats(ctx context.Context, source Heartbeater, newTicker Ticker, logger *slog.Logger) {
@@ -91,7 +96,7 @@ func runHeartbeatWithBackoff(
 		if observer, ok := source.(heartbeatBackoffObserver); ok {
 			observer.SetHeartbeatBackoff(delay)
 		}
-		if !wait(ctx, delay) {
+		if !waitHeartbeatBackoff(ctx, source, delay, base, wait, logger) {
 			return false
 		}
 		err := source.Heartbeat(ctx)
@@ -133,6 +138,43 @@ func jitteredHeartbeatInterval(interval time.Duration, jitter func(time.Duration
 		return interval - time.Duration(offset.Int64())
 	}
 	return interval
+}
+
+func waitHeartbeatBackoff(
+	ctx context.Context,
+	source Heartbeater,
+	delay time.Duration,
+	interval time.Duration,
+	wait func(context.Context, time.Duration) bool,
+	logger *slog.Logger,
+) bool {
+	refresher, ok := source.(heartbeatLivenessRefresher)
+	if !ok || interval <= 0 || delay <= interval || !refresher.HeartbeatLivenessPending() {
+		return wait(ctx, delay)
+	}
+	remaining := delay
+	for remaining > interval {
+		if !wait(ctx, interval) {
+			return false
+		}
+		remaining -= interval
+		if !refresher.HeartbeatLivenessPending() {
+			break
+		}
+		if err := refresher.RefreshHeartbeatLiveness(ctx); err != nil {
+			if ctx.Err() != nil {
+				return false
+			}
+			if logger != nil {
+				logger.Warn("Hub runner liveness heartbeat failed during backoff", "error", err)
+			}
+			break
+		}
+	}
+	if remaining > 0 {
+		return wait(ctx, remaining)
+	}
+	return true
 }
 
 func waitContextTimer(ctx context.Context, delay time.Duration) bool {
