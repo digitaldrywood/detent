@@ -220,6 +220,7 @@ func (h *runnerHeartbeatSession) UpdateRunnerIdentity(ctx context.Context, row r
 		h.identity.ReportedCapacity = row.ReportedCapacity
 		h.identity.OS = row.OS
 		h.identity.Architecture = row.Architecture
+		h.identity.AntigravityHome = row.AntigravityHome
 		h.identity.LastHeartbeatAt = pgtransport.Timestamp(row.LastHeartbeatAt)
 		h.identity.ExpiresAt = pgtransport.Timestamp(row.ExpiresAt)
 	}

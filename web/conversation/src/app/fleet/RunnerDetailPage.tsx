@@ -8,7 +8,7 @@ import { Radio, RadioGroup } from "../../components/ui/radio-group.tsx";
 import { Badge } from "../../components/ui/badge.tsx";
 import { RunnerStatusDot } from "../../components/RunnerStatusDot.tsx";
 import { RunnerRemoval } from "./RunnerRemoval.tsx";
-import { runnerUpdateFailed } from "./runnerPresentation.ts";
+import { antigravitySwitchAccountCommand, runnerUpdateFailed } from "./runnerPresentation.ts";
 import type { FleetRunner, RunnerRouting, SuggestedLimit } from "../../contracts/account.ts";
 import { HostLoad, type LoadHostHistory } from "./HostLoad.tsx";
 import { SuggestedLimitBox } from "./SuggestedLimit.tsx";
@@ -75,6 +75,19 @@ export function RunnerDetailPage({ runner, projects, editable, now, onClose, onS
   const [tag, setTag] = React.useState("");
   const [saving, setSaving] = React.useState(false);
   const [error, setError] = React.useState("");
+  const [copiedAntigravitySwitch, setCopiedAntigravitySwitch] = React.useState(false);
+  const [antigravityCopyError, setAntigravityCopyError] = React.useState("");
+  const antigravityHome = runner.antigravity_home?.trim() ?? "";
+  const antigravitySwitchCommand = antigravitySwitchAccountCommand(antigravityHome);
+  React.useEffect(() => {
+    if (!copiedAntigravitySwitch) return;
+    const timer = globalThis.setTimeout(() => setCopiedAntigravitySwitch(false), 2_000);
+    return () => globalThis.clearTimeout(timer);
+  }, [copiedAntigravitySwitch]);
+  React.useEffect(() => {
+    setCopiedAntigravitySwitch(false);
+    setAntigravityCopyError("");
+  }, [runner.id, antigravityHome]);
   const spriteSandboxBlocked = Boolean(runner.sprite) && !reportsSandbox(runner.backend_isolation);
   const knownIds = new Set(projects.map((project) => project.id));
   const unknownIds = [...new Set([...savedRouting.project_ids, ...draft.project_ids])].filter((id) => !knownIds.has(id));
@@ -263,7 +276,47 @@ export function RunnerDetailPage({ runner, projects, editable, now, onClose, onS
                 </div>
                 {!canEdit && runner.routing === undefined ? <p className="text-xs text-muted-foreground">Project access is not reported.</p> : null}
               </Section>
-            <Section title="Provider accounts"><ul className="space-y-2 text-xs text-muted-foreground">{runner.provider_capacity.map((capacity) => <li key={`${capacity.backend}-${capacity.account_alias}`} className="min-w-0 space-y-2 rounded-lg border border-border/60 bg-card/40 p-3">{capacity.provider} · {capacity.backend} · {billingLabel(capacity)} · {capacity.account_alias} · {capacity.availability} · {capacity.state} · {capacity.used} of {capacity.max_concurrent}<ProviderUsage capacity={capacity} now={now} /></li>)}</ul></Section>
+            <Section title="Provider accounts">
+              <ul className="space-y-2 text-xs text-muted-foreground">{runner.provider_capacity.map((capacity) => <li key={`${capacity.backend}-${capacity.account_alias}`} className="min-w-0 space-y-2 rounded-lg border border-border/60 bg-card/40 p-3">{capacity.provider} · {capacity.backend} · {billingLabel(capacity)} · {capacity.account_alias} · {capacity.availability} · {capacity.state} · {capacity.used} of {capacity.max_concurrent}<ProviderUsage capacity={capacity} now={now} /></li>)}</ul>
+              {antigravityHome ? (
+                <div className="min-w-0 space-y-2 rounded-lg border border-border/60 bg-card/40 p-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="min-w-0 space-y-0.5">
+                      <p className="text-xs font-medium text-foreground">Antigravity isolated home</p>
+                      <p className="whitespace-pre-wrap break-all font-mono text-xs text-muted-foreground">{antigravityHome}</p>
+                    </div>
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="outline"
+                      className="shrink-0"
+                      aria-label={copiedAntigravitySwitch ? "Copied Antigravity switch-account command" : "Copy Antigravity switch-account command"}
+                      onClick={() => {
+                        const clipboard = globalThis.navigator?.clipboard;
+                        if (clipboard === undefined) {
+                          setAntigravityCopyError("Could not copy command.");
+                          return;
+                        }
+                        void clipboard.writeText(antigravitySwitchCommand).then(
+                          () => {
+                            setAntigravityCopyError("");
+                            setCopiedAntigravitySwitch(true);
+                          },
+                          () => {
+                            setCopiedAntigravitySwitch(false);
+                            setAntigravityCopyError("Could not copy command.");
+                          },
+                        );
+                      }}
+                    >
+                      {copiedAntigravitySwitch ? "Copied" : "Copy switch-account command"}
+                    </Button>
+                  </div>
+                  <code className="block whitespace-pre-wrap break-all rounded-md border border-border/60 bg-muted px-2.5 py-1.5 font-mono text-xs text-foreground">{antigravitySwitchCommand}</code>
+                  {antigravityCopyError ? <p role="alert" className="text-xs text-destructive">{antigravityCopyError}</p> : <span className="sr-only" role="status">{copiedAntigravitySwitch ? "Copied Antigravity switch-account command" : ""}</span>}
+                </div>
+              ) : null}
+            </Section>
               <div className="grid min-w-0 gap-6 lg:grid-cols-2">
               <Section title="Agent access">
                 {canEdit ? <RadioGroup className="grid sm:grid-cols-2" aria-label="Agent access" value={draft.isolation_tier} onValueChange={(value) => update({ isolation_tier: String(value) })}>{runnerAccessOptions.map(({ tier, label, hint }) => (

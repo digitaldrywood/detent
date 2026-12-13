@@ -22,9 +22,7 @@ func (o *Orchestrator) handleCIUnavailableCompletion(
 	if !errors.Is(event.Err, runpkg.ErrCIUnavailable) {
 		return false
 	}
-	if !o.nativeWorkflow() {
-		o.releaseTerminalAttemptClaim(ctx, state, running.Issue, event.CompletedAt)
-	}
+	o.releaseTerminalAttemptClaim(ctx, state, running.Issue, event.CompletedAt)
 	message := "CI interrupted this attempt. Retry the current step."
 	o.completeDurableWorkAttempt(
 		ctx,

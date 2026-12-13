@@ -84,7 +84,7 @@ func providerSignInProblems(previous []runnerauth.Problem, project tracker.Proje
 				problem.FixCommand = "claude auth login"
 			case "antigravity":
 				problem.FixCommand = "agy"
-				problem.FixHint = "Run agy once and sign in (with HOME set to options.home if configured)."
+				problem.FixHint = "Run agy once and sign in (with AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 HOME=<options.home> agy if options.home is configured)."
 			}
 			problems = append(problems, problem)
 		}
