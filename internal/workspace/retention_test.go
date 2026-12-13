@@ -4858,6 +4858,9 @@ func TestRetentionRetiresOwnedWorktreeAfterGitRemovalFailure(t *testing.T) {
 		if _, statErr := os.Stat(filepath.Join(restarted.root, cleanupOwnershipRecordRelativePath(collisionStaging))); statErr != nil {
 			t.Fatalf("deferred landing cleanup removed ownership record for preserved collision staging worktree: %v", statErr)
 		}
+		if list := runGit(t, backend.sourceRoot, "worktree", "list", "--porcelain"); !strings.Contains(list, filepath.ToSlash(collisionStaging)) {
+			t.Fatalf("deferred landing cleanup removed Git registration for preserved collision staging worktree:\n%s", list)
+		}
 
 		// Production native landing cleanup verifies staging contents outside the shared
 		// source-operation lock (INV-21) while still retiring the staging checkout and registration.

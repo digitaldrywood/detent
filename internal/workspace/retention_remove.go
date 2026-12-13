@@ -2,6 +2,7 @@ package workspace
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -15,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/procgroup"
 	"github.com/digitaldrywood/detent/internal/workspace/gitexec"
 	"github.com/digitaldrywood/detent/internal/workspace/hookproc"
 )
@@ -535,6 +537,10 @@ func (l *LocalGit) resolveOwnedLandingWorktreePublishedCommit(ctx context.Contex
 		if err != nil {
 			return "", fmt.Errorf("%w: resolve landing worktree ref %s: %w", ErrWorkspacePreserved, refName, err)
 		}
+		commitSHA := strings.TrimSpace(shaOut)
+		if landingRefMatchesReviewedHead(record.Path, refName, commitSHA) {
+			return commitSHA, nil
+		}
 		output, err := l.runGit(ctx, "rev-list", "--count", "--single-worktree", refName, "--not", "--exclude="+refName, "--all")
 		if err != nil {
 			return "", fmt.Errorf("%w: inspect landing worktree ref %s: %w", ErrWorkspacePreserved, refName, err)
@@ -542,7 +548,7 @@ func (l *LocalGit) resolveOwnedLandingWorktreePublishedCommit(ctx context.Contex
 		if strings.TrimSpace(output) != "0" {
 			return "", fmt.Errorf("%w: landing worktree ref %s contains commits held by no other ref", ErrWorkspacePreserved, refName)
 		}
-		return strings.TrimSpace(shaOut), nil
+		return commitSHA, nil
 	}
 	return l.verifyLandingDetachedCommitPublished(ctx, rawHead, "landing worktree HEAD", record)
 }
@@ -633,6 +639,7 @@ func (l *LocalGit) verifyOwnedWorktreeFilesAgainstTree(ctx context.Context, root
 		}
 	}()
 	seenFiles := make(map[string]struct{}, len(treeEntries))
+	var untracked []string
 	rootSlash := filepath.ToSlash(relativePath)
 	if err := fs.WalkDir(root.FS(), rootSlash, func(walkPath string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
@@ -657,7 +664,8 @@ func (l *LocalGit) verifyOwnedWorktreeFilesAgainstTree(ctx context.Context, root
 		}
 		expected, ok := treeEntries[rel]
 		if !ok {
-			return fmt.Errorf("%w: checkout contains unpublished file %s", ErrWorkspacePreserved, rel)
+			untracked = append(untracked, rel)
+			return nil
 		}
 		if err := verifyOwnedWorktreeTrackedEntry(ctx, root, walkPath, rel, sourceCommonDir, checkoutPath, expected, d.Type(), verifier); err != nil {
 			return err
@@ -665,6 +673,9 @@ func (l *LocalGit) verifyOwnedWorktreeFilesAgainstTree(ctx context.Context, root
 		seenFiles[rel] = struct{}{}
 		return nil
 	}); err != nil {
+		return err
+	}
+	if err := verifyUntrackedFilesIgnored(ctx, sourceCommonDir, checkoutPath, untracked); err != nil {
 		return err
 	}
 	for rel, expected := range treeEntries {
@@ -680,6 +691,55 @@ func (l *LocalGit) verifyOwnedWorktreeFilesAgainstTree(ctx context.Context, root
 			if _, ok := seenFiles[rel]; !ok {
 				return fmt.Errorf("%w: checkout is missing published file %s", ErrWorkspacePreserved, rel)
 			}
+		}
+	}
+	return nil
+}
+
+func landingRefMatchesReviewedHead(path, refName, commitSHA string) bool {
+	if !isLandingWorkspacePath(path) || len(commitSHA) != 40 {
+		return false
+	}
+	clean := filepath.Clean(path)
+	key := filepath.Base(clean)
+	headSHA := filepath.Base(filepath.Dir(clean))
+	if key == "" || headSHA != commitSHA {
+		return false
+	}
+	return refName == "refs/heads/"+autoBranchPrefix+"landing/"+strings.ToLower(key)+"/"+headSHA
+}
+
+func verifyUntrackedFilesIgnored(ctx context.Context, sourceCommonDir, checkoutPath string, untracked []string) error {
+	if len(untracked) == 0 {
+		return nil
+	}
+	var input bytes.Buffer
+	for _, rel := range untracked {
+		input.WriteString(rel)
+		input.WriteByte(0)
+	}
+	cmd := exec.CommandContext(ctx, "git", "--git-dir", filepath.Clean(sourceCommonDir), "--work-tree", checkoutPath, "check-ignore", "--no-index", "--stdin", "-z")
+	cmd.Dir = checkoutPath
+	cmd.Env = gitexec.IsolatedEnvironment()
+	cmd.Stdin = &input
+	cmd.WaitDelay = gitexec.WaitDelay
+	procgroup.Configure(ctx, cmd)
+	output, err := cmd.Output()
+	if err != nil {
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
+			return fmt.Errorf("%w: check ignored files: %w", ErrWorkspacePreserved, err)
+		}
+	}
+	ignored := make(map[string]struct{}, len(untracked))
+	for _, entry := range bytes.Split(output, []byte{0}) {
+		if len(entry) > 0 {
+			ignored[string(entry)] = struct{}{}
+		}
+	}
+	for _, rel := range untracked {
+		if _, ok := ignored[rel]; !ok {
+			return fmt.Errorf("%w: checkout contains unpublished file %s", ErrWorkspacePreserved, rel)
 		}
 	}
 	return nil
