@@ -1,6 +1,7 @@
 package orchestrator
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -29,6 +30,7 @@ type memoryHubProviderOutageScheduling struct {
 	releasedIDs        []string
 	onList             func() error
 	onReport           func(key string, mutation tracker.ProviderOutageMutation) error
+	reportNextProbeAt  func(now time.Time) time.Time
 	onObserve          func(key string, mutation tracker.ProviderOutageMutation) error
 	onRecover          func(key string, mutation tracker.ProviderOutageMutation) error
 	onClear            func(filter string) error
@@ -104,6 +106,10 @@ func (m *memoryHubProviderOutageScheduling) MutateProviderOutage(_ context.Conte
 		}
 		if mutation.NextProbeAt != nil {
 			outage.NextProbeAt = mutation.NextProbeAt.UTC()
+		}
+		if m.reportNextProbeAt != nil {
+			outage.NextProbeAt = m.reportNextProbeAt(now).UTC()
+			outage.ResumeAt = outage.NextProbeAt
 		}
 		outage.UpdatedAt = now
 		m.outages[key] = outage
@@ -238,6 +244,43 @@ func (m *memoryHubProviderOutageScheduling) MutateProviderOutage(_ context.Conte
 		if !outage.ResumeAt.IsZero() && outage.ResumeAt.After(now) {
 			outage.NextProbeAt = now
 		}
+		outage.UpdatedAt = now
+		m.outages[key] = outage
+		eval := outage.EvaluateProbe(now)
+		return tracker.ProviderOutageMutationResponse{Outage: &eval, ServerTime: now}, nil
+	case "defer_probe":
+		outage, ok := m.outages[key]
+		if !ok || !outage.ProbeClaimActive(now) {
+			return tracker.ProviderOutageMutationResponse{}, errors.New("provider_probe_stale")
+		}
+		if outage.ProbeLeaseID != "" {
+			if string(mutation.LeaseID) != outage.ProbeLeaseID || mutation.FencingToken != outage.ProbeFencingToken {
+				return tracker.ProviderOutageMutationResponse{}, errors.New("provider_probe_stale")
+			}
+			if mutation.ProbeClaimID != "" && mutation.ProbeClaimID != outage.ProbeClaimID {
+				return tracker.ProviderOutageMutationResponse{}, errors.New("provider_probe_stale")
+			}
+		} else {
+			if mutation.LeaseID != "" || mutation.FencingToken != 0 ||
+				mutation.ProbeIssueID == "" || mutation.ProbeIssueID != outage.ProbeIssueID ||
+				mutation.ProbeAttempt <= 0 || mutation.ProbeAttempt != outage.ProbeAttempts ||
+				mutation.ProbeClaimID == "" || mutation.ProbeClaimID != outage.ProbeClaimID {
+				return tracker.ProviderOutageMutationResponse{}, errors.New("provider_probe_stale")
+			}
+		}
+		attempts := max(outage.ProbeAttempts, 1)
+		delay := providercapacity.OutageProbeDelayForAttempt(attempts)
+		outage.ProbeClaimID = ""
+		outage.ProbeIssueID = ""
+		outage.ProbeRunnerID = ""
+		outage.ProbeLeaseID = ""
+		outage.ProbeFencingToken = 0
+		outage.ProbeClaimedAt = time.Time{}
+		outage.ProbeExpiresAt = time.Time{}
+		outage.LastProbeAt = now
+		outage.LastProbeResult = cmp.Or(mutation.LastProbeResult, "failed")
+		outage.LastProbeDetail = mutation.LastProbeDetail
+		outage.NextProbeAt = providercapacity.OutageBoundedProbeAt(outage.ResumeAt, now.Add(delay), now)
 		outage.UpdatedAt = now
 		m.outages[key] = outage
 		eval := outage.EvaluateProbe(now)
@@ -2437,5 +2480,238 @@ func TestRefreshBackendCapacityFromUnrelatedRunnerPreservesHubOutage(t *testing.
 				}
 			}
 		})
+	}
+}
+
+func TestDelayedReportAndDeferAnchorHubClockToRequestTime(t *testing.T) {
+	t.Parallel()
+
+	scope := backendcapacity.Scope{BackendID: "codex", BackendKind: "codex", Provider: "openai"}
+	controller := backendCapacityTestController{scope: scope}
+	cfg := normalizeConfig(Config{ActiveStates: []string{"Todo", "In Progress"}})
+
+	t.Run("delayed_report", func(t *testing.T) {
+		t.Parallel()
+
+		failureAt := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+		current := failureAt.Add(3 * time.Minute)
+		deadline := current.Add(2 * time.Minute)
+		clock := func() time.Time { return current }
+		hub := &memoryHubProviderOutageScheduling{
+			now: clock,
+			reportNextProbeAt: func(time.Time) time.Time {
+				return deadline
+			},
+		}
+		reporter := &Orchestrator{cfg: cfg, scheduling: hub, capacityController: controller, now: clock}
+		replacement := &Orchestrator{cfg: cfg, scheduling: hub, capacityController: controller, now: clock}
+		reporterState := newState(cfg)
+		replacementState := newState(cfg)
+
+		capacityErr, _ := backendcapacity.As(backendcapacity.NewError(
+			scope,
+			backendcapacity.Details{Type: backendcapacity.ErrorTypeProviderOutage, Kind: "http_503", Reason: "upstream 503"},
+			errors.New("unexpected status 503"),
+		))
+		reported := reporter.registerBackendOutage(t.Context(), &reporterState, capacityErr, failureAt, false)
+		replacement.refreshBackendCapacity(t.Context(), &replacementState, current)
+		recovered, ok := replacementState.BackendOutages[scope.Key()]
+		if !ok {
+			t.Fatal("replacement runner did not observe reported outage")
+		}
+
+		// Before the 12:05 deadline (at 12:03), both runners must agree the probe is waiting.
+		repEligible, repDue, repReason, _ := reported.ProbeDecision(current)
+		replEligible, replDue, replReason, _ := recovered.ProbeDecision(current)
+		if repEligible || repReason != "waiting_for_next_probe" || !repDue.Equal(deadline) {
+			t.Fatalf("reporting runner before deadline = (eligible=%t, due=%s, reason=%q), want (false, %s, waiting_for_next_probe)", repEligible, repDue, repReason, deadline)
+		}
+		if replEligible != repEligible || replReason != repReason || !replDue.Equal(repDue) {
+			t.Fatalf("runner decisions before deadline diverged: reporter=(%t,%s,%q) replacement=(%t,%s,%q)", repEligible, repDue, repReason, replEligible, replDue, replReason)
+		}
+
+		// At the 12:05 deadline, both runners must agree the probe is due.
+		current = deadline
+		repEligible, repDue, repReason, _ = reported.ProbeDecision(current)
+		replEligible, replDue, replReason, _ = recovered.ProbeDecision(current)
+		if !repEligible || repReason != "next_probe_due" || !repDue.Equal(deadline) {
+			t.Fatalf("reporting runner at deadline = (eligible=%t, due=%s, reason=%q), want (true, %s, next_probe_due)", repEligible, repDue, repReason, deadline)
+		}
+		if replEligible != repEligible || replReason != repReason || !replDue.Equal(repDue) {
+			t.Fatalf("runner decisions at deadline diverged: reporter=(%t,%s,%q) replacement=(%t,%s,%q)", repEligible, repDue, repReason, replEligible, replDue, replReason)
+		}
+	})
+
+	t.Run("delayed_defer_probe", func(t *testing.T) {
+		t.Parallel()
+
+		claimAt := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+		delay := providercapacity.OutageProbeDelayForAttempt(1)
+		failedAt := claimAt
+		current := claimAt.Add(delay + time.Minute)
+		clock := func() time.Time { return current }
+		hubScope := providerScopeFromBackend(scope)
+		hubKey := hubScope.BackendID + "\x00" + hubScope.BackendKind + "\x00" + hubScope.Provider
+		hub := &memoryHubProviderOutageScheduling{
+			now: clock,
+			outages: map[string]providercapacity.Outage{
+				hubKey: {
+					Scope:             hubScope,
+					Kind:              "http_503",
+					Reason:            "upstream 503",
+					DetectedAt:        claimAt.Add(-time.Minute),
+					LastObservedAt:    claimAt.Add(-time.Minute),
+					ResumeAt:          claimAt,
+					ProbeAttempts:     1,
+					ProbeClaimID:      "probe_1",
+					ProbeIssueID:      "issue-probe-1",
+					ProbeRunnerID:     "runner-1",
+					ProbeLeaseID:      "lease-1",
+					ProbeFencingToken: 7,
+					ProbeClaimedAt:    claimAt,
+					ProbeExpiresAt:    claimAt.Add(delay + 5*time.Minute),
+					LastProbeAt:       claimAt,
+					LastProbeResult:   "in_progress",
+					UpdatedAt:         claimAt,
+				},
+			},
+		}
+		reporter := &Orchestrator{cfg: cfg, scheduling: hub, capacityController: controller, now: clock}
+		replacement := &Orchestrator{cfg: cfg, scheduling: hub, capacityController: controller, now: clock}
+		reporterState := newState(cfg)
+		replacementState := newState(cfg)
+		reporter.refreshBackendCapacity(t.Context(), &reporterState, current)
+
+		running := Running{
+			Issue:                     connector.Issue{ID: "issue-probe-1", Identifier: "ISSUE-1", State: "In Progress"},
+			CapacityScope:             scope,
+			CapacityProbe:             true,
+			CapacityProbeScope:        scope,
+			CapacityProbeClaimID:      "probe_1",
+			CapacityProbeLeaseID:      "lease-1",
+			CapacityProbeFencingToken: 7,
+			CapacityProbeAttempt:      1,
+		}
+		reporter.deferBackendCapacityProbe(t.Context(), &reporterState, running, failedAt, errors.New("probe failed"))
+		replacement.refreshBackendCapacity(t.Context(), &replacementState, current)
+
+		deferred := reporterState.BackendOutages[scope.Key()]
+		recovered := replacementState.BackendOutages[scope.Key()]
+		deadline := current.Add(providercapacity.OutageProbeDelayForAttempt(1))
+
+		// Before the deferred deadline (at 12:03), both runners must agree the probe is waiting.
+		repEligible, repDue, repReason, _ := deferred.ProbeDecision(current)
+		replEligible, replDue, replReason, _ := recovered.ProbeDecision(current)
+		if repEligible || repReason != "waiting_for_next_probe" || !repDue.Equal(deadline) {
+			t.Fatalf("deferring runner before deadline = (eligible=%t, due=%s, reason=%q), want (false, %s, waiting_for_next_probe)", repEligible, repDue, repReason, deadline)
+		}
+		if replEligible != repEligible || replReason != repReason || !replDue.Equal(repDue) {
+			t.Fatalf("runner decisions before deferred deadline diverged: reporter=(%t,%s,%q) replacement=(%t,%s,%q)", repEligible, repDue, repReason, replEligible, replDue, replReason)
+		}
+
+		// At the deferred deadline (12:05), both runners must agree the probe is due.
+		current = deadline
+		repEligible, repDue, repReason, _ = deferred.ProbeDecision(current)
+		replEligible, replDue, replReason, _ = recovered.ProbeDecision(current)
+		if !repEligible || repReason != "next_probe_due" || !repDue.Equal(deadline) {
+			t.Fatalf("deferring runner at deadline = (eligible=%t, due=%s, reason=%q), want (true, %s, next_probe_due)", repEligible, repDue, repReason, deadline)
+		}
+		if replEligible != repEligible || replReason != repReason || !replDue.Equal(repDue) {
+			t.Fatalf("runner decisions at deferred deadline diverged: reporter=(%t,%s,%q) replacement=(%t,%s,%q)", repEligible, repDue, repReason, replEligible, replDue, replReason)
+		}
+	})
+}
+
+func TestLaggingClockQueuedCapacityRetryClaimsAtHubDeadline(t *testing.T) {
+	t.Parallel()
+
+	hubNow := time.Date(2026, 12, 10, 12, 10, 0, 0, time.UTC)
+	runnerNow := hubNow.Add(-10 * time.Minute)
+	hubDeadline := hubNow.Add(providercapacity.OutageProbeDelay)
+	scope := backendcapacity.Scope{BackendID: "codex", BackendKind: "codex", Provider: "openai"}
+	hub := &memoryHubProviderOutageScheduling{
+		now:        func() time.Time { return hubNow },
+		claimsByID: map[string]Claimed{},
+		reportNextProbeAt: func(now time.Time) time.Time {
+			return now.Add(providercapacity.OutageProbeDelay)
+		},
+	}
+	controller := backendCapacityTestController{scope: scope}
+	cfg := normalizeConfig(Config{ActiveStates: []string{"Todo", "In Progress"}, MaxConcurrentAgents: 2})
+	runner := &probeLaunchCountingRunner{started: make(chan runpkg.RunRequest, 1), release: make(chan struct{})}
+	defer close(runner.release)
+
+	issue := dispatchTestIssue("issue-lagging-retry", "Todo")
+	issue.Fields = map[string]string{"title": "lagging"}
+	hub.claimsByID[issue.ID] = Claimed{Issue: issue, LeaseID: "lease-lag-1", FencingToken: 11}
+	orch, err := New(cfg, Dependencies{
+		Connector:  &hubSchedulingConnector{statuses: []connector.Issue{issue}},
+		Scheduling: hub,
+		Runner:     runner,
+		Now:        func() time.Time { return runnerNow },
+	})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	orch.capacityController = controller
+	state := newState(cfg)
+
+	capacityErr, _ := backendcapacity.As(backendcapacity.NewError(
+		scope,
+		backendcapacity.Details{Type: backendcapacity.ErrorTypeProviderOutage, Kind: "http_503", Reason: "upstream 503"},
+		errors.New("unexpected status 503"),
+	))
+	running := Running{
+		Issue:         issue,
+		Attempt:       1,
+		CapacityScope: scope,
+		StartedAt:     runnerNow.Add(-time.Second),
+	}
+	state.Claimed[issue.ID] = Claimed{Issue: issue, LeaseID: "lease-lag-1", FencingToken: 11}
+	orch.handleBackendCapacityError(t.Context(), &state, runpkg.Completion{
+		IssueID:     issue.ID,
+		CompletedAt: runnerNow,
+		Err:         capacityErr,
+	}, running, capacityErr)
+
+	retry, ok := state.Retry[issue.ID]
+	if !ok {
+		t.Fatal("expected capacity retry to be queued")
+	}
+	wantLocalDue := runnerNow.Add(providercapacity.OutageProbeDelay)
+	if !retry.DueAt.Equal(wantLocalDue) {
+		t.Fatalf("Retry.DueAt = %s, want runner-local %s (hub deadline %s)", retry.DueAt, wantLocalDue, hubDeadline)
+	}
+
+	// Just before the Hub deadline, the queued item must not dispatch.
+	hubNow = hubDeadline.Add(-time.Second)
+	runnerNow = wantLocalDue.Add(-time.Second)
+	orch.dispatchReadyIssues(t.Context(), &state, []connector.Issue{issue}, runnerNow)
+	if runner.starts.Load() != 0 || len(state.Running) != 0 {
+		t.Fatalf("queued retry dispatched before Hub deadline: starts=%d running=%d", runner.starts.Load(), len(state.Running))
+	}
+
+	// At the Hub deadline (runner clock still 10 minutes behind Hub), the queued item must dispatch and claim the probe.
+	hubNow = hubDeadline
+	runnerNow = wantLocalDue
+	orch.dispatchReadyIssues(t.Context(), &state, []connector.Issue{issue}, runnerNow)
+	dispatched, isRunning := state.Running[issue.ID]
+	if !isRunning {
+		t.Fatalf("queued retry did not dispatch at Hub deadline with lagging clock: retry=%+v decision=%+v", state.Retry[issue.ID], orch.dispatchPlanner().dispatchableIssueDecision(issue, &state, true, runnerNow, ""))
+	}
+	select {
+	case <-runner.started:
+	case <-t.Context().Done():
+		t.Fatal("lagging-clock probe worker did not start")
+	}
+	if runner.starts.Load() != 1 {
+		t.Fatalf("lagging-clock probe worker starts = %d, want 1", runner.starts.Load())
+	}
+	outage := state.BackendOutages[scope.Key()]
+	if outage.ProbeIssueID != issue.ID || outage.ProbeLeaseID != "lease-lag-1" || outage.ProbeFencingToken != 11 {
+		t.Fatalf("probe claim after lagging-clock dispatch = %+v, want issue=%s lease=lease-lag-1 token=11", outage, issue.ID)
+	}
+	if dispatched.cancel != nil {
+		dispatched.cancel()
 	}
 }

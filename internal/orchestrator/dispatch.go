@@ -441,11 +441,13 @@ func (o *Orchestrator) hydrateDispatchIssue(ctx context.Context, state *State, i
 	}
 	if retry, ok := state.Retry[issue.ID]; ok {
 		if _, outage, active := matchingBackendOutage(state.BackendOutages, retry.CapacityScope); active {
+			evalNow := outage.evaluationTime(now)
+			providerOutage := providerOutageFromBackend(outage)
 			probeAt := outage.NextProbeAt
 			if probeAt.IsZero() {
 				probeAt = outage.ResumeAt
 			}
-			if strings.TrimSpace(outage.ProbeIssueID) != "" || now.Before(probeAt) {
+			if providerOutage.ProbeClaimActive(evalNow) || (!providerOutage.ProbeClaimExpired(evalNow) && evalNow.Before(probeAt)) {
 				return issue, true
 			}
 		}
