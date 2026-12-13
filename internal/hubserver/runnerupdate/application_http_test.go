@@ -349,3 +349,69 @@ func TestRunnerUpdateApplication(t *testing.T) {
 		})
 	}
 }
+
+func TestStoreObservationStaleCarriedReceipt(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	oldBuild := runnerauth.BuildEvidence{Version: "1.2.3", Commit: strings.Repeat("a", 40), Source: "release", SHA256: strings.Repeat("b", 64), OS: "linux", Architecture: "amd64", ObservedAt: now}
+	newBuild := runnerauth.BuildEvidence{Version: "1.2.4", Commit: strings.Repeat("c", 40), Source: "release", SHA256: strings.Repeat("d", 64), OS: "linux", Architecture: "amd64", ObservedAt: now.Add(time.Minute)}
+	for _, test := range []struct {
+		name           string
+		nextBuild      runnerauth.BuildEvidence
+		foreignReceipt bool
+		wantReceipt    bool
+	}{
+		{"same build preserves running receipt", oldBuild, false, true},
+		{"different build drops stale running receipt", newBuild, false, false},
+		{"different build with unknown receipt drops stale running receipt", newBuild, true, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f := newUpdateHTTPFixture(t, hubtest.NewClock(now))
+			applied := oldBuild
+			prevReq := runnerauth.UpdateRequest{ID: "upd_prev", RequestedAt: now, Service: "detent", ExpectedBuildRevision: strings.Repeat("e", 64), Version: "1.2.3", Release: true, FromRelease: true}
+			initial := &runnerauth.UpdateObservation{
+				Discovery: "up_to_date", Protocol: 1, Service: "detent", Supported: true, Running: oldBuild, ObservedAt: now, ReceivedAt: now,
+				Receipt: &runnerauth.UpdateReceipt{
+					Request:    prevReq,
+					Status:     "running",
+					Applied:    &applied,
+					ObservedAt: now,
+				},
+			}
+			initial.Revision = initial.BuildRevision()
+			if err := f.h.Repository.WriteTenant(t.Context(), f.h.Organization, corestore.Serving, func(w tenantstore.Writer) error {
+				if err := w.CreateRunnerUpdateRequest(t.Context(), runnerstore.UpdateRequestRecord{OrganizationID: f.h.Organization, RunnerID: f.runner.Identity.RunnerID, Request: prevReq}); err != nil {
+					return err
+				}
+				return w.ReplaceRunnerUpdateObservation(t.Context(), f.runner.Identity.RunnerID, initial)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			later := now.Add(time.Minute)
+			f.clock.Set(later)
+			next := &runnerauth.UpdateObservation{Discovery: "unknown", Protocol: 1, Service: "detent", Supported: true, Running: test.nextBuild, ObservedAt: later}
+			next.Revision = next.BuildRevision()
+			if test.foreignReceipt {
+				next.Receipt = &runnerauth.UpdateReceipt{
+					Request:    runnerauth.UpdateRequest{ID: "upd_unknown", RequestedAt: later, Service: "detent", ExpectedBuildRevision: next.Revision, Version: "1.2.5", Release: true, FromRelease: true},
+					Status:     "refused",
+					ObservedAt: later,
+				}
+			}
+			f.observe(t, next)
+			var state runnerstore.UpdateState
+			if err := f.h.Repository.ReadTenant(t.Context(), f.h.Organization, corestore.Serving, func(r tenantstore.Reader) error {
+				var err error
+				state, err = r.RunnerUpdateState(t.Context(), f.runner.Identity.RunnerID)
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if state.Observation == nil || state.Observation.Running.Version != test.nextBuild.Version {
+				t.Fatalf("stored observation = %+v, want version %q", state.Observation, test.nextBuild.Version)
+			}
+			if got := state.Observation.Receipt != nil; got != test.wantReceipt {
+				t.Fatalf("stored receipt present = %v, want %v (receipt=%+v)", got, test.wantReceipt, state.Observation.Receipt)
+			}
+		})
+	}
+}

@@ -3235,7 +3235,7 @@ func (s *runnerRun) tryRestoredSourceFinalization(ctx context.Context) (RunResul
 		result.WorkspaceBranch = s.info.Branch
 	}
 	s.afterRunPending = false
-	resumeCtx, resumeCancel := s.r.sourceFinalizationContext(ctx, s.req, s.r.nativeWorkTimeout(s.workflow.Config, s.backendConfig, 0))
+	resumeCtx, resumeCancel := s.r.sourceFinalizationContext(ctx, s.req, s.r.sourceFinalizationTimeout(s.workflow.Config, s.backendConfig))
 	s.addCleanup(resumeCancel)
 	err = s.r.afterExecution(resumeCtx, s.req, s.runWorkspace, s.info, s.workspaceIssue, AgentResume{}, false)
 	var sessionErr error
@@ -3758,7 +3758,7 @@ func (s *runnerRun) runTurnLoop(ctx context.Context, sessionCtx context.Context,
 			if s.req.Execution != nil && s.mode == RunModeImplement {
 				// Native finalization runs the configured source gate on the
 				// finalized head. It needs the work budget, not the cleanup budget.
-				timeout = s.r.nativeWorkTimeout(s.workflow.Config, s.backendConfig, 0)
+				timeout = s.r.sourceFinalizationTimeout(s.workflow.Config, s.backendConfig)
 			}
 			afterRunCtx, afterRunCancel = s.r.sourceFinalizationContext(ctx, s.req, timeout)
 		}
@@ -5361,6 +5361,9 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 	}
 	if cause := context.Cause(sessionCtx); cooperativeStopError(cause) || durationLimitError(cause) {
 		turnErr = errors.Join(firstCancellationCause(turnErr, cause, "runner.session"), turnErr, cause)
+	}
+	if turnErr != nil && workerReapErr != nil {
+		turnErr = errors.Join(turnErr, fmt.Errorf("%w: %w", ErrWorkerProcessReap, workerReapErr))
 	}
 	turnErr = errors.Join(turnErr, scratchCleanupErr, releaseCache())
 	turnErr = classifyAgentCapacityError(backend, selection, backendConfig, runResult.RuntimeIdentity, turnErr, runResult.RateLimits, runStartedAt)

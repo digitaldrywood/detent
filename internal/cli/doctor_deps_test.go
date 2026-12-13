@@ -407,7 +407,11 @@ func TestDoctorBlockedRecoveryClassifiesHumanHolds(t *testing.T) {
 			name: "structured human action",
 			issue: func() connector.Issue {
 				issue := doctorDependencyIssue("issue-human-action", nil)
-				issue.WorkpadSignal = &workpad.Signal{Source: workpad.SourceStructured, Status: workpad.StatusBlocked, HumanAction: "Approve the external deployment."}
+				issue.WorkpadSignal = &workpad.Signal{
+					Source:      workpad.SourceStructured,
+					Status:      workpad.StatusBlocked,
+					HumanAction: "Approve the external deployment.",
+				}
 				return issue
 			}(),
 			wantReason: "human_action",

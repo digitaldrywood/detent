@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/hubclient/api"
 	"github.com/digitaldrywood/detent/internal/hubclient/internal/scenariotest"
@@ -21,6 +22,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workflowmetrics"
+	"github.com/digitaldrywood/detent/internal/workpad"
 )
 
 func runNativeImplementationReviewIsRecordedSeparately(t *testing.T, factories scenariotest.Constructors) {
@@ -200,7 +202,7 @@ func runNativeImplementationReviewIsRecordedSeparately(t *testing.T, factories s
 				return
 			}
 			if test.technicalResume {
-				if err := h.Connector.UpdateIssueState(ctx, issue.ID, "Blocked"); err != nil {
+				if err := h.Connector.UpdateIssueState(connector.WithLaneTransitionReason(ctx, "worker_progress", workpad.BlockedDetail("Review evidence requires operator confirmation.", "Confirm review evidence before resuming.")), issue.ID, "Blocked"); err != nil {
 					t.Fatal(err)
 				}
 				if err := h.Scheduler.ReleaseClaim(t.Context(), issue.ID, "completed"); err != nil {
@@ -323,8 +325,8 @@ func runNativeImplementationReviewIsRecordedSeparately(t *testing.T, factories s
 						}
 						detail, err := h.Admin.RuntimeChange(ctx, tracker.NativeWorkItemID(issue.ID), change.ChangeID)
 						completion := execution.(runner.ChangeExecution).NativeChange()
-						if err != nil || len(detail.Reviews) != 2 || detail.Reviews[1].Decision != "commented" || completion.Validator == nil || completion.Validator.Verdict != gate.ValidatorVerdictWait || !reflect.DeepEqual(completion.Validator.UnsatisfiableCriteria(), []string{"Complete the requested work."}) || completion.Reviewed {
-							t.Fatalf("unsatisfiable publication lost wait or criterion class: reviews=%+v completion=%+v error=%v", detail.Reviews, completion, err)
+						if err != nil || len(detail.Reviews) != 2 || detail.Reviews[1].Decision != "changes_requested" || completion.Validator == nil || completion.Validator.Verdict != gate.ValidatorVerdictRework || !reflect.DeepEqual(completion.Validator.UnsatisfiableCriteria(), []string{"Complete the requested work."}) || completion.Reviewed {
+							t.Fatalf("unsatisfiable publication lost rework or criterion class: reviews=%+v completion=%+v error=%v", detail.Reviews, completion, err)
 						}
 						return
 					}

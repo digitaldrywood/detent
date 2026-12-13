@@ -308,12 +308,8 @@ func logRuntimeUpdateDrainBlockers(ctx context.Context, registry *project.Regist
 		}
 		running += len(state.Running)
 		claimed += len(state.Claimed)
-		unsettled := state.UnsettledWork()
-		if extra := unsettled - len(state.Running); extra > 0 && len(state.Claimed) == 0 {
-			deferred += extra
-		} else if extra := unsettled - max(len(state.Running), len(state.Claimed)); extra > 0 {
-			pendingReleases += extra
-		}
+		deferred += state.DeferredCompletionsCount()
+		pendingReleases += state.PendingClaimReleasesCount()
 	}
 	slog.Warn("automatic update runtime drain blocked",
 		"error", drainErr,

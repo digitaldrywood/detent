@@ -28,6 +28,8 @@ func (o *Orchestrator) handleTransientOverload(
 			return
 		}
 		delete(state.Claimed, running.Issue.ID)
+	} else {
+		o.releaseTerminalAttemptClaim(ctx, state, running.Issue, event.CompletedAt)
 	}
 	releaseBackendCapacityProbe(state, running)
 	delay := event.RetryDelay

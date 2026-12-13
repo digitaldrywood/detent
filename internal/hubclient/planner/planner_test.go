@@ -23,7 +23,7 @@ import (
 func TestMain(m *testing.M) { os.Exit(testsupport.RunMain(m)) }
 func TestRunnerDisposition(t *testing.T) {
 	scenariotest.Run(t, []scenariotest.Scenario{
-		{Name: "blocked native729 first unchanged Rework preserves dependency", FinalMessage: scenariotest.DependencyMessage, WantDisposition: scenariotest.DependencyDisposition(), Rework: true},
+		{Name: "blocked native729 first unchanged Rework preserves dependency", FinalMessage: scenariotest.DependencyMessage, WantDisposition: scenariotest.DependencyDisposition(), WantReworkCandidate: true, Rework: true},
 		{Name: "blocked native825 unchanged Rework preserves instance gate blocker", FinalMessage: scenariotest.InstanceMessage, WantDisposition: scenariotest.InstanceDisposition(), WantReworkCandidate: true, Rework: true},
 		{Name: "blocked SSH Rework retains staged source", FinalMessage: scenariotest.InstanceMessage, WantDisposition: scenariotest.InstanceDisposition(), WantReworkCandidate: true, Rework: true, SSH: true, Staged: true},
 	}, scenariotest.Constructors{New: nativechange.NewExecution, Recovered: nativechange.NewRecoveredExecution}, scenariotest.Checks{})

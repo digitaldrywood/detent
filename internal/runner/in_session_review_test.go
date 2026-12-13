@@ -399,6 +399,13 @@ func TestInSessionRemoteCheckToolSubmitsCleanAndDirtySnapshots(t *testing.T) {
 				if runErr == nil {
 					t.Fatalf("expected error, got receipt %+v", receipt)
 				}
+				if !errors.Is(runErr, ErrRemoteValidationInfrastructure) {
+					t.Fatalf("error = %v, want ErrRemoteValidationInfrastructure", runErr)
+				}
+				decision, ok := FailureDecision(runErr)
+				if !ok || decision.Outcome != "instance" {
+					t.Fatalf("FailureDecision(%v) = (%+v, %t), want instance", runErr, decision, ok)
+				}
 				return
 			}
 			if runErr != nil {
@@ -448,8 +455,8 @@ func TestRemoteCheckPollHeartbeat(t *testing.T) {
 
 	exec := &recordingHeartbeatExecution{}
 	req := &RunRequest{WorkAttemptID: 42, Generation: 3, Execution: exec}
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
+	ctx, cancel := context.WithCancelCause(t.Context())
+	defer cancel(nil)
 
 	onPoll := r.remoteCheckPollHeartbeat(ctx, cancel, req, "validation")
 	if onPoll == nil {
@@ -477,8 +484,35 @@ func TestRemoteCheckPollHeartbeat(t *testing.T) {
 	exec.err = ErrExecutionAuthorityUnavailable
 	now = now.Add(remoteCheckHeartbeatInterval)
 	onPoll(ctx, tracker.RemoteCheckJob{Status: tracker.RemoteCheckJobStatusRunning})
-	if ctx.Err() == nil {
-		t.Fatal("expected context cancellation on ErrExecutionAuthorityUnavailable")
+	if !errors.Is(context.Cause(ctx), ErrExecutionAuthorityUnavailable) {
+		t.Fatalf("context.Cause(ctx) = %v, want ErrExecutionAuthorityUnavailable", context.Cause(ctx))
+	}
+}
+
+func TestSourceFinalizationTimeoutCoversRemoteChecks(t *testing.T) {
+	t.Parallel()
+	cfgWithGate := config.Config{
+		Agent: config.Agent{MaxTurnDurationMS: int((15 * time.Minute) / time.Millisecond)},
+	}
+	cfgWithGate.Gate.Run = "make check-landing"
+	cfgWithoutGate := config.Config{
+		Agent: config.Agent{MaxTurnDurationMS: int((15 * time.Minute) / time.Millisecond)},
+	}
+	cfgWithoutGate.Gate.Kind = "artifact"
+	backend := config.AgentBackend{Kind: config.AgentBackendCodex}
+
+	localRunner := &Runner{afterRunTimeout: time.Minute}
+	if got := localRunner.sourceFinalizationTimeout(cfgWithGate, backend); got != 15*time.Minute {
+		t.Fatalf("local sourceFinalizationTimeout() = %s, want 15m", got)
+	}
+
+	remoteRunner := &Runner{afterRunTimeout: time.Minute, remoteCheckClient: &stubRemoteCheckClient{}}
+	if got := remoteRunner.sourceFinalizationTimeout(cfgWithoutGate, backend); got != 15*time.Minute {
+		t.Fatalf("remote without gate sourceFinalizationTimeout() = %s, want 15m", got)
+	}
+	wantRemote := runRemoteCheckDefaultAttempts*(runRemoteCheckQueueTimeout+runRemoteCheckExecutionTimeout) + time.Minute
+	if got := remoteRunner.sourceFinalizationTimeout(cfgWithGate, backend); got != wantRemote {
+		t.Fatalf("remote sourceFinalizationTimeout() = %s, want %s", got, wantRemote)
 	}
 }
 

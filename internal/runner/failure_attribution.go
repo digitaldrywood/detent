@@ -209,7 +209,7 @@ func infrastructureFailureDecision(err error) *tracker.FailureAttribution {
 		}
 	}
 	switch {
-	case errors.Is(err, ErrWorkspacePreparation), errors.As(err, &hook), errors.Is(err, ErrWorkerProcessReap), errors.Is(err, ErrValidatorInfrastructure), errors.Is(err, ErrReviewConversationsUnavailable), errors.As(err, &unavailable), errors.As(err, &implementationReview):
+	case errors.Is(err, ErrWorkspacePreparation), errors.As(err, &hook), errors.Is(err, ErrWorkerProcessReap), errors.Is(err, ErrValidatorInfrastructure), errors.Is(err, ErrRemoteValidationInfrastructure), errors.Is(err, ErrReviewConversationsUnavailable), errors.As(err, &unavailable), errors.As(err, &implementationReview):
 		return &tracker.FailureAttribution{Outcome: "instance", Reason: "typed instance infrastructure failure"}
 	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF), errors.Is(err, io.ErrClosedPipe):
 		return &tracker.FailureAttribution{Outcome: "instance", Reason: "backend transport unavailable"}

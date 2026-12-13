@@ -502,6 +502,8 @@ func deliveredLanding(ctx context.Context, path string, opts LandOptions, base, 
 	return LandResult{Incorporation: incorporation, MergeSHA: merge, BaseRef: target, BaseBefore: base, Method: method}, nil
 }
 
+const noChangeAncestryDepth = "256"
+
 func VerifyNoChangeBase(ctx context.Context, repository, target, reviewedBase string) (LandResult, error) {
 	if repository == "" || target == "" || !validLandingHead(reviewedBase) {
 		return LandResult{}, Refuse(LandRefusalMissingHead, "no-change verification requires the reviewed repository, branch and base")
@@ -513,10 +515,53 @@ func VerifyNoChangeBase(ctx context.Context, repository, target, reviewedBase st
 	if !exists {
 		return LandResult{}, Refuse(LandRefusalMissingHead, "the integration branch is unavailable")
 	}
-	if base != reviewedBase {
-		return LandResult{}, &LandRefusal{Kind: LandRefusalBaseMoved, BaseSHA: base, TargetBranch: target, Reason: "the no-change verification base advanced; verify acceptance on the current base"}
+	if base == reviewedBase {
+		return LandResult{BaseBefore: reviewedBase, BaseRef: target}, nil
 	}
-	return LandResult{BaseBefore: base, BaseRef: target}, nil
+	ancestor, currentBase, err := remoteBranchContainsCommit(ctx, repository, target, reviewedBase)
+	if err != nil {
+		return LandResult{}, err
+	}
+	if !ancestor {
+		return LandResult{}, &LandRefusal{Kind: LandRefusalBaseMoved, BaseSHA: currentBase, TargetBranch: target, Reason: "the no-change verification base advanced; verify acceptance on the current base"}
+	}
+	return LandResult{BaseBefore: reviewedBase, BaseRef: target}, nil
+}
+
+func remoteBranchContainsCommit(ctx context.Context, repository, target, reviewedBase string) (bool, string, error) {
+	scratch, err := changeSourceScratch()
+	if err != nil {
+		return false, "", err
+	}
+	defer func() { _ = os.RemoveAll(scratch) }()
+	if err := gitexec.InitScratch(ctx, scratch, "--bare"); err != nil {
+		return false, "", fmt.Errorf("initialize no-change base check: %w", err)
+	}
+	if _, err := runGitAt(ctx, scratch, "remote", "add", defaultGitRemote, "--", repository); err != nil {
+		return false, "", fmt.Errorf("configure no-change base remote: %w", err)
+	}
+	ref := "refs/heads/" + target
+	if _, err := runGitAt(ctx, scratch, gitexec.RemoteArgs("fetch", "--no-tags", "--no-write-fetch-head", "--depth="+noChangeAncestryDepth, "--filter=tree:0", defaultGitRemote, ref+":"+ref)...); err != nil {
+		return false, "", fmt.Errorf("fetch no-change base ancestry: %w", err)
+	}
+	headOut, err := runGitAt(ctx, scratch, "rev-parse", ref)
+	if err != nil {
+		return false, "", fmt.Errorf("resolve no-change base head: %w", err)
+	}
+	currentBase := strings.TrimSpace(headOut)
+	if currentBase == reviewedBase {
+		return true, currentBase, nil
+	}
+	commits, err := runGitAt(ctx, scratch, "rev-list", ref)
+	if err != nil {
+		return false, "", fmt.Errorf("list no-change base ancestry: %w", err)
+	}
+	for line := range strings.Lines(commits) {
+		if strings.TrimSpace(line) == reviewedBase {
+			return true, currentBase, nil
+		}
+	}
+	return false, currentBase, nil
 }
 
 func (h *Host) VerifyIntegratedChange(ctx context.Context, info model.Info, issue Issue, opts LandOptions, sourceBase, integratedBase string) (LandResult, error) {
@@ -565,9 +610,15 @@ func (h *Host) VerifyIntegratedChange(ctx context.Context, info model.Info, issu
 	}
 	if opts.NoChangeNeeded {
 		if base != sourceBase {
-			return LandResult{}, &LandRefusal{Kind: LandRefusalBaseMoved, BaseSHA: base, TargetBranch: target, Reason: "the no-change verification base advanced; verify acceptance on the current base"}
+			if _, err := runGitAt(ctx, normalized.Path, "merge-base", "--is-ancestor", sourceBase, base); err != nil {
+				var command *gitexec.CommandError
+				if errors.As(err, &command) && command.ExitCode == 1 {
+					return LandResult{}, &LandRefusal{Kind: LandRefusalBaseMoved, BaseSHA: base, TargetBranch: target, Reason: "the no-change verification base advanced; verify acceptance on the current base"}
+				}
+				return LandResult{}, fmt.Errorf("verify no-change base ancestry: %w", err)
+			}
 		}
-		return LandResult{BaseBefore: base, BaseRef: target}, nil
+		return LandResult{BaseBefore: sourceBase, BaseRef: target}, nil
 	}
 	ancestries := [][2]string{{sourceBase, integratedBase}, {sourceBase, opts.HeadSHA}}
 	if integratedBase != opts.HeadSHA {
@@ -792,7 +843,9 @@ func classifyLandingPush(err error, target string) error {
 		return refuse(LandRefusalProtected)
 	case strings.Contains(output, "fetch first"),
 		strings.Contains(output, "non-fast-forward"),
-		strings.Contains(output, "stale info"):
+		strings.Contains(output, "stale info"),
+		strings.Contains(output, "cannot lock ref"),
+		strings.Contains(output, "failed to update ref"):
 		return refuse(LandRefusalBaseMoved)
 	case strings.Contains(output, "permission denied"),
 		strings.Contains(output, "authentication failed"),
