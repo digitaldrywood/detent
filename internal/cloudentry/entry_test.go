@@ -477,7 +477,7 @@ func TestSharedEntryBoundaries(t *testing.T) {
 						t.Fatalf("tenant failure = %d: %s", response.StatusCode, response.Body)
 					}
 					if request.html {
-						assertEntryFallback(t, alice, response.Body)
+						assertEntryFallback(t, alice, response.Body, "alice@example.test")
 						if !strings.HasPrefix(response.Header.Get("Content-Type"), "text/html") || !strings.Contains(response.Body, `href="`+strings.ReplaceAll(request.path, "&", "&amp;")+`" class="entry-button entry-primary">Try again`) {
 							t.Fatalf("browser failure lost HTML or retry path: %s", response.Body)
 						}
