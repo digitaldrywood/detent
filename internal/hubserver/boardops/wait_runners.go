@@ -33,6 +33,7 @@ type RunnerWaiter struct {
 	sequence       int64
 	grantVersion   string
 	states         []workpage.RunnerWaitState
+	observedAt     time.Time
 	nextTransition time.Time
 	key            []byte
 	revalidate     func(context.Context, hubscope.NativeScope) (hubscope.NativeScope, error)
@@ -54,18 +55,19 @@ func (w *RunnerWaiter) Deliver(outcome RunnerWaitOutcome) {
 	}
 }
 
-func (w *RunnerWaiter) Position() (int64, string, []workpage.RunnerWaitState) {
+func (w *RunnerWaiter) Position() (int64, string, []workpage.RunnerWaitState, time.Time) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	return w.sequence, w.grantVersion, slices.Clone(w.states)
+	return w.sequence, w.grantVersion, slices.Clone(w.states), w.observedAt
 }
 
-func (w *RunnerWaiter) Advance(sequence int64, grantVersion string, states []workpage.RunnerWaitState, nextTransition time.Time) {
+func (w *RunnerWaiter) Advance(sequence int64, grantVersion string, states []workpage.RunnerWaitState, nextTransition, observedAt time.Time) {
 	w.mu.Lock()
 	w.sequence = sequence
 	w.grantVersion = grantVersion
 	w.states = slices.Clone(states)
 	w.nextTransition = nextTransition
+	w.observedAt = observedAt
 	w.mu.Unlock()
 }
 
@@ -93,6 +95,7 @@ type runnerWaitCheckOutput struct {
 	sequence       int64
 	grantVersion   string
 	states         []workpage.RunnerWaitState
+	observedAt     time.Time
 	nextTransition time.Time
 }
 
@@ -270,10 +273,14 @@ func (s *Service) executeRunnerWaitForChanges(ctx context.Context, call operator
 	since := int64(0)
 	expectedGrant := ""
 	var cursorStates []workpage.RunnerWaitState
+	var cursorObservedAt time.Time
 	if hasCursor {
 		since = decoded.Sequence
 		expectedGrant = decoded.GrantVersion
 		cursorStates = decoded.Runners
+		if decoded.Expires > 0 {
+			cursorObservedAt = time.Unix(decoded.Expires, 0).UTC().Add(-workpage.WaitCursorTTL)
+		}
 	}
 
 	timeoutSeconds := operatortool.DefaultWaitSeconds
@@ -281,7 +288,7 @@ func (s *Service) executeRunnerWaitForChanges(ctx context.Context, call operator
 		timeoutSeconds = *args.TimeoutSeconds
 	}
 
-	out, err := s.checkRunnerWaitForChanges(ctx, scope, canonicalIDs, since, expectedGrant, cursorStates, hasCursor, expired, waitScanPageSize, key, hooks.WorkPage)
+	out, err := s.checkRunnerWaitForChanges(ctx, scope, canonicalIDs, since, expectedGrant, cursorStates, cursorObservedAt, hasCursor, expired, waitScanPageSize, key, hooks.WorkPage)
 	if err != nil {
 		return operatortool.Result{}, safeWaitError(err)
 	}
@@ -297,6 +304,7 @@ func (s *Service) executeRunnerWaitForChanges(ctx context.Context, call operator
 		sequence:       out.sequence,
 		grantVersion:   out.grantVersion,
 		states:         slices.Clone(out.states),
+		observedAt:     out.observedAt,
 		nextTransition: out.nextTransition,
 		key:            key,
 		revalidate:     hooks.RevalidateRunner,
@@ -354,7 +362,7 @@ func (s *Service) executeRunnerWaitForChanges(ctx context.Context, call operator
 			}
 			timeoutScope = revalidated
 		}
-		seq, grant, states := waiter.Position()
+		seq, grant, states, _ := waiter.Position()
 		timeoutResult, err := s.recheckRunnerWaitTimeout(ctx, timeoutScope, canonicalIDs, seq, grant, states, key, hooks.WorkPage)
 		if err != nil {
 			return operatortool.Result{}, safeWaitError(err)
@@ -364,7 +372,7 @@ func (s *Service) executeRunnerWaitForChanges(ctx context.Context, call operator
 }
 
 func (s *Service) DeliverRunnerWaiter(ctx context.Context, scope hubscope.NativeScope, w *RunnerWaiter, pageSize int, wp *workpage.Service) (int64, string, time.Time, bool, bool, error) {
-	seq, grant, states := w.Position()
+	seq, grant, states, observedAt := w.Position()
 	if w.revalidate != nil {
 		var err error
 		scope, err = w.revalidate(ctx, scope)
@@ -372,7 +380,7 @@ func (s *Service) DeliverRunnerWaiter(ctx context.Context, scope hubscope.Native
 			return seq, grant, w.NextTransition(), false, false, err
 		}
 	}
-	out, err := s.checkRunnerWaitForChanges(ctx, scope, w.canonicalIDs, seq, grant, states, true, false, min(pageSize, corestore.MaxPageSize), w.key, wp)
+	out, err := s.checkRunnerWaitForChanges(ctx, scope, w.canonicalIDs, seq, grant, states, observedAt, true, false, min(pageSize, corestore.MaxPageSize), w.key, wp)
 	if err != nil {
 		return seq, grant, w.NextTransition(), false, false, err
 	}
@@ -380,7 +388,7 @@ func (s *Service) DeliverRunnerWaiter(ctx context.Context, scope hubscope.Native
 		w.Deliver(RunnerWaitOutcome{Result: out.result})
 		return out.sequence, out.grantVersion, out.nextTransition, true, false, nil
 	}
-	w.Advance(out.sequence, out.grantVersion, out.states, out.nextTransition)
+	w.Advance(out.sequence, out.grantVersion, out.states, out.nextTransition, out.observedAt)
 	return out.sequence, out.grantVersion, out.nextTransition, false, out.more, nil
 }
 
@@ -510,6 +518,7 @@ func (s *Service) checkRunnerWaitForChanges(
 	since int64,
 	expectedGrant string,
 	cursorStates []workpage.RunnerWaitState,
+	cursorObservedAt time.Time,
 	hasCursor bool,
 	cursorExpired bool,
 	pageSize int,
@@ -536,6 +545,7 @@ func (s *Service) checkRunnerWaitForChanges(
 	var head runnerstore.ChangeSequence
 	var grantVersion string
 	var workingStates []workpage.RunnerWaitState
+	var observedNow time.Time
 
 	indexByID := make(map[string]int, len(canonicalIDs))
 	for i, id := range canonicalIDs {
@@ -562,6 +572,7 @@ func (s *Service) checkRunnerWaitForChanges(
 		head = state.Head
 		grantVersion = runnerAccessVersion(out.scope)
 		now := s.deps.Clock().UTC()
+		observedNow = now
 
 		records, err := reader.RunnerWaitRecords(ctx, canonicalIDs, now)
 		if err != nil {
@@ -689,7 +700,9 @@ func (s *Service) checkRunnerWaitForChanges(
 					nextObs.OccupiedSlots = *d.OccupiedSlots
 				} else if isOccupiedDelta {
 					if futureOccupiedChanges[d.RunnerID] > 0 || len(deltas) == limit ||
-						(hasRec && !rec.LatestExpiredLeaseAt.IsZero() && rec.LatestExpiredLeaseAt.After(d.OccurredAt)) {
+						(hasRec && !rec.LatestExpiredLeaseAt.IsZero() &&
+							(rec.LatestExpiredLeaseAt.After(d.OccurredAt) ||
+								(!isOccupiedExpired && !cursorObservedAt.IsZero() && rec.LatestExpiredLeaseAt.After(cursorObservedAt)))) {
 						resyncRequired, resyncReason, since, workingStates = true, "history_gap", head.Sequence, currentStates
 						changes = []operatortool.RunnerChange{}
 						break
@@ -807,6 +820,11 @@ func (s *Service) checkRunnerWaitForChanges(
 	out.states = workingStates
 	out.hasChanges = len(changes) > 0
 	out.more = !resyncRequired && !out.hasChanges && since < head.Sequence
+	if out.more {
+		out.observedAt = cursorObservedAt
+	} else {
+		out.observedAt = observedNow
+	}
 	out.result = operatortool.RunnerWaitForChangesResult{
 		Cursor:         encoded,
 		Sequence:       since,

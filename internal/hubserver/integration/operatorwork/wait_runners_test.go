@@ -2163,7 +2163,7 @@ func TestWaitForRunnerChangesZeroCapacityLandingBatchGrouping(t *testing.T) {
 	t.Parallel()
 	var mu sync.Mutex
 	var waitTimers []chan time.Time
-	h, _ := newHostedRunnerWait(t, func(cfg *hubfixture.Config) {
+	h, clk := newHostedRunnerWait(t, func(cfg *hubfixture.Config) {
 		*cfg = hubserver.WithDeps(*cfg, hubdeps.Deps{
 			DashboardDelivery: &hubdeps.DashboardDelivery{
 				NewTimer: func(dur time.Duration) hubdeps.Timer {
@@ -2633,5 +2633,220 @@ func TestWaitForRunnerChangesZeroCapacityLandingBatchGrouping(t *testing.T) {
 	afterLane := decodeRunnerWaitMCPResult(t, afterLaneReply)
 	if afterLane.ResyncRequired || len(afterLane.Changes) != 1 || afterLane.Changes[0].OccupiedSlots != 3 || !slices.Contains(afterLane.Changes[0].ChangedFields, "occupied_slots") {
 		t.Fatalf("after moving grouped Merging item to Todo = %+v, want occupied_slots=3", afterLane)
+	}
+
+	r3 := seedWaitRunner(t, h, "landing_group_expire_3", 4, "0.210.0")
+	r3Now := clk.Now().UTC()
+	var expItem1, expItem2 corestore.WorkItem
+	if err := h.Repository.WriteTenant(t.Context(), h.Primary, corestore.Serving, func(w tenantstore.Writer) error {
+		todo := "Todo"
+		ordItem, err := w.CreateWorkItem(t.Context(), corestore.WorkItem{
+			OrganizationID:    h.Primary,
+			ProjectID:         h.Project,
+			NativeID:          "wi_expire_split_ord_409",
+			Number:            409,
+			Revision:          1,
+			Title:             "Example ordinary lease item 409",
+			WorkflowStateName: &todo,
+			CreatedAt:         r3Now,
+			UpdatedAt:         r3Now,
+			LastActivityAt:    r3Now,
+		})
+		if err != nil {
+			return err
+		}
+		if _, err := w.Claim(t.Context(), leasestore.Claim{
+			IssueID:          ordItem.ID,
+			ExpectedRevision: ordItem.Revision,
+			MachineID:        string(r3.machineID),
+			RunnerID:         r3.runnerID,
+			SessionID:        "sess-expire-split-ord",
+			LeaseID:          "lease_expire_split_ord",
+			TTL:              2 * time.Minute,
+		}); err != nil {
+			return err
+		}
+
+		merging := "Merging"
+		expItem1, err = w.CreateWorkItem(t.Context(), corestore.WorkItem{
+			OrganizationID:    h.Primary,
+			ProjectID:         h.Project,
+			NativeID:          "wi_expire_split_land_410",
+			Number:            410,
+			Revision:          1,
+			Title:             "Example landing group item 410",
+			WorkflowStateName: &merging,
+			CreatedAt:         r3Now,
+			UpdatedAt:         r3Now,
+			LastActivityAt:    r3Now,
+		})
+		if err != nil {
+			return err
+		}
+		if _, err := w.Claim(t.Context(), leasestore.Claim{
+			IssueID:          expItem1.ID,
+			ExpectedRevision: expItem1.Revision,
+			MachineID:        string(r3.machineID),
+			RunnerID:         r3.runnerID,
+			SessionID:        "landing/batch-expire/a",
+			LeaseID:          "lease_expire_split_land_1",
+			TTL:              10 * time.Minute,
+		}); err != nil {
+			return err
+		}
+
+		expItem2, err = w.CreateWorkItem(t.Context(), corestore.WorkItem{
+			OrganizationID:    h.Primary,
+			ProjectID:         h.Project,
+			NativeID:          "wi_expire_split_land_411",
+			Number:            411,
+			Revision:          1,
+			Title:             "Example landing group item 411",
+			WorkflowStateName: &merging,
+			CreatedAt:         r3Now,
+			UpdatedAt:         r3Now,
+			LastActivityAt:    r3Now,
+		})
+		if err != nil {
+			return err
+		}
+		_, err = w.Claim(t.Context(), leasestore.Claim{
+			IssueID:          expItem2.ID,
+			ExpectedRevision: expItem2.Revision,
+			MachineID:        string(r3.machineID),
+			RunnerID:         r3.runnerID,
+			SessionID:        "landing/batch-expire/b",
+			LeaseID:          "lease_expire_split_land_2",
+			TTL:              10 * time.Minute,
+		})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	seedChange("chg_expire_split_410", "ver_expire_split_410", expItem1.NativeID)
+	seedChange("chg_expire_split_411", "ver_expire_split_411", expItem2.NativeID)
+	if err := h.Repository.WriteTenant(t.Context(), h.Primary, corestore.Serving, func(w tenantstore.Writer) error {
+		if err := w.LinkIssue(t.Context(), eventstore.Link{
+			OrganizationID: h.Primary,
+			ProjectID:      h.Project,
+			WorkItemID:     expItem1.NativeID,
+			ChangeID:       "chg_expire_split_410",
+		}); err != nil {
+			return err
+		}
+		return w.LinkIssue(t.Context(), eventstore.Link{
+			OrganizationID: h.Primary,
+			ProjectID:      h.Project,
+			WorkItemID:     expItem2.NativeID,
+			ChangeID:       "chg_expire_split_411",
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	readOccupied := func(runnerID string) int {
+		t.Helper()
+		var occupied int
+		at := clk.Now().UTC()
+		if err := h.Repository.ReadTenantSnapshot(t.Context(), h.Primary, corestore.Serving, func(r tenantstore.Reader) error {
+			reader, ok := r.(runnerstore.RunnerChangeReader)
+			if !ok {
+				return fmt.Errorf("missing RunnerChangeReader")
+			}
+			recs, err := reader.RunnerWaitRecords(t.Context(), []string{runnerID}, at)
+			if err != nil {
+				return err
+			}
+			if len(recs) != 1 {
+				return fmt.Errorf("records = %d, want 1", len(recs))
+			}
+			obs, _ := recs[0].Observe(at)
+			occupied = obs.OccupiedSlots
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return occupied
+	}
+	if got := readOccupied(r3.runnerID); got != 2 {
+		t.Fatalf("initial r3 occupied_slots = %d, want 2", got)
+	}
+
+	expireSplitBootReply, err := waitMCPCallWithContext(t.Context(), h.Handler(), mcpPath, token, operatortool.WaitForChangesArguments{
+		RunnerIDs:      []string{r3.runnerID},
+		TimeoutSeconds: &zero,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cExpireSplit := decodeRunnerWaitMCPResult(t, expireSplitBootReply)
+
+	step := runnerauth.HeartbeatTimeout / 2
+	for remaining := 3 * time.Minute; remaining > 0; {
+		d := min(remaining, step)
+		clk.Advance(d)
+		if err := h.Repository.WriteTenant(t.Context(), h.Primary, corestore.Serving, func(w tenantstore.Writer) error {
+			rec, err := w.RunnerIdentity(t.Context(), r3.runnerID)
+			if err != nil {
+				return err
+			}
+			rec.LastHeartbeatAt = clk.Now().UTC()
+			return w.UpdateRunnerIdentity(t.Context(), rec)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		remaining -= d
+	}
+	if got := readOccupied(r3.runnerID); got != 1 {
+		t.Fatalf("after ordinary lease expiry r3 occupied_slots = %d, want 1", got)
+	}
+
+	if err := h.Repository.WriteTenant(t.Context(), h.Primary, corestore.Serving, func(w tenantstore.Writer) error {
+		cur, err := w.WorkItem(t.Context(), h.Project, expItem2.NativeID)
+		if err != nil {
+			return err
+		}
+		todo := "Todo"
+		cur.WorkflowStateName = &todo
+		_, err = w.UpdateWorkItem(t.Context(), cur)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := readOccupied(r3.runnerID); got != 2 {
+		t.Fatalf("after splitting landing group r3 occupied_slots = %d, want 2", got)
+	}
+
+	expireSplitReplayReply, err := waitMCPCallWithContext(t.Context(), h.Handler(), mcpPath, token, operatortool.WaitForChangesArguments{
+		RunnerIDs:      []string{r3.runnerID},
+		Cursor:         cExpireSplit.Cursor,
+		TimeoutSeconds: &zero,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	expireSplitReplay := decodeRunnerWaitMCPResult(t, expireSplitReplayReply)
+	if expireSplitReplay.ResyncRequired {
+		if expireSplitReplay.ResyncReason != "history_gap" || expireSplitReplay.Cursor == "" || len(expireSplitReplay.Changes) != 0 {
+			t.Fatalf("replay after expiry + landing group split = %+v, want history_gap with usable cursor and no changes", expireSplitReplay)
+		}
+		afterExpireSplitResyncReply, err := waitMCPCallWithContext(t.Context(), h.Handler(), mcpPath, token, operatortool.WaitForChangesArguments{
+			RunnerIDs:      []string{r3.runnerID},
+			Cursor:         expireSplitReplay.Cursor,
+			TimeoutSeconds: &zero,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		afterExpireSplitResync := decodeRunnerWaitMCPResult(t, afterExpireSplitResyncReply)
+		if afterExpireSplitResync.ResyncRequired || len(afterExpireSplitResync.Changes) != 0 {
+			t.Fatalf("after expiry + landing group split resync = %+v, want idle", afterExpireSplitResync)
+		}
+	} else {
+		if len(expireSplitReplay.Changes) != 2 ||
+			expireSplitReplay.Changes[0].OccupiedSlots != 1 || !slices.Contains(expireSplitReplay.Changes[0].ChangedFields, "occupied_slots") ||
+			expireSplitReplay.Changes[1].OccupiedSlots != 2 || !slices.Contains(expireSplitReplay.Changes[1].ChangedFields, "occupied_slots") {
+			t.Fatalf("replay after expiry + landing group split = %+v, want ordered occupied_slots 1 then 2 or history_gap", expireSplitReplay)
+		}
 	}
 }
