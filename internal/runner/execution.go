@@ -1661,6 +1661,14 @@ func (r *Runner) nativeWorkTimeout(cfg config.Config, backend config.AgentBacken
 	return max(r.afterRunTimeout, workBudget, validatorTimeout)
 }
 
+func (r *Runner) sourceFinalizationTimeout(cfg config.Config, backend config.AgentBackend) time.Duration {
+	timeout := r.nativeWorkTimeout(cfg, backend, 0)
+	if r.remoteCheckClient != nil && gate.Effective(cfg.Gate).Run != "" {
+		timeout = max(timeout, runRemoteCheckDefaultAttempts*(runRemoteCheckQueueTimeout+runRemoteCheckExecutionTimeout)+r.afterRunTimeout)
+	}
+	return timeout
+}
+
 func prepareNoChangeReviewWorkspace(ctx context.Context, req RunRequest, input NativeValidation) (*retainedReviewWorkspace, func() error, error) {
 	noop := func() error { return nil }
 	if input.NoChange == nil || input.Version == nil || req.retainedReview == nil {
