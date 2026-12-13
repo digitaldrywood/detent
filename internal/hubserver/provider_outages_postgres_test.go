@@ -1,19 +1,65 @@
 package hubserver
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 	"unicode/utf8"
 
+	"github.com/digitaldrywood/detent/internal/hubserver/claimstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/leasestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/providercapacity"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
+	"github.com/digitaldrywood/detent/internal/testenv"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
+
+type probeClaimReleaseRaceRepository struct {
+	tenantstore.Repository
+	targetScope providercapacity.OutageScope
+	beforeClaim chan struct{}
+	resume      chan struct{}
+	once        sync.Once
+}
+
+func (r *probeClaimReleaseRaceRepository) WriteTenant(ctx context.Context, organization tracker.OrganizationID, workload corestore.Workload, fn func(tenantstore.Writer) error) error {
+	return r.Repository.WriteTenant(ctx, organization, workload, func(w tenantstore.Writer) error {
+		return fn(probeClaimReleaseRaceWriter{Writer: w, owner: r})
+	})
+}
+
+func (r *probeClaimReleaseRaceRepository) ReadTenantSnapshot(ctx context.Context, organization tracker.OrganizationID, workload corestore.Workload, fn func(tenantstore.Reader) error) error {
+	return r.Repository.(tenantstore.SnapshotRepository).ReadTenantSnapshot(ctx, organization, workload, fn)
+}
+
+type probeClaimReleaseRaceWriter struct {
+	tenantstore.Writer
+	owner *probeClaimReleaseRaceRepository
+}
+
+func (w probeClaimReleaseRaceWriter) LockLease(ctx context.Context, leaseID string) (leasestore.Lease, error) {
+	return w.Writer.(leasestore.FencedLeaseLocker).LockLease(ctx, leaseID)
+}
+
+func (w probeClaimReleaseRaceWriter) ClaimProviderOutageProbe(ctx context.Context, claim claimstore.ProviderOutageProbeClaim) (providercapacity.Outage, error) {
+	if claim.Scope.Normalize() == w.owner.targetScope.Normalize() {
+		w.owner.once.Do(func() { close(w.owner.beforeClaim) })
+		select {
+		case <-w.owner.resume:
+		case <-ctx.Done():
+			return providercapacity.Outage{}, ctx.Err()
+		}
+	}
+	return w.Writer.ClaimProviderOutageProbe(ctx, claim)
+}
 
 func TestProviderOutagesAndProbeRecoveryAcrossRunnersAndTenantsPostgres(t *testing.T) {
 	t.Parallel()
@@ -1959,6 +2005,150 @@ func TestProviderOutagesAndProbeRecoveryAcrossRunnersAndTenantsPostgres(t *testi
 			ScopeFilter: scope.BackendID,
 		})
 		requireNativeStatus(t, clearRec, http.StatusOK)
+	})
+
+	t.Run("concurrent lease release leaves no active probe owned by released lease", func(t *testing.T) {
+		raceScope := providercapacity.OutageScope{BackendID: "probe-release-race-backend", BackendKind: "codex", Provider: "openai"}
+		raceIssue := tenantA.create(t, "tenant-a-probe-release-race")
+
+		reportRec := performHubAPIRequest(t, tenantA.service, http.MethodPost, tenantA.base+"/provider-outages", runnerA1.redemption.Credential, tracker.ProviderOutageMutation{
+			Action:    "report",
+			Scope:     raceScope,
+			Kind:      "http_503",
+			ErrorType: "provider_outage",
+			Reason:    "race test outage",
+		})
+		requireNativeStatus(t, reportRec, http.StatusOK)
+		var reported tracker.ProviderOutageMutationResponse
+		decodeHubResponse(t, reportRec, &reported)
+		if reported.Outage == nil || reported.Outage.NextProbeAt.IsZero() {
+			t.Fatalf("reported race outage missing NextProbeAt: %+v", reported)
+		}
+
+		setNow(reported.Outage.NextProbeAt)
+		publishAll()
+
+		claimRec := performHubAPIRequest(t, tenantA.service, http.MethodPost, tenantA.base+"/claims", runnerA1.redemption.Credential, tracker.NativeClaim{
+			PolicyID:      hubTestPolicy().ID,
+			WorkItemID:    raceIssue.WorkItemID,
+			MachineID:     runnerA1.binding.MachineID,
+			SessionID:     "probe-release-race-session",
+			TTLSeconds:    300,
+			ProtocolMajor: 2,
+			Capabilities:  []string{"native_issues", "scoped_collaboration", tracker.NativeExecutionCapability, tracker.NativeProviderCapacityCapability},
+			ProviderCandidates: []tracker.NativeCapacityCandidate{{
+				WorkItemID:  raceIssue.WorkItemID,
+				Revision:    raceIssue.Revision,
+				Requirement: providercapacity.Requirement{Role: "implement", Backend: "claude_code", Model: "claude-model"},
+			}},
+		})
+		requireNativeStatus(t, claimRec, http.StatusOK)
+		var raceLease tracker.NativeLease
+		decodeHubResponse(t, claimRec, &raceLease)
+
+		race := &probeClaimReleaseRaceRepository{
+			Repository:  tenantA.service.config.TenantRepository,
+			targetScope: raceScope,
+			beforeClaim: make(chan struct{}),
+			resume:      make(chan struct{}),
+		}
+		raceService := cloneServiceWithTenantRepository(t, tenantA.service, race)
+		admin := hostedPostgresAdmin(t, tenantA.service)
+
+		var resumeOnce sync.Once
+		resumeClaim := func() { resumeOnce.Do(func() { close(race.resume) }) }
+
+		claimDone := make(chan struct{})
+		releaseDone := make(chan struct{})
+		claimResp := make(chan *httptest.ResponseRecorder, 1)
+		releaseErr := make(chan error, 1)
+		releaseStarted := false
+		defer func() {
+			resumeClaim()
+			<-claimDone
+			if releaseStarted {
+				<-releaseDone
+			}
+			clearRec := performHubAPIRequest(t, tenantA.service, http.MethodPost, tenantA.base+"/provider-outages", runnerA1.redemption.Credential, tracker.ProviderOutageMutation{
+				Action:      "clear",
+				ScopeFilter: raceScope.BackendID,
+			})
+			if clearRec.Code != http.StatusOK {
+				t.Errorf("clear race outage status = %d, want 200", clearRec.Code)
+			}
+		}()
+
+		go func() {
+			defer close(claimDone)
+			claimResp <- performHubAPIRequest(t, raceService, http.MethodPost, tenantA.base+"/provider-outages", runnerA1.redemption.Credential, tracker.ProviderOutageMutation{
+				Action:       "claim_probe",
+				Scope:        raceScope,
+				ProbeIssueID: string(raceIssue.WorkItemID),
+				LeaseID:      raceLease.ID,
+				FencingToken: int64(raceLease.FencingToken),
+			})
+		}()
+
+		select {
+		case <-race.beforeClaim:
+		case rec := <-claimResp:
+			t.Fatalf("claim_probe finished before probe write barrier: status=%d body=%s", rec.Code, rec.Body.String())
+		}
+
+		releaseStarted = true
+		go func() {
+			defer close(releaseDone)
+			releaseErr <- tenantA.service.config.TenantRepository.WriteTenant(t.Context(), tenantA.project.OrganizationID, corestore.Background, func(w tenantstore.Writer) error {
+				_, err := w.Release(t.Context(), leasestore.Fence{LeaseID: string(raceLease.ID), FencingToken: int64(raceLease.FencingToken)}, "cancelled")
+				return err
+			})
+		}()
+
+		releaseCompletedEarly := false
+		testenv.WaitUntil(t, testenv.WaitContext(t, t.Context()), func() error {
+			select {
+			case <-releaseDone:
+				releaseCompletedEarly = true
+				return nil
+			default:
+			}
+			var waiting bool
+			if err := admin.QueryRowContext(t.Context(), `SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND pid<>pg_backend_pid() AND wait_event_type='Lock' AND query LIKE '%MutateLeaseCommand%')`).Scan(&waiting); err != nil {
+				return err
+			}
+			if !waiting {
+				return fmt.Errorf("release has not reached the lease lock")
+			}
+			return nil
+		})
+
+		resumeClaim()
+		cRec := <-claimResp
+		if err := <-releaseErr; err != nil {
+			t.Fatalf("concurrent lease release failed: %v", err)
+		}
+		if cRec.Code != http.StatusOK && cRec.Code != http.StatusConflict {
+			t.Fatalf("claim_probe status = %d, want 200 or 409: %s", cRec.Code, cRec.Body.String())
+		}
+		if releaseCompletedEarly {
+			t.Errorf("lease release committed before claim_probe released its lease lock")
+		}
+
+		var after tracker.ProviderOutageList
+		decodeHubResponse(t, performHubAPIRequest(t, tenantA.service, http.MethodGet, tenantA.base+"/provider-outages", runnerA2.redemption.Credential, nil), &after)
+		var found *providercapacity.Outage
+		for i := range after.Items {
+			if after.Items[i].Scope == raceScope {
+				found = &after.Items[i]
+				break
+			}
+		}
+		if found == nil {
+			t.Fatalf("race outage missing after release: %+v", after.Items)
+		}
+		if found.ProbeLeaseID == string(raceLease.ID) || found.ProbeDueReason == "probe_claimed" || !found.ProbeEligible {
+			t.Fatalf("completed release left active probe owned by released lease: %+v", found)
+		}
 	})
 
 }

@@ -14,6 +14,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
+	"github.com/digitaldrywood/detent/internal/hubserver/leasestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/providercapacity"
 	"github.com/digitaldrywood/detent/internal/tracker"
@@ -310,10 +311,7 @@ func (d Deps) MutateProviderOutageTenant(ctx context.Context, scope hubscope.Nat
 			}
 			expiresAt := now.Add(ttl)
 			if leaseID != "" {
-				lease, err := w.Lease(ctx, leaseID)
-				if errors.Is(err, corestore.ErrNotFound) {
-					return ProviderWait("provider_probe_stale", "Provider outage probe lease is no longer active")
-				}
+				lease, err := lockProbeLease(ctx, w, leaseID)
 				if err != nil {
 					return err
 				}
@@ -455,6 +453,21 @@ func (d Deps) MutateProviderOutageTenant(ctx context.Context, scope hubscope.Nat
 	return response, nil
 }
 
+func lockProbeLease(ctx context.Context, w tenantstore.Writer, leaseID string) (leasestore.Lease, error) {
+	locker, ok := w.(leasestore.FencedLeaseLocker)
+	if !ok {
+		return leasestore.Lease{}, hubapi.NativeRunEventStorageUnavailable()
+	}
+	lease, err := locker.LockLease(ctx, leaseID)
+	if errors.Is(err, corestore.ErrNotFound) || errors.Is(err, tracker.ErrLeaseNotFound) {
+		return leasestore.Lease{}, ProviderWait("provider_probe_stale", "Provider outage probe lease is no longer active")
+	}
+	if err != nil {
+		return leasestore.Lease{}, err
+	}
+	return lease, nil
+}
+
 func validateActiveProbeLease(ctx context.Context, w tenantstore.Writer, leaseID string, fencingToken int64, now time.Time) error {
 	if leaseID == "" {
 		return nil
@@ -462,10 +475,7 @@ func validateActiveProbeLease(ctx context.Context, w tenantstore.Writer, leaseID
 	if fencingToken <= 0 {
 		return ProviderWait("provider_probe_stale", "Provider outage probe lease is expired or stale")
 	}
-	lease, err := w.Lease(ctx, leaseID)
-	if errors.Is(err, corestore.ErrNotFound) {
-		return ProviderWait("provider_probe_stale", "Provider outage probe lease is no longer active")
-	}
+	lease, err := lockProbeLease(ctx, w, leaseID)
 	if err != nil {
 		return err
 	}
