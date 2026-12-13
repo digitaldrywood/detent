@@ -742,6 +742,69 @@ func TestRunnerCheckoutRetentionPreservationGuards(t *testing.T) {
 			},
 		},
 		{
+			name: "locally authored pre-commit hook",
+			setup: func(t *testing.T, _, _, _, clonePath string) (map[string]struct{}, workspace.ProcessSource, func()) {
+				hookPath := filepath.Join(clonePath, ".git", "hooks", "pre-commit")
+				if err := os.MkdirAll(filepath.Dir(hookPath), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(hookPath, []byte("#!/bin/sh\necho local-hook\n"), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if status := strings.TrimSpace(runDoctorWorkflowSourceGit(t, clonePath, "status", "--porcelain", "--untracked-files=all", "--ignored")); status != "" {
+					t.Fatalf("expected clean status with local pre-commit hook, got %q", status)
+				}
+				return nil, nil, nil
+			},
+			verifySurvived: func(t *testing.T, _, clonePath string) {
+				raw, err := os.ReadFile(filepath.Join(clonePath, ".git", "hooks", "pre-commit"))
+				if err != nil || string(raw) != "#!/bin/sh\necho local-hook\n" {
+					t.Fatalf("locally authored pre-commit hook did not survive: %q, %v", raw, err)
+				}
+			},
+		},
+		{
+			name: "local core.hooksPath configuration",
+			setup: func(t *testing.T, _, _, _, clonePath string) (map[string]struct{}, workspace.ProcessSource, func()) {
+				hookPath := filepath.Join(clonePath, ".git", "custom-hooks", "pre-commit")
+				if err := os.MkdirAll(filepath.Dir(hookPath), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(hookPath, []byte("#!/bin/sh\necho custom-hooks-path\n"), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				runDoctorWorkflowSourceGit(t, clonePath, "config", "--local", "core.hooksPath", ".git/custom-hooks")
+				return nil, nil, nil
+			},
+			verifySurvived: func(t *testing.T, _, clonePath string) {
+				raw, err := os.ReadFile(filepath.Join(clonePath, ".git", "custom-hooks", "pre-commit"))
+				if err != nil || string(raw) != "#!/bin/sh\necho custom-hooks-path\n" {
+					t.Fatalf("custom hooksPath hook did not survive: %q, %v", raw, err)
+				}
+			},
+		},
+		{
+			name: "interrupted staging with locally authored pre-commit hook",
+			setup: func(t *testing.T, _, origin, workspaceRoot, clonePath string) (map[string]struct{}, workspace.ProcessSource, func()) {
+				staging := createInterruptedStagingWithIdentityFixture(t, workspaceRoot, "local-pre-commit-hook", clonePath, "prj_target", repo, origin, cloneURL)
+				hookPath := filepath.Join(staging, "checkout", ".git", "hooks", "pre-commit")
+				if err := os.MkdirAll(filepath.Dir(hookPath), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(hookPath, []byte("#!/bin/sh\necho staging-hook\n"), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				return map[string]struct{}{"prj_target": {}}, nil, nil
+			},
+			verifySurvived: func(t *testing.T, base, _ string) {
+				hookPath := filepath.Join(base, "workspaces", workspace.CheckoutStagingPrefix+"local-pre-commit-hook", "checkout", ".git", "hooks", "pre-commit")
+				raw, err := os.ReadFile(hookPath)
+				if err != nil || string(raw) != "#!/bin/sh\necho staging-hook\n" {
+					t.Fatalf("interrupted staging pre-commit hook did not survive: %q, %v", raw, err)
+				}
+			},
+		},
+		{
 			name:        "clean detached runner clone retires",
 			wantRetired: true,
 		},

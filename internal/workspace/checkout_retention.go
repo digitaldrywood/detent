@@ -1001,6 +1001,9 @@ func gitDirRefsSafeToRetire(ctx context.Context, ceiling, gitDir string, provisi
 	if hasInProgressGitState(gitDir) {
 		return false
 	}
+	if !gitDirHooksSafeToRetire(ctx, ceiling, gitDir) {
+		return false
+	}
 	if _, err := runCheckoutRetentionGit(ctx, ceiling, gitDir, "--git-dir="+gitDir, "rev-parse", "--verify", "--quiet", "refs/stash"); err == nil {
 		return false
 	}
@@ -1265,6 +1268,54 @@ func hasInProgressGitState(gitDir string) bool {
 	return false
 }
 
+func gitDirHooksSafeToRetire(ctx context.Context, ceiling, gitDir string) bool {
+	hooksDir := filepath.Join(gitDir, "hooks")
+	info, err := os.Lstat(hooksDir)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return false
+		}
+	} else {
+		if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+			return false
+		}
+		entries, err := os.ReadDir(hooksDir)
+		if err != nil {
+			return false
+		}
+		for _, entry := range entries {
+			if entry.Type()&os.ModeSymlink != 0 || !entry.Type().IsRegular() {
+				return false
+			}
+			if !strings.HasSuffix(entry.Name(), ".sample") {
+				return false
+			}
+		}
+	}
+	configPath := filepath.Join(gitDir, "config")
+	configInfo, err := os.Lstat(configPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return true
+	}
+	if err != nil || !configInfo.Mode().IsRegular() {
+		return false
+	}
+	configOut, err := runCheckoutRetentionGit(ctx, ceiling, gitDir, "config", "--file", configPath, "--includes", "--list", "-z")
+	if err != nil {
+		return false
+	}
+	for _, entry := range strings.Split(configOut, "\x00") {
+		if entry == "" {
+			continue
+		}
+		key, _, _ := strings.Cut(entry, "\n")
+		if strings.EqualFold(key, "core.hookspath") {
+			return false
+		}
+	}
+	return true
+}
+
 func runCheckoutRetentionGit(ctx context.Context, ceiling, dir string, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, "git")
 	cmd.Args = append(cmd.Args, args...)
@@ -1376,7 +1427,8 @@ func stagingPayloadSafeToRemove(
 	gitDir := filepath.Join(checkoutSubdir, ".git")
 	if hasWorktreeEntriesInRoot(checkoutRoot, filepath.Join(".git", "worktrees")) ||
 		hasCheckoutLandingRecords(gitDir) ||
-		hasInProgressGitState(gitDir) {
+		hasInProgressGitState(gitDir) ||
+		!gitDirHooksSafeToRetire(ctx, canonicalRoot, gitDir) {
 		return false
 	}
 	if !checkModulesDirSafeToRetire(ctx, canonicalRoot, filepath.Join(gitDir, "modules"), make(map[string]struct{})) {
