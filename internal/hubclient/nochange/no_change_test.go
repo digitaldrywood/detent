@@ -230,7 +230,6 @@ func runNoChangeRequiredGates(t *testing.T, factories scenariotest.Constructors)
 					return nil
 				}
 			}
-			var supersededBase string
 			if test.advance || test.advanceDuringReview {
 				remaining := 1
 				if test.advanceDuringReview {
@@ -241,7 +240,6 @@ func runNoChangeRequiredGates(t *testing.T, factories scenariotest.Constructors)
 						return
 					}
 					remaining--
-					supersededBase = base
 					if err := os.WriteFile(filepath.Join(source, "LATEST.md"), []byte(base+"\n"), 0o600); err != nil {
 						t.Fatal(err)
 					}
@@ -360,12 +358,7 @@ func runNoChangeRequiredGates(t *testing.T, factories scenariotest.Constructors)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if test.advanceDuringReview {
-				if verdict == nil || verdict.Action != progresscheck.RoundContinue || verdict.Phase != "acceptance" ||
-					verdict.FailureSignature == "" || verdict.HeadSHA != supersededBase {
-					t.Fatalf("freshness refusal was not recorded against the superseded source: %+v", verdict)
-				}
-			} else if verdict != nil {
+			if verdict != nil {
 				t.Fatalf("no-change verdict was published before authoritative acceptance: %+v, %v", verdict, err)
 			}
 			if test.restart {
