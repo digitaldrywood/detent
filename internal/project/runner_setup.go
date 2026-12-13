@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -1984,7 +1985,7 @@ func prepareRunnerSetupRevisionCheckout(ctx context.Context, repoDir, gitCommonD
 		return "", nil, fmt.Errorf("prepare runner project setup checkout: %w", resetErr)
 	}
 
-	if err := materializeRunnerSetupSubmodules(ctx, repoDir, gitCommonDir, worktreeDir, revision, 0, logger); err != nil {
+	if err := materializeRunnerSetupSubmodules(ctx, repoDir, gitCommonDir, worktreeDir, revision, 0); err != nil {
 		cleanup()
 		return "", nil, fmt.Errorf("materialize runner project setup submodules: %w", err)
 	}
@@ -2002,7 +2003,7 @@ type runnerSetupSubmoduleEntry struct {
 	relPath string
 }
 
-func materializeRunnerSetupSubmodules(ctx context.Context, parentSourceDir, parentGitDir, targetRoot, revision string, depth int, logger *slog.Logger) error {
+func materializeRunnerSetupSubmodules(ctx context.Context, parentSourceDir, parentGitDir, targetRoot, revision string, depth int) error {
 	if parentGitDir == "" || targetRoot == "" || revision == "" {
 		return nil
 	}
@@ -2080,14 +2081,14 @@ func materializeRunnerSetupSubmodules(ctx context.Context, parentSourceDir, pare
 		if err != nil || relCheck == "." || !filepath.IsLocal(relCheck) {
 			return fmt.Errorf("submodule target %q escapes checkout", entry.relPath)
 		}
-		if err := checkoutRunnerSetupSubmoduleCommit(ctx, subGitDir, resolvedTargetDir, entry.oid, logger); err != nil {
+		if err := checkoutRunnerSetupSubmoduleCommit(ctx, subGitDir, resolvedTargetDir, entry.oid); err != nil {
 			return err
 		}
 		subSourceDir := ""
 		if parentSourceDir != "" {
 			subSourceDir = filepath.Join(parentSourceDir, relOS)
 		}
-		if err := materializeRunnerSetupSubmodules(ctx, subSourceDir, subGitDir, resolvedTargetDir, entry.oid, depth+1, logger); err != nil {
+		if err := materializeRunnerSetupSubmodules(ctx, subSourceDir, subGitDir, resolvedTargetDir, entry.oid, depth+1); err != nil {
 			return err
 		}
 	}
@@ -2176,21 +2177,59 @@ func resolveRunnerSetupSubmoduleGitDir(ctx context.Context, parentSourceDir, par
 	return "", initialized
 }
 
-func checkoutRunnerSetupSubmoduleCommit(ctx context.Context, subGitDir, targetDir, oid string, logger *slog.Logger) error {
-	tmpDir, err := os.MkdirTemp("", "detent-runner-setup-submodule-*")
+func checkoutRunnerSetupSubmoduleCommit(ctx context.Context, subGitDir, targetDir, oid string) error {
+	subObjectsOut, err := runRunnerSetupGitCommand(ctx, nil, "--git-dir="+subGitDir, "rev-parse", "--path-format=absolute", "--git-path", "objects")
 	if err != nil {
 		return err
 	}
-	defer func() {
-		if removeErr := os.RemoveAll(tmpDir); removeErr != nil && logger != nil {
-			logger.Warn("remove runner project setup submodule index temp dir failed", "error", removeErr)
+	subObjectsDir := strings.TrimSpace(string(subObjectsOut))
+	if subObjectsDir == "" {
+		return fmt.Errorf("resolve submodule object directory for %s", oid)
+	}
+	subObjectsDir = runnerSetupCanonicalPath(subObjectsDir)
+
+	initArgs := []string{
+		"-c", "init.templateDir=",
+		"-c", "core.hooksPath=" + os.DevNull,
+		"init", "--quiet",
+	}
+	if formatOut, formatErr := runRunnerSetupGitCommand(ctx, nil, "--git-dir="+subGitDir, "rev-parse", "--show-object-format"); formatErr == nil {
+		if objectFormat := strings.TrimSpace(string(formatOut)); objectFormat != "" {
+			initArgs = append(initArgs, "--object-format="+objectFormat)
 		}
-	}()
-	env := runnerSetupGitEnvWithIndex(filepath.Join(tmpDir, "index"))
-	if _, err := runRunnerSetupGitCommand(ctx, env, "--git-dir="+subGitDir, "-c", "core.hooksPath="+os.DevNull, "-c", "core.sparseCheckout=false", "read-tree", oid); err != nil {
+	}
+	initArgs = append(initArgs, targetDir)
+	if _, err := runRunnerSetupGitCommand(ctx, nil, initArgs...); err != nil {
 		return err
 	}
-	if _, err := runRunnerSetupGitCommand(ctx, env, "--git-dir="+subGitDir, "--work-tree="+targetDir, "-c", "core.hooksPath="+os.DevNull, "-c", "core.sparseCheckout=false", "checkout-index", "-a", "-f"); err != nil {
+
+	targetGitDir := filepath.Join(targetDir, ".git")
+	alternatesPath := filepath.Join(targetGitDir, "objects", "info", "alternates")
+	if err := os.MkdirAll(filepath.Dir(alternatesPath), 0o700); err != nil {
+		return err
+	}
+	alternateEntry := filepath.ToSlash(subObjectsDir)
+	if strings.HasPrefix(alternateEntry, "#") || strings.HasPrefix(alternateEntry, `"`) || strings.ContainsAny(alternateEntry, "\r\n") {
+		alternateEntry = strconv.Quote(alternateEntry)
+	}
+	if err := os.WriteFile(alternatesPath, []byte(alternateEntry+"\n"), 0o600); err != nil {
+		return err
+	}
+
+	if shallowOut, shallowErr := runRunnerSetupGitCommand(ctx, nil, "--git-dir="+subGitDir, "rev-parse", "--path-format=absolute", "--git-path", "shallow"); shallowErr == nil {
+		if shallowPath := strings.TrimSpace(string(shallowOut)); shallowPath != "" {
+			if raw, readErr := os.ReadFile(shallowPath); readErr == nil {
+				if writeErr := os.WriteFile(filepath.Join(targetGitDir, "shallow"), raw, 0o600); writeErr != nil {
+					return writeErr
+				}
+			}
+		}
+	}
+
+	if _, err := runRunnerSetupGitCommand(ctx, nil, "--git-dir="+targetGitDir, "update-ref", "--no-deref", "HEAD", oid); err != nil {
+		return err
+	}
+	if _, err := runRunnerSetupGitCommand(ctx, nil, "--git-dir="+targetGitDir, "--work-tree="+targetDir, "-c", "core.hooksPath="+os.DevNull, "-c", "core.sparseCheckout=false", "reset", "--hard", oid); err != nil {
 		return err
 	}
 	return nil

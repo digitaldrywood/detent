@@ -1011,14 +1011,19 @@ func TestRunnerSetupSelectedCheckoutAndReuse(t *testing.T) {
 				}
 
 				committedSentinel := filepath.Join(t.TempDir(), "committed-submodule-ran")
+				subManifestSentinel := filepath.Join(t.TempDir(), "submodule-git-manifest")
+				subHeadSentinel := filepath.Join(t.TempDir(), "submodule-git-head")
+				subManifest := `{"name":"sub-example","version":"1.0.0"}`
+				writeFile(subRepo, "package.json", subManifest)
 				writeFile(subRepo, "helper.sh", "#!/bin/sh\nprintf 'committed-submodule-ran\\n' >> "+committedSentinel+"\n")
-				runWorkflowSourceGit(t, subRepo, "add", "helper.sh")
+				runWorkflowSourceGit(t, subRepo, "add", "package.json", "helper.sh")
 				runWorkflowSourceGit(t, subRepo, "commit", "-m", "add submodule helper")
+				expectedSubHead := strings.TrimSpace(runWorkflowSourceGit(t, subRepo, "rev-parse", "HEAD"))
 
 				repo := initWorkflowSourceRepo(t)
 				writeFile(repo, "WORKFLOW.md", "---\ntracker:\n  kind: hub_native\nhooks:\n  runner_setup: tools/scripts/runner-setup.sh\n  shell: sh\n---\nRun work.\n")
 				writeFile(repo, "package.json", `{"name":"example","version":"2.0.0"}`)
-				writeFile(repo, "tools/scripts/runner-setup.sh", "#!/bin/sh\nset -eu\nif [ ! -f sub/helper.sh ]; then echo 'MODULE_NOT_FOUND: sub/helper.sh' >&2; exit 1; fi\nsh sub/helper.sh\n")
+				writeFile(repo, "tools/scripts/runner-setup.sh", "#!/bin/sh\nset -eu\nif [ ! -f sub/helper.sh ]; then echo 'MODULE_NOT_FOUND: sub/helper.sh' >&2; exit 1; fi\ngit -C sub show HEAD:package.json > "+subManifestSentinel+"\ngit -C sub rev-parse HEAD > "+subHeadSentinel+"\nsh sub/helper.sh\n")
 				runWorkflowSourceGit(t, repo, "-c", "protocol.file.allow=always", "submodule", "add", subRepo, "sub")
 				if !tc.deinit {
 					runWorkflowSourceGit(t, repo, "config", "submodule.sub.ignore", "all")
@@ -1059,6 +1064,12 @@ func TestRunnerSetupSelectedCheckoutAndReuse(t *testing.T) {
 				}
 				if got, readErr := os.ReadFile(committedSentinel); readErr != nil || string(got) != "committed-submodule-ran\n" {
 					t.Fatalf("committed submodule helper output = %q, want %q, err = %v", got, "committed-submodule-ran\n", readErr)
+				}
+				if got, readErr := os.ReadFile(subManifestSentinel); readErr != nil || string(got) != subManifest {
+					t.Fatalf("submodule git HEAD:package.json = %q, want %q, err = %v", got, subManifest, readErr)
+				}
+				if got, readErr := os.ReadFile(subHeadSentinel); readErr != nil || strings.TrimSpace(string(got)) != expectedSubHead {
+					t.Fatalf("submodule git HEAD = %q, want %q, err = %v", strings.TrimSpace(string(got)), expectedSubHead, readErr)
 				}
 				if actualHead := strings.TrimSpace(runWorkflowSourceGit(t, repo, "rev-parse", "HEAD")); actualHead != expectedHead {
 					t.Fatalf("checkout HEAD mutated: got %s, want %s", actualHead, expectedHead)
