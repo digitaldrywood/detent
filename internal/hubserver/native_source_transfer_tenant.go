@@ -66,15 +66,16 @@ func (s *Service) transferNativeSourceCommand(ctx context.Context, scope hubscop
 	if err != nil {
 		return nil, err
 	}
+	now := s.config.Clock().UTC()
+	expired := !snapshot.Lease.ExpiresAt.IsZero() && !snapshot.Lease.ExpiresAt.After(now)
 	releaseFailure := run.TerminalFailure != nil && run.TerminalFailure.Stage == "lease_release"
-	if run.Sequence != snapshot.Attempt.Sequence || run.ClaimReleasedAt == nil || releaseFailure && run.CleanupAcknowledgedAt == nil {
+	if run.Sequence != snapshot.Attempt.Sequence || !expired && (run.ClaimReleasedAt == nil || releaseFailure && run.CleanupAcknowledgedAt == nil) {
 		return nil, sourceRecoveryRefusal("Source execution has no acknowledged release")
 	}
 	approval, pinned, err := s.readTenantProjectPolicyRevision(ctx, scope.Organization, scope.Project)
 	if err != nil {
 		return nil, err
 	}
-	now := s.config.Clock().UTC()
 	view.Revision, view.DestinationRunnerID = request.ExpectedRevision+1, request.DestinationRunnerID
 	raw, err := json.Marshal(view)
 	if err != nil {
@@ -149,17 +150,19 @@ func (s *Service) transferNativeSourceCommand(ctx context.Context, scope hubscop
 		if attempt.Sequence != snapshot.Attempt.Sequence || attempt.PayloadObjectKey != snapshot.Attempt.PayloadObjectKey || attempt.LeaseID != snapshot.Attempt.LeaseID || attempt.FencingToken != snapshot.Attempt.FencingToken {
 			return hubapi.NativeConflict(view.Revision - 1)
 		}
-		if !attempt.SourceExecutionFinished(view.Available && !releaseFailure) {
+		if !expired && !attempt.SourceExecutionFinished(view.Available && !releaseFailure) {
 			return sourceRecoveryRefusal("Source execution must be terminal with all registered workers retired")
 		}
 		locker, ok := w.(leasestore.UnreleasedIssueLeaseLocker)
 		if !ok {
 			return hubapi.NativeWorkItemStorageUnavailable()
 		}
-		if _, err := locker.LockUnreleasedIssueLease(ctx, row.ID); err == nil {
-			return sourceRecoveryRefusal("Release every execution claim before transfer")
-		} else if !errors.Is(err, corestore.ErrNotFound) {
+		active, err := locker.LockUnreleasedIssueLease(ctx, row.ID)
+		if err != nil && !errors.Is(err, corestore.ErrNotFound) {
 			return err
+		}
+		if err == nil && active.ExpiresAt.After(now) {
+			return sourceRecoveryRefusal("Release every active execution claim before transfer")
 		}
 		if request.DestinationRunnerID != "" {
 			if _, err := w.LockMachine(ctx, destinationMachine); err != nil {

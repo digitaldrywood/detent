@@ -16,6 +16,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/scheduler"
 	"github.com/digitaldrywood/detent/internal/store"
 	"github.com/digitaldrywood/detent/internal/testutil/fakehub"
+	"github.com/digitaldrywood/detent/internal/workpad"
 )
 
 func TestDurableRecoveryConvergesThroughPublicAPI(t *testing.T) {
@@ -125,7 +126,7 @@ func TestDurableRecoveryConvergesThroughPublicAPI(t *testing.T) {
 
 func TestDurableRecoveryPreservesCurrentPredicates(t *testing.T) {
 	t.Parallel()
-	for _, condition := range []string{"dependency", "budget", "stale tracker", "new invalid override", "multiple causes"} {
+	for _, condition := range []string{"dependency", "budget", "stale tracker", "new invalid override", "multiple causes", "cleared instance outage", "current human question"} {
 		t.Run(condition, func(t *testing.T) {
 			db := openWorkAttemptRecoveryStore(t, t.Context())
 			host := newWorkAttemptRecoveryOrchestrator(t, db, nil)
@@ -155,10 +156,22 @@ func TestDurableRecoveryPreservesCurrentPredicates(t *testing.T) {
 			case "multiple causes":
 				issue.BlockedBy = []connector.BlockedRef{{Identifier: "digitaldrywood/detent#1", State: "Todo"}}
 				state.BudgetRefusals[issue.ID] = BudgetRefusal{Issue: issue, Code: "per_issue_max_usd"}
+			case "cleared instance outage":
+				issue.WorkpadSignal = &workpad.Signal{Source: workpad.SourceStructured, Status: workpad.StatusBlocked, Blockers: []workpad.Blocker{{Owner: workpad.BlockerOwnerInstance, Ref: "instance:example"}}}
+				state.Blocked[issue.ID] = Blocked{Issue: issue, Source: BlockedSourceProjectStatus, Reason: "example provider was unavailable"}
+			case "current human question":
+				issue.WorkpadSignal = &workpad.Signal{Source: workpad.SourceStructured, Status: workpad.StatusBlocked, HumanAction: "Approve the requested access?"}
 			}
 			for range 2 {
 				response, err := host.applyWorkAttemptRetryIntent(t.Context(), &state, issue, intent, receipt, now)
-				if err != nil || response.Status != "blocked" || len(response.Blockers) == 0 {
+				if condition == "cleared instance outage" {
+					if err != nil || !response.Queued || response.Status != "queued" || state.Retry[issue.ID].RecoveryAttemptID != attemptID {
+						t.Fatalf("cleared outage blocked retry: %+v, %v", response, err)
+					}
+					continue
+				}
+
+				if err != nil || response.Queued || response.Status != "blocked" || len(response.Blockers) == 0 {
 					t.Fatalf("%s recovery: %#v, %v", condition, response, err)
 				}
 				if condition == "multiple causes" && len(response.Blockers) < 2 {
@@ -367,7 +380,7 @@ func TestRecoveryReceiptReportsCurrentState(t *testing.T) {
 			if err != nil || response.Status != status || response.NextAction == "" {
 				t.Fatalf("receipt = %#v, %v", response, err)
 			}
-			if status == "blocked" && (len(response.Blockers) != 2 || !strings.Contains(response.Message, "dependency remains open")) {
+			if status == "blocked" && (response.Queued || len(response.Blockers) != 1 || response.Blockers[0] != "budget: per_issue_max_usd") {
 				t.Fatalf("receipt omitted blockers: %#v", response)
 			}
 			if status == "running" && (response.CurrentAttemptID != attemptID+1 || response.Queued) {

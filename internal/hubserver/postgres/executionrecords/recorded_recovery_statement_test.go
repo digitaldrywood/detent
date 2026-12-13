@@ -75,27 +75,21 @@ func TestRecordedRecoveryUsesCurrentStatementWithoutBlockerLocks(t *testing.T) {
 	}
 	for _, org := range []tracker.OrganizationID{"org_first", "org_second"} {
 		recovery := recoveries[org]
-		for _, test := range []struct{ count, reported int }{{201, 1}, {10001, 1}, {20000, 1}, {20000, corestore.MaxPageSize}} {
-			count := test.count
-			t.Run(fmt.Sprintf("%s/ready_D%d_R%d", org, count, test.reported), func(t *testing.T) {
+		for _, count := range []int{201, 10001, 20000} {
+			t.Run(fmt.Sprintf("%s/ready_dependencies_%d", org, count), func(t *testing.T) {
 				seedRecoveryDependencies(t, admin, org, count)
-				requested := recovery
-				requested.DependencyNumbers = make([]int64, test.reported)
-				for i := range requested.DependencyNumbers {
-					requested.DependencyNumbers[i] = int64(i + 2)
-				}
 				err := repository.WriteTenant(t.Context(), org, corestore.Serving, func(w tenantstore.Writer) error {
 					if err := lockRecordedRecovery(t.Context(), w, recovery); err != nil {
 						return err
 					}
-					if err := w.(leasestore.RecordedRecoveryWriter).AuthorizeRecordedRecovery(t.Context(), requested); err != nil {
+					if err := w.(leasestore.RecordedRecoveryWriter).AuthorizeRecordedRecovery(t.Context(), recovery); err != nil {
 						return err
 					}
 					_, err := admin.ExecContext(t.Context(), `SELECT id FROM issues WHERE organization_id=$1 AND id=$2 FOR UPDATE NOWAIT`, org, count+2)
 					if err != nil {
 						t.Errorf("recovery locked an unreported blocker: %v", err)
 					}
-					if count == 20000 && test.reported == 1 {
+					if count == 20000 {
 						other := tracker.OrganizationID("org_first")
 						if org == other {
 							other = "org_second"

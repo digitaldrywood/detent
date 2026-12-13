@@ -73,7 +73,6 @@ func (s *runnerRun) runTriage(ctx context.Context) (result RunResult, err error)
 	if err := r.agentPreflightError(resolved.Err, cleanup()); err != nil {
 		return result, classifyAgentCapacityError(backend, selection, backendConfig, agentidentity.Identity{}, err, nil, startedAt)
 	}
-	workflow.Config.Agent = workflow.Config.EffectiveModelSelection().SessionAgent(workflow.Config.Agent, resolved.Selection.Level)
 	model = agentselect.EffectiveModel("", resolved.Model, agentselect.DefaultModelForSelection(s.agentRuntime.router, role, selection))
 	provider, tier, effort := agentselect.AgentTurnIdentityOptions(backendConfig)
 	if resolved.Effort != "" {
@@ -149,11 +148,7 @@ func (s *runnerRun) runTriage(ctx context.Context) (result RunResult, err error)
 				return err
 			}
 		}
-		if err := r.enforceSessionTokenCeiling(workflow.Config.Agent, req.Issue, update); err != nil {
-			return err
-		}
-		observedModel := agentselect.EffectiveModel(result.RuntimeIdentity.ResolvedModel.Value, result.Model, model)
-		return r.enforceSessionBudgetProjection(ctx, budgetProjection, 0, observedModel, backendConfig.Kind, update)
+		return r.enforceSessionTokenCeiling(workflow.Config.Agent, req.Issue, update)
 	}, r.turnLimit)
 	if cause := context.Cause(sessionCtx); durationLimitError(cause) {
 		turnErr = errors.Join(firstCancellationCause(turnErr, cause, "runner.session"), cause)

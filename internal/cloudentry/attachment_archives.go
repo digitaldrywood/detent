@@ -55,7 +55,7 @@ func (s *Service) uploadArchive(c echo.Context) error {
 	if err != nil {
 		return attachmentUploadError(c, err)
 	}
-	unlock := s.attachmentLocks.lock(organization.ID, false)
+	unlock := s.attachmentLocks.lockNamespace(organization.ID, attachmentNamespaceBlobs, false)
 	defer unlock()
 	current, err := s.readyOrganization(c.Request().Context(), organization.ID)
 	if err != nil || current.Generation != organization.Generation {
@@ -117,7 +117,7 @@ func (s *Service) readArchive(c echo.Context) error {
 	if json.Unmarshal(raw, &ref) != nil || ref.Validate(organization.ID) != nil || ref.SHA256 != c.Param("digest") {
 		return attachmentError(c, http.StatusBadGateway, "tenant_unavailable", "Archive reference is invalid")
 	}
-	unlock := s.attachmentLocks.lock(organization.ID, false)
+	unlock := s.attachmentLocks.lockNamespace(organization.ID, attachmentNamespaceBlobs, false)
 	defer unlock()
 	current, err := s.readyOrganization(c.Request().Context(), organization.ID)
 	if err != nil || current.Generation != organization.Generation {

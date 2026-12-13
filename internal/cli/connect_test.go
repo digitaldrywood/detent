@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -15,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/spf13/cobra"
 
@@ -290,6 +292,7 @@ func TestConnectCommandEndToEnd(t *testing.T) {
 	AddFormatFlag(cmd, &format)
 	cmd.SetOut(&stdout)
 	cmd.SetErr(&stderr)
+	cmd.SetIn(strings.NewReader(""))
 	cmd.SetArgs([]string{"--url", server.URL, "--yes", "--format", "json"})
 
 	if err := cmd.ExecuteContext(t.Context()); err != nil {
@@ -326,6 +329,132 @@ func TestConnectCommandEndToEnd(t *testing.T) {
 	if boundRepository != "example-org/example-repo" {
 		t.Fatalf("bound repository = %q, want example-org/example-repo", boundRepository)
 	}
+}
+
+func TestConnectOAuthCallbackPage(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name    string
+		edit    func(url.Values)
+		status  int
+		title   string
+		message string
+		wantErr string
+	}{
+		{"success", func(url.Values) {}, http.StatusOK, "Approval received", "Return to your terminal to finish connecting.", ""},
+		{"cancelled", func(q url.Values) { q.Set("error", "access_denied") }, http.StatusOK, "Approval cancelled", "You can close this tab and return to your terminal.", "sign-in cancelled"},
+		{"wrong state", func(q url.Values) { q.Set("state", "wrong-state") }, http.StatusBadRequest, "This approval could not be completed", "You can close this tab and return to your terminal.", ""},
+		{"wrong issuer", func(q url.Values) { q.Set("iss", "https://other.example.test") }, http.StatusBadRequest, "This approval could not be completed", "You can close this tab and return to your terminal.", ""},
+		{"no code", func(q url.Values) { q.Del("code") }, http.StatusBadRequest, "This approval could not be completed", "You can close this tab and return to your terminal.", ""},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			server := newConnectApprovalTestCloud(t)
+			client := server.Client()
+
+			openBrowser := func(ctx context.Context, rawURL string) error {
+				auth, err := url.Parse(rawURL)
+				if err != nil {
+					t.Fatal(err)
+				}
+				callback, err := url.Parse(auth.Query().Get("redirect_uri"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				valid := url.Values{"code": {"example-code"}, "state": {auth.Query().Get("state")}, "iss": {server.URL}, "runner_scope": {"projects"}}
+				query := maps.Clone(valid)
+				test.edit(query)
+				callback.RawQuery = query.Encode()
+				resp := fetchConnectApprovalPage(t, ctx, client, callback.String())
+				if resp.status != test.status || !strings.HasPrefix(resp.contentType, "text/html") {
+					t.Errorf("callback status = %d, content type = %q", resp.status, resp.contentType)
+				}
+				for _, want := range []string{test.title, test.message, "prefers-color-scheme: light", `viewBox="0 0 100 100"`} {
+					if !strings.Contains(resp.body, want) {
+						t.Errorf("callback page missing %q", want)
+					}
+				}
+				if test.status == http.StatusBadRequest {
+					callback.RawQuery = valid.Encode()
+					if good := fetchConnectApprovalPage(t, ctx, client, callback.String()); good.status != http.StatusOK {
+						t.Errorf("valid callback after invalid callback returned %d", good.status)
+					}
+				}
+				return nil
+			}
+			token, err := connectOAuthLogin(t.Context(), client, server.URL, "example-host", false, openBrowser, nil, io.Discard)
+			if test.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), test.wantErr) {
+					t.Fatalf("approval error = %v, want %q", err, test.wantErr)
+				}
+			} else if err != nil || token.RunnerScope != "projects" {
+				t.Fatalf("approval scope = %q, error = %v", token.RunnerScope, err)
+			}
+		})
+	}
+}
+
+func TestConnectOAuthApprovalTimeout(t *testing.T) {
+	t.Parallel()
+	server := newConnectApprovalTestCloud(t)
+	newTimer := func(delay time.Duration) *time.Timer {
+		if delay != 10*time.Minute {
+			t.Errorf("approval wait = %s, want 10m", delay)
+		}
+		return time.NewTimer(0)
+	}
+	_, err := connectOAuthLogin(t.Context(), server.Client(), server.URL, "example-host", true, nil, newTimer, io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "approval was not received") || !strings.Contains(err.Error(), "Run detent connect again") {
+		t.Fatalf("approval timeout error = %v", err)
+	}
+}
+
+func newConnectApprovalTestCloud(t *testing.T) *httptest.Server {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/oauth/register":
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(oauth.Client{ID: "oauth_client_example"})
+		case "/oauth/token":
+			if r.FormValue("code") != "example-code" {
+				http.Error(w, "unexpected code", http.StatusBadRequest)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(oauth.TokenResponse{AccessToken: "example-token", OrganizationID: "org_example", RunnerScope: "projects", RunnerProjectIDs: []string{"prj_example"}})
+		case "/organizations/org_example/api/v2/organizations/org_example/runner-enrollments":
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]string{"token": "example-enrollment"})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(server.Close)
+	return server
+}
+
+type connectApprovalPage struct {
+	status      int
+	contentType string
+	body        string
+}
+
+func fetchConnectApprovalPage(t *testing.T, ctx context.Context, client *http.Client, address string) connectApprovalPage {
+	t.Helper()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, address, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return connectApprovalPage{resp.StatusCode, resp.Header.Get("Content-Type"), string(body)}
 }
 
 func TestConnectRefusesSilentNativeTrustedFallback(t *testing.T) {

@@ -213,9 +213,9 @@ func TestInSessionRequestReviewClassifiesStalledCodexTransport(t *testing.T) {
 				{Name: "review", Role: runner.RoleReview, Backend: "review-codex"},
 			}
 			cfg.Agents.ModelSelection = config.ResolveModelSelection(config.ModelSelection{
-				Preset: new("sol_first"),
+				Enabled: new(true),
 				Stages: map[string]config.ModelSelectionStage{
-					runner.RoleReview: {Backend: new(config.AgentBackendCodex), Model: new("gpt-6-astra")},
+					runner.RoleReview: {Backend: new(config.AgentBackendCodex), Model: new("gpt-6-astra"), Effort: new("medium")},
 				},
 			}, config.ModelSelection{})
 
@@ -377,9 +377,9 @@ func TestNativeResumeVerifyClassifiesStalledCodexInitialize(t *testing.T) {
 		{Name: "default", Role: runner.RoleCode, Backend: "codex", Model: "gpt-6-astra", Default: true},
 	}
 	cfg.Agents.ModelSelection = config.ResolveModelSelection(config.ModelSelection{
-		Preset: new("sol_first"),
+		Enabled: new(true),
 		Stages: map[string]config.ModelSelectionStage{
-			runner.RoleCode: {Backend: new(config.AgentBackendCodex), Model: new("gpt-6-astra")},
+			runner.RoleCode: {Backend: new(config.AgentBackendCodex), Model: new("gpt-6-astra"), Effort: new("medium")},
 		},
 	}, config.ModelSelection{})
 

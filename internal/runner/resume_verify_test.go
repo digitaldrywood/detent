@@ -220,11 +220,11 @@ func TestResumeVerifyFatalErrorsAbortCorrectionAndOrphanPaths(t *testing.T) {
 					},
 				}
 				result := RunResult{TurnStarted: true, FinalState: FinalStateCompleted}
-				verdictAttempted := false
+
 				ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 				defer cancel()
 
-				_, _, continueRepair, repairErr := run.prepareAndHandleSourceRepair(ctx, ctx, ctx, execState, &result, nil, &verdictAttempted)
+				_, continueRepair, repairErr := run.prepareAndHandleSourceRepair(ctx, ctx, ctx, execState, &result, nil)
 				if continueRepair {
 					t.Fatal("prepareAndHandleSourceRepair() returned continueRepair=true, want false")
 				}
@@ -473,11 +473,11 @@ func TestCorrectionResumeUnavailableRecordsBoundedReasonBeforeFreshTurn(t *testi
 			},
 		}
 		result := RunResult{TurnStarted: true, FinalState: FinalStateCompleted}
-		verdictAttempted := false
+
 		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 		defer cancel()
 
-		_, _, continueRepair, repairErr := run.prepareAndHandleSourceRepair(ctx, ctx, ctx, execState, &result, nil, &verdictAttempted)
+		_, continueRepair, repairErr := run.prepareAndHandleSourceRepair(ctx, ctx, ctx, execState, &result, nil)
 		if repairErr != nil || !continueRepair {
 			t.Fatalf("prepareAndHandleSourceRepair() = continue:%t err:%v, want true/nil", continueRepair, repairErr)
 		}

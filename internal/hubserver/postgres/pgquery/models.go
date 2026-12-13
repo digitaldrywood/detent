@@ -3705,6 +3705,20 @@ type PlatformOauthClientRedirectUri struct {
 	Uri      string
 }
 
+type PlatformOauthDeviceRequest struct {
+	DeviceHash          string
+	UserCode            string
+	ClientID            string
+	RunnerChoice        bool
+	ExpiresAt           time.Time
+	NextPollAt          time.Time
+	PollIntervalSeconds int32
+	Denied              bool
+	OrganizationID      *string
+	GrantID             *string
+	ConsumedAt          *time.Time
+}
+
 type PlatformOauthGrant struct {
 	ID               string
 	ClientID         string

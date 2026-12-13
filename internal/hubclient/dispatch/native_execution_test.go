@@ -209,13 +209,13 @@ func TestRetiredControllerRenewsClaimsWithoutReportingOldBuild(t *testing.T) {
 			t.Fatalf("renew active lease while resumed=%t: %v", resumed, err)
 		}
 		if reports.Load() != before {
-			t.Fatalf("lease renewal sent machine report while resumed=%t: before=%d after=%d", resumed, before, reports.Load())
+			t.Fatal("lease renewal triggered a machine report")
 		}
-		if err := h.scheduler.Heartbeat(t.Context()); err != nil {
-			t.Fatalf("heartbeat while resumed=%t: %v", resumed, err)
+		if err := h.scheduler.ensureNativeMachine(t.Context(), source); err != nil {
+			t.Fatal(err)
 		}
 		if sent := reports.Load() > before; sent != resumed {
-			t.Fatalf("controller machine reports after heartbeat: sent=%t resumed=%t", sent, resumed)
+			t.Fatalf("controller machine reports: sent=%t resumed=%t", sent, resumed)
 		}
 	}
 	resume = h.scheduler.PauseController()
@@ -876,13 +876,11 @@ func TestNativeGuardDeadlineAndRenewal(t *testing.T) {
 					})
 					fixtureClient(client).requests.Store(mockTransport)
 					fixtureClient(client).renewals.Store(mockTransport)
-					if name == "guard during native finish" {
-						guarded, stopGuard, err = execution.Guard(t.Context())
-						if err != nil {
-							t.Fatal(err)
-						}
-						synctest.Wait()
+					guarded, stopGuard, err = execution.Guard(t.Context())
+					if err != nil {
+						t.Fatal(err)
 					}
+					synctest.Wait()
 					finished := make(chan error, 1)
 					go func() { finished <- scheduler.ReleaseClaim(guarded, id, "released") }()
 					<-started

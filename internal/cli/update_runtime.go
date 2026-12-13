@@ -271,9 +271,58 @@ func runtimeUpdateDrainReservation(ctx context.Context, registry *project.Regist
 	)
 	if err != nil {
 		release()
+		if ctx == nil || ctx.Err() == nil {
+			logRuntimeUpdateDrainBlockers(ctx, registry, err)
+		}
 		return nil, err
 	}
 	return release, nil
+}
+
+func logRuntimeUpdateDrainBlockers(ctx context.Context, registry *project.Registry, drainErr error) {
+	if registry == nil {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	diagCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	var running, claimed, deferred, pendingReleases, stateErrors int
+	for _, trackedProject := range registry.List() {
+		if !trackedProject.Running() {
+			continue
+		}
+		orch := trackedProject.Orchestrator()
+		if orch == nil {
+			stateErrors++
+			continue
+		}
+		state, err := orch.State(diagCtx)
+		if err != nil {
+			stateErrors++
+			continue
+		}
+		running += len(state.Running)
+		claimed += len(state.Claimed)
+		unsettled := state.UnsettledWork()
+		if extra := unsettled - len(state.Running); extra > 0 && len(state.Claimed) == 0 {
+			deferred += extra
+		} else if extra := unsettled - max(len(state.Running), len(state.Claimed)); extra > 0 {
+			pendingReleases += extra
+		}
+	}
+	slog.Warn("automatic update runtime drain blocked",
+		"error", drainErr,
+		"running", running,
+		"claimed", claimed,
+		"deferred_or_unsettled", deferred,
+		"pending_releases_or_extra", pendingReleases,
+		"state_errors", stateErrors,
+	)
 }
 
 func drainRuntimeForUpdate(
@@ -387,6 +436,74 @@ func requestUpdateRestart(controller *ShutdownController, restart *RestartReques
 
 func runnerRunningBuild(ctx context.Context, info buildinfo.Info, version string) runnerauth.BuildEvidence {
 	return remoterunner.RunningBuild(ctx, info, version)
+}
+
+type enrolledUpdateCoordinator struct {
+	scheduler   *detentupdate.Scheduler
+	mu          sync.Mutex
+	pending     *runnerauth.UpdateRequest
+	maintenance bool
+	notify      chan struct{}
+}
+
+func newEnrolledUpdateCoordinator(scheduler *detentupdate.Scheduler) *enrolledUpdateCoordinator {
+	return &enrolledUpdateCoordinator{
+		scheduler: scheduler,
+		notify:    make(chan struct{}, 1),
+	}
+}
+
+func (c *enrolledUpdateCoordinator) Handle(ctx context.Context, request *runnerauth.UpdateRequest) *runnerauth.UpdateObservation {
+	if c == nil || c.scheduler == nil {
+		return nil
+	}
+	c.mu.Lock()
+	if request != nil {
+		copyReq := *request
+		c.pending = &copyReq
+	} else {
+		c.maintenance = true
+	}
+	c.mu.Unlock()
+	select {
+	case c.notify <- struct{}{}:
+	default:
+	}
+	return c.scheduler.EnrolledObservation(c.scheduler.RunningBuild())
+}
+
+func (c *enrolledUpdateCoordinator) Run(ctx context.Context) {
+	if c == nil || c.scheduler == nil {
+		return
+	}
+	for {
+		c.mu.Lock()
+		req := c.pending
+		c.pending = nil
+		maint := c.maintenance
+		c.maintenance = false
+		c.mu.Unlock()
+		if req != nil {
+			c.scheduler.EnrolledUpdate(ctx, c.scheduler.RunningBuild(), req)
+			if ctx.Err() != nil {
+				return
+			}
+		}
+		if maint {
+			c.scheduler.EnrolledUpdate(ctx, c.scheduler.RunningBuild(), nil)
+			if ctx.Err() != nil {
+				return
+			}
+		}
+		if req != nil || maint {
+			continue
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-c.notify:
+		}
+	}
 }
 
 func enrolledUpdateOwner(runtimeCtx context.Context, scheduler *detentupdate.Scheduler, running runnerauth.BuildEvidence) func(context.Context, *runnerauth.UpdateRequest) *runnerauth.UpdateObservation {

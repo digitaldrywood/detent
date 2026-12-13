@@ -55,6 +55,7 @@ type Service struct {
 	writerWaits                atomic.Int64
 	writerWaited               atomic.Int64
 	requestMetrics             *tenantRequestMetrics
+	largeBodies                largeBodyAdmission
 	maintenance                *hubmaintenance.Scheduler
 	runnerPublishedReleases    sync.Map
 	tokenUseWork               sync.WaitGroup

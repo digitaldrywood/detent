@@ -1510,7 +1510,6 @@ func Default() Config {
 			DispatchPriorityByLabel:    []string{},
 			PrioritizeUnblockers:       true,
 			AutoPromote: AutoPromote{
-				QuietSeconds:           600,
 				OptoutLabel:            "",
 				AllowedIssueLabels:     []string{},
 				GateWaitState:          AutoPromoteGateWaitStateSource,
@@ -2250,7 +2249,7 @@ func (a *Agents) validate(problems *[]string) {
 	if policy.Sources == nil {
 		policy = ResolveModelSelection(ModelSelection{}, policy)
 	}
-	*problems = append(*problems, policy.Validate()...)
+	*problems = append(*problems, policy.ValidateWithBackends(a.Backends)...)
 	backendIDs := make(map[string]struct{}, len(a.Backends))
 	if len(a.Backends) == 0 {
 		backendIDs[DefaultAgentBackendID] = struct{}{}

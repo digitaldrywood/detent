@@ -91,7 +91,7 @@ func TestInSessionRequestReviewSnapshotsWorkingTreeWithoutGitDir(t *testing.T) {
 		{Name: "default", Role: RoleCode, Backend: "codex-main", Default: true},
 	}
 	cfg.Agents.ModelSelection = config.ResolveModelSelection(config.ModelSelection{
-		Preset: new("sol_first"),
+		Enabled: new(true),
 		Stages: map[string]config.ModelSelectionStage{
 			RoleReview: {Backend: new(config.AgentBackendAntigravity), Model: new("gemini-4-neon")},
 		},
@@ -583,9 +583,9 @@ func TestInSessionRequestReviewPreservesClassifiedStartupFailure(t *testing.T) {
 				{Name: "review", Role: RoleReview, Backend: "review-codex"},
 			}
 			cfg.Agents.ModelSelection = config.ResolveModelSelection(config.ModelSelection{
-				Preset: new("sol_first"),
+				Enabled: new(true),
 				Stages: map[string]config.ModelSelectionStage{
-					RoleReview: {Backend: new(config.AgentBackendCodex), Model: new("gpt-6-astra")},
+					RoleReview: {Backend: new(config.AgentBackendCodex), Model: new("gpt-6-astra"), Effort: new("medium")},
 				},
 			}, config.ModelSelection{})
 

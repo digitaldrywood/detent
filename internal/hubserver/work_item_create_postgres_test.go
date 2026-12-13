@@ -861,20 +861,31 @@ func TestPostgresConfiguredCreateAndDuplicateChallenge(t *testing.T) {
 				}
 			})
 			for _, test := range []struct {
-				name string
-				page searchstore.DuplicateSourcePage
-				err  error
-				race bool
+				name      string
+				page      searchstore.DuplicateSourcePage
+				err       error
+				race      bool
+				readMoved bool
 			}{
 				{name: "unavailable index", page: searchstore.DuplicateSourcePage{Exhausted: true}},
 				{name: "pending index", err: searchstore.ErrIndexPending},
 				{name: "index becomes pending before write", page: searchstore.DuplicateSourcePage{State: searchstore.DuplicateSourceState{Ready: true}}, race: true},
+				{name: "duplicate source moves during read", page: searchstore.DuplicateSourcePage{State: searchstore.DuplicateSourceState{Ready: true}}, readMoved: true},
 			} {
 				t.Run(test.name, func(t *testing.T) {
 					proof := createProofRepository{Repository: repository, duplicatePage: &test.page, duplicateError: test.err}
 					if test.race {
 						proof.sourceError = searchstore.ErrIndexPending
 						proof.beforeWrite = func() { test.page.State.Ready = false }
+					}
+					if test.readMoved {
+						var moved atomic.Bool
+						proof.duplicateErrorFunc = func() error {
+							if moved.CompareAndSwap(false, true) {
+								return corestore.ErrRevisionConflict
+							}
+							return nil
+						}
 					}
 					service.config.TenantRepository = proof
 					defer func() { service.config.TenantRepository = repository }()
@@ -1193,18 +1204,23 @@ func TestPostgresConfiguredCreateAndDuplicateChallenge(t *testing.T) {
 
 type createProofRepository struct {
 	tenantstore.Repository
-	beforeWrite    func()
-	beforeLock     func()
-	receiptError   error
-	duplicatePage  *searchstore.DuplicateSourcePage
-	duplicateError error
-	sourceError    error
+	beforeWrite        func()
+	beforeLock         func()
+	receiptError       error
+	duplicatePage      *searchstore.DuplicateSourcePage
+	duplicateError     error
+	duplicateErrorFunc func() error
+	sourceError        error
 }
 
 func (r createProofRepository) ReadTenant(ctx context.Context, organization tracker.OrganizationID, workload corestore.Workload, read func(tenantstore.Reader) error) error {
 	return r.Repository.ReadTenant(ctx, organization, workload, func(reader tenantstore.Reader) error {
-		if r.duplicatePage != nil {
-			return read(createProofReader{Reader: reader, page: *r.duplicatePage, err: r.duplicateError})
+		if r.duplicatePage != nil || r.duplicateErrorFunc != nil {
+			var page searchstore.DuplicateSourcePage
+			if r.duplicatePage != nil {
+				page = *r.duplicatePage
+			}
+			return read(createProofReader{Reader: reader, page: page, err: r.duplicateError, errFunc: r.duplicateErrorFunc})
 		}
 		return read(reader)
 	})
@@ -1212,19 +1228,32 @@ func (r createProofRepository) ReadTenant(ctx context.Context, organization trac
 
 type createProofReader struct {
 	tenantstore.Reader
-	page searchstore.DuplicateSourcePage
-	err  error
+	page    searchstore.DuplicateSourcePage
+	err     error
+	errFunc func() error
 }
 
-func (r createProofReader) DuplicateSources(context.Context, searchstore.DuplicateSourceQuery) (searchstore.DuplicateSourcePage, error) {
+func (r createProofReader) DuplicateSources(ctx context.Context, query searchstore.DuplicateSourceQuery) (searchstore.DuplicateSourcePage, error) {
+	if r.errFunc != nil {
+		if err := r.errFunc(); err != nil {
+			return searchstore.DuplicateSourcePage{}, err
+		}
+		return r.Reader.(searchstore.DuplicateSourceReader).DuplicateSources(ctx, query)
+	}
 	return r.page, r.err
 }
 
-func (r createProofReader) DuplicateSourceState(context.Context, tracker.ProjectID) (searchstore.DuplicateSourceState, error) {
+func (r createProofReader) DuplicateSourceState(ctx context.Context, project tracker.ProjectID) (searchstore.DuplicateSourceState, error) {
+	if r.errFunc != nil {
+		return r.Reader.(searchstore.DuplicateSourceReader).DuplicateSourceState(ctx, project)
+	}
 	return r.page.State, r.err
 }
 
 func (r createProofRepository) WriteTenant(ctx context.Context, organization tracker.OrganizationID, workload corestore.Workload, write func(tenantstore.Writer) error) error {
+	if r.beforeWrite == nil && r.beforeLock == nil && r.receiptError == nil && r.sourceError == nil {
+		return r.Repository.WriteTenant(ctx, organization, workload, write)
+	}
 	if r.beforeWrite != nil {
 		r.beforeWrite()
 	}

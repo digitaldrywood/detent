@@ -1,7 +1,6 @@
 package hubserver
 
 import (
-	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -26,8 +25,6 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/hubrecords"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres"
-	"github.com/digitaldrywood/detent/internal/hubserver/projectstore"
-	"github.com/digitaldrywood/detent/internal/hubserver/runnerstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/operatortool"
 	"github.com/digitaldrywood/detent/internal/policy"
@@ -348,11 +345,11 @@ func TestClaimCandidatesRequireUnansweredWorkItem(t *testing.T) {
 		{name: "dirty definition blocker resumes after continuation", finalMessage: definitionReport, worktreeState: "dirty", continued: true, wantCandidate: true},
 		{name: "recorded prerequisite survives revision edit without relation", finalMessage: "```detent-status\nschema: 1\nstatus: blocked\nblockers:\n  - ref: '#42'\n    reason: prerequisite must finish\n    owner: orchestrator\n    predicate:\n      type: issue_state\n      states: [open]\nhuman_action: null\n```", edited: true, wantCandidate: true},
 		{name: "instance report respects manual workflow hold", finalMessage: instanceReport, manualHold: true},
-		{name: "instance with bare human action remains eligible", wantCandidate: true, finalMessage: strings.Replace(instanceReport, "human_action: null", "human_action: Approve the exception", 1)},
+		{name: "instance with a typed question remains held", finalMessage: strings.Replace(instanceReport, "human_action: null", "human_action: Approve the exception", 1)},
 		{name: "instance and explicit human owner remain held", finalMessage: strings.Replace(instanceReport, "human_action: null", "  - owner: human\n    reason: Product approval\nhuman_action: Choose the default visibility.", 1)},
 		{name: "instance and external blocker remains eligible", finalMessage: strings.Replace(instanceReport, "human_action: null", "  - ref: '#42'\n    reason: Await dependency\nhuman_action: null", 1), wantCandidate: true},
 		{name: "reason only human blocker remains eligible", finalMessage: strings.Replace(instanceReport, "  - ref: instance:worker-loopback\n", "", 1), wantCandidate: true},
-		{name: "instance and reason code remain held", finalMessage: strings.Replace(instanceReport, "status: blocked", "status: blocked\nreason_code: permission_wait", 1)},
+		{name: "instance and reason code retry without a question", wantCandidate: true, finalMessage: strings.Replace(instanceReport, "status: blocked", "status: blocked\nreason_code: permission_wait", 1)},
 		{name: "native273 malformed predicate remains eligible", finalMessage: strings.Replace(instanceReport, "    reason:", "    predicate: instance_available\n    reason:", 1), wantCandidate: true},
 		{name: "unfinished custom Rework remains runnable", disposition: &tracker.NativeDisposition{Status: "in_progress"}, wantCandidate: true},
 		{name: "unfinished dirty source remains runnable", disposition: &tracker.NativeDisposition{Status: "in_progress"}, worktreeState: "dirty", wantCandidate: true},
@@ -364,7 +361,7 @@ func TestClaimCandidatesRequireUnansweredWorkItem(t *testing.T) {
 		{name: "terminal blocker move retains ordinary refusal", disposition: &tracker.NativeDisposition{Status: "blocked", Blockers: true}, terminal: true, readAdmission: true, moveRefusal: true},
 		{name: "dirty external blocker remains eligible", disposition: &tracker.NativeDisposition{Status: "blocked", Blockers: true}, worktreeState: "dirty", wantCandidate: true},
 		{name: "unfinished external blocker remains eligible", disposition: &tracker.NativeDisposition{Status: "in_progress", Blockers: true}, wantCandidate: true},
-		{name: "unfinished human action keeps the answer", disposition: &tracker.NativeDisposition{Status: "in_progress", HumanAction: true}},
+		{name: "unfinished summary flag without a question retries", wantCandidate: true, disposition: &tracker.NativeDisposition{Status: "in_progress", HumanAction: true}},
 		{name: "missing legacy disposition remains eligible", readAdmission: true, wantCandidate: true},
 		{name: "aged attempt without disposition or report retries", aged: true, wantCandidate: true, readAdmission: true},
 		{name: "uncertain push without a disposition is reconciled by any runner", retainedSource: true, wantCandidate: true, checkpointEdit: func(c *tracker.NativeCheckpoint) {
@@ -383,12 +380,12 @@ func TestClaimCandidatesRequireUnansweredWorkItem(t *testing.T) {
 		{name: "legacy malformed report with retained source remains eligible", finalMessage: strings.Replace(completeReport, "schema: 1", "schema: 2", 1), legacy: true, retainedSource: true, wantCandidate: true},
 		{name: "invalid legacy reason is not human intent", wantCandidate: true, finalMessage: strings.Replace(completeReport, "status: complete", "status: complete\nreason_code: permission_wait", 1), legacy: true, retainedSource: true},
 		{name: "typed blocker overrides legacy complete", disposition: &tracker.NativeDisposition{Status: "blocked", Blockers: true}, finalMessage: completeReport, legacy: true, retainedSource: true, wantCandidate: true},
-		{name: "typed human action overrides legacy complete", disposition: &tracker.NativeDisposition{Status: "complete", HumanAction: true}, finalMessage: completeReport, legacy: true, retainedSource: true},
+		{name: "typed summary flag without a question retries", disposition: &tracker.NativeDisposition{Status: "complete", HumanAction: true}, finalMessage: completeReport, legacy: true, retainedSource: true, wantCandidate: true},
 		{name: "typed instance reason overrides legacy complete", disposition: &tracker.NativeDisposition{Status: "blocked", ReasonCode: "instance_limitation"}, finalMessage: completeReport, legacy: true, retainedSource: true, wantCandidate: true},
 		{name: "legacy in progress retained source remains eligible", finalMessage: strings.Replace(completeReport, "status: complete", "status: in_progress", 1), legacy: true, retainedSource: true, wantCandidate: true},
 		{name: "legacy complete with missing head remains eligible", finalMessage: completeReport, legacy: true, retainedSource: true, checkpointEdit: func(c *tracker.NativeCheckpoint) { c.HeadSHA = "" }, wantCandidate: true},
 		{name: "legacy complete with missing digest remains eligible", finalMessage: completeReport, legacy: true, retainedSource: true, checkpointEdit: func(c *tracker.NativeCheckpoint) { c.WorkspaceDigest = "" }, wantCandidate: true},
-		{name: "legacy complete with unavailable source remains eligible", finalMessage: completeReport, legacy: true, retainedSource: true, checkpointEdit: func(c *tracker.NativeCheckpoint) { c.Availability = "missing" }, wantCandidate: true, claimUnavailable: true},
+		{name: "legacy complete with unavailable source remains eligible", finalMessage: completeReport, legacy: true, retainedSource: true, checkpointEdit: func(c *tracker.NativeCheckpoint) { c.Availability = "missing" }, wantCandidate: true},
 		{name: "legacy complete requiring manual recovery remains eligible", finalMessage: completeReport, legacy: true, retainedSource: true, checkpointEdit: func(c *tracker.NativeCheckpoint) { c.Resume = "manual_recovery" }, wantCandidate: true},
 		{name: "pending publication is reconciled by any runner", finalMessage: completeReport, legacy: true, retainedSource: true, wantCandidate: true, checkpointEdit: func(c *tracker.NativeCheckpoint) {
 			c.ExternalEffect, c.EffectState, c.EffectID = "git_push", "pending", hubapi.NewID("effect")
@@ -396,20 +393,20 @@ func TestClaimCandidatesRequireUnansweredWorkItem(t *testing.T) {
 		{name: "ambiguous publication is reconciled by any runner", finalMessage: completeReport, legacy: true, retainedSource: true, wantCandidate: true, checkpointEdit: func(c *tracker.NativeCheckpoint) {
 			c.ExternalEffect, c.EffectState, c.EffectID = "pr_create", "ambiguous", hubapi.NewID("effect")
 		}},
-		{name: "typed complete published current version waits for review", reviewOutcome: "approved", finalMessage: completeReport, retainedSource: true, publication: "owned", readAdmission: true, exclusion: "automated_review_missing"},
+		{name: "typed complete published current version can resume review", reviewOutcome: "approved", finalMessage: completeReport, retainedSource: true, publication: "owned", readAdmission: true, wantCandidate: true},
 		{name: "published audit pass validator wait retries same source", finalMessage: completeReport, retainedSource: true, publication: "owned", machineVerdict: "wait", wantCandidate: true, readAdmission: true},
 		{name: "published validator rework retries same source", finalMessage: completeReport, retainedSource: true, publication: "owned", machineVerdict: "rework", wantCandidate: true},
 		{name: "published implementation wait retries same source", finalMessage: completeReport, retainedSource: true, publication: "owned", machineVerdict: "wait", implementationReview: true, wantCandidate: true},
-		{name: "historical validator wait cannot release pending current review", finalMessage: completeReport, retainedSource: true, publication: "owned", machineVerdict: "wait", historicalReview: true, readAdmission: true, exclusion: "automated_review_missing"},
+		{name: "historical validator wait permits current review", finalMessage: completeReport, retainedSource: true, publication: "owned", machineVerdict: "wait", historicalReview: true, readAdmission: true, wantCandidate: true},
 		{name: "published validator wait preserves human question", finalMessage: strings.Replace(completeReport, "human_action: null", "human_action: Approve the exception", 1), retainedSource: true, publication: "owned", machineVerdict: "wait", readAdmission: true, exclusion: "human_action"},
 		{name: "same head cannot borrow an unrelated version", otherVersion: true, finalMessage: completeReport, retainedSource: true, publication: "owned", wantCandidate: true},
-		{name: "newer unrelated draft does not hide published review wait", newerChange: true, reviewOutcome: "approved", finalMessage: completeReport, retainedSource: true, publication: "owned", readAdmission: true, exclusion: "automated_review_missing"},
-		{name: "expired review wait leaves promotion to orchestrator", expiredLease: true, reviewOutcome: "approved", finalMessage: completeReport, retainedSource: true, publication: "owned", exclusion: "automated_review_missing"},
-		{name: "published version resumes implementation for actionable findings", finalMessage: completeReport, retainedSource: true, publication: "owned", reviewOutcome: "changes_requested"},
+		{name: "newer unrelated draft does not hide pending review work", newerChange: true, reviewOutcome: "approved", finalMessage: completeReport, retainedSource: true, publication: "owned", readAdmission: true, wantCandidate: true},
+		{name: "expired reviewer can be replaced", expiredLease: true, reviewOutcome: "approved", finalMessage: completeReport, retainedSource: true, publication: "owned", wantCandidate: true},
+		{name: "published version resumes implementation for actionable findings", finalMessage: completeReport, retainedSource: true, publication: "owned", reviewOutcome: "changes_requested", wantCandidate: true},
 		{name: "published version retries implementation after failed validation", finalMessage: completeReport, retainedSource: true, publication: "owned", reviewOutcome: "failed_check", wantCandidate: true},
 		{name: "published version review preserves active claim owner", finalMessage: completeReport, retainedSource: true, publication: "owned", reviewOutcome: "active", wantCandidate: true},
-		{name: "aged published current version still waits for review", finalMessage: completeReport, retainedSource: true, publication: "owned", aged: true, readAdmission: true, exclusion: "automated_review_missing"},
-		{name: "legacy complete with genuine publication stays answered", finalMessage: completeReport, legacy: true, retainedSource: true, publication: "owned"},
+		{name: "aged published current version can resume review", finalMessage: completeReport, retainedSource: true, publication: "owned", aged: true, readAdmission: true, wantCandidate: true},
+		{name: "legacy published change still needs review", finalMessage: completeReport, legacy: true, retainedSource: true, publication: "owned", wantCandidate: true},
 		{name: "legacy complete with published retained head remains eligible", finalMessage: completeReport, legacy: true, retainedSource: true, publication: "head", wantCandidate: true},
 		{name: "unrelated historical publication preserves retained source", finalMessage: completeReport, legacy: true, retainedSource: true, publication: "unrelated", wantCandidate: true},
 		{name: "earlier published head from same attempt preserves retained source", finalMessage: completeReport, legacy: true, retainedSource: true, publication: "earlier", wantCandidate: true},
@@ -422,8 +419,8 @@ func TestClaimCandidatesRequireUnansweredWorkItem(t *testing.T) {
 		{name: "confirmed pull request without a disposition continues", retainedSource: true, wantCandidate: true, checkpointEdit: func(c *tracker.NativeCheckpoint) {
 			c.ExternalEffect, c.EffectState, c.EffectID = "pr_create", "confirmed", hubapi.NewID("effect")
 		}},
-		{name: "aged human action stays held", disposition: &tracker.NativeDisposition{Status: "blocked", HumanAction: true}, aged: true, readAdmission: true, exclusion: "human_action"},
-		{name: "aged permission wait stays held", disposition: &tracker.NativeDisposition{Status: "blocked", ReasonCode: "permission_wait"}, aged: true, readAdmission: true, exclusion: "permission_wait"},
+		{name: "aged human action stays held", finalMessage: workpad.BlockedDetail("", "Choose the default visibility."), aged: true, readAdmission: true, exclusion: "human_action"},
+		{name: "aged permission label retries without a question", disposition: &tracker.NativeDisposition{Status: "blocked", ReasonCode: "permission_wait"}, aged: true, readAdmission: true, wantCandidate: true},
 		{name: "aged external blocker remains eligible", finalMessage: strings.Replace(instanceReport, "human_action: null", "  - ref: '#42'\n    reason: Await dependency\nhuman_action: null", 1), aged: true, wantCandidate: true},
 		{name: "aged accepted completion stays held", disposition: &tracker.NativeDisposition{Status: "complete"}, accepted: true, aged: true, readAdmission: true, exclusion: "recorded_acceptance"},
 		{name: "legacy complete preserves manual hold", finalMessage: completeReport, legacy: true, retainedSource: true, manualHold: true},
@@ -793,6 +790,7 @@ func TestClaimCandidatesRequireUnansweredWorkItem(t *testing.T) {
 		t.Fatal("a running attempt must not remove the item from the candidate query; the lease does that")
 	}
 
+	f.completionBody = "```detent-status\nschema: 1\nstatus: blocked\nblockers: []\nhuman_action: Choose the visibility.\n```"
 	f.succeed(t, &tracker.NativeDisposition{Status: "blocked", HumanAction: true})
 	if f.candidate(t) {
 		t.Fatal("a succeeded attempt on an unchanged item is still offered: this is the re-dispatch loop")
@@ -981,8 +979,8 @@ func TestNativeDerivedHoldDispatchEquivalence(t *testing.T) {
 		{name: "external blocker", disposition: &tracker.NativeDisposition{Status: "blocked", Blockers: true}, want: true},
 		{name: "instance limitation", disposition: &tracker.NativeDisposition{Status: "blocked", ReasonCode: "instance_limitation"}, want: true},
 		{name: "untyped", want: true},
-		{name: "human action", disposition: &tracker.NativeDisposition{Status: "blocked", HumanAction: true, Blockers: true}},
-		{name: "permission", disposition: &tracker.NativeDisposition{Status: "blocked", ReasonCode: "permission_wait", Blockers: true}},
+		{name: "human flag without a question", want: true, disposition: &tracker.NativeDisposition{Status: "blocked", HumanAction: true, Blockers: true}},
+		{name: "permission reason without a question", want: true, disposition: &tracker.NativeDisposition{Status: "blocked", ReasonCode: "permission_wait", Blockers: true}},
 		{name: "current dependency", disposition: &tracker.NativeDisposition{Status: "blocked", Blockers: true}, dependency: true},
 		{name: "operator lane", disposition: &tracker.NativeDisposition{Status: "blocked", Blockers: true}, state: "Blocked"},
 		{name: "terminal lane", disposition: &tracker.NativeDisposition{Status: "blocked", Blockers: true}, state: "Done"},
@@ -1170,7 +1168,7 @@ func TestHubOwnedBlockedRecoveryClaimsLegacyInstanceHold(t *testing.T) {
 	}
 }
 
-func seedHubOwnedBlockedRecovery(t *testing.T, f nativeFixture, issue tracker.NativeIssue, actor tracker.Actor) tracker.NativeIssue {
+func seedHubOwnedBlockedRecovery(t *testing.T, f nativeFixture, issue tracker.NativeIssue, actor tracker.Actor, details ...tracker.CollaborationData) tracker.NativeIssue {
 	t.Helper()
 	from := issue.State
 	issue.State = "Blocked"
@@ -1198,7 +1196,12 @@ func seedHubOwnedBlockedRecovery(t *testing.T, f nativeFixture, issue tracker.Na
 	}); err != nil {
 		t.Fatal(err)
 	}
-	appendTestHealthEventAs(t, f, actor, issue, "workflow.transitioned", tracker.CollaborationData{Revision: issue.Revision, FromState: from, ToState: issue.State, Reason: "worker_progress"}, f.service.config.Clock())
+	event := tracker.CollaborationData{}
+	if len(details) > 0 {
+		event = details[0]
+	}
+	event.Revision, event.FromState, event.ToState, event.Reason = issue.Revision, from, issue.State, "worker_progress"
+	appendTestHealthEventAs(t, f, actor, issue, "workflow.transitioned", event, f.service.config.Clock())
 	return issue
 }
 
@@ -1228,9 +1231,9 @@ func hubOwnedRecoveryClaim(f dispatchGuardFixture, session string) tracker.Nativ
 	return tracker.NativeClaim{PolicyID: f.policy, MachineID: f.runner.binding.MachineID, ProtocolMajor: tracker.NativeProtocolMajor, Capabilities: []string{"native_issues", "scoped_collaboration", tracker.NativeExecutionCapability}, WorkflowStates: []string{"Todo"}, SessionID: session, TTLSeconds: 600}
 }
 
-func TestHubOwnedBlockedRecoveryUsesDependencyPredicates(t *testing.T) {
-	for _, merged := range []bool{false, true} {
-		t.Run(fmt.Sprintf("requires merge=%t", merged), func(t *testing.T) {
+func TestHubOwnedBlockedRecoveryUsesCurrentDependencies(t *testing.T) {
+	for _, remove := range []bool{false, true} {
+		t.Run(fmt.Sprintf("remove=%t", remove), func(t *testing.T) {
 			f := newDispatchGuardFixture(t)
 			configureHubOwnedBlockedRecovery(t, f)
 			prerequisite := f.create(t, "Example prerequisite")
@@ -1241,9 +1244,7 @@ func TestHubOwnedBlockedRecoveryUsesDependencyPredicates(t *testing.T) {
 			requireNativeStatus(t, response, http.StatusOK)
 			ref := fmt.Sprintf("%s#%d", f.project.ID, prerequisite.Number)
 			predicate := &workpad.Predicate{Type: workpad.PredicateIssueState, Identifier: ref, States: []string{"open"}}
-			if merged {
-				predicate.Type, predicate.States = workpad.PredicatePullRequestState, []string{"open", "closed", "missing"}
-			}
+			predicate.Type, predicate.States = workpad.PredicatePullRequestState, []string{"open", "closed", "missing"}
 			f.succeed(t, &tracker.NativeDisposition{Status: workpad.StatusBlocked, Blockers: true, BlockerEvidence: []workpad.Blocker{{Ref: ref, Owner: workpad.BlockerOwnerOrchestrator, Predicate: predicate}}})
 			blocked := seedHubOwnedBlockedRecovery(t, f.nativeFixture, f.reload(t), tracker.Actor{Kind: "runner", PrincipalID: f.runner.binding.RunnerID})
 			claim := hubOwnedRecoveryClaim(f, "recover-dependency")
@@ -1256,13 +1257,15 @@ func TestHubOwnedBlockedRecoveryUsesDependencyPredicates(t *testing.T) {
 				}
 			}
 			assertHeld()
-			requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/work-items/"+string(prerequisite.WorkItemID)+"/workflow", f.token, tracker.Transition{
-				Mutation: tracker.Mutation{IdempotencyKey: "cancel-prerequisite"}, ExpectedRevision: prerequisite.Revision, State: "Cancelled", Reason: "user_requested",
-			}), http.StatusOK)
-			if merged {
-				assertHeld()
-				seedAnalyticsTestChange(t, f.service, f.scope(), prerequisite.WorkItemID, "merged-prerequisite", f.now,
-					&tracker.ChangeLanding{MergeSHA: strings.Repeat("c", 40), BaseRef: "develop", Method: "merge", LandedAt: f.now})
+			if remove {
+				requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path+"/dependencies", f.token, tracker.DependencyMutation{
+					Mutation: tracker.Mutation{IdempotencyKey: "remove-prerequisite"}, ExpectedRevision: blocked.Revision, RelatedWorkItemID: prerequisite.WorkItemID, Operation: "remove",
+				}), http.StatusOK)
+				blocked = f.reload(t)
+			} else {
+				requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/work-items/"+string(prerequisite.WorkItemID)+"/workflow", f.token, tracker.Transition{
+					Mutation: tracker.Mutation{IdempotencyKey: "cancel-prerequisite"}, ExpectedRevision: prerequisite.Revision, State: "Cancelled", Reason: "user_requested",
+				}), http.StatusOK)
 			}
 			response = performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/claims", f.worker, claim)
 			requireNativeStatus(t, response, http.StatusOK)
@@ -1283,6 +1286,10 @@ func TestHubOwnedBlockedRecoveryPreservesHumanIntent(t *testing.T) {
 			Mutation: tracker.Mutation{IdempotencyKey: "operator-hold"}, ExpectedRevision: f.reload(t).Revision, State: "Blocked", Reason: "user_requested",
 		}), http.StatusOK)
 		stopped := f.reload(t)
+		requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPatch, path, f.token, tracker.UpdateIssue{
+			Mutation: tracker.Mutation{IdempotencyKey: "edit-stopped-title"}, ExpectedRevision: stopped.Revision, Title: new("Retitled stopped work"),
+		}), http.StatusOK)
+		stopped = f.reload(t)
 		claim := hubOwnedRecoveryClaim(f, "held-by-operator")
 		claim.WorkItemID = stopped.WorkItemID
 		response := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/claims", f.worker, claim)
@@ -1300,7 +1307,9 @@ func TestHubOwnedBlockedRecoveryPreservesHumanIntent(t *testing.T) {
 	t.Run("separate product question", func(t *testing.T) {
 		f := newDispatchGuardFixture(t)
 		f.completionBody = "```detent-status\nschema: 1\nstatus: blocked\nblockers:\n  - owner: human\n    reason: Product approval\nhuman_action: Choose the default visibility.\n```"
-		blocked := legacyInstanceBlock(t, f)
+		configureHubOwnedBlockedRecovery(t, f)
+		f.succeed(t, &tracker.NativeDisposition{Status: workpad.StatusBlocked, ReasonCode: "instance_limitation"})
+		blocked := seedHubOwnedBlockedRecovery(t, f.nativeFixture, f.reload(t), tracker.Actor{Kind: "runner", PrincipalID: f.runner.binding.RunnerID}, tracker.CollaborationData{ReasonDetail: f.completionBody})
 		claim := hubOwnedRecoveryClaim(f, "held-by-question")
 		claim.WorkItemID = blocked.WorkItemID
 		response := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/claims", f.worker, claim)
@@ -1316,94 +1325,34 @@ func TestHubOwnedBlockedRecoveryPreservesHumanIntent(t *testing.T) {
 	})
 }
 
-type hubOwnedRecoverySource struct {
-	ReconcileBackend
-	t       *testing.T
-	baseSHA string
-	current bool
-	calls   int
-}
-
-func (s *hubOwnedRecoverySource) CommitOnCurrentBase(_ context.Context, repository, branch, commit string) (bool, error) {
-	s.t.Helper()
-	s.calls++
-	if repository != "example-org/example-project" || branch != "develop" || commit != s.baseSHA {
-		s.t.Errorf("unexpected source proof: %q %q %q", repository, branch, commit)
-		return false, nil
-	}
-	return s.current, nil
-}
-
-func TestHubOwnedBlockedRecoveryVerifiesCurrentBase(t *testing.T) {
-	f := newDispatchGuardFixture(t)
-	configureHubOwnedBlockedRecovery(t, f)
-	const repository = "example-org/example-project"
-	coordinatorFixtureProject(t, f.service, f.project.OrganizationID, f.project.ID, func(row *projectstore.Record) {
-		row.Settings.CheckoutRepository = repository
-	})
-	changeID := hubapi.NewID("change")
-	version := tracker.ChangeVersion{
-		ID: hubapi.NewID("version"), ChangeID: changeID, Number: 1, CreatedAt: f.now, Actor: tracker.Actor{Kind: "runner", PrincipalID: f.runner.binding.RunnerID},
-		ChangeVersionInput: tracker.ChangeVersionInput{HeadSHA: strings.Repeat("b", 40), BaseSHA: strings.Repeat("a", 40), PolicyID: f.policy, Repository: repository, AttemptID: f.attempt},
-	}
-	change := tracker.ChangeRequest{ID: changeID, OrganizationID: f.project.OrganizationID, ProjectID: f.project.ID, WorkItemID: f.issue.WorkItemID, CurrentVersion: version.ID, Revision: 1, Title: "Source change", CreatedAt: f.now, UpdatedAt: f.now}
-	content := eventstore.NewContent(f.service.RunDetailStore())
-	changeRow, err := content.PrepareChange(t.Context(), f.project.OrganizationID, historyTestJSON(t, change))
-	if err != nil {
-		t.Fatal(err)
-	}
-	versionRow, err := content.PrepareVersion(t.Context(), f.project.OrganizationID, historyTestJSON(t, version))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := f.service.config.TenantRepository.WriteTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(w tenantstore.Writer) error {
-		if _, err := w.CreateChange(t.Context(), changeRow); err != nil {
-			return err
-		}
-		if _, err := w.CreateVersion(t.Context(), versionRow); err != nil {
-			return err
-		}
-		if err := w.LinkIssue(t.Context(), eventstore.Link{
-			OrganizationID: f.project.OrganizationID, ProjectID: f.project.ID, WorkItemID: f.issue.WorkItemID,
-			ChangeID: changeID, CreatedAt: f.now,
-		}); err != nil {
-			return err
-		}
-		if err := w.ReplaceRunnerCheckoutReport(t.Context(), runnerstore.CheckoutReport{
-			OrganizationID: f.project.OrganizationID, ProjectID: f.project.ID, RunnerID: f.runner.binding.RunnerID,
-			Repository: repository, ReportedAt: f.now,
-		}); err != nil {
-			return err
-		}
-		return w.PutPRPublication(t.Context(), eventstore.NativePRPublication{
-			OrganizationID: f.project.OrganizationID, VersionID: version.ID, ChangeID: version.ChangeID, HeadSHA: version.HeadSHA,
-			Repository: repository, BaseRef: "develop", Branch: "example-branch", PolicyID: f.policy, RecorderAttemptID: f.attempt,
-			External: tracker.ChangeExternalReference{Provider: "github", ID: "1", URL: "https://github.com/" + repository + "/pull/1"},
+func TestHubOwnedBlockedRecoveryUsesCurrentItemWithoutOldSource(t *testing.T) {
+	for _, reason := range []string{"stale_base", "permission_wait", "no_previous_attempt"} {
+		t.Run(reason, func(t *testing.T) {
+			f := newDispatchGuardFixture(t)
+			configureHubOwnedBlockedRecovery(t, f)
+			if reason == "no_previous_attempt" {
+				f.release(t)
+				f.issue = f.create(t, "Example legacy item without an attempt")
+			} else {
+				f.succeed(t, &tracker.NativeDisposition{Status: workpad.StatusBlocked, ReasonCode: reason, HumanAction: true})
+			}
+			blocked := seedHubOwnedBlockedRecovery(t, f.nativeFixture, f.reload(t), tracker.Actor{Kind: "runner", PrincipalID: f.runner.binding.RunnerID})
+			blocked = writeAdmissionIssue(t, f.nativeFixture, blocked, func(issue *tracker.NativeIssue) {
+				issue.Title = "Updated legacy item"
+				issue.Body = "Partial legacy description"
+			})
+			if _, err := conversationTestAdmin(t, f.service).ExecContext(t.Context(), "DELETE FROM lease_policy_bindings WHERE organization_id=$1 AND lease_id=$2", blocked.OrganizationID, f.lease.ID); err != nil {
+				t.Fatal(err)
+			}
+			claim := hubOwnedRecoveryClaim(f, "recover-from-current-item")
+			claim.WorkItemID = blocked.WorkItemID
+			response := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/claims", f.worker, claim)
+			requireNativeStatus(t, response, http.StatusOK)
+			if after := f.reload(t); after.State != "Todo" || after.Revision != blocked.Revision+1 || after.Body != blocked.Body {
+				t.Fatalf("recovery changed the legacy body or retained its hold: %+v", after)
+			}
 		})
-	}); err != nil {
-		t.Fatal(err)
 	}
-	source := &hubOwnedRecoverySource{t: t, baseSHA: strings.Repeat("a", 40)}
-	f.service.config.ReconcileBackend = source
-	f.checkpoint = &tracker.NativeCheckpoint{Resume: "resume_session", Storage: "git_ref", Availability: "available", WorktreeState: "clean", ExternalEffect: "none", EffectState: "none",
-		Ref: tracker.CheckpointRefPrefix + "example", BaseSHA: source.baseSHA, CommitSHA: version.HeadSHA, TreeSHA: strings.Repeat("c", 40),
-		Change: &tracker.NativeChangeReference{ChangeID: version.ChangeID, VersionID: version.ID, HeadSHA: version.HeadSHA},
-	}
-	f.succeed(t, &tracker.NativeDisposition{Status: workpad.StatusBlocked, ReasonCode: "stale_base", HumanAction: true})
-	blocked := seedHubOwnedBlockedRecovery(t, f.nativeFixture, f.reload(t), tracker.Actor{Kind: "runner", PrincipalID: f.runner.binding.RunnerID})
-	claim := hubOwnedRecoveryClaim(f, "recover-stale-base")
-	claim.WorkItemID = blocked.WorkItemID
-	response := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/claims", f.worker, claim)
-	if response.Code == http.StatusOK || f.reload(t).Revision != blocked.Revision {
-		t.Fatalf("unverified base was released: %s", response.Body.String())
-	}
-	source.current = true
-	response = performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/claims", f.worker, claim)
-	after := f.reload(t)
-	if after.State != "Todo" || after.Revision != blocked.Revision+1 {
-		t.Fatalf("refreshed base left state=%q revision=%d after %d source probes: %s", after.State, after.Revision, source.calls, response.Body.String())
-	}
-	requireNativeStatus(t, response, http.StatusOK)
 }
 
 func TestHubOwnedBlockedRecoveryAllowsOnlyOneClaim(t *testing.T) {
@@ -1459,8 +1408,8 @@ func TestHubOwnedBlockedRecoveryUsesNextRunnerReadiness(t *testing.T) {
 func TestHubOwnedBlockedRecoveryLeavesNewFailureDispatchable(t *testing.T) {
 	f := newDispatchGuardFixture(t)
 	configureHubOwnedBlockedRecovery(t, f)
-	f.completionBody = "```detent-status\nschema: 1\nstatus: blocked\nblockers: []\nhuman_action: Repair the runner checkout.\n```"
-	f.finish(t, &tracker.NativeDisposition{Status: workpad.StatusBlocked, HumanAction: true, ReasonCode: "instance_limitation"})
+	f.completionBody = "The runner checkout was unavailable."
+	f.finish(t, &tracker.NativeDisposition{Status: workpad.StatusBlocked, ReasonCode: "instance_limitation"})
 	current := f.reload(t)
 	path := f.base + "/work-items/" + string(current.WorkItemID)
 	request := tracker.Transition{ExpectedRevision: current.Revision, State: "Blocked", Reason: "worker_progress", ReasonDetail: f.completionBody,
@@ -1477,4 +1426,103 @@ func TestHubOwnedBlockedRecoveryLeavesNewFailureDispatchable(t *testing.T) {
 	claim := hubOwnedRecoveryClaim(f, "retry-instance")
 	claim.WorkItemID = current.WorkItemID
 	requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/claims", f.worker, claim), http.StatusOK)
+}
+
+func TestNativeAbandonedMergingResumesCurrentReviewOrRepair(t *testing.T) {
+	for _, scenario := range []string{"missing change", "missing version", "awaiting review", "current rejection", "unverified criterion", "corrupt legacy review", "already landed"} {
+		t.Run(scenario, func(t *testing.T) {
+			f := newDispatchGuardFixture(t)
+			configureDispatchGuardState(t, f, tracker.NativeState{Name: "Rework", Dispatchable: true})
+			configureDispatchGuardState(t, f, tracker.NativeState{Name: "Merging", Dispatchable: true, Transitions: []string{"Done", "Rework"}})
+			moveDispatchGuardFixture(t, f, "Merging")
+			item := f.reload(t)
+			path := f.base + "/work-items/" + string(item.WorkItemID) + "/changes"
+			if scenario == "already landed" {
+				landed, _ := seedAnalyticsTestChange(t, f.service, f.scope(), item.WorkItemID, "landed-recovery", f.now,
+					&tracker.ChangeLanding{MergeSHA: strings.Repeat("c", 40), BaseRef: "develop", Method: "merge", LandedAt: f.now})
+				if err := f.service.config.TenantRepository.WriteTenant(t.Context(), item.OrganizationID, corestore.Serving, func(w tenantstore.Writer) error {
+					return w.LinkIssue(t.Context(), eventstore.Link{OrganizationID: item.OrganizationID, ProjectID: item.ProjectID, WorkItemID: item.WorkItemID, ChangeID: landed.ID, CreatedAt: f.now})
+				}); err != nil {
+					t.Fatal(err)
+				}
+			} else if scenario != "missing change" {
+				response := performHubAPIRequest(t, f.service, http.MethodPost, path, f.worker, tracker.CreateChange{
+					Mutation: tracker.Mutation{IdempotencyKey: "merge-recovery-change", LeaseID: f.lease.ID, FencingToken: f.lease.FencingToken},
+					Title:    "Example change",
+					Body:     "Example change description",
+				})
+				requireNativeStatus(t, response, http.StatusOK)
+				var change tracker.ChangeRequest
+				decodeHubResponse(t, response, &change)
+				if scenario != "missing version" {
+					requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPut, f.base+"/change-review-policy", testHubAdminToken, tracker.ApproveChangeReviewPolicy{
+						Mutation: tracker.Mutation{IdempotencyKey: "merge-recovery-review-policy"},
+						Policy:   tracker.ChangeReviewPolicy{PolicyID: f.policy, RequireReview: true},
+					}), http.StatusOK)
+					response = performHubAPIRequest(t, f.service, http.MethodPost, path+"/"+change.ID+"/versions", f.token, tracker.PublishChangeVersion{
+						Mutation:           tracker.Mutation{IdempotencyKey: "merge-recovery-version", LeaseID: f.lease.ID, FencingToken: f.lease.FencingToken},
+						ChangeVersionInput: changeTestInput(),
+					})
+					requireNativeStatus(t, response, http.StatusOK)
+					if scenario == "current rejection" || scenario == "unverified criterion" || scenario == "corrupt legacy review" {
+						var version tracker.ChangeVersion
+						decodeHubResponse(t, response, &version)
+						review := tracker.ChangeReview{
+							ID: hubapi.NewID("review"), VersionID: version.ID, Decision: "changes_requested", Body: "Handle the empty result.", CreatedAt: f.now,
+							Actor: tracker.Actor{Kind: "human", PrincipalID: f.authority.ID},
+						}
+						if scenario == "unverified criterion" {
+							const criterion = "Acceptance criterion requires production"
+							review.Decision, review.Body = "commented", ""
+							review.Validator = &gate.ValidatorResult{
+								VersionID: version.ID, Submitted: true, Verdict: gate.ValidatorVerdictWait, Repository: version.Repository,
+								BaseSHA: version.BaseSHA, HeadSHA: version.HeadSHA, NotVerified: []string{criterion},
+								CriteriaEvidence: []gate.CriterionEvidence{{Criterion: criterion, Kind: gate.EvidenceNotVerified, UnverifiedClass: gate.CriterionUnsatisfiable}},
+							}
+						}
+						content := eventstore.NewContent(f.service.RunDetailStore())
+						evidence, err := content.PrepareEvidence(t.Context(), eventstore.Evidence{OrganizationID: item.OrganizationID, ChangeID: change.ID, Kind: "review"}, historyTestJSON(t, review))
+						if err != nil {
+							t.Fatal(err)
+						}
+						if scenario == "corrupt legacy review" {
+							evidence.ReviewKind, evidence.ReviewSessionKnown = "", false
+							ref, err := content.PreparePayload(t.Context(), item.OrganizationID, []byte("[]"))
+							if err != nil {
+								t.Fatal(err)
+							}
+							evidence.PayloadObjectKey, evidence.PayloadSHA256 = ref.Key, ref.SHA256
+							evidence.PayloadBytes, evidence.PayloadContentBytes = ref.CompressedSize, ref.UncompressedSize
+						}
+						if err := f.service.config.TenantRepository.WriteTenant(t.Context(), item.OrganizationID, corestore.Serving, func(w tenantstore.Writer) error {
+							_, err := w.AppendEvidence(t.Context(), evidence)
+							return err
+						}); err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
+			}
+			f.finish(t, &tracker.NativeDisposition{Status: workpad.StatusInProgress})
+			item = f.reload(t)
+			claim := hubOwnedRecoveryClaim(f, "merge-recovery-session")
+			claim.WorkItemID, claim.WorkflowStates = item.WorkItemID, []string{"Rework"}
+			if response := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/claims", f.worker, claim); response.Code == http.StatusOK {
+				t.Fatal("recovery displaced an active lease")
+			}
+			f.release(t)
+			response := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/claims", f.worker, claim)
+			after := f.reload(t)
+			if scenario == "already landed" {
+				if after.State != item.State || after.Revision != item.Revision {
+					t.Fatalf("recovery changed a landed item: %s at revision %d", after.State, after.Revision)
+				}
+				return
+			}
+			requireNativeStatus(t, response, http.StatusOK)
+			if after.State != "Rework" || after.Revision != item.Revision+1 {
+				t.Fatalf("claim left the item in %s at revision %d", after.State, after.Revision)
+			}
+		})
+	}
 }

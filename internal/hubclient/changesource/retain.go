@@ -17,7 +17,7 @@ func Retain(ctx context.Context, required bool, current *tracker.ChangeSourceCap
 		return Retention{Capture: current}, current.Source.Validate(diff.BaseSHA, diff.HeadSHA, current.Bundle)
 	}
 	if captureSource == nil {
-		return Retention{}, errors.New("the finalized Change source capture is unavailable; resume on the source-owning runner before publication")
+		return Retention{}, errors.New("the finalized Change source capture is unavailable")
 	}
 	capture, err := captureSource(ctx, diff.BaseSHA, diff.HeadSHA)
 	if err != nil {

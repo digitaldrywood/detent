@@ -36,7 +36,7 @@ func TestFirstHumanBlockerCompletionReachesBlocked(t *testing.T) {
 			if tt.action == "" {
 				body = "## Codex Workpad\n\n```detent-status\nschema: 1\nstatus: blocked\nblockers:\n  - reason: Approve the hardware check.\n    owner: human\nhuman_action: null\n```"
 			}
-			current.Comments = []connector.IssueComment{{Body: body}}
+			current.Comments = []connector.IssueComment{{Body: body, AuthorAuthorized: true}}
 			tracker := &implementProgressConnector{refreshed: current, hydrated: current}
 			attempts := &implementProgressAttemptStore{}
 			cfg := normalizeConfig(Config{
@@ -49,13 +49,12 @@ func TestFirstHumanBlockerCompletionReachesBlocked(t *testing.T) {
 			})
 			metrics := &autoPromoteWorkflowMetricsRecorder{}
 			orch := &Orchestrator{cfg: cfg, connector: tracker, workAttempts: attempts, workflowMetrics: metrics}
-			// The newly reported Workpad already prevents the second dispatch that the
-			// old completion threshold required.
 			preview := newState(cfg)
-			decision := orch.liveDispatchPlanner(t.Context(), nil).dispatchableIssueDecision(current, &preview, false, now, "")
-			if decision.dispatchable || decision.reason != dispatchSkipBlockedByDependency {
-				t.Fatalf("next dispatch = %+v, want recorded blocker suppression", decision)
+			decision := orch.liveDispatchPlanner(t.Context()).dispatchableIssueDecision(current, &preview, false, now, "")
+			if tt.action == "" && !decision.dispatchable || tt.action != "" && (decision.dispatchable || decision.reason != dispatchSkipBlocked) {
+				t.Fatalf("dispatch = %+v with human action %q", decision, tt.action)
 			}
+
 			state := newState(cfg)
 			diff := DiffStats{Status: "clean", HeadSHA: "head"}
 			state.Running[issue.ID] = Running{Issue: issue, WorkAttemptID: 42, Mode: runpkg.RunModeImplement, StartedAt: now.Add(-time.Minute), DiffStats: diff}

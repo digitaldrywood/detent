@@ -4177,7 +4177,7 @@ func TestClearedSandboxPolicyOverlay(t *testing.T) {
 				}
 				defaults := Agents{}
 				if inherited {
-					defaults.ModelSelection = ModelSelection{NormalModel: new("example")}
+					defaults.ModelSelection = ModelSelection{Stages: map[string]ModelSelectionStage{"code": {Model: new("example")}}}
 				}
 				cfg := workflow.Config.WithAgentDefaults(defaults, AgentBudgetDefaults{})
 				for _, backend := range cfg.AgentBackendConfigs() {

@@ -19,6 +19,25 @@ import (
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
+func TestValidateNativeRuntimePreservesLandingRefusalKinds(t *testing.T) {
+	t.Parallel()
+	for _, kind := range []string{"checks_pending", "checks_failed", "hook_declined", "security_audit_findings"} {
+		t.Run(kind, func(t *testing.T) {
+			t.Parallel()
+			observation := tracker.NativeRuntimeObservation{
+				Phase:   "merging",
+				Landing: &tracker.NativeLandingReceipt{RefusalKind: kind, Waiting: kind == "checks_pending"},
+			}
+			if err := ValidateNativeRuntime(func(err error, _, _ string) error { return err }, func(*tracker.NativeGitHubScope) error { return nil }, &observation); err != nil {
+				t.Fatal(err)
+			}
+			if observation.Landing.Landed || observation.Landing.Refusal != kind {
+				t.Fatalf("receipt = %+v", observation.Landing)
+			}
+		})
+	}
+}
+
 func TestReadNativeRuntimeCallerContext(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
