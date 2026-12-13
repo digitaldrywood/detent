@@ -2303,8 +2303,21 @@ func sameOwnedRegularFileInRoot(dir string, dirInfo os.FileInfo, dirRoot *os.Roo
 }
 
 func createSnapshotInRoot(dir string, dirInfo os.FileInfo, dirRoot *os.Root, base, streamID string) (string, *os.File, os.FileInfo, bool, error) {
+	return createSnapshotInRootWithStat(dir, dirInfo, dirRoot, base, streamID, (*os.File).Stat)
+}
+
+func createSnapshotInRootWithStat(
+	dir string,
+	dirInfo os.FileInfo,
+	dirRoot *os.Root,
+	base, streamID string,
+	statFile func(*os.File) (os.FileInfo, error),
+) (string, *os.File, os.FileInfo, bool, error) {
 	if streamID == "" {
 		return "", nil, nil, false, nil
+	}
+	if statFile == nil {
+		statFile = (*os.File).Stat
 	}
 	for range 8 {
 		token := rand.Text()
@@ -2316,10 +2329,10 @@ func createSnapshotInRoot(dir string, dirInfo os.FileInfo, dirRoot *os.Root, bas
 		if err != nil {
 			return "", nil, nil, true, err
 		}
-		info, statErr := file.Stat()
+		info, statErr := statFile(file)
 		if statErr != nil {
 			closeErr := file.Close()
-			return "", nil, nil, true, errors.Join(statErr, closeErr, dirRoot.Remove(tmpName))
+			return "", nil, nil, true, errors.Join(statErr, closeErr)
 		}
 		fileID, ok := service.FileIdentity(file, info)
 		closeErr := file.Close()

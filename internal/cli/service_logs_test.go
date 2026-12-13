@@ -6843,6 +6843,118 @@ func TestServiceLogRetentionIdentityUnavailablePreservesReplacement(t *testing.T
 	assertServiceLogText(t, logPath, replacementBody+"-tail")
 }
 
+func TestCreateSnapshotInRootStatFailurePreservesReplacement(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name           string
+		preCloseFile   bool
+		wantCloseError bool
+	}{
+		{
+			name: "stat failure leaves replaced staging entry intact",
+		},
+		{
+			name:           "stat and close failures both returned and replacement survives",
+			preCloseFile:   true,
+			wantCloseError: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			dir := t.TempDir()
+			dirInfo, err := os.Lstat(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			dirRoot, err := os.OpenRoot(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				if err := dirRoot.Close(); err != nil {
+					t.Fatalf("close dirRoot: %v", err)
+				}
+			}()
+
+			const (
+				base            = "service.err.log"
+				replacementBody = "replacement-file-must-survive-stat-failure"
+			)
+			statBoom := errors.New("injected stat failure")
+			var (
+				stagingPath     string
+				replacementInfo os.FileInfo
+			)
+
+			name, file, info, owned, err := createSnapshotInRootWithStat(
+				dir,
+				dirInfo,
+				dirRoot,
+				base,
+				"stream-id",
+				func(f *os.File) (os.FileInfo, error) {
+					entries, readErr := os.ReadDir(dir)
+					if readErr != nil {
+						t.Fatalf("read staging dir: %v", readErr)
+					}
+					for _, entry := range entries {
+						if strings.HasPrefix(entry.Name(), base+".staging-") {
+							stagingPath = filepath.Join(dir, entry.Name())
+							break
+						}
+					}
+					if stagingPath == "" {
+						t.Fatalf("expected staging file under %s", dir)
+					}
+					replacementTmp := filepath.Join(dir, "replacement.tmp")
+					if writeErr := os.WriteFile(replacementTmp, []byte(replacementBody), 0o600); writeErr != nil {
+						t.Fatalf("write replacement: %v", writeErr)
+					}
+					if renameErr := os.Rename(replacementTmp, stagingPath); renameErr != nil {
+						t.Fatalf("replace staging entry: %v", renameErr)
+					}
+					var lstatErr error
+					replacementInfo, lstatErr = os.Lstat(stagingPath)
+					if lstatErr != nil {
+						t.Fatalf("lstat replacement: %v", lstatErr)
+					}
+					if tc.preCloseFile {
+						if closeErr := f.Close(); closeErr != nil {
+							t.Fatalf("pre-close staging file: %v", closeErr)
+						}
+					}
+					return nil, statBoom
+				},
+			)
+			if name != "" || file != nil || info != nil || !owned {
+				if file != nil {
+					_ = file.Close()
+				}
+				t.Fatalf("createSnapshotInRootWithStat() = (%q, %v, %v, %v, %v), want empty result with error", name, file, info, owned, err)
+			}
+			if !errors.Is(err, statBoom) {
+				t.Fatalf("createSnapshotInRootWithStat() error = %v, want errors.Is(_, %v)", err, statBoom)
+			}
+			if tc.wantCloseError && !errors.Is(err, os.ErrClosed) {
+				t.Fatalf("createSnapshotInRootWithStat() error = %v, want close error %v joined", err, os.ErrClosed)
+			}
+
+			afterInfo, lstatErr := os.Lstat(stagingPath)
+			if lstatErr != nil {
+				t.Fatalf("replacement staging entry %s was removed or inaccessible: %v", stagingPath, lstatErr)
+			}
+			if !os.SameFile(replacementInfo, afterInfo) {
+				t.Fatalf("replacement staging entry %s identity changed", stagingPath)
+			}
+			assertServiceLogText(t, stagingPath, replacementBody)
+		})
+	}
+}
+
 func nonSlotMarkerEntries(t *testing.T, dir, base string) []os.DirEntry {
 	t.Helper()
 	entries, err := os.ReadDir(dir)
