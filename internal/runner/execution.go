@@ -1141,7 +1141,7 @@ func (r *Runner) prepareExecutionCompletion(ctx context.Context, req RunRequest,
 	if phaseCompleted && req.finalizeNativeWork && finalizationErr == nil && ctx.Err() == nil && !req.retainCheckpoint {
 		finalizationErr = r.recordAgentStep(ctx, req, backend, info, issue, req.retainedReview.message)
 		if finalizationErr == nil {
-			finalizationErr = publishItemPhase(ctx, req, backend, info, issue, "implement", "")
+			finalizationErr = r.publishItemPhase(ctx, req, backend, info, issue, "implement", "")
 		}
 	}
 	if req.finalizeNativeWork && finalizationErr == nil && ctx.Err() == nil && !req.retainCheckpoint {
@@ -1213,7 +1213,7 @@ func (r *Runner) prepareExecutionCompletion(ctx context.Context, req RunRequest,
 								err = recorder.RecordSourceValidation(ctx, receipt)
 							}
 							if err == nil && phaseCompleted {
-								err = publishItemPhase(ctx, req, backend, info, issue, "project_gate", command)
+								err = r.publishItemPhase(ctx, req, backend, info, issue, "project_gate", command)
 							}
 							if err == nil && req.retainedReview != nil {
 								req.retainedReview.validation = &receipt
@@ -1804,7 +1804,7 @@ func (r *Runner) validateNativeChange(ctx context.Context, req RunRequest) (err 
 	}
 	workflow, runtime, _, _ := r.runtimeSnapshot()
 	if gate.Effective(workflow.Config.Gate).SecurityAudit.Enabled {
-		if err := publishReviewedPhase(ctx, req, "security_audit", nil); err != nil {
+		if err := r.publishReviewedPhase(ctx, req, "security_audit", nil); err != nil {
 			return err
 		}
 	}
@@ -1885,7 +1885,7 @@ func (r *Runner) validateNativeChange(ctx context.Context, req RunRequest) (err 
 		return failedStep("validator_publication", fmt.Errorf("%w: acceptance publication: %w", ErrValidatorInfrastructure, err))
 	}
 	if result.Verdict == gate.ValidatorVerdictPass {
-		return publishReviewedPhase(ctx, req, "acceptance", input.Version)
+		return r.publishReviewedPhase(ctx, req, "acceptance", input.Version)
 	}
 	return nil
 }
@@ -1961,7 +1961,7 @@ func (r *Runner) reviewNativeChange(ctx context.Context, req RunRequest) (approv
 	if result.Verdict != gate.ValidatorVerdictPass {
 		return false, nil
 	}
-	err = publishReviewedPhase(ctx, req, "implementation_review", input.Version)
+	err = r.publishReviewedPhase(ctx, req, "implementation_review", input.Version)
 	return err == nil, err
 }
 

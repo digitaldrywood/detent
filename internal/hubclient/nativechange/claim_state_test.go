@@ -19,6 +19,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/procgroup"
 	"github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
+	sessionmodel "github.com/digitaldrywood/detent/internal/runnersession/model"
 	"github.com/digitaldrywood/detent/internal/store"
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workflowmetrics"
@@ -1919,4 +1920,305 @@ func TestClaimStateFinalizationLocalGateOutputAndSilence(t *testing.T) {
 			}
 		})
 	})
+
+	t.Run("reviewed_phase_publication_reports_finalizing_and_expires_on_silence", func(t *testing.T) {
+		for _, tc := range []struct {
+			name            string
+			pauseAfterStage string
+		}{
+			{name: "security_audit", pauseAfterStage: "security_audit"},
+			{name: "implementation_review", pauseAfterStage: "review"},
+			{name: "acceptance", pauseAfterStage: "validation"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					t0 := time.Now().UTC()
+					const leaseTTL = 10 * time.Minute
+					headSHA := strings.Repeat("b", 40)
+					treeSHA := strings.Repeat("c", 40)
+
+					ctx, cancel := context.WithCancelCause(t.Context())
+					defer cancel(nil)
+
+					supported := true
+					worker := tracker.NativeAttemptWorker{
+						PID:       4242,
+						PGID:      4242,
+						StartedAt: t0,
+						StartKey:  "start-4242",
+					}
+					e := &nativeExecution{
+						scheduler: &executionAuthority{
+							leaseTTL: leaseTTL,
+							now:      func() time.Time { return time.Now().UTC() },
+						},
+						worker:             &worker,
+						cancel:             cancel,
+						supervisorCause:    func() error { return context.Cause(ctx) },
+						runtimeSupported:   &supported,
+						runtimePublishedAt: t0,
+						data: tracker.NativeRunData{
+							Runtime: &tracker.NativeRuntimeObservation{
+								Phase:       "implementation",
+								HeartbeatAt: t0,
+								Phases:      []tracker.NativePhase{{Name: "implementation", StartedAt: t0}},
+							},
+						},
+					}
+
+					var lastProviderStage string
+					pushPaused := make(chan struct{})
+					ws := &phasePublishingWorkspace{
+						silentReviewWorkspace: &silentReviewWorkspace{
+							info:    workspace.Info{Path: t.TempDir(), Key: "native", Branch: "native"},
+							headSHA: headSHA,
+						},
+						treeSHA: treeSHA,
+						onPushItemPhase: func(pushCtx context.Context) (string, string, string, error) {
+							if lastProviderStage == tc.pauseAfterStage {
+								close(pushPaused)
+								<-pushCtx.Done()
+								return "", "", "", pushCtx.Err()
+							}
+							return "native", headSHA, treeSHA, nil
+						},
+					}
+					agent := &reviewedPhasePublicationAgent{
+						onTurn: func(turn int, onUpdate runner.AgentUpdateHandler) error {
+							time.Sleep(1 * time.Minute)
+							switch turn {
+							case 1:
+								lastProviderStage = "implement"
+								if onUpdate != nil {
+									_ = onUpdate(runner.AgentUpdate{Type: runner.AgentUpdateMessageDelta, Delta: "```detent-status\nschema: 1\nstatus: complete\nblockers: []\nhuman_action: null\n```"})
+									_ = onUpdate(runner.AgentUpdate{Type: runner.AgentUpdateTurnCompleted, Status: "completed"})
+								}
+							case 2:
+								lastProviderStage = "security_audit"
+								if onUpdate != nil {
+									_ = onUpdate(runner.AgentUpdate{Type: runner.AgentUpdateProcessStarted, WorkerProcess: procgroup.Identity{PID: 4242, GroupID: 4242, StartedAt: time.Now().UTC()}})
+									_ = onUpdate(runner.AgentUpdate{Type: runner.AgentUpdateMessageDelta, Delta: `{"verdict":"pass","summary":"No findings","findings":[]}`})
+									_ = onUpdate(runner.AgentUpdate{Type: runner.AgentUpdateTurnCompleted, Status: "completed"})
+								}
+							case 3:
+								lastProviderStage = "review"
+								if onUpdate != nil {
+									_ = onUpdate(runner.AgentUpdate{Type: runner.AgentUpdateMessageDelta, Delta: `{"verdict":"pass","score":1.0,"summary":"Review passed","criteria_evidence":[]}`})
+									_ = onUpdate(runner.AgentUpdate{Type: runner.AgentUpdateTurnCompleted, Status: "completed"})
+								}
+							case 4:
+								lastProviderStage = "validation"
+								if onUpdate != nil {
+									_ = onUpdate(runner.AgentUpdate{Type: runner.AgentUpdateMessageDelta, Delta: `{"verdict":"pass","score":1.0,"summary":"Acceptance passed","criteria_evidence":[]}`})
+									_ = onUpdate(runner.AgentUpdate{Type: runner.AgentUpdateTurnCompleted, Status: "completed"})
+								}
+							default:
+								return errors.New("unexpected turn")
+							}
+							return nil
+						},
+					}
+					r, err := runner.NewRunner(runner.Dependencies{
+						ProcessSource:     func(context.Context, string) ([]int, error) { return nil, nil },
+						Now:               func() time.Time { return time.Now().UTC() },
+						SecurityAuditRoot: t.TempDir(),
+						Store:             &phasePublishingSessionStore{},
+						Workflow: config.Workflow{
+							Config: config.Config{
+								Agent: config.Agent{
+									MaxSessionDurationMS: int((30 * time.Minute).Milliseconds()),
+								},
+								Gate: gate.Config{
+									AutomatedReview: gate.AutomatedReviewRequired,
+									SecurityAudit:   gate.SecurityAuditConfig{Enabled: true},
+									Validator:       gate.ValidatorConfig{Enabled: true},
+								},
+							},
+							Prompt: "Implement the change",
+						},
+						Workspace:    ws,
+						AgentBackend: agent,
+					})
+					if err != nil {
+						t.Fatalf("NewRunner() error = %v", err)
+					}
+
+					exec := &phasePublishingExecution{
+						silentReviewExecution: &silentReviewExecution{exec: e, headSHA: headSHA},
+					}
+					runDone := make(chan error, 1)
+					go func() {
+						_, runErr := r.Run(ctx, runner.RunRequest{
+							Execution: exec,
+							Mode:      runner.RunModeImplement,
+							Issue: connector.Issue{
+								ID:         "wi_example",
+								Identifier: "prj_example#1",
+								State:      "In Progress",
+							},
+						})
+						runDone <- runErr
+					}()
+					t.Cleanup(func() {
+						cancel(errors.New("test cleanup"))
+					})
+
+					select {
+					case <-pushPaused:
+					case err := <-runDone:
+						t.Fatalf("r.Run exited before %s publication paused: %v", tc.name, err)
+					}
+					synctest.Wait()
+
+					e.mu.Lock()
+					gotPhase := e.data.Runtime.Phase
+					publishHeartbeat := e.data.Runtime.HeartbeatAt
+					e.mu.Unlock()
+					if gotPhase != "finalizing" {
+						t.Fatalf("phase during paused %s publication = %q, want %q", tc.name, gotPhase, "finalizing")
+					}
+					if publishHeartbeat.IsZero() {
+						t.Fatalf("HeartbeatAt during paused %s publication is zero", tc.name)
+					}
+
+					time.Sleep(leaseTTL - 1*time.Minute)
+					synctest.Wait()
+
+					state, err := e.ClaimState(t.Context())
+					if err != nil {
+						t.Fatalf("ClaimState() before expiry error = %v", err)
+					}
+					if state.Override != 1 || ctx.Err() != nil {
+						t.Fatalf("paused %s publication expired early: override=%d cause=%v", tc.name, state.Override, context.Cause(ctx))
+					}
+					e.mu.Lock()
+					gotPhase = e.data.Runtime.Phase
+					gotHeartbeat := e.data.Runtime.HeartbeatAt
+					e.mu.Unlock()
+					if gotPhase != "finalizing" {
+						t.Fatalf("phase after silent interval during %s publication = %q, want %q", tc.name, gotPhase, "finalizing")
+					}
+					if !gotHeartbeat.Equal(publishHeartbeat) {
+						t.Fatalf("HeartbeatAt drifted during silent %s publication = %v, want fixed %v", tc.name, gotHeartbeat, publishHeartbeat)
+					}
+
+					time.Sleep(1 * time.Minute)
+					synctest.Wait()
+
+					state, err = e.ClaimState(t.Context())
+					if err != nil {
+						t.Fatalf("ClaimState() at expiry error = %v", err)
+					}
+					if state.Override != -1 {
+						t.Fatalf("silent %s publication override at expiry = %d, want -1", tc.name, state.Override)
+					}
+					if !errors.Is(context.Cause(ctx), runner.ErrWorkerProcessReap) {
+						t.Fatalf("silent %s publication cancel cause = %v, want ErrWorkerProcessReap", tc.name, context.Cause(ctx))
+					}
+
+					<-runDone
+				})
+			})
+		}
+	})
+}
+
+type phasePublishingWorkspace struct {
+	*silentReviewWorkspace
+	treeSHA         string
+	onPushItemPhase func(ctx context.Context) (string, string, string, error)
+}
+
+func (w *phasePublishingWorkspace) PushItemPhase(ctx context.Context, _ workspace.Info, _ workspace.Issue, _ func(context.Context) error) (string, string, string, error) {
+	if w.onPushItemPhase != nil {
+		return w.onPushItemPhase(ctx)
+	}
+	return "native", w.headSHA, w.treeSHA, nil
+}
+
+func (w *phasePublishingWorkspace) ItemPhaseHead(context.Context, workspace.Info, workspace.Issue) (string, string, error) {
+	return w.headSHA, w.treeSHA, nil
+}
+
+type phasePublishingExecution struct {
+	*silentReviewExecution
+}
+
+func (*phasePublishingExecution) Recovery() tracker.NativeRecovery {
+	return tracker.NativeRecovery{
+		Issue: tracker.NativeIssue{NativeReference: tracker.NativeReference{ProjectID: "prj_example"}},
+	}
+}
+
+func (*phasePublishingExecution) PhaseReceipts(context.Context, string) (*tracker.NativePhaseContinuation, error) {
+	return &tracker.NativePhaseContinuation{}, nil
+}
+
+func (*phasePublishingExecution) VerifyPhaseAuthority(context.Context) error {
+	return nil
+}
+
+func (*phasePublishingExecution) RecordPhaseReceipt(context.Context, string, string, string, string, string) error {
+	return nil
+}
+
+func (e *phasePublishingExecution) SecurityAuditVersion(ctx context.Context) (runner.NativeValidation, error) {
+	v, err := e.ReviewVersion(ctx)
+	if err != nil {
+		return v, err
+	}
+	v.Version.Repository = "owner/repository"
+	v.Diff.Repository = "owner/repository"
+	return v, nil
+}
+
+func (*phasePublishingExecution) RecordSecurityAudit(context.Context, tracker.SecurityAuditReview) error {
+	return nil
+}
+
+func (e *phasePublishingExecution) ValidatorVersion(ctx context.Context) (runner.NativeValidation, error) {
+	v, err := e.SecurityAuditVersion(ctx)
+	if err != nil {
+		return v, err
+	}
+	v.Version.Policy.Gates.Validator = true
+	return v, nil
+}
+
+func (*phasePublishingExecution) RecordValidator(context.Context, gate.ValidatorResult) error {
+	return nil
+}
+
+type reviewedPhasePublicationAgent struct {
+	turns  int
+	onTurn func(turn int, onUpdate runner.AgentUpdateHandler) error
+}
+
+func (a *reviewedPhasePublicationAgent) RunTurn(_ context.Context, _ runner.AgentTurnRequest, onUpdate runner.AgentUpdateHandler) (runner.AgentTurnResult, error) {
+	a.turns++
+	if err := a.onTurn(a.turns, onUpdate); err != nil {
+		return runner.AgentTurnResult{}, err
+	}
+	return runner.AgentTurnResult{ThreadID: "thread", SessionID: "session", TurnID: "turn"}, nil
+}
+
+type phasePublishingSessionStore struct {
+	nextID int64
+}
+
+func (s *phasePublishingSessionStore) StartSession(context.Context, store.SessionStart) (int64, error) {
+	s.nextID++
+	return s.nextID, nil
+}
+
+func (*phasePublishingSessionStore) FinishSession(context.Context, int64, store.SessionFinish) error {
+	return nil
+}
+
+func (*phasePublishingSessionStore) RecordUsageEvent(context.Context, store.UsageEvent) (int64, error) {
+	return 1, nil
+}
+
+func (*phasePublishingSessionStore) ReconcileSessionFinalization(context.Context, int64, *sessionmodel.Finalization) error {
+	return nil
 }

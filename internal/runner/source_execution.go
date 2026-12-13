@@ -131,7 +131,7 @@ func (req RunRequest) verifyPhaseAuthority(ctx context.Context) error {
 	return execution.VerifyPhaseAuthority(ctx)
 }
 
-func publishItemPhase(ctx context.Context, req RunRequest, backend workspace.Backend, info workspace.Info, issue workspace.Issue, phase, input string) error {
+func (r *Runner) publishItemPhase(ctx context.Context, req RunRequest, backend workspace.Backend, info workspace.Info, issue workspace.Issue, phase, input string) error {
 	if !req.phaseReceipts {
 		return nil
 	}
@@ -142,6 +142,11 @@ func publishItemPhase(ctx context.Context, req RunRequest, backend workspace.Bac
 	if issue.ExpectedPhaseRemoteHead == "" && req.publishedPhaseSource != nil {
 		issue.ExpectedPhaseRemoteHead = req.publishedPhaseSource.HeadSHA
 	}
+	if _, ok := backend.(runworkspace.PhasePublisher); ok {
+		if err := r.observeRuntimePhase(ctx, req.Execution, req.WorkAttemptID, req.Generation, "finalizing", time.Time{}); err != nil && r.logger != nil {
+			r.logger.Warn("native runtime observation unavailable", "issue_id", req.Issue.ID, "error", err)
+		}
+	}
 	source, err := runworkspace.PublishPhase(ctx, execution, backend, info, issue, req.phaseContinuation, phase, input)
 	if req.publishedPhaseSource != nil && source.HeadSHA != "" {
 		*req.publishedPhaseSource = source
@@ -149,7 +154,7 @@ func publishItemPhase(ctx context.Context, req RunRequest, backend workspace.Bac
 	return failedStep("publication", err)
 }
 
-func publishReviewedPhase(ctx context.Context, req RunRequest, phase string, version *tracker.ChangeVersion) error {
+func (r *Runner) publishReviewedPhase(ctx context.Context, req RunRequest, phase string, version *tracker.ChangeVersion) error {
 	source := req.retainedReview
 	if source == nil || !completedSourceDisposition(source.message) {
 		return nil
@@ -158,7 +163,7 @@ func publishReviewedPhase(ctx context.Context, req RunRequest, phase string, ver
 	if version != nil {
 		identity = version.ID
 	}
-	return publishItemPhase(ctx, req, source.backend, source.info, source.issue, phase, identity)
+	return r.publishItemPhase(ctx, req, source.backend, source.info, source.issue, phase, identity)
 }
 
 func supportsResumeReviewWorkspace(backend workspace.Backend) bool {

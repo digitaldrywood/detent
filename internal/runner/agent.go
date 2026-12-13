@@ -2683,7 +2683,7 @@ func (s *runnerRun) executeNativeLanding(ctx context.Context) (RunResult, error)
 	s.afterRunPending = false
 	result, err := s.r.landNativeChange(ctx, s.req, s.landing, s.runWorkspace, s.info, s.workspaceIssue, s.workerGitHub, &s.landingTarget)
 	if err == nil && result.NativeLanding != nil && result.NativeLanding.Landed {
-		err = publishItemPhase(ctx, s.req, s.runWorkspace, s.info, s.workspaceIssue, "merge", s.landingTarget.VersionID)
+		err = s.r.publishItemPhase(ctx, s.req, s.runWorkspace, s.info, s.workspaceIssue, "merge", s.landingTarget.VersionID)
 	}
 	if err == nil && ctx.Err() == nil && executionCancellation(s.req) == nil {
 		err = s.r.recordRound(ctx, s.req, s.runWorkspace, s.info, s.workspaceIssue, "merge", "", result, nil)
@@ -2705,7 +2705,7 @@ func (s *runnerRun) executeNativeLanding(ctx context.Context) (RunResult, error)
 		if s.req.phaseContinuation != nil && s.info.PublicationBranch != "" {
 			publication := s.req
 			publication.phaseReceipts = true
-			if publishErr := publishItemPhase(ctx, publication, s.runWorkspace, s.info, s.workspaceIssue, "implement", ""); publishErr != nil {
+			if publishErr := s.r.publishItemPhase(ctx, publication, s.runWorkspace, s.info, s.workspaceIssue, "implement", ""); publishErr != nil {
 				return result, errors.Join(err, publishErr)
 			}
 		} else if source, ok := s.req.Execution.(ChangeSourceExecution); ok {
