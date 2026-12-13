@@ -736,7 +736,7 @@ func (s *Service) checkRunnerWaitForChanges(
 					since = d.Sequence
 					continue
 				}
-				if releaseUnknown[idx] || (len(deltas) == limit && !isOccupiedDelta && workingStates[idx].OccupiedSlots != currentObserved[idx].OccupiedSlots) {
+				if releaseUnknown[idx] || (len(deltas) == limit && d.OccupiedSlots == nil && !isOccupiedDelta && (workingStates[idx].OccupiedSlots > 0 || currentObserved[idx].OccupiedSlots > 0)) {
 					resyncRequired, resyncReason, since, workingStates = true, "history_gap", head.Sequence, currentStates
 					changes = []operatortool.RunnerChange{}
 					break

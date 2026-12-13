@@ -2053,6 +2053,110 @@ func TestWaitForRunnerChangesExpiredLandingLeaseRenewal(t *testing.T) {
 	if afterZeroClaimResync.ResyncRequired || len(afterZeroClaimResync.Changes) != 0 {
 		t.Fatalf("after zero-slot claim+expiry resync = %+v, want idle with no changes or resync", afterZeroClaimResync)
 	}
+
+	r4 := seedWaitRunner(t, h, "expired_page_release", 2, "0.210.0")
+	r4Lease := seedRunnerActiveLease(t, h, r4, 306, "lease_expired_page_release_1")
+	filler := seedWaitRunner(t, h, "expired_page_filler", 2, "0.210.0")
+
+	pageBootstrapReply, err := waitMCPCallWithContext(t.Context(), h.Handler(), mcpPath, token, operatortool.WaitForChangesArguments{
+		RunnerIDs:      []string{r4.runnerID, filler.runnerID},
+		TimeoutSeconds: &zero,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cPage := decodeRunnerWaitMCPResult(t, pageBootstrapReply)
+	if cPage.Cursor == "" || len(cPage.Changes) != 0 || cPage.ResyncRequired {
+		t.Fatalf("page-boundary bootstrap = %+v, want cursor and no changes", cPage)
+	}
+
+	advanceRunnersOnline := func(ids []string, total time.Duration) {
+		t.Helper()
+		step := runnerauth.HeartbeatTimeout / 2
+		for remaining := total; remaining > 0; {
+			d := min(remaining, step)
+			clk.Advance(d)
+			for _, id := range ids {
+				if err := h.Repository.WriteTenant(t.Context(), h.Primary, corestore.Serving, func(w tenantstore.Writer) error {
+					rec, err := w.RunnerIdentity(t.Context(), id)
+					if err != nil {
+						return err
+					}
+					rec.LastHeartbeatAt = clk.Now()
+					return w.UpdateRunnerIdentity(t.Context(), rec)
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			remaining -= d
+		}
+	}
+
+	advanceRunnersOnline([]string{r4.runnerID, filler.runnerID}, 12*time.Minute)
+
+	for i := range 199 {
+		ver := fmt.Sprintf("0.210.%d", i+1)
+		if err := h.Repository.WriteTenant(t.Context(), h.Primary, corestore.Serving, func(w tenantstore.Writer) error {
+			return w.ReplaceRunnerUpdateObservation(t.Context(), filler.runnerID, makeVerifiedUpdateObservation(ver, clk.Now()))
+		}); err != nil {
+			t.Fatalf("filler update %d: %v", i, err)
+		}
+	}
+
+	if err := h.Repository.WriteTenant(t.Context(), h.Primary, corestore.Serving, func(w tenantstore.Writer) error {
+		return w.ReplaceRunnerUpdateObservation(t.Context(), r4.runnerID, makeVerifiedUpdateObservation("0.211.0", clk.Now()))
+	}); err != nil {
+		t.Fatalf("r4 release update at row 200: %v", err)
+	}
+
+	if err := h.Repository.WriteTenant(t.Context(), h.Primary, corestore.Serving, func(w tenantstore.Writer) error {
+		_, err := w.RenewWithLandingCapacity(t.Context(), leasestore.Fence{LeaseID: r4Lease.LeaseID, FencingToken: r4Lease.FencingToken}, 10*time.Minute, 1)
+		return err
+	}); err != nil {
+		t.Fatalf("r4 lease revival at row 201: %v", err)
+	}
+
+	page1Reply, err := waitMCPCallWithContext(t.Context(), h.Handler(), mcpPath, token, operatortool.WaitForChangesArguments{
+		RunnerIDs:      []string{r4.runnerID, filler.runnerID},
+		Cursor:         cPage.Cursor,
+		TimeoutSeconds: &zero,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	page1 := decodeRunnerWaitMCPResult(t, page1Reply)
+	if page1.ResyncRequired {
+		if page1.ResyncReason != "history_gap" || page1.Cursor == "" || len(page1.Changes) != 0 {
+			t.Fatalf("page1 resync = %+v, want history_gap with usable cursor and no changes", page1)
+		}
+		afterPageResyncReply, err := waitMCPCallWithContext(t.Context(), h.Handler(), mcpPath, token, operatortool.WaitForChangesArguments{
+			RunnerIDs:      []string{r4.runnerID, filler.runnerID},
+			Cursor:         page1.Cursor,
+			TimeoutSeconds: &zero,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		afterPageResync := decodeRunnerWaitMCPResult(t, afterPageResyncReply)
+		if afterPageResync.ResyncRequired || len(afterPageResync.Changes) != 0 {
+			t.Fatalf("after page1 resync = %+v, want idle", afterPageResync)
+		}
+	} else {
+		var r4Changes []operatortool.RunnerChange
+		for _, ch := range page1.Changes {
+			if ch.RunnerID == r4.runnerID {
+				r4Changes = append(r4Changes, ch)
+			}
+		}
+		if len(r4Changes) == 0 {
+			t.Fatalf("page1 emitted no changes for %s and did not resync: %+v", r4.runnerID, page1)
+		}
+		for _, ch := range r4Changes {
+			if ch.VerifiedRunningRelease == "0.211.0" && ch.OccupiedSlots != 0 {
+				t.Fatalf("page1 emitted release 0.211.0 with inaccurate occupied_slots=%d (want 0 or history_gap before emission): %+v", ch.OccupiedSlots, r4Changes)
+			}
+		}
+	}
 }
 
 func TestWaitForRunnerChangesZeroCapacityLandingBatchGrouping(t *testing.T) {

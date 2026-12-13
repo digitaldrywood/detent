@@ -857,26 +857,25 @@ func RunnerChangeDeltas(ctx context.Context, tx pgcore.Transaction, after, head 
 	return deltas, nil
 }
 
+const RunnerWaitRecordsSQL = `SELECT r.runner_id,r.machine_id,r.state,r.capacity_limit,r.availability_timezone,r.availability_hard_deadline,
+        r.last_heartbeat_at,r.expires_at,r.removed_at,
+        coalesce(c.revoked_at IS NOT NULL,true),coalesce(c.created_at,r.created_at),c.expires_at,
+        coalesce(u.running_version,''),coalesce(u.running_verified_release,false),
+        (SELECT l.expires_at FROM leases l WHERE l.organization_id=r.organization_id AND l.runner_id=r.runner_id AND l.runner_id IS NOT NULL AND l.expires_at<=$3 AND (l.released_at IS NULL OR l.release_reason='expired') ORDER BY l.expires_at DESC LIMIT 1),
+        ARRAY(SELECT window_spec FROM runner_availability_windows w WHERE w.organization_id=r.organization_id AND w.runner_id=r.runner_id ORDER BY position),
+        ARRAY(SELECT slot_key FROM runner_availability_window_slots w WHERE w.organization_id=r.organization_id AND w.runner_id=r.runner_id ORDER BY slot_key),
+        ARRAY(SELECT capacity FROM runner_availability_window_slots w WHERE w.organization_id=r.organization_id AND w.runner_id=r.runner_id ORDER BY slot_key)
+ FROM runner_identities r
+ LEFT JOIN api_tokens c ON c.organization_id=r.organization_id AND c.id=r.token_id
+ LEFT JOIN runner_update_observations u ON u.organization_id=r.organization_id AND u.runner_id=r.runner_id
+ WHERE r.organization_id=$1 AND r.runner_id=ANY($2::text[])
+ ORDER BY r.runner_id`
+
 func RunnerWaitRecords(ctx context.Context, tx pgcore.Transaction, runnerIDs []string, now time.Time) ([]runnerstore.WaitRunnerRecord, error) {
 	if len(runnerIDs) == 0 || len(runnerIDs) > corestore.MaxPageSize {
 		return nil, corestore.ErrInvalidPage
 	}
-	rows, err := tx.DB.Query(ctx,
-		`SELECT r.runner_id,r.machine_id,r.state,r.capacity_limit,r.availability_timezone,r.availability_hard_deadline,
-		        r.last_heartbeat_at,r.expires_at,r.removed_at,
-		        coalesce(c.revoked_at IS NOT NULL,true),coalesce(c.created_at,r.created_at),c.expires_at,
-		        coalesce(u.running_version,''),coalesce(u.running_verified_release,false),
-		        (SELECT max(l.expires_at) FROM runner_lease_assignments a JOIN leases l ON l.organization_id=a.organization_id AND l.lease_id=a.lease_id WHERE a.organization_id=r.organization_id AND a.runner_id=r.runner_id AND l.expires_at<=$3 AND (l.released_at IS NULL OR l.release_reason='expired')),
-		        ARRAY(SELECT window_spec FROM runner_availability_windows w WHERE w.organization_id=r.organization_id AND w.runner_id=r.runner_id ORDER BY position),
-		        ARRAY(SELECT slot_key FROM runner_availability_window_slots w WHERE w.organization_id=r.organization_id AND w.runner_id=r.runner_id ORDER BY slot_key),
-		        ARRAY(SELECT capacity FROM runner_availability_window_slots w WHERE w.organization_id=r.organization_id AND w.runner_id=r.runner_id ORDER BY slot_key)
-		 FROM runner_identities r
-		 LEFT JOIN api_tokens c ON c.organization_id=r.organization_id AND c.id=r.token_id
-		 LEFT JOIN runner_update_observations u ON u.organization_id=r.organization_id AND u.runner_id=r.runner_id
-		 WHERE r.organization_id=$1 AND r.runner_id=ANY($2::text[])
-		 ORDER BY r.runner_id`,
-		tx.Organization, runnerIDs, now,
-	)
+	rows, err := tx.DB.Query(ctx, RunnerWaitRecordsSQL, tx.Organization, runnerIDs, now)
 	if err != nil {
 		return nil, pgcore.MapError(ctx, err)
 	}
@@ -928,12 +927,24 @@ func RunnerWaitRecords(ctx context.Context, tx pgcore.Transaction, runnerIDs []s
 		return records, nil
 	}
 
+	leasesByRunner, err := activeWaitRunnerLeases(ctx, tx, runnerIDs, now)
+	if err != nil {
+		return nil, err
+	}
+	for runnerID, leases := range leasesByRunner {
+		if pos, ok := index[runnerID]; ok {
+			records[pos].Leases = leases
+		}
+	}
+	return records, nil
+}
+
+func activeWaitRunnerLeases(ctx context.Context, tx pgcore.Transaction, runnerIDs []string, now time.Time) (map[string][]runnerstore.WaitRunnerLease, error) {
 	leaseRows, err := tx.DB.Query(ctx,
-		`SELECT a.runner_id,l.lease_id,i.project_id,
+		`SELECT l.runner_id,l.lease_id,i.project_id,
 		        CASE WHEN l.landing_capacity>0 OR (lower(trim(coalesce(i.workflow_state_name,'')))='merging' AND landing_policy.gate_github_pull_request IS FALSE) THEN i.project_id ELSE '' END,
 		        l.session_id,l.landing_capacity,l.expires_at
-		 FROM runner_lease_assignments a
-		 JOIN leases l ON l.organization_id=a.organization_id AND l.lease_id=a.lease_id
+		 FROM leases l
 		 JOIN issues i ON i.organization_id=l.organization_id AND i.id=l.issue_id
 		 LEFT JOIN LATERAL (
 		  SELECT approved.gate_github_pull_request
@@ -946,28 +957,27 @@ func RunnerWaitRecords(ctx context.Context, tx pgcore.Transaction, runnerIDs []s
 		    AND link.organization_id=i.organization_id AND link.project_id=i.project_id AND link.work_item_id=i.native_id
 		  ORDER BY link.created_at DESC,link.change_id DESC LIMIT 1
 		 ) landing_policy ON true
-		 WHERE a.organization_id=$1 AND a.runner_id=ANY($2::text[]) AND l.released_at IS NULL AND l.expires_at>$3
-		 ORDER BY a.runner_id,l.lease_id`,
+		 WHERE l.organization_id=$1 AND l.runner_id=ANY($2::text[]) AND l.runner_id IS NOT NULL AND l.released_at IS NULL AND l.expires_at>$3
+		 ORDER BY l.runner_id,l.lease_id`,
 		tx.Organization, runnerIDs, now,
 	)
 	if err != nil {
 		return nil, pgcore.MapError(ctx, err)
 	}
 	defer leaseRows.Close()
+	leasesByRunner := make(map[string][]runnerstore.WaitRunnerLease, len(runnerIDs))
 	for leaseRows.Next() {
 		var runnerID string
 		var lease runnerstore.WaitRunnerLease
 		if err := leaseRows.Scan(&runnerID, &lease.LeaseID, &lease.ProjectID, &lease.CapacityProject, &lease.SessionID, &lease.LandingCapacity, &lease.ExpiresAt); err != nil {
 			return nil, pgcore.MapError(ctx, err)
 		}
-		if pos, ok := index[runnerID]; ok {
-			records[pos].Leases = append(records[pos].Leases, lease)
-		}
+		leasesByRunner[runnerID] = append(leasesByRunner[runnerID], lease)
 	}
 	if err := leaseRows.Err(); err != nil {
 		return nil, pgcore.MapError(ctx, err)
 	}
-	return records, nil
+	return leasesByRunner, nil
 }
 
 type HeartbeatSnapshotRows struct {
