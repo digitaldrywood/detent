@@ -115,7 +115,7 @@ func prepareRunnerCheckoutWithClone(ctx context.Context, selected globalconfig.P
 		return err
 	}
 	if workspace.CheckoutPayloadIdentity(checkoutTarget) != expectedPayloadID {
-		return fmt.Errorf("checkout staging payload identity changed before publication")
+		return errors.New("checkout staging payload identity changed before publication")
 	}
 	if empty {
 		if err := os.Remove(selected.Workdir); err != nil {
@@ -123,7 +123,7 @@ func prepareRunnerCheckoutWithClone(ctx context.Context, selected globalconfig.P
 		}
 	}
 	if workspace.CheckoutPayloadIdentity(checkoutTarget) != expectedPayloadID {
-		return fmt.Errorf("checkout staging payload identity changed before publication")
+		return errors.New("checkout staging payload identity changed before publication")
 	}
 	if err := os.Rename(checkoutTarget, selected.Workdir); err != nil {
 		return fmt.Errorf("install project checkout without overwriting existing files: %w", err)

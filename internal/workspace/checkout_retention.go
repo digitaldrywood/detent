@@ -112,7 +112,10 @@ func writeCheckoutStagingIdentityWithPayload(stagingDir, workdir, projectID, rep
 	return writeCheckoutIdentityFile(filepath.Join(stagingDir, CheckoutIdentityFile), record)
 }
 
-var errCheckoutNotGitDir = errors.New("checkout is not a git directory")
+var (
+	errCheckoutNotGitDir  = errors.New("checkout is not a git directory")
+	errCheckoutNoHooksDir = errors.New("checkout has no hooks directory")
+)
 
 func WriteCheckoutIdentity(ctx context.Context, checkoutDir, workdir, projectID, repository string) error {
 	return WriteCheckoutIdentityForPayload(ctx, checkoutDir, workdir, projectID, repository, "")
@@ -163,7 +166,7 @@ func WriteCheckoutIdentityForPayload(ctx context.Context, checkoutDir, workdir, 
 		return err
 	}
 	provisionedHooks, err := readCheckoutProvisionedHooks(gitDir)
-	if err != nil {
+	if err != nil && !errors.Is(err, errCheckoutNoHooksDir) {
 		return err
 	}
 	if expectedPayloadID != "" && checkoutRootIdentity(checkoutRoot, ".") != expectedPayloadID {
@@ -223,28 +226,29 @@ func CleanupCheckoutStaging(stagingDir, expectedPayloadID string) error {
 	return nil
 }
 
-func readCheckoutProvisionedHooks(gitDir string) (map[string]string, error) {
+func readCheckoutProvisionedHooks(gitDir string) (hooks map[string]string, resultErr error) {
 	hooksDir := filepath.Join(gitDir, "hooks")
 	info, err := os.Lstat(hooksDir)
 	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
+		return nil, errCheckoutNoHooksDir
 	}
 	if err != nil {
 		return nil, fmt.Errorf("inspect checkout hooks directory: %w", err)
 	}
 	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
-		return nil, nil
+		return nil, errCheckoutNoHooksDir
 	}
 	hooksRoot, err := os.OpenRoot(hooksDir)
 	if err != nil {
 		return nil, fmt.Errorf("open checkout hooks directory: %w", err)
 	}
-	defer func() { _ = hooksRoot.Close() }()
+	defer func() {
+		resultErr = errors.Join(resultErr, hooksRoot.Close())
+	}()
 	entries, err := os.ReadDir(hooksDir)
 	if err != nil {
 		return nil, fmt.Errorf("read checkout hooks directory: %w", err)
 	}
-	var hooks map[string]string
 	for _, entry := range entries {
 		name := entry.Name()
 		if !strings.HasSuffix(name, ".sample") {
@@ -1471,23 +1475,30 @@ func gitDirHooksSafeToRetire(ctx context.Context, ceiling, gitDir string, provis
 			if openErr != nil {
 				return false
 			}
-			defer func() { _ = hooksRoot.Close() }()
+			hooksMatch := true
 			for _, entry := range entries {
 				if entry.Type()&os.ModeSymlink != 0 || !entry.Type().IsRegular() {
-					return false
+					hooksMatch = false
+					break
 				}
 				name := entry.Name()
 				if !strings.HasSuffix(name, ".sample") {
-					return false
+					hooksMatch = false
+					break
 				}
 				expectedHash, ok := expectedHooks[name]
 				if !ok || expectedHash == "" {
-					return false
+					hooksMatch = false
+					break
 				}
 				actualHash, hashErr := hashRegularFileInRoot(hooksRoot, name)
 				if hashErr != nil || actualHash != expectedHash {
-					return false
+					hooksMatch = false
+					break
 				}
+			}
+			if closeErr := hooksRoot.Close(); closeErr != nil || !hooksMatch {
+				return false
 			}
 		}
 	}
@@ -1515,18 +1526,24 @@ func gitDirHooksSafeToRetire(ctx context.Context, ceiling, gitDir string, provis
 	return true
 }
 
-func defaultGitTemplateHooks(ctx context.Context) (map[string]string, error) {
+func defaultGitTemplateHooks(ctx context.Context) (hooks map[string]string, resultErr error) {
 	templateDir, err := os.MkdirTemp("", "detent-git-template-*")
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = os.RemoveAll(templateDir) }()
+	defer func() {
+		resultErr = errors.Join(resultErr, os.RemoveAll(templateDir))
+	}()
 	initCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	if _, err := runCheckoutRetentionGit(initCtx, filepath.Dir(templateDir), templateDir, "init", "--bare", "-q", templateDir); err != nil {
 		return nil, err
 	}
-	return readCheckoutProvisionedHooks(templateDir)
+	hooks, err = readCheckoutProvisionedHooks(templateDir)
+	if errors.Is(err, errCheckoutNoHooksDir) {
+		return map[string]string{}, nil
+	}
+	return hooks, err
 }
 
 func readOriginRemoteTags(ctx context.Context, ceiling, gitDir string) (map[string]string, error) {
@@ -1537,7 +1554,8 @@ func readOriginRemoteTags(ctx context.Context, ceiling, gitDir string) (map[stri
 		args = append(args, "-c", "credential.https://github.com.helper=!gh auth git-credential")
 	}
 	args = append(args, "--git-dir="+gitDir, "ls-remote", "--tags", "origin")
-	cmd := exec.CommandContext(tagCtx, "git", args...)
+	cmd := exec.CommandContext(tagCtx, "git")
+	cmd.Args = append(cmd.Args, args...)
 	cmd.Dir = gitDir
 	sshCmd := strings.TrimSpace(os.Getenv("GIT_SSH_COMMAND"))
 	if sshCmd == "" {
