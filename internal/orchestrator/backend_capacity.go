@@ -177,6 +177,32 @@ func (o *Orchestrator) providerOutageClient() providerOutageStore {
 	return store
 }
 
+func (s *State) recordProviderOutageClock(serverTime time.Time, localNow time.Time) {
+	if s == nil || serverTime.IsZero() || localNow.IsZero() {
+		return
+	}
+	s.providerOutageHubTime = serverTime.UTC()
+	s.providerOutageLocalSync = localNow
+}
+
+func bindMutationObservedAt(state *State, mutation *tracker.ProviderOutageMutation, observedAt time.Time, localNow time.Time) {
+	if mutation == nil || observedAt.IsZero() {
+		return
+	}
+	if state != nil && !state.providerOutageHubTime.IsZero() && !state.providerOutageLocalSync.IsZero() {
+		hubObservedAt := state.providerOutageHubTime.Add(observedAt.Sub(state.providerOutageLocalSync)).UTC()
+		mutation.ObservedAt = &hubObservedAt
+		return
+	}
+	obs := observedAt.UTC()
+	mutation.ObservedAt = &obs
+	if localNow.IsZero() {
+		localNow = obs
+	}
+	rep := localNow.UTC()
+	mutation.ReportedAt = &rep
+}
+
 func (o *Orchestrator) syncProviderOutagesFromHub(ctx context.Context, state *State, now time.Time) bool {
 	client := o.providerOutageClient()
 	if client == nil || state == nil {
@@ -192,6 +218,7 @@ func (o *Orchestrator) syncProviderOutagesFromHub(ctx context.Context, state *St
 		}
 		return false
 	}
+	state.recordProviderOutageClock(list.ServerTime, now)
 	if state.BackendOutages == nil {
 		state.BackendOutages = map[string]BackendOutage{}
 	}
@@ -371,11 +398,11 @@ func (o *Orchestrator) registerBackendOutageWithProbe(
 			Billing:         o.cfg.BillingMode,
 			Reason:          existing.Reason,
 			Trigger:         existing.Trigger,
-			ObservedAt:      &observedAt,
 			CapacityProbe:   capacityProbe,
 			LastProbeResult: existing.LastProbeResult,
 			LastProbeDetail: existing.LastProbeDetail,
 		}
+		bindMutationObservedAt(state, &mutation, observedAt, o.clockNow())
 		if capacityProbe {
 			mutation.ProbeClaimID = strings.TrimSpace(running.CapacityProbeClaimID)
 			mutation.ProbeIssueID = strings.TrimSpace(running.Issue.ID)
@@ -415,6 +442,7 @@ func (o *Orchestrator) registerBackendOutageWithProbe(
 			}
 			return BackendOutage{}
 		}
+		state.recordProviderOutageClock(response.ServerTime, syncNow)
 		confirmed := backendOutageFromHub(*response.Outage, response.ServerTime, syncNow)
 		confirmedKey := confirmed.Scope.Normalize().Key()
 		state.BackendOutages[confirmedKey] = confirmed
@@ -547,6 +575,7 @@ func (o *Orchestrator) refreshBackendCapacity(ctx context.Context, state *State,
 				releaseBackendCapacityRetries(state, outage.Scope, syncNow)
 				continue
 			}
+			state.recordProviderOutageClock(response.ServerTime, syncNow)
 			state.BackendOutages[key] = backendOutageFromHub(*response.Outage, response.ServerTime, syncNow)
 			continue
 		}
@@ -839,7 +868,9 @@ func (o *Orchestrator) releaseBackendCapacityProbe(ctx context.Context, state *S
 			return
 		}
 		if response.Outage != nil {
-			state.BackendOutages[key] = backendOutageFromHub(*response.Outage, response.ServerTime, o.clockNow())
+			syncNow := o.clockNow()
+			state.recordProviderOutageClock(response.ServerTime, syncNow)
+			state.BackendOutages[key] = backendOutageFromHub(*response.Outage, response.ServerTime, syncNow)
 			return
 		}
 	}
@@ -922,6 +953,7 @@ func (o *Orchestrator) markBackendCapacityProbeWithLease(ctx context.Context, st
 		if response.Outage == nil {
 			return BackendOutage{}, false
 		}
+		state.recordProviderOutageClock(response.ServerTime, startedAt)
 		outage = backendOutageFromHub(*response.Outage, response.ServerTime, startedAt)
 	} else {
 		outage.ProbeIssueID = strings.TrimSpace(issueID)
@@ -984,6 +1016,7 @@ func (o *Orchestrator) adoptLeaseClaimedBackendOutage(ctx context.Context, state
 	if claim.CapacityProbe != nil {
 		adopted := backendOutageFromHub(*claim.CapacityProbe, claim.ServerTime, now)
 		if key := adopted.Scope.Normalize().Key(); key != "" {
+			state.recordProviderOutageClock(claim.ServerTime, now)
 			if state.BackendOutages == nil {
 				state.BackendOutages = map[string]BackendOutage{}
 			}
@@ -1142,7 +1175,7 @@ func (o *Orchestrator) completeBackendCapacityRecovery(
 			CapacityProbe: source == "canary",
 		}
 		if mutation.CapacityProbe {
-			mutation.ObservedAt = &recoveredAt
+			bindMutationObservedAt(state, &mutation, recoveredAt, o.clockNow())
 		} else {
 			bindObservedOutage(&mutation, observedBefore)
 		}
@@ -1237,6 +1270,7 @@ func (o *Orchestrator) deferBackendCapacityProbe(ctx context.Context, state *Sta
 			return
 		}
 		if response.Outage != nil {
+			state.recordProviderOutageClock(response.ServerTime, syncNow)
 			outage = backendOutageFromHub(*response.Outage, response.ServerTime, syncNow)
 		}
 	}

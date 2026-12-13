@@ -122,10 +122,7 @@ func (d Deps) MutateProviderOutageTenant(ctx context.Context, scope hubscope.Nat
 			if strings.EqualFold(strings.TrimSpace(mutation.ErrorType), "transient_overload") || isSubscriptionUsageOutage(mutation) {
 				return nil
 			}
-			observedAt := now
-			if mutation.ObservedAt != nil && !mutation.ObservedAt.IsZero() && !mutation.ObservedAt.After(now) {
-				observedAt = mutation.ObservedAt.UTC()
-			}
+			observedAt := resolveObservedAt(mutation, now)
 			if mutation.CapacityProbe {
 				if err := validateActiveProbeLease(ctx, w, probeOwner.LeaseID, probeOwner.FencingToken, now); err != nil {
 					return err
@@ -410,8 +407,8 @@ func (d Deps) MutateProviderOutageTenant(ctx context.Context, scope hubscope.Nat
 				if err := validateActiveProbeLease(ctx, w, probeOwner.LeaseID, probeOwner.FencingToken, now); err != nil {
 					return err
 				}
-				if mutation.ObservedAt != nil && !mutation.ObservedAt.After(now) {
-					observed.ObservedAt = mutation.ObservedAt.UTC()
+				if mutation.ObservedAt != nil && !mutation.ObservedAt.IsZero() {
+					observed.ObservedAt = resolveObservedAt(mutation, now)
 				}
 			} else {
 				var err error
@@ -476,6 +473,21 @@ func validateActiveProbeLease(ctx context.Context, w tenantstore.Writer, leaseID
 		return ProviderWait("provider_probe_stale", "Provider outage probe lease is expired or stale")
 	}
 	return nil
+}
+
+func resolveObservedAt(mutation tracker.ProviderOutageMutation, now time.Time) time.Time {
+	if mutation.ObservedAt == nil || mutation.ObservedAt.IsZero() {
+		return now
+	}
+	observedAt := mutation.ObservedAt.UTC()
+	if mutation.ReportedAt != nil && !mutation.ReportedAt.IsZero() {
+		age := max(mutation.ReportedAt.UTC().Sub(observedAt), 0)
+		return now.Add(-age)
+	}
+	if observedAt.After(now) {
+		return now
+	}
+	return observedAt
 }
 
 func clearProbeClaim(outage *providercapacity.Outage) {

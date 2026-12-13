@@ -24,6 +24,7 @@ type ProviderOutageMutation struct {
 	ResumeAt              *time.Time                   `json:"resume_at,omitempty"`
 	NextProbeAt           *time.Time                   `json:"next_probe_at,omitempty"`
 	ObservedAt            *time.Time                   `json:"observed_at,omitempty"`
+	ReportedAt            *time.Time                   `json:"reported_at,omitempty"`
 	CapacityProbe         bool                         `json:"capacity_probe,omitempty"`
 	QuotaReadUnsupported  bool                         `json:"quota_read_unsupported,omitempty"`
 	ProbeClaimID          string                       `json:"probe_claim_id,omitempty"`

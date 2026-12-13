@@ -811,7 +811,7 @@ func (s *session) RecoverProviderOutage(ctx context.Context, scope providercapac
 				)
 				OR (
 					$5
-					AND last_observed_at<=COALESCE($15,probe_claimed_at)
+					AND (($15::timestamptz IS NOT NULL AND last_observed_at<=$15::timestamptz) OR (probe_claimed_at IS NOT NULL AND last_observed_at<=probe_claimed_at))
 					AND `+probeOwnerPredicate("$6", "$7", "$8", "$9", "$10", "$16", "$11")+`
 				)
 			)

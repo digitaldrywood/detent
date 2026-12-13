@@ -2793,3 +2793,71 @@ func TestRefreshBackendCapacityStatusReadClockAdvancePreservesHubDeadline(t *tes
 		t.Fatalf("runner decisions at canary deadline diverged: reporter=(%t,%s,%q) replacement=(%t,%s,%q)", repEligible, repDue, repReason, replEligible, replDue, replReason)
 	}
 }
+
+func TestLaggingClockRunnerReportAndRecoveryBindHubClockDomain(t *testing.T) {
+	t.Parallel()
+	hubNow := time.Date(2026, 4, 2, 12, 4, 0, 0, time.UTC)
+	runnerNow := hubNow.Add(-10 * time.Minute)
+	scope := backendcapacity.Scope{BackendID: "codex-main", BackendKind: "codex", Provider: "openai"}.Normalize()
+
+	var (
+		capturedReport  tracker.ProviderOutageMutation
+		capturedRecover tracker.ProviderOutageMutation
+	)
+	hub := &memoryHubProviderOutageScheduling{
+		now: func() time.Time { return hubNow },
+		onReport: func(_ string, mutation tracker.ProviderOutageMutation) error {
+			capturedReport = mutation
+			return nil
+		},
+		onRecover: func(_ string, mutation tracker.ProviderOutageMutation) error {
+			capturedRecover = mutation
+			return nil
+		},
+	}
+
+	cfg := normalizeConfig(Config{BillingMode: "metered"})
+	orch := &Orchestrator{
+		cfg:        cfg,
+		scheduling: hub,
+		now:        func() time.Time { return runnerNow },
+	}
+	state := newState(cfg)
+	resetAt := hubNow.Add(time.Hour)
+	orch.registerBackendOutageWithProbe(t.Context(), &state, &backendcapacity.Error{
+		Scope: scope,
+		Details: backendcapacity.Details{
+			Type:    backendcapacity.ErrorTypeUsageLimit,
+			Kind:    "usage_limit",
+			Reason:  "metered exhaustion",
+			Trigger: "provider_status",
+			ResetAt: &resetAt,
+		},
+	}, runnerNow, Running{})
+
+	if capturedReport.ObservedAt == nil || !capturedReport.ObservedAt.Equal(runnerNow) {
+		t.Fatalf("unsynced report ObservedAt = %v, want %s", capturedReport.ObservedAt, runnerNow)
+	}
+	if capturedReport.ReportedAt == nil || !capturedReport.ReportedAt.Equal(runnerNow) {
+		t.Fatalf("unsynced report ReportedAt = %v, want %s", capturedReport.ReportedAt, runnerNow)
+	}
+
+	hubNow = hubNow.Add(2 * time.Minute)
+	runnerNow = runnerNow.Add(2 * time.Minute)
+	outage := state.BackendOutages[scope.Key()]
+	orch.completeBackendCapacityRecovery(t.Context(), &state, scope.Key(), outage, outage, Running{
+		Issue:                     connector.Issue{ID: "wi_probe"},
+		CapacityProbe:             true,
+		CapacityProbeClaimID:      "claim-1",
+		CapacityProbeLeaseID:      "lease-1",
+		CapacityProbeFencingToken: 1,
+		CapacityProbeAttempt:      1,
+	}, runnerNow, "canary")
+
+	if capturedRecover.ObservedAt == nil || !capturedRecover.ObservedAt.Equal(hubNow) {
+		t.Fatalf("synced recovery ObservedAt = %v, want Hub time %s", capturedRecover.ObservedAt, hubNow)
+	}
+	if capturedRecover.ReportedAt != nil {
+		t.Fatalf("synced recovery ReportedAt = %v, want nil (already in Hub clock domain)", capturedRecover.ReportedAt)
+	}
+}
