@@ -258,6 +258,9 @@ func TestNativeExecutionReconcilePublicationCommittedAndMoved(t *testing.T) {
 				if !errors.Is(retryErr, runner.ErrNativeRecoveryRequired) || !errors.Is(retryErr, prLookupErr) {
 					t.Fatalf("second ReconcilePublication(partial_failure) = %v, want ErrNativeRecoveryRequired wrapping prLookupErr", retryErr)
 				}
+				if public := (tracker.NativeTerminalFailure{Error: retryErr.Error()}).Public().Error; !strings.Contains(public, prLookupErr.Error()) {
+					t.Fatalf("public diagnostic = %q, want %q preserved on line 1", public, prLookupErr.Error())
+				}
 				if e.data.Handoff == nil || e.data.Handoff.ExternalEffect != "pr_create" || e.data.Handoff.EffectState != "pending" {
 					t.Fatalf("second retry regressed local handoff to %+v", e.data.Handoff)
 				}

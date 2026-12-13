@@ -135,7 +135,17 @@ if [ "${#test_packages[@]}" -gt 0 ]; then
     go vet "${test_packages[@]}"
     printf 'Landing test packages: %s\n' "${test_packages[*]}"
     landing_stage="run Go unit tests"
-    env -u DETENT_API_TOKEN DETENT_TEST_POSTGRES="${DETENT_TEST_POSTGRES:-binary}" go test -p "$procs" -short -timeout=5m "${test_packages[@]}"
+    pg_mode="${DETENT_TEST_POSTGRES:-binary}"
+    if [ "$pg_mode" = "binary" ] && ! command -v initdb >/dev/null 2>&1; then
+        pg_search_root="${DETENT_POSTGRES_SEARCH_ROOT:-/usr/lib/postgresql}"
+        for pg_bin in "$pg_search_root"/*/bin /opt/homebrew/opt/postgresql@*/bin /usr/local/opt/postgresql@*/bin; do
+            if [ -x "$pg_bin/initdb" ]; then
+                export PATH="$pg_bin:$PATH"
+                break
+            fi
+        done
+    fi
+    env -u DETENT_API_TOKEN DETENT_TEST_POSTGRES="$pg_mode" go test -p "$procs" -short -timeout=5m "${test_packages[@]}"
 elif [ "$has_go_changes" = "yes" ]; then
     landing_stage="vet Go packages"
     go vet ./...

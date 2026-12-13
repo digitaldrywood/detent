@@ -8,7 +8,7 @@ import { RunnerDetailPage } from "../../src/app/fleet/RunnerDetailPage.tsx";
 import { CapacityPanel } from "../../src/app/fleet/CapacityPanel.tsx";
 import { ProviderSummary } from "../../src/app/usage/ProviderSummary.tsx";
 import { RunnersSectionView as RunnersList } from "../../src/app/fleet/RunnersSection.tsx";
-import type { SpritePoolMember } from "../../src/app/fleet/runnerPresentation.ts";
+import { antigravitySwitchAccountCommand, type SpritePoolMember } from "../../src/app/fleet/runnerPresentation.ts";
 import { RunnerSetupSteps, spriteBootstrapPin } from "../../src/app/fleet/EnrollRunner.tsx";
 import type { FleetResponse, RunnerRouting } from "../../src/contracts/account.ts";
 import { decodeFleet, type SuggestedLimit } from "../../src/contracts/account.ts";
@@ -1488,5 +1488,45 @@ describe("runner slot settings", () => {
     expect(url).toBe(`https://hub.test/api/v2/organizations/org_test/runners/${runner.id}/routing`);
     expect(request.method).toBe("PUT");
     expect(JSON.parse(request.body as string)).toEqual({ expected_revision: 7, display_name: runner.display_name, tags: routing.tags, state: "draining", capacity_limit: 8, project_ids: routing.project_ids, project_capacity_limits: { prj_known: 4, prj_second: 0 }, project_ranks: routing.project_ranks, availability: routing.availability, isolation_tier: routing.isolation_tier, host_services: routing.host_services, idempotency_key: expect.any(String) });
+  });
+});
+
+describe("Antigravity isolated home configuration", () => {
+  it.each([
+    ["/srv/example-agy-home", "AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 HOME=/srv/example-agy-home agy"],
+    ["/Users/example user/agy home", "AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 HOME='/Users/example user/agy home' agy"],
+    ["/srv/it's-agy", "AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 HOME='/srv/it'\\''s-agy' agy"],
+    ["", ""],
+    ["   ", ""],
+  ])("formats switch-account command for %j", (home, expected) => {
+    expect(antigravitySwitchAccountCommand(home)).toBe(expected);
+  });
+
+  it("shows Antigravity isolated home path and copies switch-account command", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal("navigator", { clipboard: { writeText } });
+    const home = "/srv/example-agy-home";
+    const decoded = decodeFleet({ ...FLEET, runners: [{ ...RUNNER, antigravity_home: home }] });
+    render(<RunnersSectionView fleet={decoded} projects={PROJECTS} now={NOW} />);
+    fireEvent.click(screen.getByRole("button", { name: `Manage ${RUNNER.display_name}` }));
+
+    const detail = within(screen.getByRole("article"));
+    expect(detail.getByText("Antigravity isolated home")).toBeTruthy();
+    expect(detail.getByText(home)).toBeTruthy();
+    const expectedCommand = `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 HOME=${home} agy`;
+    expect(detail.getByText(expectedCommand)).toBeTruthy();
+
+    fireEvent.click(detail.getByRole("button", { name: "Copy Antigravity switch-account command" }));
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith(expectedCommand));
+    await waitFor(() => expect(detail.getByRole("button", { name: "Copied Antigravity switch-account command" })).toBeTruthy());
+  });
+
+  it("omits Antigravity isolated home section when unset", () => {
+    const decoded = decodeFleet({ ...FLEET, runners: [RUNNER] });
+    render(<RunnersSectionView fleet={decoded} projects={PROJECTS} now={NOW} />);
+    fireEvent.click(screen.getByRole("button", { name: `Manage ${RUNNER.display_name}` }));
+    const detail = within(screen.getByRole("article"));
+    expect(detail.queryByText("Antigravity isolated home")).toBeNull();
+    expect(detail.queryByRole("button", { name: /Antigravity switch-account command/ })).toBeNull();
   });
 });

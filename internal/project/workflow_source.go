@@ -1,6 +1,7 @@
 package project
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -306,7 +307,7 @@ func (s workflowGitRefSource) loadSource(ctx context.Context, includeLocal bool)
 
 	raw, _, err := s.loadOptionalRefFile(ctx, revision, s.path)
 	if err != nil {
-		return workflowconfig.Workflow{}, revision, fmt.Errorf("load workflow from %s: %w", s.displayPath(), err)
+		return workflowconfig.Workflow{}, revision, fmt.Errorf("load workflow from %s:%s: %w", revision, s.path, err)
 	}
 	configPath := path.Join(path.Dir(s.path), "detent.yaml")
 	configRaw, hasConfig, err := s.loadOptionalRefFile(ctx, revision, configPath)
@@ -470,11 +471,11 @@ func (s workflowGitRefSource) revision(ctx context.Context) (string, error) {
 	}
 	output, err := runWorkflowGit(ctx, s.sourceRoot, "rev-parse", "--verify", s.ref+"^{commit}")
 	if err != nil {
-		return "", fmt.Errorf("resolve workflow ref %s: %w", s.ref, err)
+		return "", fmt.Errorf("resolve workflow ref: %w", err)
 	}
 	revision := strings.TrimSpace(string(output))
 	if revision == "" {
-		return "", fmt.Errorf("resolve workflow ref %s: empty revision", s.ref)
+		return "", errors.New("resolve workflow ref: empty revision")
 	}
 	return revision, nil
 }
@@ -486,11 +487,27 @@ func (s workflowGitRefSource) displayPath() string {
 func runWorkflowGit(ctx context.Context, dir string, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...) // #nosec G204 -- workflow refs and paths are operator config and are passed as git arguments, not shell.
 	cmd.WaitDelay = workflowGitWaitDelay
-	output, err := cmd.CombinedOutput()
-	if err != nil {
-		return nil, fmt.Errorf("git -C %s %s: %w\n%s", dir, strings.Join(args, " "), errors.Join(err, ctx.Err()), output)
+	env := runnerSetupGitEnv()
+	cmd.Env = env
+	var stdout bytes.Buffer
+	stderr := newRunnerSetupOutput(env)
+	cmd.Stdout = &stdout
+	cmd.Stderr = stderr
+	if err := cmd.Run(); err != nil {
+		stderrText := stderr.String()
+		combined := newRunnerSetupOutput(env)
+		if stdout.Len() > 0 {
+			combined.append(stdout.Bytes())
+			if stderrText != "" && !bytes.HasSuffix(stdout.Bytes(), []byte{'\n'}) {
+				combined.append([]byte{'\n'})
+			}
+		}
+		if stderrText != "" {
+			combined.append([]byte(stderrText))
+		}
+		return nil, formatRunnerSetupGitError(ctx, args, err, combined.String())
 	}
-	return output, nil
+	return stdout.Bytes(), nil
 }
 
 func newGitRefWorkflowWatcher(cfg globalconfig.Project, interval time.Duration, logger *slog.Logger) (*gitRefWorkflowWatcher, error) {

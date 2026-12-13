@@ -637,6 +637,14 @@ func AcquireSourceCommonDirLock(ctx context.Context, dir string) (string, func()
 	return commonDir, release, nil
 }
 
+func AcquireGitCommonDirLockForPath(ctx context.Context, commonDir string) (func(), error) {
+	resolved, err := canonicalExistingPath(commonDir)
+	if err != nil {
+		return nil, fmt.Errorf("source git common dir: %w", err)
+	}
+	return sourceOperationLockFor(resolved).acquire(ctx)
+}
+
 type worktreeOperationLock struct {
 	permit chan struct{}
 	refs   int
