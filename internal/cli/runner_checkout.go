@@ -60,6 +60,8 @@ func (b *runnerCheckoutOutput) String() string {
 	return output
 }
 
+type beforeStagingIdentityHookKey struct{}
+
 func prepareRunnerCheckout(ctx context.Context, selected globalconfig.Project, cloneURL string) error {
 	return prepareRunnerCheckoutWithClone(ctx, selected, cloneURL, cloneRunnerRepository)
 }
@@ -105,7 +107,12 @@ func prepareRunnerCheckoutWithClone(ctx context.Context, selected globalconfig.P
 	if expectedPayloadID == "" {
 		return fmt.Errorf("resolve checkout staging filesystem identity: %s", checkoutTarget)
 	}
-	if err := workspace.WriteCheckoutStagingIdentity(staging, selected.Workdir, selected.ID, repository); err != nil {
+	if hook, ok := ctx.Value(beforeStagingIdentityHookKey{}).(func(string) error); ok && hook != nil {
+		if err := hook(checkoutTarget); err != nil {
+			return err
+		}
+	}
+	if err := workspace.WriteCheckoutStagingIdentityForPayload(staging, selected.Workdir, selected.ID, repository, expectedPayloadID); err != nil {
 		return err
 	}
 	if err := clone(ctx, cloneURL, checkoutTarget); err != nil {

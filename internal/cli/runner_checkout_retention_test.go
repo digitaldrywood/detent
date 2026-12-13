@@ -207,6 +207,85 @@ func TestRunnerCheckoutRetentionFixture(t *testing.T) {
 	if !strings.Contains(logs.String(), "workspace retention sweep") {
 		t.Fatalf("expected retention diagnostics in logs, got:\n%s", logs.String())
 	}
+
+	t.Run("empty origin clone retires on detach while operator checkout survives", func(t *testing.T) {
+		t.Parallel()
+		subBase, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		emptyOrigin := filepath.Join(subBase, "empty-origin.git")
+		if err := os.MkdirAll(emptyOrigin, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		runDoctorWorkflowSourceGit(t, emptyOrigin, "init", "--bare", "-q")
+
+		subWorkspaceRoot := filepath.Join(subBase, "workspaces")
+		if err := os.MkdirAll(subWorkspaceRoot, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		const (
+			emptyRepo     = "example-org/empty-project"
+			emptyCloneURL = "https://github.com/" + emptyRepo + ".git"
+		)
+		emptyClone := cloneOriginForRetentionTest(t, emptyOrigin, emptyCloneURL)
+
+		installedEmpty := globalconfig.Project{ID: "prj_empty_installed", Workdir: filepath.Join(subWorkspaceRoot, "prj_empty_installed")}
+		if err := prepareRunnerCheckoutWithClone(t.Context(), installedEmpty, emptyCloneURL, emptyClone); err != nil {
+			t.Fatalf("prepareRunnerCheckoutWithClone(empty) error = %v", err)
+		}
+
+		dirtyEmpty := globalconfig.Project{ID: "prj_empty_dirty", Workdir: filepath.Join(subWorkspaceRoot, "prj_empty_dirty")}
+		if err := prepareRunnerCheckoutWithClone(t.Context(), dirtyEmpty, emptyCloneURL, emptyClone); err != nil {
+			t.Fatalf("prepareRunnerCheckoutWithClone(dirty empty) error = %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(dirtyEmpty.Workdir, "local.txt"), []byte("untracked\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		operatorEmpty := filepath.Join(subWorkspaceRoot, "operator-empty")
+		if err := emptyClone(t.Context(), emptyCloneURL, operatorEmpty); err != nil {
+			t.Fatalf("clone operator empty checkout: %v", err)
+		}
+
+		subCtx := workspace.WithProcessSource(t.Context(), func(context.Context, string) ([]int, error) { return nil, nil })
+		activeEmptyReport, err := workspace.SweepProjectCheckouts(subCtx, workspace.RetentionRequest{
+			Now: time.Now().UTC(),
+			ProjectCheckouts: &workspace.ProjectCheckoutRetention{
+				WorkspaceRoot:    subWorkspaceRoot,
+				ActiveProjectIDs: map[string]struct{}{installedEmpty.ID: {}},
+				ActiveWorkdirs:   map[string]struct{}{installedEmpty.Workdir: {}},
+			},
+		}, nil)
+		if err != nil {
+			t.Fatalf("active empty sweep error = %v", err)
+		}
+		if activeEmptyReport.Clones.Count != 0 {
+			t.Fatalf("active empty sweep retired clones = %+v, want 0", activeEmptyReport.Clones)
+		}
+
+		detachedEmptyReport, err := workspace.SweepProjectCheckouts(subCtx, workspace.RetentionRequest{
+			Now: time.Now().UTC(),
+			ProjectCheckouts: &workspace.ProjectCheckoutRetention{
+				WorkspaceRoot: subWorkspaceRoot,
+			},
+		}, nil)
+		if err != nil {
+			t.Fatalf("detached empty sweep error = %v", err)
+		}
+		if detachedEmptyReport.Clones.Count != 1 || detachedEmptyReport.Clones.Bytes <= 0 {
+			t.Fatalf("detached empty sweep clones = %+v, want 1 removed with bytes > 0", detachedEmptyReport.Clones)
+		}
+		if _, err := os.Lstat(installedEmpty.Workdir); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("detached empty runner clone still exists: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(operatorEmpty, ".git")); err != nil {
+			t.Fatalf("operator checkout of empty origin did not survive: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(dirtyEmpty.Workdir, "local.txt")); err != nil {
+			t.Fatalf("dirty empty runner clone did not survive: %v", err)
+		}
+	})
 }
 
 func TestPrepareRunnerCheckoutPreservesReplacedStagingPayload(t *testing.T) {
@@ -274,6 +353,95 @@ func TestPrepareRunnerCheckoutPreservesReplacedStagingPayload(t *testing.T) {
 	if gotID := workspace.CheckoutPayloadIdentity(replacedTarget); gotID != borrowedID {
 		t.Fatalf("borrowed replacement did not survive retention sweep: got payload identity %q, want %q", gotID, borrowedID)
 	}
+
+	t.Run("replaced before outer staging marker write and stopped before inner marker", func(t *testing.T) {
+		t.Parallel()
+		subBase, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		subOrigin := initRetentionOriginRepo(t, filepath.Join(subBase, "origin"))
+		subWorkspaceRoot := filepath.Join(subBase, "workspaces")
+		if err := os.MkdirAll(subWorkspaceRoot, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		subBorrowed := filepath.Join(subBase, "borrowed-before-outer-marker")
+		subBaseClone := cloneOriginForRetentionTest(t, subOrigin, cloneURL)
+		if err := subBaseClone(t.Context(), cloneURL, subBorrowed); err != nil {
+			t.Fatalf("clone borrowed replacement: %v", err)
+		}
+		subBorrowedID := workspace.CheckoutPayloadIdentity(subBorrowed)
+		if subBorrowedID == "" {
+			t.Fatal("failed to resolve borrowed payload identity")
+		}
+
+		subSelected := globalconfig.Project{ID: "prj_replaced_outer", Workdir: filepath.Join(subWorkspaceRoot, "prj_replaced_outer")}
+		var (
+			subReplacedTarget string
+			capturedOuterRaw  []byte
+		)
+		hookCtx := context.WithValue(t.Context(), beforeStagingIdentityHookKey{}, func(target string) error {
+			subReplacedTarget = target
+			if rmErr := os.Remove(target); rmErr != nil {
+				return rmErr
+			}
+			return os.Rename(subBorrowed, target)
+		})
+		err = prepareRunnerCheckoutWithClone(hookCtx, subSelected, cloneURL, func(_ context.Context, _, target string) error {
+			outerPath := filepath.Join(filepath.Dir(target), workspace.CheckoutIdentityFile)
+			raw, readErr := os.ReadFile(outerPath)
+			if readErr != nil {
+				t.Fatalf("read outer staging marker: %v", readErr)
+			}
+			capturedOuterRaw = raw
+			var outer workspace.CheckoutIdentity
+			if unmarshalErr := json.Unmarshal(raw, &outer); unmarshalErr != nil {
+				t.Fatalf("decode outer staging marker: %v", unmarshalErr)
+			}
+			if outer.PayloadIdentity == "" {
+				t.Fatal("outer staging marker recorded empty payload identity")
+			}
+			if outer.PayloadIdentity == subBorrowedID {
+				t.Fatalf("outer staging marker recorded replacement operator payload identity %q", subBorrowedID)
+			}
+			return context.Canceled
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("prepareRunnerCheckoutWithClone() error = %v, want context.Canceled", err)
+		}
+		if _, statErr := os.Lstat(subSelected.Workdir); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("replaced staging payload was published to %s: %v", subSelected.Workdir, statErr)
+		}
+		if gotID := workspace.CheckoutPayloadIdentity(subReplacedTarget); gotID != subBorrowedID {
+			t.Fatalf("borrowed replacement did not survive deferred cleanup: got payload identity %q, want %q", gotID, subBorrowedID)
+		}
+		if _, statErr := os.Lstat(filepath.Join(subReplacedTarget, ".git", workspace.CheckoutIdentityFile)); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("borrowed replacement unexpectedly received inner runner marker: %v", statErr)
+		}
+
+		outerPath := filepath.Join(filepath.Dir(subReplacedTarget), workspace.CheckoutIdentityFile)
+		if writeErr := os.WriteFile(outerPath, capturedOuterRaw, 0o600); writeErr != nil {
+			t.Fatalf("restore outer staging marker to simulate crash before cleanup: %v", writeErr)
+		}
+
+		restartCtx := workspace.WithProcessSource(t.Context(), func(context.Context, string) ([]int, error) { return nil, nil })
+		restartReport, sweepErr := workspace.SweepProjectCheckouts(restartCtx, workspace.RetentionRequest{
+			Now:              time.Now().UTC(),
+			ProjectCheckouts: &workspace.ProjectCheckoutRetention{WorkspaceRoot: subWorkspaceRoot},
+		}, nil)
+		if sweepErr != nil {
+			t.Fatalf("SweepProjectCheckouts() after restart error = %v", sweepErr)
+		}
+		if restartReport.Clones.Count != 0 || restartReport.Staging.Count != 0 {
+			t.Fatalf("restart reconciliation removed replaced operator checkout: clones=%+v staging=%+v", restartReport.Clones, restartReport.Staging)
+		}
+		if gotID := workspace.CheckoutPayloadIdentity(subReplacedTarget); gotID != subBorrowedID {
+			t.Fatalf("borrowed replacement did not survive restart reconciliation: got payload identity %q, want %q", gotID, subBorrowedID)
+		}
+		if _, statErr := os.Stat(filepath.Join(subReplacedTarget, "WORKFLOW.md")); statErr != nil {
+			t.Fatalf("borrowed replacement files did not survive restart reconciliation: %v", statErr)
+		}
+	})
 }
 
 func TestRunnerCheckoutRetentionPreservationGuards(t *testing.T) {

@@ -96,10 +96,10 @@ func CheckoutPayloadIdentity(path string) string {
 }
 
 func WriteCheckoutStagingIdentity(stagingDir, workdir, projectID, repository string) error {
-	return writeCheckoutStagingIdentityWithPayload(stagingDir, workdir, projectID, repository, checkoutPathIdentity(filepath.Join(stagingDir, "checkout")))
+	return WriteCheckoutStagingIdentityForPayload(stagingDir, workdir, projectID, repository, checkoutPathIdentity(filepath.Join(stagingDir, "checkout")))
 }
 
-func writeCheckoutStagingIdentityWithPayload(stagingDir, workdir, projectID, repository, payloadIdentity string) error {
+func WriteCheckoutStagingIdentityForPayload(stagingDir, workdir, projectID, repository, payloadIdentity string) error {
 	record := CheckoutIdentity{
 		Schema:          checkoutIdentitySchema,
 		ProjectID:       projectID,
@@ -924,7 +924,7 @@ func retireDetachedClone(
 	if err := root.Mkdir(retireName, 0o700); err != nil {
 		return fmt.Errorf("create retire staging directory for %s: %w", name, err)
 	}
-	if err := writeCheckoutStagingIdentityWithPayload(retirePath, fullPath, lockedIdentity.ProjectID, lockedIdentity.Repository, lockedIdentity.PayloadIdentity); err != nil {
+	if err := WriteCheckoutStagingIdentityForPayload(retirePath, fullPath, lockedIdentity.ProjectID, lockedIdentity.Repository, lockedIdentity.PayloadIdentity); err != nil {
 		cleanupErr := removeRetireWrapperIfEmpty(root, retireName)
 		return errors.Join(fmt.Errorf("record retire staging identity for %s: %w", name, err), cleanupErr)
 	}
@@ -1221,7 +1221,7 @@ func gitDirRefsSafeToRetire(ctx context.Context, ceiling, gitDir string, provisi
 		return false
 	}
 	if !hasRemote {
-		return false
+		return emptyOriginCloneSafeToRetire(ctx, ceiling, gitDir)
 	}
 	if len(observedTags) > 0 {
 		expectedTags := provisionedTags
@@ -1249,6 +1249,17 @@ func gitDirRefsSafeToRetire(ctx context.Context, ceiling, gitDir string, provisi
 		return false
 	}
 	return true
+}
+
+func emptyOriginCloneSafeToRetire(ctx context.Context, ceiling, gitDir string) bool {
+	remoteURL, err := runCheckoutRetentionGit(ctx, ceiling, gitDir, "--git-dir="+gitDir, "config", "--get", "remote.origin.url")
+	if err != nil || strings.TrimSpace(remoteURL) == "" {
+		return false
+	}
+	if _, err := runCheckoutRetentionGit(ctx, ceiling, gitDir, "--git-dir="+gitDir, "symbolic-ref", "--quiet", "HEAD"); err != nil {
+		return false
+	}
+	return gitDirHasNoCommits(ctx, ceiling, gitDir)
 }
 
 func submodulesSafeToRetire(ctx context.Context, ceiling, fullPath, gitDir string) bool {
