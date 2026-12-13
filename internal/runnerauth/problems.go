@@ -396,7 +396,7 @@ func isPGPassPort(field string) bool {
 	if len(field) == 0 || len(field) > 5 {
 		return false
 	}
-	for i := 0; i < len(field); i++ {
+	for i := range len(field) {
 		if field[i] < '0' || field[i] > '9' {
 			return false
 		}
@@ -412,7 +412,7 @@ func pgpassPrefixEnd(s string) int {
 	if i >= len(s) || s[i] == '#' {
 		return -1
 	}
-	for fieldIdx := 0; fieldIdx < 4; fieldIdx++ {
+	for fieldIdx := range 4 {
 		start := i
 		for i < len(s) {
 			if s[i] == '\\' && i+1 < len(s) {

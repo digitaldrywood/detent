@@ -686,7 +686,7 @@ func runnerSetupPGPassPrefixEnd(line []byte) int {
 	if i >= len(line) || line[i] == '#' {
 		return -1
 	}
-	for fieldIdx := 0; fieldIdx < 4; fieldIdx++ {
+	for fieldIdx := range 4 {
 		start := i
 		for i < len(line) {
 			if line[i] == '\\' && i+1 < len(line) {
