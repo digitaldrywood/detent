@@ -1216,17 +1216,19 @@ func (r *Runner) prepareExecutionCompletion(ctx context.Context, req RunRequest,
 						if runErr != nil {
 							err = runErr
 						} else if receipt.ExitCode != 0 {
-							baseCtx, baseCancel := context.WithCancel(ctx)
-							baseCtx = r.withCommandOutputActivity(baseCtx, req, baseCancel)
-							attributeCommandFailure(baseCtx, commands, info, validationIssue, issue.BaseRef, &receipt)
-							baseCancel()
-							receipt.Stage = gate.StageSourceFinalization
-							receipt = tracker.PublicGateResult(receipt)
-							err = &workspace.ValidationError{Stage: workspace.ValidationStageSourceFinalization, Result: receipt, Output: receipt.Output, Err: fmt.Errorf("exit status %d", receipt.ExitCode)}
-							if recordErr := recorder.RecordSourceValidation(ctx, receipt); recordErr != nil {
-								err = errors.Join(err, recordErr)
-							} else if req.reviewSource != nil && (!agentResumeEmpty(resume) || issue.PhaseSource != nil && req.retainedReview != nil) {
-								return false, &sourceRepair{err: failedStep("validation", err), output: receipt.Output}
+							if err = r.observeFinalizingPhaseAt(ctx, req, receipt.FinishedAt); err == nil {
+								baseCtx, baseCancel := context.WithCancel(ctx)
+								baseCtx = r.withCommandOutputActivity(baseCtx, req, baseCancel)
+								attributeCommandFailure(baseCtx, commands, info, validationIssue, issue.BaseRef, &receipt)
+								baseCancel()
+								receipt.Stage = gate.StageSourceFinalization
+								receipt = tracker.PublicGateResult(receipt)
+								err = &workspace.ValidationError{Stage: workspace.ValidationStageSourceFinalization, Result: receipt, Output: receipt.Output, Err: fmt.Errorf("exit status %d", receipt.ExitCode)}
+								if recordErr := recorder.RecordSourceValidation(ctx, receipt); recordErr != nil {
+									err = errors.Join(err, recordErr)
+								} else if req.reviewSource != nil && (!agentResumeEmpty(resume) || issue.PhaseSource != nil && req.retainedReview != nil) {
+									return false, &sourceRepair{err: failedStep("validation", err), output: receipt.Output}
+								}
 							}
 						} else {
 							if !reusedReceipt {

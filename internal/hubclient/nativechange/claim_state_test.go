@@ -2269,6 +2269,360 @@ func TestClaimStateFinalizationLocalGateOutputAndSilence(t *testing.T) {
 		})
 	})
 
+	t.Run("commit_exit_refreshes_deadline_before_delayed_record_step", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			t0 := time.Now().UTC()
+			const leaseTTL = 10 * time.Minute
+			headSHA := strings.Repeat("b", 40)
+
+			ctx, cancel := context.WithCancelCause(t.Context())
+			defer cancel(nil)
+
+			supported := true
+			worker := tracker.NativeAttemptWorker{
+				PID:       4242,
+				PGID:      4242,
+				StartedAt: t0,
+				StartKey:  "start-4242",
+			}
+			e := &nativeExecution{
+				scheduler: &executionAuthority{
+					leaseTTL: leaseTTL,
+					now:      func() time.Time { return time.Now().UTC() },
+				},
+				worker:             &worker,
+				cancel:             cancel,
+				supervisorCause:    func() error { return context.Cause(ctx) },
+				runtimeSupported:   &supported,
+				runtimePublishedAt: t0,
+				data: tracker.NativeRunData{
+					Runtime: &tracker.NativeRuntimeObservation{
+						Phase:       "implementation",
+						HeartbeatAt: t0,
+						Phases:      []tracker.NativePhase{{Name: "implementation", StartedAt: t0}},
+					},
+				},
+			}
+
+			commitStarted := make(chan struct{})
+			finishCommit := make(chan struct{})
+			stepPaused := make(chan struct{})
+			ws := &phasePublishingWorkspace{
+				silentReviewWorkspace: &silentReviewWorkspace{
+					info:    workspace.Info{Path: t.TempDir(), Key: "native", Branch: "native"},
+					headSHA: headSHA,
+				},
+				treeSHA: strings.Repeat("c", 40),
+				onFinalizeNativeWork: func(commitCtx context.Context) (string, error) {
+					close(commitStarted)
+					select {
+					case <-commitCtx.Done():
+						return "", commitCtx.Err()
+					case <-finishCommit:
+						return strings.Repeat("a", 40), nil
+					}
+				},
+			}
+			r, err := runner.NewRunner(runner.Dependencies{
+				ProcessSource: func(context.Context, string) ([]int, error) { return nil, nil },
+				Workflow: config.Workflow{
+					Config: config.Config{
+						Agent: config.Agent{
+							MaxSessionDurationMS: int((30 * time.Minute).Milliseconds()),
+						},
+						Gate: gate.Config{
+							AutomatedReview: gate.AutomatedReviewOff,
+							Validator:       gate.ValidatorConfig{Enabled: false},
+						},
+					},
+					Prompt: "Implement the change",
+				},
+				Workspace:    ws,
+				AgentBackend: &silentReviewAgent{started: make(chan struct{}), activitySent: make(chan struct{})},
+			})
+			if err != nil {
+				t.Fatalf("NewRunner() error = %v", err)
+			}
+
+			exec := &phasePublishingExecution{
+				silentReviewExecution: &silentReviewExecution{exec: e, headSHA: headSHA},
+				onRecordStep: func(stepCtx context.Context, receipt tracker.NativeStepReceipt) error {
+					if receipt.Step != "commit" {
+						return nil
+					}
+					close(stepPaused)
+					<-stepCtx.Done()
+					return stepCtx.Err()
+				},
+			}
+			runDone := make(chan error, 1)
+			go func() {
+				_, runErr := r.Run(ctx, runner.RunRequest{
+					Execution: exec,
+					Mode:      runner.RunModeImplement,
+					Issue: connector.Issue{
+						ID:          "wi_example",
+						Identifier:  "prj_example#1",
+						State:       "In Progress",
+						Description: "## Acceptance criteria\n- Verify commit exit refreshes deadline before delayed RecordStep",
+					},
+				})
+				runDone <- runErr
+			}()
+			t.Cleanup(func() {
+				cancel(errors.New("test cleanup"))
+			})
+
+			select {
+			case <-commitStarted:
+			case err := <-runDone:
+				t.Fatalf("r.Run exited before commit started: %v", err)
+			}
+			synctest.Wait()
+
+			time.Sleep(leaseTTL - time.Second)
+			synctest.Wait()
+			commitAt := time.Now().UTC()
+			close(finishCommit)
+
+			select {
+			case <-stepPaused:
+			case err := <-runDone:
+				t.Fatalf("r.Run exited before commit RecordStep paused: %v", err)
+			}
+			synctest.Wait()
+
+			time.Sleep(2 * time.Second)
+			synctest.Wait()
+			e.mu.Lock()
+			state, err := e.ClaimState(t.Context())
+			gotPhase := e.data.Runtime.Phase
+			gotHeartbeat := e.data.Runtime.HeartbeatAt
+			e.mu.Unlock()
+			if err != nil {
+				t.Fatalf("ClaimState() across original deadline error = %v", err)
+			}
+			if state.Override != 1 || ctx.Err() != nil {
+				t.Fatalf("commit exit before delayed RecordStep expired against pre-commit deadline: override=%d cause=%v", state.Override, context.Cause(ctx))
+			}
+			if gotPhase != "finalizing" || !gotHeartbeat.Equal(commitAt) {
+				t.Fatalf("runtime during delayed commit RecordStep = (phase=%q heartbeat=%v), want (finalizing, %v)", gotPhase, gotHeartbeat, commitAt)
+			}
+
+			time.Sleep(leaseTTL - 3*time.Second)
+			synctest.Wait()
+			e.mu.Lock()
+			state, err = e.ClaimState(t.Context())
+			e.mu.Unlock()
+			if err != nil {
+				t.Fatalf("ClaimState() before post-commit deadline error = %v", err)
+			}
+			if state.Override != 1 || ctx.Err() != nil {
+				t.Fatalf("delayed commit RecordStep expired early at %v after commit: override=%d cause=%v", time.Now().UTC().Sub(commitAt), state.Override, context.Cause(ctx))
+			}
+
+			time.Sleep(time.Second)
+			synctest.Wait()
+			e.mu.Lock()
+			state, err = e.ClaimState(t.Context())
+			e.mu.Unlock()
+			if err != nil {
+				t.Fatalf("ClaimState() at post-commit deadline error = %v", err)
+			}
+			if state.Override != -1 {
+				t.Fatalf("silent delayed commit RecordStep override at commitAt+leaseTTL = %d, want -1", state.Override)
+			}
+			if !errors.Is(context.Cause(ctx), runner.ErrWorkerProcessReap) {
+				t.Fatalf("silent delayed commit RecordStep cancel cause = %v, want ErrWorkerProcessReap", context.Cause(ctx))
+			}
+
+			<-runDone
+		})
+	})
+
+	t.Run("failed_gate_exit_refreshes_deadline_before_silent_base_reproduction", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			t0 := time.Now().UTC()
+			const leaseTTL = 10 * time.Minute
+			headSHA := strings.Repeat("b", 40)
+
+			ctx, cancel := context.WithCancelCause(t.Context())
+			defer cancel(nil)
+
+			supported := true
+			worker := tracker.NativeAttemptWorker{
+				PID:       4242,
+				PGID:      4242,
+				StartedAt: t0,
+				StartKey:  "start-4242",
+			}
+			e := &nativeExecution{
+				scheduler: &executionAuthority{
+					leaseTTL: leaseTTL,
+					now:      func() time.Time { return time.Now().UTC() },
+				},
+				worker:             &worker,
+				cancel:             cancel,
+				supervisorCause:    func() error { return context.Cause(ctx) },
+				runtimeSupported:   &supported,
+				runtimePublishedAt: t0,
+				data: tracker.NativeRunData{
+					Runtime: &tracker.NativeRuntimeObservation{
+						Phase:       "implementation",
+						HeartbeatAt: t0,
+						Phases:      []tracker.NativePhase{{Name: "implementation", StartedAt: t0}},
+					},
+				},
+			}
+
+			gateStarted := make(chan struct{})
+			finishGate := make(chan struct{})
+			baseStarted := make(chan struct{})
+			ws := &phasePublishingWorkspace{
+				silentReviewWorkspace: &silentReviewWorkspace{
+					info:    workspace.Info{Path: t.TempDir(), Key: "native", Branch: "native"},
+					headSHA: headSHA,
+					onRunReviewCommand: func(cmdCtx context.Context, command string) (gate.CommandResult, error) {
+						observe := reviewcommand.OutputActivityObserverFromContext(cmdCtx)
+						if observe == nil {
+							return gate.CommandResult{}, errors.New("missing command output activity observer")
+						}
+						observe()
+						close(gateStarted)
+						select {
+						case <-cmdCtx.Done():
+							return gate.CommandResult{}, cmdCtx.Err()
+						case <-finishGate:
+							finishedAt := time.Now().UTC()
+							return gate.CommandResult{
+								Command:    command,
+								HeadSHA:    headSHA,
+								TreeSHA:    strings.Repeat("c", 40),
+								ExitCode:   1,
+								StartedAt:  t0,
+								FinishedAt: finishedAt,
+								DurationNS: finishedAt.Sub(t0).Nanoseconds(),
+							}, nil
+						}
+					},
+					onRunBaseCommand: func(baseCtx context.Context, base, command string) (gate.CommandResult, error) {
+						close(baseStarted)
+						<-baseCtx.Done()
+						return gate.CommandResult{Command: command, HeadSHA: base, ExitCode: 1}, baseCtx.Err()
+					},
+				},
+				treeSHA: strings.Repeat("c", 40),
+			}
+			r, err := runner.NewRunner(runner.Dependencies{
+				ProcessSource: func(context.Context, string) ([]int, error) { return nil, nil },
+				Workflow: config.Workflow{
+					Config: config.Config{
+						Agent: config.Agent{
+							MaxSessionDurationMS: int((30 * time.Minute).Milliseconds()),
+						},
+						Gate: gate.Config{
+							Run:             "make check-landing",
+							AutomatedReview: gate.AutomatedReviewOff,
+							Validator:       gate.ValidatorConfig{Enabled: false},
+						},
+					},
+					Prompt: "Implement the change",
+				},
+				Workspace:    ws,
+				AgentBackend: &silentReviewAgent{started: make(chan struct{}), activitySent: make(chan struct{})},
+			})
+			if err != nil {
+				t.Fatalf("NewRunner() error = %v", err)
+			}
+
+			exec := &phasePublishingExecution{
+				silentReviewExecution: &silentReviewExecution{exec: e, headSHA: headSHA},
+			}
+			runDone := make(chan error, 1)
+			go func() {
+				_, runErr := r.Run(ctx, runner.RunRequest{
+					Execution: exec,
+					Mode:      runner.RunModeImplement,
+					Issue: connector.Issue{
+						ID:          "wi_example",
+						Identifier:  "prj_example#1",
+						State:       "In Progress",
+						Description: "## Acceptance criteria\n- Verify failed gate exit refreshes deadline before silent base reproduction",
+					},
+				})
+				runDone <- runErr
+			}()
+			t.Cleanup(func() {
+				cancel(errors.New("test cleanup"))
+			})
+
+			select {
+			case <-gateStarted:
+			case err := <-runDone:
+				t.Fatalf("r.Run exited before gate started: %v", err)
+			}
+			synctest.Wait()
+
+			time.Sleep(leaseTTL - time.Second)
+			synctest.Wait()
+			exitAt := time.Now().UTC()
+			close(finishGate)
+
+			select {
+			case <-baseStarted:
+			case err := <-runDone:
+				t.Fatalf("r.Run exited before base reproduction started: %v", err)
+			}
+			synctest.Wait()
+
+			time.Sleep(2 * time.Second)
+			synctest.Wait()
+			e.mu.Lock()
+			state, err := e.ClaimState(t.Context())
+			gotPhase := e.data.Runtime.Phase
+			gotHeartbeat := e.data.Runtime.HeartbeatAt
+			e.mu.Unlock()
+			if err != nil {
+				t.Fatalf("ClaimState() across original deadline error = %v", err)
+			}
+			if state.Override != 1 || ctx.Err() != nil {
+				t.Fatalf("failed gate exit before silent base reproduction expired against pre-exit deadline: override=%d cause=%v", state.Override, context.Cause(ctx))
+			}
+			if gotPhase != "finalizing" || !gotHeartbeat.Equal(exitAt) {
+				t.Fatalf("runtime during silent base reproduction = (phase=%q heartbeat=%v), want (finalizing, %v)", gotPhase, gotHeartbeat, exitAt)
+			}
+
+			time.Sleep(leaseTTL - 3*time.Second)
+			synctest.Wait()
+			e.mu.Lock()
+			state, err = e.ClaimState(t.Context())
+			e.mu.Unlock()
+			if err != nil {
+				t.Fatalf("ClaimState() before post-exit deadline error = %v", err)
+			}
+			if state.Override != 1 || ctx.Err() != nil {
+				t.Fatalf("silent base reproduction expired early at %v after gate exit: override=%d cause=%v", time.Now().UTC().Sub(exitAt), state.Override, context.Cause(ctx))
+			}
+
+			time.Sleep(time.Second)
+			synctest.Wait()
+			e.mu.Lock()
+			state, err = e.ClaimState(t.Context())
+			e.mu.Unlock()
+			if err != nil {
+				t.Fatalf("ClaimState() at post-exit deadline error = %v", err)
+			}
+			if state.Override != -1 {
+				t.Fatalf("silent base reproduction override at exitAt+leaseTTL = %d, want -1", state.Override)
+			}
+			if !errors.Is(context.Cause(ctx), runner.ErrWorkerProcessReap) {
+				t.Fatalf("silent base reproduction cancel cause = %v, want ErrWorkerProcessReap", context.Cause(ctx))
+			}
+
+			<-runDone
+		})
+	})
+
 	t.Run("reviewed_phase_publication_reports_finalizing_and_expires_on_silence", func(t *testing.T) {
 		for _, tc := range []struct {
 			name              string
@@ -2572,8 +2926,16 @@ func TestClaimStateFinalizationLocalGateOutputAndSilence(t *testing.T) {
 
 type phasePublishingWorkspace struct {
 	*silentReviewWorkspace
-	treeSHA         string
-	onPushItemPhase func(ctx context.Context) (string, string, string, error)
+	treeSHA              string
+	onFinalizeNativeWork func(ctx context.Context) (string, error)
+	onPushItemPhase      func(ctx context.Context) (string, string, string, error)
+}
+
+func (w *phasePublishingWorkspace) FinalizeNativeWork(ctx context.Context, _ workspace.Info, _ workspace.Issue, _ func(context.Context) error) (string, error) {
+	if w.onFinalizeNativeWork != nil {
+		return w.onFinalizeNativeWork(ctx)
+	}
+	return strings.Repeat("a", 40), nil
 }
 
 func (w *phasePublishingWorkspace) PushItemPhase(ctx context.Context, _ workspace.Info, _ workspace.Issue, _ func(context.Context) error) (string, string, string, error) {

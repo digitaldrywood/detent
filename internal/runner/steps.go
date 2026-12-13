@@ -137,6 +137,9 @@ func (r *Runner) finalizeNativeCommit(ctx context.Context, req RunRequest, backe
 	if err != nil {
 		return "", failedStep("commit", err)
 	}
+	if err := r.observeFinalizingPhaseAt(ctx, req, receipt.CompletedAt); err != nil {
+		return "", err
+	}
 	receipt.FinalizedBaseSHA = base
 	if agent.Step != "" {
 		agent.Source = receipt.Source
