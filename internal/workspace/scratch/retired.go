@@ -16,8 +16,8 @@ import (
 
 const (
 	RetiredExecutionSuffix     = "-execution-retired"
+	OrphanScanBudget           = 64
 	defaultOrphanScratchMaxAge = 2 * time.Hour
-	orphanScratchScanBudget    = 64
 	orphanScratchScanDepth     = 4
 )
 
@@ -171,7 +171,7 @@ func (r *RetiredReclaimer) orphanGroupIdle(path string, info os.FileInfo) (bool,
 	if err != nil {
 		return false, err
 	}
-	remaining := orphanScratchScanBudget
+	remaining := OrphanScanBudget
 	idle, scanErr := scratchTreeIdleBefore(root, ".", cutoff, orphanScratchScanDepth, &remaining)
 	return idle, errors.Join(scanErr, root.Close())
 }

@@ -7,6 +7,11 @@ import (
 	"github.com/digitaldrywood/detent/internal/workspace/scratch"
 )
 
+const (
+	orphanScratchScanBudget       = scratch.OrphanScanBudget
+	retiredExecutionScratchSuffix = scratch.RetiredExecutionSuffix
+)
+
 type RetiredScratchReclaimer struct {
 	Now          func() time.Time
 	OrphanMaxAge time.Duration
