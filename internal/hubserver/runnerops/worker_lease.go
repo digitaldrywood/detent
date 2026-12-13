@@ -939,8 +939,14 @@ func (s *Service) writeNativeLeaseResponse(c echo.Context, lease leasestore.Leas
 	if details.WorkItemID == "" {
 		return s.deps.NativeAPIError(c, corestore.ErrNotFound)
 	}
+	serverTime := s.deps.Clock().UTC()
+	capacityProbe := details.CapacityProbe
+	if capacityProbe != nil {
+		evaluated := capacityProbe.EvaluateProbe(serverTime)
+		capacityProbe = &evaluated
+	}
 	response := tracker.NativeLease{RunDetailBatching: s.deps.RunDetailStore() != nil, IsolationPolicy: details.IsolationPolicy,
-		ProviderReservation: details.ProviderReservation, CapacityProbe: details.CapacityProbe, ServerTime: s.deps.Clock().UTC(), PolicyID: details.PolicyID,
+		ProviderReservation: details.ProviderReservation, CapacityProbe: capacityProbe, ServerTime: serverTime, PolicyID: details.PolicyID,
 		ID: tracker.LeaseID(lease.LeaseID), WorkItemID: details.WorkItemID, MachineID: tracker.MachineID(lease.MachineID), SessionID: lease.SessionID,
 		FencingToken: tracker.FencingToken(lease.FencingToken), AcquiredAt: lease.AcquiredAt, RenewedAt: lease.RenewedAt, ExpiresAt: lease.ExpiresAt}
 	return c.JSON(http.StatusOK, struct {

@@ -905,39 +905,45 @@ func (o *Orchestrator) dispatchIssueWithGlobalGrant(
 		return dispatchIssueOutcome{reason: dispatchIssueFailureWorkAttemptStart}
 	}
 	var claimedProbe BackendOutage
-	if adoptedKey, adoptedProbe, adopted := o.adoptLeaseClaimedBackendOutage(ctx, state, claim, issue.ID, now); adopted {
+	probeRejected := false
+	if adoptedKey, adoptedProbe, adopted, rejected := o.adoptLeaseClaimedBackendOutage(ctx, state, claim, issue.ID, now); adopted {
 		capacityProbeKey = adoptedKey
 		claimedProbe = adoptedProbe
+	} else if rejected {
+		probeRejected = true
 	} else if capacityProbeKey != "" {
 		var probeClaimed bool
 		claimedProbe, probeClaimed = o.markBackendCapacityProbeWithLease(ctx, state, capacityProbeKey, issue.ID, claim.LeaseID, claim.FencingToken, now)
 		if !probeClaimed {
-			delete(state.localAdmitted, issue.ID)
-			if recovery {
-				releaseDispatchRecoveryAdmission(state, issue.ID)
-			}
-			o.releaseGlobalDispatchSlot(globalSlot)
-			o.completeDurableWorkAttempt(ctx, state, Running{
-				Issue:                 issue,
-				Attempt:               attempt,
-				WorkAttemptID:         workAttemptID,
-				Mode:                  runMode,
-				CompletionSourceStart: completionSourceStart,
-				StartedAt:             now,
-				WorkerHost:            workerHost,
-			}, now, store.WorkAttemptTerminalCapacity, backendcapacity.ErrorClass, "provider outage probe already claimed", "waiting", "provider outage probe already claimed")
-			o.logWorkerLifecycle(issue, "worker_capacity_released",
-				telemetry.WorkAttemptIDKey, workAttemptID,
-				"attempt", attempt,
-				"worker_host", strings.TrimSpace(workerHost),
-				"reason", dispatchIssueFailureBackendCapacityPaused,
-			)
-			if abandonErr := o.releaseClaimWithRetry(ctx, state, issue, issue.ID, dispatchIssueFailureBackendCapacityPaused); abandonErr != nil && o.logger != nil {
-				o.logger.Warn("abandon claim after provider probe claim rejected failed", "issue_id", issue.ID, "error", abandonErr)
-			}
-			o.syncProviderOutagesFromHub(ctx, state)
-			return dispatchIssueOutcome{reason: dispatchIssueFailureBackendCapacityPaused}
+			probeRejected = true
 		}
+	}
+	if probeRejected {
+		delete(state.localAdmitted, issue.ID)
+		if recovery {
+			releaseDispatchRecoveryAdmission(state, issue.ID)
+		}
+		o.releaseGlobalDispatchSlot(globalSlot)
+		o.completeDurableWorkAttempt(ctx, state, Running{
+			Issue:                 issue,
+			Attempt:               attempt,
+			WorkAttemptID:         workAttemptID,
+			Mode:                  runMode,
+			CompletionSourceStart: completionSourceStart,
+			StartedAt:             now,
+			WorkerHost:            workerHost,
+		}, now, store.WorkAttemptTerminalCapacity, backendcapacity.ErrorClass, "provider outage probe already claimed", "waiting", "provider outage probe already claimed")
+		o.logWorkerLifecycle(issue, "worker_capacity_released",
+			telemetry.WorkAttemptIDKey, workAttemptID,
+			"attempt", attempt,
+			"worker_host", strings.TrimSpace(workerHost),
+			"reason", dispatchIssueFailureBackendCapacityPaused,
+		)
+		if abandonErr := o.releaseClaimWithRetry(ctx, state, issue, issue.ID, dispatchIssueFailureBackendCapacityPaused); abandonErr != nil && o.logger != nil {
+			o.logger.Warn("abandon claim after provider probe claim rejected failed", "issue_id", issue.ID, "error", abandonErr)
+		}
+		o.syncProviderOutagesFromHub(ctx, state)
+		return dispatchIssueOutcome{reason: dispatchIssueFailureBackendCapacityPaused}
 	}
 	dispatchSourceState := ""
 	dispatchTargetState := ""
