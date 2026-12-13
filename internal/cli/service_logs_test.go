@@ -6773,6 +6773,72 @@ func TestRotatingLogWriterRemainsUsableAfterSymlinkBackupRefusal(t *testing.T) {
 	})
 }
 
+func TestServiceLogRetentionIdentityUnavailablePreservesReplacement(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "service.err.log")
+	const replacementBody = "over-budget-replacement-contents-must-not-be-truncated-or-preserved"
+	if err := os.WriteFile(logPath, []byte(replacementBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stream, err := os.OpenFile(logPath, os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = stream.Close()
+	}()
+	beforeInfo, err := stream.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	installID, err := service.ActiveLogInstallIdentity(dir, filepath.Base(logPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	markerPath := filepath.Join(dir, service.ActiveLogMarkerName(filepath.Base(logPath)))
+	if err := os.WriteFile(markerPath, []byte("active "+installID+" 1_2\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	log := serviceLog{
+		path:   logPath,
+		stream: stream,
+		fileIdentity: func(*os.File, os.FileInfo) (string, bool) {
+			return "", false
+		},
+	}
+	rotation := logRotation{MaxSizeBytes: 16, MaxBackups: 2}
+	for _, allowUnmarkedUpgrade := range []bool{true, false} {
+		if err := log.retainWithOptions(rotation, io.Copy, allowUnmarkedUpgrade); err != nil {
+			t.Fatalf("retainWithOptions(allowUnmarkedUpgrade=%t) error = %v", allowUnmarkedUpgrade, err)
+		}
+	}
+
+	afterInfo, err := os.Lstat(logPath)
+	if err != nil || !os.SameFile(beforeInfo, afterInfo) {
+		t.Fatalf("replacement identity changed when file identity unavailable: err=%v", err)
+	}
+	if _, err := os.Lstat(rotatedLogPath(logPath, 1)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unexpected backup .1 created when file identity unavailable: %v", err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), filepath.Base(logPath)+".preserved-") {
+			t.Fatalf("unexpected preserved file when file identity unavailable: %s", entry.Name())
+		}
+	}
+	assertServiceLogText(t, logPath, replacementBody)
+	if _, err := stream.WriteString("-tail"); err != nil {
+		t.Fatal(err)
+	}
+	assertServiceLogText(t, logPath, replacementBody+"-tail")
+}
+
 func nonSlotMarkerEntries(t *testing.T, dir, base string) []os.DirEntry {
 	t.Helper()
 	entries, err := os.ReadDir(dir)

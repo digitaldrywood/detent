@@ -45,6 +45,7 @@ type serviceLog struct {
 	onCompactAfterPublish        func(snapshotName string) error
 	onCompactAfterOverwriteChunk func(snapshotName string, written int64) error
 	onCompactAfterRestore        func(snapshotName string) error
+	fileIdentity                 func(*os.File, os.FileInfo) (string, bool)
 }
 
 type excessBackupCandidate struct {
@@ -187,6 +188,13 @@ func startServiceLogRetentionWithInterval(ctx context.Context, manager, configPa
 	}
 }
 
+func (log *serviceLog) resolveFileIdentity(file *os.File, info os.FileInfo) (string, bool) {
+	if log.fileIdentity != nil {
+		return log.fileIdentity(file, info)
+	}
+	return service.FileIdentity(file, info)
+}
+
 func (log *serviceLog) retain(rotation logRotation) error {
 	return log.retainWithCopy(rotation, io.Copy)
 }
@@ -230,7 +238,7 @@ func (log *serviceLog) retainWithOptions(rotation logRotation, copySnapshot func
 	if !service.SingleLinkFileInfo(info) || !os.SameFile(info, streamInfo) {
 		return log.close()
 	}
-	streamID, ok := service.FileIdentity(log.stream, streamInfo)
+	streamID, ok := log.resolveFileIdentity(log.stream, streamInfo)
 	if !ok || streamID == "" {
 		return log.close()
 	}
@@ -331,7 +339,7 @@ func (log *serviceLog) rotateActiveInRoot(
 		log.resetRotateState()
 		return true, 0, 0, false, nil
 	}
-	streamID, ok := service.FileIdentity(log.stream, streamInfo)
+	streamID, ok := log.resolveFileIdentity(log.stream, streamInfo)
 	if !ok {
 		return false, 0, 0, false, log.close()
 	}

@@ -12,6 +12,14 @@ import (
 )
 
 func FileIdentity(file *os.File, info os.FileInfo) (string, bool) {
+	return fileIdentityWithStatx(file, info, unix.Statx)
+}
+
+func fileIdentityWithStatx(
+	file *os.File,
+	info os.FileInfo,
+	statx func(dirfd int, path string, flags int, mask int, statx *unix.Statx_t) error,
+) (string, bool) {
 	if file == nil || !SingleLinkFileInfo(info) {
 		return "", false
 	}
@@ -21,7 +29,7 @@ func FileIdentity(file *os.File, info os.FileInfo) (string, bool) {
 	}
 	rawConn, err := file.SyscallConn()
 	if err != nil {
-		return fmt.Sprintf("%x_%x", stat.Dev, stat.Ino), true
+		return "", false
 	}
 	var stx unix.Statx_t
 	var statxErr error
@@ -30,11 +38,11 @@ func FileIdentity(file *os.File, info os.FileInfo) (string, bool) {
 			statxErr = os.ErrInvalid
 			return
 		}
-		statxErr = unix.Statx(int(fd), "", unix.AT_EMPTY_PATH, unix.STATX_BTIME, &stx)
-	}); err == nil && statxErr == nil && stx.Mask&unix.STATX_BTIME != 0 {
-		return fmt.Sprintf("%x_%x_%x_%x", stat.Dev, stat.Ino, stx.Btime.Sec, stx.Btime.Nsec), true
+		statxErr = statx(int(fd), "", unix.AT_EMPTY_PATH, unix.STATX_BTIME, &stx)
+	}); err != nil || statxErr != nil || stx.Mask&unix.STATX_BTIME == 0 {
+		return "", false
 	}
-	return fmt.Sprintf("%x_%x", stat.Dev, stat.Ino), true
+	return fmt.Sprintf("%x_%x_%x_%x", stat.Dev, stat.Ino, stx.Btime.Sec, stx.Btime.Nsec), true
 }
 
 func FileIdentityInRoot(root *os.Root, name string, info os.FileInfo) (string, bool) {
