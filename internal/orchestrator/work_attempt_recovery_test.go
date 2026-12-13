@@ -467,33 +467,21 @@ func (c *recoveryTestConnector) SetField(_ context.Context, issueID string, fiel
 	return nil
 }
 
-func TestRecoveryPreservesIndependentRuntimeHolds(t *testing.T) {
+func TestRecoveryPreservesCurrentOperatorStop(t *testing.T) {
 	t.Parallel()
-	for _, source := range []BlockedSource{BlockedSourceDependency, BlockedSourceOperatorStop, BlockedSourceOwnership, BlockedSourceMergeDuration} {
-		t.Run(string(source), func(t *testing.T) {
-			issue := recoveryTestIssue()
-			now := time.Now().UTC()
-			orch, attemptID := newWorkAttemptRecoveryLogicOrchestrator(t, issue, now)
-			state := newState(orch.cfg)
-			state.Blocked[issue.ID] = Blocked{Issue: issue, Source: source, Reason: "independent predicate remains false"}
-			response, err := orch.handleWorkAttemptRecovery(t.Context(), &state, WorkAttemptRecoveryRequest{AttemptID: attemptID, Action: WorkAttemptRecoveryRetryFresh}, now)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if _, ok := state.Blocked[issue.ID]; !ok {
-				t.Fatal("recovery erased an independent hold")
-			}
-			if response.Status != "blocked" || !strings.Contains(response.Message, "independent predicate") {
-				t.Fatalf("response conceals independent hold: %#v", response)
-			}
-			if source == BlockedSourceOperatorStop {
-				orch.connector = completionRefillConnector{hydratingDispatchConnector: hydratingDispatchConnector{issue: issue}, fetch: func(context.Context) ([]connector.Issue, error) { return []connector.Issue{issue}, nil }}
-				orch.refillProjectSlots(t.Context(), &state, now)
-				if blocked, held := state.Blocked[issue.ID]; !held || blocked.Source != source || len(state.Running) != 0 || len(state.Retry) != 0 {
-					t.Fatalf("fresh refill lost independent operator stop: blocked=%#v running=%v retry=%v", blocked, state.Running, state.Retry)
-				}
-			}
-		})
+	issue := recoveryTestIssue()
+	now := time.Now().UTC()
+	orch, attemptID := newWorkAttemptRecoveryLogicOrchestrator(t, issue, now)
+	state := newState(orch.cfg)
+	state.Blocked[issue.ID] = Blocked{Issue: issue, Source: BlockedSourceOperatorStop}
+	response, err := orch.handleWorkAttemptRecovery(t.Context(), &state, WorkAttemptRecoveryRequest{AttemptID: attemptID, Action: WorkAttemptRecoveryRetryFresh}, now)
+	if err != nil || response.Status != "blocked" || response.Queued || !strings.Contains(response.Message, "explicitly stopped") {
+		t.Fatalf("response conceals operator stop: %#v, %v", response, err)
+	}
+	orch.connector = completionRefillConnector{hydratingDispatchConnector: hydratingDispatchConnector{issue: issue}, fetch: func(context.Context) ([]connector.Issue, error) { return []connector.Issue{issue}, nil }}
+	orch.refillProjectSlots(t.Context(), &state, now)
+	if state.Blocked[issue.ID].Source != BlockedSourceOperatorStop || len(state.Running) != 0 || len(state.Retry) != 0 {
+		t.Fatalf("refill ignored the operator stop: blocked=%#v running=%v retry=%v", state.Blocked[issue.ID], state.Running, state.Retry)
 	}
 }
 

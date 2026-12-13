@@ -6,6 +6,7 @@ import (
 	"time"
 
 	executioncontract "github.com/digitaldrywood/detent/internal/hubclient/execution"
+	"github.com/digitaldrywood/detent/internal/orchestrator"
 	"github.com/digitaldrywood/detent/internal/procgroup"
 	"github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/tracker"
@@ -66,15 +67,11 @@ func (e *nativeExecution) completionDeadline(observation *tracker.NativeRuntimeO
 	if !e.completionOutageDeadline.IsZero() {
 		return e.completionOutageDeadline
 	}
-	var latest time.Time
 	if observation != nil && !observation.HeartbeatAt.IsZero() {
-		latest = observation.HeartbeatAt
+		return observation.HeartbeatAt.Add(e.scheduler.leaseTTL)
 	}
-	if e.preparedAt.After(latest) {
-		latest = e.preparedAt
-	}
-	if !latest.IsZero() {
-		return latest.Add(e.scheduler.leaseTTL)
+	if !e.preparedAt.IsZero() {
+		return e.preparedAt.Add(e.scheduler.leaseTTL)
 	}
 	if !e.claim.lease.ExpiresAt.IsZero() {
 		return e.claim.lease.ExpiresAt
@@ -221,6 +218,12 @@ func (e *nativeExecution) ClaimState(ctx context.Context) (executioncontract.Exe
 	e.workerLaunchMu.Unlock()
 	opActive := opPending && !workerExited && !opStartedAt.IsZero() && now.Before(opStartedAt.Add(e.silentWindow()))
 	if !e.mu.TryLock() {
+		if !controller && !localWorker && !reviewing && !opActive {
+			if e.completionOwner.Load() || e.preparedPublisher.Load() {
+				return executioncontract.ExecutionState{Override: -1}, orchestrator.ErrSchedulingClaimAwaitingDelivery
+			}
+			return executioncontract.ExecutionState{Override: -1}, nil
+		}
 		if snap := e.deadlineSnapshot.Load(); snap != nil && snap.finalizing && !snap.deadline.IsZero() && !now.Before(snap.deadline) {
 			if controller {
 				e.cancelExecution(errors.Join(runner.ErrWorkerProcessReap, errors.New("finalization deadline expired")))
@@ -279,9 +282,13 @@ func (e *nativeExecution) ClaimState(ctx context.Context) (executioncontract.Exe
 	}
 	if pending || prepared {
 		deadline := e.completionDeadline(observation)
-		if !deadline.IsZero() && now.Before(deadline) {
+		if (controller || localWorker) && !deadline.IsZero() && now.Before(deadline) {
 			e.mu.Unlock()
 			return executioncontract.ExecutionState{Override: 1}, nil
+		}
+		if !controller && !localWorker && (e.completionOwner.Load() || pending || !deadline.IsZero() && now.Before(deadline)) {
+			e.mu.Unlock()
+			return executioncontract.ExecutionState{Override: -1}, orchestrator.ErrSchedulingClaimAwaitingDelivery
 		}
 		var err error
 		if !pending && observation != nil && observation.Phase == "completed" {

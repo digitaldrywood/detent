@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"path"
 	"slices"
 
 	"github.com/labstack/echo/v4"
@@ -34,14 +35,15 @@ import (
 var errLatestRunEventMismatch = fmt.Errorf("latest run event does not continue the running attempt: %w", artifact.ErrIntegrity)
 
 type PreparedLeaseCancellation struct {
-	Expired          bool
-	Attempt          leasestore.Attempt
-	WorkItem         corestore.WorkItem
-	PayloadReference attachment.ArchiveReference
-	Event            tracker.NativeRunEvent
-	History          eventstore.Event
-	cleanupRequired  bool
-	failure          *leasestore.AttemptFailure
+	Expired           bool
+	Attempt           leasestore.Attempt
+	WorkItem          corestore.WorkItem
+	PayloadReference  attachment.ArchiveReference
+	pendingCheckpoint attachment.ArchiveReference
+	Event             tracker.NativeRunEvent
+	History           eventstore.Event
+	cleanupRequired   bool
+	failure           *leasestore.AttemptFailure
 }
 
 type LeaseCommandReader struct {
@@ -586,8 +588,7 @@ func (s *Service) RecordPreparedLeaseCancellation(ctx context.Context, w tenants
 	if workItem.ID != lease.IssueID {
 		return corestore.ErrNotFound
 	}
-	attemptEvent := leasestore.AttemptEvent{ID: attempt.ID, Fence: leasestore.Fence{LeaseID: lease.LeaseID, FencingToken: lease.FencingToken}, RunID: attempt.RunID,
-		Sequence: attempt.Sequence + 1, Status: "cancelled", DispatchGeneration: attempt.DispatchGeneration, PayloadObjectKey: prepared.PayloadReference.Key, PayloadReference: prepared.PayloadReference, WorkerCleanupRequired: new(s.deps.NativeRunCleanupRequired(prepared.Event.Data)), Failure: s.deps.AttemptFailureSummary(prepared.Event.Data, "cancelled"), Identity: leasestore.NewAttemptIdentity(prepared.Event.Data)}
+	attemptEvent := prepared.cancellationEvent()
 	runAuthority := hubrecords.NativeRunEventAuthority{Scope: scope, OrganizationID: scope.Organization, ProjectID: scope.Project, WorkItem: workItem, Lease: lease, Event: prepared.Event}
 	if err := s.deps.NativeRunEvents.ValidateNativeRunEvent(ctx, w, &runAuthority); err != nil {
 		return err
@@ -665,15 +666,17 @@ func (s *Service) PrepareLeaseCancellationTenant(ctx context.Context, scope hubs
 	if attempt.ID == "" {
 		return cancellation, nil
 	}
-	runnerID := ""
-	if !human {
-		runnerID = scope.Credential.Runner.RunnerID
-	}
-	prepared, err := s.prepareLeaseCancellationContent(ctx, scope.Organization, scope.Project, lease, attempt, workItem, event, request.Reason, runnerID)
+	data, err := s.readLeaseCancellationRun(ctx, attempt, event)
 	if errors.Is(err, errLatestRunEventMismatch) {
 		return nil, executionapi.NativeExecutionConflict("Latest run event does not belong to the lease's running attempt")
 	}
-	return prepared, err
+	if err != nil {
+		return nil, err
+	}
+	if !human && scope.Credential.Runner.RunnerID != "" {
+		data.RunnerID = scope.Credential.Runner.RunnerID
+	}
+	return s.prepareAttemptCancellationContent(ctx, scope, lease, attempt, workItem, event, data, request.Reason)
 }
 
 func (s *Service) PrepareExpiredNativeLeaseCancellation(ctx context.Context, scope hubscope.NativeScope, issueID int64, includeReleased bool) (*PreparedLeaseCancellation, error) {
@@ -681,7 +684,6 @@ func (s *Service) PrepareExpiredNativeLeaseCancellation(ctx context.Context, sco
 	var attempt leasestore.Attempt
 	var workItem corestore.WorkItem
 	var event eventstore.Event
-	var policyID string
 	err := s.deps.Repository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
 		current, err := r.LeaseLossCandidate(ctx, issueID, includeReleased)
 		if errors.Is(err, corestore.ErrNotFound) || errors.Is(err, sql.ErrNoRows) {
@@ -704,11 +706,6 @@ func (s *Service) PrepareExpiredNativeLeaseCancellation(ctx context.Context, sco
 		event, err = r.LatestRunEvent(ctx, scope.Project, current.ID)
 		if errors.Is(err, corestore.ErrNotFound) || errors.Is(err, sql.ErrNoRows) {
 			event, err = eventstore.Event{}, nil
-			bound, policyErr := r.LeasePolicy(ctx, tracker.LeaseID(lease.LeaseID))
-			if policyErr != nil && !errors.Is(policyErr, corestore.ErrNotFound) && !errors.Is(policyErr, sql.ErrNoRows) {
-				return policyErr
-			}
-			policyID = bound.PolicyID
 		}
 		if err != nil {
 			return err
@@ -726,16 +723,21 @@ func (s *Service) PrepareExpiredNativeLeaseCancellation(ctx context.Context, sco
 	if reason == "" && lease.ReleasedAt == nil {
 		reason = "expired"
 	}
-	var prepared *PreparedLeaseCancellation
-	if event.AttemptID == "" {
-		prepared, err = s.prepareAttemptCancellationContent(ctx, scope.Organization, scope.Project, lease, attempt, workItem, policyID, reason)
-	} else {
-		prepared, err = s.prepareLeaseCancellationContent(ctx, scope.Organization, scope.Project, lease, attempt, workItem, event, reason, "")
+	var data *tracker.NativeRunData
+	if event.AttemptID != "" {
+		data, err = s.readLeaseCancellationRun(ctx, attempt, event)
+		if err != nil && (!errors.Is(err, artifact.ErrMissing) || !hubrecords.IsPermanentArtifactCorruption(err)) {
+			return nil, err
+		}
 	}
+	prepared, err := s.prepareAttemptCancellationContent(ctx, scope, lease, attempt, workItem, event, data, reason)
 	if err != nil {
 		return nil, err
 	}
 	prepared.Expired = true
+	if attempt.WorkerOutstanding || attempt.WorkerCleanupRequired != nil && *attempt.WorkerCleanupRequired {
+		prepared.cleanupRequired = true
+	}
 	return prepared, nil
 }
 
@@ -747,16 +749,25 @@ func (p *PreparedLeaseCancellation) AttemptCancellation() *leasestore.AttemptCan
 	if p == nil || !p.Expired {
 		return nil
 	}
-	attempt := p.Attempt
-	return &leasestore.AttemptCancellation{
-		Attempt: leasestore.AttemptEvent{ID: attempt.ID, RunID: attempt.RunID, Fence: leasestore.Fence{LeaseID: attempt.LeaseID, FencingToken: attempt.FencingToken},
-			Sequence: attempt.Sequence + 1, Status: "cancelled", DispatchGeneration: attempt.DispatchGeneration,
-			PayloadObjectKey: p.PayloadReference.Key, PayloadReference: p.PayloadReference, WorkerCleanupRequired: new(p.cleanupRequired), Failure: p.failure, Identity: leasestore.NewAttemptIdentity(p.Event.Data)},
-		History: p.History,
-	}
+	return &leasestore.AttemptCancellation{Attempt: p.cancellationEvent(), History: p.History}
 }
 
-func (s *Service) prepareLeaseCancellationContent(ctx context.Context, organization tracker.OrganizationID, project tracker.ProjectID, lease leasestore.Lease, attempt leasestore.Attempt, workItem corestore.WorkItem, event eventstore.Event, reason, runnerID string) (*PreparedLeaseCancellation, error) {
+func (p *PreparedLeaseCancellation) cancellationEvent() leasestore.AttemptEvent {
+	attempt := p.Attempt
+	event := leasestore.AttemptEvent{
+		ID: attempt.ID, RunID: attempt.RunID, Fence: leasestore.Fence{LeaseID: attempt.LeaseID, FencingToken: attempt.FencingToken},
+		Sequence: attempt.Sequence + 1, Status: "cancelled", DispatchGeneration: attempt.DispatchGeneration,
+		PayloadObjectKey: p.PayloadReference.Key, PayloadReference: p.PayloadReference, WorkerCleanupRequired: new(p.cleanupRequired), Failure: p.failure, Identity: leasestore.NewAttemptIdentity(p.Event.Data),
+	}
+	if p.pendingCheckpoint.Key != "" {
+		event.CheckpointObjectKey = &p.pendingCheckpoint.Key
+		event.CheckpointReference = p.pendingCheckpoint
+		event.CheckpointPreservesSource = new(true)
+	}
+	return event
+}
+
+func (s *Service) readLeaseCancellationRun(ctx context.Context, attempt leasestore.Attempt, event eventstore.Event) (*tracker.NativeRunData, error) {
 	if s.deps.RunDetailStore() == nil {
 		return nil, hubapi.NativeRunEventStorageUnavailable()
 	}
@@ -771,28 +782,78 @@ func (s *Service) prepareLeaseCancellationContent(ctx context.Context, organizat
 	if stored.Data.Run == nil || stored.Data.Run.Sequence != attempt.Sequence {
 		return nil, errLatestRunEventMismatch
 	}
-	data := *stored.Data.Run
-	if runnerID != "" {
-		data.RunnerID = runnerID
-	}
-	return s.prepareCancelledRunContent(ctx, organization, project, lease, attempt, workItem, stored.AggregateID, data, reason, true)
+	return stored.Data.Run, nil
 }
 
-func (s *Service) prepareAttemptCancellationContent(ctx context.Context, organization tracker.OrganizationID, project tracker.ProjectID, lease leasestore.Lease, attempt leasestore.Attempt, workItem corestore.WorkItem, policyID, reason string) (*PreparedLeaseCancellation, error) {
+func (s *Service) prepareAttemptCancellationContent(ctx context.Context, scope hubscope.NativeScope, lease leasestore.Lease, attempt leasestore.Attempt, workItem corestore.WorkItem, event eventstore.Event, data *tracker.NativeRunData, reason string) (*PreparedLeaseCancellation, error) {
+	organization, project := scope.Organization, scope.Project
+	if data != nil && (event.Type != "run.checkpointed" || data.Handoff != nil) {
+		return s.prepareCancelledRunContent(ctx, organization, project, lease, attempt, workItem, *data, reason, true)
+	}
 	if s.deps.RunDetailStore() == nil {
 		return nil, hubapi.NativeRunEventStorageUnavailable()
 	}
 	if attempt.LeaseID != lease.LeaseID || attempt.FencingToken != lease.FencingToken || attempt.IssueID != workItem.ID {
 		return nil, artifact.ErrIntegrity
 	}
-	data := tracker.NativeRunData{LeaseID: tracker.LeaseID(attempt.LeaseID), FencingToken: tracker.FencingToken(attempt.FencingToken), RunID: attempt.RunID, AttemptID: attempt.ID, PolicyID: policyID}
-	if lease.RunnerID != nil {
-		data.RunnerID = *lease.RunnerID
+	snapshot := hubrecords.TenantAttemptSnapshot{Attempt: attempt, Lease: lease, Event: eventstore.Event{OrganizationID: organization, ProjectID: project, WorkItemID: workItem.NativeID}}
+	var policyID string
+	if err := s.deps.Repository.ReadTenant(ctx, organization, corestore.Serving, func(r tenantstore.Reader) error {
+		if attachment.ValidArchiveBlobKey(string(organization), attempt.PayloadObjectKey, path.Base(attempt.PayloadObjectKey)) {
+			if err := hubrecords.ReadTenantAttemptRunPayload(ctx, r, &snapshot); err != nil {
+				return err
+			}
+		}
+		if data != nil {
+			return nil
+		}
+		bound, err := r.LeasePolicy(ctx, tracker.LeaseID(lease.LeaseID))
+		if errors.Is(err, corestore.ErrNotFound) || errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		policyID = bound.PolicyID
+		return err
+	}); err != nil {
+		return nil, err
 	}
-	return s.prepareCancelledRunContent(ctx, organization, project, lease, attempt, workItem, workItem.NativeID, data, reason, false)
+	if snapshot.Payload != nil || snapshot.RecoverPayload {
+		run, err := s.deps.ReadAttemptRun(ctx, snapshot)
+		if err == nil {
+			if mismatch := hubrecords.NativeAttemptRunMismatch(snapshot, run); mismatch != nil {
+				return nil, mismatch
+			}
+			if data == nil {
+				data = &run
+			}
+			prepared, err := s.prepareCancelledRunContent(ctx, organization, project, lease, attempt, workItem, *data, reason, true)
+			if err != nil || !run.Handoff.UncertainForgeEffect() {
+				return prepared, err
+			}
+			raw, err := json.Marshal(hubrecords.CheckpointPayload{Checkpoint: run.Handoff, ArtifactIDs: run.ArtifactIDs})
+			if err != nil {
+				return nil, err
+			}
+			prepared.pendingCheckpoint, err = eventstore.NewContent(s.deps.RunDetailStore()).PreparePayload(ctx, organization, raw)
+			if err != nil {
+				return nil, fmt.Errorf("preserve pending publication checkpoint: %w", err)
+			}
+			return prepared, nil
+		}
+		if !errors.Is(err, artifact.ErrMissing) || !hubrecords.IsPermanentArtifactCorruption(err) {
+			return nil, err
+		}
+	}
+	if data != nil {
+		return s.prepareCancelledRunContent(ctx, organization, project, lease, attempt, workItem, *data, reason, true)
+	}
+	fallback := tracker.NativeRunData{LeaseID: tracker.LeaseID(attempt.LeaseID), FencingToken: tracker.FencingToken(attempt.FencingToken), RunID: attempt.RunID, AttemptID: attempt.ID, PolicyID: policyID}
+	if lease.RunnerID != nil {
+		fallback.RunnerID = *lease.RunnerID
+	}
+	return s.prepareCancelledRunContent(ctx, organization, project, lease, attempt, workItem, fallback, reason, false)
 }
 
-func (s *Service) prepareCancelledRunContent(ctx context.Context, organization tracker.OrganizationID, project tracker.ProjectID, lease leasestore.Lease, attempt leasestore.Attempt, workItem corestore.WorkItem, aggregate tracker.NativeWorkItemID, data tracker.NativeRunData, reason string, validate bool) (*PreparedLeaseCancellation, error) {
+func (s *Service) prepareCancelledRunContent(ctx context.Context, organization tracker.OrganizationID, project tracker.ProjectID, lease leasestore.Lease, attempt leasestore.Attempt, workItem corestore.WorkItem, data tracker.NativeRunData, reason string, validate bool) (*PreparedLeaseCancellation, error) {
 	store := hubrecords.RunEventDetailStore{DetailStore: s.deps.RunDetailStore()}
 	data.Sequence = attempt.Sequence + 1
 	data.Outcome = "cancelled"
@@ -818,7 +879,7 @@ func (s *Service) prepareCancelledRunContent(ctx context.Context, organization t
 	if err := s.deps.ValidateDetailReference(ctx, store, organization, ref, encoded); err != nil {
 		return nil, err
 	}
-	eventValue := tracker.CollaborationEvent{ID: hubapi.NewID("evt"), OrganizationID: organization, ProjectID: project, AggregateType: "issue", AggregateID: aggregate, Type: "run.finished", SchemaVersion: 1, RecordedAt: now,
+	eventValue := tracker.CollaborationEvent{ID: hubapi.NewID("evt"), OrganizationID: organization, ProjectID: project, AggregateType: "issue", AggregateID: workItem.NativeID, Type: "run.finished", SchemaVersion: 1, RecordedAt: now,
 		Actor: tracker.Actor{Kind: "integration", PrincipalID: "lease_release"}, Data: tracker.CollaborationData{Run: &data}}
 	raw, err := json.Marshal(eventValue)
 	if err != nil {

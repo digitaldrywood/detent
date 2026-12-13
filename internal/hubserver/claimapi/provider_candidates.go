@@ -265,7 +265,7 @@ func (d Deps) PreviewProviderCandidatesTenant(ctx context.Context, scope hubscop
 			rows = recovered
 		}
 		plan, err := d.HydrateNativeClaimPlan(ctx, scope, claim, now, rows, descriptor)
-		if errors.Is(err, corestore.ErrNotFound) {
+		if incompleteClaimCandidate(err) {
 			d.reportIncompletePreviewCandidate(ctx, scope, rows.Candidate, err)
 			plans[index] = hubrecords.NativeClaimPlan{}
 			continue
@@ -360,14 +360,19 @@ func (d Deps) PreviewProviderCandidatesTenant(ctx context.Context, scope hubscop
 				return d.PreviewBodyRead(ctx, scope, itemID, revision, changeID, versionID, body)
 			}
 		}
-		var added bool
-		page, added, err = page.add(nativeClaimPreviewIssue{NativeIssue: d.IssueResponse(issue), Blockers: summary.Blockers}, bodyRead)
+		next, added, err := page.add(nativeClaimPreviewIssue{NativeIssue: d.IssueResponse(issue), Blockers: summary.Blockers}, bodyRead)
+		if errors.Is(err, errPreviewInputsTooLarge) {
+			d.reportIncompletePreviewCandidate(ctx, scope, plan.Candidate, err)
+			last = cursor
+			continue
+		}
 		if err != nil {
 			return nil, err
 		}
 		if !added {
 			return page.finish(last)
 		}
+		page = next
 		last = cursor
 	}
 	if len(candidates) == limit {
@@ -413,6 +418,10 @@ func (d Deps) NativeClaimLandingCapacityAvailable(ctx context.Context, organizat
 		return nil
 	})
 	return allowed, err
+}
+
+func incompleteClaimCandidate(err error) bool {
+	return errors.Is(err, corestore.ErrNotFound) || errors.Is(err, corestore.ErrRevisionConflict) || hubrecords.IsPermanentArtifactCorruption(err)
 }
 
 func (d Deps) reportIncompletePreviewCandidate(ctx context.Context, scope hubscope.NativeScope, candidate claimstore.Candidate, err error) {

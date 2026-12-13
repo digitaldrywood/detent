@@ -3,7 +3,6 @@ package hubserver
 import (
 	"context"
 	"net/url"
-	"sync"
 	"time"
 
 	"github.com/labstack/echo/v4"
@@ -11,7 +10,6 @@ import (
 	"github.com/digitaldrywood/detent/internal/attachment"
 	"github.com/digitaldrywood/detent/internal/hubserver/billingstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/claimapi"
-	"github.com/digitaldrywood/detent/internal/hubserver/claimsource"
 	"github.com/digitaldrywood/detent/internal/hubserver/claimstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventbroker"
@@ -138,7 +136,8 @@ func runnerIdentityMatchesHeldLease(identity runnerstore.Identity, organization 
 }
 
 func (s *Service) validateRunnerLeaseTenant(ctx context.Context, scope hubscope.NativeScope, leaseID tracker.LeaseID, fencing tracker.FencingToken) (runnerauth.Runner, error) {
-	return s.runnerRoutingDeps().ValidateRunnerLeaseTenant(ctx, scope, leaseID, fencing)
+	validated, err := s.runnerRoutingDeps().ValidateRunnerLeaseTenant(ctx, scope, leaseID, fencing)
+	return validated.Runner, err
 }
 
 func (s *Service) checkLegacyLeaseSelector(ctx context.Context, scope hubscope.NativeScope, leaseID tracker.LeaseID) error {
@@ -590,26 +589,25 @@ func isProviderWait(err error) bool {
 
 func (s *Service) runnerClaimDeps() claimapi.Deps {
 	return claimapi.Deps{
-		Repository:                       s.config.TenantRepository,
-		Now:                              s.config.Clock,
-		Details:                          s.RunDetailStore,
-		AuthorizeAccess:                  s.AuthorizeAccessScope,
-		Logger:                           s.config.Logger,
-		RunEventsEnabled:                 func() bool { return s.config.NativeRunEvents != nil },
-		ReadRecoveryIntent:               s.readClaimRecoveryIntent,
-		PrepareRecoveryWrite:             s.prepareNativeClaimRecoveryWrite,
-		DetailsFor:                       s.runDetailStoreFor,
-		PrepareCancellation:              s.prepareRunnerClaimCancellation,
-		EvaluateContract:                 evaluateRunnerClaimContract,
-		ErrPlacementSnapshotRequired:     errClaimPlacementSnapshotRequired,
-		ValidateRunnerVersion:            func(version string) error { return runnerVersionError(minimumRunnerVersion(s.config.Version), version) },
-		PlansEnabled:                     func() bool { return s.database.plansService().Plans() != nil },
-		Entitlement:                      s.runnerUsageEntitlement,
-		WorkspaceOptions:                 s.runnerWorkspaceClaimOptions,
-		WorkspaceClaimable:               runnerWorkspaceClaimable,
-		AnsweredExclusion:                s.nativeClaimAnsweredExclusion,
+		Repository:                   s.config.TenantRepository,
+		Now:                          s.config.Clock,
+		Details:                      s.RunDetailStore,
+		AuthorizeAccess:              s.AuthorizeAccessScope,
+		Logger:                       s.config.Logger,
+		RunEventsEnabled:             func() bool { return s.config.NativeRunEvents != nil },
+		ReadRecoveryIntent:           s.readClaimRecoveryIntent,
+		PrepareRecoveryWrite:         s.prepareNativeClaimRecoveryWrite,
+		DetailsFor:                   s.runDetailStoreFor,
+		PrepareCancellation:          s.prepareRunnerClaimCancellation,
+		EvaluateContract:             evaluateRunnerClaimContract,
+		ErrPlacementSnapshotRequired: errClaimPlacementSnapshotRequired,
+		ValidateRunnerVersion:        func(version string) error { return runnerVersionError(minimumRunnerVersion(s.config.Version), version) },
+		PlansEnabled:                 func() bool { return s.database.plansService().Plans() != nil },
+		Entitlement:                  s.runnerUsageEntitlement,
+		WorkspaceOptions:             s.runnerWorkspaceClaimOptions,
+		WorkspaceClaimable:           runnerWorkspaceClaimable,
+
 		CurrentChangeDetail:              s.nativeClaimCurrentChangeDetail,
-		ReadCheckpoint:                   s.readNativeAttemptCheckpointTenant,
 		ReadPlacementSnapshot:            s.ReadPlacementSnapshot,
 		IssueResponse:                    s.nativeIssueResponse,
 		ProjectModel:                     s.projectRecordModel,
@@ -626,50 +624,7 @@ func (s *Service) runnerClaimDeps() claimapi.Deps {
 		PreviewBodyRead:                  s.previewBodyRead,
 		SpriteAllocationAllowed:          spriteAllocationRunnerAllowedFacts,
 		RefusedAPIError:                  s.RefusedAPIError,
-		ScheduleLegacySourceClassify:     s.scheduleLegacySourceClassify,
 	}
-}
-
-type legacySourceClassifyKey struct {
-	organization tracker.OrganizationID
-	project      tracker.ProjectID
-	itemID       int64
-}
-
-var (
-	legacySourceClassifyInflight sync.Map
-	legacySourceClassifySem      = make(chan struct{}, 4)
-)
-
-func (s *Service) scheduleLegacySourceClassify(organization tracker.OrganizationID, project tracker.ProjectID, item corestore.WorkItem) {
-	if s == nil || s.config.TenantRepository == nil || s.RunDetailStore() == nil || item.ID <= 0 {
-		return
-	}
-	key := legacySourceClassifyKey{organization: organization, project: project, itemID: item.ID}
-	if _, loaded := legacySourceClassifyInflight.LoadOrStore(key, struct{}{}); loaded {
-		return
-	}
-	select {
-	case legacySourceClassifySem <- struct{}{}:
-	default:
-		legacySourceClassifyInflight.Delete(key)
-		return
-	}
-	s.tokenUseWork.Go(func() {
-		defer func() {
-			<-legacySourceClassifySem
-			legacySourceClassifyInflight.Delete(key)
-		}()
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if _, _, err := claimsource.ClassifyLegacyCheckpoints(ctx, claimsource.Deps{
-			Repository: s.config.TenantRepository,
-			Details:    s.RunDetailStore(),
-			Checkpoint: s.readNativeAttemptCheckpointTenant,
-		}, organization, project, item, 50); err != nil && s.config.Logger != nil {
-			s.config.Logger.WarnContext(ctx, "classify legacy checkpoints", "organization_id", string(organization), "project_id", string(project), "work_item_id", string(item.NativeID), "error", err)
-		}
-	})
 }
 
 type nativeClaimCandidateScan struct {
@@ -1164,7 +1119,6 @@ func (s *Service) runnerAdmissionDeps() claimapi.AdmissionDeps {
 		Details:                s.RunDetailStore,
 		AuthorizeAccess:        s.AuthorizeAccessScope,
 		DetailsFor:             s.runDetailStoreFor,
-		ReadCheckpoint:         s.readNativeAttemptCheckpointTenant,
 		AnsweredExclusion:      s.nativeClaimAnsweredExclusion,
 		IssueResponse:          s.nativeIssueResponse,
 		ReadReleaseDelivery:    readReleaseDeliveryContractFacts,

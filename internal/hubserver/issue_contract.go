@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/digitaldrywood/detent/internal/config"
+	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
@@ -40,7 +41,7 @@ func (s *Service) ValidateWorkItemRecordFilingTenant(ctx context.Context, scope 
 	}
 	found := err == nil
 	_, machine := issueorigin.Parse(plan.Issue.Body)
-	exempt := !reporterCreate && (machine || plan.Issue.LinkedSource != nil && plan.Issue.LinkedSource.Status != "complete" || strings.EqualFold(plan.Issue.State, "Triage") || plan.Issue.IssueContract != nil && plan.Issue.IssueContract.Exempt || strings.Contains(strings.ToLower(plan.Issue.Body), "detent:no-dispatch"))
+	exempt := !reporterCreate && (machine || plan.Issue.LinkedSource != nil && plan.Issue.LinkedSource.Status != "complete" || strings.EqualFold(plan.Issue.State, "Triage") || plan.Issue.IssueContract != nil && plan.Issue.IssueContract.Exempt || connector.DispatchOptOut(plan.Issue.Body))
 	if exempt && (!plan.Create || plan.Project.Core.WorkflowSource == "") {
 		return revision, found, nil
 	}
@@ -114,7 +115,7 @@ func (s *Service) ObserveImportedScheduledRepair(ctx context.Context, scope hubs
 		return nil
 	}
 	result := &hubscope.NativeScheduledRepair{ImportURL: snapshot.URL, ImportBody: snapshot.Body, ImportReason: "Scheduled CI import requires an approved repair delegation and verified GitHub Actions provenance"}
-	if snapshot.Provenance.Provider != "github" || snapshot.Provenance.AuthorID != "github-actions[bot]" || strings.Contains(strings.ToLower(snapshot.Body), "detent:no-dispatch") || s.config.ImportBackend == nil {
+	if snapshot.Provenance.Provider != "github" || snapshot.Provenance.AuthorID != "github-actions[bot]" || connector.DispatchOptOut(snapshot.Body) || s.config.ImportBackend == nil {
 		return result
 	}
 	approval, err := s.ReadTenantProjectPolicy(ctx, scope.Organization, scope.Project)

@@ -92,6 +92,9 @@ func newEntryFixtureOn(t *testing.T, database *sql.DB, logger *slog.Logger, conf
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = service.Close() })
+	if service.authResealDone != nil {
+		<-service.authResealDone
+	}
 	if !hadBackground {
 		if err := service.closeAllocator(); err != nil {
 			t.Fatal(err)

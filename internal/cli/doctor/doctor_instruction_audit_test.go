@@ -172,9 +172,12 @@ func TestDoctorTokenAuditGateConflict(t *testing.T) {
 
 func TestDoctorTokenAuditModelPolicy(t *testing.T) {
 	cfg := workflowconfig.Config{}
-	cfg.Agents.ModelSelection = workflowconfig.ModelSelection{Enabled: new(true), NormalModel: new("gpt-6-astra"), Levels: map[string]workflowconfig.ModelSelectionDefaults{"normal": {Model: new("normal"), Effort: new("low")}}}
+	cfg.Agents.ModelSelection = workflowconfig.ModelSelection{
+		Enabled: new(true),
+		Stages:  map[string]workflowconfig.ModelSelectionStage{"code": {Model: new("gpt-6-astra"), Effort: new("low")}},
+	}
 	got := CheckModelPolicy("p", cfg)
-	if got.Status != OK || !strings.Contains(got.Detail, "gpt-6-astra") || !strings.Contains(got.Detail, "normal_model=project") {
+	if got.Status != OK || !strings.Contains(got.Detail, "gpt-6-astra") || !strings.Contains(got.Detail, "source=project") {
 		t.Fatalf("got %+v", got)
 	}
 }

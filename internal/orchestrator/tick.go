@@ -99,6 +99,7 @@ func (o *Orchestrator) tickWithManual(ctx context.Context, state *State, now tim
 	o.refreshBackendCapacity(ctx, state, now)
 	o.retryPendingClaimReleases(ctx, state, now)
 	o.expireOrphanedWorkAttempts(ctx, state, now)
+	o.retryDeferredCompletions(ctx, state, now)
 	o.syncGitHubRESTCapacityOutage(state, now)
 	if o.scheduling == nil && o.githubLookupBackoffGate(ctx, state, now) {
 		return
@@ -122,9 +123,6 @@ func (o *Orchestrator) tickWithManual(ctx context.Context, state *State, now tim
 	if earlyDependencyUnblock && !o.cfg.Authorization.Configured() {
 		earlyUnblocked, priorityDependencyIssue = o.earlyDependencyUnblock(ctx, state, mergeIssueSlices(state.BoardIssues, previous.blockedStatusIssues), now)
 	}
-	if !o.retryDeferredCompletions(ctx, state, now) && o.scheduling == nil {
-		return
-	}
 
 	reserve := o.githubBudgetReserveDecision(state, now)
 	if reserve.degraded {
@@ -146,7 +144,7 @@ func (o *Orchestrator) tickWithManual(ctx context.Context, state *State, now tim
 	o.refreshActiveRuns(ctx, state, now, reserve)
 	if o.scheduling == nil {
 		o.syncGitHubLookupBackoff(state, now)
-		if _, outage, active := githubLookupBackoff(state.BackendOutages); active && outage.LastProbeResult != githubLookupProbeResultProviderDue {
+		if !githubLookupBackoffAllowsDispatch(state) {
 			return
 		}
 	}
@@ -263,12 +261,7 @@ func (o *Orchestrator) tickWithManual(ctx context.Context, state *State, now tim
 		if fetched.statusOK {
 			timing.Step("recover_stale_todo_reviews")
 			fetched = filterReconciledTickIssues(state, fetched, o.recoverStaleTodoReviews(ctx, state, fetched.status, now))
-			ciIssues := mergeIssueSlices(fetched.candidates, fetched.status)
-			for _, running := range state.Running {
-				ciIssues = mergeIssueSlices(ciIssues, []connector.Issue{running.Issue})
-			}
-			timing.Step("sync_ci_availability")
-			o.syncCIAvailability(state, ciIssues, now)
+
 		}
 	}
 	timing.Step("restore_retry_intents")
@@ -885,7 +878,7 @@ func (o *Orchestrator) fetchCandidateIssuesForTick(ctx context.Context, state *S
 				return false
 			}
 			preview := state.clone()
-			planner := o.liveDispatchPlanner(ctx, nil)
+			planner := o.liveDispatchPlanner(ctx)
 			for _, selected := range admitted {
 				required := planner.modelPermitRequiredAtDispatch(selected)
 				preferredHost := ""
@@ -1451,7 +1444,12 @@ func (o *Orchestrator) dispatchTickIssues(
 	// for the candidates themselves before admission. Unrelated blocked cards
 	// do not participate in this dispatch decision.
 	timing.Step("track_candidate_blocked_statuses")
-	o.trackCandidateBlockedStatusIssues(ctx, state, replaceMatchingIssueSnapshots(issues, fetched.status), now)
+	current := replaceMatchingIssueSnapshots(issues, fetched.status)
+	o.trackCandidateBlockedStatusIssues(ctx, state, current, now)
+	issues = slices.DeleteFunc(slices.Clone(issues), func(issue connector.Issue) bool {
+		blocked, held := state.Blocked[issue.ID]
+		return held && blocked.Source == BlockedSourceProjectStatus && normalizeState(blocked.Issue.State) == normalizeState(blockedStatusState)
+	})
 	timing.Step("dispatch_ready_issues")
 	maintenanceIssues := issuesInStates(fetched.status, []string{blockedStatusState})
 	o.dispatchReadyIssues(ctx, state, issues, now, maintenanceIssues...)

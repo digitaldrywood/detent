@@ -289,6 +289,7 @@ func TestTurnUsageReporter(t *testing.T) {
 				wantSessionPrefix := "session_0"
 				if tc.retryMode == RetryModeResume {
 					checkpoint := executionCheckpoint(&dirty)
+					remoteCheckpoint(&checkpoint)
 					checkpoint.Resume = "resume_session"
 					exec.recovery = tracker.NativeRecovery{
 						Lease: tracker.NativeLease{ID: "lease-2", MachineID: "machine", FencingToken: 2},

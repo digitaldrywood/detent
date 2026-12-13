@@ -77,6 +77,7 @@ func (o *Orchestrator) describeWorkAttemptRecovery(ctx context.Context, state *S
 	issue, _ := o.recoveryIssue(state, receipt.Attempt)
 	receipt.Blockers = o.currentWorkAttemptRecoveryBlockers(ctx, state, issue, receipt, time.Now().UTC())
 	if len(receipt.Blockers) > 0 {
+		receipt.Queued = false
 		receipt.Status = "blocked"
 		receipt.Message = "recovery intent recorded; blocked: " + strings.Join(receipt.Blockers, "; ")
 	}
@@ -177,6 +178,7 @@ func (o *Orchestrator) applyWorkAttemptRetryIntent(ctx context.Context, state *S
 	}
 	receipt.Blockers = append(receipt.Blockers, o.currentWorkAttemptRecoveryBlockers(ctx, state, issue, receipt, now)...)
 	if len(receipt.Blockers) > 0 {
+		receipt.Queued = false
 		receipt.Status = "blocked"
 		receipt.Message = "recovery intent recorded; blocked: " + strings.Join(receipt.Blockers, "; ")
 		return receipt, nil
@@ -191,18 +193,14 @@ func (o *Orchestrator) applyWorkAttemptRetryIntent(ctx context.Context, state *S
 
 func (o *Orchestrator) currentWorkAttemptRecoveryBlockers(ctx context.Context, state *State, issue connector.Issue, receipt WorkAttemptRecoveryResponse, now time.Time) []string {
 	var blockers []string
-	if blocked, held := state.Blocked[issue.ID]; held {
-		reason := blocked.Reason
-		if reason == "operator_recovery_pending" {
-			reason = blocked.RecoveryRemedy
-		}
-		blockers = append(blockers, reason)
+	if o.currentBlockedOperatorStop(ctx, state, issue) {
+		blockers = append(blockers, "issue was explicitly stopped")
 	}
-	if blockedRefsUnresolved(issue.BlockedBy, o.cfg.TerminalStates) {
+	if issueBlockedByNonTerminal(issue, o.cfg.TerminalStates) {
 		blockers = append(blockers, "unresolved issue dependencies")
 	}
-	if signal := issue.WorkpadSignal; signal != nil && signal.Status == "blocked" && (signal.HumanAction != "" || len(signal.Blockers) > 0) {
-		blockers = append(blockers, "workpad blockers or human action remain unresolved")
+	if o.currentBlockedHumanIntent(ctx, state, issue) {
+		blockers = append(blockers, "human action remains unresolved")
 	}
 	if o.cfg.Claiming.Enabled && !o.claimable(ctx, issue, o.claimOwner(), now) {
 		blockers = append(blockers, "issue is owned by another live worker")
@@ -216,9 +214,6 @@ func (o *Orchestrator) currentWorkAttemptRecoveryBlockers(ctx context.Context, s
 	}
 	if activeTrackerUnavailable(state) && trackerDependentDispatch(issue) {
 		blockers = append(blockers, "tracker unavailable")
-	}
-	if activeCIUnavailable(state) && ciDependentDispatch(issue) {
-		blockers = append(blockers, "CI unavailable")
 	}
 	if o.dispatchPlanner().forgeAvailabilityBlocks(state, issue, Retry{}, now) {
 		blockers = append(blockers, "forge unavailable")
@@ -244,7 +239,7 @@ func (o *Orchestrator) currentWorkAttemptRecoveryBlockers(ctx context.Context, s
 	if state.Draining || o.dispatchQuiesced() {
 		blockers = append(blockers, "dispatch is draining or paused")
 	}
-	if retry, held := state.Retry[issue.ID]; held && (retry.CIUnavailable || retry.TrackerUnavailable || retry.ForgeUnavailable || retry.CompletionDeferred || retry.Wait.Kind != "") {
+	if retry, held := state.Retry[issue.ID]; held && (retry.TrackerUnavailable || retry.ForgeUnavailable || retry.CompletionDeferred || retry.Wait.Kind != "") {
 		blockers = append(blockers, "existing resource wait: "+retry.Error+"; recheck "+retry.DueAt.Format(time.RFC3339))
 	}
 	if scope, known := o.backendCapacityScope(runpkg.RunRequest{Issue: issue, Mode: workAttemptRunMode(receipt.Attempt), SelectorContext: o.selectorContext()}); known {

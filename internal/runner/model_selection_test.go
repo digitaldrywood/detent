@@ -65,19 +65,36 @@ func selectionCatalog() []AgentModel {
 	}
 }
 
+func defaultRunnerStageSelection() config.ModelSelection {
+	return config.ModelSelection{
+		Enabled: new(true),
+		Stages: map[string]config.ModelSelectionStage{
+			RoleCode:          {Model: new("gpt-5.6-sol"), Effort: new("medium")},
+			RolePlan:          {Model: new("gpt-6-astra"), Effort: new("low")},
+			RoleRework:        {Model: new("gpt-5.6-sol"), Effort: new("medium")},
+			RoleMerge:         {Model: new("gpt-5.6-sol"), Effort: new("medium")},
+			RoleRoutine:       {Model: new("gpt-5.6-sol"), Effort: new("medium")},
+			RoleValidator:     {Model: new("gpt-6-astra"), Effort: new("medium")},
+			RoleSecurityAudit: {Model: new("gpt-5.6-sol"), Effort: new("medium")},
+		},
+	}
+}
+
 func TestSelectionReloadAndResume(t *testing.T) {
 	backend := &catalogAgentBackend{models: selectionCatalog()}
 	cfg := config.Default()
-	cfg.Agents.ModelSelection = config.ModelSelection{Preset: new("sol_first")}
+	cfg.Agents.ModelSelection = defaultRunnerStageSelection()
 	runner, err := NewRunner(Dependencies{ProcessSource: emptyProcessSource, Workflow: config.Workflow{Config: cfg}, Workspace: &fakeWorkspaceBackend{info: workspace.Info{Path: t.TempDir()}}, AgentBackend: backend})
 	if err != nil {
 		t.Fatal(err)
 	}
 	initial, oldRuntime, _, _ := runner.runtimeSnapshot()
 	identity := agentidentity.Configured("codex", "codex", "default", RoleCode, "gpt-5.6-sol", "", "medium", "", time.Now())
-	identity.Selection = agentidentity.Selection{Policy: "sol_first", Reason: "default_complexity"}
+	identity.Selection = agentidentity.Selection{Policy: "stage", Reason: "stage"}
 	resume := RunRequest{RetryMode: RetryModeResume, ResumeState: store.AgentResumeState{ProviderThreadID: "thread-1", RuntimeIdentity: identity}}
-	cfg.Agents.ModelSelection.NormalModel = new("gpt-6-astra")
+	updated := defaultRunnerStageSelection()
+	updated.Stages[RoleCode] = config.ModelSelectionStage{Model: new("gpt-6-astra"), Effort: new("medium")}
+	cfg.Agents.ModelSelection = updated
 	if err := runner.UpdateWorkflowChecked(config.Workflow{Config: cfg}); err != nil {
 		t.Fatal(err)
 	}
@@ -97,7 +114,7 @@ func TestSelectionReloadAndResume(t *testing.T) {
 			}
 		})
 	}
-	if initial.Config.EffectiveModelSelection().Model("normal") != "gpt-5.6-sol" || oldRuntime.backends["codex"] != backend {
+	if *initial.Config.EffectiveModelSelection().Stages[RoleCode].Model != "gpt-5.6-sol" || oldRuntime.backends["codex"] != backend {
 		t.Fatal("active snapshot changed")
 	}
 	backend.err = errors.New("catalog unavailable")
@@ -110,12 +127,15 @@ func TestSelectionReloadAndResume(t *testing.T) {
 		t.Fatal("missing resume backend accepted")
 	}
 	bad := cfg
-	bad.Agents.ModelSelection.DefaultLevel = new("missing")
+	bad.Agents.ModelSelection = config.ModelSelection{
+		Enabled: new(true),
+		Stages:  map[string]config.ModelSelectionStage{"unknown_stage": {Model: new("gpt-6-astra")}},
+	}
 	if err := runner.UpdateWorkflowChecked(config.Workflow{Config: bad}); err == nil {
 		t.Fatal("invalid reload accepted")
 	}
 	lastGood, _, _, _ := runner.runtimeSnapshot()
-	if *lastGood.Config.EffectiveModelSelection().DefaultLevel != "normal" {
+	if *lastGood.Config.EffectiveModelSelection().Stages[RoleCode].Model != "gpt-6-astra" {
 		t.Fatal("invalid reload replaced last known good config")
 	}
 }
@@ -139,11 +159,8 @@ func TestModelSelectionCatalogErrorReachesAttemptAndLog(t *testing.T) {
 			t.Parallel()
 
 			cfg := config.Default()
-			cfg.Agents.ModelSelection = config.ModelSelection{Preset: new("sol_first")}
-			if tc.automaticSelection {
-				unavailable := "fail"
-				cfg.Agents.ModelSelection.Unavailable = &unavailable
-			} else {
+			cfg.Agents.ModelSelection = defaultRunnerStageSelection()
+			if !tc.automaticSelection {
 				cfg.Agents.ModelSelection.Enabled = new(false)
 			}
 			issue := connector.Issue{
@@ -201,7 +218,7 @@ func TestModelSelectionCatalogErrorReachesAttemptAndLog(t *testing.T) {
 
 func TestRunnerResumeUsesBoundedEffort(t *testing.T) {
 	cfg := config.Default()
-	cfg.Agents.ModelSelection = config.ModelSelection{Preset: new("sol_first")}
+	cfg.Agents.ModelSelection = defaultRunnerStageSelection()
 	backend := &fakeCodexClient{models: selectionCatalog(), result: AgentTurnResult{ThreadID: "thread-1", TurnID: "turn-2", SessionID: "thread-1-turn-2"}}
 	sessionStore := &fakeSessionStore{sessionID: 1}
 	runner, err := NewRunner(Dependencies{ProcessSource: emptyProcessSource,
@@ -231,68 +248,29 @@ func TestRunnerResumeUsesBoundedEffort(t *testing.T) {
 	}
 }
 
-func TestRunnerCatalogFailureUsesConfiguredNormalModel(t *testing.T) {
+func testIssueEffortUsesStageCeiling(t *testing.T) {
 	t.Parallel()
-
-	cfg := config.Default()
-	cfg.Agents.ModelSelection = config.ModelSelection{Preset: new("sol_first"), NormalModel: new("gpt-5.6-sol")}
-	backend := &fakeCodexClient{
-		catalogErr: errors.New("app-server models/list failed"),
-		result:     AgentTurnResult{ThreadID: "thread-1", TurnID: "turn-1", SessionID: "thread-1-turn-1"},
-	}
-	sessions := &fakeSessionStore{sessionID: 1}
-	var logs bytes.Buffer
-	runner, err := NewRunner(Dependencies{ProcessSource: emptyProcessSource,
-		ProjectID:    "detent",
-		Workflow:     config.Workflow{Config: cfg, Prompt: "Work"},
-		Workspace:    &fakeWorkspaceBackend{info: workspace.Info{Path: t.TempDir()}},
-		AgentBackend: backend,
-		Store:        sessions,
-		Logger: slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{
-			Level: slog.LevelDebug,
-		})),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, err = runner.Run(t.Context(), RunRequest{
-		Issue: connector.Issue{ID: "issue-1", Identifier: "repo#1", Labels: []string{"complexity:complex"}},
-	})
-	if err != nil {
-		t.Fatalf("Run() error = %v", err)
-	}
-
-	wantReason := "automatic model selection: model catalog unavailable: app-server models/list failed"
-	if backend.request.Model != "gpt-5.6-sol" {
-		t.Fatalf("request model = %q, want configured normal model", backend.request.Model)
-	}
-	selection := sessions.started.RuntimeIdentity.Selection
-	if selection.RequestedModel != "gpt-6-astra" || selection.FallbackReason != wantReason {
-		t.Fatalf("persisted selection = %+v", selection)
-	}
-	if !strings.Contains(logs.String(), `model_selection_fallback_reason="`+wantReason+`"`) {
-		t.Fatalf("worker log did not record catalog fallback: %s", logs.String())
-	}
-}
-
-func testIssueEffortUsesComplexityCeiling(t *testing.T) {
-	t.Parallel()
-	for _, tt := range []struct{ name, body, label, want string }{
-		{name: "normal high", body: "effort: high", want: "low"},
-		{name: "normal xhigh", body: "effort: xhigh", want: "low"},
-		{name: "very complex xhigh", body: "effort: xhigh", label: "complexity:very-complex", want: "high"},
-		{name: "normal default", want: "low"},
-		{name: "very complex default", label: "complexity:very-complex", want: "high"},
+	for _, tt := range []struct{ name, body, role, want string }{
+		{name: "code high clamped to low", body: "effort: high", role: RoleCode, want: "low"},
+		{name: "code xhigh clamped to low", body: "effort: xhigh", role: RoleCode, want: "low"},
+		{name: "code default", role: RoleCode, want: "low"},
+		{name: "plan default", role: RolePlan, want: "high"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			cfg := config.Default()
-			cfg.Agents.ModelSelection = config.ModelSelection{Preset: new("sol_first"), Levels: map[string]config.ModelSelectionDefaults{"normal": {Effort: new("low")}, "very_complex": {Effort: new("high")}}}
-			issue := connector.Issue{Labels: []string{tt.label}}
+			cfg.Agents.ModelSelection = config.ModelSelection{
+				Enabled: new(true),
+				Stages: map[string]config.ModelSelectionStage{
+					RoleCode: {Model: new("gpt-5.6-sol"), Effort: new("low")},
+					RolePlan: {Model: new("gpt-6-astra"), Effort: new("high")},
+				},
+			}
+			issue := connector.Issue{}
 			if tt.body != "" {
 				issue.Description = "```detent-agent\nschema: 1\n" + tt.body + "\n```"
 			}
-			got := agentselect.Resolve(t.Context(), agentselect.ResolveRequest[AgentProcessRequest]{SelectionRequest: agentselect.SelectionRequest{Issue: issue}, Role: RoleCode, Config: cfg, BackendConfig: config.AgentBackend{Kind: config.AgentBackendCodex}, Backend: &catalogAgentBackend{models: selectionCatalog()}})
+			got := agentselect.Resolve(t.Context(), agentselect.ResolveRequest[AgentProcessRequest]{SelectionRequest: agentselect.SelectionRequest{Issue: issue}, Role: tt.role, Config: cfg, BackendConfig: config.AgentBackend{Kind: config.AgentBackendCodex}, Backend: &catalogAgentBackend{models: selectionCatalog()}})
 			if got.Err != nil || got.Effort != tt.want {
 				t.Fatalf("selection=%+v, want effort %s", got, tt.want)
 			}
@@ -319,7 +297,10 @@ func testOverrideFallbackReachesAgent(t *testing.T) {
 		t.Run(body, func(t *testing.T) {
 			backend := &overrideFallbackBackend{catalogAgentBackend: catalogAgentBackend{models: selectionCatalog()}}
 			cfg := config.Default()
-			cfg.Agents.ModelSelection = config.ModelSelection{Preset: new("sol_first"), NormalModel: new("gpt-6-astra"), Levels: map[string]config.ModelSelectionDefaults{"normal": {Effort: new("low")}}}
+			cfg.Agents.ModelSelection = config.ModelSelection{
+				Enabled: new(true),
+				Stages:  map[string]config.ModelSelectionStage{RoleCode: {Model: new("gpt-6-astra"), Effort: new("low")}},
+			}
 			var logs bytes.Buffer
 			r, err := NewRunner(Dependencies{ProcessSource: emptyProcessSource, Workflow: config.Workflow{Config: cfg, Prompt: "work"}, Workspace: &fakeWorkspaceBackend{info: workspace.Info{Path: t.TempDir()}}, AgentBackend: backend, Logger: slog.New(slog.NewTextHandler(&logs, nil))})
 			if err != nil {
@@ -350,7 +331,7 @@ func (b *overrideFallbackBackend) RunTurn(_ context.Context, req AgentTurnReques
 func testStageBackendRoutingAndNonCatalogBackend(t *testing.T) {
 	t.Parallel()
 	orgPolicy := config.ModelSelection{
-		Preset: new("sol_first"),
+		Enabled: new(true),
 		Stages: map[string]config.ModelSelectionStage{
 			RoleReview: {Backend: new(config.AgentBackendAntigravity), Model: new("gemini-4-neon")},
 		},
@@ -402,7 +383,7 @@ func testStageBackendRoutingAndNonCatalogBackend(t *testing.T) {
 
 func TestModelSelectionOverridesAndRouting(t *testing.T) {
 	t.Parallel()
-	t.Run("issue_effort_uses_complexity_ceiling", testIssueEffortUsesComplexityCeiling)
+	t.Run("issue_effort_uses_stage_ceiling", testIssueEffortUsesStageCeiling)
 	t.Run("override_fallback_reaches_agent", testOverrideFallbackReachesAgent)
 	t.Run("stage_backend_routing_and_non_catalog_backend", testStageBackendRoutingAndNonCatalogBackend)
 }

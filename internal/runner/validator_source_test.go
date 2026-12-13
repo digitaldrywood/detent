@@ -3,6 +3,7 @@ package runner
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -85,6 +86,69 @@ func (w *retainedLocalReviewWorkspace) Use(ctx context.Context, issue workspace.
 		cancel()
 	}
 	return w.LocalGit.Use(ctx, issue)
+}
+
+func TestReviewRecoveryFromIndependentCheckout(t *testing.T) {
+	isolateAttemptDiffGitConfig(t)
+	source := initRunnerSourceRepo(t)
+	receiver := filepath.Join(t.TempDir(), "receiver")
+	runRunnerGit(t, source, "clone", "--no-local", source, receiver)
+	const repository = "https://github.com/example-org/example-project"
+	runRunnerGit(t, receiver, "remote", "set-url", "origin", repository)
+	runRunnerGit(t, receiver, "config", "url."+source+".insteadOf", repository)
+	base := strings.TrimSpace(runRunnerGit(t, source, "rev-parse", "HEAD"))
+	runRunnerGit(t, source, "checkout", "-b", "reviewed-change")
+	if err := os.WriteFile(filepath.Join(source, "reviewed.txt"), []byte("reviewed change"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runRunnerGit(t, source, "add", "reviewed.txt")
+	runRunnerGit(t, source, "commit", "-m", "publish reviewed change")
+	head := strings.TrimSpace(runRunnerGit(t, source, "rev-parse", "HEAD"))
+	bundle, err := workspace.CaptureChangeSource(t.Context(), source, base, head)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runRunnerGit(t, source, "checkout", "main")
+	local, err := workspace.NewLocalGit(workspace.LocalGitOptions{ProcessSource: emptyProcessSource, Root: filepath.Join(t.TempDir(), "workspaces"), SourceRoot: receiver, AutoBranch: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref := tracker.NativeChangeReference{ChangeID: "change_example", VersionID: "version_example", HeadSHA: head}
+	execution := &retainedReviewExecution{
+		source: workspace.ChangeSource{Version: tracker.ChangeVersion{
+			ID: ref.VersionID, ChangeID: ref.ChangeID, ChangeVersionInput: tracker.ChangeVersionInput{Repository: repository, HeadSHA: head, BaseSHA: base, Source: &bundle.Source},
+		}, Bundle: bundle.Bundle},
+	}
+	execution.recovery.Change = &ref
+	r := &Runner{projectID: "prj_example", logger: slog.Default()}
+	req := RunRequest{Execution: execution, Issue: connector.Issue{ID: "wi_example", Identifier: "prj_example#1"},
+		AttemptWorkspace: workspace.AttemptWorkspace{Organization: "org_example", Project: "prj_example", Attempt: "attempt_11111111111111111111111111111111"}}
+	t.Run("review restores only the selected version", func(t *testing.T) {
+		retained, release, err := r.resumeReviewWorkspace(t.Context(), req, local, NativeReviewContinuation{Source: ref})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer release()
+		got := strings.TrimSpace(runRunnerGit(t, retained.info.Path, "rev-parse", "HEAD"))
+		if got != ref.HeadSHA {
+			t.Fatalf("review used %s instead of exact source %s", got, ref.HeadSHA)
+		}
+	})
+	t.Run("missing head returns to fresh implementation", func(t *testing.T) {
+		req.AttemptWorkspace.Attempt = "attempt_22222222222222222222222222222222"
+		target, _ := req.workspaceTarget(t.Context(), r.projectID)
+		missing := workspace.ChangeSource{Version: execution.source.Version}
+		missing.Version.HeadSHA, missing.Version.Source = strings.Repeat("e", 40), nil
+		target.Source = &missing
+		run := runnerRun{r: r, mode: RunModeImplement, req: req, runWorkspace: local, workspaceIssue: target, reviewRecovery: &tracker.NativeAttempt{}}
+		_, stop, err := run.createWorkspace(t.Context())
+		if err != nil || stop || run.reviewRecovery != nil || run.req.RetryMode != RetryModeFresh || run.workspaceIssue.Source != nil {
+			t.Fatalf("missing source did not return to implementation: %t, %v", stop, err)
+		}
+		if head := strings.TrimSpace(runRunnerGit(t, run.info.Path, "rev-parse", "HEAD")); head != base {
+			t.Fatalf("fresh implementation started from %s, want repository base %s", head, base)
+		}
+	})
 }
 
 func TestResumeReviewWorkspaceRetainsExactSource(t *testing.T) {

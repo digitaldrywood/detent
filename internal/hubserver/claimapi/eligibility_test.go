@@ -54,7 +54,7 @@ func TestEvaluateCandidateEligibility(t *testing.T) {
 			wantReasonCode: "selector_no_match",
 		},
 		{
-			name: "missing claim disposition is isolated instead of 503",
+			name: "missing claim disposition permits continuation",
 			input: CandidateEligibilityInput{
 				Contract: allowedContract,
 				Plan: hubrecords.NativeClaimPlan{
@@ -69,7 +69,7 @@ func TestEvaluateCandidateEligibility(t *testing.T) {
 					},
 				},
 			},
-			wantReasonCode: "missing_claim_disposition",
+			wantEligible: true,
 		},
 		{
 			name: "satisfied dispatch is skipped",
@@ -152,39 +152,6 @@ func TestEvaluateCandidateEligibility(t *testing.T) {
 				LandingCapacityUnknown:   true,
 			},
 			wantReasonCode: "landing_capacity_unknown",
-		},
-		{
-			name: "unavailable legacy source fails",
-			input: CandidateEligibilityInput{
-				Contract:    allowedContract,
-				RunnerID:    "runner_other",
-				MachineID:   "machine_other",
-				CheckSource: true,
-				Source: hubrecords.ClaimSourceFacts{
-					Loaded:         true,
-					ChangeID:       "chg_1",
-					VersionID:      "ver_1",
-					VersionMachine: "machine_owner",
-					VersionRunner:  "runner_owner",
-				},
-			},
-			wantReasonCode: "source_unavailable",
-		},
-		{
-			name: "durable Hub source allows any runner",
-			input: CandidateEligibilityInput{
-				Contract:    allowedContract,
-				RunnerID:    "runner_other",
-				MachineID:   "machine_other",
-				CheckSource: true,
-				Source: hubrecords.ClaimSourceFacts{
-					Loaded:        true,
-					ChangeID:      "chg_1",
-					VersionID:     "ver_1",
-					VersionStored: true,
-				},
-			},
-			wantEligible: true,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

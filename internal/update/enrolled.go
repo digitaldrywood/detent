@@ -15,6 +15,13 @@ import (
 
 const enrolledTargetRefusal = runnerauth.UpdateTargetNotApplicableReason
 
+func (s *Scheduler) EnrolledObservation(running runnerauth.BuildEvidence) *runnerauth.UpdateObservation {
+	if s == nil {
+		return nil
+	}
+	return s.enrolledObservation(running)
+}
+
 func (s *Scheduler) EnrolledUpdate(ctx context.Context, running runnerauth.BuildEvidence, request *runnerauth.UpdateRequest) *runnerauth.UpdateObservation {
 	if s == nil {
 		return nil
@@ -142,6 +149,41 @@ func (s *Scheduler) EnrolledUpdate(ctx context.Context, running runnerauth.Build
 
 func (s *Scheduler) applyEnrolledRequestLocked(ctx context.Context, running runnerauth.BuildEvidence, receipt *runnerauth.UpdateReceipt, releaseIdle func()) *runnerauth.UpdateObservation {
 	request := &receipt.Request
+	opts := s.cfg.ApplyOptions
+	opts.ExpectedVersion = request.Version
+	opts.FromRelease = request.FromRelease
+	opts.Urgent = request.Urgent
+	opts.FollowHub = request.FollowHub
+	if report := s.cfg.ReportLifecycle; report != nil {
+		if s.cfg.ReserveDrain == nil {
+			s.cfg.Logger.Warn("enrolled runner update drain unavailable", "request_id", request.ID, "version", request.Version)
+			return s.enrolledObservation(running)
+		}
+		s.updateStatus(func(status *AutoStatus) {
+			status.State = "draining"
+			status.LastError = ""
+		})
+		releaseDrain, drainErr := s.cfg.ReserveDrain(ctx)
+		if drainErr != nil {
+			if releaseDrain != nil {
+				releaseDrain()
+			}
+			s.updateStatus(func(status *AutoStatus) {
+				if s.cfg.Enabled {
+					status.State = "scheduled"
+				} else {
+					status.State = "disabled"
+				}
+				status.LastError = drainErr.Error()
+			})
+			s.cfg.Logger.Warn("enrolled runner update drain did not complete", "request_id", request.ID, "version", request.Version, "error", drainErr)
+			return s.enrolledObservation(running)
+		}
+		releaseIdle = releaseDrain
+		opts.authorizeActivation = func(ctx context.Context) error {
+			return report(ctx, runnerauth.LifecycleUpdating, "", request.Version, request.ID)
+		}
+	}
 	receipt.Status = "applying"
 	receipt.FailureReason = ""
 	s.setEnrolledReceipt(receipt)
@@ -151,19 +193,9 @@ func (s *Scheduler) applyEnrolledRequestLocked(ctx context.Context, running runn
 		}
 		return nil
 	}
-	opts := s.cfg.ApplyOptions
-	opts.ExpectedVersion = request.Version
-	opts.FromRelease = request.FromRelease
-	opts.Urgent = request.Urgent
-	opts.FollowHub = request.FollowHub
 	var applied Status
 	var err error
-	if report := s.cfg.ReportLifecycle; report != nil {
-		opts.authorizeActivation = func(ctx context.Context) error {
-			return report(ctx, runnerauth.LifecycleUpdating, "", request.Version, request.ID)
-		}
-		applied, err = s.drainAndApplyWithOptionsLocked(ctx, opts)
-	} else if releaseIdle != nil {
+	if releaseIdle != nil {
 		applied, err = s.applyWithOptionsLocked(ctx, releaseIdle, opts)
 	} else {
 		applied, err = s.applyRequestedLocked(ctx, opts)

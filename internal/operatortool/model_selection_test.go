@@ -12,15 +12,15 @@ func TestModelSelectionArgumentBounds(t *testing.T) {
 		invalid     bool
 	}{
 		{"inherit", `{"expected_revision":"0","selection":null}`, false},
-		{"partial", `{"expected_revision":"1","selection":{"normal_model":"chosen","levels":{"normal":{"effort":"high"}},"stages":{"plan":{"effort":"low"}},"rules":[{"name":"complex","level":"complex","selector":{"and":[{"labels":{"include":["complexity:complex"]}}]}}]}}`, false},
+		{"partial", `{"expected_revision":"1","selection":{"enabled":true,"stages":{"plan":{"backend":"claude_code","model":"claude-fable-5-2","effort":"low"}}}}`, false},
 		{"missing selection", `{"expected_revision":"0"}`, true},
 		{"missing revision", `{"selection":null}`, true},
 		{"negative revision", `{"expected_revision":"-1","selection":null}`, true},
 		{"signed revision", `{"expected_revision":"+1","selection":null}`, true},
 		{"unknown selection", `{"expected_revision":"0","selection":{"token":"secret"}}`, true},
-		{"unknown level", `{"expected_revision":"0","selection":{"levels":{"normal":{"token":"secret"}}}}`, true},
-		{"oversized model", `{"expected_revision":"0","selection":{"normal_model":"` + strings.Repeat("m", 257) + `"}}`, true},
-		{"oversized map", `{"expected_revision":"0","selection":{"levels":{` + func() string {
+		{"unknown stage field", `{"expected_revision":"0","selection":{"stages":{"plan":{"token":"secret"}}}}`, true},
+		{"oversized model", `{"expected_revision":"0","selection":{"stages":{"code":{"model":"` + strings.Repeat("m", 257) + `"}}}}`, true},
+		{"oversized map", `{"expected_revision":"0","selection":{"stages":{` + func() string {
 			fields := []string{}
 			for i := range 201 {
 				key, _ := json.Marshal(string(rune('a' + i)))
@@ -28,7 +28,6 @@ func TestModelSelectionArgumentBounds(t *testing.T) {
 			}
 			return strings.Join(fields, ",")
 		}() + `}}}`, true},
-		{"oversized rules", `{"expected_revision":"0","selection":{"rules":[` + strings.TrimSuffix(strings.Repeat(`{"name":"rule","level":"normal"},`, 201), ",") + `]}}`, true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			var request ProjectRequest[ModelSelectionInput]

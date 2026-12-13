@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 
 	"github.com/digitaldrywood/detent/internal/hubclient/api"
 	"github.com/digitaldrywood/detent/internal/runner"
@@ -54,19 +55,32 @@ func Recover(ctx context.Context, reader Reader, item tracker.NativeWorkItemID, 
 			source.PushedPhase = phase
 		} else if version.Source != nil {
 			source.Bundle, err = reader.ChangeSource(ctx, item, detail.Change.ID, version.ID)
+			permanent := false
 			if err == nil {
 				err = version.Source.Validate(version.BaseSHA, version.HeadSHA, source.Bundle)
+				permanent = err != nil
+			} else {
+				var refusal *api.APIError
+				if errors.As(err, &refusal) {
+					permanent = refusal.Status == http.StatusGone && refusal.Code == "change_source_unavailable"
+					if refusal.Status < 500 && !permanent {
+						return workspace.ChangeSource{}, err
+					}
+				}
 			}
 			if err != nil {
-				var apiErr *api.APIError
-				if errors.As(err, &apiErr) && apiErr.Status < 500 {
-					return workspace.ChangeSource{}, err
+				if ctx.Err() != nil {
+					return workspace.ChangeSource{}, context.Cause(ctx)
 				}
-				capture, recoveryErr := host.Recapture(ctx, version)
-				if recoveryErr != nil {
-					return workspace.ChangeSource{}, errors.Join(err, runner.ErrNativeRecoveryRequired, recoveryErr)
+				source.Bundle = nil
+				capture, recaptureErr := host.Recapture(ctx, version)
+				if recaptureErr == nil {
+					source.Bundle, source.Version.Source = capture.Bundle, &capture.Source
+				} else if ctx.Err() != nil {
+					return workspace.ChangeSource{}, context.Cause(ctx)
+				} else if !permanent || errors.Is(recaptureErr, runner.ErrExecutionAuthorityUnavailable) {
+					return workspace.ChangeSource{}, errors.Join(err, recaptureErr)
 				}
-				source.Bundle, source.Version.Source = capture.Bundle, &capture.Source
 			}
 		}
 		if err := host.Validate(ctx); err != nil {

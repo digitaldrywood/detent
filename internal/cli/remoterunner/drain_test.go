@@ -32,14 +32,11 @@ func TestUpdateDrainTimeoutCappedAtDefault(t *testing.T) {
 			want: DefaultUpdateDrainTimeout,
 		},
 		{
-			name: "long level and session ceilings are clamped to 5m cap",
+			name: "long session and merge ceilings are clamped to 5m cap",
 			cfg: func() workflowconfig.Config {
 				cfg := workflowconfig.Config{}
 				cfg.Agent.MaxSessionDurationMS = longSessionMS
 				cfg.Agent.MergeWorkerMaxDurationMS = longSessionMS
-				cfg.Agents.ModelSelection.Levels = map[string]workflowconfig.ModelSelectionDefaults{
-					"very_complex": {MaxSessionDurationMS: &longSessionMS},
-				}
 				return cfg
 			},
 			want: DefaultUpdateDrainTimeout,

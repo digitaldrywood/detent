@@ -89,8 +89,8 @@ func TestCodexProviderOutagePausesAndRecoversWithoutParking(t *testing.T) {
 			}
 			recoveredAt := outage.NextProbeAt
 			orch.recoverBackendCapacity(t.Context(), &state, Running{CapacityScope: scope, CapacityProbe: true}, recoveredAt)
-			if len(state.BackendOutages) != 0 || len(state.Blocked) != 0 {
-				t.Fatal("successful probe left the provider or cards parked")
+			if len(state.BackendOutages) != 0 || len(state.Blocked) != 0 || len(state.DispatchRecoveries) != 0 {
+				t.Fatal("successful probe left a dispatch restriction")
 			}
 			if _, _, paused := orch.backendCapacityDispatch(&state, request, recoveredAt); paused {
 				t.Fatal("dispatch remained paused after recovery")
@@ -1399,11 +1399,9 @@ func TestValidatorCapacityProbeFailureKeepsOutage(t *testing.T) {
 			if want := now.Add(backendCapacityProbeDelayForAttempt(1)); !outage.NextProbeAt.Equal(want) {
 				t.Fatalf("NextProbeAt = %s, want %s", outage.NextProbeAt, want)
 			}
-			if got := len(orch.validatorFailures); got != 1 && !errors.Is(tt.err, runpkg.ErrValidatorInfrastructure) {
-				t.Fatalf("validator failures = %#v, want one", orch.validatorFailures)
-			}
-			if got := len(orch.validatorFailures); got != 0 && errors.Is(tt.err, runpkg.ErrValidatorInfrastructure) {
-				t.Fatalf("validator failures = %#v, want none for infrastructure failure", orch.validatorFailures)
+			failure, found := orch.validatorFailures[validatorStageIdentityForIssue(issue).Key]
+			if !found || failure.Attempt != 1 || !failure.NextRetryAt.After(now) {
+				t.Fatalf("validator failure = %#v, want an infrastructure retry deadline", failure)
 			}
 		})
 	}
@@ -1578,8 +1576,8 @@ func TestOperatorCapacityRecoveryModes(t *testing.T) {
 			orch.completeBackendCapacityRecovery(t.Context(), &state, scope.Key(), renewed, renewed, Running{}, now.Add(time.Hour), "live_status")
 			_, first, _ := tryReserveDispatchRecovery(&state, "new-one", now.Add(time.Hour))
 			_, second, _ := tryReserveDispatchRecovery(&state, "new-two", now.Add(time.Hour))
-			if !first || second {
-				t.Fatal("automatic recovery did not restore cautious ramp")
+			if !first || !second {
+				t.Fatal("automatic recovery left a second capacity limit")
 			}
 		})
 	}

@@ -275,6 +275,70 @@ func (s *Service) logProxied(c echo.Context, organization, verification string, 
 	s.config.Logger.InfoContext(request.Context(), "shared entry proxied request", fields...)
 }
 
+func (s *Service) admitLargeBodyCaller(c echo.Context, organization Organization, started time.Time) (string, bool, bool, error) {
+	request := c.Request()
+	ctx := request.Context()
+	if request.Header.Get(echo.HeaderAuthorization) != "" {
+		hash, err := keyBearer(c)
+		if err != nil {
+			if strings.HasSuffix(request.URL.Path, "/mcp") {
+				return "", false, true, s.oauthChallenge(c)
+			}
+			return "", false, true, keyError(c, err)
+		}
+		var key accessKey
+		if strings.HasSuffix(request.URL.Path, "/mcp") {
+			key, err = s.ActiveMCPKey(ctx, hash)
+			_, token, _ := strings.Cut(request.Header.Get(echo.HeaderAuthorization), " ")
+			if entryAuthStatus(err, http.StatusUnauthorized) != http.StatusServiceUnavailable && (errors.Is(err, sql.ErrNoRows) || errors.Is(err, ErrNoSession)) && strings.HasPrefix(token, oauth.AccessPrefix) {
+				return "", false, true, s.oauthChallenge(c)
+			}
+		} else {
+			key, err = s.ActiveCLIKey(ctx, hash)
+		}
+		if err != nil && (entryAuthStatus(err, http.StatusUnauthorized) == http.StatusServiceUnavailable || !errors.Is(err, sql.ErrNoRows)) {
+			return "", false, true, keyError(c, err)
+		}
+		if err == nil {
+			if _, err := s.keyClaims(ctx, key, organization, request.Method, request.URL.RequestURI(), nil); err != nil {
+				return "", false, true, keyError(c, err)
+			}
+			return organization.ID + ":key:" + key.ID, true, false, nil
+		}
+		_, bearer, _ := strings.Cut(request.Header.Get(echo.HeaderAuthorization), " ")
+		preflightClaims, claimErr := s.claims(organization, cloudassert.KindMachine, http.MethodGet, "/organizations/"+organization.ID+"/api/v2/capabilities", nil)
+		if claimErr != nil {
+			return "", false, true, c.JSON(http.StatusServiceUnavailable, map[string]string{"code": "unavailable", "message": "Service is temporarily unavailable"})
+		}
+		preflightClaims.Preflight = true
+		status, responseBody, callErr := s.signedCall(ctx, organization, preflightClaims, nil, bearer)
+		if callErr != nil {
+			s.config.Logger.WarnContext(ctx, "shared entry machine auth preflight failed", "organization", organization.ID, "error", callErr)
+			return "", false, true, c.JSON(http.StatusBadGateway, map[string]string{"code": "tenant_unavailable", "message": "The organization is temporarily unavailable"})
+		}
+		if status != http.StatusOK && status != http.StatusForbidden {
+			if len(responseBody) > 0 {
+				return "", false, true, c.Blob(status, echo.MIMEApplicationJSON, responseBody)
+			}
+			return "", false, true, c.NoContent(status)
+		}
+		return organization.ID + ":machine:" + hash, false, false, nil
+	}
+	var probe cloudassert.Claims
+	status, verified, err := s.browserClaims(c, organization, &probe)
+	if err != nil {
+		defer s.logProxied(c, organization.ID, verified, started)
+		if c.Get("readable_url") == true {
+			return "", false, true, s.readableSignIn(c, organization, status)
+		}
+		if status == http.StatusUnauthorized && strings.HasSuffix(request.URL.Path, "/mcp") {
+			return "", false, true, s.oauthChallenge(c)
+		}
+		return "", false, true, s.browserFailure(c, organization.ID, status)
+	}
+	return organization.ID + ":browser:" + probe.Subject, false, false, nil
+}
+
 func (s *Service) proxy(c echo.Context) error {
 	started := time.Now()
 	request := c.Request()
@@ -296,6 +360,23 @@ func (s *Service) proxy(c echo.Context) error {
 		return c.JSON(http.StatusNotFound, map[string]string{"code": "not_found", "message": "Resource was not found"})
 	}
 	limit := hubapi.SharedEntryRequestBodyLimit(request.Method, request.URL.Path)
+	largeBody := hubapi.LargeBodyRequest(request.Method, request.URL.Path, request.ContentLength)
+	if !largeBody && limit > cloudassert.MaxBodyBytes {
+		limit = cloudassert.MaxBodyBytes
+	}
+	var earlyKey bool
+	if largeBody {
+		caller, isKey, handled, err := s.admitLargeBodyCaller(c, organization, started)
+		if handled {
+			return err
+		}
+		earlyKey = isKey
+		release, ok := s.largeBodies.Acquire(caller)
+		if !ok {
+			return c.JSON(http.StatusServiceUnavailable, map[string]string{"code": "large_body_busy", "message": "Large request body admission is busy; retry the request"})
+		}
+		defer release()
+	}
 	body, err := io.ReadAll(io.LimitReader(request.Body, limit+1))
 	if err != nil {
 		return c.JSON(http.StatusBadRequest, map[string]string{"code": "invalid_request", "message": "Request body could not be read"})
@@ -328,6 +409,9 @@ func (s *Service) proxy(c echo.Context) error {
 		}
 		if err != nil && (entryAuthStatus(err, http.StatusUnauthorized) == http.StatusServiceUnavailable || !errors.Is(err, sql.ErrNoRows)) {
 			return keyError(c, err)
+		}
+		if err != nil && earlyKey {
+			return keyError(c, ErrNoSession)
 		}
 		if err == nil {
 			claims, err = s.keyClaims(ctx, key, organization, request.Method, request.URL.RequestURI(), body)

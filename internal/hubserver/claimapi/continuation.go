@@ -8,6 +8,7 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/hubserver/claimstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
+	"github.com/digitaldrywood/detent/internal/hubserver/leasestore"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
@@ -25,9 +26,8 @@ type localContinuationKey struct {
 }
 
 type localContinuationValue struct {
-	cursor       claimstore.CandidateCursor
-	orgWatermark int64
-	expiresAt    time.Time
+	cursor    claimstore.CandidateCursor
+	expiresAt time.Time
 }
 
 type shortlistContinuationKey struct {
@@ -107,14 +107,41 @@ func (c *lruCache[K, V]) delete(key K) {
 	}
 }
 
+type CheckpointSearch struct {
+	Organization tracker.OrganizationID
+	Project      tracker.ProjectID
+	Item         tracker.NativeWorkItemID
+	AttemptID    string
+	Fence        int64
+	Sequence     int64
+}
+
+type checkpointContinuation struct {
+	cursor    leasestore.AttemptCursor
+	expiresAt time.Time
+}
+
+func (key CheckpointSearch) Resume(now time.Time) leasestore.AttemptCursor {
+	if saved, ok := claimContinuations.checkpoints.get(key); ok && now.Before(saved.expiresAt) {
+		return saved.cursor
+	}
+	return leasestore.AttemptCursor{}
+}
+
+func (key CheckpointSearch) Advance(cursor leasestore.AttemptCursor, now time.Time) {
+	claimContinuations.checkpoints.set(key, checkpointContinuation{cursor: cursor, expiresAt: now.Add(continuationTTL)})
+}
+
 type continuationCache struct {
-	local     *lruCache[localContinuationKey, localContinuationValue]
-	shortlist *lruCache[shortlistContinuationKey, shortlistContinuationValue]
+	checkpoints *lruCache[CheckpointSearch, checkpointContinuation]
+	local       *lruCache[localContinuationKey, localContinuationValue]
+	shortlist   *lruCache[shortlistContinuationKey, shortlistContinuationValue]
 }
 
 var claimContinuations = &continuationCache{
-	local:     newLRUCache[localContinuationKey, localContinuationValue](maxContinuationEntries),
-	shortlist: newLRUCache[shortlistContinuationKey, shortlistContinuationValue](maxContinuationEntries),
+	checkpoints: newLRUCache[CheckpointSearch, checkpointContinuation](maxContinuationEntries),
+	local:       newLRUCache[localContinuationKey, localContinuationValue](maxContinuationEntries),
+	shortlist:   newLRUCache[shortlistContinuationKey, shortlistContinuationValue](maxContinuationEntries),
 }
 
 func claimSelectorFingerprint(request tracker.NativeClaim) string {
