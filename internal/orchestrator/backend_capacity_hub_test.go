@@ -2239,6 +2239,7 @@ func TestDefaultCodexReplacementDispatchStartsWithWaitingSiblingProviderOutage(t
 
 	issue := connector.Issue{ID: "issue-default-codex", Identifier: "ISSUE-DEFAULT-CODEX", State: "Todo"}
 	worker := &probeLaunchCountingRunner{started: make(chan runpkg.RunRequest, 1), release: make(chan struct{})}
+	defer close(worker.release)
 	cfg := normalizeConfig(Config{
 		ActiveStates:        []string{"Todo", "In Progress"},
 		MaxConcurrentAgents: 2,
@@ -2262,13 +2263,20 @@ func TestDefaultCodexReplacementDispatchStartsWithWaitingSiblingProviderOutage(t
 	if !outcome.dispatched {
 		t.Fatalf("dispatchIssueWithGlobalGrant() = %+v, want dispatched healthy default-Codex worker", outcome)
 	}
-	<-worker.started
-	close(worker.release)
+	select {
+	case <-worker.started:
+	case <-t.Context().Done():
+		t.Fatal("default-Codex worker did not start")
+	}
 
 	running, ok := state.Running[issue.ID]
 	if !ok {
 		t.Fatal("issue not present in state.Running")
 	}
+	defer func() {
+		running.cancel()
+		<-running.done
+	}()
 	wantScope := backendcapacity.Scope{BackendID: "codex", BackendKind: "codex", Provider: "openai"}
 	if running.CapacityScope != wantScope {
 		t.Fatalf("running.CapacityScope = %+v, want %+v", running.CapacityScope, wantScope)
@@ -2291,31 +2299,57 @@ func TestRefreshBackendCapacityFromUnrelatedRunnerPreservesHubOutage(t *testing.
 	now := time.Date(2026, 12, 13, 3, 15, 0, 0, time.UTC)
 	clock := func() time.Time { return now }
 	azureScope := backendcapacity.Scope{BackendID: "codex", BackendKind: "codex", Provider: "azure"}
+	openaiScope := backendcapacity.Scope{BackendID: "codex", BackendKind: "codex", Provider: "openai"}
 	initialResumeAt := now.Add(10 * time.Minute)
 	initialNextProbeAt := now.Add(-time.Minute)
 
 	tests := []struct {
-		name     string
-		backends []workflowconfig.AgentBackend
-		routes   []workflowconfig.AgentRoute
+		name              string
+		outageScope       backendcapacity.Scope
+		backends          []workflowconfig.AgentBackend
+		routes            []workflowconfig.AgentRoute
+		wantReads         int32
+		wantRecoverCalls  int32
+		wantOutagePresent bool
 	}{
 		{
-			name: "default codex runner with available openai capacity",
+			name:        "default codex runner with available openai capacity preserves sibling azure outage",
+			outageScope: azureScope,
 			backends: []workflowconfig.AgentBackend{
 				{ID: "codex", Kind: workflowconfig.AgentBackendCodex},
 			},
 			routes: []workflowconfig.AgentRoute{
 				{Backend: "codex", Default: true},
 			},
+			wantReads:         0,
+			wantRecoverCalls:  0,
+			wantOutagePresent: true,
 		},
 		{
-			name: "claude-only runner without codex backend",
+			name:        "claude-only runner without codex backend preserves codex outage",
+			outageScope: azureScope,
 			backends: []workflowconfig.AgentBackend{
 				{ID: "claude", Kind: workflowconfig.AgentBackendClaudeCode},
 			},
 			routes: []workflowconfig.AgentRoute{
 				{Backend: "claude", Default: true},
 			},
+			wantReads:         0,
+			wantRecoverCalls:  0,
+			wantOutagePresent: true,
+		},
+		{
+			name:        "matching default codex runner reads and recovers matching openai outage",
+			outageScope: openaiScope,
+			backends: []workflowconfig.AgentBackend{
+				{ID: "codex", Kind: workflowconfig.AgentBackendCodex},
+			},
+			routes: []workflowconfig.AgentRoute{
+				{Backend: "codex", Default: true},
+			},
+			wantReads:         1,
+			wantRecoverCalls:  1,
+			wantOutagePresent: false,
 		},
 	}
 
@@ -2348,17 +2382,17 @@ func TestRefreshBackendCapacityFromUnrelatedRunnerPreservesHubOutage(t *testing.
 			hub := &memoryHubProviderOutageScheduling{
 				now: clock,
 				outages: map[string]providercapacity.Outage{
-					azureScope.Key(): {
-						Scope:           providerScopeFromBackend(azureScope),
-						Kind:            "http_503",
-						Reason:          "azure outage",
+					tt.outageScope.Key(): {
+						Scope:           providerScopeFromBackend(tt.outageScope),
+						Kind:            "rate_limit",
+						Reason:          "provider rate limited",
 						DetectedAt:      now.Add(-20 * time.Minute),
 						LastObservedAt:  now.Add(-10 * time.Minute),
 						ResumeAt:        initialResumeAt,
 						NextProbeAt:     initialNextProbeAt,
 						ProbeAttempts:   2,
 						LastProbeResult: "probe_failed",
-						LastProbeDetail: "azure still down",
+						LastProbeDetail: "provider still rate limited",
 					},
 				},
 				onObserve: func(string, tracker.ProviderOutageMutation) error {
@@ -2373,6 +2407,7 @@ func TestRefreshBackendCapacityFromUnrelatedRunnerPreservesHubOutage(t *testing.
 
 			cfg := normalizeConfig(Config{
 				ActiveStates: []string{"Todo", "In Progress"},
+				BillingMode:  workflowconfig.BillingModeMetered,
 			})
 			cfg.Project.ID = "proj-unrelated-refresh"
 			orch := &Orchestrator{
@@ -2386,18 +2421,20 @@ func TestRefreshBackendCapacityFromUnrelatedRunnerPreservesHubOutage(t *testing.
 
 			orch.refreshBackendCapacity(t.Context(), &state, now)
 
-			if stubAgent.reads.Load() != 0 {
-				t.Fatalf("unrelated runner ReadCapacity calls = %d, want 0", stubAgent.reads.Load())
+			if stubAgent.reads.Load() != tt.wantReads {
+				t.Fatalf("ReadCapacity calls = %d, want %d", stubAgent.reads.Load(), tt.wantReads)
 			}
-			if observeCalls.Load() != 0 || recoverCalls.Load() != 0 {
-				t.Fatalf("Hub mutations = (observe=%d recover=%d), want 0", observeCalls.Load(), recoverCalls.Load())
+			if observeCalls.Load() != 0 || recoverCalls.Load() != tt.wantRecoverCalls {
+				t.Fatalf("Hub mutations = (observe=%d recover=%d), want (0, %d)", observeCalls.Load(), recoverCalls.Load(), tt.wantRecoverCalls)
 			}
-			stored, ok := hub.outages[azureScope.Key()]
-			if !ok {
-				t.Fatal("Hub outage was cleared by unrelated runner refresh")
+			stored, ok := hub.outages[tt.outageScope.Key()]
+			if ok != tt.wantOutagePresent {
+				t.Fatalf("hub outage present = %t, want %t (stored=%+v)", ok, tt.wantOutagePresent, stored)
 			}
-			if !stored.NextProbeAt.Equal(initialNextProbeAt) || stored.ProbeAttempts != 2 || stored.LastProbeResult != "probe_failed" {
-				t.Fatalf("stored Hub outage mutated = %+v, want NextProbeAt=%v ProbeAttempts=2 LastProbeResult=probe_failed", stored, initialNextProbeAt)
+			if tt.wantOutagePresent {
+				if !stored.NextProbeAt.Equal(initialNextProbeAt) || stored.ProbeAttempts != 2 || stored.LastProbeResult != "probe_failed" {
+					t.Fatalf("stored Hub outage mutated = %+v, want NextProbeAt=%v ProbeAttempts=2 LastProbeResult=probe_failed", stored, initialNextProbeAt)
+				}
 			}
 		})
 	}

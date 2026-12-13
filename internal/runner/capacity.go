@@ -56,7 +56,7 @@ func (r *Runner) ReadBackendCapacity(ctx context.Context, scope backendcapacity.
 		return CapacityObservation{}, ErrCapacityReadInapplicable
 	}
 	configured := configuredCapacityScope(agentselect.RouteSelection{BackendID: scope.BackendID}, cfg, agentidentity.Identity{})
-	if !configured.Matches(scope) || !scope.Hosted() {
+	if !configured.Matches(scope) || !configured.Hosted() || !scope.Hosted() {
 		return CapacityObservation{}, ErrCapacityReadInapplicable
 	}
 	return r.providerUsage.RefreshCapacity(ctx, cfg, backend, now)
