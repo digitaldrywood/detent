@@ -90,15 +90,9 @@ func (s *Scheduler) Heartbeat(ctx context.Context) error {
 		s.mu.Unlock()
 	}
 	for _, source := range s.nativeProjectSnapshot() {
-		accepted, err := s.heartbeatNativeMachineOutcome(ctx, source, projectOwner, true)
-		if err != nil {
+		if _, err := s.heartbeatNativeMachineOutcome(ctx, source, projectOwner, true); err != nil {
 			result = errors.Join(result, err)
-			if !accepted {
-				continue
-			}
 		}
-		_, err = s.reconnectNativeClaims(ctx, orchestrator.SchedulingRequest{}, source, 0)
-		result = errors.Join(result, err)
 	}
 	if result == nil {
 		s.mu.Lock()
@@ -129,11 +123,6 @@ func (s *Scheduler) RefreshHeartbeatLiveness(ctx context.Context) error {
 		accepted, err := s.heartbeatNativeMachineOutcome(ctx, source, projectOwner, true)
 		if err != nil && !accepted {
 			result = errors.Join(result, err)
-			continue
-		}
-		if accepted {
-			_, reconnectErr := s.reconnectNativeClaims(ctx, orchestrator.SchedulingRequest{}, source, 0)
-			result = errors.Join(result, reconnectErr)
 		}
 	}
 	return result
