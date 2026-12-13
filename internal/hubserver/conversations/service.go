@@ -167,6 +167,7 @@ func NewConversationService(server *Server, cfg ConversationConfig) *Conversatio
 		StopSettleTicker: ticker.Stop,
 	}
 	service.Store.ResolveWorkItems = server.deps.ResolveWorkItems
+	service.Store.Register = server.registerConversationContent
 	service.Store.Contents = server.deps.Contents(cfg.ArchiveContents)
 	service.Coordinator = server.deps.NewCoordinator(service)
 	service.Controls = server.deps.NewControls(service)

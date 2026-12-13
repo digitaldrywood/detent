@@ -162,10 +162,13 @@ func (h *Host) landNativeChange(ctx context.Context, info model.Info, issue Issu
 		} else {
 			_, err = runGitAt(ctx, staging, "push", lease, remote, refspec)
 		}
+		if err != nil {
+			err = reconcileLandingPush(ctx, staging, remote, destination, target, base, result.MergeSHA, err)
+		}
 		if err == nil {
 			return result, RecordLanding(ctx, info, opts.HeadSHA, result)
 		}
-		pushErr := classifyLandingPush(err, target)
+		pushErr := err
 		var moved *LandRefusal
 		if pushRaceRetries < maxPushRaceRetries && errors.As(pushErr, &moved) && moved.Kind == LandRefusalBaseMoved {
 			rejectedBase, rejectedPush = base, pushErr

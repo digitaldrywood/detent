@@ -19,7 +19,6 @@ import (
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/hubclient/api"
 	"github.com/digitaldrywood/detent/internal/hubclient/internal/scenariotest"
-	"github.com/digitaldrywood/detent/internal/hubclient/internal/testsupport"
 	"github.com/digitaldrywood/detent/internal/hubserver"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/orchestrator"
@@ -60,13 +59,9 @@ func runNativeReworkRecoversReviewedSourceAcrossMachines(t *testing.T, factories
 		landing            bool
 	}{
 		{name: "same policy"},
-		{name: "intact retained bytes reach provider", sourceFailure: "intact"},
+		{name: "intact retained bytes restore the exact checkout", sourceFailure: "intact"},
 		{name: "corrupt retained bytes", sourceFailure: "corrupt"},
 		{name: "missing retained bytes", sourceFailure: "missing"},
-		{name: "unknown missing local source", sourceFailure: "local", sourceAvailability: "missing", sourceState: "dirty", sourceUnknown: true, checkpointOnly: true},
-		{name: "missing local source", sourceFailure: "local", sourceAvailability: "missing", sourceState: "dirty", checkpointOnly: true},
-		{name: "inaccessible local source", sourceFailure: "local", sourceAvailability: "inaccessible", sourceState: "dirty", checkpointOnly: true},
-		{name: "corrupt retained and missing local source", sourceFailure: "corrupt", sourceAvailability: "missing"},
 		{name: "restart unfinished Rework", restartIntent: "unfinished"},
 		{name: "restart stale completion Rework", restartIntent: "stale", updatePolicy: true},
 		{name: "restart resolved conflict Rework", restartIntent: "resolved", absorbedConflict: true, updatePolicy: true},
@@ -270,11 +265,6 @@ func runNativeReworkRecoversReviewedSourceAcrossMachines(t *testing.T, factories
 					t.Cleanup(func() { faultSource(false) })
 				}
 
-				expectedSite := "recover published Change source"
-				if test.checkpointOnly {
-					expectedSite = "checkpoint_unavailable"
-				}
-				var sameRefusalAttempt string
 				if test.sourceAvailability == "" {
 					h.Claim(t, issue.ID)
 					sameMachine := h.Scheduler.RunExecution(issue.ID)
@@ -317,22 +307,6 @@ func runNativeReworkRecoversReviewedSourceAcrossMachines(t *testing.T, factories
 					if test.sourceFailure == "missing" && presentAfter || test.sourceFailure == "corrupt" && (!presentAfter || !damaged) || test.sourceFailure == "intact" && (!presentAfter || !matches) {
 						t.Fatal("same-runner recovery replaced the source object fault")
 					}
-				} else {
-					sourceIdentity, err := h.Native.Transport().RunnerIdentity(t.Context())
-					if err != nil {
-						t.Fatal(err)
-					}
-					requireClaimSourceRefusal(t, h, issue.ID, sourceIdentity.RunnerID, "Checkpoint "+attempt.AttemptID+" on source runner "+string(sourceMachine)+" is ")
-					data, err := os.ReadFile(filepath.Join(info.Path, "CHANGE.md"))
-					if err != nil || string(data) != "retained source\n" {
-						t.Fatalf("source refusal lost original committed bytes: content=%q error=%v", data, err)
-					}
-					if test.sourceState == "dirty" {
-						data, err := os.ReadFile(filepath.Join(info.Path, "PENDING.md"))
-						if err != nil || string(data) != "retained dirty source\n" {
-							t.Fatalf("source refusal lost pending bytes: content=%q error=%v", data, err)
-						}
-					}
 				}
 
 				h.Native = h.OtherWorker(t)
@@ -350,23 +324,7 @@ func runNativeReworkRecoversReviewedSourceAcrossMachines(t *testing.T, factories
 				if err != nil {
 					t.Fatal(err)
 				}
-				if test.sourceFailure != "intact" {
-					refusal := "Change " + change.ID + " version " + version.ID + " has no verified Hub source; recapture the exact head on source runner " + string(sourceMachine)
-					if test.sourceAvailability != "" {
-						refusal = "Checkpoint " + attempt.AttemptID + " on source runner " + string(sourceMachine) + " is "
-					}
-					requireClaimSourceRefusal(t, h, issue.ID, identity.RunnerID, refusal)
-					if test.checkpointOnly {
-						after, err := h.Admin.Recovery(t.Context(), item)
-						if err != nil || !reflect.DeepEqual(after.Attempts, preserved.Attempts) || !reflect.DeepEqual(after.Change, preserved.Change) || !reflect.DeepEqual(after.ChangeDetail, preserved.ChangeDetail) {
-							t.Fatalf("source refusal changed retained evidence: before=%+v after=%+v error=%v", preserved, after, err)
-						}
-						return
-					}
-					faultSource(false)
-				}
 				candidate := h.Claim(t, issue.ID)
-				faultSource(test.sourceFailure != "intact")
 				execution := h.Scheduler.RunExecution(issue.ID)
 				if execution.Recovery().Lease.MachineID == sourceMachine || execution.Recovery().SourceAttemptID != attempt.AttemptID {
 					t.Fatalf("destination claim lost source/machine identity: %+v", execution.Recovery())
@@ -382,46 +340,30 @@ func runNativeReworkRecoversReviewedSourceAcrossMachines(t *testing.T, factories
 				if err != nil {
 					t.Fatal(err)
 				}
-				provider := &scenariotest.CommittingAgent{Staged: true, Validator: "pass", Complete: true}
-				provider.DuringTurn = func() {
-					data, err := os.ReadFile(filepath.Join(provider.Workspace, "CHANGE.md"))
+				recovered, err := execution.(runner.ChangeSourceExecution).RecoverChangeSource(t.Context())
+				if err != nil || recovered.Version.ID != version.ID || recovered.Version.HeadSHA != sourceHead {
+					t.Fatalf("replacement runner lost immutable Change identity: %+v, %v", recovered.Version, err)
+				}
+				if test.sourceFailure == "corrupt" {
+					scenariotest.NativeChangeGit(t, info.Path, "push", "origin", "HEAD:refs/heads/retained-change")
+				}
+				checkout, err := destination.Create(t.Context(), workspace.Issue{ProjectID: "local", ID: issue.ID, Identifier: candidate.Identifier, Source: &recovered})
+				if test.sourceFailure == "missing" {
+					if !errors.Is(err, workspace.ErrChangeSourceUnavailable) || checkout.Path != "" {
+						t.Fatalf("missing reviewed head was replaced: %+v, %v", checkout, err)
+					}
+				} else {
+					if err != nil || head(checkout.Path) != sourceHead {
+						t.Fatalf("destination did not recover exact source: %+v, %v", checkout, err)
+					}
+					data, err := os.ReadFile(filepath.Join(checkout.Path, "CHANGE.md"))
 					if err != nil || string(data) != "retained source\n" {
-						t.Errorf("intact source did not reach provider: content=%q error=%v", data, err)
+						t.Fatalf("destination lost reviewed bytes: %q, %v", data, err)
 					}
-					output, err := exec.CommandContext(t.Context(), "git", "-C", provider.Workspace, "rev-parse", "HEAD").Output()
-					if got := strings.TrimSpace(string(output)); err != nil || got != sourceHead {
-						t.Errorf("provider source head=%s want=%s error=%v", got, sourceHead, err)
-					}
-				}
-				agent, err := runner.NewRunner(runner.Dependencies{ProcessSource: scenariotest.EmptyProcessSource, Store: api.NewRunnerSessions(h.Native), ProjectID: "local", Workflow: config.Workflow{Config: config.Config{Gate: gate.Config{Run: "test -f CHANGE.md", Validator: gate.ValidatorConfig{Enabled: true}}}, Prompt: "Complete the issue"}, Workspace: destination, AgentBackend: provider, FinalizationContext: scenariotest.TestDeadlineFinalizationContext(t)})
-				if err != nil {
-					t.Fatal(err)
-				}
-				request := runner.RunRequest{Execution: execution, ProjectID: "local", Issue: candidate, Mode: runner.RunModeImplement}
-				intact := test.sourceFailure == "intact"
-				target := "In Progress"
-				if intact {
-					target = "Done"
-				}
-				result, _, runErr := scenariotest.RunNativeCompletionBackend(t, h, &scenariotest.NativeCompletionRunner{Runner: agent, Completed: make(chan scenariotest.NativeCompletionRun, 1), Landed: make(chan scenariotest.NativeCompletionRun, 1), ExpectSourceRefusal: !intact, ExpectedRecoverySite: expectedSite, AfterSourceRefusal: func() { faultSource(false) }, Gate: gate.Config{Run: "test -f CHANGE.md", Validator: gate.ValidatorConfig{Enabled: true}}}, request, target)
-				if intact {
-					if runErr != nil || !result.TurnStarted || provider.Calls == 0 || provider.WritableCalls == 0 {
-						t.Fatalf("intact bundle refused before provider: result=%+v calls=%d writable=%d error=%v", result, provider.Calls, provider.WritableCalls, runErr)
-					}
-					return
-				}
-				if !errors.Is(runErr, runner.ErrNativeRecoveryRequired) || !strings.Contains(runErr.Error(), expectedSite) || result.TurnStarted || provider.Calls != 0 || provider.WritableCalls != 0 {
-					t.Fatalf("unavailable source started provider: result=%+v calls=%d writable=%d error=%v", result, provider.Calls, provider.WritableCalls, runErr)
 				}
 				after, err := h.Admin.Recovery(t.Context(), item)
-				if err != nil || len(after.Attempts) != 2 || after.Attempts[1].AttemptID == sameRefusalAttempt || after.Attempts[1].MachineID == sourceMachine || after.Attempts[0].AttemptID != attempt.AttemptID || !reflect.DeepEqual(after.Attempts[0], preserved.Attempts[0]) || !reflect.DeepEqual(after.Change, preserved.Change) || !reflect.DeepEqual(after.ChangeDetail, preserved.ChangeDetail) {
-					t.Fatalf("source refusal changed retained evidence: before=%+v after=%+v error=%v", preserved, after, err)
-				}
-				if sameRefusalAttempt != "" {
-					evidence, err := h.Admin.RuntimeEvidence(t.Context(), item, sameRefusalAttempt)
-					if err != nil || evidence.Attempt == nil || evidence.Attempt.AttemptID != sameRefusalAttempt || evidence.Attempt.MachineID != sourceMachine || evidence.Attempt.TerminalFailure == nil || !strings.Contains(evidence.Attempt.TerminalFailure.Error, expectedSite) {
-						t.Fatalf("same-runner refusal attempt was not retained: evidence=%+v error=%v", evidence.Attempt, err)
-					}
+				if err != nil || !reflect.DeepEqual(after.Change, preserved.Change) || !reflect.DeepEqual(after.ChangeDetail, preserved.ChangeDetail) {
+					t.Fatalf("source recovery changed immutable history: %v", err)
 				}
 				return
 			}
@@ -1130,8 +1072,4 @@ func runNativeSourceResumesWithoutPreviousRuntime(t *testing.T, factories scenar
 			}
 		})
 	}
-}
-
-func requireClaimSourceRefusal(t *testing.T, h *scenariotest.NativeChangeHub, issueID, runnerID, reason string) {
-	testsupport.RequireClaimSourceRefusal(t, h.Candidates(t), h.Admin, issueID, runnerID, reason)
 }

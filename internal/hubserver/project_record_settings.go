@@ -15,6 +15,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubrecords"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
+	"github.com/digitaldrywood/detent/internal/hubserver/orgsettings"
 	"github.com/digitaldrywood/detent/internal/hubserver/policystore"
 	"github.com/digitaldrywood/detent/internal/hubserver/projectstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
@@ -126,11 +127,12 @@ func projectIntegrationChanges(current projectstore.Record, request updateProjec
 
 func (s *Service) projectRecordModel(ctx context.Context, settings projectstore.Settings, models ...policystore.OrganizationModels) (cloudModelSelection, error) {
 	var inherited cloudModelSelection
+	var orgRaw []byte
 	var err error
 	if len(models) > 0 {
-		inherited, err = s.organizationModelsFromRecord(ctx, settings.OrganizationID, models[0])
+		inherited, orgRaw, err = s.organizationModelsFromRecordRaw(ctx, settings.OrganizationID, models[0])
 	} else {
-		inherited, err = s.readOrganizationModels(ctx, settings.OrganizationID)
+		inherited, orgRaw, err = s.readOrganizationModelsRaw(ctx, settings.OrganizationID)
 	}
 	if err != nil {
 		return cloudModelSelection{}, err
@@ -143,7 +145,8 @@ func (s *Service) projectRecordModel(ctx context.Context, settings projectstore.
 		if err != nil {
 			return result, err
 		}
-		if err := json.Unmarshal(raw, &override); err != nil {
+		override, err = workflowconfig.UnmarshalStoredModelSelectionWithBases(raw, orgsettings.LegacyModelDefaultsRaw(), orgRaw)
+		if err != nil {
 			return result, err
 		}
 		result.Selection = &override
@@ -156,31 +159,87 @@ func (s *Service) planProjectRecordModel(ctx context.Context, record projectstor
 	if request.ExpectedRevision != tracker.Revision(record.Settings.ModelRevision) {
 		return record, nil, hubapi.NativeConflict(tracker.Revision(record.Settings.ModelRevision))
 	}
-	inherited, err := s.readOrganizationModels(ctx, record.Core.OrganizationID)
+	inherited, orgRaw, err := s.readOrganizationModelsRaw(ctx, record.Core.OrganizationID)
 	if err != nil {
 		return record, nil, err
 	}
 	var override workflowconfig.ModelSelection
+	var savedSelection *workflowconfig.ModelSelection
+	var raw []byte
+	prevEffective := inherited.Effective
 	if request.Selection != nil {
-		override = *request.Selection
-	}
-	effective := workflowconfig.ResolveCloudModelSelection(inherited.Effective, override)
-	if problems := effective.Validate(); len(problems) > 0 {
-		return record, nil, hubapi.NativePublicInvalid(strings.Join(problems, "; "))
-	}
-	record.Settings.ModelKey, record.Settings.ModelSHA256, record.Settings.ModelBytes, record.Settings.ModelContentBytes = "", "", 0, 0
-	if request.Selection != nil {
-		raw, err := json.Marshal(request.Selection)
+		if record.Settings.ModelKey != "" {
+			prevRaw, err := eventstore.NewContent(s.RunDetailStore()).Receipt(ctx, eventstore.Receipt{OrganizationID: record.Core.OrganizationID, PayloadObjectKey: record.Settings.ModelKey, PayloadSHA256: record.Settings.ModelSHA256, PayloadBytes: record.Settings.ModelBytes, PayloadContentBytes: record.Settings.ModelContentBytes})
+			if err != nil {
+				return record, nil, err
+			}
+			prevOverride, err := workflowconfig.UnmarshalStoredModelSelectionWithBases(prevRaw, orgsettings.LegacyModelDefaultsRaw(), orgRaw)
+			if err != nil {
+				return record, nil, err
+			}
+			prevEffective = workflowconfig.ResolveCloudModelSelection(inherited.Effective, prevOverride)
+		}
+		cleaned := *request.Selection
+		cleaned.Sources = nil
+		submitted := cleaned
+		submitted.Enabled = new(false)
+		if problems := submitted.ValidatePreservingStageBackends(inherited.Effective, prevEffective); len(problems) > 0 {
+			return record, nil, hubapi.NativePublicInvalid(strings.Join(problems, "; "))
+		}
+		candidateEffective := workflowconfig.ResolveCloudModelSelection(inherited.Effective, cleaned)
+		for name := range cleaned.Stages {
+			allowed := prevEffective.StageAllowedBackends(name)
+			if allowed == "" {
+				continue
+			}
+			stage := candidateEffective.Stages[name]
+			if stageTrimmed(stage.Backend) != "" || (stageTrimmed(stage.Model) == "" && stageTrimmed(stage.Effort) == "") {
+				continue
+			}
+			if !sameModelSelectionStage(stage, prevEffective.Stages[name]) {
+				continue
+			}
+			if cleaned.Sources == nil {
+				cleaned.Sources = map[string]string{}
+			}
+			cleaned.Sources[workflowconfig.StageAllowedBackendsKey(name)] = allowed
+		}
+		raw, err = workflowconfig.MarshalStoredModelSelection(cleaned)
 		if err != nil {
 			return record, nil, err
 		}
+		override, err = workflowconfig.UnmarshalStoredModelSelectionWithBases(raw, orgsettings.LegacyModelDefaultsRaw(), orgRaw)
+		if err != nil {
+			return record, nil, err
+		}
+		savedSelection = &override
+	}
+	effective := workflowconfig.ResolveCloudModelSelection(inherited.Effective, override)
+	if problems := effective.ValidatePreservingStageBackends(inherited.Effective, prevEffective); len(problems) > 0 {
+		return record, nil, hubapi.NativePublicInvalid(strings.Join(problems, "; "))
+	}
+	record.Settings.ModelKey, record.Settings.ModelSHA256, record.Settings.ModelBytes, record.Settings.ModelContentBytes = "", "", 0, 0
+	if savedSelection != nil {
 		ref, err := eventstore.NewContent(s.RunDetailStore()).PrepareReceipt(ctx, eventstore.Receipt{OrganizationID: record.Core.OrganizationID}, raw)
 		if err != nil {
 			return record, nil, err
 		}
 		record.Settings.ModelKey, record.Settings.ModelSHA256, record.Settings.ModelBytes, record.Settings.ModelContentBytes = ref.PayloadObjectKey, ref.PayloadSHA256, ref.PayloadBytes, ref.PayloadContentBytes
 	}
-	return record, cloudModelSelection{Revision: request.ExpectedRevision + 1, Selection: request.Selection, Effective: effective}, nil
+	return record, cloudModelSelection{Revision: request.ExpectedRevision + 1, Selection: savedSelection, Effective: effective}, nil
+}
+
+func stageTrimmed(value *string) string {
+	if value == nil {
+		return ""
+	}
+	return strings.TrimSpace(*value)
+}
+
+func sameModelSelectionStage(a, b workflowconfig.ModelSelectionStage) bool {
+	return stageTrimmed(a.Backend) == stageTrimmed(b.Backend) &&
+		stageTrimmed(a.Model) == stageTrimmed(b.Model) &&
+		stageTrimmed(a.Effort) == stageTrimmed(b.Effort)
 }
 
 func (s *Service) projectRecordSlugSettings(c echo.Context, scope hubscope.NativeScope) error {

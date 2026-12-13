@@ -31,6 +31,7 @@ func TestClaimCandidatesRetryInstancePreProviderFailures(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
 			f := newDispatchGuardFixture(t)
+			f.checkpoint = &tracker.NativeCheckpoint{Resume: "fresh_checkout", Storage: "local_only", Availability: "available", WorktreeState: "clean", ExternalEffect: "none", EffectState: "none"}
 			f.succeed(t, &tracker.NativeDisposition{Status: "complete"})
 			if !f.candidate(t) {
 				t.Fatal("unaccepted completion is not claimable before the failure")

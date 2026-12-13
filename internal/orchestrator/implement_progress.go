@@ -916,7 +916,7 @@ func (o *Orchestrator) blockImplementProgress(
 	if action := explicitHumanAction(decision.Issue); action != "" {
 		running.Issue = decision.Issue
 		event.Err = errors.New(action)
-		return o.blockHumanOwnedWorkerFailure(ctx, state, event, running, workpadBlockedUnactionedReason, action, action, "worker_permission_wait")
+		return o.blockHumanOwnedWorkerFailure(ctx, state, event, running, workpadBlockedUnactionedReason, action, "worker_permission_wait")
 	}
 	running.Issue = decision.Issue
 	return o.retryMachineCompletion(ctx, state, event, running, nextAttempt(running.Attempt), decision.Reason)

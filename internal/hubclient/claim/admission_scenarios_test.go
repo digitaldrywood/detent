@@ -409,6 +409,26 @@ func runNativeRecordedDependencyAdmission(t *testing.T, factories scenariotest.C
 					t.Fatal(err)
 				}
 				candidates := scenariotest.CandidatesIn(t, secondRunner, h.Descriptor, wantState)
+				if test.dirty {
+					if len(candidates) != 0 {
+						t.Fatalf("second runner claimed dirty local checkpoint = %+v, want none", candidates)
+					}
+					ownerCandidates := scenariotest.CandidatesIn(t, h.Scheduler, h.Descriptor, wantState)
+					if len(ownerCandidates) != 1 || ownerCandidates[0].ID != issue.ID {
+						t.Fatalf("source runner candidates = %+v, want %s", ownerCandidates, issue.ID)
+					}
+					if _, err := h.Scheduler.AdoptClaim(t.Context(), ownerCandidates[0], h.Clock()); err != nil {
+						t.Fatal(err)
+					}
+					claim, ok := h.Scheduler.ExecutionClaim(issue.ID)
+					if !ok || claim.Lease.FencingToken <= latestFence {
+						t.Fatalf("source runner lease = %+v, want fence above %d", claim.Lease, latestFence)
+					}
+					if err := h.Scheduler.ReleaseClaim(t.Context(), issue.ID, "completed"); err != nil {
+						t.Fatal(err)
+					}
+					return
+				}
 				if len(candidates) != 1 || candidates[0].ID != issue.ID {
 					t.Fatalf("second runner candidates = %+v, want %s", candidates, issue.ID)
 				}

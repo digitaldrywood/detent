@@ -23,7 +23,6 @@ import (
 	"github.com/digitaldrywood/detent/internal/telemetry"
 	"github.com/digitaldrywood/detent/internal/testutil/fakehub"
 	"github.com/digitaldrywood/detent/internal/testutil/projectfixture"
-	"github.com/digitaldrywood/detent/internal/tui"
 )
 
 func TestTelemetryPublicationSurvivesStalledSourceAfterRestart(t *testing.T) {
@@ -78,12 +77,6 @@ func TestTelemetryPublicationSurvivesStalledSourceAfterRestart(t *testing.T) {
 					if initial.Shutdown.Draining || initial.Shutdown.Status != "running" {
 						t.Fatalf("startup retained prior shutdown state: %#v", initial.Shutdown)
 					}
-					model, err := tui.NewModel(ctx, snapshots)
-					if err != nil {
-						t.Fatal(err)
-					}
-					defer model.Close()
-					terminal, next := model.Update(model.Init()())
 					var seq atomic.Uint64
 					done := make(chan struct{})
 					go func() {
@@ -128,11 +121,6 @@ func TestTelemetryPublicationSurvivesStalledSourceAfterRestart(t *testing.T) {
 							if cached && alpha.Tracker.Source != telemetry.SnapshotSourceCached {
 								t.Fatal("stalled project lost cached tracker provenance")
 							}
-						}
-						terminal, next = terminal.Update(next())
-						view := terminal.View().Content
-						if !strings.Contains(view, "beta#1") || !strings.Contains(view, "gamma#1") || strings.Contains(view, "draining sessions") {
-							t.Fatalf("terminal did not advance to live workers: %s", view)
 						}
 						initial = current
 						previousSeq = current.Seq

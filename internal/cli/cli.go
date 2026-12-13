@@ -422,11 +422,9 @@ detent --format json config path`),
 			if !boot.Global.Client.Configured() {
 				slog.Warn(standaloneDeprecation, "hint", hubMigrationHint)
 			}
-			if !shouldLaunchTerminalDashboard(boot) {
-				slog.Info("resolved global config", "path", boot.Global.Path, "rule", boot.ConfigPathRule)
-				for _, warning := range boot.Runtime.Warnings {
-					slog.Warn(warning.Detail, "check", warning.Name, "hint", warning.Hint)
-				}
+			slog.Info("resolved global config", "path", boot.Global.Path, "rule", boot.ConfigPathRule)
+			for _, warning := range boot.Runtime.Warnings {
+				slog.Warn(warning.Detail, "check", warning.Name, "hint", warning.Hint)
 			}
 			var recovery StartupRecovery
 			if opts.startupRecovery != nil && boot.Mode == BootModeRunning && !supervisesControllers(boot) {
@@ -453,7 +451,7 @@ detent --format json config path`),
 	cmd.PersistentFlags().StringVar(&logLevel, "log-level", "", "log level")
 	cmd.PersistentFlags().StringVar(&host, "host", "", "web server host")
 	cmd.PersistentFlags().IntVar(&port, "port", -1, "web server port, or 0 for an ephemeral port")
-	cmd.PersistentFlags().BoolVar(&headless, "headless", false, "stream logs instead of launching the terminal dashboard")
+	cmd.PersistentFlags().BoolVar(&headless, "headless", false, "stream logs without an interactive terminal UI")
 	AddFormatFlag(cmd, &format)
 	cmd.AddCommand(
 		newConnectCommand(opts.version, opts.lookupEnv, runnerServiceStarterFor(opts)),

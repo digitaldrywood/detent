@@ -225,7 +225,7 @@ func (s *Service) publishStorageArchive(ctx context.Context, organization tracke
 		if err != nil {
 			return err
 		}
-		ref, err := s.conversations.Store.PublishPayload(ctx, string(organization), raw)
+		ref, err := s.conversations.Store.PublishBackgroundPayload(ctx, string(organization), raw)
 		if err != nil {
 			return err
 		}

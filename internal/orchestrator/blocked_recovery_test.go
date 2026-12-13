@@ -445,3 +445,35 @@ func (i staticBlockedRecoveryInspector) BlockedRecoveryWorkspace(context.Context
 func (i staticBlockedRecoveryInspector) BlockedRecoveryConfigFingerprint() string {
 	return i.fingerprint
 }
+
+func TestCurrentWorkpadActionSurvivesUnrelatedMalformedComment(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name    string
+		current string
+		want    string
+	}{
+		{name: "closed stays closed", current: "in_progress"},
+		{name: "open stays open", current: "blocked", want: "Choose default visibility"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			earlier := time.Now().UTC()
+			current := earlier.Add(time.Minute)
+			malformed := current.Add(time.Minute)
+			detail := workpad.BlockedDetail("", "Choose default visibility")
+			currentBody := detail
+			if test.current == "in_progress" {
+				currentBody = "~~~detent-status\nschema: 1\nstatus: in_progress\nblockers: []\nhuman_action: null\n~~~"
+				currentBody = strings.ReplaceAll(currentBody, "~~~", strings.Repeat("`", 3))
+			}
+			issue := connector.Issue{State: "Blocked", Comments: []connector.IssueComment{
+				{Body: "## Codex Workpad\n\n" + detail, AuthorAuthorized: true, UpdatedAt: &earlier},
+				{Body: "## Codex Workpad\n\n" + currentBody, AuthorAuthorized: true, UpdatedAt: &current},
+				{Body: "## Codex Workpad\n\nOther notes with an incomplete status block.\n" + strings.Repeat("`", 3) + "detent-status\nhuman_action: [", UpdatedAt: &malformed},
+			}}
+			if got := explicitHumanAction(issue); got != test.want {
+				t.Fatalf("human action = %q, want %q", got, test.want)
+			}
+		})
+	}
+}

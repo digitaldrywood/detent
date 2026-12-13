@@ -72,7 +72,6 @@ func (p Eligibility) AssigneeEligibilityCandidates(issues []connector.Issue) []c
 func ValidCandidate(issue connector.Issue) bool {
 	return issue.ID != "" &&
 		issue.Identifier != "" &&
-		issue.Title != "" &&
 		issue.State != "" &&
 		!issue.Closed &&
 		issue.AssignedToWorker

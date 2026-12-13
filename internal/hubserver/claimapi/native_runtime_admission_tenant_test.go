@@ -39,8 +39,13 @@ func TestNativeRuntimeIssueContractEvaluation(t *testing.T) {
 			wantAllowed: true,
 		},
 		{
+			name:        "quoted marker leaves work dispatchable",
+			issue:       tracker.NativeIssue{State: "Todo", Body: "A detent:no-dispatch incident\n~~~\n<!-- detent:no-dispatch -->\n~~~"},
+			wantAllowed: true,
+		},
+		{
 			name:        "explicit no-dispatch marker refuses",
-			issue:       tracker.NativeIssue{State: "Todo", Body: "hold <!-- detent:no-dispatch -->"},
+			issue:       tracker.NativeIssue{State: "Todo", Body: "hold\n<!-- detent:no-dispatch -->"},
 			wantAllowed: false,
 			wantCode:    "no_claimable_work",
 		},

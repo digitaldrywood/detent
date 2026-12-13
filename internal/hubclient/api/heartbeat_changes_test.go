@@ -239,7 +239,7 @@ func TestHeartbeatClaimHints(t *testing.T) {
 		wantAgain bool
 	}{
 		{name: "legacy", want: true, wantAgain: true},
-		{name: "idle", changes: &runnerauth.HeartbeatChanges{Cursor: "idle"}},
+		{name: "idle hint suppresses only one fetch", changes: &runnerauth.HeartbeatChanges{Cursor: "idle"}, wantAgain: true},
 		{name: "claimable", changes: &runnerauth.HeartbeatChanges{Cursor: "ready", Claimable: true}, want: true, wantAgain: true},
 		{name: "slot freed", changes: &runnerauth.HeartbeatChanges{Cursor: "idle"}, freed: true, want: true},
 	} {

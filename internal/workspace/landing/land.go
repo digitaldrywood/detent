@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/forgeavailability"
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workspace/gitdiff"
@@ -146,12 +147,16 @@ type LandResult struct {
 
 // Landing refusal kinds, each a reason a person acts on.
 const (
-	LandRefusalHeadMoved   = "head_moved"
-	LandRefusalMissingHead = "missing_head"
-	LandRefusalConflict    = "conflict"
-	LandRefusalNothing     = "nothing_to_land"
-	LandRefusalProtected   = "base_protected"
-	LandRefusalBaseMoved   = "base_moved"
+	LandRefusalHeadMoved     = "head_moved"
+	LandRefusalMissingHead   = "missing_head"
+	LandRefusalConflict      = "conflict"
+	LandRefusalNothing       = "nothing_to_land"
+	LandRefusalProtected     = "base_protected"
+	LandRefusalBaseMoved     = "base_moved"
+	LandRefusalChecksPending = "checks_pending"
+	LandRefusalChecksFailed  = "checks_failed"
+	LandRefusalHook          = "hook_declined"
+	LandRefusalSecurityAudit = "security_audit_findings"
 )
 
 // LandRefusal is a landing the repository or its history did not allow. It is
@@ -246,6 +251,9 @@ func (h *Host) CreateLandingWorktree(ctx context.Context, info model.Info, issue
 		}
 	} else if _, err := h.RunGit(ctx, "cat-file", "-e", opts.HeadSHA+"^{commit}"); err != nil {
 		if _, err := h.RunGit(ctx, "fetch", "--no-tags", "--no-write-fetch-head", defaultGitRemote, opts.HeadSHA); err != nil {
+			if gitexec.RemoteObjectMissing(err) {
+				return info, false, Refuse(LandRefusalHeadMoved, "the reviewed commit is unavailable in the authorized source")
+			}
 			return info, false, fmt.Errorf("hydrate reviewed landing head: %w", err)
 		}
 	}
@@ -460,8 +468,9 @@ func (h *Host) LandChange(ctx context.Context, info model.Info, issue Issue, opt
 	}
 	pushArgs := []string{"push", "--force-with-lease=refs/heads/" + target + ":" + targetHead, remote, mergeSHA + ":refs/heads/" + target}
 	if _, err := runGitAt(ctx, staging, pushArgs...); err != nil {
-		classified := classifyLandingPush(err, target)
-		return LandResult{Rebased: rebased, Gate: validation, BaseBefore: targetHead}, classified
+		if err := reconcileLandingPush(ctx, staging, remote, "", target, targetHead, mergeSHA, err); err != nil {
+			return LandResult{Rebased: rebased, Gate: validation, BaseBefore: targetHead}, err
+		}
 	}
 
 	result := LandResult{Gate: validation, MergeSHA: mergeSHA, BaseRef: target, BaseBefore: targetHead, Method: method, Rebased: rebased}
@@ -936,28 +945,62 @@ func mustOutput(_ string, err error) string {
 	return ""
 }
 
-// classifyLandingPush turns a refused push into the reason a person acts
-// on. A forge that requires pull requests, a protected branch, or a hook
-// that declines is a policy the operator changes; a base that moved is
-// retried by the next landing run.
-func classifyLandingPush(err error, target string) error {
-	output := strings.ToLower(commandErrorOutput(err))
+func reconcileLandingPush(ctx context.Context, path, remote, destination, target, base, intended string, pushErr error) error {
+	classified := classifyLandingPush(pushErr, target)
+	var refusal *LandRefusal
+	if ctx.Err() != nil || errors.Is(classified, forgeavailability.ErrUnavailable) ||
+		errors.As(classified, &refusal) && refusal.Kind != LandRefusalChecksPending {
+		return classified
+	}
+	var head string
+	var err error
+	if destination != "" {
+		head, _, err = gitexec.PublicationBranchHead(ctx, destination, target)
+	} else {
+		head, _, err = gitexec.RemoteBranchHead(ctx, path, remote, target)
+	}
 	switch {
-	case strings.Contains(output, "protected branch"),
-		strings.Contains(output, "gh006"),
-		strings.Contains(output, "gh013"),
-		strings.Contains(output, "pre-receive hook declined"),
-		strings.Contains(output, "pull request"),
-		strings.Contains(output, "required status check"),
-		strings.Contains(output, "not allowed to push"),
-		strings.Contains(output, "permission denied"),
-		strings.Contains(output, "refusing to allow"):
-		return fmt.Errorf("%w: %w", &LandRefusal{Kind: LandRefusalProtected, TargetBranch: target, Reason: "the base branch " + target + " refused the push: " + strings.TrimSpace(commandErrorOutput(err)) + ". Allow the runner to push to " + target + ", or enable GitHub pull request mode for this project."}, err)
+	case err != nil:
+		return errors.Join(classified, fmt.Errorf("recheck destination after refused push: %w", err))
+	case head == intended:
+		return nil
+	case head != "" && head != base:
+		return errors.Join(&LandRefusal{Kind: LandRefusalBaseMoved, BaseSHA: head, TargetBranch: target, Reason: "the destination changed during the push"}, classified)
+	default:
+		return classified
+	}
+}
+
+func classifyLandingPush(err error, target string) error {
+	detail := strings.TrimSpace(commandErrorOutput(err))
+	output := strings.ToLower(detail)
+	reason := "the base branch " + target + " refused the push: " + detail
+	refuse := func(kind string) error {
+		return fmt.Errorf("%w: %w", &LandRefusal{Kind: kind, TargetBranch: target, Reason: reason}, err)
+	}
+	switch {
+	case strings.Contains(output, "required status check"):
+		if strings.Contains(output, "failed") && (strings.Contains(output, "check failed") || strings.Contains(output, "checks failed") || strings.Contains(output, "is failing")) {
+			return refuse(LandRefusalChecksFailed)
+		}
+		return refuse(LandRefusalChecksPending)
+	case strings.Contains(output, "changes must be made through a pull request"),
+		strings.Contains(output, "changes must be made via a pull request"),
+		strings.Contains(output, "direct pushes are prohibited"):
+		return refuse(LandRefusalProtected)
 	case strings.Contains(output, "fetch first"),
 		strings.Contains(output, "non-fast-forward"),
-		strings.Contains(output, "stale info"),
-		strings.Contains(output, "rejected"):
-		return fmt.Errorf("%w: %w", Refuse(LandRefusalBaseMoved, "the base branch "+target+" moved while the change was being landed: "+strings.TrimSpace(commandErrorOutput(err))), err)
+		strings.Contains(output, "stale info"):
+		return refuse(LandRefusalBaseMoved)
+	case strings.Contains(output, "permission denied"),
+		strings.Contains(output, "authentication failed"),
+		strings.Contains(output, "not allowed to push"),
+		strings.Contains(output, "write access to repository not granted"):
+		return fmt.Errorf("%w: git push %s: %w", forgeavailability.ErrUnavailable, target, err)
+	case strings.Contains(output, "hook declined"), strings.Contains(output, "gh006"),
+		strings.Contains(output, "gh013"), strings.Contains(output, "protected branch"),
+		strings.Contains(output, "remote rejected"):
+		return refuse(LandRefusalHook)
 	}
 	return fmt.Errorf("git push %s: %w", target, err)
 }

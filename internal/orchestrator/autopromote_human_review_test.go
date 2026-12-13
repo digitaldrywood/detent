@@ -1554,7 +1554,7 @@ func TestTickAutoPromoteHydratesWorkpadBlockerBeforeTransition(t *testing.T) {
 		stateIssues: []connector.Issue{issue},
 		issueComments: map[string][]connector.IssueComment{
 			issue.ID: {{
-				Body: "## Codex Workpad\n```detent-status\nschema: 1\nstatus: blocked\nblockers: []\nhuman_action: Approve copying the assets\n```",
+				AuthorAuthorized: true, Body: "## Codex Workpad\n```detent-status\nschema: 1\nstatus: blocked\nblockers: []\nhuman_action: Approve copying the assets\n```",
 			}},
 		},
 	}
@@ -2376,7 +2376,7 @@ func TestTickWorkpadHumanDecisionLane(t *testing.T) {
 			}
 			tracker := &autoPromoteTickConnector{
 				stateIssues:   []connector.Issue{issue},
-				issueComments: map[string][]connector.IssueComment{issue.ID: {{Body: "## Codex Workpad\n```detent-status\nschema: 1\nstatus: blocked\nblockers: []\nhuman_action: Approve copying the assets\n```"}}},
+				issueComments: map[string][]connector.IssueComment{issue.ID: {{AuthorAuthorized: true, Body: "## Codex Workpad\n```detent-status\nschema: 1\nstatus: blocked\nblockers: []\nhuman_action: Approve copying the assets\n```"}}},
 			}
 			var logs strings.Builder
 			orch := &Orchestrator{cfg: cfg, connector: tracker, logger: slog.New(slog.NewTextHandler(&logs, nil))}
@@ -2438,9 +2438,6 @@ func TestCompletedReworkCIGateDispatch(t *testing.T) {
 			})
 			if tt.wait {
 				wantReason := dispatchSkipAwaitingGate
-				if tt.ci == "pending" {
-					wantReason = dispatchSkipCurrentHeadCIWait
-				}
 				if len(plan.Dispatches) != 0 || reason != wantReason {
 					t.Fatalf("dispatches = %v, reason = %q; want %s", plan.DispatchOrder(), reason, wantReason)
 				}

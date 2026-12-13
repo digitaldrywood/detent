@@ -7,20 +7,6 @@ import (
 	"github.com/digitaldrywood/detent/internal/gate"
 )
 
-func PullRequestHydrationBlocksDispatch(issue connector.Issue, hydrationBlocksProgress bool) bool {
-	pullRequest := issue.PullRequest
-	if !hydrationBlocksProgress {
-		return false
-	}
-	if normalizeState(issue.State) != "todo" {
-		return true
-	}
-	return pullRequest.Number > 0 ||
-		strings.TrimSpace(pullRequest.URL) != "" ||
-		strings.TrimSpace(pullRequest.BranchName) != "" ||
-		normalizeState(pullRequest.State) != ""
-}
-
 func ArtifactGateWaitStatusBlocksDispatch(issue connector.Issue, cfg gate.Config, status string) bool {
 	cfg = gate.Effective(cfg)
 	if cfg.Kind != gate.KindArtifact {
@@ -45,10 +31,7 @@ func ArtifactGateWaitStatusIsCurrent(issue connector.Issue, statusField string) 
 			return updatedAt.After(*issue.StageUpdatedAt)
 		}
 	}
-	if issue.StageUpdatedAt == nil || issue.StageUpdatedAt.IsZero() || issue.UpdatedAt == nil || issue.UpdatedAt.IsZero() {
-		return true
-	}
-	return !issue.StageUpdatedAt.Equal(*issue.UpdatedAt)
+	return false
 }
 
 func NormalizeArtifactGateStatus(value string) string {

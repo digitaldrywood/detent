@@ -31,6 +31,11 @@ func TestEnforceIssueContract(t *testing.T) {
 			wantAllowed: true,
 		},
 		{
+			name:        "quoted marker is descriptive",
+			description: "Investigate detent:no-dispatch\n> <!-- detent:no-dispatch -->\n~~~text\n<!-- detent:no-dispatch -->\n~~~",
+			wantAllowed: true,
+		},
+		{
 			name:        "explicit no-dispatch marker refuses",
 			description: "Hold this work\n\n<!-- detent:no-dispatch -->",
 			wantAllowed: false,

@@ -2,9 +2,13 @@ package runner
 
 import (
 	"errors"
+	"strings"
 	"testing"
 
+	"github.com/digitaldrywood/detent/internal/config"
+	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/forgeavailability"
+	"github.com/digitaldrywood/detent/internal/workspace"
 )
 
 func TestClassifyForgeDeliverableError(t *testing.T) {
@@ -140,6 +144,62 @@ func TestWorkerCredentialBlockerError(t *testing.T) {
 				if deliverableErr.ApprovalDenied != tt.wantApprovalDenied {
 					t.Fatalf("ApprovalDenied = %t, want %t", deliverableErr.ApprovalDenied, tt.wantApprovalDenied)
 				}
+			}
+		})
+	}
+}
+
+func TestBuildRunPromptSkipsForgeRetryOnNativeTracker(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name          string
+		trackerKind   string
+		wantRetryText bool
+		wantBranch    string
+	}{
+		{
+			name:          "github tracker uses forge retry prompt",
+			trackerKind:   config.TrackerGitHub,
+			wantRetryText: true,
+			wantBranch:    "detent/example_1998",
+		},
+		{
+			name:          "native tracker ignores pull request forge retry",
+			trackerKind:   config.TrackerHubNative,
+			wantRetryText: false,
+			wantBranch:    "",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			cfg := config.Default()
+			cfg.Tracker.Kind = tt.trackerKind
+			req := &RunRequest{
+				Issue: connector.Issue{
+					ID:         "wi_1998",
+					Identifier: "example-org/example-project#1998",
+					Title:      "Example issue",
+					State:      "Rework",
+				},
+				ForgeRetry: &ForgeRetry{
+					Host:      "github.com",
+					Operation: "create_pull_request",
+					Branch:    "detent/example_1998",
+				},
+			}
+			prompt, err := buildRunPrompt(config.Workflow{Config: cfg, Prompt: "Implement {{ .Issue.Title }}."}, req, RunModeImplement, PromptOptions{}, workspace.MergePrepareResult{})
+			if err != nil {
+				t.Fatalf("buildRunPrompt() error = %v", err)
+			}
+			gotRetry := strings.Contains(prompt, "Retry only the deliverable write")
+			if gotRetry != tt.wantRetryText {
+				t.Fatalf("prompt contains forge retry = %t, want %t (prompt=%q)", gotRetry, tt.wantRetryText, prompt)
+			}
+			if req.deliverableRecoveryBranch != tt.wantBranch {
+				t.Fatalf("deliverableRecoveryBranch = %q, want %q", req.deliverableRecoveryBranch, tt.wantBranch)
 			}
 		})
 	}

@@ -453,7 +453,7 @@ func TestEvaluateAutoPromote(t *testing.T) {
 			},
 		},
 		{
-			name:  "missing last activity awaits full quiet window",
+			name:  "missing last activity does not create a quiet window",
 			issue: autoPromoteTestIssue("issue-missing-activity", nil),
 			cfg:   enabled,
 			input: AutoPromoteSummary{
@@ -462,9 +462,8 @@ func TestEvaluateAutoPromote(t *testing.T) {
 				ReviewState:    "COMMENTED",
 			},
 			want: AutoPromoteDecision{
-				Action:         AutoPromoteActionAwaitReview,
-				Reason:         AutoPromoteReasonCodexReviewNotQuiet,
-				QuietRemaining: 10 * time.Minute,
+				Action: AutoPromoteActionPromote,
+				Reason: AutoPromoteReasonReady,
 			},
 		},
 		{

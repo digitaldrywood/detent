@@ -13,7 +13,7 @@ func TestRunnerValidation(t *testing.T) {
 		{Name: "dependency validation with large output", DependencyOnly: true, LargeOutput: true, Validator: "pass", Staged: true, Land: true, WantChanged: true, WantState: "Merging", WantChanges: 1},
 		{Name: "dependency-only native validation evidence", DependencyOnly: true, Validator: "pass", Staged: true, Land: true, WantChanged: true, WantState: "Merging", WantChanges: 1},
 		{Name: "SSH dependency-only native validation evidence", SSH: true, DependencyOnly: true, Validator: "pass", Staged: true, Land: true, WantChanged: true, WantState: "Merging", WantChanges: 1},
-		{Name: "failed dependency check cannot pass review", DependencyOnly: true, FailedCheck: true, Validator: "pass", WantVerdict: "wait", Staged: true, WantChanged: true, WantState: "In Review", WantChanges: 1},
+		{Name: "failed dependency check preserves evidence for AI validator verdict", DependencyOnly: true, FailedCheck: true, Validator: "pass", Staged: true, Land: true, WantChanged: true, WantState: "Merging", WantChanges: 1},
 		{Name: "native validator pass after publication", Validator: "pass", Staged: true, Land: true, WantChanged: true, WantState: "Merging", WantChanges: 1},
 		{Name: "native validator low score requests rework", LowScore: true, Validator: "pass", WantVerdict: "rework", Staged: true, WantChanged: true, WantState: "In Review", WantChanges: 1},
 		{Name: "native validator rework retains version", Validator: "rework", Staged: true, WantChanged: true, WantState: "In Review", WantChanges: 1},

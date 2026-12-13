@@ -44,11 +44,11 @@ func ReadPlatformKey(ctx context.Context, reader pgtransport.Reader, input Platf
 	if input.CredentialHash != "" {
 		selector, value = "token_hash", input.CredentialHash
 	}
-	source := `SELECT id,token_hash,name,kind,owner_subject,owner_email,permission,access_context,service_organization_id,expires_at,revoked_at,'' AS resource FROM platform.access_keys WHERE ` + selector + `=$1 AND NOT $4`
+	source := `SELECT id,token_hash,name,kind,owner_subject,owner_email,permission,access_context,service_organization_id,expires_at,revoked_at,'' AS resource,'{}'::text[] AS runner_project_ids FROM platform.access_keys WHERE ` + selector + `=$1 AND NOT $4`
 	oauth := strings.HasPrefix(input.KeyID, "oauth_grant_")
 	if oauth {
 		source = `SELECT g.id,coalesce(g.access_hash,'') AS token_hash,c.name,'personal' AS kind,g.owner_subject,g.owner_email,g.permission,'selected' AS access_context,NULL::text AS service_organization_id,
- CASE WHEN $4 THEN NULL::timestamptz ELSE g.access_expires_at END AS expires_at,g.revoked_at,g.resource
+ CASE WHEN $4 THEN NULL::timestamptz ELSE g.access_expires_at END AS expires_at,g.revoked_at,g.resource,g.runner_project_ids
  FROM platform.oauth_grants g JOIN platform.oauth_clients c ON c.id=g.client_id
  WHERE g.id=$1 AND g.organization_id=$2 AND ($4 OR (g.access_hash IS NOT NULL AND g.access_expires_at IS NOT NULL))
  AND (SELECT count(*) FROM (SELECT 1 FROM platform.oauth_grants WHERE id=$1 LIMIT 2) duplicate)=1`
@@ -60,7 +60,7 @@ func ReadPlatformKey(ctx context.Context, reader pgtransport.Reader, input Platf
 	var selected, blocked, approved bool
 	var selections int
 	err := reader.QueryRow(ctx, `WITH k AS (`+source+`)
- SELECT k.id,k.token_hash,k.name,k.kind,k.owner_subject,k.owner_email,k.permission,k.access_context,k.service_organization_id,k.expires_at,k.revoked_at,k.resource,
+ SELECT k.id,k.token_hash,k.name,k.kind,k.owner_subject,k.owner_email,k.permission,k.access_context,k.service_organization_id,k.expires_at,k.revoked_at,k.resource,k.runner_project_ids,
  tenant.provider_id,tenant.slug,tenant.endpoint,tenant.generation,
  coalesce(o.project_access,'all'),coalesce(o.selected,false),coalesce(o.blocked,false),o.approved_at IS NOT NULL,coalesce(p.personal_keys,'allowed'),
  ARRAY(SELECT project_id FROM platform.access_key_projects WHERE organization_id=$2 AND key_id=k.id ORDER BY project_id LIMIT 201),
@@ -70,7 +70,7 @@ func ReadPlatformKey(ctx context.Context, reader pgtransport.Reader, input Platf
  LEFT JOIN platform.access_key_organizations o ON o.organization_id=$2 AND o.key_id=k.id
  LEFT JOIN platform.organization_key_policy p ON p.organization_id=$2`,
 		value, input.Organization, input.Managed, input.OAuthExchange).Scan(
-		&result.Authority.ID, &result.Hash, &name, &result.Authority.Kind, &result.OwnerSubject, &result.OwnerEmail, &result.Authority.Permission, &accessContext, &serviceOrganization, &result.ExpiresAt, &revoked, &result.Resource,
+		&result.Authority.ID, &result.Hash, &name, &result.Authority.Kind, &result.OwnerSubject, &result.OwnerEmail, &result.Authority.Permission, &accessContext, &serviceOrganization, &result.ExpiresAt, &revoked, &result.Resource, &result.Authority.RunnerProjects,
 		&result.ProviderID, &result.Slug, &result.Endpoint, &result.Generation,
 		&result.Authority.Access, &selected, &blocked, &approved, &policy, &result.Authority.Projects, &result.Authority.BlockedProjects, &selections)
 	if errors.Is(err, pgx.ErrNoRows) {

@@ -571,13 +571,16 @@ func (m *heartbeatManager) finish(target heartbeatTarget, result heartbeatResult
 	}
 	now := m.now()
 	delay := m.settings.interval
-	retry := result.claimError != nil || result.workAttemptError != nil &&
+	awaitingDelivery := errors.Is(result.claimError, ErrSchedulingClaimAwaitingDelivery)
+	retry := result.claimError != nil && !awaitingDelivery || result.workAttemptError != nil &&
 		!errors.Is(result.workAttemptError, context.Canceled)
 	if retry {
 		current.failures++
 		delay = min(delay, schedulingBackoffInterval(time.Second, current.failures-1))
 	}
-	if remaining := current.renewalDelay(now, delay); remaining > 0 {
+	if awaitingDelivery && target.localLeaseDeadline.After(now) {
+		delay = target.localLeaseDeadline.Sub(now)
+	} else if remaining := current.renewalDelay(now, delay); remaining > 0 {
 		delay = remaining
 	}
 	if retry {
@@ -597,7 +600,7 @@ func (m *heartbeatManager) finish(target heartbeatTarget, result heartbeatResult
 	if result.workAttemptError != nil {
 		m.logger.Warn("dedicated work attempt heartbeat failed", "attempt_id", result.heartbeat.AttemptID, "issue_id", result.issueID, "error", result.workAttemptError)
 	}
-	if result.claimError != nil {
+	if result.claimError != nil && !awaitingDelivery {
 		m.logger.Warn("dedicated claim heartbeat failed", "issue_id", result.issueID, "error", result.claimError)
 	}
 	if result.livenessError != nil {

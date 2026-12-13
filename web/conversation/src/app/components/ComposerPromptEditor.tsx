@@ -1,47 +1,41 @@
-import { LexicalComposer } from "@lexical/react/LexicalComposer";
-import { useLexicalComposerContext } from "@lexical/react/LexicalComposerContext";
-import { ContentEditable } from "@lexical/react/LexicalContentEditable";
-import { LexicalErrorBoundary } from "@lexical/react/LexicalErrorBoundary";
-import { HistoryPlugin } from "@lexical/react/LexicalHistoryPlugin";
-import { PlainTextPlugin } from "@lexical/react/LexicalPlainTextPlugin";
-import {
-  $createParagraphNode,
-  $createTextNode,
-  $getRoot,
-  $getSelection,
-  $isRangeSelection,
-  COMMAND_PRIORITY_CRITICAL,
-  KEY_ARROW_DOWN_COMMAND,
-  KEY_ARROW_UP_COMMAND,
-  KEY_ENTER_COMMAND,
-  KEY_ESCAPE_COMMAND,
-  KEY_TAB_COMMAND,
-  type LexicalEditor,
-} from "lexical";
+import type { Editor } from "@tiptap/core";
+import { newlineInCode, splitBlockKeepMarks } from "@tiptap/pm/commands";
+import { Selection, TextSelection, type Transaction } from "@tiptap/pm/state";
+import { EditorContent, useEditor } from "@tiptap/react";
 import React from "react";
 
 import { cn } from "../../lib/utils.ts";
 import { readSlashQuery } from "../adapters/slashCommands.ts";
+import { COMPOSER_EXTENSIONS, hasAncestor, insertComposerMarkdown } from "./composer/composer-extensions.ts";
+import {
+  convertCodeFenceOnEnter,
+  exitCodeBlockOnClosingFence,
+  exitCodeBlockOnTrailingBlankLines,
+  indentCodeBlock,
+  indentedNewlineInCodeBlock,
+  selectionInOneCodeBlock,
+} from "./composer/composer-code-block.ts";
+import { collapseShownMarkdownSource } from "./composer/composer-markdown-source.ts";
+import {
+  buildDocJson,
+  serializeSelection,
+  serializeEditorDoc,
+  splitOrLiftListItem,
+  stepCaretAcrossStyledEdge,
+  surroundSelectionWithMark,
+} from "./composer/composer-rich-text-doc.ts";
+import { ComposerCodeBlockDisabled } from "./composer/ComposerCodeBlockNodeView.tsx";
+import { MARKDOWN_SOURCE_MARK } from "./composer/composer-rich-text.ts";
 
 export interface ComposerPromptEditorHandle {
   focus: () => void;
   insertText: (text: string) => void;
 }
 
-/** Which key the slash menu was offered, in the menu's own vocabulary. */
 export type SlashMenuKey = "up" | "down" | "enter" | "tab" | "escape";
 
-/**
- * The composer's side of the slash menu.
- *
- * The editor reports the token and offers the keys; it decides nothing. What
- * the menu holds, which row is highlighted and whether a press means anything
- * are all the composer's, which is where the commands are.
- */
 export interface ComposerSlashBridge {
-  /** The `/…` token the prompt now opens with, or null when there is none. */
   readonly onQueryChange: (query: string | null) => void;
-  /** Returns true when the menu consumed the press, which suppresses the editor's own. */
   readonly onKey: (key: SlashMenuKey) => boolean;
 }
 
@@ -49,15 +43,11 @@ export interface ComposerPromptEditorProps {
   readonly editorRef?: React.Ref<ComposerPromptEditorHandle>;
   readonly value: string;
   readonly onChange: (value: string) => void;
-  /** Enter with no modifier, outside an IME composition. */
   readonly onSubmit: () => void;
 
   readonly onHistoryStep?: (direction: "backward" | "forward") => boolean;
-  /** The slash menu, when this composer offers one. */
   readonly slash?: ComposerSlashBridge;
-  /** The listbox the slash menu draws, named on the editor while it is open. */
   readonly slashListId?: string | null;
-  /** The row the slash menu has highlighted, named on the editor while it is open. */
   readonly slashActiveId?: string | null;
   readonly placeholder: string;
   readonly disabled?: boolean;
@@ -70,345 +60,265 @@ export interface ComposerPromptEditorProps {
   readonly className?: string;
 }
 
-/**
- * Replaces the editor's whole content with `text`. Runs inside a Lexical
- * update, so it is also the initial-state initialiser.
- *
- * `select` is the whole of the caret question, and it is never true for the
- * initial state. A selection in the state is a claim on the caret: when
- * Lexical attaches the root element it reconciles that selection into the
- * document with `setBaseAndExtent`, and putting the DOM selection inside a
- * `contenteditable` *moves the browser's focus into it* — no `focus()` call
- * anywhere. A composer that mounts late therefore used to take the caret away
- * from whatever the reader was already typing into, and the keystrokes
- * dispatched before the focus came back landed in the wrong box. The issue
- * page mounts two composers — the conversation panel's Message box and the
- * comment box under the issue — and the second one attaches after the first,
- * which is exactly that.
- *
- * A composer that wants the caret asks for it through `autoFocus`, which is
- * `AutoFocusPlugin` calling `editor.focus()`; with no selection in the state
- * Lexical's own `focus()` selects the end, which is where the caret was
- * before. An external write made while the reader is *in* the editor keeps the
- * caret at the end the way it always did.
- */
-function $writeText(text: string, select: boolean): void {
-  const root = $getRoot();
-  root.clear();
-  const paragraph = $createParagraphNode();
-  if (text.length > 0) paragraph.append($createTextNode(text));
-  root.append(paragraph);
-  if (select) paragraph.selectEnd();
+const slashKeys: Partial<Record<string, SlashMenuKey>> = {
+  ArrowUp: "up",
+  ArrowDown: "down",
+  Enter: "enter",
+  Tab: "tab",
+  Escape: "escape",
+};
+
+function editorAttributes(props: ComposerPromptEditorProps): Record<string, string> {
+  return {
+    class: cn(
+      "composer-rich-text block max-h-50 min-h-17.5 w-full overflow-y-auto whitespace-pre-wrap wrap-break-word bg-transparent leading-relaxed text-foreground focus:outline-none",
+      props.className,
+    ),
+    "data-testid": "composer-editor",
+    role: "textbox",
+    "aria-multiline": "true",
+    "aria-label": props.ariaLabel,
+    "aria-placeholder": props.placeholder,
+    ...(props.id === undefined ? {} : { id: props.id }),
+    ...(props.ariaDescribedBy === undefined ? {} : { "aria-describedby": props.ariaDescribedBy }),
+    ...(props.disabled ? { "aria-disabled": "true" } : {}),
+    ...(props.slashListId == null ? {} : { "aria-controls": props.slashListId }),
+    ...(props.slashActiveId == null ? {} : { "aria-activedescendant": props.slashActiveId }),
+  };
 }
 
-/** True while the caret is inside this editor's own root element. */
-function hasEditorFocus(editor: LexicalEditor): boolean {
-  const root = editor.getRootElement();
-  if (root === null) return false;
-  const active = root.ownerDocument.activeElement;
-  return active !== null && root.contains(active);
+function focusEditor(editor: Editor): void {
+  if (!editor.isEditable) return;
+  if (!editor.view.hasFocus()) {
+    editor.view.dispatch(editor.state.tr.setSelection(Selection.atEnd(editor.state.doc)));
+    editor.view.focus();
+  }
 }
 
-/**
- * Binds the editor to a controlled `value`.
- *
- * Reporting is a plain update listener rather than `OnChangePlugin`: that
- * plugin drops any update whose previous state was empty, and the first thing
- * typed into a freshly mounted composer can coalesce with Lexical's own
- * initialisation and be dropped with it. Deduplicating on the text itself
- * reports every real change exactly once and nothing else — including the
- * writes this plugin makes, whose text already equals `value`.
- */
-function ValuePlugin({
-  value,
-  onChange,
-}: {
-  value: string;
-  onChange: (value: string) => void;
-}): null {
-  const [editor] = useLexicalComposerContext();
-  const last = React.useRef(value);
-
-  // Layout effects, the way Lexical's own `OnChangePlugin` registers: a
-  // passive effect leaves a window between mount and registration in which the
-  // first keystroke goes unreported.
-  React.useLayoutEffect(() => {
-    if (last.current === value) return;
-    last.current = value;
-    const current = editor.getEditorState().read(() => $getRoot().getTextContent());
-    if (current === value) return;
-    // The caret follows the write only where the caret already is. Moving it
-    // into an editor nobody is in is how a composer steals focus.
-    const select = hasEditorFocus(editor);
-    editor.update(() => $writeText(value, select), { tag: "detent-external-write" });
-  }, [editor, value]);
-
-  React.useLayoutEffect(
-    () =>
-      editor.registerUpdateListener(({ editorState }) => {
-        const text = editorState.read(() => $getRoot().getTextContent());
-        if (text === last.current) return;
-        last.current = text;
-        onChange(text);
-      }),
-    [editor, onChange],
+function focusAfterEditor(editor: HTMLElement): boolean {
+  const document = editor.ownerDocument;
+  const controls = document.querySelectorAll<HTMLElement>(
+    'a[href], button, input, select, textarea, summary, [tabindex]',
   );
-
-  return null;
-}
-
-function EditablePlugin({ editable }: { editable: boolean }): null {
-  const [editor] = useLexicalComposerContext();
-  React.useEffect(() => {
-    editor.setEditable(editable);
-  }, [editable, editor]);
-  return null;
-}
-
-function AutoFocusPlugin({ autoFocus, focusRequest }: { autoFocus: boolean; focusRequest?: number | undefined }): null {
-  const [editor] = useLexicalComposerContext();
-  React.useEffect(() => {
-    if (!autoFocus) return;
-    const root = editor.getRootElement();
-    if (root === null) return;
-    const active = root.ownerDocument.activeElement;
+  for (const control of controls) {
     if (
-      focusRequest !== undefined ||
-      active === null ||
-      !active.matches("input, textarea, select, [contenteditable='true']") ||
-      hasEditorFocus(editor)
-    ) {
-      editor.focus();
-    }
-  }, [autoFocus, editor, focusRequest]);
-  return null;
+      editor.contains(control) ||
+      !(editor.compareDocumentPosition(control) & Node.DOCUMENT_POSITION_FOLLOWING) ||
+      control.tabIndex < 0 ||
+      control.matches(":disabled") ||
+      control.closest('[inert], [hidden], [aria-hidden="true"]')
+    ) continue;
+    control.focus();
+    if (document.activeElement === control) return true;
+  }
+  return false;
 }
 
-function HandlePlugin({ handle }: { handle: React.Ref<ComposerPromptEditorHandle> }): null {
-  const [editor] = useLexicalComposerContext();
-  React.useImperativeHandle(
-    handle,
-    () => ({
-      focus: () => editor.focus(),
-      insertText: (text: string) =>
-        editor.update(() => {
-          const selection = $getSelection();
-          const range = $isRangeSelection(selection) ? selection : $getRoot().selectEnd();
-          range.insertText(text);
-        }),
-    }),
-    [editor],
-  );
-  return null;
-}
-
-/**
- * Enter sends; every modified Enter inserts a line break instead. Registered at
- * critical priority so it runs before Lexical's own newline handling, and
- * returning `true` is what stops that handling from also firing.
- */
-function SubmitPlugin({
-  onSubmit,
-  enabled,
-}: {
-  onSubmit: () => void;
-  enabled: boolean;
-}): null {
-  const [editor] = useLexicalComposerContext();
-  React.useEffect(
-    () =>
-      editor.registerCommand(
-        KEY_ENTER_COMMAND,
-        (event) => {
-          if (event === null) return false;
-          // An IME candidate window commits with Enter. `isComposing` is the
-          // only reliable signal for it, and it must suppress the send and the
-          // newline alike.
-          if (event.isComposing) return true;
-          if (event.shiftKey || event.altKey || event.ctrlKey || event.metaKey) return false;
-          event.preventDefault();
-          if (enabled) onSubmit();
-          return true;
-        },
-        COMMAND_PRIORITY_CRITICAL,
-      ),
-    [editor, enabled, onSubmit],
-  );
-  return null;
-}
-
-/**
- * Reports the `/…` token and hands the slash menu its four keys.
- *
- * Registered ahead of `SubmitPlugin` and `PromptHistoryPlugin` — both at the
- * same critical priority, and Lexical runs same-priority listeners in the order
- * they were registered, which is the order these plugins are mounted in. That
- * ordering is the whole keyboard contract: with the menu open Enter runs the
- * highlighted command and Up and Down walk the list, and with it closed every
- * one of those presses falls through untouched to the handlers that own them,
- * so Enter still sends and Up still recalls the previous prompt.
- *
- * The bridge is read through a ref so the registration happens once: a bridge
- * rebuilt on every keystroke would re-register these listeners behind the two
- * plugins below and hand Enter back to the send.
- */
-function SlashPlugin({ bridge }: { bridge: ComposerSlashBridge }): null {
-  const [editor] = useLexicalComposerContext();
-  const current = React.useRef(bridge);
-  current.current = bridge;
-
-  React.useLayoutEffect(
-    () =>
-      editor.registerUpdateListener(({ editorState }) => {
-        const text = editorState.read(() => $getRoot().getTextContent());
-        current.current.onQueryChange(readSlashQuery(text));
-      }),
-    [editor],
-  );
-
-  React.useEffect(() => {
-    const handle = (key: SlashMenuKey) => (event: KeyboardEvent | null) => {
-      // A modified press is never a menu press: Shift+Enter is a line break,
-      // Shift+Tab is the previous tab stop, and an IME candidate window owns
-      // Enter outright.
-      if (event !== null && (event.shiftKey || event.altKey || event.ctrlKey || event.metaKey)) {
-        return false;
-      }
-      if (event?.isComposing === true) return false;
-      if (!current.current.onKey(key)) return false;
-      event?.preventDefault();
-      return true;
-    };
-    const offs = [
-      editor.registerCommand(KEY_ARROW_UP_COMMAND, handle("up"), COMMAND_PRIORITY_CRITICAL),
-      editor.registerCommand(KEY_ARROW_DOWN_COMMAND, handle("down"), COMMAND_PRIORITY_CRITICAL),
-      editor.registerCommand(KEY_ENTER_COMMAND, handle("enter"), COMMAND_PRIORITY_CRITICAL),
-      editor.registerCommand(KEY_TAB_COMMAND, handle("tab"), COMMAND_PRIORITY_CRITICAL),
-      editor.registerCommand(KEY_ESCAPE_COMMAND, handle("escape"), COMMAND_PRIORITY_CRITICAL),
-    ];
-    return () => {
-      for (const off of offs) off();
-    };
-  }, [editor]);
-
-  return null;
-}
-
-function PromptHistoryPlugin({
-  onHistoryStep,
-}: {
-  onHistoryStep: (direction: "backward" | "forward") => boolean;
-}): null {
-  const [editor] = useLexicalComposerContext();
-  React.useEffect(() => {
-    const handle = (direction: "backward" | "forward") => (event: KeyboardEvent | null) => {
-      if (event === null || event.shiftKey || event.altKey || event.ctrlKey || event.metaKey) {
-        return false;
-      }
-      const collapsed = editor.getEditorState().read(() => {
-        const selection = $getSelection();
-        return $isRangeSelection(selection) && selection.isCollapsed();
-      });
-      if (!collapsed) return false;
-      if (!onHistoryStep(direction)) return false;
-      event.preventDefault();
-      return true;
-    };
-    const offUp = editor.registerCommand(
-      KEY_ARROW_UP_COMMAND,
-      handle("backward"),
-      COMMAND_PRIORITY_CRITICAL,
+function insertNewline(editor: Editor): boolean {
+  const { state, view } = editor;
+  if (selectionInOneCodeBlock(state)) {
+    const dispatch = (tr: Transaction) => view.dispatch(tr.scrollIntoView());
+    return (
+      (state.selection.$from.depth === 1 && exitCodeBlockOnClosingFence(state, dispatch)) ||
+      exitCodeBlockOnTrailingBlankLines(view) ||
+      indentedNewlineInCodeBlock(state, dispatch) ||
+      newlineInCode(state, dispatch)
     );
-    const offDown = editor.registerCommand(
-      KEY_ARROW_DOWN_COMMAND,
-      handle("forward"),
-      COMMAND_PRIORITY_CRITICAL,
-    );
-    return () => {
-      offUp();
-      offDown();
-    };
-  }, [editor, onHistoryStep]);
-  return null;
+  }
+  if (convertCodeFenceOnEnter(state, (tr) => view.dispatch(tr))) return true;
+  if (splitOrLiftListItem(editor, collapseShownMarkdownSource)) return true;
+  const { $from } = state.selection;
+  if ($from.parent.content.size === 0 && hasAncestor($from, "blockquote")) {
+    if (editor.commands.lift("blockquote")) return true;
+  }
+  return editor.chain()
+    .command(collapseShownMarkdownSource)
+    .command(({ state, dispatch }) => splitBlockKeepMarks(state, dispatch))
+    .scrollIntoView()
+    .run();
 }
 
 export function ComposerPromptEditor(props: ComposerPromptEditorProps): React.ReactElement {
-  const disabled = props.disabled === true;
-  const initialConfig = React.useMemo(
-    () => ({
-      namespace: "detent-composer",
-      editable: !disabled,
-      onError: (error: Error) => {
-        throw error;
+  const { value, disabled = false, autoFocus = false, focusRequest } = props;
+  const current = React.useRef(props);
+  current.current = props;
+  const editorRef = React.useRef<Editor | null>(null);
+  const lastValue = React.useRef(value);
+  const [initialContent] = React.useState(() => buildDocJson(value));
+  const [empty, setEmpty] = React.useState(value === "");
+  const composing = React.useRef(false);
+
+  const editor = useEditor({
+    extensions: COMPOSER_EXTENSIONS,
+    content: initialContent,
+    editable: !disabled,
+    enablePasteRules: false,
+    immediatelyRender: true,
+    shouldRerenderOnTransaction: false,
+    editorProps: {
+      attributes: editorAttributes(props),
+      handleDOMEvents: {
+        compositionstart: () => {
+          composing.current = true;
+          return false;
+        },
+        compositionend: () => {
+          composing.current = false;
+          return false;
+        },
+        keydown: (_view, event) => {
+          if (event.key !== "Enter" ||
+              !(composing.current || event.isComposing || event.keyCode === 229)) return false;
+          event.stopPropagation();
+          return true;
+        },
       },
-      editorState: () => {
-        // No selection: see `$writeText`. A composer takes the caret only when
-        // it is asked to, through `autoFocus`.
-        $writeText(props.value, false);
+      handleKeyDown: (view, event) => {
+        const options = current.current;
+        const instance = editorRef.current;
+        if (options.disabled || !instance || composing.current || event.isComposing) return false;
+
+        const modified = event.shiftKey || event.altKey || event.ctrlKey || event.metaKey;
+        const slashKey = slashKeys[event.key];
+        if (!modified && slashKey && options.slash?.onKey(slashKey)) {
+          event.preventDefault();
+          return true;
+        }
+        if (event.key === "Enter") {
+          event.preventDefault();
+          event.stopPropagation();
+          if (modified) insertNewline(instance);
+          else options.onSubmit();
+          return true;
+        }
+        if (event.key === "Escape" && !modified && selectionInOneCodeBlock(view.state) && focusAfterEditor(view.dom)) {
+          event.preventDefault();
+          event.stopPropagation();
+          return true;
+        }
+        if (event.key === "Tab" && !event.altKey && !event.ctrlKey && !event.metaKey &&
+            selectionInOneCodeBlock(view.state)) {
+          return indentCodeBlock(view.state, event.shiftKey ? "out" : "in", (tr) => view.dispatch(tr));
+        }
+        if (!modified && view.state.selection.empty) {
+          if (event.key === "ArrowUp" || event.key === "ArrowDown") {
+            if (options.onHistoryStep?.(event.key === "ArrowUp" ? "backward" : "forward")) return true;
+          }
+          if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+            const step = stepCaretAcrossStyledEdge(view.state, event.key === "ArrowLeft" ? -1 : 1);
+            if (step) {
+              view.dispatch(step);
+              return true;
+            }
+          }
+        }
+        return false;
       },
-      theme: {},
-    }),
-    // The initial state is exactly that: later changes travel through
-    // `ValuePlugin`, not through a re-created editor.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [],
-  );
+      handleTextInput: (view, from, to, text) => {
+        const { selection } = view.state;
+        if (view.composing || composing.current || !(selection instanceof TextSelection) ||
+            selection.empty || selection.from !== from || selection.to !== to) return false;
+        const closer = { '"': '"', "'": "'", "`": "`", "*": "*", "~": "~", "(": ")", "[": "]", "{": "}" }[text];
+        if (!closer) return false;
+        let styled = false;
+        view.state.doc.nodesBetween(from, to, (node) => {
+          styled ||= node.isText && node.marks.some((mark) => mark.type.name !== MARKDOWN_SOURCE_MARK);
+        });
+        if (styled) return false;
+        const marked = surroundSelectionWithMark(view.state, from, to, text);
+        if (marked) {
+          view.dispatch(marked);
+        } else {
+          const tr = view.state.tr.insertText(closer, to).insertText(text, from);
+          view.dispatch(tr.setSelection(TextSelection.create(tr.doc, from + 1, to + 1)));
+        }
+        return true;
+      },
+      handlePaste: (_view, event) => {
+        const clipboard = event.clipboardData;
+        const instance = editorRef.current;
+        if (!instance || !clipboard || clipboard.files.length > 0) return false;
+        const text = clipboard.getData("text/plain");
+        if (!text) return false;
+        return insertComposerMarkdown(instance, text, "paste");
+      },
+      clipboardTextSerializer: (_slice, view) =>
+        serializeSelection(view.state.doc, view.state.selection.from, view.state.selection.to),
+    },
+    onUpdate: ({ editor }) => {
+      setEmpty(editor.isEmpty);
+      const text = serializeEditorDoc(editor.state.doc).value;
+      if (text === lastValue.current) return;
+      lastValue.current = text;
+      current.current.onChange(text);
+      current.current.slash?.onQueryChange(readSlashQuery(text));
+    },
+  });
+  editorRef.current = editor;
+
+  React.useLayoutEffect(() => {
+    if (!editor) return;
+    editor.setOptions({ editable: !disabled, editorProps: { ...editor.options.editorProps, attributes: editorAttributes(props) } });
+  }, [editor, disabled, props]);
+
+  React.useLayoutEffect(() => {
+    if (!editor) return;
+    if (lastValue.current === value) {
+      current.current.slash?.onQueryChange(readSlashQuery(value));
+      return;
+    }
+    let cancelled = false;
+    queueMicrotask(() => {
+      if (cancelled || editor.isDestroyed) return;
+      lastValue.current = value;
+      editor.chain()
+        .setContent(buildDocJson(value), { emitUpdate: false })
+        .command(({ tr }) => {
+          tr.setSelection(Selection.atEnd(tr.doc));
+          tr.setMeta("addToHistory", false);
+          return true;
+        })
+        .run();
+      setEmpty(editor.isEmpty);
+      current.current.slash?.onQueryChange(readSlashQuery(value));
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [editor, value]);
+
+  React.useEffect(() => {
+    if (!editor || disabled || !autoFocus) return;
+    const active = editor.view.dom.ownerDocument.activeElement;
+    if (focusRequest !== undefined || !active?.matches("input, textarea, select, [contenteditable='true']")) {
+      focusEditor(editor);
+    }
+  }, [autoFocus, disabled, editor, focusRequest]);
+
+  React.useImperativeHandle(props.editorRef, () => ({
+    focus: () => {
+      if (editor) focusEditor(editor);
+    },
+    insertText: (text) => {
+      if (!editor || !text) return;
+      const selection = editor.view.hasFocus() ? editor.state.selection : Selection.atEnd(editor.state.doc);
+      insertComposerMarkdown(editor, text, undefined, selection);
+    },
+  }), [editor]);
 
   return (
-    <LexicalComposer initialConfig={initialConfig}>
-      <div
-        className={cn(
-          "relative [font-family:var(--font-composer,var(--font-sans))] [font-size:var(--font-size-prompt,0.875rem)] [@media(max-width:39.999rem)_and_(pointer:coarse)]:[font-size:max(var(--font-size-prompt,1rem),16px)]",
-          props.containerClassName,
-        )}
-      >
-        <PlainTextPlugin
-          contentEditable={
-            <ContentEditable
-              className={cn(
-                // The wrapper owns the appearance preference; keep everything else here.
-                "block max-h-50 min-h-17.5 w-full overflow-y-auto whitespace-pre-wrap wrap-break-word bg-transparent leading-relaxed text-foreground focus:outline-none",
-                props.className,
-              )}
-              data-testid="composer-editor"
-              id={props.id}
-              role="textbox"
-              aria-multiline="true"
-              aria-label={props.ariaLabel}
-              aria-placeholder={props.placeholder}
-              aria-describedby={props.ariaDescribedBy}
-              aria-disabled={disabled || undefined}
-              // While the slash menu is open the prompt is the thing being
-              // typed into and the list is the thing being chosen from, so the
-              // editor is what points at it: the menu itself never takes focus.
-              // `aria-expanded` is deliberately not here: it is not an
-              // attribute `role="textbox"` supports, and a scan is right to
-              // say so.
-              aria-controls={props.slashListId ?? undefined}
-              aria-activedescendant={props.slashActiveId ?? undefined}
-              placeholder={<span />}
-            />
-          }
-          placeholder={
-            <div className="pointer-events-none absolute inset-0 leading-relaxed text-placeholder/75">
-              {props.placeholder}
-            </div>
-          }
-          ErrorBoundary={LexicalErrorBoundary}
-        />
-        <ValuePlugin value={props.value} onChange={props.onChange} />
-        <EditablePlugin editable={!disabled} />
-        {/* Ahead of the two below: same priority, first registered wins, and
-            mount order is registration order. */}
-        {props.slash === undefined ? null : <SlashPlugin bridge={props.slash} />}
-        <SubmitPlugin onSubmit={props.onSubmit} enabled={!disabled} />
-        {props.onHistoryStep === undefined ? null : (
-          <PromptHistoryPlugin onHistoryStep={props.onHistoryStep} />
-        )}
-        <AutoFocusPlugin autoFocus={props.autoFocus === true && !disabled} focusRequest={props.focusRequest} />
-        {props.editorRef === undefined ? null : <HandlePlugin handle={props.editorRef} />}
-        <HistoryPlugin />
-      </div>
-    </LexicalComposer>
+    <div className={cn(
+      "relative [font-family:var(--font-composer,var(--font-sans))] [font-size:var(--font-size-prompt,0.875rem)] [@media(max-width:39.999rem)_and_(pointer:coarse)]:[font-size:max(var(--font-size-prompt,1rem),16px)]",
+      props.containerClassName,
+    )}>
+      <ComposerCodeBlockDisabled value={disabled}>
+        <EditorContent editor={editor} />
+      </ComposerCodeBlockDisabled>
+      {empty && (
+        <div aria-hidden="true" className="pointer-events-none absolute inset-0 leading-relaxed text-placeholder/75">
+          {props.placeholder}
+        </div>
+      )}
+    </div>
   );
 }

@@ -44,8 +44,8 @@ func TestNativeImplementationReviewPrecedesAcceptanceValidator(t *testing.T) {
 		unsatisfiable    bool
 	}{
 		{name: "separate source and acceptance passes reuse source receipt", validator: true, verdict: "pass"},
-		{name: "1245 production criterion publishes wait", validator: true, verdict: "pass", unsatisfiable: true},
-		{name: "1245 production criterion publishes wait over SSH", validator: true, verdict: "pass", unsatisfiable: true, ssh: true},
+		{name: "production criterion publishes actionable review", validator: true, verdict: "pass", unsatisfiable: true},
+		{name: "production criterion publishes actionable review over SSH", validator: true, verdict: "pass", unsatisfiable: true, ssh: true},
 		{name: "accepted audit reaches validator", validator: true, verdict: "pass", securityAudit: true},
 		{name: "accepted audit crosses SSH", validator: true, verdict: "pass", securityAudit: true, ssh: true},
 		{name: "accepted audit does not approve acceptance", validator: true, verdict: "pass", securityAudit: true, acceptanceRework: true},
@@ -161,8 +161,8 @@ func TestNativeImplementationReviewPrecedesAcceptanceValidator(t *testing.T) {
 			if !reflect.DeepEqual(events, want) {
 				t.Fatalf("native completion omitted or reordered independent review: got %v, want %v", events, want)
 			}
-			if test.unsatisfiable && (execution.validatorResult.Verdict != gate.ValidatorVerdictWait || !reflect.DeepEqual(execution.validatorResult.UnsatisfiableCriteria(), []string{criterion})) {
-				t.Fatalf("unsatisfiable acceptance did not publish wait with the exact criterion: %+v", execution.validatorResult)
+			if test.unsatisfiable && (execution.validatorResult.Verdict != gate.ValidatorVerdictRework || !reflect.DeepEqual(execution.validatorResult.UnsatisfiableCriteria(), []string{criterion})) {
+				t.Fatalf("unsatisfiable acceptance did not return to Rework with the exact criterion: %+v", execution.validatorResult)
 			}
 			if test.acceptanceRework && execution.validatorResult.Verdict != gate.ValidatorVerdictRework {
 				t.Fatalf("accepted security audit overrode independent acceptance: %+v", execution.validatorResult)

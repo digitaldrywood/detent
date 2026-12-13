@@ -8,6 +8,7 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubrecords"
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workspace"
 )
@@ -36,6 +37,13 @@ func (s *Service) Source(c echo.Context) error {
 		return s.deps.Error(c, hubapi.NotFound())
 	}
 	bundle, err := content.SourceBundle(ctx, scope.Organization, row, *version.Source)
+	permanent := hubrecords.IsPermanentArtifactCorruption(err)
+	if s.deps.OnSourceRead != nil && ctx.Err() == nil && (err == nil || permanent) {
+		s.deps.OnSourceRead(ctx, scope.Organization, row, err == nil)
+	}
+	if permanent {
+		return s.deps.Error(c, &hubapi.NativeError{Code: "change_source_unavailable", Message: "The retained Change source is missing or damaged", Status: http.StatusGone, PublicMessage: true})
+	}
 	if err != nil {
 		return s.deps.Error(c, err)
 	}

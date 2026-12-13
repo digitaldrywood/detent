@@ -12,12 +12,81 @@ import (
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
+const claimScheduledClassification = `-- name: ClaimScheduledClassification :execrows
+INSERT INTO scheduled_ci_classification_claims(organization_id,project_id,job_key,receipt_id,expires_at)
+VALUES ($1,$2,$3,$4,$5)
+ON CONFLICT (organization_id,project_id,job_key) DO UPDATE
+SET receipt_id=EXCLUDED.receipt_id, expires_at=EXCLUDED.expires_at
+WHERE scheduled_ci_classification_claims.expires_at <= $6
+`
+
+type ClaimScheduledClassificationParams struct {
+	OrganizationID tracker.OrganizationID
+	ProjectID      tracker.ProjectID
+	JobKey         string
+	ReceiptID      string
+	ExpiresAt      time.Time
+	AsOf           time.Time
+}
+
+func (q *Queries) ClaimScheduledClassification(ctx context.Context, arg ClaimScheduledClassificationParams) (int64, error) {
+	result, err := q.db.Exec(ctx, claimScheduledClassification,
+		arg.OrganizationID,
+		arg.ProjectID,
+		arg.JobKey,
+		arg.ReceiptID,
+		arg.ExpiresAt,
+		arg.AsOf,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const lockScheduledClassification = `-- name: LockScheduledClassification :one
+SELECT true FROM scheduled_ci_classification_claims
+WHERE organization_id=$1 AND project_id=$2 AND job_key=$3 AND receipt_id=$4
+  AND expires_at > $5
+FOR UPDATE
+`
+
+type LockScheduledClassificationParams struct {
+	OrganizationID tracker.OrganizationID
+	ProjectID      tracker.ProjectID
+	JobKey         string
+	ReceiptID      string
+	AsOf           time.Time
+}
+
+func (q *Queries) LockScheduledClassification(ctx context.Context, arg LockScheduledClassificationParams) (bool, error) {
+	row := q.db.QueryRow(ctx, lockScheduledClassification,
+		arg.OrganizationID,
+		arg.ProjectID,
+		arg.JobKey,
+		arg.ReceiptID,
+		arg.AsOf,
+	)
+	var column_1 bool
+	err := row.Scan(&column_1)
+	return column_1, err
+}
+
 const readScheduledDecision = `-- name: ReadScheduledDecision :one
-SELECT organization_id, project_id, repository, head_sha, run_id, run_attempt, job_id, outcome, target, reason, created_at FROM scheduled_ci_decisions
-WHERE organization_id=$1 AND project_id=$2 AND repository=$3 AND run_id=$4 AND run_attempt=$5 AND job_id=$6
+SELECT d.head_sha, d.outcome, d.target, d.reason, EXISTS (
+    SELECT 1 FROM scheduled_ci_classification_claims c
+    WHERE c.organization_id=d.organization_id AND c.project_id=d.project_id
+      AND c.job_key=$1 AND c.expires_at>$2
+) AS pending
+FROM scheduled_ci_decisions d
+WHERE d.organization_id=$3 AND d.project_id=$4
+  AND d.repository=$5 AND d.run_id=$6
+  AND d.run_attempt=$7 AND d.job_id=$8
 `
 
 type ReadScheduledDecisionParams struct {
+	JobKey         string
+	AsOf           time.Time
 	OrganizationID tracker.OrganizationID
 	ProjectID      tracker.ProjectID
 	Repository     string
@@ -26,8 +95,18 @@ type ReadScheduledDecisionParams struct {
 	JobID          string
 }
 
-func (q *Queries) ReadScheduledDecision(ctx context.Context, arg ReadScheduledDecisionParams) (ScheduledCiDecision, error) {
+type ReadScheduledDecisionRow struct {
+	HeadSHA string
+	Outcome string
+	Target  string
+	Reason  string
+	Pending bool
+}
+
+func (q *Queries) ReadScheduledDecision(ctx context.Context, arg ReadScheduledDecisionParams) (ReadScheduledDecisionRow, error) {
 	row := q.db.QueryRow(ctx, readScheduledDecision,
+		arg.JobKey,
+		arg.AsOf,
 		arg.OrganizationID,
 		arg.ProjectID,
 		arg.Repository,
@@ -35,21 +114,62 @@ func (q *Queries) ReadScheduledDecision(ctx context.Context, arg ReadScheduledDe
 		arg.RunAttempt,
 		arg.JobID,
 	)
-	var i ScheduledCiDecision
+	var i ReadScheduledDecisionRow
 	err := row.Scan(
-		&i.OrganizationID,
-		&i.ProjectID,
-		&i.Repository,
 		&i.HeadSHA,
-		&i.RunID,
-		&i.RunAttempt,
-		&i.JobID,
 		&i.Outcome,
 		&i.Target,
 		&i.Reason,
-		&i.CreatedAt,
+		&i.Pending,
 	)
 	return i, err
+}
+
+const releaseScheduledClassification = `-- name: ReleaseScheduledClassification :execrows
+DELETE FROM scheduled_ci_classification_claims
+WHERE organization_id=$1 AND project_id=$2 AND job_key=$3 AND receipt_id=$4
+ AND ($5::timestamptz IS NULL OR expires_at > $5)
+`
+
+type ReleaseScheduledClassificationParams struct {
+	OrganizationID tracker.OrganizationID
+	ProjectID      tracker.ProjectID
+	JobKey         string
+	ReceiptID      string
+	ValidAt        *time.Time
+}
+
+func (q *Queries) ReleaseScheduledClassification(ctx context.Context, arg ReleaseScheduledClassificationParams) (int64, error) {
+	result, err := q.db.Exec(ctx, releaseScheduledClassification,
+		arg.OrganizationID,
+		arg.ProjectID,
+		arg.JobKey,
+		arg.ReceiptID,
+		arg.ValidAt,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const scheduledCIProjectStorage = `-- name: ScheduledCIProjectStorage :one
+SELECT COALESCE((
+    SELECT collaboration_bytes FROM scheduled_ci_project_storage
+    WHERE organization_id=$1 AND project_id=$2
+),0)::bigint AS collaboration_bytes
+`
+
+type ScheduledCIProjectStorageParams struct {
+	OrganizationID tracker.OrganizationID
+	ProjectID      tracker.ProjectID
+}
+
+func (q *Queries) ScheduledCIProjectStorage(ctx context.Context, arg ScheduledCIProjectStorageParams) (int64, error) {
+	row := q.db.QueryRow(ctx, scheduledCIProjectStorage, arg.OrganizationID, arg.ProjectID)
+	var collaboration_bytes int64
+	err := row.Scan(&collaboration_bytes)
+	return collaboration_bytes, err
 }
 
 const scheduledLandedWorkItems = `-- name: ScheduledLandedWorkItems :many
@@ -83,27 +203,28 @@ func (q *Queries) ScheduledLandedWorkItems(ctx context.Context, arg ScheduledLan
 	return items, nil
 }
 
-const storeScheduledDecision = `-- name: StoreScheduledDecision :exec
-INSERT INTO scheduled_ci_decisions(organization_id,project_id,repository,head_sha,run_id,run_attempt,job_id,outcome,target,reason,created_at)
-VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT DO NOTHING
+const storeScheduledDecision = `-- name: StoreScheduledDecision :execrows
+INSERT INTO scheduled_ci_decisions(organization_id,project_id,repository,head_sha,run_id,run_attempt,job_id,outcome,target,reason,created_at,collaboration_bytes)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) ON CONFLICT DO NOTHING
 `
 
 type StoreScheduledDecisionParams struct {
-	OrganizationID tracker.OrganizationID
-	ProjectID      tracker.ProjectID
-	Repository     string
-	HeadSHA        string
-	RunID          string
-	RunAttempt     string
-	JobID          string
-	Outcome        string
-	Target         string
-	Reason         string
-	CreatedAt      time.Time
+	OrganizationID     tracker.OrganizationID
+	ProjectID          tracker.ProjectID
+	Repository         string
+	HeadSHA            string
+	RunID              string
+	RunAttempt         string
+	JobID              string
+	Outcome            string
+	Target             string
+	Reason             string
+	CreatedAt          time.Time
+	CollaborationBytes int64
 }
 
-func (q *Queries) StoreScheduledDecision(ctx context.Context, arg StoreScheduledDecisionParams) error {
-	_, err := q.db.Exec(ctx, storeScheduledDecision,
+func (q *Queries) StoreScheduledDecision(ctx context.Context, arg StoreScheduledDecisionParams) (int64, error) {
+	result, err := q.db.Exec(ctx, storeScheduledDecision,
 		arg.OrganizationID,
 		arg.ProjectID,
 		arg.Repository,
@@ -115,6 +236,59 @@ func (q *Queries) StoreScheduledDecision(ctx context.Context, arg StoreScheduled
 		arg.Target,
 		arg.Reason,
 		arg.CreatedAt,
+		arg.CollaborationBytes,
 	)
-	return err
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const updateScheduledDecision = `-- name: UpdateScheduledDecision :one
+WITH previous AS (
+    SELECT s.organization_id,s.project_id,s.repository,s.run_id,s.run_attempt,s.job_id,s.collaboration_bytes
+    FROM scheduled_ci_decisions s
+    WHERE s.organization_id=$5 AND s.project_id=$6 AND s.repository=$7
+      AND s.run_id=$8 AND s.run_attempt=$9 AND s.job_id=$10 AND s.head_sha=$11
+    FOR UPDATE
+)
+UPDATE scheduled_ci_decisions d
+SET outcome=$1,target=$2,reason=$3,collaboration_bytes=$4
+FROM previous p
+WHERE (d.organization_id,d.project_id,d.repository,d.run_id,d.run_attempt,d.job_id)
+    = (p.organization_id,p.project_id,p.repository,p.run_id,p.run_attempt,p.job_id)
+RETURNING p.collaboration_bytes
+`
+
+type UpdateScheduledDecisionParams struct {
+	Outcome            string
+	Target             string
+	Reason             string
+	CollaborationBytes int64
+	OrganizationID     tracker.OrganizationID
+	ProjectID          tracker.ProjectID
+	Repository         string
+	RunID              string
+	RunAttempt         string
+	JobID              string
+	HeadSHA            string
+}
+
+func (q *Queries) UpdateScheduledDecision(ctx context.Context, arg UpdateScheduledDecisionParams) (int64, error) {
+	row := q.db.QueryRow(ctx, updateScheduledDecision,
+		arg.Outcome,
+		arg.Target,
+		arg.Reason,
+		arg.CollaborationBytes,
+		arg.OrganizationID,
+		arg.ProjectID,
+		arg.Repository,
+		arg.RunID,
+		arg.RunAttempt,
+		arg.JobID,
+		arg.HeadSHA,
+	)
+	var collaboration_bytes int64
+	err := row.Scan(&collaboration_bytes)
+	return collaboration_bytes, err
 }

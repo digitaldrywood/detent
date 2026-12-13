@@ -44,11 +44,19 @@ func TestTickRejectsRemovedPullRequestAssociation(t *testing.T) {
 			issue := autoPromoteTickIssue("I_2238", []string{"bug"}, &connector.PullRequest{Number: 2239, State: prState, CIStatus: "pending"})
 			issue.State = "Todo"
 			tracker := &associationTestConnector{autoPromoteTickConnector: autoPromoteTickConnector{stateIssues: []connector.Issue{issue}}}
-			orch := &Orchestrator{cfg: cfg, connector: tracker}
+			runner := newWorkerHostRunner()
+			orch := &Orchestrator{cfg: cfg, connector: tracker, supervisor: newTestSupervisor(t, runner, cfg)}
 			state := newState(cfg)
 			orch.tick(t.Context(), &state, time.Now())
-			if len(tracker.updates) != 0 {
-				t.Fatalf("unrelated PR changed Todo lane: %#v", tracker.updates)
+			if _, running := state.Running[issue.ID]; !running {
+				t.Fatal("removed PR association prevented implementation")
+			}
+			request := receiveWorkerHostRunRequest(t, runner.started)
+			if request.Issue.PullRequest != nil || request.Issue.PRNumber != nil {
+				t.Fatal("dispatched with removed PR association")
+			}
+			if len(tracker.updates) != 1 || tracker.updates[0].state != "In Progress" {
+				t.Fatalf("unrelated PR changed implementation lane: %#v", tracker.updates)
 			}
 		})
 	}
@@ -131,8 +139,10 @@ func TestTickRecoversNoAttemptStaleTodoReview(t *testing.T) {
 				tracker.stateIssues[0].PullRequest = &connector.PullRequest{Number: 2239, State: "MERGED"}
 				tracker.fresh = connector.Issue{PRNumber: new(2239), PRRepository: workAttemptRepository(issue), PullRequest: tracker.stateIssues[0].PullRequest}
 				state = newState(cfg)
+				runner := newWorkerHostRunner()
+				orch.supervisor = newTestSupervisor(t, runner, cfg)
 				orch.tick(t.Context(), &state, mutated.Add(9*time.Minute))
-				if len(tracker.updates) != 1 {
+				if _, running := state.Running[issue.ID]; !running || len(tracker.updates) != 2 || tracker.updates[1].state != "In Progress" {
 					t.Fatalf("recovered issue oscillated after restart: %#v", tracker.updates)
 				}
 			}
@@ -149,10 +159,11 @@ func TestAssociationRevalidationFailurePreservesLanes(t *testing.T) {
 			issue := autoPromoteTickIssue("I_2238", []string{"bug"}, &connector.PullRequest{Number: 2239, State: "MERGED"})
 			issue.State = lane
 			tracker := &associationTestConnector{autoPromoteTickConnector: autoPromoteTickConnector{stateIssues: []connector.Issue{issue}}, err: errors.New("lookup failed")}
-			orch := &Orchestrator{cfg: cfg, connector: tracker}
+			runner := newWorkerHostRunner()
+			orch := &Orchestrator{cfg: cfg, connector: tracker, supervisor: newTestSupervisor(t, runner, cfg)}
 			state := newState(cfg)
 			orch.tick(t.Context(), &state, time.Now())
-			if len(tracker.updates) != 0 {
+			if len(tracker.updates) != 0 && (lane != "Todo" || len(tracker.updates) != 1 || tracker.updates[0].state != "In Progress") {
 				t.Fatalf("failed refresh changed lane: %#v", tracker.updates)
 			}
 		})

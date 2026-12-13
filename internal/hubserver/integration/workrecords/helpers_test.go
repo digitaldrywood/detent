@@ -103,6 +103,32 @@ func (m *memoryRunDetails) uploadCount() int {
 	return m.uploads
 }
 
+func (m *memoryRunDetails) setFail(fail bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.fail = fail
+}
+
+func (m *memoryRunDetails) setBeforeRead(fn func(context.Context) error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.beforeRead = fn
+}
+
+func (m *memoryRunDetails) setAfterStore(fn func(attachment.ArchiveReference)) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.afterStore = fn
+}
+
+func (m *memoryRunDetails) resetHooks() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.fail = false
+	m.beforeRead = nil
+	m.afterStore = nil
+}
+
 func humanWorkflowFixtureStates() []tracker.NativeState {
 	states := hubfixture.States()
 	states[2].Transitions = append(states[2].Transitions, "Rework", "Cancelled", "Blocked")

@@ -306,9 +306,9 @@ export function IssueAskPanel({
       )}
       <p data-testid="issue-ask-context" className="px-4 pb-3 text-xs text-muted-foreground">
         {finding && (ask.selected !== null || attached)
-          ? "Luna checks this finding against project evidence you can access. Only you see this chat."
+          ? "Chat checks this finding against project evidence you can access. Only you see this chat."
           : ask.selected !== null || attached
-          ? "Luna reads this issue's body, comments, history, runs and pull request on every turn. Only you see this chat."
+          ? "Chat reads this issue's body, comments, history, runs and pull request on every turn. Only you see this chat."
           : "Only you see this project-wide chat."}
       </p>
     </section>

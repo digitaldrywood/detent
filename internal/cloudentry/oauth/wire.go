@@ -6,6 +6,21 @@ const Scope = "detent:mcp"
 
 const ScopeCLI = "detent:cli"
 
+const DeviceGrantType = "urn:ietf:params:oauth:grant-type:device_code"
+
+const DeviceLifetime = 10 * time.Minute
+
+const DevicePollInterval = 5 * time.Second
+
+type DeviceAuthorization struct {
+	DeviceCode              string `json:"device_code"`
+	UserCode                string `json:"user_code"`
+	VerificationURI         string `json:"verification_uri"`
+	VerificationURIComplete string `json:"verification_uri_complete"`
+	ExpiresIn               int    `json:"expires_in"`
+	Interval                int    `json:"interval"`
+}
+
 const AccessPrefix = "oauth_access_"
 
 const AccessLifetime = time.Hour
@@ -46,12 +61,14 @@ type GrantPage struct {
 }
 
 type TokenResponse struct {
-	AccessToken      string `json:"access_token"`
-	TokenType        string `json:"token_type"`
-	ExpiresIn        int    `json:"expires_in"`
-	RefreshToken     string `json:"refresh_token"`
-	Scope            string `json:"scope"`
-	OrganizationID   string `json:"organization_id,omitempty"`
-	OrganizationName string `json:"organization_name,omitempty"`
-	OrganizationURL  string `json:"organization_url,omitempty"`
+	AccessToken      string   `json:"access_token"`
+	TokenType        string   `json:"token_type"`
+	ExpiresIn        int      `json:"expires_in"`
+	RefreshToken     string   `json:"refresh_token"`
+	Scope            string   `json:"scope"`
+	OrganizationID   string   `json:"organization_id,omitempty"`
+	OrganizationName string   `json:"organization_name,omitempty"`
+	OrganizationURL  string   `json:"organization_url,omitempty"`
+	RunnerScope      string   `json:"runner_scope,omitempty"`
+	RunnerProjectIDs []string `json:"runner_project_ids,omitempty"`
 }
