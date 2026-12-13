@@ -658,6 +658,7 @@ func (s *Service) checkRunnerWaitForChanges(
 				}
 				isOccupiedRevived := slices.Contains(d.ChangedFields, "occupied_slots_revived")
 				isOccupiedExpired := slices.Contains(d.ChangedFields, "occupied_slots_expired")
+				isConnectionStatusPrior := slices.Contains(d.ChangedFields, "connection_status_prior")
 
 				nextObs := runnerstore.ObservedState{
 					ConnectionStatus:       workingStates[idx].ConnectionStatus,
@@ -668,6 +669,11 @@ func (s *Service) checkRunnerWaitForChanges(
 				}
 				if d.ConnectionStatus != nil {
 					nextObs.ConnectionStatus = *d.ConnectionStatus
+				}
+				if isConnectionStatusPrior && hadDelta[idx] && workingStates[idx].ConnectionStatus != nextObs.ConnectionStatus {
+					resyncRequired, resyncReason, since, workingStates = true, "history_gap", head.Sequence, currentStates
+					changes = []operatortool.RunnerChange{}
+					break
 				}
 				if d.RoutingState != nil {
 					nextObs.RoutingState = *d.RoutingState

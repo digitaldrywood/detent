@@ -56,6 +56,12 @@ func (h runnerEventHost) QueueBoardDeltas(batch *pgx.Batch) (bool, func(context.
 	return true, h.session.queueBoardDeltas(batch)
 }
 
+func (h runnerEventHost) MarkRunnerOccupiedSlots(runnerID string) {
+	if tracker := h.session.activeRunnerChangeTracker(); tracker != nil {
+		tracker.MarkOccupiedSlots(runnerID, false)
+	}
+}
+
 func (h runnerEventHost) AttemptReceiptSequences(ctx context.Context, id string, sequences []int64) ([]int64, error) {
 	return h.session.AttemptReceiptSequences(ctx, id, sequences)
 }

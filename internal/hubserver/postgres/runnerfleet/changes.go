@@ -78,6 +78,17 @@ func (t *ChangeTracker) MarkConnectionStatus(runnerID, priorStatus, nextStatus s
 	e.addField("connection_status")
 }
 
+func (t *ChangeTracker) MarkPriorConnectionStatus(runnerID, priorStatus string) {
+	e := t.entry(runnerID)
+	if e == nil || priorStatus == "" {
+		return
+	}
+	if e.priorConnectionStatus == nil {
+		v := priorStatus
+		e.priorConnectionStatus = &v
+	}
+}
+
 func (t *ChangeTracker) MarkRoutingState(runnerID, routingState string) {
 	e := t.entry(runnerID)
 	if e == nil || routingState == "" {
@@ -337,11 +348,11 @@ func (t *ChangeTracker) Flush(ctx context.Context, tx pgcore.Transaction, now ti
 		if e == nil || len(e.fields) == 0 {
 			continue
 		}
-		if e.priorConnectionStatus != nil && e.connectionStatus != nil && *e.priorConnectionStatus != *e.connectionStatus && *e.connectionStatus == "online" {
+		if e.priorConnectionStatus != nil && (e.connectionStatus == nil || (*e.priorConnectionStatus != *e.connectionStatus && *e.connectionStatus == "online")) {
 			priorDelta := runnerstore.ChangeDelta{
 				RunnerID:         id,
 				ConnectionStatus: e.priorConnectionStatus,
-				ChangedFields:    []string{"connection_status"},
+				ChangedFields:    []string{"connection_status", "connection_status_prior"},
 				OccurredAt:       now,
 			}
 			if err := insertRunnerChangeDelta(ctx, tx, priorDelta, &head); err != nil {
@@ -507,35 +518,54 @@ func runnerTokenStatus(ctx context.Context, tx pgcore.Transaction, tokenID strin
 	return revoked, createdAt, expires, nil
 }
 
-func runnerRoutingSnapshot(ctx context.Context, tx pgcore.Transaction, runnerID string) (string, int64, runnerstore.Availability, bool, error) {
-	var state string
-	var capacityLimit int64
-	var avail runnerstore.Availability
+type routingSnapshot struct {
+	state           string
+	capacityLimit   int64
+	avail           runnerstore.Availability
+	lastHeartbeatAt time.Time
+	expiresAt       time.Time
+	removedAt       *time.Time
+	tokenID         string
+	createdAt       time.Time
+}
+
+func runnerRoutingSnapshot(ctx context.Context, tx pgcore.Transaction, runnerID string) (routingSnapshot, bool, error) {
+	var snap routingSnapshot
+	var removedAt pgtype.Timestamptz
 	var windows, slotKeys []string
 	var slotValues []int64
 	err := tx.DB.QueryRow(ctx,
 		`SELECT r.state,r.capacity_limit,r.availability_timezone,r.availability_hard_deadline,
+		        r.last_heartbeat_at,r.expires_at,r.removed_at,r.token_id,r.created_at,
 		        ARRAY(SELECT window_spec FROM runner_availability_windows w WHERE w.organization_id=r.organization_id AND w.runner_id=r.runner_id ORDER BY position),
 		        ARRAY(SELECT slot_key FROM runner_availability_window_slots w WHERE w.organization_id=r.organization_id AND w.runner_id=r.runner_id ORDER BY slot_key),
 		        ARRAY(SELECT capacity FROM runner_availability_window_slots w WHERE w.organization_id=r.organization_id AND w.runner_id=r.runner_id ORDER BY slot_key)
 		 FROM runner_identities r
 		 WHERE r.organization_id=$1 AND r.runner_id=$2`,
 		tx.Organization, runnerID,
-	).Scan(&state, &capacityLimit, &avail.Timezone, &avail.HardDeadline, &windows, &slotKeys, &slotValues)
+	).Scan(
+		&snap.state, &snap.capacityLimit, &snap.avail.Timezone, &snap.avail.HardDeadline,
+		&snap.lastHeartbeatAt, &snap.expiresAt, &removedAt, &snap.tokenID, &snap.createdAt,
+		&windows, &slotKeys, &slotValues,
+	)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return "", 0, runnerstore.Availability{}, false, nil
+		return routingSnapshot{}, false, nil
 	}
 	if err != nil {
-		return "", 0, runnerstore.Availability{}, false, pgcore.MapError(ctx, err)
+		return routingSnapshot{}, false, pgcore.MapError(ctx, err)
 	}
-	avail.Windows = windows
+	if removedAt.Valid {
+		t := removedAt.Time
+		snap.removedAt = &t
+	}
+	snap.avail.Windows = windows
 	if len(slotKeys) > 0 {
-		avail.WindowSlots = make(map[string]int, len(slotKeys))
+		snap.avail.WindowSlots = make(map[string]int, len(slotKeys))
 		for i, key := range slotKeys {
-			avail.WindowSlots[key] = int(slotValues[i])
+			snap.avail.WindowSlots[key] = int(slotValues[i])
 		}
 	}
-	return state, capacityLimit, avail, true, nil
+	return snap, true, nil
 }
 
 func recordIdentityChanges(ctx context.Context, tx pgcore.Transaction, prevHeartbeat, prevExpiresAt time.Time, prevRemovedAt *time.Time, prevState string, prevCapacity int64, row runnerstore.Identity, now time.Time, tracker *ChangeTracker) error {
@@ -546,6 +576,7 @@ func recordIdentityChanges(ctx context.Context, tx pgcore.Transaction, prevHeart
 	if len(fields) == 0 {
 		return nil
 	}
+	connMarked := false
 	if slices.Contains(fields, "connection_status") {
 		credRevoked, credCreatedAt, credExpiresAt, err := runnerTokenStatus(ctx, tx, row.TokenID, row.CreatedAt)
 		if err != nil {
@@ -555,20 +586,31 @@ func recordIdentityChanges(ctx context.Context, tx pgcore.Transaction, prevHeart
 		nextStatus := runnerstore.ObserveConnectionStatus(row.LastHeartbeatAt, row.ExpiresAt, row.RemovedAt, credRevoked, credCreatedAt, credExpiresAt, now)
 		if priorStatus != nextStatus {
 			tracker.MarkConnectionStatus(row.RunnerID, priorStatus, nextStatus)
+			connMarked = true
 		}
 	}
 	if slices.Contains(fields, "routing_state") || slices.Contains(fields, "configured_slots") {
-		_, _, avail, ok, err := runnerRoutingSnapshot(ctx, tx, row.RunnerID)
+		snap, ok, err := runnerRoutingSnapshot(ctx, tx, row.RunnerID)
 		if err != nil {
 			return err
 		}
 		if ok {
-			routingState, configuredSlots := runnerstore.ObserveRouting(row.State, row.CapacityLimit, avail, now)
+			routingState, configuredSlots := runnerstore.ObserveRouting(row.State, row.CapacityLimit, snap.avail, now)
 			if slices.Contains(fields, "routing_state") {
 				tracker.MarkRoutingState(row.RunnerID, routingState)
 			}
 			if slices.Contains(fields, "configured_slots") {
 				tracker.MarkConfiguredSlots(row.RunnerID, configuredSlots)
+			}
+			if !connMarked {
+				credRevoked, credCreatedAt, credExpiresAt, err := runnerTokenStatus(ctx, tx, row.TokenID, row.CreatedAt)
+				if err != nil {
+					return err
+				}
+				currentConn := runnerstore.ObserveConnectionStatus(row.LastHeartbeatAt, row.ExpiresAt, row.RemovedAt, credRevoked, credCreatedAt, credExpiresAt, now)
+				if currentConn != "online" {
+					tracker.MarkPriorConnectionStatus(row.RunnerID, currentConn)
+				}
 			}
 		}
 	}
@@ -654,13 +696,11 @@ func UpdateHeartbeatIdentityTracked(ctx context.Context, tx pgcore.Transaction, 
 }
 
 func UpdateRunnerRoutingTracked(ctx context.Context, tx pgcore.Transaction, expectedRevision int64, row runnerstore.Identity, now time.Time, tracker *ChangeTracker) error {
-	var prevState string
-	var prevCapacity int64
-	var prevAvail runnerstore.Availability
+	var snap routingSnapshot
 	hasPrev := false
 	if tracker != nil {
 		var err error
-		prevState, prevCapacity, prevAvail, hasPrev, err = runnerRoutingSnapshot(ctx, tx, row.RunnerID)
+		snap, hasPrev, err = runnerRoutingSnapshot(ctx, tx, row.RunnerID)
 		if err != nil {
 			return err
 		}
@@ -671,17 +711,31 @@ func UpdateRunnerRoutingTracked(ctx context.Context, tx pgcore.Transaction, expe
 	if tracker == nil || !hasPrev {
 		return nil
 	}
-	beforeRouting, beforeSlots := runnerstore.ObserveRouting(prevState, prevCapacity, prevAvail, now)
+	beforeRouting, beforeSlots := runnerstore.ObserveRouting(snap.state, snap.capacityLimit, snap.avail, now)
 	normalized := row.Normalized()
 	afterRouting, afterSlots := runnerstore.ObserveRouting(normalized.State, normalized.CapacityLimit, normalized.Availability, now)
+	changed := false
 	if beforeRouting != afterRouting {
 		tracker.MarkRoutingState(row.RunnerID, afterRouting)
+		changed = true
 	}
 	if beforeSlots != afterSlots {
 		tracker.MarkConfiguredSlots(row.RunnerID, afterSlots)
+		changed = true
 	}
-	if !availabilityEqual(prevAvail, normalized.Availability) {
+	if !availabilityEqual(snap.avail, normalized.Availability) {
 		tracker.MarkAvailabilitySchedule(row.RunnerID)
+		changed = true
+	}
+	if changed {
+		credRevoked, credCreatedAt, credExpiresAt, err := runnerTokenStatus(ctx, tx, snap.tokenID, snap.createdAt)
+		if err != nil {
+			return err
+		}
+		currentConn := runnerstore.ObserveConnectionStatus(snap.lastHeartbeatAt, snap.expiresAt, snap.removedAt, credRevoked, credCreatedAt, credExpiresAt, now)
+		if currentConn != "online" {
+			tracker.MarkPriorConnectionStatus(row.RunnerID, currentConn)
+		}
 	}
 	return nil
 }

@@ -944,6 +944,129 @@ func TestWaitForRunnerChangesOfflineAndReconnect(t *testing.T) {
 	if directRevoked.ResyncRequired || len(directRevoked.Changes) != 1 || directRevoked.Changes[0].ConnectionStatus != "revoked" || !slices.Contains(directRevoked.Changes[0].ChangedFields, "connection_status") {
 		t.Fatalf("direct online-then-revoked replay = %+v, want single connection_status=revoked change", directRevoked)
 	}
+
+	r5 := seedWaitRunner(t, h, "offline_routing_reconnect_5", 2, "0.210.0")
+	r5BootReply, err := waitMCPCallWithContext(t.Context(), h.Handler(), mcpPath, token, operatortool.WaitForChangesArguments{
+		RunnerIDs:      []string{r5.runnerID},
+		TimeoutSeconds: &zero,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r5Boot := decodeRunnerWaitMCPResult(t, r5BootReply)
+
+	clk.Advance(runnerauth.HeartbeatTimeout + time.Second)
+	if err := h.Repository.WriteTenant(t.Context(), h.Primary, corestore.Serving, func(w tenantstore.Writer) error {
+		id, err := w.RunnerIdentity(t.Context(), r5.runnerID)
+		if err != nil {
+			return err
+		}
+		id.State = "draining"
+		return w.UpdateRunnerRouting(t.Context(), id.Revision, id)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	clk.Advance(10 * time.Second)
+	if err := h.Repository.WriteTenant(t.Context(), h.Primary, corestore.Serving, func(w tenantstore.Writer) error {
+		id, err := w.RunnerIdentity(t.Context(), r5.runnerID)
+		if err != nil {
+			return err
+		}
+		id.LastHeartbeatAt = clk.Now()
+		return w.UpdateRunnerIdentity(t.Context(), id)
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	r5ReplayReply, err := waitMCPCallWithContext(t.Context(), h.Handler(), mcpPath, token, operatortool.WaitForChangesArguments{
+		RunnerIDs:      []string{r5.runnerID},
+		Cursor:         r5Boot.Cursor,
+		TimeoutSeconds: &zero,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r5Replayed := decodeRunnerWaitMCPResult(t, r5ReplayReply)
+	if r5Replayed.ResyncRequired || len(r5Replayed.Changes) != 3 {
+		t.Fatalf("offline-routing-reconnect replay = %+v, want 3 ordered changes (offline/active, offline/draining, online/draining)", r5Replayed)
+	}
+	if r5Replayed.Changes[0].ConnectionStatus != "offline" || r5Replayed.Changes[0].RoutingState != "active" || !slices.Contains(r5Replayed.Changes[0].ChangedFields, "connection_status") {
+		t.Fatalf("r5 change[0] = %+v, want offline/active", r5Replayed.Changes[0])
+	}
+	if r5Replayed.Changes[1].ConnectionStatus != "offline" || r5Replayed.Changes[1].RoutingState != "draining" || !slices.Contains(r5Replayed.Changes[1].ChangedFields, "routing_state") {
+		t.Fatalf("r5 change[1] = %+v, want offline/draining", r5Replayed.Changes[1])
+	}
+	if r5Replayed.Changes[2].ConnectionStatus != "online" || r5Replayed.Changes[2].RoutingState != "draining" || !slices.Contains(r5Replayed.Changes[2].ChangedFields, "connection_status") {
+		t.Fatalf("r5 change[2] = %+v, want online/draining", r5Replayed.Changes[2])
+	}
+	if r5Replayed.Changes[0].Sequence >= r5Replayed.Changes[1].Sequence || r5Replayed.Changes[1].Sequence >= r5Replayed.Changes[2].Sequence {
+		t.Fatalf("r5 sequences = %d, %d, %d; want strictly increasing", r5Replayed.Changes[0].Sequence, r5Replayed.Changes[1].Sequence, r5Replayed.Changes[2].Sequence)
+	}
+	r5AfterReply, err := waitMCPCallWithContext(t.Context(), h.Handler(), mcpPath, token, operatortool.WaitForChangesArguments{
+		RunnerIDs:      []string{r5.runnerID},
+		Cursor:         r5Replayed.Cursor,
+		TimeoutSeconds: &zero,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r5After := decodeRunnerWaitMCPResult(t, r5AfterReply)
+	if r5After.ResyncRequired || len(r5After.Changes) != 0 {
+		t.Fatalf("after r5 replay = %+v, want idle", r5After)
+	}
+
+	r6 := seedWaitRunner(t, h, "offline_release_reconnect_6", 2, "0.210.0")
+	r6BootReply, err := waitMCPCallWithContext(t.Context(), h.Handler(), mcpPath, token, operatortool.WaitForChangesArguments{
+		RunnerIDs:      []string{r6.runnerID},
+		TimeoutSeconds: &zero,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r6Boot := decodeRunnerWaitMCPResult(t, r6BootReply)
+
+	clk.Advance(runnerauth.HeartbeatTimeout + time.Second)
+	if err := h.Repository.WriteTenant(t.Context(), h.Primary, corestore.Serving, func(w tenantstore.Writer) error {
+		return w.ReplaceRunnerUpdateObservation(t.Context(), r6.runnerID, makeVerifiedUpdateObservation("0.211.0", clk.Now()))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	clk.Advance(10 * time.Second)
+	if err := h.Repository.WriteTenant(t.Context(), h.Primary, corestore.Serving, func(w tenantstore.Writer) error {
+		id, err := w.RunnerIdentity(t.Context(), r6.runnerID)
+		if err != nil {
+			return err
+		}
+		id.LastHeartbeatAt = clk.Now()
+		return w.UpdateRunnerIdentity(t.Context(), id)
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	r6ReplayReply, err := waitMCPCallWithContext(t.Context(), h.Handler(), mcpPath, token, operatortool.WaitForChangesArguments{
+		RunnerIDs:      []string{r6.runnerID},
+		Cursor:         r6Boot.Cursor,
+		TimeoutSeconds: &zero,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r6Replayed := decodeRunnerWaitMCPResult(t, r6ReplayReply)
+	if !r6Replayed.ResyncRequired || r6Replayed.ResyncReason != "history_gap" || r6Replayed.Cursor == "" || len(r6Replayed.Changes) != 0 {
+		t.Fatalf("offline-release-reconnect replay = %+v, want resync_required=true reason=history_gap with usable cursor", r6Replayed)
+	}
+	r6AfterReply, err := waitMCPCallWithContext(t.Context(), h.Handler(), mcpPath, token, operatortool.WaitForChangesArguments{
+		RunnerIDs:      []string{r6.runnerID},
+		Cursor:         r6Replayed.Cursor,
+		TimeoutSeconds: &zero,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r6After := decodeRunnerWaitMCPResult(t, r6AfterReply)
+	if r6After.ResyncRequired || len(r6After.Changes) != 0 {
+		t.Fatalf("after r6 resync = %+v, want idle", r6After)
+	}
 }
 
 func TestWaitForRunnerChangesAccessControlAndRevocation(t *testing.T) {
