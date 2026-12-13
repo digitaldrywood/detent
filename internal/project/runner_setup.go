@@ -1672,8 +1672,9 @@ func (s *RunnerSetup) Prepare(ctx context.Context, cfg globalconfig.Project) (er
 		}
 	}
 
+	execContent := content
 	if useRevisionCheckout {
-		execDir, cleanup, err = prepareRunnerSetupRevisionCheckout(ctx, repoDir, sourceCheckoutRoot, gitCommonDir, managedWorktreeDir, hashRevision, hooks.RunnerSetup, s.logger)
+		execDir, execContent, cleanup, err = prepareRunnerSetupRevisionCheckout(ctx, repoDir, sourceCheckoutRoot, gitCommonDir, managedWorktreeDir, hashRevision, hooks.RunnerSetup, s.logger)
 		if err != nil {
 			return err
 		}
@@ -1686,7 +1687,7 @@ func (s *RunnerSetup) Prepare(ctx context.Context, cfg globalconfig.Project) (er
 
 	setupCtx, cancel := context.WithTimeout(ctx, time.Duration(hooks.TimeoutMS)*time.Millisecond)
 	defer cancel()
-	cmd := commandshell.Command(setupCtx, string(content), hooks.Shell)
+	cmd := commandshell.Command(setupCtx, string(execContent), hooks.Shell)
 	procgroup.Configure(setupCtx, cmd)
 	cmd.Dir = execDir
 	cmd.Env = runnerSetupGitEnv()
@@ -1778,12 +1779,25 @@ func runnerSetupCheckoutRoot(ctx context.Context, dir string) string {
 
 func runnerSetupSafePathLabel(raw string) string {
 	s := filepath.ToSlash(strings.TrimSpace(raw))
-	if safe := runnerSetupSafeRelPath(s); safe != "" {
-		if sanitizeRunnerSetupOutput(safe) == safe {
-			return safe
+	s = strings.TrimPrefix(s, "./")
+	if s == "" || len(s) > 128 {
+		return "[redacted]"
+	}
+	if strings.HasPrefix(s, "-") || strings.HasPrefix(s, "/") || strings.Contains(s, "..") {
+		return "[redacted]"
+	}
+	if !runnerSetupSafePathChars.MatchString(s) || runnerSetupSecretPathFragment.MatchString(s) {
+		return "[redacted]"
+	}
+	for seg := range strings.SplitSeq(s, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return "[redacted]"
 		}
 	}
-	return "[redacted]"
+	if sanitizeRunnerSetupOutput(s) != s {
+		return "[redacted]"
+	}
+	return s
 }
 
 type runnerSetupTreeEntry struct {
@@ -1920,7 +1934,7 @@ func readRunnerSetupFromGitDir(ctx context.Context, sourceDir, gitDir, revision,
 			namesByPath := runnerSetupSubmoduleNamesByPath(ctx, gitDir, revision)
 			subGitDir, _ := resolveRunnerSetupSubmoduleGitDir(ctx, sourceDir, gitDir, namesByPath[candidate], candidate, entry.oid)
 			if subGitDir == "" {
-				return nil, fmt.Errorf("submodule %q commit %s is unavailable in local repository", candidate, entry.oid)
+				return nil, fmt.Errorf("submodule %q commit %s is unavailable in local repository", runnerSetupSafePathLabel(candidate), entry.oid)
 			}
 			subSourceDir := ""
 			if sourceDir != "" {
@@ -1963,13 +1977,13 @@ func runnerSetupManagedWorktreeDir(gitCommonDir, runnerID, projectID string) str
 	return filepath.Join(gitCommonDir, "detent-runner-setup-"+runnerSetupOwnerKey(runnerID, projectID))
 }
 
-func prepareRunnerSetupRevisionCheckout(ctx context.Context, repoDir, sourceCheckoutRoot, gitCommonDir, worktreeDir, revision, script string, logger *slog.Logger) (string, func(), error) {
+func prepareRunnerSetupRevisionCheckout(ctx context.Context, repoDir, sourceCheckoutRoot, gitCommonDir, worktreeDir, revision, script string, logger *slog.Logger) (string, []byte, func(), error) {
 	unlock, err := runnerSetupSourceLock(ctx, gitCommonDir)
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return "", nil, fmt.Errorf("lock runner project repository: %w", err)
+			return "", nil, nil, fmt.Errorf("lock runner project repository: %w", err)
 		}
-		return "", nil, fmt.Errorf("lock runner project repository: %s", sanitizeRunnerSetupOutput(err.Error()))
+		return "", nil, nil, fmt.Errorf("lock runner project repository: %s", sanitizeRunnerSetupOutput(err.Error()))
 	}
 	retiredDir, detachErr := detachRunnerSetupWorktreeLocked(ctx, worktreeDir, gitCommonDir, "", logger)
 	var addErr error
@@ -1983,10 +1997,10 @@ func prepareRunnerSetupRevisionCheckout(ctx context.Context, repoDir, sourceChec
 	unlock()
 	removeRetiredRunnerSetupWorktree(retiredDir, logger)
 	if detachErr != nil {
-		return "", nil, fmt.Errorf("prepare runner project setup checkout: %w", detachErr)
+		return "", nil, nil, fmt.Errorf("prepare runner project setup checkout: %w", detachErr)
 	}
 	if addErr != nil {
-		return "", nil, fmt.Errorf("prepare runner project setup checkout: %w", addErr)
+		return "", nil, nil, fmt.Errorf("prepare runner project setup checkout: %w", addErr)
 	}
 
 	cleanup := func() {
@@ -2002,7 +2016,7 @@ func prepareRunnerSetupRevisionCheckout(ctx context.Context, repoDir, sourceChec
 	}
 	if resetErr != nil {
 		cleanup()
-		return "", nil, fmt.Errorf("prepare runner project setup checkout: %w", resetErr)
+		return "", nil, nil, fmt.Errorf("prepare runner project setup checkout: %w", resetErr)
 	}
 
 	ancestors := map[runnerSetupSubmoduleVisitKey]struct{}{
@@ -2010,15 +2024,15 @@ func prepareRunnerSetupRevisionCheckout(ctx context.Context, repoDir, sourceChec
 	}
 	if err := materializeRunnerSetupSubmodules(ctx, sourceCheckoutRoot, gitCommonDir, worktreeDir, revision, ancestors); err != nil {
 		cleanup()
-		return "", nil, fmt.Errorf("materialize runner project setup submodules: %w", err)
+		return "", nil, nil, fmt.Errorf("materialize runner project setup submodules: %w", err)
 	}
 
-	resolvedRoot, err := validateRunnerSetupPath(worktreeDir, script)
+	resolvedRoot, scriptContent, err := runnerSetupLocalContent(worktreeDir, script)
 	if err != nil {
 		cleanup()
-		return "", nil, err
+		return "", nil, nil, err
 	}
-	return resolvedRoot, cleanup, nil
+	return resolvedRoot, scriptContent, cleanup, nil
 }
 
 type runnerSetupSubmoduleEntry struct {
@@ -2077,28 +2091,29 @@ func materializeRunnerSetupSubmodules(ctx context.Context, parentSourceDir, pare
 	resolvedTargetRoot = filepath.Clean(resolvedTargetRoot)
 
 	for _, entry := range entries {
+		safeRelPath := runnerSetupSafePathLabel(entry.relPath)
 		relOS := filepath.FromSlash(entry.relPath)
 		if !filepath.IsLocal(relOS) {
-			return fmt.Errorf("submodule path %q escapes checkout", entry.relPath)
+			return fmt.Errorf("submodule path %q escapes checkout", safeRelPath)
 		}
 		subGitDir, initialized := resolveRunnerSetupSubmoduleGitDir(ctx, parentSourceDir, parentGitDir, namesByPath[entry.relPath], entry.relPath, entry.oid)
 		if subGitDir == "" {
 			if !initialized {
 				continue
 			}
-			return fmt.Errorf("submodule %q commit %s is unavailable in local repository", entry.relPath, entry.oid)
+			return fmt.Errorf("submodule %q commit %s is unavailable in local repository", safeRelPath, entry.oid)
 		}
 		visitKey := runnerSetupSubmoduleVisitKey{
 			gitDir: runnerSetupCanonicalPath(subGitDir),
 			oid:    entry.oid,
 		}
 		if _, seen := ancestors[visitKey]; seen {
-			return fmt.Errorf("submodule %q contains a cyclic reference to %s", entry.relPath, entry.oid)
+			return fmt.Errorf("submodule %q contains a cyclic reference to %s", safeRelPath, entry.oid)
 		}
 		targetDir := filepath.Join(resolvedTargetRoot, relOS)
 		if info, lstatErr := os.Lstat(targetDir); lstatErr == nil {
 			if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-				return fmt.Errorf("submodule target %q is not a directory", entry.relPath)
+				return fmt.Errorf("submodule target %q is not a directory", safeRelPath)
 			}
 		} else if !errors.Is(lstatErr, os.ErrNotExist) {
 			return lstatErr
@@ -2111,7 +2126,7 @@ func materializeRunnerSetupSubmodules(ctx context.Context, parentSourceDir, pare
 		}
 		relCheck, err := filepath.Rel(resolvedTargetRoot, filepath.Clean(resolvedTargetDir))
 		if err != nil || relCheck == "." || !filepath.IsLocal(relCheck) {
-			return fmt.Errorf("submodule target %q escapes checkout", entry.relPath)
+			return fmt.Errorf("submodule target %q escapes checkout", safeRelPath)
 		}
 		if err := checkoutRunnerSetupSubmoduleCommit(ctx, subGitDir, resolvedTargetDir, entry.oid); err != nil {
 			return err

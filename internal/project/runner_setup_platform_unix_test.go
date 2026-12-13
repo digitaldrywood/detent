@@ -1094,62 +1094,125 @@ func TestRunnerSetupSelectedCheckoutAndReuse(t *testing.T) {
 	})
 
 	t.Run("unavailable submodule commit", func(t *testing.T) {
-		subRepo := initWorkflowSourceRepo(t)
-		writeFile := func(dir, rel, content string) {
-			t.Helper()
-			full := filepath.Join(dir, rel)
-			if err := os.MkdirAll(filepath.Dir(full), 0o700); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
-				t.Fatal(err)
-			}
+		secretToken := "ghp_" + strings.Repeat("1234567890abcdef", 2) + "1234"
+		secretSubPath := "deps/bearer_" + secretToken + "_secret42/sub"
+		cases := []struct {
+			name      string
+			subPath   string
+			hookPath  string
+			wantPath  string
+			forbidden []string
+		}{
+			{
+				name:     "safe submodule path",
+				subPath:  "sub",
+				hookPath: "tools/scripts/runner-setup.sh",
+				wantPath: `"sub"`,
+			},
+			{
+				name:      "credential-shaped submodule path",
+				subPath:   secretSubPath,
+				hookPath:  "tools/scripts/runner-setup.sh",
+				wantPath:  `"[redacted]"`,
+				forbidden: []string{secretToken, "secret42", secretSubPath},
+			},
+			{
+				name:      "hook inside credential-shaped unavailable submodule",
+				subPath:   secretSubPath,
+				hookPath:  secretSubPath + "/runner-setup.sh",
+				wantPath:  `"[redacted]"`,
+				forbidden: []string{secretToken, "secret42", secretSubPath},
+			},
 		}
 
-		writeFile(subRepo, "helper.sh", "#!/bin/sh\nprintf 'v1\\n'\n")
-		runWorkflowSourceGit(t, subRepo, "add", "helper.sh")
-		runWorkflowSourceGit(t, subRepo, "commit", "-m", "initial submodule helper")
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				subRepo := initWorkflowSourceRepo(t)
+				writeFile := func(dir, rel, content string) {
+					t.Helper()
+					full := filepath.Join(dir, rel)
+					if err := os.MkdirAll(filepath.Dir(full), 0o700); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
 
-		repo := initWorkflowSourceRepo(t)
-		hookSentinel := filepath.Join(t.TempDir(), "hook-ran")
-		writeFile(repo, "WORKFLOW.md", "---\ntracker:\n  kind: hub_native\nhooks:\n  runner_setup: tools/scripts/runner-setup.sh\n  shell: sh\n---\nRun work.\n")
-		writeFile(repo, "tools/scripts/runner-setup.sh", "#!/bin/sh\nset -eu\nif [ -f sub/helper.sh ]; then sh sub/helper.sh; fi\nprintf 'hook-ran\\n' >> "+hookSentinel+"\n")
-		runWorkflowSourceGit(t, repo, "-c", "protocol.file.allow=always", "submodule", "add", subRepo, "sub")
-		runWorkflowSourceGit(t, repo, "add", "WORKFLOW.md", "tools/scripts/runner-setup.sh", ".gitmodules", "sub")
-		runWorkflowSourceGit(t, repo, "commit", "-m", "commit initial submodule")
-		baseHead := strings.TrimSpace(runWorkflowSourceGit(t, repo, "rev-parse", "HEAD"))
+				hookSentinel := filepath.Join(t.TempDir(), "hook-ran")
+				writeFile(subRepo, "helper.sh", "#!/bin/sh\nprintf 'v1\\n'\n")
+				writeFile(subRepo, "runner-setup.sh", "#!/bin/sh\nset -eu\nprintf 'hook-ran\\n' >> "+hookSentinel+"\n")
+				runWorkflowSourceGit(t, subRepo, "add", "helper.sh", "runner-setup.sh")
+				runWorkflowSourceGit(t, subRepo, "commit", "-m", "initial submodule helper")
 
-		writeFile(subRepo, "helper.sh", "#!/bin/sh\nprintf 'v2\\n'\n")
-		runWorkflowSourceGit(t, subRepo, "add", "helper.sh")
-		runWorkflowSourceGit(t, subRepo, "commit", "-m", "advance submodule helper")
-		missingSubOID := strings.TrimSpace(runWorkflowSourceGit(t, subRepo, "rev-parse", "HEAD"))
+				repo := initWorkflowSourceRepo(t)
+				writeFile(repo, "WORKFLOW.md", "---\ntracker:\n  kind: hub_native\nhooks:\n  runner_setup: "+tc.hookPath+"\n  shell: sh\n---\nRun work.\n")
+				writeFile(repo, "tools/scripts/runner-setup.sh", "#!/bin/sh\nset -eu\nif [ -f "+tc.subPath+"/helper.sh ]; then sh "+tc.subPath+"/helper.sh; fi\nprintf 'hook-ran\\n' >> "+hookSentinel+"\n")
+				runWorkflowSourceGit(t, repo, "-c", "protocol.file.allow=always", "submodule", "add", subRepo, tc.subPath)
+				runWorkflowSourceGit(t, repo, "add", "WORKFLOW.md", "tools/scripts/runner-setup.sh", ".gitmodules", tc.subPath)
+				runWorkflowSourceGit(t, repo, "commit", "-m", "commit initial submodule")
+				baseHead := strings.TrimSpace(runWorkflowSourceGit(t, repo, "rev-parse", "HEAD"))
 
-		runWorkflowSourceGit(t, repo, "checkout", "-b", "selected-missing-sub")
-		runWorkflowSourceGit(t, repo, "update-index", "--cacheinfo", "160000,"+missingSubOID+",sub")
-		runWorkflowSourceGit(t, repo, "commit", "-m", "advance submodule gitlink to unfetched commit")
-		runWorkflowSourceGit(t, repo, "checkout", baseHead)
+				writeFile(subRepo, "helper.sh", "#!/bin/sh\nprintf 'v2\\n'\n")
+				runWorkflowSourceGit(t, subRepo, "add", "helper.sh")
+				runWorkflowSourceGit(t, subRepo, "commit", "-m", "advance submodule helper")
+				missingSubOID := strings.TrimSpace(runWorkflowSourceGit(t, subRepo, "rev-parse", "HEAD"))
 
-		cfg := globalconfig.Project{
-			ID:          "project-unavailable-submodule-commit",
-			Workdir:     repo,
-			Workflow:    "WORKFLOW.md",
-			WorkflowRef: "selected-missing-sub",
-		}
-		localStore := &memoryRunnerSetupStore{}
-		setup := NewRunnerSetup("runner-one", localStore, nil)
+				runWorkflowSourceGit(t, repo, "checkout", "-b", "selected-missing-sub")
+				runWorkflowSourceGit(t, repo, "update-index", "--cacheinfo", "160000,"+missingSubOID+","+tc.subPath)
+				runWorkflowSourceGit(t, repo, "commit", "-m", "advance submodule gitlink to unfetched commit")
+				runWorkflowSourceGit(t, repo, "checkout", baseHead)
 
-		err := setup.Prepare(t.Context(), cfg)
-		if err == nil {
-			t.Fatal("Prepare() succeeded despite unavailable selected submodule commit")
-		}
-		if !strings.Contains(err.Error(), "sub") || !strings.Contains(err.Error(), missingSubOID) {
-			t.Fatalf("Prepare() error = %q, want submodule path and missing commit %s", err.Error(), missingSubOID)
-		}
-		if _, statErr := os.Stat(hookSentinel); !errors.Is(statErr, os.ErrNotExist) {
-			t.Fatalf("hook executed despite unavailable submodule commit (stat err = %v)", statErr)
-		}
-		if recordedHash, hashErr := localStore.ProjectRunnerSetupHash(t.Context(), "runner-one", cfg.ID); hashErr != nil || recordedHash != "" {
-			t.Fatalf("setup hash recorded despite unavailable submodule commit: %q (err=%v)", recordedHash, hashErr)
+				cfg := globalconfig.Project{
+					ID:          "project-unavailable-submodule-commit",
+					Workdir:     repo,
+					Workflow:    "WORKFLOW.md",
+					WorkflowRef: "selected-missing-sub",
+				}
+				var logs bytes.Buffer
+				logger := slog.New(slog.NewJSONHandler(&logs, nil))
+				localStore := &memoryRunnerSetupStore{}
+				setup := NewRunnerSetup("runner-one", localStore, logger)
+
+				err := setup.Prepare(t.Context(), cfg)
+				if err == nil {
+					t.Fatal("Prepare() succeeded despite unavailable selected submodule commit")
+				}
+				msg := err.Error()
+				logText := logs.String()
+				var logEntry struct {
+					Attribution string `json:"attribution"`
+					Error       string `json:"error"`
+				}
+				if unmarshalErr := json.Unmarshal(bytes.TrimSpace(logs.Bytes()), &logEntry); unmarshalErr != nil {
+					t.Fatalf("parse instance log JSON %q: %v", logText, unmarshalErr)
+				}
+				if logEntry.Attribution != "instance" {
+					t.Fatalf("instance log attribution = %q, want %q", logEntry.Attribution, "instance")
+				}
+				for _, want := range []string{tc.wantPath, "unavailable in local repository", missingSubOID} {
+					if !strings.Contains(msg, want) {
+						t.Fatalf("Prepare() error = %q, want %q", msg, want)
+					}
+					if !strings.Contains(logEntry.Error, want) {
+						t.Fatalf("instance log error = %q, want %q", logEntry.Error, want)
+					}
+				}
+				for _, forbidden := range tc.forbidden {
+					if strings.Contains(msg, forbidden) {
+						t.Fatalf("Prepare() error leaked %q: %q", forbidden, msg)
+					}
+					if strings.Contains(logText, forbidden) {
+						t.Fatalf("instance log leaked %q: %s", forbidden, logText)
+					}
+				}
+				if _, statErr := os.Stat(hookSentinel); !errors.Is(statErr, os.ErrNotExist) {
+					t.Fatalf("hook executed despite unavailable submodule commit (stat err = %v)", statErr)
+				}
+				if recordedHash, hashErr := localStore.ProjectRunnerSetupHash(t.Context(), "runner-one", cfg.ID); hashErr != nil || recordedHash != "" {
+					t.Fatalf("setup hash recorded despite unavailable submodule commit: %q (err=%v)", recordedHash, hashErr)
+				}
+			})
 		}
 	})
 
@@ -3230,29 +3293,33 @@ func TestRunnerSetupReleasesSourceLockDuringCheckoutFilter(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(repo, "base.txt"), []byte("base\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	runWorkflowSourceGit(t, repo, "add", "base.txt")
+	if err := os.WriteFile(filepath.Join(repo, "package.json"), []byte("{\"version\":\"1.0.0\"}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runWorkflowSourceGit(t, repo, "add", "base.txt", "package.json")
 	runWorkflowSourceGit(t, repo, "commit", "-m", "base commit")
 	baseHead := strings.TrimSpace(runWorkflowSourceGit(t, repo, "rev-parse", "HEAD"))
 	runWorkflowSourceGit(t, repo, "checkout", "-b", "newer-setup")
 	if err := os.WriteFile(filepath.Join(repo, "WORKFLOW.md"), []byte("---\ntracker:\n  kind: hub_native\nhooks:\n  runner_setup: setup.sh\n  shell: sh\n---\nRun work.\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(repo, "setup.sh"), []byte("test -f filtered.txt\n"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(repo, "setup.sh"), []byte("exit 1\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(repo, ".gitattributes"), []byte("filtered.txt filter=signaled\n"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(repo, ".gitattributes"), []byte("setup.sh filter=signaled\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(repo, "filtered.txt"), []byte("hello\n"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(repo, "package.json"), []byte("{\"version\":\"2.0.0\"}\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	runWorkflowSourceGit(t, repo, "add", "WORKFLOW.md", "setup.sh", ".gitattributes", "filtered.txt")
+	runWorkflowSourceGit(t, repo, "add", "WORKFLOW.md", "setup.sh", ".gitattributes", "package.json")
 	runWorkflowSourceGit(t, repo, "commit", "-m", "add filtered setup revision")
 	runWorkflowSourceGit(t, repo, "checkout", baseHead)
 
 	sigDir := t.TempDir()
 	readyFIFO := filepath.Join(sigDir, "ready.fifo")
 	releaseFIFO := filepath.Join(sigDir, "release.fifo")
+	manifestOut := filepath.Join(sigDir, "manifest-out.json")
 	if err := syscall.Mkfifo(readyFIFO, 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -3283,7 +3350,8 @@ func TestRunnerSetupReleasesSourceLockDuringCheckoutFilter(t *testing.T) {
 		"set -eu",
 		"printf 'ready\\n' > " + readyFIFO,
 		"IFS= read -r _ < " + releaseFIFO,
-		"cat",
+		"cat >/dev/null",
+		"printf '#!/bin/sh\\nset -eu\\ncp package.json %s\\n' '" + manifestOut + "'",
 	}, "\n") + "\n"
 	if err := os.WriteFile(filterScript, []byte(filterBody), 0o700); err != nil {
 		t.Fatal(err)
@@ -3303,7 +3371,8 @@ func TestRunnerSetupReleasesSourceLockDuringCheckoutFilter(t *testing.T) {
 		_ = readyFD.Close()
 	})
 
-	setup := NewRunnerSetup("runner-filter-lock", nil, nil)
+	localStore := &memoryRunnerSetupStore{}
+	setup := NewRunnerSetup("runner-filter-lock", localStore, nil)
 	cfg := globalconfig.Project{
 		ID:          "project-filter-lock",
 		Workdir:     repo,
@@ -3334,6 +3403,16 @@ func TestRunnerSetupReleasesSourceLockDuringCheckoutFilter(t *testing.T) {
 
 	if err := <-done; err != nil {
 		t.Fatalf("Prepare() error = %v", err)
+	}
+	gotManifest, err := os.ReadFile(manifestOut)
+	if err != nil {
+		t.Fatalf("materialized setup hook did not write manifest output: %v", err)
+	}
+	if string(gotManifest) != "{\"version\":\"2.0.0\"}\n" {
+		t.Fatalf("materialized setup hook manifest = %q, want %q", string(gotManifest), "{\"version\":\"2.0.0\"}\n")
+	}
+	if err := setup.Prepare(t.Context(), cfg); err != nil {
+		t.Fatalf("second Prepare() reuse error = %v", err)
 	}
 }
 
