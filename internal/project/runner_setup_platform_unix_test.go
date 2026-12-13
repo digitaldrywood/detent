@@ -1218,7 +1218,7 @@ func TestRunnerSetupSelectedCheckoutAndReuse(t *testing.T) {
 		}
 	})
 
-	t.Run("submodule beyond nesting depth limit", func(t *testing.T) {
+	t.Run("deeply nested locally available submodules", func(t *testing.T) {
 		writeFile := func(dir, rel, content string) {
 			t.Helper()
 			full := filepath.Join(dir, rel)
@@ -1230,12 +1230,13 @@ func TestRunnerSetupSelectedCheckoutAndReuse(t *testing.T) {
 			}
 		}
 
+		const nestedLevels = 9
 		childRepo := initWorkflowSourceRepo(t)
 		writeFile(childRepo, "required.txt", "deep-required-content\n")
 		runWorkflowSourceGit(t, childRepo, "add", "required.txt")
 		runWorkflowSourceGit(t, childRepo, "commit", "-m", "commit leaf submodule file")
 
-		for level := runnerSetupMaxSubmoduleDepth; level >= 1; level-- {
+		for level := nestedLevels - 1; level >= 1; level-- {
 			parentRepo := initWorkflowSourceRepo(t)
 			runWorkflowSourceGit(t, parentRepo, "-c", "protocol.file.allow=always", "submodule", "add", childRepo, "sub")
 			runWorkflowSourceGit(t, parentRepo, "add", ".gitmodules", "sub")
@@ -1250,17 +1251,18 @@ func TestRunnerSetupSelectedCheckoutAndReuse(t *testing.T) {
 		runWorkflowSourceGit(t, repo, "commit", "-m", "base commit")
 		baseHead := strings.TrimSpace(runWorkflowSourceGit(t, repo, "rev-parse", "HEAD"))
 
+		leafPath := strings.Repeat("sub/", nestedLevels) + "required.txt"
 		runWorkflowSourceGit(t, repo, "checkout", "-b", "deep-submodules")
 		writeFile(repo, "WORKFLOW.md", "---\ntracker:\n  kind: hub_native\nhooks:\n  runner_setup: tools/scripts/runner-setup.sh\n  shell: sh\n---\nRun work.\n")
-		writeFile(repo, "tools/scripts/runner-setup.sh", "#!/bin/sh\nset -eu\nprintf 'hook-ran\\n' >> "+hookSentinel+"\n")
+		writeFile(repo, "tools/scripts/runner-setup.sh", "#!/bin/sh\nset -eu\nleaf=$(cat "+leafPath+")\n[ \"$leaf\" = \"deep-required-content\" ]\nprintf 'hook-ran\\n' >> "+hookSentinel+"\n")
 		runWorkflowSourceGit(t, repo, "-c", "protocol.file.allow=always", "submodule", "add", childRepo, "sub")
 		runWorkflowSourceGit(t, repo, "-c", "protocol.file.allow=always", "submodule", "update", "--init", "--recursive")
 		runWorkflowSourceGit(t, repo, "add", "WORKFLOW.md", "tools/scripts/runner-setup.sh", ".gitmodules", "sub")
-		runWorkflowSourceGit(t, repo, "commit", "-m", "commit nested submodules beyond depth limit")
+		runWorkflowSourceGit(t, repo, "commit", "-m", "commit deeply nested locally available submodules")
 		runWorkflowSourceGit(t, repo, "checkout", baseHead)
 
 		cfg := globalconfig.Project{
-			ID:          "project-deep-submodule-limit",
+			ID:          "project-deep-submodule-nesting",
 			Workdir:     repo,
 			Workflow:    "WORKFLOW.md",
 			WorkflowRef: "deep-submodules",
@@ -1268,18 +1270,34 @@ func TestRunnerSetupSelectedCheckoutAndReuse(t *testing.T) {
 		localStore := &memoryRunnerSetupStore{}
 		setup := NewRunnerSetup("runner-one", localStore, nil)
 
-		err := setup.Prepare(t.Context(), cfg)
-		if err == nil {
-			t.Fatal("Prepare() succeeded despite submodule nested beyond depth limit")
+		if err := setup.Prepare(t.Context(), cfg); err != nil {
+			t.Fatalf("Prepare() first run failed: %v", err)
 		}
-		if !strings.Contains(err.Error(), "sub") || !strings.Contains(err.Error(), "depth") {
-			t.Fatalf("Prepare() error = %q, want submodule path and nesting depth error", err.Error())
+		sentinelData, err := os.ReadFile(hookSentinel)
+		if err != nil {
+			t.Fatalf("read hook sentinel: %v", err)
 		}
-		if _, statErr := os.Stat(hookSentinel); !errors.Is(statErr, os.ErrNotExist) {
-			t.Fatalf("hook executed despite incomplete nested submodule checkout (stat err = %v)", statErr)
+		if string(sentinelData) != "hook-ran\n" {
+			t.Fatalf("hook sentinel after first run = %q, want %q", string(sentinelData), "hook-ran\n")
 		}
-		if recordedHash, hashErr := localStore.ProjectRunnerSetupHash(t.Context(), "runner-one", cfg.ID); hashErr != nil || recordedHash != "" {
-			t.Fatalf("setup hash recorded despite submodule depth error: %q (err=%v)", recordedHash, hashErr)
+		recordedHash, hashErr := localStore.ProjectRunnerSetupHash(t.Context(), "runner-one", cfg.ID)
+		if hashErr != nil || recordedHash == "" {
+			t.Fatalf("recorded setup hash = %q (err=%v), want non-empty hash", recordedHash, hashErr)
+		}
+
+		if err := setup.Prepare(t.Context(), cfg); err != nil {
+			t.Fatalf("Prepare() second run failed: %v", err)
+		}
+		sentinelData, err = os.ReadFile(hookSentinel)
+		if err != nil {
+			t.Fatalf("read hook sentinel after reuse: %v", err)
+		}
+		if string(sentinelData) != "hook-ran\n" {
+			t.Fatalf("hook sentinel after reuse = %q, want single execution %q", string(sentinelData), "hook-ran\n")
+		}
+		reusedHash, hashErr := localStore.ProjectRunnerSetupHash(t.Context(), "runner-one", cfg.ID)
+		if hashErr != nil || reusedHash != recordedHash {
+			t.Fatalf("reused setup hash = %q (err=%v), want %q", reusedHash, hashErr, recordedHash)
 		}
 	})
 

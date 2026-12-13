@@ -33,7 +33,6 @@ const (
 	runnerSetupPEMMarkerOverlap  = 96
 	runnerSetupCleanupTimeout    = 15 * time.Second
 	runnerSetupMaxSymlinkHops    = 40
-	runnerSetupMaxSubmoduleDepth = 8
 	runnerSetupSecretKeyName     = `(?:[a-z0-9_]*(?:token|secret|password|passphrase|passwd|private[_-]?key|api[_-]?key|credential)[a-z0-9_]*|[a-z0-9_]*_auth|[a-z0-9_]+[_-]pwd[a-z0-9_]*|\b(?:[a-z0-9_]*_)?pass\b|\b[a-z0-9_]*(?:ssh|pg|db|sql|mysql|ftp|smtp|imap|pop|ldap|redis|mongo|git|sudo|key|store|trust|user|root|admin|proxy|auth|vault|basic|http|https|registry|npm|pypi|docker|maven|gradle)pass[a-z0-9_]*|(?:proxy[_-])?authorization|(?:set[_-])?cookie)`
 	runnerSetupAuthScalarKeyName = `\bauth\b`
 	runnerSetupSecretHeaderName  = `(?:(?:proxy[_-])?authorization|(?:set[_-])?cookie|[a-z0-9_-]*(?:token|secret|password|passphrase|passwd|private[_-]?key|api[_-]?key|credential)[a-z0-9_-]*|[a-z0-9_-]+[_-]pwd[a-z0-9_-]*|\b(?:[a-z0-9_-]*[_-])?pass\b|\b[a-z0-9_-]*(?:ssh|pg|db|sql|mysql|ftp|smtp|imap|pop|ldap|redis|mongo|git|sudo|key|store|trust|user|root|admin|proxy|auth|vault|basic|http|https|registry|npm|pypi|docker|maven|gradle)pass[a-z0-9_-]*)`
@@ -1821,10 +1820,10 @@ func lookupRunnerSetupTreeEntry(ctx context.Context, gitDir, revision, treePath 
 }
 
 func readRunnerSetupFromRevision(ctx context.Context, repoDir, gitDir, revision, script string) ([]byte, error) {
-	return readRunnerSetupFromGitDir(ctx, repoDir, gitDir, revision, script, script, 0, 0)
+	return readRunnerSetupFromGitDir(ctx, repoDir, gitDir, revision, script, script, 0)
 }
 
-func readRunnerSetupFromGitDir(ctx context.Context, sourceDir, gitDir, revision, subPath, script string, depth, hops int) ([]byte, error) {
+func readRunnerSetupFromGitDir(ctx context.Context, sourceDir, gitDir, revision, subPath, script string, hops int) ([]byte, error) {
 	relPath := path.Clean(filepath.ToSlash(subPath))
 	if relPath == "" || relPath == "." || strings.HasPrefix(relPath, "/") || relPath == ".." || strings.HasPrefix(relPath, "../") {
 		return nil, errors.New("runner project setup must remain inside the repository")
@@ -1894,9 +1893,6 @@ func readRunnerSetupFromGitDir(ctx context.Context, sourceDir, gitDir, revision,
 		}
 
 		if entry.mode == "160000" && entry.kind == "commit" {
-			if depth >= runnerSetupMaxSubmoduleDepth {
-				return nil, fmt.Errorf("submodule %q exceeds maximum nesting depth %d", candidate, runnerSetupMaxSubmoduleDepth)
-			}
 			namesByPath := runnerSetupSubmoduleNamesByPath(ctx, gitDir, revision)
 			subGitDir, _ := resolveRunnerSetupSubmoduleGitDir(ctx, sourceDir, gitDir, namesByPath[candidate], candidate, entry.oid)
 			if subGitDir == "" {
@@ -1908,7 +1904,7 @@ func readRunnerSetupFromGitDir(ctx context.Context, sourceDir, gitDir, revision,
 					subSourceDir = filepath.Join(sourceDir, relOS)
 				}
 			}
-			return readRunnerSetupFromGitDir(ctx, subSourceDir, subGitDir, entry.oid, strings.Join(remaining, "/"), script, depth+1, hops)
+			return readRunnerSetupFromGitDir(ctx, subSourceDir, subGitDir, entry.oid, strings.Join(remaining, "/"), script, hops)
 		}
 
 		if entry.kind != "tree" {
@@ -1985,7 +1981,10 @@ func prepareRunnerSetupRevisionCheckout(ctx context.Context, repoDir, gitCommonD
 		return "", nil, fmt.Errorf("prepare runner project setup checkout: %w", resetErr)
 	}
 
-	if err := materializeRunnerSetupSubmodules(ctx, repoDir, gitCommonDir, worktreeDir, revision, 0); err != nil {
+	ancestors := map[runnerSetupSubmoduleVisitKey]struct{}{
+		{gitDir: runnerSetupCanonicalPath(gitCommonDir), oid: revision}: {},
+	}
+	if err := materializeRunnerSetupSubmodules(ctx, repoDir, gitCommonDir, worktreeDir, revision, ancestors); err != nil {
 		cleanup()
 		return "", nil, fmt.Errorf("materialize runner project setup submodules: %w", err)
 	}
@@ -2003,7 +2002,12 @@ type runnerSetupSubmoduleEntry struct {
 	relPath string
 }
 
-func materializeRunnerSetupSubmodules(ctx context.Context, parentSourceDir, parentGitDir, targetRoot, revision string, depth int) error {
+type runnerSetupSubmoduleVisitKey struct {
+	gitDir string
+	oid    string
+}
+
+func materializeRunnerSetupSubmodules(ctx context.Context, parentSourceDir, parentGitDir, targetRoot, revision string, ancestors map[runnerSetupSubmoduleVisitKey]struct{}) error {
 	if parentGitDir == "" || targetRoot == "" || revision == "" {
 		return nil
 	}
@@ -2060,8 +2064,12 @@ func materializeRunnerSetupSubmodules(ctx context.Context, parentSourceDir, pare
 			}
 			return fmt.Errorf("submodule %q commit %s is unavailable in local repository", entry.relPath, entry.oid)
 		}
-		if depth >= runnerSetupMaxSubmoduleDepth {
-			return fmt.Errorf("submodule %q exceeds maximum nesting depth %d", entry.relPath, runnerSetupMaxSubmoduleDepth)
+		visitKey := runnerSetupSubmoduleVisitKey{
+			gitDir: runnerSetupCanonicalPath(subGitDir),
+			oid:    entry.oid,
+		}
+		if _, seen := ancestors[visitKey]; seen {
+			return fmt.Errorf("submodule %q contains a cyclic reference to %s", entry.relPath, entry.oid)
 		}
 		targetDir := filepath.Join(resolvedTargetRoot, relOS)
 		if info, lstatErr := os.Lstat(targetDir); lstatErr == nil {
@@ -2088,7 +2096,10 @@ func materializeRunnerSetupSubmodules(ctx context.Context, parentSourceDir, pare
 		if parentSourceDir != "" {
 			subSourceDir = filepath.Join(parentSourceDir, relOS)
 		}
-		if err := materializeRunnerSetupSubmodules(ctx, subSourceDir, subGitDir, resolvedTargetDir, entry.oid, depth+1); err != nil {
+		ancestors[visitKey] = struct{}{}
+		err = materializeRunnerSetupSubmodules(ctx, subSourceDir, subGitDir, resolvedTargetDir, entry.oid, ancestors)
+		delete(ancestors, visitKey)
+		if err != nil {
 			return err
 		}
 	}
