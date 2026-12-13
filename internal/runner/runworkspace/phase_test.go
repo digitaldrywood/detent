@@ -157,17 +157,18 @@ func TestPublishPhaseUsesConfiguredRepository(t *testing.T) {
 
 func TestPublishPhaseVerifiesReceiptedRemoteHistory(t *testing.T) {
 	for _, tc := range []struct {
-		name, remote    string
-		noCheckoutFence bool
-		newPhase        bool
-		wantRefusal     bool
+		name, remote        string
+		noCheckoutFence     bool
+		newPhase            bool
+		wantCheckoutRefusal bool
+		wantRefusal         bool
 	}{
 		{name: "reuse receipt at the remote head"},
 		{name: "reuse refuses deleted remote ref", remote: "deleted", wantRefusal: true},
 		{name: "reuse refuses rewound remote ref", remote: "rewound", wantRefusal: true},
 		{name: "review continuation verifies the remote from the Hub", noCheckoutFence: true},
 		{name: "review continuation refuses deleted remote ref", remote: "deleted", noCheckoutFence: true, wantRefusal: true},
-		{name: "local and remote rewound before a new phase", remote: "rewound", newPhase: true},
+		{name: "local and remote rewound before a new phase", remote: "rewound", newPhase: true, wantCheckoutRefusal: true},
 		{name: "already published descendant receives a new receipt", remote: "advanced", newPhase: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -221,6 +222,17 @@ func TestPublishPhaseVerifiesReceiptedRemoteHistory(t *testing.T) {
 				issue.PublicationRepository = ""
 			} else {
 				info, err = backend.Create(ctx, issue)
+			}
+			if tc.wantCheckoutRefusal {
+				var refusal *workspace.LandRefusal
+				if !errors.Is(err, workspace.ErrItemPhaseSource) || !errors.As(err, &refusal) || refusal.Kind != workspace.LandRefusalHeadMoved {
+					t.Fatalf("checkout = %+v, error = %v, want ErrItemPhaseSource + head_moved", info, err)
+				}
+				got := git("-C", remote, "for-each-ref", "--format=%(objectname)", ref)
+				if got != wantRemote {
+					t.Fatalf("remote ref changed to %q, want %q", got, wantRemote)
+				}
+				return
 			}
 			if err != nil {
 				t.Fatal(err)
