@@ -1285,6 +1285,7 @@ func runnerSetupGitEnv(extra ...string) []string {
 		switch strings.ToUpper(key) {
 		case "GIT_DIR",
 			"GIT_WORK_TREE",
+			"GIT_IMPLICIT_WORK_TREE",
 			"GIT_INDEX_FILE",
 			"GIT_COMMON_DIR",
 			"GIT_OBJECT_DIRECTORY",
@@ -1683,7 +1684,7 @@ func (s *RunnerSetup) Prepare(ctx context.Context, cfg globalconfig.Project) (er
 	cmd := commandshell.Command(setupCtx, string(content), hooks.Shell)
 	procgroup.Configure(setupCtx, cmd)
 	cmd.Dir = execDir
-	cmd.Env = os.Environ()
+	cmd.Env = runnerSetupGitEnv()
 	cmd.WaitDelay = time.Second
 	output := newRunnerSetupOutput(cmd.Env)
 	cmd.Stdout = output

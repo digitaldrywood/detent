@@ -275,6 +275,8 @@ func TestRunnerSetupSelectedCheckoutAndReuse(t *testing.T) {
 			outDir := t.TempDir()
 			traceFile := filepath.Join(outDir, "trace")
 			manifestOut := filepath.Join(outDir, "manifest")
+			gitManifestOut := filepath.Join(outDir, "git-manifest")
+			hookEnvOut := filepath.Join(outDir, "hook-env")
 			cliPathOut := filepath.Join(outDir, "cli-path")
 
 			writeFile := func(dir, rel, content string) {
@@ -352,7 +354,8 @@ func TestRunnerSetupSelectedCheckoutAndReuse(t *testing.T) {
 				runWorkflowSourceGit(t, repo, "checkout", "-b", "newer-setup")
 				writeFile(repo, "WORKFLOW.md", "---\ntracker:\n  kind: hub_native\nhooks:\n  runner_setup: tools/scripts/runner-setup.sh\n  shell: sh\n---\nRun work.\n")
 				writeFile(repo, "package.json", `{"name":"example","version":"2.0.0"}`)
-				writeFile(repo, "tools/scripts/runner-setup.ts", helperScript)
+				gitAwareHelper := helperScript + "git show HEAD:package.json > " + gitManifestOut + "\nprintf '%s|%s' \"${DETENT_HOOK_ORDINARY_ENV:-}\" \"${GIT_ASKPASS:-}\" > " + hookEnvOut + "\n"
+				writeFile(repo, "tools/scripts/runner-setup.ts", gitAwareHelper)
 				writeFile(repo, "tools/scripts/runner-setup.sh", hookScript)
 				runWorkflowSourceGit(t, repo, "add", "WORKFLOW.md", "package.json", "tools/scripts/runner-setup.ts", "tools/scripts/runner-setup.sh")
 				runWorkflowSourceGit(t, repo, "commit", "-m", "newer setup revision")
@@ -364,6 +367,8 @@ func TestRunnerSetupSelectedCheckoutAndReuse(t *testing.T) {
 				t.Setenv("GIT_WORK_TREE", repo)
 				t.Setenv("GIT_DIR", filepath.Join(repo, ".git"))
 				t.Setenv("GIT_INDEX_FILE", filepath.Join(repo, ".git", "index"))
+				t.Setenv("DETENT_HOOK_ORDINARY_ENV", "preserved-value")
+				t.Setenv("GIT_ASKPASS", "/bin/true")
 				cfg = globalconfig.Project{
 					ID:          "project-stale-ref-git-work-tree",
 					Workdir:     repo,
@@ -595,6 +600,16 @@ func TestRunnerSetupSelectedCheckoutAndReuse(t *testing.T) {
 			gotManifest, err := os.ReadFile(manifestOut)
 			if err != nil || string(gotManifest) != `{"name":"example","version":"2.0.0"}` {
 				t.Fatalf("manifest read = %q, err = %v; want version 2.0.0", gotManifest, err)
+			}
+			if tc.mode == "stale_checkout_ref_inherited_git_worktree" {
+				gotGitManifest, err := os.ReadFile(gitManifestOut)
+				if err != nil || strings.TrimSpace(string(gotGitManifest)) != `{"name":"example","version":"2.0.0"}` {
+					t.Fatalf("git show HEAD:package.json = %q, err = %v; want version 2.0.0", gotGitManifest, err)
+				}
+				gotHookEnv, err := os.ReadFile(hookEnvOut)
+				if err != nil || string(gotHookEnv) != "preserved-value|/bin/true" {
+					t.Fatalf("hook preserved env = %q, err = %v; want %q", gotHookEnv, err, "preserved-value|/bin/true")
+				}
 			}
 			gotTrace, err := os.ReadFile(traceFile)
 			if err != nil || strings.Count(string(gotTrace), "\n") != 1 {
