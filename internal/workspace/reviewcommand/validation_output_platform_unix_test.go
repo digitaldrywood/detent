@@ -527,25 +527,38 @@ func TestRunValidationObservesCommandOutputActivity(t *testing.T) {
 		command          string
 		selection        *reviewcommand.OutputRange
 		cancelOnStart    bool
+		ownedProcess     bool
+		retireErr        error
 		wantMin          int64
 		wantMax          int64
 		wantBeforeClean  int64
+		wantBeforeRetire int64
+		wantExitObs      int64
 		wantContextError bool
 	}{
 		{name: "stdout triggers observer", command: "printf 'progress\\n'", wantMin: 2, wantMax: 11, wantBeforeClean: 2},
 		{name: "stderr triggers observer", command: "printf 'warn\\n' >&2", wantMin: 2, wantMax: 11, wantBeforeClean: 2},
 		{name: "paged stdout and stderr trigger observer", command: "printf 'out\\n'; printf 'err\\n' >&2", selection: &reviewcommand.OutputRange{Length: 1024}, wantMin: 2, wantMax: 11, wantBeforeClean: 2},
 		{name: "silent command exit triggers observer once before cleanup", command: "true", wantMin: 1, wantMax: 1, wantBeforeClean: 1},
+		{name: "owned silent exit triggers exit observer before retirement", command: "true", ownedProcess: true, wantMin: 0, wantMax: 0, wantBeforeRetire: 1, wantExitObs: 1},
+		{name: "owned silent exit preserves retirement error", command: "true", ownedProcess: true, retireErr: errors.New("retire failed"), wantMin: 0, wantMax: 0, wantBeforeRetire: 1, wantExitObs: 1},
 		{name: "cancelled silent command does not trigger observer", command: "sleep 60", cancelOnStart: true, wantMin: 0, wantMax: 0, wantContextError: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			var observations atomic.Int64
+			var exitObservations atomic.Int64
 			var observedBeforeCleanup atomic.Int64
+			var observedBeforeRetire atomic.Int64
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			ctx = reviewcommand.WithOutputActivityObserver(ctx, func() {
 				observations.Add(1)
 			})
+			if test.ownedProcess {
+				ctx = reviewcommand.WithExitActivityObserver(ctx, func() {
+					exitObservations.Add(1)
+				})
+			}
 			if test.selection != nil {
 				ctx = reviewcommand.WithOutputRange(ctx, *test.selection)
 			}
@@ -554,6 +567,20 @@ func TestRunValidationObservesCommandOutputActivity(t *testing.T) {
 			runner.CleanupWorkerScratch = func(cleanupCtx context.Context, workspacePath, scratch string) error {
 				observedBeforeCleanup.Store(observations.Load())
 				return origCleanup(cleanupCtx, workspacePath, scratch)
+			}
+			var finishedCleanupErr error
+			if test.ownedProcess {
+				runner.ReserveProcess = func(context.Context, model.Info, string) (reviewcommand.Process, error) {
+					return &recordingValidationProcess{onFinished: func(err error) { finishedCleanupErr = err }}, nil
+				}
+				runner.RetireProcess = func(retireCtx context.Context, cmd *exec.Cmd, identity procgroup.Identity) error {
+					observedBeforeRetire.Store(exitObservations.Load())
+					err := procgroup.RetireOwned(retireCtx, cmd, identity)
+					if test.retireErr != nil {
+						return errors.Join(err, test.retireErr)
+					}
+					return err
+				}
 			}
 			if test.cancelOnStart {
 				runner.ReserveProcess = func(context.Context, model.Info, string) (reviewcommand.Process, error) {
@@ -564,6 +591,13 @@ func TestRunValidationObservesCommandOutputActivity(t *testing.T) {
 			if test.wantContextError {
 				if !errors.Is(err, context.Canceled) {
 					t.Fatalf("RunValidation() error = %v, want context.Canceled", err)
+				}
+			} else if test.retireErr != nil {
+				if !errors.Is(err, test.retireErr) {
+					t.Fatalf("RunValidation() error = %v, want %v", err, test.retireErr)
+				}
+				if !errors.Is(finishedCleanupErr, test.retireErr) {
+					t.Fatalf("process.Finished cleanup error = %v, want %v", finishedCleanupErr, test.retireErr)
 				}
 			} else {
 				if err != nil {
@@ -580,8 +614,29 @@ func TestRunValidationObservesCommandOutputActivity(t *testing.T) {
 			if beforeClean := observedBeforeCleanup.Load(); beforeClean < test.wantBeforeClean {
 				t.Fatalf("observations before scratch cleanup = %d, want >= %d", beforeClean, test.wantBeforeClean)
 			}
+			if gotExit := exitObservations.Load(); gotExit != test.wantExitObs {
+				t.Fatalf("exit activity observations = %d, want %d", gotExit, test.wantExitObs)
+			}
+			if beforeRetire := observedBeforeRetire.Load(); beforeRetire < test.wantBeforeRetire {
+				t.Fatalf("exit observations before retirement = %d, want >= %d", beforeRetire, test.wantBeforeRetire)
+			}
 		})
 	}
+}
+
+type recordingValidationProcess struct {
+	onFinished func(error)
+}
+
+func (p *recordingValidationProcess) Started(context.Context, procgroup.Identity) error {
+	return nil
+}
+
+func (p *recordingValidationProcess) Finished(_ context.Context, _ gate.CommandResult, cleanupErr error) error {
+	if p.onFinished != nil {
+		p.onFinished(cleanupErr)
+	}
+	return nil
 }
 
 type cancelOnStartProcess struct {

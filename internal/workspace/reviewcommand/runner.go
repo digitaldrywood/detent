@@ -63,6 +63,22 @@ func OutputActivityObserverFromContext(ctx context.Context) func() {
 	return nil
 }
 
+type exitActivityKey struct{}
+
+func WithExitActivityObserver(ctx context.Context, observe func()) context.Context {
+	if observe == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, exitActivityKey{}, observe)
+}
+
+func ExitActivityObserverFromContext(ctx context.Context) func() {
+	if observe, ok := ctx.Value(exitActivityKey{}).(func()); ok {
+		return observe
+	}
+	return nil
+}
+
 type outputActivityWriter struct {
 	dst     io.Writer
 	observe func()
@@ -117,6 +133,7 @@ type Runner struct {
 	HookEnv                func(model.Info) []string
 	CommandEnv             func(inherited []string, info model.Info) []string
 	ReserveProcess         func(context.Context, model.Info, string) (Process, error)
+	RetireProcess          func(context.Context, *exec.Cmd, procgroup.Identity) error
 	PrepareExecutionRoot   func() (string, error)
 	PrepareWorkerScratch   func(context.Context, string, string) (string, error)
 	CleanupWorkerScratch   func(context.Context, string, string) error
@@ -573,19 +590,32 @@ func (r *Runner) RunValidation(ctx context.Context, info model.Info, req Request
 	}
 	startedCommand = true
 	result.Execution = "executed"
+	exitObserver := ExitActivityObserverFromContext(ctx)
+	if exitObserver == nil {
+		exitObserver = observe
+	}
+	notifyExit := func() {
+		if exitObserver != nil && ctx.Err() == nil {
+			exitObserver()
+		}
+	}
 	if process != nil && req.HookOwner == nil {
-		err, groupCleanupErr = procgroup.WaitOwned(ctx, cmd, identity)
+		err = cmd.Wait()
+		notifyExit()
+		retire := r.RetireProcess
+		if retire == nil {
+			retire = procgroup.RetireOwned
+		}
+		groupCleanupErr = retire(ctx, cmd, identity)
 	} else {
 		err = procgroup.Wait(cmd)
+		notifyExit()
 	}
 	if req.HookOwner != nil && errors.Is(err, exec.ErrWaitDelay) && ctx.Err() == nil {
 		err = nil
 	}
 	result.FinishedAt = time.Now().UTC()
 	result.DurationNS = time.Since(started).Nanoseconds()
-	if observe != nil && ctx.Err() == nil {
-		observe()
-	}
 	result.Output = tracker.RedactGateOutput(output.String())
 	if paged {
 		if err == nil {

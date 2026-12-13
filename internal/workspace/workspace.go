@@ -28,6 +28,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/digitaldrywood/detent/internal/procgroup"
 	commandshell "github.com/digitaldrywood/detent/internal/shell"
 	"github.com/digitaldrywood/detent/internal/toolcache"
 	"github.com/digitaldrywood/detent/internal/tracker"
@@ -288,6 +289,7 @@ type Hooks struct {
 
 type LocalGitOptions struct {
 	ProcessSource  ProcessSource
+	RetireProcess  func(context.Context, *exec.Cmd, procgroup.Identity) error
 	CommitIdentity CommitIdentity
 	Root           string
 	SourceRoot     string
@@ -310,6 +312,7 @@ type LocalGit struct {
 	createMu                     *sync.Mutex
 	removeOwnedPath              func(string, string) error
 	scanWorkspacePaths           workspaceProcessScanner
+	retireProcess                func(context.Context, *exec.Cmd, procgroup.Identity) error
 	retentionCursorMu            sync.Mutex
 	attemptCheckoutCursor        string
 	attemptExecCursor            string
@@ -528,6 +531,7 @@ func newLocalGitContext(ctx context.Context, opts LocalGitOptions, policy *commi
 		logger:             logger,
 		removeOwnedPath:    removeWorkspacePath,
 		scanWorkspacePaths: scan,
+		retireProcess:      opts.RetireProcess,
 	}, nil
 }
 

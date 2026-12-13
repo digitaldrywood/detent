@@ -19,6 +19,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/procgroup"
 	"github.com/digitaldrywood/detent/internal/progresscheck"
+	sessionmodel "github.com/digitaldrywood/detent/internal/runnersession/model"
 	"github.com/digitaldrywood/detent/internal/securityaudit"
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workspace"
@@ -1204,6 +1205,158 @@ func TestNativePostImplementationStagesReportActivePhasesAndActivity(t *testing.
 	if last.Phase != "completed" || !last.HeartbeatAt.Equal(t0.Add(11*time.Minute)) {
 		t.Fatalf("final runtime = %+v, want phase=completed heartbeat=%v", last, t0.Add(11*time.Minute))
 	}
+
+	t.Run("reused_receipt_reconciliation_reports_finalizing", func(t *testing.T) {
+		for _, tc := range []struct {
+			name            string
+			step            string
+			automatedReview string
+			validatorOn     bool
+		}{
+			{name: "reused_review_receipt", step: "review", automatedReview: gate.AutomatedReviewRequired},
+			{name: "reused_validator_receipt", step: "validator", automatedReview: gate.AutomatedReviewOff, validatorOn: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				reusedAt := t0.Add(3 * time.Minute)
+				reconcileStarted := make(chan struct{})
+				releaseReconcile := make(chan struct{})
+				var releaseOnce sync.Once
+				unblockReconcile := func() {
+					releaseOnce.Do(func() { close(releaseReconcile) })
+				}
+				t.Cleanup(unblockReconcile)
+
+				store := &blockingReconcileSessionStore{
+					fakeSessionStore: &fakeSessionStore{sessionID: 7},
+					onReconcile: func(ctx context.Context, _ int64, _ *sessionmodel.Finalization) error {
+						close(reconcileStarted)
+						select {
+						case <-releaseReconcile:
+							return nil
+						case <-ctx.Done():
+							return ctx.Err()
+						}
+					},
+				}
+				exec := &reusedStepActivityExecution{
+					postImplActivityExecution: &postImplActivityExecution{headSHA: headSHA},
+					reusedStep: tracker.NativeStepReceipt{
+						Step: tc.step,
+						Validator: &gate.ValidatorResult{
+							Verdict:   gate.ValidatorVerdictPass,
+							Score:     1.0,
+							Summary:   "reused pass",
+							SessionID: 99,
+						},
+						SessionFinalization: &sessionmodel.Finalization{
+							SessionID: 99,
+						},
+					},
+				}
+				ws := &postImplActivityWorkspace{
+					completedExecutionWorkspace: completedExecutionWorkspace{
+						retainedExecutionWorkspace: retainedExecutionWorkspace{
+							fakeWorkspaceBackend: &fakeWorkspaceBackend{
+								info: workspace.Info{Path: t.TempDir(), Key: "native", Branch: "native"},
+								recoveryStates: []workspace.RecoveryState{
+									{HeadSHA: headSHA, WorkspaceFingerprint: "finalized-digest"},
+								},
+							},
+						},
+					},
+				}
+				backend := &postImplActivityBackend{
+					onTurn: func(turn int, emit func(AgentUpdate) error) error {
+						if turn != 1 {
+							return errors.New("reused receipt must not start a provider turn")
+						}
+						if err := emit(AgentUpdate{Type: AgentUpdateMessageDelta, Delta: "Source is complete."}); err != nil {
+							return err
+						}
+						return emit(AgentUpdate{Type: AgentUpdateTurnCompleted, Status: "completed"})
+					},
+				}
+				r, err := NewRunner(Dependencies{
+					ProcessSource: emptyProcessSource,
+					Now:           func() time.Time { return reusedAt },
+					Store:         store,
+					Workflow: config.Workflow{Config: config.Config{Gate: gate.Config{
+						AutomatedReview: tc.automatedReview,
+						Validator:       gate.ValidatorConfig{Enabled: tc.validatorOn},
+					}}},
+					Workspace:    ws,
+					AgentBackend: backend,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				runDone := make(chan error, 1)
+				go func() {
+					_, runErr := r.Run(t.Context(), RunRequest{
+						Execution:            exec,
+						Issue:                connector.Issue{ID: "native", Identifier: "native#1"},
+						Mode:                 RunModeImplement,
+						WorkAttemptID:        42,
+						Generation:           3,
+						DeferExecutionFinish: true,
+					})
+					runDone <- runErr
+				}()
+
+				select {
+				case <-reconcileStarted:
+				case err := <-runDone:
+					t.Fatalf("Run() exited before ReconcileSessionFinalization started: %v", err)
+				}
+
+				during := exec.lastObservation()
+				if during.Phase != "finalizing" {
+					unblockReconcile()
+					<-runDone
+					t.Fatalf("runtime phase during %s ReconcileSessionFinalization = %q, want finalizing", tc.name, during.Phase)
+				}
+
+				unblockReconcile()
+				if err := <-runDone; err != nil {
+					t.Fatalf("Run() error = %v", err)
+				}
+				if backend.turns != 1 {
+					t.Fatalf("provider turns = %d, want 1 (reused receipt must not start a turn)", backend.turns)
+				}
+			})
+		}
+	})
+}
+
+type blockingReconcileSessionStore struct {
+	*fakeSessionStore
+	onReconcile func(context.Context, int64, *sessionmodel.Finalization) error
+}
+
+func (s *blockingReconcileSessionStore) ReconcileSessionFinalization(ctx context.Context, id int64, value *sessionmodel.Finalization) error {
+	if s.onReconcile != nil {
+		if err := s.onReconcile(ctx, id, value); err != nil {
+			return err
+		}
+	}
+	return s.fakeSessionStore.ReconcileSessionFinalization(ctx, id, value)
+}
+
+type reusedStepActivityExecution struct {
+	*postImplActivityExecution
+	reusedStep tracker.NativeStepReceipt
+}
+
+func (e *reusedStepActivityExecution) Step(_ context.Context, binding tracker.NativeStepReceipt) (tracker.NativeStepReceipt, error) {
+	if binding.Step == e.reusedStep.Step {
+		return e.reusedStep, nil
+	}
+	return tracker.NativeStepReceipt{}, nil
+}
+
+func (e *reusedStepActivityExecution) RecordStep(context.Context, tracker.NativeStepReceipt) error {
+	return nil
 }
 
 func TestRestoredSourceFinalizationReportsFinalizingDuringCommitAndGate(t *testing.T) {

@@ -422,6 +422,10 @@ func WithReviewOutputActivityObserver(ctx context.Context, observe func()) conte
 	return reviewcommand.WithOutputActivityObserver(ctx, observe)
 }
 
+func WithReviewExitActivityObserver(ctx context.Context, observe func()) context.Context {
+	return reviewcommand.WithExitActivityObserver(ctx, observe)
+}
+
 type ReviewCommandRunner interface {
 	RunReviewCommand(context.Context, Info, Issue, string) (gate.CommandResult, error)
 }
@@ -460,6 +464,7 @@ func (l *LocalGit) reviewRunner(ctx context.Context, issue Issue) *reviewcommand
 			return workspaceCommandEnvironment(inherited, info, issue, l.hooks.StripGitHubTokens)
 		},
 		ReserveProcess:        reserve,
+		RetireProcess:         l.retireProcess,
 		PrepareExecutionRoot:  PrepareExecutionScratchRoot,
 		PrepareWorkerScratch:  prepareWorkerScratch,
 		CleanupWorkerScratch:  CleanupWorkerScratch,

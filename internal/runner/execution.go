@@ -1769,24 +1769,28 @@ func (r *Runner) withCommandOutputActivity(ctx context.Context, req RunRequest, 
 	}
 	var mu sync.Mutex
 	var lastReported time.Time
-	return workspace.WithReviewOutputActivityObserver(ctx, func() {
+	emit := func(throttled bool) {
 		if ctx.Err() != nil {
 			return
 		}
 		at := nowFn()
 		mu.Lock()
-		if !lastReported.IsZero() && at.Sub(lastReported) < commandOutputActivityInterval {
+		if throttled && !lastReported.IsZero() && at.Sub(lastReported) < commandOutputActivityInterval {
 			mu.Unlock()
 			return
 		}
-		lastReported = at
+		if at.After(lastReported) {
+			lastReported = at
+		}
 		mu.Unlock()
 		obsCtx, obsCancel := context.WithTimeout(ctx, 2*time.Second)
 		defer obsCancel()
 		if err := r.emitRuntimeHeartbeat(obsCtx, req, "", at); errors.Is(err, ErrExecutionAuthorityUnavailable) && cancel != nil {
 			cancel()
 		}
-	})
+	}
+	ctx = workspace.WithReviewOutputActivityObserver(ctx, func() { emit(true) })
+	return workspace.WithReviewExitActivityObserver(ctx, func() { emit(false) })
 }
 
 func (r *Runner) emitRuntimeHeartbeat(ctx context.Context, req RunRequest, phase string, at time.Time) error {
@@ -1911,7 +1915,10 @@ func (r *Runner) validateNativeChange(ctx context.Context, req RunRequest) (err 
 	var result gate.ValidatorResult
 	if previous.Step != "" && previous.Validator != nil && previous.Validator.Verdict == gate.ValidatorVerdictPass {
 		result = *previous.Validator
-		err = r.reconcileSessionFinalization(ctx, req.Execution, result.SessionID, previous.SessionFinalization)
+		err = r.observeFinalizingPhase(ctx, req)
+		if err == nil {
+			err = r.reconcileSessionFinalization(ctx, req.Execution, result.SessionID, previous.SessionFinalization)
+		}
 		if err == nil {
 			result, err = request.complete(ctx, result, previous.SessionFinalization)
 		}
@@ -1991,7 +1998,10 @@ func (r *Runner) reviewNativeChange(ctx context.Context, req RunRequest) (approv
 	var result gate.ValidatorResult
 	if previous.Step != "" && previous.Validator != nil && previous.Validator.Verdict == gate.ValidatorVerdictPass {
 		result = *previous.Validator
-		err = r.reconcileSessionFinalization(ctx, req.Execution, result.SessionID, previous.SessionFinalization)
+		err = r.observeFinalizingPhase(ctx, req)
+		if err == nil {
+			err = r.reconcileSessionFinalization(ctx, req.Execution, result.SessionID, previous.SessionFinalization)
+		}
 		if err == nil {
 			result, err = request.complete(ctx, result, previous.SessionFinalization)
 		}

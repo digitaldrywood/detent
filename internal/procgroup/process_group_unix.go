@@ -44,19 +44,27 @@ func WaitOwned(ctx context.Context, cmd *exec.Cmd, identity Identity) (error, er
 	return waitOwned(ctx, cmd, identity, Terminate)
 }
 
+func RetireOwned(ctx context.Context, cmd *exec.Cmd, identity Identity) error {
+	return retireOwned(ctx, cmd, identity, Terminate)
+}
+
 func waitOwned(ctx context.Context, cmd *exec.Cmd, identity Identity, terminate func(context.Context, Identity, time.Duration) (TerminationOutcome, error)) (error, error) {
 	waitErr := Wait(cmd)
+	return waitErr, retireOwned(ctx, cmd, identity, terminate)
+}
+
+func retireOwned(ctx context.Context, cmd *exec.Cmd, identity Identity, terminate func(context.Context, Identity, time.Duration) (TerminationOutcome, error)) error {
 	outcome, cleanupErr := terminate(context.WithoutCancel(ctx), identity, DefaultTerminationGrace)
 	if identity.PID == identity.GroupID {
 		cleanupErr = ReapedGroupSignalError(cmd.ProcessState, identity.GroupID, cleanupErr)
 	}
 	if cleanupErr != nil {
-		return waitErr, fmt.Errorf("retire owned process group: %w", cleanupErr)
+		return fmt.Errorf("retire owned process group: %w", cleanupErr)
 	}
 	if outcome == TerminationOutcomeStaleIdentity {
-		return waitErr, errors.New("owned process group identity changed before retirement")
+		return errors.New("owned process group identity changed before retirement")
 	}
-	return waitErr, nil
+	return nil
 }
 
 func GroupID(cmd *exec.Cmd) int {
