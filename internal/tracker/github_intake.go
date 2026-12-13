@@ -85,6 +85,7 @@ type GitHubIssueSnapshot struct {
 	Labels                  []string             `json:"labels,omitempty"`
 	Provenance              Provenance           `json:"provenance"`
 	Comments                []GitHubIssueComment `json:"comments"`
+	AuthorUnavailable       bool                 `json:"author_unavailable,omitempty"`
 	SourceAuthenticated     bool                 `json:"-"`
 	AuthenticatedAuthor     string               `json:"-"`
 	AuthenticatedAddedLabel string               `json:"-"`

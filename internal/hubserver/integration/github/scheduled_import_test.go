@@ -333,6 +333,7 @@ func TestScheduledWebhookImportEndToEnd(t *testing.T) {
 		const operatorToken = "isolated-scheduled-import-operator-token"
 		for _, tc := range []struct {
 			name            string
+			trustedAuthor   string
 			initialLabels   []string
 			initialNoRule   bool
 			initialBody     func(string) string
@@ -495,6 +496,15 @@ func TestScheduledWebhookImportEndToEnd(t *testing.T) {
 				labelUpdatedAt: "2026-10-01T00:00:05Z",
 			},
 			{
+				name:          "newer missing author with identical body and labels blocks delayed literal unavailable author label delivery",
+				trustedAuthor: "unavailable",
+				wantState:     "Triage",
+				preLabelWebhook: func(t *testing.T, _ func(string, string, string, string, []string, string), _ func(string, string, string, string, []string), sendWebhookAuthor func(string, string, string, string, string, []string, string), body string) {
+					sendWebhookAuthor("newer-missing-author-literal-policy", "edited", "2026-10-01T00:00:10Z", "", body, []string{"hotfix", "detent:auto-fix"}, "")
+				},
+				labelUpdatedAt: "2026-10-01T00:00:05Z",
+			},
+			{
 				name: "fenced no-dispatch marker in diagnostic allows label admission",
 				initialBody: func(body string) string {
 					return body + "\n\n```markdown\ndetent:no-dispatch\n```"
@@ -601,8 +611,16 @@ func TestScheduledWebhookImportEndToEnd(t *testing.T) {
 					body = tc.initialBody(body)
 				}
 				definition := "## Issue Contract\n- Acceptance criteria\n- Must not break\n- How we know it worked\n- Invariants touched\n- Safety regression\n"
+				author := tc.trustedAuthor
+				if author == "" {
+					author = "github-actions[bot]"
+				}
+				ruleLine := trustedRule
+				if tc.trustedAuthor != "" {
+					ruleLine = "Trusted source override: author " + author + " and label detent:auto-fix."
+				}
 				client := &scriptedRESTClient{t: t}
-				if tc.initialBody == nil || !connector.DispatchOptOut(body) {
+				if author == "github-actions[bot]" && (tc.initialBody == nil || !connector.DispatchOptOut(body)) {
 					client.steps = append(client.steps, restStep{method: http.MethodGet, path: "/repos/" + repository + "/actions/runs/123/attempts/1", err: errors.New("actions verifier unavailable")})
 				}
 				if tc.extraSteps != nil {
@@ -670,7 +688,7 @@ func TestScheduledWebhookImportEndToEnd(t *testing.T) {
 				api(http.MethodPost, base, map[string]any{"idempotency_key": "project", "name": "Scheduled label fixture", "grant_access": true, "states": []tracker.NativeState{{Name: "Backlog"}, {Name: "Blocked"}, {Name: "Triage"}, {Name: "Todo", Dispatchable: true}, {Name: "Done", Terminal: true}}}, &project)
 				base += "/" + string(project.ID)
 				api(http.MethodPost, base+"/integration/repository", map[string]string{"idempotency_key": "bind", "expected_revision": "1", "repository": repository}, nil)
-				delegation := "New verified GitHub Actions CI repair reports enter Todo with High priority.\n" + trustedRule
+				delegation := "New verified GitHub Actions CI repair reports enter Todo with High priority.\n" + ruleLine
 				if tc.initialNoRule {
 					delegation = "New verified GitHub Actions CI repair reports enter Todo with High priority."
 				}
@@ -711,7 +729,7 @@ func TestScheduledWebhookImportEndToEnd(t *testing.T) {
 				}
 				sendWebhook := func(delivery, action, updatedAt, issueBody string, labels []string, addedLabel string) {
 					t.Helper()
-					sendWebhookWithAuthor(delivery, action, updatedAt, "github-actions[bot]", issueBody, labels, addedLabel)
+					sendWebhookWithAuthor(delivery, action, updatedAt, author, issueBody, labels, addedLabel)
 				}
 				sendCommentWebhook := func(delivery, commentID, createdAt, commentBody string, labels []string) {
 					t.Helper()

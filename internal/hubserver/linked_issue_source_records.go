@@ -279,12 +279,13 @@ func (s *Service) applyLinkedIssueRecordOnce(ctx context.Context, scope hubscope
 			} else if live, liveErr := s.resolveLinkedIssueSnapshot(ctx, scope, canonical); liveErr != nil || live == nil || live.Provenance.UpdatedAt.Before(old.Provenance.UpdatedAt) {
 				mergedLabels := mergeConflictLabels(old.Labels, request.Snapshot.Labels)
 				mergedBody := s.mergeConflictBody(ctx, scope, old.Body, request.Snapshot.Body)
-				mergedProvenance := mergeConflictProvenance(old.Provenance, request.Snapshot.Provenance)
-				if !sameLabels(mergedLabels, old.Labels) || mergedBody != old.Body || !sameSnapshotSourceIdentity(mergedProvenance, old.Provenance) {
+				mergedProvenance, mergedAuthorUnavailable := mergeConflictProvenance(old, request.Snapshot)
+				if !sameLabels(mergedLabels, old.Labels) || mergedBody != old.Body || !sameSnapshotSourceIdentity(tracker.GitHubIssueSnapshot{Provenance: mergedProvenance, AuthorUnavailable: mergedAuthorUnavailable}, old) {
 					narrowedSnapshot := old
 					narrowedSnapshot.Labels = mergedLabels
 					narrowedSnapshot.Body = mergedBody
 					narrowedSnapshot.Provenance = mergedProvenance
+					narrowedSnapshot.AuthorUnavailable = mergedAuthorUnavailable
 					narrowedSnapshot.Comments = request.Snapshot.Comments
 					request.Snapshot = narrowedSnapshot
 					conflictNarrowed = true
@@ -551,21 +552,24 @@ func (s *Service) applyLinkedIssueRecordOnce(ctx context.Context, scope hubscope
 	return response, nil
 }
 
-func sameSnapshotSourceIdentity(a, b tracker.Provenance) bool {
-	return a.Provider == b.Provider && a.ExternalID == b.ExternalID && a.AuthorID == b.AuthorID
+func sameSnapshotSourceIdentity(a, b tracker.GitHubIssueSnapshot) bool {
+	return a.Provenance.Provider == b.Provenance.Provider &&
+		a.Provenance.ExternalID == b.Provenance.ExternalID &&
+		a.Provenance.AuthorID == b.Provenance.AuthorID &&
+		a.AuthorUnavailable == b.AuthorUnavailable
 }
 
 func sameSnapshotAdmissionState(a, b tracker.GitHubIssueSnapshot) bool {
-	return sameSnapshotSourceIdentity(a.Provenance, b.Provenance) && sameLabels(a.Labels, b.Labels) && a.Body == b.Body
+	return sameSnapshotSourceIdentity(a, b) && sameLabels(a.Labels, b.Labels) && a.Body == b.Body
 }
 
-func mergeConflictProvenance(existing, incoming tracker.Provenance) tracker.Provenance {
+func mergeConflictProvenance(existing, incoming tracker.GitHubIssueSnapshot) (tracker.Provenance, bool) {
 	if sameSnapshotSourceIdentity(existing, incoming) {
-		return existing
+		return existing.Provenance, existing.AuthorUnavailable
 	}
-	merged := existing
+	merged := existing.Provenance
 	merged.AuthorID = "unavailable"
-	return merged
+	return merged, true
 }
 
 func sameLabels(a, b []string) bool {

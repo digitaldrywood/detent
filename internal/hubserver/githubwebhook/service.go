@@ -68,6 +68,7 @@ func SnapshotFromSource(source githubcontract.IssueSource, now time.Time) tracke
 		Body:                source.Body,
 		Labels:              slices.Clone(source.Labels),
 		Provenance:          tracker.Provenance{Provider: "github", ExternalID: source.NodeID, AuthorID: displayAuthor, CreatedAt: source.CreatedAt, UpdatedAt: source.UpdatedAt, ObservedAt: now},
+		AuthorUnavailable:   author == "",
 		SourceAuthenticated: true,
 		AuthenticatedAuthor: author,
 	}

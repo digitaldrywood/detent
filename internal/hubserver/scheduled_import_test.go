@@ -607,32 +607,16 @@ func TestScheduledPendingSnapshotLabelUpdatePreservesOperatorDecision(t *testing
 				requireNativeStatus(t, sendSignedWebhookRequest(t, f.service, "pending-comment-delivery", "issue_comment", string(commentPayload)), http.StatusAccepted)
 			}
 			if tc.openedImport {
-				createdAt := time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)
-				updatedAt := time.Date(2026, 10, 1, 0, 0, 5, 0, time.UTC)
-				snapshot := tracker.GitHubIssueSnapshot{
-					URL:                 issueURL,
-					Title:               "Scheduled Verify failure",
-					Body:                body,
-					Labels:              []string{"detent:auto-fix"},
-					SourceAuthenticated: true,
-					AuthenticatedAuthor: "github-actions[bot]",
-					Provenance: tracker.Provenance{
-						Provider:   "github",
-						ExternalID: "I_pending_44",
-						AuthorID:   "github-actions[bot]",
-						CreatedAt:  createdAt,
-						UpdatedAt:  updatedAt,
-						ObservedAt: updatedAt,
-					},
-				}
-				importScope := scope
-				importScope.ScheduledRepair = f.service.ObserveImportedScheduledRepair(t.Context(), importScope, snapshot)
-				if _, err := f.service.ApplyLinkedIssueRecord(t.Context(), importScope, issue.WorkItemID, "github.snapshot", tracker.GitHubIntake{
-					Mutation: tracker.Mutation{IdempotencyKey: "pending-opened-snapshot"},
-					Snapshot: snapshot,
-				}); err != nil {
+				payload, err := json.Marshal(map[string]any{
+					"action":     "opened",
+					"repository": map[string]any{"node_id": "R_example", "name": "example-project", "full_name": repository, "owner": map[string]string{"login": "example-org"}},
+					"issue":      map[string]any{"node_id": "I_pending_44", "number": 44, "title": "Scheduled Verify failure", "body": body, "html_url": issueURL, "state": "open", "user": map[string]string{"login": "github-actions[bot]"}, "labels": []map[string]string{{"name": "detent:auto-fix"}}, "assignees": []string{}, "created_at": "2026-10-01T00:00:00Z", "updated_at": "2026-10-01T00:00:05Z"},
+				})
+				if err != nil {
 					t.Fatal(err)
 				}
+				requireNativeStatus(t, sendSignedWebhookRequest(t, f.service, "pending-opened-delivery", "issues", string(payload)), http.StatusAccepted)
+				requireNativeStatus(t, sendSignedWebhookRequest(t, f.service, "pending-opened-delivery-repeat", "issues", string(payload)), http.StatusAccepted)
 			} else {
 				payload, err := json.Marshal(map[string]any{
 					"action":     "labeled",
@@ -659,7 +643,7 @@ func TestScheduledPendingSnapshotLabelUpdatePreservesOperatorDecision(t *testing
 				if got.Priority == nil || *got.Priority != 1 || !strings.Contains(got.Body, "## Trusted-source CI admission override") {
 					t.Fatalf("untouched pending snapshot was not admitted: %+v", got)
 				}
-				if tc.preSnapshotComment {
+				if tc.preSnapshotComment || tc.openedImport {
 					var admitTransitions int
 					if err := f.service.config.TenantRepository.ReadTenant(t.Context(), scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
 						events, err := r.Events(t.Context(), scope.Project, issue.WorkItemID, 0, 16)

@@ -25,8 +25,11 @@ func (s *Service) gitHubWebhookIntegration(scope hubscope.NativeScope) githubweb
 		Apply: func(ctx context.Context, repository string, item tracker.NativeWorkItemID, key, eventAction string, snapshot tracker.GitHubIssueSnapshot) error {
 			scope := scope
 			scope.IntegrationRepository = repository
-			if eventAction == "issues.labeled" {
+			switch eventAction {
+			case "issues.labeled":
 				scope.ScheduledRepair = s.observeImportedScheduledRepair(ctx, scope, snapshot, true)
+			case "issues.opened":
+				scope.ScheduledRepair = s.observeImportedScheduledRepair(ctx, scope, snapshot, false)
 			}
 			_, err := s.ApplyLinkedIssueRecord(ctx, scope, item, "github.webhook", tracker.GitHubIntake{Mutation: tracker.Mutation{IdempotencyKey: key}, Snapshot: snapshot})
 			return err
