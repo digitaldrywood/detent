@@ -1324,8 +1324,14 @@ func dirIsNonEmpty(root *os.Root, name string) bool {
 	if err != nil {
 		return false
 	}
-	entries, _ := f.Readdirnames(1)
-	_ = f.Close()
+	entries, readErr := f.Readdirnames(1)
+	closeErr := f.Close()
+	if closeErr != nil {
+		return false
+	}
+	if readErr != nil && !errors.Is(readErr, io.EOF) {
+		return false
+	}
 	return len(entries) > 0
 }
 
