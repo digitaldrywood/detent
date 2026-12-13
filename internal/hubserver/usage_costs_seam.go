@@ -7,6 +7,7 @@ import (
 
 	"github.com/labstack/echo/v4"
 
+	"github.com/digitaldrywood/detent/internal/attachment"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubauth"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubcontent"
@@ -67,7 +68,13 @@ func (d *database) spriteSpend(ctx context.Context, organization, scope, project
 	return v, hubapi.FromFeatureError(e)
 }
 func (s *Service) costService() *usagecosts.Service {
-	deps := usagecosts.Deps{Repository: s.config.TenantRepository, Details: s.RunDetailStore(), Now: s.config.Clock, Prices: s.usagePrices(), ContentContext: func(ctx context.Context) context.Context {
+	return s.costServiceWithDetails(s.RunDetailStore())
+}
+func (s *Service) costServiceWithDetails(details attachment.DetailStore) *usagecosts.Service {
+	if details == nil {
+		details = s.RunDetailStore()
+	}
+	deps := usagecosts.Deps{Repository: s.config.TenantRepository, Details: details, Now: s.config.Clock, Prices: s.usagePrices(), ContentContext: func(ctx context.Context) context.Context {
 		return hubcontent.IsolateContentContext(s.runDetailContext(ctx))
 	}, RecordError: hubapi.ProjectRecordError, ValidateDetail: validateNativeDetailReference}
 	if s.database != nil && s.database.billingRepository != nil {
@@ -80,8 +87,8 @@ func (s *Service) costService() *usagecosts.Service {
 	}
 	return usagecosts.New(deps)
 }
-func (s *Service) prepareRunnerCostRecords(ctx context.Context, scope hubscope.NativeScope, request tracker.NativeRunEvent, facts runnerUsageFacts, now time.Time, historical ...billingstore.CostObservation) ([]billingstore.CostObservation, error) {
-	v, e := s.costService().PrepareRunnerRecords(ctx, s.authorization().Scope(scope), request, facts, now, historical...)
+func (s *Service) prepareRunnerCostRecords(ctx context.Context, scope hubscope.NativeScope, details attachment.DetailStore, request tracker.NativeRunEvent, facts runnerUsageFacts, now time.Time, historical ...billingstore.CostObservation) ([]billingstore.CostObservation, error) {
+	v, e := s.costServiceWithDetails(details).PrepareRunnerRecords(ctx, s.authorization().Scope(scope), request, facts, now, historical...)
 	return v, hubapi.FromFeatureError(e)
 }
 

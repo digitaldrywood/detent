@@ -395,6 +395,35 @@ func (f *Session) ReleaseConversationPublicationOwner(ctx context.Context, owner
 	return f.Writer.ReleaseConversationPublicationOwner(ctx, owner)
 }
 
+func (f *Session) PutDetailObjects(ctx context.Context, refs []attachment.ArchiveReference, compressed [][]byte, now time.Time) error {
+	if err := f.Flush(ctx); err != nil {
+		return err
+	}
+	writer, ok := f.Writer.(interface {
+		PutDetailObjects(context.Context, []attachment.ArchiveReference, [][]byte, time.Time) error
+	})
+	if !ok {
+		return corestore.ErrInvalidPage
+	}
+	return writer.PutDetailObjects(ctx, refs, compressed, now)
+}
+
+func (f *Session) DeleteUncertainContentObjects(ctx context.Context, keys []string) error {
+	if len(keys) == 0 {
+		return nil
+	}
+	if err := f.Flush(ctx); err != nil {
+		return err
+	}
+	writer, ok := f.Writer.(interface {
+		DeleteUncertainContentObjects(context.Context, []string) error
+	})
+	if !ok {
+		return nil
+	}
+	return writer.DeleteUncertainContentObjects(ctx, keys)
+}
+
 func (f *Session) ChargeRunEventArchives(ctx context.Context, references []attachment.ArchiveReference, limit int64) (billingstore.UsageResult, error) {
 	org := f.host.Organization()
 	if f.host.ReadOnly() || limit < 0 || len(references) == 0 || len(references) > 33 {
