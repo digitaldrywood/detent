@@ -392,6 +392,12 @@ func TestProblemDetails(t *testing.T) {
 			forbidden: []string{"sample9", "embed9"},
 			required:  "MODULE_NOT_FOUND",
 		},
+		{
+			name:      "PostgreSQL pgpass leading space in database or role",
+			input:     "db:5432: team:role:sample9\ndb:5432:team: role:rolepw9\nentry db:5432: team: role:embed9\nError: MODULE_NOT_FOUND",
+			forbidden: []string{"sample9", "rolepw9", "embed9"},
+			required:  "MODULE_NOT_FOUND",
+		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			p := SanitizeProblem(Problem{ErrorOutput: test.input, Check: test.input})

@@ -210,9 +210,13 @@ func TestRunnerSetupWithoutLocalStoreRunsEachPreparation(t *testing.T) {
 type memoryRunnerSetupStore struct {
 	mu     sync.Mutex
 	hashes map[string]string
+	onGet  func()
 }
 
 func (m *memoryRunnerSetupStore) ProjectRunnerSetupHash(_ context.Context, runnerID, projectID string) (string, error) {
+	if m.onGet != nil {
+		m.onGet()
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.hashes[runnerID+"\x00"+projectID], nil
@@ -1344,17 +1348,15 @@ func TestRunnerSetupSelectedCheckoutAndReuse(t *testing.T) {
 		runWorkflowSourceGit(t, repo, "worktree", "remove", "--force", linkedDir)
 	})
 
-	t.Run("recreating linked worktree at same path reruns direct setup", func(t *testing.T) {
-		root := t.TempDir()
-		repo := filepath.Join(root, "repo")
-		traceFile := filepath.Join(root, "setup-trace.log")
-		if err := os.MkdirAll(repo, 0o755); err != nil {
-			t.Fatal(err)
-		}
+	t.Run("concurrent bootstrap manifest edit during store lookup does not affect setup", func(t *testing.T) {
+		repo := initWorkflowSourceRepo(t)
+		outDir := t.TempDir()
+		traceFile := filepath.Join(outDir, "trace")
+		manifestOut := filepath.Join(outDir, "manifest")
 		writeFile := func(dir, rel, content string) {
 			t.Helper()
 			full := filepath.Join(dir, rel)
-			if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			if err := os.MkdirAll(filepath.Dir(full), 0o700); err != nil {
 				t.Fatal(err)
 			}
 			if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
@@ -1362,57 +1364,51 @@ func TestRunnerSetupSelectedCheckoutAndReuse(t *testing.T) {
 			}
 		}
 
-		runWorkflowSourceGit(t, repo, "init", "-b", "main")
-		runWorkflowSourceGit(t, repo, "config", "user.name", "Detent Test")
-		runWorkflowSourceGit(t, repo, "config", "user.email", "test@example.com")
+		helperScript := "#!/bin/sh\nset -eu\ncat package.json > " + manifestOut + "\nmkdir -p tools/bin\nprintf '#!/bin/sh\\nprintf cli-ready' > tools/bin/setup-cli\nchmod +x tools/bin/setup-cli\nprintf 'run\\n' >> " + traceFile + "\n"
+		hookScript := "#!/bin/sh\nset -eu\nsh tools/scripts/runner-setup.ts\n"
 		writeFile(repo, "WORKFLOW.md", "---\ntracker:\n  kind: hub_native\nhooks:\n  runner_setup: tools/scripts/runner-setup.sh\n  shell: sh\n---\nRun work.\n")
-		writeFile(repo, "package.json", `{"name":"example","version":"1.0.0"}`)
-		setupScript := "#!/bin/sh\nset -eu\nmkdir -p tools/bin\nprintf '#!/bin/sh\\nprintf cli-ready' > tools/bin/setup-cli\nchmod +x tools/bin/setup-cli\nprintf 'run\\n' >> " + traceFile + "\n"
-		writeFile(repo, "tools/scripts/runner-setup.sh", setupScript)
-		runWorkflowSourceGit(t, repo, "add", "WORKFLOW.md", "package.json", "tools/scripts/runner-setup.sh")
-		runWorkflowSourceGit(t, repo, "commit", "-m", "setup commit")
-		headSHA := strings.TrimSpace(runWorkflowSourceGit(t, repo, "rev-parse", "HEAD"))
+		writeFile(repo, "package.json", `{"name":"example","version":"2.0.0"}`)
+		writeFile(repo, "tools/scripts/runner-setup.ts", helperScript)
+		writeFile(repo, "tools/scripts/runner-setup.sh", hookScript)
+		runWorkflowSourceGit(t, repo, "add", "WORKFLOW.md", "package.json", "tools/scripts/runner-setup.ts", "tools/scripts/runner-setup.sh")
+		runWorkflowSourceGit(t, repo, "commit", "-m", "committed setup and manifest")
 
-		linkedDir := filepath.Join(root, "linked-checkout")
-		runWorkflowSourceGit(t, repo, "worktree", "add", "--detach", linkedDir, headSHA)
-		defer func() {
-			if _, err := os.Stat(linkedDir); err == nil {
-				runWorkflowSourceGit(t, repo, "worktree", "remove", "--force", linkedDir)
-			}
-		}()
-
-		localStore := &memoryRunnerSetupStore{}
-		setup := NewRunnerSetup("runner-recreate", localStore, nil)
-		cfg := globalconfig.Project{ID: "project-recreate", Workdir: linkedDir, Workflow: "WORKFLOW.md", WorkflowRef: "refs/heads/main"}
+		dirtyManifest := `{"name":"example","version":"9.9.9-dirty"}`
+		var editOnce sync.Once
+		localStore := &memoryRunnerSetupStore{
+			onGet: func() {
+				editOnce.Do(func() {
+					if err := os.WriteFile(filepath.Join(repo, "package.json"), []byte(dirtyManifest), 0o600); err != nil {
+						t.Errorf("concurrent manifest edit failed: %v", err)
+					}
+				})
+			},
+		}
+		setup := NewRunnerSetup("runner-concurrent", localStore, nil)
+		cfg := globalconfig.Project{
+			ID:          "project-concurrent-edit",
+			Workdir:     repo,
+			Workflow:    "WORKFLOW.md",
+			WorkflowRef: "HEAD",
+		}
 
 		if err := setup.Prepare(t.Context(), cfg); err != nil {
 			t.Fatalf("first Prepare failed: %v", err)
 		}
-		cliPath := filepath.Join(linkedDir, "tools", "bin", "setup-cli")
-		if out, err := exec.CommandContext(t.Context(), cliPath).Output(); err != nil || string(out) != "cli-ready" {
-			t.Fatalf("first installed CLI = %q, err = %v", out, err)
+		if got, err := os.ReadFile(manifestOut); err != nil || string(got) != `{"name":"example","version":"2.0.0"}` {
+			t.Fatalf("hook read manifest = %q, err = %v; want committed version 2.0.0", got, err)
+		}
+		if got, err := os.ReadFile(filepath.Join(repo, "package.json")); err != nil || string(got) != dirtyManifest {
+			t.Fatalf("bootstrap manifest edit was altered: %q, err = %v; want %q", got, err, dirtyManifest)
+		}
+		if _, err := os.Stat(filepath.Join(repo, "tools", "bin", "setup-cli")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("setup wrote into bootstrap checkout: stat err = %v", err)
 		}
 		if err := setup.Prepare(t.Context(), cfg); err != nil {
-			t.Fatalf("cached Prepare failed: %v", err)
+			t.Fatalf("second Prepare failed: %v", err)
 		}
 		if raw, err := os.ReadFile(traceFile); err != nil || strings.Count(string(raw), "\n") != 1 {
-			t.Fatalf("setup runs before recreate = %q, err = %v; want 1", raw, err)
-		}
-
-		runWorkflowSourceGit(t, repo, "worktree", "remove", "--force", linkedDir)
-		runWorkflowSourceGit(t, repo, "worktree", "add", "--detach", linkedDir, headSHA)
-		if _, err := os.Stat(cliPath); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("expected recreated worktree to lack installed CLI, stat err = %v", err)
-		}
-
-		if err := setup.Prepare(t.Context(), cfg); err != nil {
-			t.Fatalf("Prepare after linked worktree recreate failed: %v", err)
-		}
-		if out, err := exec.CommandContext(t.Context(), cliPath).Output(); err != nil || string(out) != "cli-ready" {
-			t.Fatalf("reinstalled CLI after worktree recreate = %q, err = %v", out, err)
-		}
-		if raw, err := os.ReadFile(traceFile); err != nil || strings.Count(string(raw), "\n") != 2 {
-			t.Fatalf("setup runs after recreate = %q, err = %v; want 2", raw, err)
+			t.Fatalf("setup runs after reuse = %q, err = %v; want 1", raw, err)
 		}
 	})
 }
@@ -2234,6 +2230,16 @@ func TestRunnerSetupRetainsBoundedRedactedDiagnostics(t *testing.T) {
 			{
 				name:      "PostgreSQL pgpass embedded database name with space",
 				payload:   "pgpass entry db:5432:team db:app role:embed9\nError: MODULE_NOT_FOUND\n",
+				forbidden: []string{"embed9"},
+			},
+			{
+				name:      "PostgreSQL pgpass leading space in database or role",
+				payload:   "db:5432: team:role:sample9\ndb:5432:team: role:rolepw9\nError: MODULE_NOT_FOUND\n",
+				forbidden: []string{"sample9", "rolepw9"},
+			},
+			{
+				name:      "PostgreSQL pgpass embedded leading space in database or role",
+				payload:   "pgpass entry db:5432: team: role:embed9\nError: MODULE_NOT_FOUND\n",
 				forbidden: []string{"embed9"},
 			},
 		} {

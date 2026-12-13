@@ -13,7 +13,6 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -718,9 +717,6 @@ func runnerSetupPGPassPrefixEnd(line []byte) int {
 		if fieldIdx == 1 && !isRunnerSetupPGPassPort(field) {
 			return -1
 		}
-		if fieldIdx >= 2 && (field[0] == ' ' || field[0] == '\t') {
-			return -1
-		}
 		i++
 	}
 	rest := bytes.TrimRight(line[i:], "\r\n")
@@ -1181,13 +1177,9 @@ func (s *RunnerSetup) Prepare(ctx context.Context, cfg globalconfig.Project) (er
 		hashRoot           string
 		hashRevision       string
 		marker             string
-		directMarker       string
 		managedMarkerName  string
 		gitCommonDir       string
 		managedWorktreeDir string
-		directDir          string
-		directHeadMatches  bool
-		useDirect          bool
 		execDir            string
 		cleanup            func()
 		preserveCheckout   bool
@@ -1247,23 +1239,10 @@ func (s *RunnerSetup) Prepare(ctx context.Context, cfg globalconfig.Project) (er
 	}
 	if useRevisionCheckout {
 		managedWorktreeDir = runnerSetupManagedWorktreeDir(gitCommonDir, s.runnerID, cfg.ID)
-		directDir, directHeadMatches = runnerSetupDirectRootAtRevision(ctx, repoDir, hashRevision, hooks.RunnerSetup)
 		if s.store != nil {
-			if directHeadMatches {
-				if directGitDir, gitDirErr := runnerSetupGitDir(ctx, directDir); gitDirErr == nil {
-					directMarker = runnerSetupMarkerForOwner(directGitDir, s.runnerID, cfg.ID)
-				}
-			}
 			managedMarkerName = runnerSetupManagedMarkerName(s.runnerID, cfg.ID)
 		}
-		if directHeadMatches && runnerSetupCheckoutIsClean(ctx, directDir) {
-			useDirect = true
-			execDir = directDir
-			hashRoot = filepath.Clean(directDir)
-			marker = directMarker
-		} else {
-			hashRoot = filepath.Clean(managedWorktreeDir)
-		}
+		hashRoot = filepath.Clean(managedWorktreeDir)
 	}
 
 	hash := runnerSetupHash(hooks.Shell, hashRoot, hashRevision, content)
@@ -1272,17 +1251,11 @@ func (s *RunnerSetup) Prepare(ctx context.Context, cfg globalconfig.Project) (er
 		if err != nil {
 			return err
 		}
-		if useRevisionCheckout && !useDirect && directHeadMatches {
-			directHash := runnerSetupHash(hooks.Shell, filepath.Clean(directDir), hashRevision, content)
-			if previous == directHash && directMarker != "" && runnerSetupMarkerMatches(directMarker, directHash) {
-				return nil
-			}
-		}
-		if useRevisionCheckout && !useDirect {
+		if useRevisionCheckout {
 			if previous == hash && runnerSetupManagedCheckoutReady(ctx, managedWorktreeDir, gitCommonDir, hashRevision, hooks.RunnerSetup, managedMarkerName, hash, s.logger) {
 				return nil
 			}
-		} else if previous == hash && (!useRevisionCheckout || marker != "") && runnerSetupMarkerMatches(marker, hash) {
+		} else if previous == hash && runnerSetupMarkerMatches(marker, hash) {
 			return nil
 		}
 		if err := s.store.SetProjectRunnerSetupHash(ctx, s.runnerID, cfg.ID, ""); err != nil {
@@ -1291,21 +1264,15 @@ func (s *RunnerSetup) Prepare(ctx context.Context, cfg globalconfig.Project) (er
 	}
 
 	if useRevisionCheckout {
-		if useDirect {
-			if runnerSetupEntryExists(managedWorktreeDir) {
-				cleanupManagedRunnerSetupWorktree(ctx, repoDir, managedWorktreeDir, gitCommonDir, "", s.logger)
-			}
-		} else {
-			execDir, cleanup, err = prepareRunnerSetupRevisionCheckout(ctx, repoDir, gitCommonDir, managedWorktreeDir, hashRevision, hooks.RunnerSetup, s.logger)
-			if err != nil {
-				return err
-			}
-			defer func() {
-				if !preserveCheckout {
-					cleanup()
-				}
-			}()
+		execDir, cleanup, err = prepareRunnerSetupRevisionCheckout(ctx, repoDir, gitCommonDir, managedWorktreeDir, hashRevision, hooks.RunnerSetup, s.logger)
+		if err != nil {
+			return err
 		}
+		defer func() {
+			if !preserveCheckout {
+				cleanup()
+			}
+		}()
 	}
 
 	setupCtx, cancel := context.WithTimeout(ctx, time.Duration(hooks.TimeoutMS)*time.Millisecond)
@@ -1332,7 +1299,7 @@ func (s *RunnerSetup) Prepare(ctx context.Context, cfg globalconfig.Project) (er
 		}
 		return fmt.Errorf("runner project setup %s: %w", hooks.RunnerSetup, err)
 	}
-	if useRevisionCheckout && !useDirect {
+	if useRevisionCheckout {
 		if managedMarkerName != "" {
 			if err := writeRunnerSetupManagedMarker(execDir, managedMarkerName, hash); err != nil {
 				return fmt.Errorf("record runner project setup in checkout: %w", err)
@@ -1520,111 +1487,6 @@ func runnerSetupOwnerKey(runnerID, projectID string) string {
 
 func runnerSetupManagedWorktreeDir(gitCommonDir, runnerID, projectID string) string {
 	return filepath.Join(gitCommonDir, "detent-runner-setup-"+runnerSetupOwnerKey(runnerID, projectID))
-}
-
-func runnerSetupDirectRootAtRevision(ctx context.Context, dir, revision, script string) (string, bool) {
-	toplevel, err := runnerSetupGitToplevel(ctx, dir)
-	if err != nil || toplevel == "" {
-		return "", false
-	}
-	if runnerSetupCheckoutIsSparse(ctx, toplevel) {
-		return "", false
-	}
-	head, err := runRunnerSetupGitOutput(ctx, toplevel, "rev-parse", "--verify", "HEAD^{commit}")
-	if err != nil || strings.TrimSpace(string(head)) != revision {
-		return "", false
-	}
-	resolvedRoot, err := validateRunnerSetupPath(toplevel, script)
-	if err != nil {
-		return "", false
-	}
-	return resolvedRoot, true
-}
-
-func runnerSetupCheckoutIsSparse(ctx context.Context, toplevel string) bool {
-	output, err := runRunnerSetupGitOutput(ctx, toplevel, "config", "--bool", "--get", "core.sparseCheckout")
-	if err != nil {
-		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
-			return false
-		}
-		return true
-	}
-	return strings.TrimSpace(string(output)) == "true"
-}
-
-func runnerSetupCheckoutIsClean(ctx context.Context, toplevel string) bool {
-	statusArgs := []string{"status", "--porcelain=v1", "-z", "--untracked-files=normal", "--ignored=matching", "--ignore-submodules=none"}
-	if runtime.GOOS != "windows" {
-		statusArgs = append([]string{"-c", "core.fileMode=true"}, statusArgs...)
-	}
-	statusOut, err := runRunnerSetupGitOutput(ctx, toplevel, statusArgs...)
-	if err != nil || len(statusOut) != 0 {
-		return false
-	}
-	indexOut, err := runRunnerSetupGitOutput(ctx, toplevel, "ls-files", "-v", "-z")
-	if err != nil {
-		return false
-	}
-	for len(indexOut) > 0 {
-		var entry []byte
-		if idx := bytes.IndexByte(indexOut, 0); idx >= 0 {
-			entry = indexOut[:idx]
-			indexOut = indexOut[idx+1:]
-		} else {
-			entry = indexOut
-			indexOut = nil
-		}
-		if len(entry) < 2 || entry[0] != 'H' || entry[1] != ' ' {
-			return false
-		}
-	}
-	return runnerSetupSubmodulesAreClean(ctx, toplevel)
-}
-
-func runnerSetupSubmodulesAreClean(ctx context.Context, toplevel string) bool {
-	stageOut, err := runRunnerSetupGitOutput(ctx, toplevel, "ls-files", "--stage", "-z")
-	if err != nil {
-		return false
-	}
-	for len(stageOut) > 0 {
-		var entry []byte
-		if idx := bytes.IndexByte(stageOut, 0); idx >= 0 {
-			entry = stageOut[:idx]
-			stageOut = stageOut[idx+1:]
-		} else {
-			entry = stageOut
-			stageOut = nil
-		}
-		if !bytes.HasPrefix(entry, []byte("160000 ")) {
-			continue
-		}
-		meta, rel, ok := bytes.Cut(entry, []byte{'\t'})
-		if !ok || len(rel) == 0 {
-			return false
-		}
-		fields := strings.Fields(string(meta))
-		if len(fields) < 2 {
-			return false
-		}
-		expectedOID := fields[1]
-		subDir := filepath.Join(toplevel, filepath.FromSlash(string(rel)))
-		info, lstatErr := os.Lstat(subDir)
-		if lstatErr != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-			return false
-		}
-		if !runnerSetupEntryExists(filepath.Join(subDir, ".git")) {
-			return false
-		}
-		subHead, headErr := runRunnerSetupGitOutput(ctx, subDir, "rev-parse", "--verify", "HEAD^{commit}")
-		if headErr != nil || strings.TrimSpace(string(subHead)) != expectedOID {
-			return false
-		}
-		if runnerSetupCheckoutIsSparse(ctx, subDir) || !runnerSetupCheckoutIsClean(ctx, subDir) {
-			return false
-		}
-	}
-	return true
 }
 
 func prepareRunnerSetupRevisionCheckout(ctx context.Context, repoDir, gitCommonDir, worktreeDir, revision, script string, logger *slog.Logger) (string, func(), error) {

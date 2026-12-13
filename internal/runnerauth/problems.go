@@ -440,9 +440,6 @@ func pgpassPrefixEnd(s string) int {
 		if fieldIdx == 1 && !isPGPassPort(field) {
 			return -1
 		}
-		if fieldIdx >= 2 && (field[0] == ' ' || field[0] == '\t') {
-			return -1
-		}
 		i++
 	}
 	rest := strings.TrimRight(s[i:], "\r\n")

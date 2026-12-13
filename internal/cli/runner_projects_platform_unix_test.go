@@ -284,6 +284,7 @@ func TestRunnerProjectsAssignmentRefresh(t *testing.T) {
 				}, func(context.Context, workflowconfig.AgentBackend) bool { return true }, emit...)
 			}
 			source := filepath.Join(root, "source")
+			tracePath := filepath.Join(root, "prj_later-setup-trace")
 			checkout(t, source)
 			cloneCalls := 0
 			p.checkout = func(ctx context.Context, selected globalconfig.Project, url string) error {
@@ -318,7 +319,7 @@ func TestRunnerProjectsAssignmentRefresh(t *testing.T) {
 					if err := os.WriteFile(filepath.Join(target, "WORKFLOW.md"), []byte(workflow), 0600); err != nil {
 						return err
 					}
-					script := "printf 'setup\\n' >> trace\n"
+					script := "printf 'setup\\n' >> " + tracePath + "\n"
 					if test.setupFailure {
 						rest := strings.Join([]string{
 							"      \"session=cli-tuple-trunc-9\"",
@@ -486,7 +487,7 @@ func TestRunnerProjectsAssignmentRefresh(t *testing.T) {
 			}
 			later := filepath.Join(workspaceRoot, "prj_later")
 			if test.setupFailure {
-				if err := os.WriteFile(filepath.Join(later, "setup.sh"), []byte("printf 'setup\\n' >> trace\n"), 0600); err != nil {
+				if err := os.WriteFile(filepath.Join(later, "setup.sh"), []byte("printf 'setup\\n' >> "+tracePath+"\n"), 0600); err != nil {
 					t.Fatal(err)
 				}
 				runDoctorWorkflowSourceGit(t, later, "add", "setup.sh")
@@ -505,7 +506,7 @@ func TestRunnerProjectsAssignmentRefresh(t *testing.T) {
 			if cloneCalls != wantClones || p.checks["prj_later"].Setup != "passed" || p.checks["prj_later"].CheckoutMessage != "" || applied.Client.NativeProjects["prj_later"] != "prj_later" {
 				t.Fatalf("resume: clones %d, checks %+v, configuration %+v", cloneCalls, p.checks, applied.Client.NativeProjects)
 			}
-			trace, err := os.ReadFile(filepath.Join(later, "trace"))
+			trace, err := os.ReadFile(tracePath)
 			if err != nil || strings.Count(string(trace), "\n") != 1 {
 				t.Fatalf("hook did not run exactly once: %q %v", trace, err)
 			}
