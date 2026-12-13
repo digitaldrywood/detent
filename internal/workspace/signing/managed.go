@@ -107,10 +107,11 @@ func SetupManagedSigning(ctx context.Context, opts SetupManagedOptions) (SetupMa
 		return SetupManagedResult{Report: report, ReusedManual: true}, nil
 	}
 
-	if opts.Authority == nil {
-		return SetupManagedResult{}, ErrSigningKeyAuthorityUnavailable
+	authority, err := bindSigningKeyAuthority(ctx, opts.Authority)
+	if err != nil {
+		return SetupManagedResult{}, err
 	}
-	user, err := opts.Authority.AuthenticatedUser(ctx)
+	user, err := authority.AuthenticatedUser(ctx)
 	if err != nil {
 		return SetupManagedResult{}, err
 	}
@@ -119,14 +120,14 @@ func SetupManagedSigning(ctx context.Context, opts SetupManagedOptions) (SetupMa
 		if existingHost == "" {
 			existingHost = DefaultGitHubHost
 		}
-		if !strings.EqualFold(existingHost, strings.TrimSpace(opts.Authority.Host())) {
+		if !strings.EqualFold(existingHost, strings.TrimSpace(authority.Host())) {
 			return SetupManagedResult{}, fmt.Errorf("%w: existing signing key owned on %s", ErrSigningKeyAccountMismatch, existingHost)
 		}
 		if existingAccount := strings.TrimSpace(opts.ExistingOwnership.GitHubAccount); existingAccount != "" && !strings.EqualFold(existingAccount, strings.TrimSpace(user.Login)) {
 			return SetupManagedResult{}, fmt.Errorf("%w: existing signing key owned by %s", ErrSigningKeyAccountMismatch, existingAccount)
 		}
 	}
-	existingKeys, err := opts.Authority.ListSigningKeys(ctx)
+	existingKeys, err := authority.ListSigningKeys(ctx)
 	if err != nil {
 		return SetupManagedResult{}, err
 	}
@@ -200,7 +201,7 @@ func SetupManagedSigning(ctx context.Context, opts SetupManagedOptions) (SetupMa
 	created := false
 	recordedPending := false
 	if found, ok := findSigningKeyByPublicKey(existingKeys, normalizedPub); ok {
-		if !priorOwnershipMatchesKey(opts.ExistingOwnership, opts.Authority.Host(), user.Login, fingerprint, found) {
+		if !priorOwnershipMatchesKey(opts.ExistingOwnership, authority.Host(), user.Login, fingerprint, found) {
 			return SetupManagedResult{}, fmt.Errorf("%w (key ID %d)", ErrSigningKeyNotOwned, found.ID)
 		}
 		matched = found
@@ -212,7 +213,7 @@ func SetupManagedSigning(ctx context.Context, opts SetupManagedOptions) (SetupMa
 		}
 		if opts.RecordOwnership != nil {
 			pending := ManagedKeyOwnership{
-				GitHubHost:    opts.Authority.Host(),
+				GitHubHost:    authority.Host(),
 				GitHubAccount: user.Login,
 				GitHubKeyID:   0,
 				Fingerprint:   fingerprint,
@@ -221,15 +222,32 @@ func SetupManagedSigning(ctx context.Context, opts SetupManagedOptions) (SetupMa
 				State:         "creating",
 			}
 			if err := opts.RecordOwnership(ctx, pending); err != nil {
+				reconcileCtx, cancelReconcile := context.WithTimeout(context.WithoutCancel(ctx), rollbackTimeout)
+				reconcileErr := opts.RecordOwnership(reconcileCtx, ManagedKeyOwnership{
+					GitHubHost:    authority.Host(),
+					GitHubAccount: user.Login,
+					GitHubKeyID:   0,
+					Fingerprint:   fingerprint,
+					KeyPath:       pubPath,
+					Title:         title,
+					State:         "cleaned",
+				})
+				cancelReconcile()
 				cleanupFreshKeyPair()
+				if reconcileErr != nil {
+					return SetupManagedResult{}, errors.Join(
+						fmt.Errorf("record pending signing key ownership: %w", err),
+						fmt.Errorf("reconcile pending signing key reservation: %w", reconcileErr),
+					)
+				}
 				return SetupManagedResult{}, fmt.Errorf("record pending signing key ownership: %w", err)
 			}
 			recordedPending = true
 		}
-		matched, err = opts.Authority.CreateSigningKey(ctx, title, normalizedPub)
+		matched, err = authority.CreateSigningKey(ctx, title, normalizedPub)
 		if err != nil {
 			if errors.Is(err, ErrSigningKeyWriteUncertain) || errors.Is(err, ErrSigningKeyAlreadyRegistered) {
-				refreshed, listErr := opts.Authority.ListSigningKeys(ctx)
+				refreshed, listErr := authority.ListSigningKeys(ctx)
 				if listErr != nil {
 					return SetupManagedResult{}, fmt.Errorf("reconcile GitHub signing key creation: %w", errors.Join(ErrSigningKeyWriteUncertain, err, listErr))
 				}
@@ -238,7 +256,7 @@ func SetupManagedSigning(ctx context.Context, opts SetupManagedOptions) (SetupMa
 					if errors.Is(err, ErrSigningKeyWriteUncertain) {
 						if recordedPending {
 							recordRollbackOwnership(ManagedKeyOwnership{
-								GitHubHost:    opts.Authority.Host(),
+								GitHubHost:    authority.Host(),
 								GitHubAccount: user.Login,
 								GitHubKeyID:   0,
 								Fingerprint:   fingerprint,
@@ -252,7 +270,7 @@ func SetupManagedSigning(ctx context.Context, opts SetupManagedOptions) (SetupMa
 					}
 					if recordedPending {
 						recordRollbackOwnership(ManagedKeyOwnership{
-							GitHubHost:    opts.Authority.Host(),
+							GitHubHost:    authority.Host(),
 							GitHubAccount: user.Login,
 							GitHubKeyID:   0,
 							Fingerprint:   fingerprint,
@@ -270,7 +288,7 @@ func SetupManagedSigning(ctx context.Context, opts SetupManagedOptions) (SetupMa
 			} else {
 				if recordedPending {
 					recordRollbackOwnership(ManagedKeyOwnership{
-						GitHubHost:    opts.Authority.Host(),
+						GitHubHost:    authority.Host(),
 						GitHubAccount: user.Login,
 						GitHubKeyID:   0,
 						Fingerprint:   fingerprint,
@@ -288,7 +306,7 @@ func SetupManagedSigning(ctx context.Context, opts SetupManagedOptions) (SetupMa
 	}
 
 	ownership := ManagedKeyOwnership{
-		GitHubHost:    opts.Authority.Host(),
+		GitHubHost:    authority.Host(),
 		GitHubAccount: user.Login,
 		GitHubKeyID:   matched.ID,
 		Fingerprint:   fingerprint,
@@ -303,16 +321,16 @@ func SetupManagedSigning(ctx context.Context, opts SetupManagedOptions) (SetupMa
 		}
 		rollbackCtx, cancelRollback := context.WithTimeout(context.WithoutCancel(ctx), rollbackTimeout)
 		defer cancelRollback()
-		delErr := opts.Authority.DeleteSigningKey(rollbackCtx, matched.ID)
+		delErr := authority.DeleteSigningKey(rollbackCtx, matched.ID)
 		confirmedDeleted := delErr == nil || errors.Is(delErr, ErrSigningKeyNotFound)
 		if !confirmedDeleted {
-			if refreshed, listErr := opts.Authority.ListSigningKeys(rollbackCtx); listErr == nil {
+			if refreshed, listErr := authority.ListSigningKeys(rollbackCtx); listErr == nil {
 				if !hasSigningKeyID(refreshed, matched.ID) {
 					confirmedDeleted = true
 				}
 			}
 		} else if errors.Is(delErr, ErrSigningKeyNotFound) {
-			if refreshed, listErr := opts.Authority.ListSigningKeys(rollbackCtx); listErr != nil || hasSigningKeyID(refreshed, matched.ID) {
+			if refreshed, listErr := authority.ListSigningKeys(rollbackCtx); listErr != nil || hasSigningKeyID(refreshed, matched.ID) {
 				confirmedDeleted = false
 			}
 		}
@@ -387,11 +405,12 @@ func CleanupManagedSigning(ctx context.Context, opts CleanupManagedOptions) (Cle
 	if opts.Ownership.State == "creating" || opts.Ownership.State == "cleanup_uncertain" {
 		pendingOutcome = CleanupOutcomeUncertain
 	}
-	if opts.Authority == nil {
+	authority, err := bindSigningKeyAuthority(ctx, opts.Authority)
+	if err != nil {
 		result.Outcome = pendingOutcome
-		return result, ErrSigningKeyAuthorityUnavailable
+		return result, err
 	}
-	user, err := opts.Authority.AuthenticatedUser(ctx)
+	user, err := authority.AuthenticatedUser(ctx)
 	if err != nil {
 		result.Outcome = pendingOutcome
 		return result, err
@@ -402,7 +421,7 @@ func CleanupManagedSigning(ctx context.Context, opts CleanupManagedOptions) (Cle
 	}
 
 	if hasPendingFingerprint {
-		keys, listErr := opts.Authority.ListSigningKeys(ctx)
+		keys, listErr := authority.ListSigningKeys(ctx)
 		if listErr != nil {
 			result.Outcome = pendingOutcome
 			return result, fmt.Errorf("reconcile pending signing key by fingerprint: %w", listErr)
@@ -427,12 +446,12 @@ func CleanupManagedSigning(ctx context.Context, opts CleanupManagedOptions) (Cle
 		}
 	}
 
-	delErr := opts.Authority.DeleteSigningKey(ctx, targetKeyID)
+	delErr := authority.DeleteSigningKey(ctx, targetKeyID)
 	switch {
 	case delErr == nil:
 		result.Outcome = CleanupOutcomeCleaned
 	case errors.Is(delErr, ErrSigningKeyNotFound):
-		keys, listErr := opts.Authority.ListSigningKeys(ctx)
+		keys, listErr := authority.ListSigningKeys(ctx)
 		if listErr != nil {
 			result.Outcome = CleanupOutcomePending
 			return result, fmt.Errorf("verify already-deleted signing key %d: %w", targetKeyID, listErr)
@@ -444,7 +463,7 @@ func CleanupManagedSigning(ctx context.Context, opts CleanupManagedOptions) (Cle
 		result.Outcome = CleanupOutcomeCleaned
 		result.AlreadyDeleted = true
 	case errors.Is(delErr, ErrSigningKeyWriteUncertain):
-		keys, listErr := opts.Authority.ListSigningKeys(ctx)
+		keys, listErr := authority.ListSigningKeys(ctx)
 		if listErr != nil {
 			result.Outcome = CleanupOutcomeUncertain
 			return result, errors.Join(delErr, listErr)

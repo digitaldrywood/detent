@@ -558,22 +558,21 @@ func (s *fakeSpriteProvisionStore) CreateRunnerSpriteMembership(_ context.Contex
 	return nil
 }
 
+func (s *fakeSpriteProvisionStore) RunnerSpriteMembershipByEnrollment(_ context.Context, enrollmentID string) (runnerstore.SpriteMembership, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, member := range s.members {
+		if member.EnrollmentID == enrollmentID {
+			return spriteMembershipRecord(member), nil
+		}
+	}
+	return runnerstore.SpriteMembership{}, corestore.ErrNotFound
+}
+
 func (s *fakeSpriteProvisionStore) UpdateRunnerSpriteMembership(_ context.Context, m runnerstore.SpriteMembership) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.members[m.Name] = postgres.SpriteMember{
-		OrganizationID:       m.OrganizationID,
-		Name:                 m.Name,
-		ProviderOrganization: m.ProviderOrganization,
-		TokenProjectID:       string(m.TokenProjectID),
-		EnrollmentID:         m.EnrollmentID,
-		State:                m.State,
-		BootstrapLog:         m.BootstrapLog,
-		IdleSince:            m.IdleSince,
-		CreatedAt:            m.CreatedAt,
-		AllocationProjectID:  string(m.AllocationProjectID),
-		AllocationRevision:   m.AllocationRevision,
-	}
+	s.members[m.Name] = spriteMemberFromMembership(m)
 	return nil
 }
 

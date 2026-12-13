@@ -357,7 +357,7 @@ func (d HeartbeatDeps) HeartbeatNativeMachineTenant(c echo.Context, request Nati
 			}
 		}
 		if request.SigningKey != nil {
-			if err := applyRunnerSigningKeyOwnership(ctx, w, identity.EnrollmentID, *request.SigningKey, receivedAt); err != nil {
+			if err := applyRunnerSigningKeyOwnership(ctx, w, identity.EnrollmentID, *request.SigningKey, receivedAt, false); err != nil {
 				return err
 			}
 		}
@@ -599,16 +599,25 @@ func validateUpdateObservation(report *runnerauth.UpdateObservation, protocol in
 	return hubapi.FromFeatureError(runnerupdate.ValidateObservation(report, protocol, version, platform, architecture))
 }
 
-func applyRunnerSigningKeyOwnership(ctx context.Context, w tenantstore.Writer, enrollmentID string, incoming runnerauth.SigningKeyOwnership, receivedAt time.Time) error {
+func applyRunnerSigningKeyOwnership(ctx context.Context, w tenantstore.Writer, enrollmentID string, incoming runnerauth.SigningKeyOwnership, receivedAt time.Time, requireMember bool) error {
 	if enrollmentID == "" {
+		if requireMember {
+			return hubapi.NativePublicInvalid("runner is not bound to a managed Sprite membership")
+		}
 		return nil
 	}
 	member, err := w.RunnerSpriteMembershipByEnrollment(ctx, enrollmentID)
 	if err != nil {
 		if errors.Is(err, corestore.ErrNotFound) {
+			if requireMember {
+				return hubapi.NativePublicInvalid("managed Sprite membership not found for runner")
+			}
 			return nil
 		}
 		return err
+	}
+	if incoming.State == "cleaned" && member.SigningKeyState == "" && member.SigningKeyGitHubID <= 0 && strings.TrimSpace(member.SigningKeyFingerprint) == "" {
+		return nil
 	}
 	if member.State == "deleting" || member.State == "deleted" {
 		if incoming.State == "creating" {

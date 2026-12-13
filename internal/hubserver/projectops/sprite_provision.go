@@ -1050,8 +1050,8 @@ func (s *SpriteService) RetirePoolSpriteMember(ctx context.Context, scope hubsco
 		if err != nil {
 			return err
 		}
-		member = row
 		if row.State == "deleted" && !spriteMemberRowNeedsSigningKeyCleanup(row) {
+			member = row
 			return nil
 		}
 		enrollment, err := w.RunnerEnrollment(ctx, row.EnrollmentID)
@@ -1059,19 +1059,34 @@ func (s *SpriteService) RetirePoolSpriteMember(ctx context.Context, scope hubsco
 			return err
 		}
 		identityRemoved := false
+		var (
+			identity    runnerstore.Identity
+			hasIdentity bool
+		)
 		if enrollment.RunnerID != "" {
-			identity, err := w.RunnerIdentity(ctx, enrollment.RunnerID)
+			loaded, err := w.RunnerIdentity(ctx, enrollment.RunnerID)
 			if err != nil && !errors.Is(err, corestore.ErrNotFound) {
 				return err
 			}
 			if err == nil {
+				identity = loaded
+				hasIdentity = true
 				identityRemoved = identity.RemovedAt != nil
-				if !identityRemoved && identity.State == "active" {
-					identity.State = "draining"
-					if err := w.UpdateRunnerRouting(ctx, identity.Revision, identity); err != nil {
-						return err
-					}
-				}
+			}
+		}
+		lockedMembership, err := w.RunnerSpriteMembershipByEnrollment(ctx, row.EnrollmentID)
+		if err != nil {
+			return err
+		}
+		row = spriteMemberFromMembership(lockedMembership)
+		member = row
+		if row.State == "deleted" && !spriteMemberRowNeedsSigningKeyCleanup(row) {
+			return nil
+		}
+		if hasIdentity && !identityRemoved && identity.State == "active" {
+			identity.State = "draining"
+			if err := w.UpdateRunnerRouting(ctx, identity.Revision, identity); err != nil {
+				return err
 			}
 		}
 		if enrollment.RevokedAt == nil && enrollment.RedeemedAt == nil {
@@ -1084,7 +1099,7 @@ func (s *SpriteService) RetirePoolSpriteMember(ctx context.Context, scope hubsco
 			return err
 		}
 		creatingInFlight = spriteSigningCreateInFlight(row, identityRemoved)
-		updated := spriteMembershipRecord(row)
+		updated := lockedMembership
 		updated.State = "deleting"
 		if spriteMemberRowNeedsSigningKeyCleanup(row) && !creatingInFlight {
 			if updated.SigningKeyState == "creating" || updated.SigningKeyState == "cleanup_uncertain" || updated.SigningKeyGitHubID <= 0 {
@@ -1175,7 +1190,30 @@ func (s *SpriteService) RetirePoolSpriteMember(ctx context.Context, scope hubsco
 		if row.EnrollmentID != member.EnrollmentID {
 			return corestore.ErrRevisionConflict
 		}
-		updated := spriteMembershipRecord(row)
+		enrollment, err := w.RunnerEnrollment(finishCtx, row.EnrollmentID)
+		if err != nil {
+			return err
+		}
+		var (
+			identity    runnerstore.Identity
+			hasIdentity bool
+		)
+		if enrollment.RunnerID != "" {
+			loaded, err := w.RunnerIdentity(finishCtx, enrollment.RunnerID)
+			if err != nil && !errors.Is(err, corestore.ErrNotFound) {
+				return err
+			}
+			if err == nil {
+				identity = loaded
+				hasIdentity = true
+			}
+		}
+		lockedMembership, err := w.RunnerSpriteMembershipByEnrollment(finishCtx, row.EnrollmentID)
+		if err != nil {
+			return err
+		}
+		row = spriteMemberFromMembership(lockedMembership)
+		updated := lockedMembership
 		if spriteMemberRowNeedsSigningKeyCleanup(row) {
 			switch cleanupOutcome {
 			case signing.CleanupOutcomeCleaned:
@@ -1207,21 +1245,14 @@ func (s *SpriteService) RetirePoolSpriteMember(ctx context.Context, scope hubsco
 		if stillHeld {
 			return ErrSpriteMemberDraining
 		}
-		enrollment, err := w.RunnerEnrollment(finishCtx, row.EnrollmentID)
-		if err != nil {
-			return err
-		}
-		if enrollment.RunnerID != "" {
-			identity, err := w.RunnerIdentity(finishCtx, enrollment.RunnerID)
-			if err == nil && identity.RemovedAt == nil {
-				if cred, credErr := w.AccessCredential(finishCtx, identity.TokenID); credErr == nil && cred.RevokedAt == nil {
-					if err := w.RevokeAccessCredential(finishCtx, identity.TokenID, finishedAt); err != nil {
-						return err
-					}
-				}
-				if err := w.RemoveRunnerIdentity(finishCtx, enrollment.RunnerID, finishedAt); err != nil {
+		if hasIdentity && identity.RemovedAt == nil {
+			if cred, credErr := w.AccessCredential(finishCtx, identity.TokenID); credErr == nil && cred.RevokedAt == nil {
+				if err := w.RevokeAccessCredential(finishCtx, identity.TokenID, finishedAt); err != nil {
 					return err
 				}
+			}
+			if err := w.RemoveRunnerIdentity(finishCtx, enrollment.RunnerID, finishedAt); err != nil {
+				return err
 			}
 		}
 		updated.State = "deleted"
@@ -1242,6 +1273,29 @@ func sanitizeSigningCleanupError(err error) string {
 		return "GitHub signing-key authority unavailable"
 	default:
 		return "Sprite unreachable or signing-key deletion authority unavailable"
+	}
+}
+
+func spriteMemberFromMembership(m runnerstore.SpriteMembership) postgres.SpriteMember {
+	return postgres.SpriteMember{
+		OrganizationID:          m.OrganizationID,
+		Name:                    m.Name,
+		ProviderOrganization:    m.ProviderOrganization,
+		TokenProjectID:          string(m.TokenProjectID),
+		EnrollmentID:            m.EnrollmentID,
+		State:                   m.State,
+		BootstrapLog:            m.BootstrapLog,
+		IdleSince:               m.IdleSince,
+		CreatedAt:               m.CreatedAt,
+		AllocationProjectID:     string(m.AllocationProjectID),
+		AllocationRevision:      m.AllocationRevision,
+		SigningKeyGithubHost:    m.SigningKeyGitHubHost,
+		SigningKeyGithubAccount: m.SigningKeyGitHubAccount,
+		SigningKeyGithubID:      m.SigningKeyGitHubID,
+		SigningKeyFingerprint:   m.SigningKeyFingerprint,
+		SigningKeyState:         m.SigningKeyState,
+		SigningKeyCleanupError:  m.SigningKeyCleanupError,
+		SigningKeyUpdatedAt:     m.SigningKeyUpdatedAt,
 	}
 }
 

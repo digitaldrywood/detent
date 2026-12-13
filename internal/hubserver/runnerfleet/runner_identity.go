@@ -112,7 +112,7 @@ func (d IdentityDeps) UpdateRunnerSigningKeyTenant(ctx context.Context, credenti
 		if current.ID != credential.ID || current.OrganizationID != organization || current.Scope != string(hubapi.APIScopeWorker) || current.Kind != "service" || !current.Valid(credential.Hash, now) {
 			return hubscope.RunnerUnauthorized()
 		}
-		if err := applyRunnerSigningKeyOwnership(ctx, w, record.EnrollmentID, incoming, now); err != nil {
+		if err := applyRunnerSigningKeyOwnership(ctx, w, record.EnrollmentID, incoming, now, true); err != nil {
 			return err
 		}
 		updated, err = hubauth.RunnerIdentityRecord(ctx, w, record)

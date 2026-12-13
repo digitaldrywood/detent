@@ -10,9 +10,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/integration/hubfixture"
+	"github.com/digitaldrywood/detent/internal/hubserver/postgres"
 	"github.com/digitaldrywood/detent/internal/hubserver/projectops"
+	"github.com/digitaldrywood/detent/internal/hubserver/runnerstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/sprites"
+	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/isolation"
 	"github.com/digitaldrywood/detent/internal/providercapacity"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
@@ -926,6 +930,198 @@ func TestProjectSpriteSigningSetupStepAndRetirementCleanup(t *testing.T) {
 			t.Fatalf("expected signing key ownership preserved after regular heartbeat, got %+v", viewAfter.Members[0])
 		}
 	})
+
+	t.Run("retirement pauses after initial read while creating reservation commits and preserves reservation", func(t *testing.T) {
+		fRace, scopeRace, providerRace, baseOpsRace := newSpritePoolFixture(t, "")
+		setSpriteAllocationFixture(t, fRace, 1, 0)
+		if err := baseOpsRace.ScaleSpritePool(t.Context(), scopeRace, false); err != nil {
+			t.Fatal(err)
+		}
+		runnerRace := providerRace.runners[0]
+		viewRace, err := baseOpsRace.SpritePoolResponse(t.Context(), scopeRace)
+		if err != nil {
+			t.Fatal(err)
+		}
+		memberName := viewRace.Members[0].Name
+
+		readPaused := make(chan struct{})
+		releaseRead := make(chan struct{})
+		var releaseOnce sync.Once
+		t.Cleanup(func() { releaseOnce.Do(func() { close(releaseRead) }) })
+
+		pausingRepo := &pausingSpriteMemberRepository{
+			Repository:  fRace.Hub.Repository,
+			targetName:  memberName,
+			readPaused:  readPaused,
+			releaseRead: releaseRead,
+		}
+		placementRace := testPlacementOps(fRace.Hub)
+		hostRace := testSpriteHost{hub: fRace.Hub, placement: placementRace, clock: providerRace.clock}
+		opsRace := projectops.NewSprites(projectops.SpriteDeps{
+			Repository:        pausingRepo,
+			AccessRepository:  fRace.Hub.Repository,
+			Clock:             providerRace.clock,
+			Logger:            hubfixture.DiscardLogger(),
+			Version:           fRace.Hub.Config.Version,
+			HostedEnabled:     fRace.Hub.Config.Hosted != nil,
+			HostedPublicURL:   fRace.Hub.Config.Hosted.PublicURL,
+			SecretKeys:        fRace.Hub.Config.SecretKeys,
+			SpritesHTTPClient: fRace.Hub.Config.SpritesHTTPClient,
+			Auth:              hostRace,
+			Secrets:           hostRace,
+			Budget:            hostRace,
+			Placement:         placementRace,
+			Runtime:           hostRace,
+		})
+
+		retireDone := make(chan error, 1)
+		go func() {
+			retireDone <- opsRace.RetirePoolSpriteMember(t.Context(), scopeRace, memberName)
+		}()
+
+		select {
+		case <-readPaused:
+		case <-t.Context().Done():
+			t.Fatal("timed out waiting for retirement initial SpriteMember read")
+		}
+
+		// Commit the creating reservation AFTER retirement's initial read and BEFORE it resumes.
+		signingKeyPath := "/api/v2/organizations/" + string(scopeRace.Organization) + "/runners/" + runnerRace.RunnerID + "/signing-key"
+		putResp := hubfixture.Request(t, fRace.Hub.Handler(), http.MethodPut, signingKeyPath, runnerRace.Credential, runnerauth.SigningKeyOwnership{
+			GitHubHost:    "github.com",
+			GitHubAccount: "race-owner",
+			GitHubKeyID:   0,
+			Fingerprint:   "SHA256:racedcreatingfp",
+			State:         "creating",
+		})
+		if putResp.Code != http.StatusOK {
+			t.Fatalf("PUT signing-key creating status = %d: %s", putResp.Code, putResp.Body.String())
+		}
+
+		releaseOnce.Do(func() { close(releaseRead) })
+		retireErr := <-retireDone
+		if !errors.Is(retireErr, projectops.ErrSpriteMemberDraining) {
+			t.Fatalf("RetirePoolSpriteMember err = %v, want ErrSpriteMemberDraining", retireErr)
+		}
+
+		afterView, err := baseOpsRace.SpritePoolResponse(t.Context(), scopeRace)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(afterView.Members) != 1 {
+			t.Fatalf("members = %d, want 1", len(afterView.Members))
+		}
+		got := afterView.Members[0]
+		if got.State != "deleting" || got.SigningKeyState != "creating" || got.SigningKeyAccount != "race-owner" {
+			t.Fatalf("retirement overwrote concurrent creating reservation: %+v", got)
+		}
+	})
+
+	t.Run("dedicated signing-key endpoint rejects enrolled runner without Sprite membership and creates zero GitHub keys", func(t *testing.T) {
+		fNoMember, scopeNoMember, _, _ := newSpritePoolFixture(t, "")
+		nonSprite := hubfixture.PrepareRunner(t, fNoMember, runnerauth.Read, runnerauth.Heartbeat)
+		nonSprite.Enroll(t)
+
+		signingKeyPath := "/api/v2/organizations/" + string(scopeNoMember.Organization) + "/runners/" + nonSprite.Binding.RunnerID + "/signing-key"
+		directResp := hubfixture.Request(t, fNoMember.Hub.Handler(), http.MethodPut, signingKeyPath, nonSprite.Redemption.Credential, runnerauth.SigningKeyOwnership{
+			GitHubHost:    "github.com",
+			GitHubAccount: "non-sprite-user",
+			GitHubKeyID:   0,
+			Fingerprint:   "SHA256:nonspritefp",
+			State:         "creating",
+		})
+		if directResp.Code != http.StatusUnprocessableEntity {
+			t.Fatalf("PUT signing-key for non-Sprite runner status = %d, want 422: %s", directResp.Code, directResp.Body.String())
+		}
+
+		fakeAuthNoMember := &fakeRetirementSigningAuthority{
+			host:    "github.com",
+			account: "non-sprite-user",
+			nextID:  9000,
+			keys:    map[int64]signing.GitHubSigningKey{},
+		}
+		_, setupErr := signing.SetupManagedSigning(t.Context(), signing.SetupManagedOptions{
+			MemberName: "non-sprite-runner",
+			HomeDir:    t.TempDir(),
+			Authority:  fakeAuthNoMember,
+			RecordOwnership: func(_ context.Context, owned signing.ManagedKeyOwnership) error {
+				resp := hubfixture.Request(t, fNoMember.Hub.Handler(), http.MethodPut, signingKeyPath, nonSprite.Redemption.Credential, runnerauth.SigningKeyOwnership{
+					GitHubHost:    owned.GitHubHost,
+					GitHubAccount: owned.GitHubAccount,
+					GitHubKeyID:   owned.GitHubKeyID,
+					Fingerprint:   owned.Fingerprint,
+					State:         owned.State,
+					CleanupError:  owned.CleanupError,
+				})
+				if resp.Code != http.StatusOK {
+					return errors.New(resp.Body.String())
+				}
+				return nil
+			},
+		})
+		if setupErr == nil {
+			t.Fatal("SetupManagedSigning must fail when dedicated signing-key endpoint rejects non-Sprite runner")
+		}
+		fakeAuthNoMember.mu.Lock()
+		createdKeys := len(fakeAuthNoMember.keys)
+		fakeAuthNoMember.mu.Unlock()
+		if createdKeys != 0 {
+			t.Fatalf("expected 0 GitHub keys created for runner without Sprite membership, got %d", createdKeys)
+		}
+	})
+}
+
+type pausingSpriteMemberRepository struct {
+	tenantstore.Repository
+	targetName  string
+	readPaused  chan struct{}
+	releaseRead chan struct{}
+	pauseOnce   sync.Once
+}
+
+func (r *pausingSpriteMemberRepository) WriteTenant(ctx context.Context, org tracker.OrganizationID, workload corestore.Workload, fn func(tenantstore.Writer) error) error {
+	return r.Repository.WriteTenant(ctx, org, workload, func(w tenantstore.Writer) error {
+		sw, ok := w.(postgres.SpriteWriter)
+		if !ok {
+			return fn(w)
+		}
+		return fn(&pausingSpriteMemberWriter{
+			Writer:       w,
+			SpriteWriter: sw,
+			repo:         r,
+		})
+	})
+}
+
+type pausingSpriteMemberWriter struct {
+	tenantstore.Writer
+	postgres.SpriteWriter
+	repo *pausingSpriteMemberRepository
+}
+
+func (w *pausingSpriteMemberWriter) CreateRunnerSpriteMembership(ctx context.Context, m runnerstore.SpriteMembership) error {
+	return w.Writer.CreateRunnerSpriteMembership(ctx, m)
+}
+
+func (w *pausingSpriteMemberWriter) UpdateRunnerSpriteMembership(ctx context.Context, m runnerstore.SpriteMembership) error {
+	return w.Writer.UpdateRunnerSpriteMembership(ctx, m)
+}
+
+func (w *pausingSpriteMemberWriter) SpriteMember(ctx context.Context, name string) (postgres.SpriteMember, error) {
+	row, err := w.SpriteWriter.SpriteMember(ctx, name)
+	if err != nil {
+		return row, err
+	}
+	if name == w.repo.targetName {
+		w.repo.pauseOnce.Do(func() {
+			close(w.repo.readPaused)
+			select {
+			case <-w.repo.releaseRead:
+			case <-ctx.Done():
+			}
+		})
+	}
+	return row, nil
 }
 
 func TestProjectSpriteRetirementTruthfulCleanupFailures(t *testing.T) {

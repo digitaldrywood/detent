@@ -318,8 +318,14 @@ func reportRunnerSigningToHub(ctx context.Context, homeDir, identityPath, config
 	if err != nil {
 		return err
 	}
-	_, err = client.UpdateRunnerSigningKey(ctx, ownership)
-	return err
+	identity, err := client.UpdateRunnerSigningKey(ctx, ownership)
+	if err != nil {
+		return err
+	}
+	if ownership.State != "cleaned" && identity.SigningKey == nil {
+		return errors.New("hub did not confirm durable signing key ownership")
+	}
+	return nil
 }
 
 func fileExists(path string) bool {

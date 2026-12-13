@@ -81,10 +81,11 @@ type GitHubAuthorityOptions struct {
 }
 
 type GitHubAuthority struct {
-	host    string
-	baseURL string
-	token   func(context.Context) (string, error)
-	client  *http.Client
+	host       string
+	baseURL    string
+	token      func(context.Context) (string, error)
+	client     *http.Client
+	boundToken string
 }
 
 func NewGitHubAuthority(opts GitHubAuthorityOptions) *GitHubAuthority {
@@ -123,8 +124,41 @@ func (a *GitHubAuthority) setupCommand() string {
 	return SetupSigningCommand
 }
 
+func (a *GitHubAuthority) BindCredential(ctx context.Context) (SigningKeyAuthority, error) {
+	tok, err := a.resolveToken(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &GitHubAuthority{
+		host:       a.host,
+		baseURL:    a.baseURL,
+		client:     a.client,
+		boundToken: tok,
+	}, nil
+}
+
+type signingKeyAuthorityBinder interface {
+	BindCredential(context.Context) (SigningKeyAuthority, error)
+}
+
+func bindSigningKeyAuthority(ctx context.Context, authority SigningKeyAuthority) (SigningKeyAuthority, error) {
+	if authority == nil {
+		return nil, ErrSigningKeyAuthorityUnavailable
+	}
+	if binder, ok := authority.(signingKeyAuthorityBinder); ok {
+		return binder.BindCredential(ctx)
+	}
+	return authority, nil
+}
+
 func (a *GitHubAuthority) resolveToken(ctx context.Context) (string, error) {
-	if a == nil || a.token == nil {
+	if a == nil {
+		return "", ErrSigningKeyAuthorityUnavailable
+	}
+	if a.boundToken != "" {
+		return a.boundToken, nil
+	}
+	if a.token == nil {
 		return "", ErrSigningKeyAuthorityUnavailable
 	}
 	tok, err := a.token(ctx)

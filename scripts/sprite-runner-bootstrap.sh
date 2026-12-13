@@ -1038,7 +1038,7 @@ go version
 gh --version | sed -n '1p'
 rg --version | sed -n '1p'
 fd --version
-psql --version
+"$bin_dir/psql" --version
 codex --version
 claude --version
 playwright --version

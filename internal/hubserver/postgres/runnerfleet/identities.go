@@ -780,10 +780,14 @@ func ReplaceRunnerBackendIsolation(ctx context.Context, tx pgcore.Transaction, r
 	return pgcore.MapError(ctx, err)
 }
 
-func RunnerSpriteMembershipByEnrollment(ctx context.Context, tx pgcore.Transaction, enrollmentID string) (runnerstore.SpriteMembership, error) {
+func RunnerSpriteMembershipByEnrollment(ctx context.Context, tx pgcore.Transaction, readOnly bool, enrollmentID string) (runnerstore.SpriteMembership, error) {
 	var row runnerstore.SpriteMembership
 	var tokenProject, allocationProject string
-	err := tx.DB.QueryRow(ctx, `SELECT organization_id,name,provider_organization,token_project_id,enrollment_id,state,bootstrap_log,idle_since,created_at,allocation_project_id,allocation_revision,signing_key_github_host,signing_key_github_account,signing_key_github_id,signing_key_fingerprint,signing_key_state,signing_key_cleanup_error,signing_key_updated_at FROM runner_sprite_memberships WHERE organization_id=$1 AND enrollment_id=$2`, tx.Organization, enrollmentID).Scan(&row.OrganizationID, &row.Name, &row.ProviderOrganization, &tokenProject, &row.EnrollmentID, &row.State, &row.BootstrapLog, &row.IdleSince, &row.CreatedAt, &allocationProject, &row.AllocationRevision, &row.SigningKeyGitHubHost, &row.SigningKeyGitHubAccount, &row.SigningKeyGitHubID, &row.SigningKeyFingerprint, &row.SigningKeyState, &row.SigningKeyCleanupError, &row.SigningKeyUpdatedAt)
+	query := `SELECT organization_id,name,provider_organization,token_project_id,enrollment_id,state,bootstrap_log,idle_since,created_at,allocation_project_id,allocation_revision,signing_key_github_host,signing_key_github_account,signing_key_github_id,signing_key_fingerprint,signing_key_state,signing_key_cleanup_error,signing_key_updated_at FROM runner_sprite_memberships WHERE organization_id=$1 AND enrollment_id=$2`
+	if !readOnly {
+		query += ` FOR UPDATE`
+	}
+	err := tx.DB.QueryRow(ctx, query, tx.Organization, enrollmentID).Scan(&row.OrganizationID, &row.Name, &row.ProviderOrganization, &tokenProject, &row.EnrollmentID, &row.State, &row.BootstrapLog, &row.IdleSince, &row.CreatedAt, &allocationProject, &row.AllocationRevision, &row.SigningKeyGitHubHost, &row.SigningKeyGitHubAccount, &row.SigningKeyGitHubID, &row.SigningKeyFingerprint, &row.SigningKeyState, &row.SigningKeyCleanupError, &row.SigningKeyUpdatedAt)
 	if err != nil {
 		return runnerstore.SpriteMembership{}, pgcore.MapError(ctx, err)
 	}

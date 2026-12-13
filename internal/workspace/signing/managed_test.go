@@ -1156,3 +1156,174 @@ func TestSetupManagedSigningRollbackBoundedTimeoutPreservesOwnership(t *testing.
 		t.Fatalf("expected creating -> cleanup_uncertain (key 777) transitions after rollback timeout, got %+v", gotTransitions)
 	}
 }
+
+func TestCleanupManagedSigningPinsCredentialAcrossAccountSwitch(t *testing.T) {
+	t.Parallel()
+
+	accA := &fakeGitHubAccount{
+		user:   GitHubUser{ID: 601, Login: "account-a", Name: "Account A", Email: "a@example.invalid"},
+		scopes: "read:ssh_signing_key, write:ssh_signing_key",
+		token:  "gho_account_a",
+		keys:   []GitHubSigningKey{{ID: 777, Title: "Detent sprite-a signing", Key: "ssh-ed25519 AAAAaccountA"}},
+	}
+	accB := &fakeGitHubAccount{
+		user:   GitHubUser{ID: 602, Login: "account-b", Name: "Account B", Email: "b@example.invalid"},
+		scopes: "read:ssh_signing_key, write:ssh_signing_key",
+		token:  "gho_account_b",
+		keys:   nil,
+	}
+	fake := newFakeGitHubSigningServer(t, accA, accB)
+
+	var (
+		mu          sync.Mutex
+		activeToken = accA.token
+		tokenCalls  int
+	)
+	baseClient := fake.server.Client()
+	switchedClient := &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			resp, err := baseClient.Transport.RoundTrip(req)
+			if req.Method == http.MethodGet && req.URL.Path == "/user" {
+				mu.Lock()
+				activeToken = accB.token
+				mu.Unlock()
+			}
+			return resp, err
+		}),
+	}
+	authority := NewGitHubAuthority(GitHubAuthorityOptions{
+		Host:       DefaultGitHubHost,
+		BaseURL:    fake.server.URL,
+		HTTPClient: switchedClient,
+		Token: func(context.Context) (string, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			tokenCalls++
+			return activeToken, nil
+		},
+	})
+
+	res, err := CleanupManagedSigning(t.Context(), CleanupManagedOptions{
+		Ownership: ManagedKeyOwnership{
+			GitHubHost:    DefaultGitHubHost,
+			GitHubAccount: "account-a",
+			GitHubKeyID:   777,
+			Fingerprint:   "SHA256:example",
+		},
+		Authority: authority,
+	})
+	if err != nil {
+		t.Fatalf("CleanupManagedSigning() error = %v", err)
+	}
+	if res.Outcome != CleanupOutcomeCleaned || res.AlreadyDeleted {
+		t.Fatalf("expected direct deletion of account-a key 777, got %+v", res)
+	}
+	mu.Lock()
+	gotTokenCalls := tokenCalls
+	mu.Unlock()
+	if gotTokenCalls != 1 {
+		t.Fatalf("token resolver called %d times during cleanup, want 1", gotTokenCalls)
+	}
+	fake.mu.Lock()
+	remainingA := len(accA.keys)
+	fake.mu.Unlock()
+	if remainingA != 0 {
+		t.Fatalf("account-a key 777 was not deleted; remaining keys=%d", remainingA)
+	}
+
+	// A subsequent operation on the same authority resolves the newly active credential.
+	userAfter, err := authority.AuthenticatedUser(t.Context())
+	if err != nil {
+		t.Fatalf("AuthenticatedUser after switch error = %v", err)
+	}
+	if userAfter.Login != "account-b" {
+		t.Fatalf("subsequent operation user = %q, want account-b", userAfter.Login)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func TestSetupManagedSigningReconcilesUncertainPreCreateReservation(t *testing.T) {
+	t.Parallel()
+
+	acc := &fakeGitHubAccount{
+		user:   GitHubUser{ID: 701, Login: "reconcile-user", Name: "Reconcile User", Email: "reconcile@example.invalid"},
+		scopes: "read:ssh_signing_key, write:ssh_signing_key",
+		token:  "gho_reconcile",
+	}
+	fake := newFakeGitHubSigningServer(t, acc)
+	home := t.TempDir()
+
+	var (
+		mu          sync.Mutex
+		persisted   *ManagedKeyOwnership
+		transitions []ManagedKeyOwnership
+		failFirst   = true
+	)
+	recordOwnership := func(_ context.Context, owned ManagedKeyOwnership) error {
+		mu.Lock()
+		defer mu.Unlock()
+		copyOwned := owned
+		persisted = &copyOwned
+		transitions = append(transitions, owned)
+		if owned.State == "creating" && failFirst {
+			failFirst = false
+			return errors.New("connection reset by peer after commit")
+		}
+		return nil
+	}
+
+	_, err := SetupManagedSigning(t.Context(), SetupManagedOptions{
+		MemberName:      "sprite-uncertain-precreate",
+		HomeDir:         home,
+		Authority:       fake.authority(acc.token),
+		RecordOwnership: recordOwnership,
+	})
+	if err == nil {
+		t.Fatal("expected transport error from lost pre-create acknowledgment")
+	}
+
+	fake.mu.Lock()
+	keysAfterFail := len(acc.keys)
+	fake.mu.Unlock()
+	if keysAfterFail != 0 {
+		t.Fatalf("expected 0 GitHub keys created when pre-create ack failed, got %d", keysAfterFail)
+	}
+
+	mu.Lock()
+	gotTransitions := append([]ManagedKeyOwnership(nil), transitions...)
+	gotPersisted := persisted
+	mu.Unlock()
+	if len(gotTransitions) != 2 || gotTransitions[0].State != "creating" || gotTransitions[1].State != "cleaned" {
+		t.Fatalf("expected creating -> cleaned reconciliation transitions, got %+v", gotTransitions)
+	}
+	if gotTransitions[0].Fingerprint == "" || gotTransitions[0].Fingerprint != gotTransitions[1].Fingerprint {
+		t.Fatalf("reconciliation must target exact reservation fingerprint, got %+v", gotTransitions)
+	}
+	if gotPersisted == nil || gotPersisted.State != "cleaned" {
+		t.Fatalf("persisted ownership after reconciliation = %+v, want cleaned", gotPersisted)
+	}
+	keyPath := DefaultManagedKeyPath(home)
+	if fileExistsAt(keyPath) || fileExistsAt(keyPath+".pub") {
+		t.Fatal("fresh local key pair should be removed after reservation reconciliation")
+	}
+
+	// Retry using the reconciled ownership succeeds without blocking on ErrSigningKeyWriteUncertain.
+	res, err := SetupManagedSigning(t.Context(), SetupManagedOptions{
+		MemberName:        "sprite-uncertain-precreate",
+		HomeDir:           home,
+		Authority:         fake.authority(acc.token),
+		ExistingOwnership: gotPersisted,
+		RecordOwnership:   recordOwnership,
+	})
+	if err != nil {
+		t.Fatalf("retry SetupManagedSigning() error = %v", err)
+	}
+	if res.Ownership.State != "active" || res.Ownership.GitHubKeyID <= 0 {
+		t.Fatalf("expected active ownership after retry, got %+v", res.Ownership)
+	}
+}
