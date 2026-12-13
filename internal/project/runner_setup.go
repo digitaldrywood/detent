@@ -1629,8 +1629,14 @@ func (s *RunnerSetup) Prepare(ctx context.Context, cfg globalconfig.Project) (er
 				gitCommonDir = commonDir
 				hashRevision = headRev
 				content = revContent
-			} else if !runnerSetupIsUnbornBranch(ctx, sourceDir) {
-				return fmt.Errorf("resolve runner project revision: %w", headErr)
+			} else {
+				gitDir, gitDirErr := runnerSetupGitDir(ctx, sourceDir)
+				if gitDirErr != nil || gitDir != commonDir || !runnerSetupIsUnbornBranch(ctx, sourceDir) {
+					return fmt.Errorf("resolve runner project revision: %w", headErr)
+				}
+				if s.store != nil {
+					marker = runnerSetupMarkerForOwner(gitDir, s.runnerID, cfg.ID)
+				}
 			}
 		}
 		if !useRevisionCheckout {
@@ -1639,11 +1645,6 @@ func (s *RunnerSetup) Prepare(ctx context.Context, cfg globalconfig.Project) (er
 				return err
 			}
 			hashRoot = filepath.Clean(sourceDir)
-			if s.store != nil && commonErr == nil {
-				if gitDir, gitDirErr := runnerSetupGitDir(ctx, sourceDir); gitDirErr == nil {
-					marker = runnerSetupMarkerForOwner(gitDir, s.runnerID, cfg.ID)
-				}
-			}
 		}
 	}
 	if useRevisionCheckout {

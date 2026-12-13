@@ -804,7 +804,8 @@ func TestRunnerSetupSelectedCheckoutAndReuse(t *testing.T) {
 			Workdir:  linkedWorktree,
 			Workflow: filepath.Join(linkedWorktree, "WORKFLOW.md"),
 		}
-		setup := NewRunnerSetup("runner-one", &memoryRunnerSetupStore{}, nil)
+		localStore := &memoryRunnerSetupStore{}
+		setup := NewRunnerSetup("runner-one", localStore, nil)
 		if err := setup.Prepare(t.Context(), cfg); err == nil {
 			t.Fatal("Prepare succeeded by executing untracked hook in dirty linked worktree")
 		}
@@ -814,6 +815,18 @@ func TestRunnerSetupSelectedCheckoutAndReuse(t *testing.T) {
 		}
 		if actualHead := strings.TrimSpace(runWorkflowSourceGit(t, linkedWorktree, "rev-parse", "HEAD")); actualHead != expectedHead {
 			t.Fatalf("linked worktree HEAD mutated: got %s, want %s", actualHead, expectedHead)
+		}
+
+		runWorkflowSourceGit(t, linkedWorktree, "checkout", "--orphan", "unborn-feature")
+		if err := setup.Prepare(t.Context(), cfg); err == nil {
+			t.Fatal("Prepare succeeded by executing untracked hook in dirty linked worktree on unborn branch")
+		}
+		gotSentinel, err = os.ReadFile(sentinelPath)
+		if err != nil || string(gotSentinel) != sentinelContent {
+			t.Fatalf("dirty sentinel in unborn linked worktree was modified: %q, want %q, err = %v", gotSentinel, sentinelContent, err)
+		}
+		if recordedHash, hashErr := localStore.ProjectRunnerSetupHash(t.Context(), "runner-one", cfg.ID); hashErr != nil || recordedHash != "" {
+			t.Fatalf("setup hash recorded for unborn linked worktree: %q (err=%v)", recordedHash, hashErr)
 		}
 
 		if err := os.RemoveAll(repo); err != nil {
