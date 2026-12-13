@@ -372,6 +372,18 @@ func TestProblemDetails(t *testing.T) {
 			forbidden: []string{"line-one", "line-two", "truncated-tail"},
 			required:  "MODULE_NOT_FOUND",
 		},
+		{
+			name:      "PostgreSQL pgpass line",
+			input:     "db:5432:app:user:sample9\nError: MODULE_NOT_FOUND",
+			forbidden: []string{"sample9"},
+			required:  "MODULE_NOT_FOUND",
+		},
+		{
+			name:      "PostgreSQL pgpass wildcard and prefix",
+			input:     "*:5432:*:postgres:wild-pw\nentry db.internal:6432:prod:svc:embed9\nError: MODULE_NOT_FOUND",
+			forbidden: []string{"wild-pw", "embed9"},
+			required:  "MODULE_NOT_FOUND",
+		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			p := SanitizeProblem(Problem{ErrorOutput: test.input, Check: test.input})

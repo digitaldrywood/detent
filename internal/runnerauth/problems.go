@@ -389,6 +389,124 @@ func redactXMLSecretElements(value string) string {
 	}
 }
 
+func isPGPassPort(field string) bool {
+	if field == "*" {
+		return true
+	}
+	if len(field) == 0 || len(field) > 5 {
+		return false
+	}
+	for i := 0; i < len(field); i++ {
+		if field[i] < '0' || field[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func pgpassPrefixEnd(s string) int {
+	i := 0
+	for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
+		i++
+	}
+	if i >= len(s) || s[i] == '#' {
+		return -1
+	}
+	for fieldIdx := 0; fieldIdx < 4; fieldIdx++ {
+		start := i
+		for i < len(s) {
+			if s[i] == '\\' && i+1 < len(s) {
+				i += 2
+				continue
+			}
+			if s[i] == ':' {
+				break
+			}
+			if s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n' {
+				return -1
+			}
+			i++
+		}
+		if i >= len(s) || s[i] != ':' {
+			return -1
+		}
+		field := s[start:i]
+		if field == "" {
+			return -1
+		}
+		if fieldIdx == 1 && !isPGPassPort(field) {
+			return -1
+		}
+		i++
+	}
+	rest := strings.TrimRight(s[i:], "\r\n")
+	if rest == "" || rest == "[redacted]" {
+		return -1
+	}
+	return i
+}
+
+func redactPGPassLine(line string) string {
+	if prefixEnd := pgpassPrefixEnd(line); prefixEnd > 0 {
+		return line[:prefixEnd] + "[redacted]"
+	}
+	if strings.Count(line, ":") < 4 {
+		return line
+	}
+	var out strings.Builder
+	changed := false
+	for i := 0; i < len(line); {
+		if line[i] == ' ' || line[i] == '\t' {
+			start := i
+			for i < len(line) && (line[i] == ' ' || line[i] == '\t') {
+				i++
+			}
+			if changed {
+				out.WriteString(line[start:i])
+			}
+			continue
+		}
+		start := i
+		for i < len(line) && line[i] != ' ' && line[i] != '\t' {
+			i++
+		}
+		tok := line[start:i]
+		if prefixEnd := pgpassPrefixEnd(tok); prefixEnd > 0 {
+			if !changed {
+				out.WriteString(line[:start])
+				changed = true
+			}
+			out.WriteString(tok[:prefixEnd])
+			out.WriteString("[redacted]")
+		} else if changed {
+			out.WriteString(tok)
+		}
+	}
+	if !changed {
+		return line
+	}
+	return out.String()
+}
+
+func redactPGPassLines(value string) string {
+	if strings.Count(value, ":") < 4 {
+		return value
+	}
+	lines := strings.Split(value, "\n")
+	changed := false
+	for i, line := range lines {
+		redacted := redactPGPassLine(line)
+		if redacted != line {
+			lines[i] = redacted
+			changed = true
+		}
+	}
+	if !changed {
+		return value
+	}
+	return strings.Join(lines, "\n")
+}
+
 func boundedProblemText(value string, redactOpaque bool) string {
 	value = strings.Map(func(r rune) rune {
 		if r < 32 && r != '\n' && r != '\t' {
@@ -399,6 +517,7 @@ func boundedProblemText(value string, redactOpaque bool) string {
 	value = redactYAMLSecretBlocks(value)
 	value = redactStructuredSecretObjects(value)
 	value = redactXMLSecretElements(value)
+	value = redactPGPassLines(value)
 	value = redactConnStringPasswords(value)
 	for _, pattern := range problemSecrets {
 		value = pattern.ReplaceAllString(value, "[redacted]")

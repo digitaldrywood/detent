@@ -904,6 +904,71 @@ func TestRunnerSetupSelectedCheckoutAndReuse(t *testing.T) {
 		}
 	})
 
+	t.Run("submodule beyond nesting depth limit", func(t *testing.T) {
+		writeFile := func(dir, rel, content string) {
+			t.Helper()
+			full := filepath.Join(dir, rel)
+			if err := os.MkdirAll(filepath.Dir(full), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		childRepo := initWorkflowSourceRepo(t)
+		writeFile(childRepo, "required.txt", "deep-required-content\n")
+		runWorkflowSourceGit(t, childRepo, "add", "required.txt")
+		runWorkflowSourceGit(t, childRepo, "commit", "-m", "commit leaf submodule file")
+
+		for level := runnerSetupMaxSubmoduleDepth; level >= 1; level-- {
+			parentRepo := initWorkflowSourceRepo(t)
+			runWorkflowSourceGit(t, parentRepo, "-c", "protocol.file.allow=always", "submodule", "add", childRepo, "sub")
+			runWorkflowSourceGit(t, parentRepo, "add", ".gitmodules", "sub")
+			runWorkflowSourceGit(t, parentRepo, "commit", "-m", "add nested submodule")
+			childRepo = parentRepo
+		}
+
+		repo := initWorkflowSourceRepo(t)
+		hookSentinel := filepath.Join(t.TempDir(), "hook-ran")
+		writeFile(repo, "base.txt", "base\n")
+		runWorkflowSourceGit(t, repo, "add", "base.txt")
+		runWorkflowSourceGit(t, repo, "commit", "-m", "base commit")
+		baseHead := strings.TrimSpace(runWorkflowSourceGit(t, repo, "rev-parse", "HEAD"))
+
+		runWorkflowSourceGit(t, repo, "checkout", "-b", "deep-submodules")
+		writeFile(repo, "WORKFLOW.md", "---\ntracker:\n  kind: hub_native\nhooks:\n  runner_setup: tools/scripts/runner-setup.sh\n  shell: sh\n---\nRun work.\n")
+		writeFile(repo, "tools/scripts/runner-setup.sh", "#!/bin/sh\nset -eu\nprintf 'hook-ran\\n' >> "+hookSentinel+"\n")
+		runWorkflowSourceGit(t, repo, "-c", "protocol.file.allow=always", "submodule", "add", childRepo, "sub")
+		runWorkflowSourceGit(t, repo, "-c", "protocol.file.allow=always", "submodule", "update", "--init", "--recursive")
+		runWorkflowSourceGit(t, repo, "add", "WORKFLOW.md", "tools/scripts/runner-setup.sh", ".gitmodules", "sub")
+		runWorkflowSourceGit(t, repo, "commit", "-m", "commit nested submodules beyond depth limit")
+		runWorkflowSourceGit(t, repo, "checkout", baseHead)
+
+		cfg := globalconfig.Project{
+			ID:          "project-deep-submodule-limit",
+			Workdir:     repo,
+			Workflow:    "WORKFLOW.md",
+			WorkflowRef: "deep-submodules",
+		}
+		localStore := &memoryRunnerSetupStore{}
+		setup := NewRunnerSetup("runner-one", localStore, nil)
+
+		err := setup.Prepare(t.Context(), cfg)
+		if err == nil {
+			t.Fatal("Prepare() succeeded despite submodule nested beyond depth limit")
+		}
+		if !strings.Contains(err.Error(), "sub") || !strings.Contains(err.Error(), "depth") {
+			t.Fatalf("Prepare() error = %q, want submodule path and nesting depth error", err.Error())
+		}
+		if _, statErr := os.Stat(hookSentinel); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("hook executed despite incomplete nested submodule checkout (stat err = %v)", statErr)
+		}
+		if recordedHash, hashErr := localStore.ProjectRunnerSetupHash(t.Context(), "runner-one", cfg.ID); hashErr != nil || recordedHash != "" {
+			t.Fatalf("setup hash recorded despite submodule depth error: %q (err=%v)", recordedHash, hashErr)
+		}
+	})
+
 	t.Run("cleanup failure preserves unrelated worktree registration", func(t *testing.T) {
 		repo := initWorkflowSourceRepo(t)
 		if err := os.WriteFile(filepath.Join(repo, "base.txt"), []byte("base\n"), 0o600); err != nil {
@@ -2061,6 +2126,21 @@ func TestRunnerSetupRetainsBoundedRedactedDiagnostics(t *testing.T) {
 				name:      "Maven settings XML namespaced attributed password",
 				payload:   "<mvn:password type=\"plain\">xml-attr-pw</mvn:password>\nError: MODULE_NOT_FOUND\n",
 				forbidden: []string{"xml-attr-pw"},
+			},
+			{
+				name:      "PostgreSQL pgpass line",
+				payload:   "db:5432:app:user:sample9\nError: MODULE_NOT_FOUND\n",
+				forbidden: []string{"sample9"},
+			},
+			{
+				name:      "PostgreSQL pgpass wildcard and escaped password",
+				payload:   "*:5432:*:postgres:esc\\:pw space\nError: MODULE_NOT_FOUND\n",
+				forbidden: []string{"esc\\:pw", "space"},
+			},
+			{
+				name:      "PostgreSQL pgpass embedded in log line",
+				payload:   "pgpass entry db.internal:6432:prod:svc:embed9\nError: MODULE_NOT_FOUND\n",
+				forbidden: []string{"embed9"},
 			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {

@@ -663,6 +663,63 @@ func (b *runnerSetupOutput) consumeShellTrace(buf []byte) []byte {
 	return nil
 }
 
+func isRunnerSetupPGPassPort(field []byte) bool {
+	if len(field) == 1 && field[0] == '*' {
+		return true
+	}
+	if len(field) == 0 || len(field) > 5 {
+		return false
+	}
+	for _, c := range field {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func runnerSetupPGPassPrefixEnd(line []byte) int {
+	i := 0
+	for i < len(line) && (line[i] == ' ' || line[i] == '\t') {
+		i++
+	}
+	if i >= len(line) || line[i] == '#' {
+		return -1
+	}
+	for fieldIdx := 0; fieldIdx < 4; fieldIdx++ {
+		start := i
+		for i < len(line) {
+			if line[i] == '\\' && i+1 < len(line) {
+				i += 2
+				continue
+			}
+			if line[i] == ':' {
+				break
+			}
+			if line[i] == ' ' || line[i] == '\t' || line[i] == '\r' || line[i] == '\n' {
+				return -1
+			}
+			i++
+		}
+		if i >= len(line) || line[i] != ':' {
+			return -1
+		}
+		field := line[start:i]
+		if len(field) == 0 {
+			return -1
+		}
+		if fieldIdx == 1 && !isRunnerSetupPGPassPort(field) {
+			return -1
+		}
+		i++
+	}
+	rest := bytes.TrimRight(line[i:], "\r\n")
+	if len(rest) == 0 || bytes.Equal(rest, []byte("[redacted]")) {
+		return -1
+	}
+	return i
+}
+
 func (b *runnerSetupOutput) processLine(line []byte) {
 	if !b.midLine {
 		b.lineIndent = leadingIndent(line)
@@ -670,6 +727,19 @@ func (b *runnerSetupOutput) processLine(line []byte) {
 			b.inShellTrace = true
 			b.shellTraceQuote = 0
 			b.shellTraceEscaped = false
+		} else if !b.inShellTrace && b.atPlainLineStart() {
+			if prefixEnd := runnerSetupPGPassPrefixEnd(line); prefixEnd > 0 {
+				b.appendRing(line[:prefixEnd])
+				if len(line) > 0 && line[len(line)-1] == '\n' {
+					b.appendRing([]byte("[redacted]\n"))
+					b.lineFlowDepth = 0
+					b.midLine = false
+				} else {
+					b.appendRing([]byte("[redacted]"))
+					b.secretBlockSkipLine = true
+				}
+				return
+			}
 		}
 	}
 	rem := line
@@ -695,6 +765,15 @@ func (b *runnerSetupOutput) flushOversizedPending() {
 			b.inShellTrace = true
 			b.shellTraceQuote = 0
 			b.shellTraceEscaped = false
+		} else if !b.inShellTrace && b.atPlainLineStart() {
+			if prefixEnd := runnerSetupPGPassPrefixEnd(b.pending); prefixEnd > 0 {
+				b.appendRing(b.pending[:prefixEnd])
+				b.appendRing([]byte("[redacted]\n"))
+				b.secretBlockSkipLine = true
+				b.midLine = true
+				b.pending = b.pending[:0]
+				return
+			}
 		}
 		b.midLine = true
 	}
@@ -1415,7 +1494,7 @@ type runnerSetupSubmoduleEntry struct {
 }
 
 func materializeRunnerSetupSubmodules(ctx context.Context, parentSourceDir, parentGitDir, targetRoot, revision string, depth int, logger *slog.Logger) error {
-	if depth >= runnerSetupMaxSubmoduleDepth || parentGitDir == "" || targetRoot == "" || revision == "" {
+	if parentGitDir == "" || targetRoot == "" || revision == "" {
 		return nil
 	}
 	treeOut, err := runRunnerSetupGitCommand(ctx, nil, "--git-dir="+parentGitDir, "ls-tree", "-r", "-z", revision)
@@ -1450,6 +1529,9 @@ func materializeRunnerSetupSubmodules(ctx context.Context, parentSourceDir, pare
 	}
 	if len(entries) == 0 {
 		return nil
+	}
+	if depth >= runnerSetupMaxSubmoduleDepth {
+		return fmt.Errorf("submodule %q exceeds maximum nesting depth %d", entries[0].relPath, runnerSetupMaxSubmoduleDepth)
 	}
 
 	namesByPath := runnerSetupSubmoduleNamesByPath(ctx, parentGitDir, revision)
