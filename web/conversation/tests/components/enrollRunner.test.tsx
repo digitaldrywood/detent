@@ -560,7 +560,9 @@ describe("the Enroll dialog", () => {
     expect(draft).toContain("ask me before updating");
     expect(draft).toContain("1.2.3 or newer");
     expect(draft).toContain("Ask me whether the browser I will approve in is on this same computer");
-    expect(draft).toContain("detent connect --url https://hub.example.test --remote");
+    expect(draft).toContain('detent connect --url https://hub.example.test --name "<name>" --remote');
+    expect(draft).toContain("what I want this computer called in Detent");
+    expect(draft).toContain("approval page and later from the runner’s page");
     expect(draft).toContain("detent connect --help");
     expect(draft).toContain("ask me before updating detent");
     expect(draft).toContain("Show me the link and code exactly as printed");
@@ -568,7 +570,7 @@ describe("the Enroll dialog", () => {
     expect(draft).toContain("Leave the command running until it reports connected");
     expect(draft).toContain("Do not rerun it while I am approving");
     expect(draft).not.toContain("127.0.0.1");
-    expect(draft).toContain("```sh\n   detent connect --url https://hub.example.test\n   ```");
+    expect(draft).toContain("```sh\n   detent connect --url https://hub.example.test --name \"<name>\"\n   ```");
     expect(draft).toContain("\"All current and future projects\"");
     expect(draft).not.toContain("hub runner register");
     expect(draft).not.toContain("creating the enrollment token");
@@ -579,7 +581,7 @@ describe("the Enroll dialog", () => {
     const draft = runnerAssistPrompt({ projectOnly: true, hubUrl: "https://hub.example.test", minimumVersion: "1.2.3" });
     expect(draft).toContain("this project only");
     expect(draft).toContain("command -v detent");
-    expect(draft).toContain("```sh\n   detent connect --url https://hub.example.test\n   ```");
+    expect(draft).toContain("```sh\n   detent connect --url https://hub.example.test --name \"<name>\"\n   ```");
     expect(draft).toContain("\"Only the projects I select\" and tick this project");
     expect(draft).toContain("I must not approve");
     expect(draft).toContain("serves only this project");

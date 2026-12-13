@@ -17,12 +17,12 @@ func TestRoutingCacheRoundTrip(t *testing.T) {
 		return &policy.Descriptor{ID: "policy_" + name, Authored: &policy.Authored{Version: 1, Files: map[string]string{"AGENTS.md": strings.Repeat(name, 70<<10/len(name))}}}
 	}
 	for _, test := range []struct {
-		name          string
-		configuration *ProjectConfiguration
-		request       *ProjectConfigurationRequest
+		name, displayName string
+		configuration     *ProjectConfiguration
+		request           *ProjectConfigurationRequest
 	}{
-		{name: "routing only"},
-		{name: "Hub project configuration with two large policies", configuration: &ProjectConfiguration{ProjectID: "prj_home", Authority: "hub_configuration", EffectivePolicy: authored("approved"), SelectedPolicy: authored("observed")}, request: &ProjectConfigurationRequest{ProjectID: "prj_home", RequestID: "request", Desired: &ProjectConfiguration{ProjectID: "prj_home", EffectivePolicy: authored("desired")}}},
+		{name: "legacy display name", displayName: "Build\thost"},
+		{name: "Hub project configuration with two large policies", displayName: "Runner", configuration: &ProjectConfiguration{ProjectID: "prj_home", Authority: "hub_configuration", EffectivePolicy: authored("approved"), SelectedPolicy: authored("observed")}, request: &ProjectConfigurationRequest{ProjectID: "prj_home", RequestID: "request", Desired: &ProjectConfiguration{ProjectID: "prj_home", EffectivePolicy: authored("desired")}}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
@@ -32,7 +32,7 @@ func TestRoutingCacheRoundTrip(t *testing.T) {
 				t.Fatal(err)
 			}
 			snapshot := RoutingSnapshot{RunnerID: file.Identity.RunnerID, Revision: 3, ProjectConfiguration: test.configuration, ProjectConfigurationRequest: test.request, Routing: Routing{
-				DisplayName: "Runner", State: "active", CapacityLimit: 2, ProjectIDs: []tracker.ProjectID{"prj_home"},
+				DisplayName: test.displayName, State: "active", CapacityLimit: 2, ProjectIDs: []tracker.ProjectID{"prj_home"},
 				IsolationTier: "native-trusted", HostServices: []string{"tcp:127.0.0.1:8080"},
 				Availability: Availability{Timezone: "UTC", Windows: []string{"Mon-Fri 09:00-17:00"}},
 			}}
@@ -43,7 +43,7 @@ func TestRoutingCacheRoundTrip(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if got.Revision != 3 || got.Routing.IsolationTier != "native-trusted" || got.Routing.ProjectIDs[0] != "prj_home" {
+			if got.Routing.DisplayName != test.displayName || got.Revision != 3 || got.Routing.IsolationTier != "native-trusted" || got.Routing.ProjectIDs[0] != "prj_home" {
 				t.Fatalf("cache = %#v", got)
 			}
 			if got.ProjectConfiguration != nil || got.ProjectConfigurationRequest != nil {

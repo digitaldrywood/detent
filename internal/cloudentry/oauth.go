@@ -23,6 +23,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/cloudassert"
 	"github.com/digitaldrywood/detent/internal/cloudentry/oauth"
 	"github.com/digitaldrywood/detent/internal/httpratelimit"
+	"github.com/digitaldrywood/detent/internal/runnerauth"
 	"github.com/digitaldrywood/detent/internal/tenantauth"
 	"github.com/digitaldrywood/detent/internal/web/templates"
 )
@@ -172,6 +173,13 @@ func (s *Service) oauthRegister(c echo.Context) error {
 			return oauthError(c, http.StatusBadRequest, "invalid_redirect_uri")
 		}
 	}
+	if client.RunnerName != "" {
+		name, ok := runnerauth.NormalizeDisplayName(client.RunnerName)
+		if !ok {
+			return oauthError(c, 400, "invalid_client_metadata")
+		}
+		client.RunnerName = name
+	}
 	if client.AuthMethod == "" {
 		client.AuthMethod = "none"
 	}
@@ -196,7 +204,11 @@ func (s *Service) oauthRegister(c echo.Context) error {
 			return oauthError(c, 503, "server_error")
 		}
 	}
-	sealed, err := s.sealOAuth("oauth-client", oauth.Registration{Name: client.Name, RedirectURIs: client.RedirectURIs, AuthMethod: client.AuthMethod, SecretHash: apikey.HashToken(client.Secret)})
+	registration := oauth.Registration{Name: client.Name, RunnerName: client.RunnerName, RedirectURIs: client.RedirectURIs, AuthMethod: client.AuthMethod, SecretHash: apikey.HashToken(client.Secret)}
+	if registration.RunnerName != "" {
+		registration.Name = ""
+	}
+	sealed, err := s.sealOAuth("oauth-client", registration)
 	if err != nil {
 		return oauthError(c, 503, "server_error")
 	}
@@ -215,7 +227,7 @@ func (s *Service) oauthRegister(c echo.Context) error {
 
 func (s *Service) oauthAuthorize(c echo.Context) error {
 	q := c.QueryParams()
-	for _, key := range []string{"client_id", "redirect_uri", "response_type", "state", "code_challenge", "code_challenge_method", "resource", "scope", "runner_scope"} {
+	for _, key := range []string{"client_id", "redirect_uri", "response_type", "state", "code_challenge", "code_challenge_method", "resource", "scope", "runner_scope", oauth.RunnerNameEditParameter} {
 		if len(q[key]) > 1 {
 			return oauthError(c, 400, "invalid_request")
 		}
@@ -245,7 +257,9 @@ func (s *Service) oauthAuthorize(c echo.Context) error {
 		return oauthError(c, 503, "server_error")
 	}
 	expires := s.config.Now().Add(10 * time.Minute)
-	request := oauthRequest{ID: id, Client: q.Get("client_id"), Redirect: q.Get("redirect_uri"), State: q.Get("state"), Challenge: q.Get("code_challenge"), Resource: q.Get("resource"), ExpiresAt: expires, RunnerChoice: q.Get("resource") == s.config.PublicURL+"/cli" && q.Get("runner_scope") == "choose"}
+	runnerChoice := q.Get("resource") == s.config.PublicURL+"/cli" && q.Get("runner_scope") == "choose"
+	request := oauthRequest{ID: id, Client: q.Get("client_id"), Redirect: q.Get("redirect_uri"), State: q.Get("state"), Challenge: q.Get("code_challenge"),
+		Resource: q.Get("resource"), ExpiresAt: expires, RunnerChoice: runnerChoice, RunnerNameEdit: runnerChoice && q.Get(oauth.RunnerNameEditParameter) == "true"}
 	browser, err := s.sealOAuth("oauth-consent", request)
 	if err != nil {
 		return oauthError(c, 503, "server_error")
@@ -258,16 +272,17 @@ func (s *Service) oauthAuthorize(c echo.Context) error {
 }
 
 type oauthRequest struct {
-	ID           string             `json:"i"`
-	Client       string             `json:"c"`
-	Redirect     string             `json:"r"`
-	State        string             `json:"s"`
-	Challenge    string             `json:"p"`
-	Resource     string             `json:"u"`
-	ExpiresAt    time.Time          `json:"e"`
-	RunnerChoice bool               `json:"n,omitempty"`
-	Registration oauth.Registration `json:"-"`
-	DeviceHash   string             `json:"-"`
+	ID             string             `json:"i"`
+	Client         string             `json:"c"`
+	Redirect       string             `json:"r"`
+	State          string             `json:"s"`
+	Challenge      string             `json:"p"`
+	Resource       string             `json:"u"`
+	ExpiresAt      time.Time          `json:"e"`
+	RunnerChoice   bool               `json:"n,omitempty"`
+	RunnerNameEdit bool               `json:"m,omitempty"`
+	Registration   oauth.Registration `json:"-"`
+	DeviceHash     string             `json:"-"`
 }
 
 func (s *Service) oauthBrowserRequest(c echo.Context) (oauthRequest, error) {
@@ -343,11 +358,36 @@ func (s *Service) oauthConsent(c echo.Context) error {
 		}
 		return c.Redirect(http.StatusSeeOther, "/auth/oidc/start?"+url.Values{"return": {"/oauth/consent/" + r.ID}}.Encode())
 	}
-	return s.renderOAuthConsent(c, r, session)
+	return s.renderOAuthConsent(c, r, session, nil)
 }
 
-func (s *Service) renderOAuthConsent(c echo.Context, r oauthRequest, session accountSession) error {
-	choices, err := s.organizationChoices(c.Request().Context(), session)
+func (s *Service) oauthRunnerPrefill(r oauthRequest) string {
+	if r.Registration.RunnerName != "" {
+		return r.Registration.RunnerName
+	}
+	sealed, _ := strings.CutPrefix(r.Client, "oauth_client_")
+	var registration oauth.Registration
+	if s.openOAuth("oauth-client", sealed, &registration) == nil && registration.RunnerName != "" {
+		return registration.RunnerName
+	}
+	name, wrapped := strings.CutPrefix(r.Registration.Name, "Detent CLI (")
+	if wrapped {
+		return strings.TrimSuffix(name, ")")
+	}
+	return r.Registration.Name
+}
+
+type oauthConsentRetry struct {
+	organization string
+	name         *string
+	scope        string
+	projects     []string
+	projectError bool
+}
+
+func (s *Service) renderOAuthConsent(c echo.Context, r oauthRequest, session accountSession, retry *oauthConsentRetry) error {
+	ctx := c.Request().Context()
+	choices, err := s.organizationChoices(ctx, session)
 	if err != nil {
 		return s.oauthConsentError(c, http.StatusServiceUnavailable)
 	}
@@ -357,8 +397,29 @@ func (s *Service) renderOAuthConsent(c echo.Context, r oauthRequest, session acc
 		title = "Connect local CLI"
 	}
 	data := templates.HostedPageData{Mode: "oauth", Title: title, Email: session.Email, CSRF: cloudassert.CSRFToken(session.CSRFSecret, ""), OAuthClient: r.Registration.Name, OAuthConsentPath: r.consentPath(), OAuthRedirect: r.Redirect, OAuthCLI: cli, OAuthRunner: r.RunnerChoice}
+	if r.RunnerChoice {
+		data.OAuthRunnerName = s.oauthRunnerPrefill(r)
+		data.OAuthRunnerNameEdit = r.RunnerNameEdit
+		data.OAuthRunnerNameLimit = runnerauth.MaxDisplayNameBytes
+	}
+	status := http.StatusOK
 	selected := c.QueryParam("organization")
-	if len(choices) == 1 {
+	if retry == nil && c.QueryParam("error") == "projects" {
+		retry = &oauthConsentRetry{organization: selected, projectError: true}
+	}
+	if retry != nil {
+		status = http.StatusBadRequest
+		selected = retry.organization
+		if retry.name != nil {
+			data.OAuthRunnerName = *retry.name
+		}
+		data.OAuthRunnerScope = retry.scope
+		data.OAuthRunnerProjects = retry.projects
+		if !retry.projectError {
+			data.OAuthRunnerNameError = "Enter a name of 1 to 200 bytes without control characters."
+		}
+	}
+	if len(choices) == 1 && retry == nil {
 		selected = choices[0].ID
 	}
 	for _, choice := range choices {
@@ -368,54 +429,61 @@ func (s *Service) renderOAuthConsent(c echo.Context, r oauthRequest, session acc
 		}
 	}
 	if data.OrganizationID != "" {
-		data.Projects = s.oauthRunnerProjects(c.Request().Context(), session, data.OrganizationID)
-		if c.QueryParam("error") == "projects" {
-			data.Error = "Choose all projects with none ticked, or choose only selected projects and tick between 1 and 100."
+		data.Projects, err = s.oauthRunnerProjects(ctx, session, data.OrganizationID)
+		if err != nil {
+			return s.oauthConsentError(c, http.StatusServiceUnavailable)
+		}
+	}
+	if retry != nil {
+		data.OAuthScopeRetry = retry.projectError || slices.ContainsFunc(retry.projects, func(id string) bool {
+			return !slices.ContainsFunc(data.Projects, func(project templates.HostedProjectChoice) bool { return project.ID == id })
+		})
+		if data.OAuthScopeRetry {
+			data.Error = "Choose project access again. Select all projects with none checked, or select and check 1 to 100 projects."
 		}
 	}
 	if redirectOrigin, ok := oauthRedirectOrigin(r.Redirect); ok {
 		c.Response().Header().Set("Content-Security-Policy", contentSecurity+" "+redirectOrigin)
 	}
-	return s.render(c, http.StatusOK, data)
+	return s.render(c, status, data)
 }
 
 const oauthRunnerProjectLimit = 100
 
-func (s *Service) oauthRunnerProjects(ctx context.Context, session accountSession, organization string) []templates.HostedProjectChoice {
+func (s *Service) oauthRunnerProjects(ctx context.Context, session accountSession, organization string) ([]templates.HostedProjectChoice, error) {
 	org, err := s.readyOrganization(ctx, organization)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	reach, err := s.ownerKeyReach(ctx, session.Subject, session.Email, org)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	projects := make([]templates.HostedProjectChoice, 0, len(reach.Projects))
 	for _, project := range reach.Projects {
 		projects = append(projects, templates.HostedProjectChoice{ID: project.ID, Name: project.Name})
 	}
-	return projects
+	return projects, nil
 }
 
-func oauthRunnerScope(form url.Values, projects []keyProject) (string, []string, bool) {
-	switch form.Get("runner_scope") {
-	case "", "organization":
-		return "organization", []string{}, len(form["project"]) == 0
-	case "projects":
-	default:
-		return "", nil, false
+func oauthRunnerProjectsForScope(scope string, requested []string, projects []keyProject) ([]string, bool) {
+	if scope == "organization" {
+		return []string{}, len(requested) == 0
 	}
-	selected := slices.Clone(form["project"])
+	if len(requested) == 0 || len(requested) > oauthRunnerProjectLimit {
+		return nil, false
+	}
+	selected := slices.Clone(requested)
 	slices.Sort(selected)
-	if len(selected) == 0 || len(selected) > oauthRunnerProjectLimit || len(slices.Compact(slices.Clone(selected))) != len(selected) {
-		return "", nil, false
+	if len(slices.Compact(slices.Clone(selected))) != len(selected) {
+		return nil, false
 	}
 	for _, id := range selected {
 		if !slices.ContainsFunc(projects, func(project keyProject) bool { return project.ID == id }) {
-			return "", nil, false
+			return nil, false
 		}
 	}
-	return "projects", selected, true
+	return selected, true
 }
 
 func oauthRedirectOrigin(raw string) (string, bool) {
@@ -442,12 +510,12 @@ func (s *Service) oauthApprove(c echo.Context) error {
 		return s.oauthInvalidConsent(c, r.Resource, err)
 	}
 	if c.FormValue("decision") == "deny" {
-		return s.oauthLoopbackDecision(c, r, "error", "access_denied", "")
+		return s.oauthLoopbackDecision(c, r, "error", "access_denied", "", "")
 	}
 	return s.approveOAuthConsent(c, r, session)
 }
 
-func (s *Service) oauthLoopbackDecision(c echo.Context, r oauthRequest, key, value, runnerScope string) error {
+func (s *Service) oauthLoopbackDecision(c echo.Context, r oauthRequest, key, value, runnerScope, runnerName string) error {
 	redirect, err := url.Parse(r.Redirect)
 	if err != nil {
 		return s.oauthConsentError(c, http.StatusBadRequest)
@@ -458,6 +526,12 @@ func (s *Service) oauthLoopbackDecision(c echo.Context, r oauthRequest, key, val
 	query.Set(key, value)
 	if runnerScope != "" {
 		query.Set("runner_scope", runnerScope)
+	}
+	if r.RunnerChoice {
+		query.Del("runner_name")
+		if runnerName != "" {
+			query.Set("runner_name", runnerName)
+		}
 	}
 	redirect.RawQuery = query.Encode()
 	s.setCookie(c, "oauth", "", time.Unix(1, 0))
@@ -484,19 +558,35 @@ func (s *Service) approveOAuthConsent(c echo.Context, r oauthRequest, session ac
 		return s.oauthConsentError(c, http.StatusForbidden)
 	}
 	runnerScope, runnerProjects := "", []string{}
+	var runnerName sql.NullString
 	if r.RunnerChoice {
-		form, err := c.FormParams()
-		if err != nil {
+		if _, err := c.FormParams(); err != nil {
 			return s.oauthConsentError(c, http.StatusBadRequest)
 		}
-		var ok bool
-		runnerScope, runnerProjects, ok = oauthRunnerScope(form, reach.Projects)
-		if !ok && (form.Get("runner_scope") == "projects" || len(form["project"]) > 0) {
-			return c.Redirect(http.StatusSeeOther, r.consentPath()+"?"+url.Values{"organization": {org.ID}, "error": {"projects"}}.Encode())
-		}
-		if !ok {
+		form := c.Request().PostForm
+		scope := form.Get("runner_scope")
+		if len(form["runner_scope"]) != 1 || scope != "projects" && scope != "organization" {
 			return s.oauthConsentError(c, http.StatusBadRequest)
 		}
+		retry := oauthConsentRetry{organization: org.ID, scope: scope, projects: form["project"]}
+		if r.RunnerNameEdit && form.Has("runner_name") {
+			raw := form.Get("runner_name")
+			name, valid := runnerauth.NormalizeDisplayName(raw)
+			if len(raw) > runnerauth.MaxDisplayNameBytes {
+				raw = ""
+			}
+			retry.name = &raw
+			runnerName = sql.NullString{String: name, Valid: valid && len(form["runner_name"]) == 1}
+		}
+		projects, valid := oauthRunnerProjectsForScope(scope, form["project"], reach.Projects)
+		if !valid {
+			retry.projectError = true
+			return s.renderOAuthConsent(c, r, session, &retry)
+		}
+		if retry.name != nil && !runnerName.Valid {
+			return s.renderOAuthConsent(c, r, session, &retry)
+		}
+		runnerScope, runnerProjects = scope, projects
 	}
 	permission := apikey.ScopeWrite
 	switch reach.Role {
@@ -530,7 +620,7 @@ func (s *Service) approveOAuthConsent(c echo.Context, r oauthRequest, session ac
 	if err := insertOAuthRedirectURIs(ctx, tx, r.Client, r.Registration.RedirectURIs); err != nil {
 		return s.oauthConsentError(c, http.StatusServiceUnavailable)
 	}
-	_, err = tx.ExecContext(ctx, `INSERT INTO platform.oauth_grants(id,client_id,owner_subject,owner_email,organization_id,permission,resource,created_at,runner_scope,runner_project_ids) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`, id, r.Client, session.Subject, session.Email, org.ID, permission, r.Resource, formatTime(s.config.Now()), runnerScope, runnerProjects)
+	_, err = tx.ExecContext(ctx, `INSERT INTO platform.oauth_grants(id,client_id,owner_subject,owner_email,organization_id,permission,resource,created_at,runner_scope,runner_project_ids,runner_name) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`, id, r.Client, session.Subject, session.Email, org.ID, permission, r.Resource, formatTime(s.config.Now()), runnerScope, runnerProjects, runnerName)
 	if err != nil {
 		return s.oauthConsentError(c, http.StatusServiceUnavailable)
 	}
@@ -563,7 +653,7 @@ func (s *Service) approveOAuthConsent(c echo.Context, r oauthRequest, session ac
 	if r.DeviceHash != "" {
 		return s.renderOAuthDeviceResult(c, session, "This computer is approved. Return to your terminal.")
 	}
-	return s.oauthLoopbackDecision(c, r, "code", code, runnerScope)
+	return s.oauthLoopbackDecision(c, r, "code", code, runnerScope, runnerName.String)
 }
 
 func oauthPKCE(verifier string) string {

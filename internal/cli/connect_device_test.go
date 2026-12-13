@@ -124,8 +124,9 @@ func TestConnectRemoteSignIn(t *testing.T) {
 		editDevice   func(*oauth.DeviceAuthorization)
 		wantLifetime string
 		wantError    string
+		approvedName string
 	}{
-		{name: "remote flag", remote: true, polls: []string{"authorization_pending", "slow_down", ""}, delays: []time.Duration{5*time.Second + 1, 6 * time.Second, 10*time.Second + 1}, wantLifetime: "10 minutes"},
+		{name: "remote flag", remote: true, approvedName: "Build host", polls: []string{"authorization_pending", "slow_down", ""}, delays: []time.Duration{5*time.Second + 1, 6 * time.Second, 10*time.Second + 1}, wantLifetime: "10 minutes"},
 		{name: "SSH answer yes", ssh: true, interactive: true, answer: "yes\n", polls: []string{""}, delays: []time.Duration{5*time.Second + 1}, wantLifetime: "10 minutes"},
 		{name: "SSH answer no", ssh: true, interactive: true, answer: "no\n", delays: []time.Duration{10 * time.Minute}, wantError: "approval was not received"},
 		{name: "SSH without a terminal", ssh: true, delays: []time.Duration{10 * time.Minute}, wantError: "approval was not received"},
@@ -188,7 +189,7 @@ func TestConnectRemoteSignIn(t *testing.T) {
 					_ = json.NewEncoder(w).Encode(oauth.Client{ID: "example-client"})
 				case "/oauth/device_authorization":
 					if r.Method != http.MethodPost || r.FormValue("client_id") != "example-client" || r.FormValue("resource") != baseURL+"/cli" ||
-						r.FormValue("scope") != oauth.ScopeCLI || r.FormValue("runner_scope") != "choose" {
+						r.FormValue("scope") != oauth.ScopeCLI || r.FormValue("runner_scope") != "choose" || r.FormValue("runner_name_edit") != "true" {
 						t.Error("device start did not request a CLI runner grant")
 					}
 					_ = json.NewEncoder(w).Encode(struct {
@@ -210,7 +211,7 @@ func TestConnectRemoteSignIn(t *testing.T) {
 					pollCount++
 					switch answer {
 					case "":
-						_ = json.NewEncoder(w).Encode(oauth.TokenResponse{AccessToken: "example-token", OrganizationID: "org_example", RunnerScope: "projects", RunnerProjectIDs: []string{"prj_example"}})
+						_ = json.NewEncoder(w).Encode(oauth.TokenResponse{AccessToken: "example-token", OrganizationID: "org_example", RunnerScope: "projects", RunnerProjectIDs: []string{"prj_example"}, RunnerName: test.approvedName})
 					case "timeout":
 						return nil, os.ErrDeadlineExceeded
 					default:
@@ -262,6 +263,10 @@ func TestConnectRemoteSignIn(t *testing.T) {
 				},
 				register: func(_ *cobra.Command, input connectRegisterInput) error {
 					enrolled = input.organization == "org_example" && input.token == "example-enrollment"
+					wantName := firstNonBlankString(test.approvedName, "example-host")
+					if input.name != wantName {
+						t.Errorf("registered name = %q, want %q", input.name, wantName)
+					}
 					return nil
 				},
 			})
