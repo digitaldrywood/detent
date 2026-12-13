@@ -427,6 +427,7 @@ type remoteCheckProgress struct {
 	startedAt          time.Time
 	outputSummary      string
 	outputTruncated    bool
+	outputBytes        int64
 	artifactID         string
 	failureAttribution string
 }
@@ -443,6 +444,7 @@ func remoteCheckProgressSnapshot(job tracker.RemoteCheckJob) remoteCheckProgress
 		startedAt:          startedAt,
 		outputSummary:      job.OutputSummary,
 		outputTruncated:    job.OutputTruncated,
+		outputBytes:        job.OutputBytes,
 		artifactID:         job.ArtifactID,
 		failureAttribution: job.FailureAttribution,
 	}

@@ -174,6 +174,7 @@ func (w *Worker) RunOnce(ctx context.Context) (bool, error) {
 				if summary, truncated, observedBytes, ok := liveOutput.pendingSnapshot(); ok {
 					renewReq.OutputSummary = summary
 					renewReq.OutputTruncated = truncated
+					renewReq.OutputBytes = observedBytes
 					reportedBytes = observedBytes
 				}
 				resp, renewErr := w.Client.RenewRemoteCheckJobLease(runCtx, job.JobID, renewReq)
@@ -341,9 +342,6 @@ func (t *liveOutputTracker) pendingSnapshot() (summary string, truncated bool, o
 	summary, truncated = boundedUTF8Tail(redacted, defaultWorkerLiveOutputLimit)
 	if observedBytes > int64(len(raw)) {
 		truncated = true
-	}
-	if summary == "" {
-		return "", false, 0, false
 	}
 	return summary, truncated, observedBytes, true
 }

@@ -184,6 +184,9 @@ func (f *fakeHubClient) RenewRemoteCheckJobLease(_ context.Context, _ string, re
 		f.job.OutputSummary = req.OutputSummary
 		f.job.OutputTruncated = req.OutputTruncated
 	}
+	if req.OutputBytes > f.job.OutputBytes {
+		f.job.OutputBytes = req.OutputBytes
+	}
 	jobCopy := f.job
 	return tracker.RemoteCheckJobRenewResponse{Job: &jobCopy, Cancelled: f.renewCancelled}, nil
 }
@@ -989,45 +992,52 @@ func TestWorkerRenewalCarriesLiveOutputAndSilentRenewalsOmitOutput(t *testing.T)
 		<-cmdStarted
 		synctest.Wait()
 
-		// Renewal before any output omits OutputSummary.
+		// Renewal before any output omits OutputSummary and OutputBytes.
 		time.Sleep(30 * time.Second)
 		synctest.Wait()
 		hub.mu.Lock()
-		if len(hub.renewals) != 1 || hub.renewals[0].OutputSummary != "" {
+		if len(hub.renewals) != 1 || hub.renewals[0].OutputSummary != "" || hub.renewals[0].OutputBytes != 0 {
 			hub.mu.Unlock()
-			t.Fatalf("silent initial renewal must omit OutputSummary, got %+v", hub.renewals)
+			t.Fatalf("silent initial renewal must omit OutputSummary and OutputBytes, got %+v", hub.renewals)
 		}
 		hub.mu.Unlock()
 
-		// Output at minutes 4, 8, and 12 updates OutputSummary on the next renewal.
-		for _, line := range []string{"minute-4\n", "minute-8\n", "minute-12\n"} {
+		// Identical 8 KiB blocks at minutes 4, 8, and 12 keep OutputSummary identical after truncation
+		// while monotonically advancing OutputBytes on each renewal.
+		repeatedBlock := strings.Repeat("still-running-check-output-line\n", 256)
+		var wantBytes int64
+		for _, label := range []string{"block-1", "block-2", "block-3"} {
 			time.Sleep(3*time.Minute + 30*time.Second)
 			synctest.Wait()
-			emit <- line
+			emit <- repeatedBlock
+			wantBytes += int64(len(repeatedBlock))
 			synctest.Wait()
 			time.Sleep(30 * time.Second)
 			synctest.Wait()
 			hub.mu.Lock()
 			gotSummary := hub.job.OutputSummary
+			gotBytes := hub.job.OutputBytes
 			lastRenew := hub.renewals[len(hub.renewals)-1]
 			hub.mu.Unlock()
-			if !strings.Contains(gotSummary, strings.TrimSpace(line)) || lastRenew.OutputSummary != gotSummary {
-				t.Fatalf("renewal after %q did not publish live output: summary=%q lastRenew=%+v", line, gotSummary, lastRenew)
+			if !strings.Contains(gotSummary, "still-running-check-output-line") || lastRenew.OutputSummary != gotSummary || gotBytes != wantBytes || lastRenew.OutputBytes != wantBytes || !lastRenew.OutputTruncated {
+				t.Fatalf("renewal after %s did not publish live output/bytes: summary_len=%d gotBytes=%d wantBytes=%d lastRenew=%+v", label, len(gotSummary), gotBytes, wantBytes, lastRenew)
 			}
 		}
 
-		// Subsequent silent renewal omits OutputSummary and preserves last observed summary.
+		// Subsequent silent renewal omits OutputSummary and OutputBytes and preserves last observed values.
 		hub.mu.Lock()
 		beforeSilent := hub.job.OutputSummary
+		beforeSilentBytes := hub.job.OutputBytes
 		hub.mu.Unlock()
 		time.Sleep(30 * time.Second)
 		synctest.Wait()
 		hub.mu.Lock()
 		silentRenew := hub.renewals[len(hub.renewals)-1]
 		afterSilent := hub.job.OutputSummary
+		afterSilentBytes := hub.job.OutputBytes
 		hub.mu.Unlock()
-		if silentRenew.OutputSummary != "" || afterSilent != beforeSilent {
-			t.Fatalf("silent renewal after output must omit OutputSummary and preserve %q, got renew=%+v summary=%q", beforeSilent, silentRenew, afterSilent)
+		if silentRenew.OutputSummary != "" || silentRenew.OutputBytes != 0 || afterSilent != beforeSilent || afterSilentBytes != beforeSilentBytes {
+			t.Fatalf("silent renewal after output must omit OutputSummary/OutputBytes and preserve (%q, %d), got renew=%+v summary=%q bytes=%d", beforeSilent, beforeSilentBytes, silentRenew, afterSilent, afterSilentBytes)
 		}
 
 		close(finish)

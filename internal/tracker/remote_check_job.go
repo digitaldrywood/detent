@@ -37,6 +37,7 @@ type RemoteCheckJob struct {
 	ExitCode            *int           `json:"exit_code,omitempty"`
 	OutputSummary       string         `json:"output_summary,omitempty"`
 	OutputTruncated     bool           `json:"output_truncated,omitempty"`
+	OutputBytes         int64          `json:"output_bytes,omitempty"`
 	ArtifactID          string         `json:"artifact_id,omitempty"`
 	RunnerOS            string         `json:"runner_os,omitempty"`
 	RunnerArch          string         `json:"runner_arch,omitempty"`
@@ -80,6 +81,7 @@ type RemoteCheckJobRenewRequest struct {
 	LeaseDurationSecond int    `json:"lease_duration_seconds,omitempty"`
 	OutputSummary       string `json:"output_summary,omitempty"`
 	OutputTruncated     bool   `json:"output_truncated,omitempty"`
+	OutputBytes         int64  `json:"output_bytes,omitempty"`
 }
 
 type RemoteCheckJobRenewResponse struct {

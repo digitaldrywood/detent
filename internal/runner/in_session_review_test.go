@@ -505,13 +505,43 @@ func TestRemoteCheckPollHeartbeat(t *testing.T) {
 	if !last.HeartbeatAt.Equal(now) {
 		t.Fatalf("observed retry progress must advance HeartbeatAt to %v, got %+v", now, last)
 	}
+
+	now = startedAt.Add(14 * time.Minute)
+	outputJob := retriedJob
+	outputJob.OutputSummary = "repeated-tail\n"
+	outputJob.OutputTruncated = true
+	outputJob.OutputBytes = 8192
+	onPoll(ctx, outputJob)
+	last = exec.observed[len(exec.observed)-1]
+	if !last.HeartbeatAt.Equal(now) {
+		t.Fatalf("first truncated output observation must advance HeartbeatAt to %v, got %+v", now, last)
+	}
+
+	now = startedAt.Add(18 * time.Minute)
+	repeatedOutputJob := outputJob
+	repeatedOutputJob.OutputBytes = 16384
+	onPoll(ctx, repeatedOutputJob)
+	last = exec.observed[len(exec.observed)-1]
+	if !last.HeartbeatAt.Equal(now) {
+		t.Fatalf("repeated identical tail with increased OutputBytes must advance HeartbeatAt to %v, got %+v", now, last)
+	}
+	activityAt := now
+
+	now = startedAt.Add(19 * time.Minute)
+	silentAfterRepeat := repeatedOutputJob
+	silentAfterRepeat.UpdatedAt = now
+	onPoll(ctx, silentAfterRepeat)
+	last = exec.observed[len(exec.observed)-1]
+	if !last.HeartbeatAt.Equal(activityAt) {
+		t.Fatalf("unchanged OutputBytes renewal must preserve HeartbeatAt=%v, got %+v", activityAt, last)
+	}
 	if ctx.Err() != nil {
 		t.Fatalf("context cancelled unexpectedly: %v", ctx.Err())
 	}
 
 	exec.err = ErrExecutionAuthorityUnavailable
 	now = now.Add(remoteCheckHeartbeatInterval)
-	onPoll(ctx, retriedJob)
+	onPoll(ctx, silentAfterRepeat)
 	if ctx.Err() == nil {
 		t.Fatal("expected context cancellation on ErrExecutionAuthorityUnavailable")
 	}

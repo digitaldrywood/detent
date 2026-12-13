@@ -120,6 +120,7 @@ SET status = 'running',
     attempt = remote_check_jobs.attempt + 1,
     output_summary = '',
     output_truncated = false,
+    output_bytes = 0,
     started_at = COALESCE(remote_check_jobs.started_at, sqlc.arg(now)::timestamptz),
     updated_at = sqlc.arg(now)::timestamptz
 FROM candidate
@@ -138,6 +139,10 @@ SET lease_expires_at = sqlc.arg(lease_expires_at)::timestamptz,
     output_truncated = CASE
         WHEN sqlc.arg(output_summary)::text <> '' THEN sqlc.arg(output_truncated)::boolean
         ELSE output_truncated
+    END,
+    output_bytes = CASE
+        WHEN sqlc.arg(output_bytes)::bigint > output_bytes THEN sqlc.arg(output_bytes)::bigint
+        ELSE output_bytes
     END,
     updated_at = sqlc.arg(now)::timestamptz
 WHERE organization_id = $1

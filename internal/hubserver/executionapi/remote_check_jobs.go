@@ -257,6 +257,9 @@ func (h RemoteCheckJobs) Renew(c echo.Context) error {
 	if input.LeaseDurationSecond > remoteCheckMaxLeaseSec {
 		input.LeaseDurationSecond = remoteCheckMaxLeaseSec
 	}
+	if input.OutputBytes < 0 {
+		input.OutputBytes = 0
+	}
 	if input.OutputSummary != "" {
 		clean := tracker.RedactGateOutput(strings.ToValidUTF8(input.OutputSummary, ""))
 		if len(clean) > remoteCheckMaxRenewSummaryBytes {

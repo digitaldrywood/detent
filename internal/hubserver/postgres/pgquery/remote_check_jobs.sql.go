@@ -22,7 +22,7 @@ WHERE organization_id = $1
   AND project_id = $2
   AND job_id = $3
   AND status IN ('queued', 'running')
-RETURNING organization_id, project_id, job_id, idempotency_key, work_item_id, head_sha, base_sha, git_ref, command, required_capability, required_os, required_arch, status, requested_by_runner_id, claimed_by_runner_id, lease_token, lease_expires_at, attempt, max_attempts, exit_code, output_summary, output_truncated, artifact_id, runner_os, runner_arch, go_version, failure_attribution, created_at, started_at, finished_at, updated_at
+RETURNING organization_id, project_id, job_id, idempotency_key, work_item_id, head_sha, base_sha, git_ref, command, required_capability, required_os, required_arch, status, requested_by_runner_id, claimed_by_runner_id, lease_token, lease_expires_at, attempt, max_attempts, exit_code, output_summary, output_truncated, artifact_id, runner_os, runner_arch, go_version, failure_attribution, created_at, started_at, finished_at, updated_at, output_bytes
 `
 
 type CancelRemoteCheckJobParams struct {
@@ -72,6 +72,7 @@ func (q *Queries) CancelRemoteCheckJob(ctx context.Context, arg CancelRemoteChec
 		&i.StartedAt,
 		&i.FinishedAt,
 		&i.UpdatedAt,
+		&i.OutputBytes,
 	)
 	return i, err
 }
@@ -102,13 +103,14 @@ SET status = 'running',
     attempt = remote_check_jobs.attempt + 1,
     output_summary = '',
     output_truncated = false,
+    output_bytes = 0,
     started_at = COALESCE(remote_check_jobs.started_at, $6::timestamptz),
     updated_at = $6::timestamptz
 FROM candidate
 WHERE remote_check_jobs.organization_id = candidate.organization_id
   AND remote_check_jobs.project_id = candidate.project_id
   AND remote_check_jobs.job_id = candidate.job_id
-RETURNING remote_check_jobs.organization_id, remote_check_jobs.project_id, remote_check_jobs.job_id, remote_check_jobs.idempotency_key, remote_check_jobs.work_item_id, remote_check_jobs.head_sha, remote_check_jobs.base_sha, remote_check_jobs.git_ref, remote_check_jobs.command, remote_check_jobs.required_capability, remote_check_jobs.required_os, remote_check_jobs.required_arch, remote_check_jobs.status, remote_check_jobs.requested_by_runner_id, remote_check_jobs.claimed_by_runner_id, remote_check_jobs.lease_token, remote_check_jobs.lease_expires_at, remote_check_jobs.attempt, remote_check_jobs.max_attempts, remote_check_jobs.exit_code, remote_check_jobs.output_summary, remote_check_jobs.output_truncated, remote_check_jobs.artifact_id, remote_check_jobs.runner_os, remote_check_jobs.runner_arch, remote_check_jobs.go_version, remote_check_jobs.failure_attribution, remote_check_jobs.created_at, remote_check_jobs.started_at, remote_check_jobs.finished_at, remote_check_jobs.updated_at
+RETURNING remote_check_jobs.organization_id, remote_check_jobs.project_id, remote_check_jobs.job_id, remote_check_jobs.idempotency_key, remote_check_jobs.work_item_id, remote_check_jobs.head_sha, remote_check_jobs.base_sha, remote_check_jobs.git_ref, remote_check_jobs.command, remote_check_jobs.required_capability, remote_check_jobs.required_os, remote_check_jobs.required_arch, remote_check_jobs.status, remote_check_jobs.requested_by_runner_id, remote_check_jobs.claimed_by_runner_id, remote_check_jobs.lease_token, remote_check_jobs.lease_expires_at, remote_check_jobs.attempt, remote_check_jobs.max_attempts, remote_check_jobs.exit_code, remote_check_jobs.output_summary, remote_check_jobs.output_truncated, remote_check_jobs.artifact_id, remote_check_jobs.runner_os, remote_check_jobs.runner_arch, remote_check_jobs.go_version, remote_check_jobs.failure_attribution, remote_check_jobs.created_at, remote_check_jobs.started_at, remote_check_jobs.finished_at, remote_check_jobs.updated_at, remote_check_jobs.output_bytes
 `
 
 type ClaimNextRemoteCheckJobParams struct {
@@ -168,6 +170,7 @@ func (q *Queries) ClaimNextRemoteCheckJob(ctx context.Context, arg ClaimNextRemo
 		&i.StartedAt,
 		&i.FinishedAt,
 		&i.UpdatedAt,
+		&i.OutputBytes,
 	)
 	return i, err
 }
@@ -207,7 +210,7 @@ WHERE organization_id = $1
   AND status = 'running'
   AND claimed_by_runner_id = $13::text
   AND lease_token = $14::text
-RETURNING organization_id, project_id, job_id, idempotency_key, work_item_id, head_sha, base_sha, git_ref, command, required_capability, required_os, required_arch, status, requested_by_runner_id, claimed_by_runner_id, lease_token, lease_expires_at, attempt, max_attempts, exit_code, output_summary, output_truncated, artifact_id, runner_os, runner_arch, go_version, failure_attribution, created_at, started_at, finished_at, updated_at
+RETURNING organization_id, project_id, job_id, idempotency_key, work_item_id, head_sha, base_sha, git_ref, command, required_capability, required_os, required_arch, status, requested_by_runner_id, claimed_by_runner_id, lease_token, lease_expires_at, attempt, max_attempts, exit_code, output_summary, output_truncated, artifact_id, runner_os, runner_arch, go_version, failure_attribution, created_at, started_at, finished_at, updated_at, output_bytes
 `
 
 type CompleteRemoteCheckJobParams struct {
@@ -277,6 +280,7 @@ func (q *Queries) CompleteRemoteCheckJob(ctx context.Context, arg CompleteRemote
 		&i.StartedAt,
 		&i.FinishedAt,
 		&i.UpdatedAt,
+		&i.OutputBytes,
 	)
 	return i, err
 }
@@ -364,7 +368,7 @@ func (q *Queries) ExpireExhaustedRemoteCheckJobs(ctx context.Context, arg Expire
 }
 
 const findPassingRemoteCheckJob = `-- name: FindPassingRemoteCheckJob :one
-SELECT organization_id, project_id, job_id, idempotency_key, work_item_id, head_sha, base_sha, git_ref, command, required_capability, required_os, required_arch, status, requested_by_runner_id, claimed_by_runner_id, lease_token, lease_expires_at, attempt, max_attempts, exit_code, output_summary, output_truncated, artifact_id, runner_os, runner_arch, go_version, failure_attribution, created_at, started_at, finished_at, updated_at FROM remote_check_jobs
+SELECT organization_id, project_id, job_id, idempotency_key, work_item_id, head_sha, base_sha, git_ref, command, required_capability, required_os, required_arch, status, requested_by_runner_id, claimed_by_runner_id, lease_token, lease_expires_at, attempt, max_attempts, exit_code, output_summary, output_truncated, artifact_id, runner_os, runner_arch, go_version, failure_attribution, created_at, started_at, finished_at, updated_at, output_bytes FROM remote_check_jobs
 WHERE organization_id = $1
   AND project_id = $2
   AND head_sha = $3
@@ -433,12 +437,13 @@ func (q *Queries) FindPassingRemoteCheckJob(ctx context.Context, arg FindPassing
 		&i.StartedAt,
 		&i.FinishedAt,
 		&i.UpdatedAt,
+		&i.OutputBytes,
 	)
 	return i, err
 }
 
 const getRemoteCheckJob = `-- name: GetRemoteCheckJob :one
-SELECT organization_id, project_id, job_id, idempotency_key, work_item_id, head_sha, base_sha, git_ref, command, required_capability, required_os, required_arch, status, requested_by_runner_id, claimed_by_runner_id, lease_token, lease_expires_at, attempt, max_attempts, exit_code, output_summary, output_truncated, artifact_id, runner_os, runner_arch, go_version, failure_attribution, created_at, started_at, finished_at, updated_at FROM remote_check_jobs
+SELECT organization_id, project_id, job_id, idempotency_key, work_item_id, head_sha, base_sha, git_ref, command, required_capability, required_os, required_arch, status, requested_by_runner_id, claimed_by_runner_id, lease_token, lease_expires_at, attempt, max_attempts, exit_code, output_summary, output_truncated, artifact_id, runner_os, runner_arch, go_version, failure_attribution, created_at, started_at, finished_at, updated_at, output_bytes FROM remote_check_jobs
 WHERE organization_id = $1 AND project_id = $2 AND job_id = $3
 `
 
@@ -483,12 +488,13 @@ func (q *Queries) GetRemoteCheckJob(ctx context.Context, arg GetRemoteCheckJobPa
 		&i.StartedAt,
 		&i.FinishedAt,
 		&i.UpdatedAt,
+		&i.OutputBytes,
 	)
 	return i, err
 }
 
 const getRemoteCheckJobByIdempotencyKey = `-- name: GetRemoteCheckJobByIdempotencyKey :one
-SELECT organization_id, project_id, job_id, idempotency_key, work_item_id, head_sha, base_sha, git_ref, command, required_capability, required_os, required_arch, status, requested_by_runner_id, claimed_by_runner_id, lease_token, lease_expires_at, attempt, max_attempts, exit_code, output_summary, output_truncated, artifact_id, runner_os, runner_arch, go_version, failure_attribution, created_at, started_at, finished_at, updated_at FROM remote_check_jobs
+SELECT organization_id, project_id, job_id, idempotency_key, work_item_id, head_sha, base_sha, git_ref, command, required_capability, required_os, required_arch, status, requested_by_runner_id, claimed_by_runner_id, lease_token, lease_expires_at, attempt, max_attempts, exit_code, output_summary, output_truncated, artifact_id, runner_os, runner_arch, go_version, failure_attribution, created_at, started_at, finished_at, updated_at, output_bytes FROM remote_check_jobs
 WHERE organization_id = $1 AND project_id = $2 AND idempotency_key = $3
 `
 
@@ -533,6 +539,7 @@ func (q *Queries) GetRemoteCheckJobByIdempotencyKey(ctx context.Context, arg Get
 		&i.StartedAt,
 		&i.FinishedAt,
 		&i.UpdatedAt,
+		&i.OutputBytes,
 	)
 	return i, err
 }
@@ -550,7 +557,7 @@ INSERT INTO remote_check_jobs (
     'queued', $13, $14, $15, $15
 )
 ON CONFLICT (organization_id, project_id, idempotency_key) DO NOTHING
-RETURNING organization_id, project_id, job_id, idempotency_key, work_item_id, head_sha, base_sha, git_ref, command, required_capability, required_os, required_arch, status, requested_by_runner_id, claimed_by_runner_id, lease_token, lease_expires_at, attempt, max_attempts, exit_code, output_summary, output_truncated, artifact_id, runner_os, runner_arch, go_version, failure_attribution, created_at, started_at, finished_at, updated_at
+RETURNING organization_id, project_id, job_id, idempotency_key, work_item_id, head_sha, base_sha, git_ref, command, required_capability, required_os, required_arch, status, requested_by_runner_id, claimed_by_runner_id, lease_token, lease_expires_at, attempt, max_attempts, exit_code, output_summary, output_truncated, artifact_id, runner_os, runner_arch, go_version, failure_attribution, created_at, started_at, finished_at, updated_at, output_bytes
 `
 
 type InsertRemoteCheckJobParams struct {
@@ -622,6 +629,7 @@ func (q *Queries) InsertRemoteCheckJob(ctx context.Context, arg InsertRemoteChec
 		&i.StartedAt,
 		&i.FinishedAt,
 		&i.UpdatedAt,
+		&i.OutputBytes,
 	)
 	return i, err
 }
@@ -732,14 +740,18 @@ SET lease_expires_at = $4::timestamptz,
         WHEN $5::text <> '' THEN $6::boolean
         ELSE output_truncated
     END,
-    updated_at = $7::timestamptz
+    output_bytes = CASE
+        WHEN $7::bigint > output_bytes THEN $7::bigint
+        ELSE output_bytes
+    END,
+    updated_at = $8::timestamptz
 WHERE organization_id = $1
   AND project_id = $2
   AND job_id = $3
   AND status = 'running'
-  AND claimed_by_runner_id = $8::text
-  AND lease_token = $9::text
-RETURNING organization_id, project_id, job_id, idempotency_key, work_item_id, head_sha, base_sha, git_ref, command, required_capability, required_os, required_arch, status, requested_by_runner_id, claimed_by_runner_id, lease_token, lease_expires_at, attempt, max_attempts, exit_code, output_summary, output_truncated, artifact_id, runner_os, runner_arch, go_version, failure_attribution, created_at, started_at, finished_at, updated_at
+  AND claimed_by_runner_id = $9::text
+  AND lease_token = $10::text
+RETURNING organization_id, project_id, job_id, idempotency_key, work_item_id, head_sha, base_sha, git_ref, command, required_capability, required_os, required_arch, status, requested_by_runner_id, claimed_by_runner_id, lease_token, lease_expires_at, attempt, max_attempts, exit_code, output_summary, output_truncated, artifact_id, runner_os, runner_arch, go_version, failure_attribution, created_at, started_at, finished_at, updated_at, output_bytes
 `
 
 type RenewRemoteCheckJobLeaseParams struct {
@@ -749,6 +761,7 @@ type RenewRemoteCheckJobLeaseParams struct {
 	LeaseExpiresAt  time.Time
 	OutputSummary   string
 	OutputTruncated bool
+	OutputBytes     int64
 	Now             time.Time
 	RunnerID        string
 	LeaseToken      string
@@ -762,6 +775,7 @@ func (q *Queries) RenewRemoteCheckJobLease(ctx context.Context, arg RenewRemoteC
 		arg.LeaseExpiresAt,
 		arg.OutputSummary,
 		arg.OutputTruncated,
+		arg.OutputBytes,
 		arg.Now,
 		arg.RunnerID,
 		arg.LeaseToken,
@@ -799,6 +813,7 @@ func (q *Queries) RenewRemoteCheckJobLease(ctx context.Context, arg RenewRemoteC
 		&i.StartedAt,
 		&i.FinishedAt,
 		&i.UpdatedAt,
+		&i.OutputBytes,
 	)
 	return i, err
 }

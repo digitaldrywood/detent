@@ -146,6 +146,16 @@ func TestRemoteCheckJobsLifecycleAndTenantIsolation(t *testing.T) {
 		}
 
 		// SBD/instance failure on attempt 1 automatically requeues chk_1.
+		if _, err := store.RenewRemoteCheckJobLease(ctx, prjA, "chk_1", tracker.RemoteCheckJobRenewRequest{
+			RunnerID:            "sprite-1",
+			LeaseToken:          "tok-sprite-1",
+			LeaseDurationSecond: 60,
+			OutputSummary:       "attempt-1 output\n",
+			OutputTruncated:     true,
+			OutputBytes:         4096,
+		}, baseTime.Add(8*time.Second)); err != nil {
+			return err
+		}
 		requeued, err := store.CompleteRemoteCheckJob(ctx, prjA, "chk_1", tracker.RemoteCheckJobCompleteRequest{
 			RunnerID:           "sprite-1",
 			LeaseToken:         "tok-sprite-1",
@@ -172,8 +182,8 @@ func TestRemoteCheckJobsLifecycleAndTenantIsolation(t *testing.T) {
 		if err != nil || !claimed || job2.JobID != "chk_1" || job2.Attempt != 2 {
 			t.Fatalf("sprite-2 claim = (%+v, %v, %v)", job2, claimed, err)
 		}
-		if job2.OutputSummary != "" || job2.OutputTruncated {
-			t.Fatalf("retried claim must clear prior attempt output, got summary=%q truncated=%v", job2.OutputSummary, job2.OutputTruncated)
+		if job2.OutputSummary != "" || job2.OutputTruncated || job2.OutputBytes != 0 {
+			t.Fatalf("retried claim must clear prior attempt output, got summary=%q truncated=%v bytes=%d", job2.OutputSummary, job2.OutputTruncated, job2.OutputBytes)
 		}
 		completed, err := store.CompleteRemoteCheckJob(ctx, prjA, "chk_1", tracker.RemoteCheckJobCompleteRequest{
 			RunnerID:      "sprite-2",
@@ -265,12 +275,27 @@ func TestRemoteCheckJobsLifecycleAndTenantIsolation(t *testing.T) {
 			LeaseDurationSecond: 60,
 			OutputSummary:       "step 1\n",
 			OutputTruncated:     true,
+			OutputBytes:         8192,
 		}, baseTime.Add(30*time.Second+500*time.Millisecond))
 		if err != nil {
 			return err
 		}
-		if renewOutputResp.Cancelled || renewOutputResp.Job == nil || renewOutputResp.Job.OutputSummary != "step 1\n" || !renewOutputResp.Job.OutputTruncated {
+		if renewOutputResp.Cancelled || renewOutputResp.Job == nil || renewOutputResp.Job.OutputSummary != "step 1\n" || !renewOutputResp.Job.OutputTruncated || renewOutputResp.Job.OutputBytes != 8192 {
 			t.Fatalf("renew with output = %+v", renewOutputResp)
+		}
+		renewRepeatedResp, err := store.RenewRemoteCheckJobLease(ctx, prjA, "chk_2", tracker.RemoteCheckJobRenewRequest{
+			RunnerID:            "sprite-2",
+			LeaseToken:          "tok-cancel",
+			LeaseDurationSecond: 60,
+			OutputSummary:       "step 1\n",
+			OutputTruncated:     true,
+			OutputBytes:         16384,
+		}, baseTime.Add(30*time.Second+650*time.Millisecond))
+		if err != nil {
+			return err
+		}
+		if renewRepeatedResp.Cancelled || renewRepeatedResp.Job == nil || renewRepeatedResp.Job.OutputSummary != "step 1\n" || !renewRepeatedResp.Job.OutputTruncated || renewRepeatedResp.Job.OutputBytes != 16384 {
+			t.Fatalf("renew with repeated summary and higher output_bytes = %+v", renewRepeatedResp)
 		}
 		silentRenewResp, err := store.RenewRemoteCheckJobLease(ctx, prjA, "chk_2", tracker.RemoteCheckJobRenewRequest{
 			RunnerID:            "sprite-2",
@@ -280,11 +305,11 @@ func TestRemoteCheckJobsLifecycleAndTenantIsolation(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		if silentRenewResp.Cancelled || silentRenewResp.Job == nil || silentRenewResp.Job.OutputSummary != "step 1\n" || !silentRenewResp.Job.OutputTruncated {
-			t.Fatalf("silent renew must preserve prior output_summary, got %+v", silentRenewResp)
+		if silentRenewResp.Cancelled || silentRenewResp.Job == nil || silentRenewResp.Job.OutputSummary != "step 1\n" || !silentRenewResp.Job.OutputTruncated || silentRenewResp.Job.OutputBytes != 16384 {
+			t.Fatalf("silent renew must preserve prior output_summary and output_bytes, got %+v", silentRenewResp)
 		}
-		if silentRenewResp.Job.LeaseExpiresAt == nil || !silentRenewResp.Job.LeaseExpiresAt.After(*renewOutputResp.Job.LeaseExpiresAt) {
-			t.Fatalf("silent renew did not advance lease_expires_at: before=%v after=%v", renewOutputResp.Job.LeaseExpiresAt, silentRenewResp.Job.LeaseExpiresAt)
+		if silentRenewResp.Job.LeaseExpiresAt == nil || !silentRenewResp.Job.LeaseExpiresAt.After(*renewRepeatedResp.Job.LeaseExpiresAt) {
+			t.Fatalf("silent renew did not advance lease_expires_at: before=%v after=%v", renewRepeatedResp.Job.LeaseExpiresAt, silentRenewResp.Job.LeaseExpiresAt)
 		}
 		if _, err := store.CancelRemoteCheckJob(ctx, prjA, "chk_2", baseTime.Add(31*time.Second)); err != nil {
 			return err

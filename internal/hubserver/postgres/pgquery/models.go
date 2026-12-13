@@ -4830,6 +4830,7 @@ type RemoteCheckJob struct {
 	StartedAt           *time.Time
 	FinishedAt          *time.Time
 	UpdatedAt           time.Time
+	OutputBytes         int64
 }
 
 type ReportActivityTypicalRollup struct {

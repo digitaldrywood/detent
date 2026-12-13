@@ -2285,6 +2285,7 @@ func (h *remoteGateHubClient) ClaimNextRemoteCheckJob(_ context.Context, req tra
 	h.job.LeaseExpiresAt = &expires
 	h.job.OutputSummary = ""
 	h.job.OutputTruncated = false
+	h.job.OutputBytes = 0
 	h.job.StartedAt = &now
 	h.job.UpdatedAt = now
 	return h.job, true, nil
@@ -2306,6 +2307,9 @@ func (h *remoteGateHubClient) RenewRemoteCheckJobLease(_ context.Context, _ stri
 	if req.OutputSummary != "" {
 		h.job.OutputSummary = req.OutputSummary
 		h.job.OutputTruncated = req.OutputTruncated
+	}
+	if req.OutputBytes > h.job.OutputBytes {
+		h.job.OutputBytes = req.OutputBytes
 	}
 	jobCopy := h.job
 	return tracker.RemoteCheckJobRenewResponse{Job: &jobCopy}, nil
@@ -2516,29 +2520,49 @@ func TestClaimStateFinalizationRemoteGateOutputAndSilence(t *testing.T) {
 		}
 		synctest.Wait()
 
-		var lastHeartbeat time.Time
-		for _, step := range []struct {
-			wait time.Duration
-			line string
+		repeatedBlock := strings.Repeat("still-running-check-output-line\n", 256)
+		var (
+			lastHeartbeat time.Time
+			prevSummary   string
+			prevBytes     int64
+		)
+		for i, step := range []struct {
+			wait  time.Duration
+			chunk string
+			label string
 		}{
-			{4 * time.Minute, "minute-4 output\n"},
-			{4 * time.Minute, "minute-8 output\n"},
-			{4 * time.Minute, "minute-12 output\n"},
+			{4 * time.Minute, repeatedBlock, "block-1"},
+			{4 * time.Minute, repeatedBlock, "block-2"},
+			{4 * time.Minute, repeatedBlock, "block-3"},
 		} {
 			time.Sleep(step.wait)
 			synctest.Wait()
-			emit <- step.line
+			emit <- step.chunk
 			synctest.Wait()
 			time.Sleep(40 * time.Second)
 			synctest.Wait()
 
 			state, err := e.ClaimState(t.Context())
 			if err != nil {
-				t.Fatalf("ClaimState() after %q error = %v", step.line, err)
+				t.Fatalf("ClaimState() after %s error = %v", step.label, err)
 			}
 			if state.Override != 1 || ctx.Err() != nil {
 				t.Fatalf("active remote gate with output expired at %v: override=%d cause=%v", time.Now().UTC().Sub(t0), state.Override, context.Cause(ctx))
 			}
+			hub.mu.Lock()
+			gotSummary := hub.job.OutputSummary
+			gotTruncated := hub.job.OutputTruncated
+			gotBytes := hub.job.OutputBytes
+			hub.mu.Unlock()
+			if !gotTruncated || gotBytes <= prevBytes {
+				t.Fatalf("remote gate output after %s did not advance truncated bytes: prev=%d got=%d truncated=%t", step.label, prevBytes, gotBytes, gotTruncated)
+			}
+			if i > 0 && gotSummary != prevSummary {
+				t.Fatalf("expected identical bounded tail across repeated 8 KiB blocks at %s", step.label)
+			}
+			prevSummary = gotSummary
+			prevBytes = gotBytes
+
 			e.mu.Lock()
 			gotPhase := e.data.Runtime.Phase
 			gotHeartbeat := e.data.Runtime.HeartbeatAt
@@ -2547,7 +2571,7 @@ func TestClaimStateFinalizationRemoteGateOutputAndSilence(t *testing.T) {
 				t.Fatalf("phase during active remote gate = %q, want %q", gotPhase, "finalizing")
 			}
 			if !gotHeartbeat.After(lastHeartbeat) {
-				t.Fatalf("HeartbeatAt after %q did not advance: prev=%v got=%v", step.line, lastHeartbeat, gotHeartbeat)
+				t.Fatalf("HeartbeatAt after %s did not advance: prev=%v got=%v", step.label, lastHeartbeat, gotHeartbeat)
 			}
 			lastHeartbeat = gotHeartbeat
 		}
