@@ -122,13 +122,18 @@ describe("the Enroll dialog", () => {
     fireEvent.change(screen.getByLabelText("Name"), { target: { value: "Owner's $host" } });
     await waitFor(() => expect((screen.getByRole("button", { name: "Create command" }) as HTMLButtonElement).disabled).toBe(false));
     fireEvent.click(screen.getByRole("button", { name: "Create command" }));
-    fireEvent.click(await screen.findByRole("button", { name: "Copy the install and register command" }));
+    const copy = await screen.findByRole("button", { name: "Copy the install and register command" });
+    await act(async () => { fireEvent.click(copy); });
+    expect(copy.textContent).toBe("Copied");
     expect(writeText.mock.calls[0]![0]).toContain("install.ps1 | iex;");
     expect(writeText.mock.calls[0]![0]).toContain("--name 'Owner''s $host' --isolation-tier native-trusted --service");
     expect(writeText.mock.calls[0]![0]).toContain("--token 'det_enroll_secret'");
     expect(document.body.textContent).not.toContain("det_enroll_secret");
     expect(document.body.textContent).toContain("--token 'detent_••••••••'");
     expect(screen.queryByRole("radio", { name: "Windows" })).toBeNull();
+    writeText.mockRejectedValueOnce(new Error("Clipboard denied"));
+    await act(async () => { fireEvent.click(copy); });
+    expect(copy.textContent).toBe("Copy failed");
   });
 
   it.each([false, true])("warns when a connected runner reports no providers (providers: %s)", async (hasProviders) => {
@@ -546,12 +551,13 @@ describe("the Enroll dialog", () => {
     expect(steps.textContent).toContain("detent connect --url https://hub.example.test");
     expect(steps.textContent).toContain("\"All current and future projects\"");
     const writeText = vi.spyOn(globalThis.navigator.clipboard, "writeText");
-    await user.click(within(assistance).getByRole("button", { name: "Copy AI prompt" }));
+    const copy = within(assistance).getByRole("button", { name: "Copy AI prompt" });
+    await user.click(copy);
     expect(writeText).toHaveBeenCalledWith(runnerMachinePrompt({ projectOnly: false, hubUrl: "https://hub.example.test", minimumVersion: "1.2.3" }));
-    expect(await within(assistance).findByRole("button", { name: "Copied" })).toBeTruthy();
+    expect(copy.textContent).toBe("Copied");
     writeText.mockRejectedValueOnce(new Error("denied"));
-    await user.click(await within(assistance).findByRole("button", { name: "Copied" }));
-    expect(await within(assistance).findByRole("button", { name: "Copy failed" })).toBeTruthy();
+    await user.click(copy);
+    expect(copy.textContent).toBe("Copy failed");
     await user.click(within(assistance).getByRole("button", { name: "Open chat" }));
     const draft = drafts.readDraft({ accountKey: accountKey(client!), projectId: "", conversationId: "new" });
     expect(draft).toContain("all current and future projects in this organization");

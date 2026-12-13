@@ -600,6 +600,7 @@ it("creates a workspace write key and copies the actual token only in reporter a
   );
   await user.click(screen.getByRole("button", { name: "Copy instructions" }));
   expect(clipboard).toHaveBeenCalledOnce();
+  expect(screen.getByRole("button", { name: "Copy instructions" }).textContent).toBe("Copied");
   const instructions = clipboard.mock.calls[0]?.[0];
   expect(instructions).toContain("DETENT_API_KEY: detent_test_secret");
   expect(instructions).toContain("https://cloud.detent.build/mcp");

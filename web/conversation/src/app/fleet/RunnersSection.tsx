@@ -1,6 +1,7 @@
 import { ArrowRightIcon, ChevronDownIcon, CloudIcon, ServerIcon } from "lucide-react";
 import React from "react";
 import { useNavigate } from "@tanstack/react-router";
+import { CopyButton } from "../../components/CopyButton.tsx";
 import { Badge } from "../../components/ui/badge.tsx";
 import { Menu, MenuTrigger, MenuPopup, MenuItem } from "../../components/ui/menu.tsx";
 import { basePath } from "../../runtime/basePath.ts";
@@ -270,12 +271,6 @@ export function RunnersSettings({ runnerId, onNavigate, onRunnerName }: { readon
   }, []);
   const writableProjects = bootstrap?.projects.filter((project) => project.can_write) ?? [];
   const [assistProject, setAssistProject] = React.useState("");
-  const [promptCopy, setPromptCopy] = React.useState<"" | "Copied" | "Copy failed">("");
-  React.useEffect(() => {
-    if (promptCopy === "") return;
-    const timer = globalThis.setTimeout(() => setPromptCopy(""), 2_000);
-    return () => globalThis.clearTimeout(timer);
-  }, [promptCopy]);
   function assistInput(projectId: string): { projectOnly: boolean; projectName: string; hubUrl: string; minimumVersion: string } {
     return {
       projectOnly: projectId !== "",
@@ -296,6 +291,7 @@ export function RunnersSettings({ runnerId, onNavigate, onRunnerName }: { readon
     else void navigate({ to: "/chat" });
   }
   const fleet = useResource(() => api.fleet(), [api]);
+  const setupInput = assistOpen ? assistInput(assistProject) : null;
   const loadHostHistory = React.useCallback<LoadHostHistory>((runner, from, to) => api.runnerHostHistory(runner, from, to), [api]);
   const [open, setOpen] = React.useState(false);
   const [enrollmentName, setEnrollmentName] = React.useState("");
@@ -407,19 +403,17 @@ export function RunnersSettings({ runnerId, onNavigate, onRunnerName }: { readon
             <label className="grid gap-2 text-sm">Project
               <NativeSelect aria-label="Project" value={assistProject} onValueChange={setAssistProject} options={[{ value: "", label: "All projects" }, ...writableProjects.map((project) => ({ value: project.id, label: project.name }))]} />
             </label>
-            {assistOpen ? <RunnerSetupSteps {...assistInput(assistProject)} /> : null}
+            {setupInput ? <RunnerSetupSteps {...setupInput} /> : null}
           </DialogPanel>
           <DialogFooter>
             <Button variant="outline" onClick={() => setAssistOpen(false)}>Cancel</Button>
             <Button disabled={assistProject !== "" && !writableProjects.some((project) => project.id === assistProject)} variant="outline" onClick={() => assist(assistProject)}>Open chat</Button>
-            <Button onClick={() => {
-              const clipboard = globalThis.navigator?.clipboard;
-              if (clipboard === undefined) {
-                setPromptCopy("Copy failed");
-                return;
-              }
-              void clipboard.writeText(runnerMachinePrompt(assistInput(assistProject))).then(() => setPromptCopy("Copied"), () => setPromptCopy("Copy failed"));
-            }}>{promptCopy === "" ? "Copy AI prompt" : promptCopy}</Button>
+            <CopyButton
+              key={assistProject}
+              value={setupInput ? runnerMachinePrompt(setupInput) : ""}
+              label="Copy AI prompt"
+              buttonText="Copy AI prompt"
+            />
           </DialogFooter>
         </DialogPopup>
       </Dialog>

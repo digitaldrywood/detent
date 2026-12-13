@@ -2,6 +2,7 @@ import { projectSettingsPath } from "../settings/projectSettings.ts";
 import { KeyRoundIcon } from "lucide-react";
 import React from "react";
 
+import { CopyButton } from "../../components/CopyButton.tsx";
 import { Alert, AlertDescription, AlertTitle } from "../../components/ui/alert.tsx";
 import { Button } from "../../components/ui/button.tsx";
 import { Checkbox } from "../../components/ui/checkbox.tsx";
@@ -300,27 +301,10 @@ export function CopyableCommand({
   readonly displayValue?: string;
   readonly label: string;
 }): React.ReactElement {
-  const [copied, setCopied] = React.useState(false);
-  React.useEffect(() => {
-    if (!copied) return;
-    const timer = globalThis.setTimeout(() => setCopied(false), 2_000);
-    return () => globalThis.clearTimeout(timer);
-  }, [copied]);
   return (
     <div className="flex items-start gap-2 rounded-lg border border-border/60 bg-muted px-3 py-2">
       <code className="min-w-0 flex-1 break-all font-mono text-xs text-foreground">{displayValue}</code>
-      <Button
-        size="xs"
-        variant="outline"
-        className="shrink-0"
-        aria-label={copied ? `Copied ${label}` : `Copy ${label}`}
-        onClick={() => {
-          void globalThis.navigator?.clipboard?.writeText(value).catch(() => undefined);
-          setCopied(true);
-        }}
-      >
-        {copied ? "Copied" : "Copy"}
-      </Button>
+      <CopyButton value={value} label={`Copy ${label}`} buttonText="Copy" size="xs" variant="outline" />
     </div>
   );
 }
@@ -369,12 +353,6 @@ export function EnrollRunnerDialog({
     [projectIds, projects],
   );
 
-  const [copiedPrompt, setCopiedPrompt] = React.useState(false);
-  React.useEffect(() => {
-    if (!copiedPrompt) return;
-    const timer = globalThis.setTimeout(() => setCopiedPrompt(false), 2_000);
-    return () => globalThis.clearTimeout(timer);
-  }, [copiedPrompt]);
   const [mode, setMode] = React.useState<"quick" | "manual">("quick");
   const [quickBaselineIds, setQuickBaselineIds] = React.useState<readonly string[] | null>(null);
   const [name, setName] = React.useState(initialName);
@@ -618,17 +596,13 @@ export function EnrollRunnerDialog({
                       Paste into Claude Code, Codex, or Cursor in your repo. It installs Detent, checks logins, and runs connect—you approve in your browser, with no tokens in chat.
                     </p>
                   </div>
-                  <Button
+                  <CopyButton
+                    key={platform}
+                    value={aiSetupPrompt(hubUrl, platform, minimumVersion)}
+                    label="Copy prompt for your AI"
+                    buttonText="Copy prompt for your AI"
                     size="sm"
-                    variant="default"
-                    className="shrink-0"
-                    onClick={() => {
-                      void globalThis.navigator?.clipboard?.writeText(aiSetupPrompt(hubUrl, platform, minimumVersion)).catch(() => undefined);
-                      setCopiedPrompt(true);
-                    }}
-                  >
-                    {copiedPrompt ? "Copied prompt" : "Copy prompt for your AI"}
-                  </Button>
+                  />
                 </div>
                 <details className="text-xs text-muted-foreground">
                   <summary className="cursor-pointer select-none hover:text-foreground">Preview prompt</summary>
