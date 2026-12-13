@@ -81,6 +81,9 @@ func (d HeartbeatDeps) HeartbeatNativeMachineTenant(c echo.Context, request Nati
 	if len(request.DisplayName) == 0 || len(request.DisplayName) > 200 || request.Capacity < 0 || request.Capacity > 10000 || strings.TrimSpace(request.Version) == "" || len(request.Version) > 100 || !ValidRunnerPlatform(request.OS, request.Architecture) {
 		return d.HTTPError(c, hubapi.NativePublicInvalid("Display name, version and nonnegative capacity are required"))
 	}
+	if request.AntigravityHome != nil && !validAntigravityHome(*request.AntigravityHome) {
+		return d.HTTPError(c, hubapi.NativePublicInvalid("Antigravity home path is invalid"))
+	}
 	projectID := tracker.ProjectID(c.Param("project"))
 	if err := ValidateTenantHeartbeatProjection(request, projectID); err != nil {
 		return d.HTTPError(c, err)
@@ -238,6 +241,9 @@ func (d HeartbeatDeps) HeartbeatNativeMachineTenant(c echo.Context, request Nati
 		identity.ReportedCapacity = int64(request.Capacity)
 		identity.OS = request.OS
 		identity.Architecture = request.Architecture
+		if request.AntigravityHome != nil {
+			identity.AntigravityHome = strings.TrimSpace(*request.AntigravityHome)
+		}
 		identity.LastHeartbeatAt = heartbeatAt
 		if err := w.UpdateRunnerIdentity(ctx, identity); err != nil {
 			return err
@@ -598,4 +604,20 @@ func ReadRunnerResponseRouting(ctx context.Context, r tenantstore.Reader, identi
 
 func validateUpdateObservation(report *runnerauth.UpdateObservation, protocol int, version, platform, architecture string) error {
 	return hubapi.FromFeatureError(runnerupdate.ValidateObservation(report, protocol, version, platform, architecture))
+}
+
+func validAntigravityHome(path string) bool {
+	trimmed := strings.TrimSpace(path)
+	if trimmed == "" {
+		return true
+	}
+	if len(trimmed) > 4096 {
+		return false
+	}
+	for _, r := range trimmed {
+		if r < 0x20 || r == 0x7f {
+			return false
+		}
+	}
+	return true
 }

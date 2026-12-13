@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/cli/remoterunner"
@@ -131,10 +132,15 @@ func newHubScheduling(ctx context.Context, cfg globalconfig.Config, version stri
 	if projects.logger == nil {
 		projects.logger = slog.Default()
 	}
+	var antigravityHome atomic.Value
+	antigravityHome.Store(globalAntigravityHome(cfg))
+	updateAntigravityHome := func(backends []workflowconfig.AgentBackend) {
+		antigravityHome.Store(selectAntigravityHome(backends))
+	}
 	var providerReports func() ([]providercapacity.Report, error)
 	account := firstNonBlankString(cfg.InstanceName, cfg.Global.Identity.Name, machineID)
 	if clientConfig.ProviderCapacityFile != "" || clientConfig.IdentityFile != "" {
-		probes := providerReportProbes{models: runnerProviderModels}
+		probes := providerReportProbes{models: runnerProviderModels, onBackends: updateAntigravityHome}
 		if usage != nil {
 			probes.refreshCapacity = runnerProviderCapacityRefresh
 			if setupOptions.providerRefresh != nil {
@@ -145,7 +151,7 @@ func newHubScheduling(ctx context.Context, cfg globalconfig.Config, version stri
 		}
 		providerReports = runnerProviderReportsWithProbes(ctx, projects.providerConfiguration, account, time.Now, probes, usage)
 	} else if len(nativeProjects) > 0 && len(checkouts) > 0 {
-		providerReports = runnerProviderReportsWithProbes(ctx, projects.providerConfiguration, account, time.Now, providerReportProbes{models: runnerProviderModels})
+		providerReports = runnerProviderReportsWithProbes(ctx, projects.providerConfiguration, account, time.Now, providerReportProbes{models: runnerProviderModels, onBackends: updateAntigravityHome})
 	}
 	prepareProject := projects.prepare
 	setupResults := make(map[string]string, len(checkouts))
@@ -261,6 +267,12 @@ func newHubScheduling(ctx context.Context, cfg globalconfig.Config, version stri
 			Capabilities: hubMachineCapabilities(cfg), Capacity: capacity, Version: strings.TrimSpace(version),
 			CurrentWorkspaceCapabilities: setupOptions.workspaceCapabilities,
 			WorkspaceIsolation:           support.TerminalIsolation(),
+			CurrentAntigravityHome: func() string {
+				if v, ok := antigravityHome.Load().(string); ok {
+					return v
+				}
+				return ""
+			},
 		},
 		HeartbeatInterval: min(clientConfig.HeartbeatInterval(), providercapacity.MaxAge/2),
 		LeaseTTL:          clientConfig.LeaseTTL(),
@@ -379,4 +391,26 @@ func nativeProjectsFromConfig(projects map[string]string) map[string]tracker.Pro
 		ids[name] = tracker.ProjectID(id)
 	}
 	return ids
+}
+
+func globalAntigravityHome(cfg globalconfig.Config) string {
+	return selectAntigravityHome(workflowconfig.Default().WithAgentDefaults(cfg.Global.Agents, cfg.Global.Budget).AgentBackendConfigs())
+}
+
+func selectAntigravityHome(backends []workflowconfig.AgentBackend) string {
+	resolved := ""
+	for _, backend := range backends {
+		if backend.Disabled || backend.Kind != workflowconfig.AgentBackendAntigravity {
+			continue
+		}
+		home := strings.TrimSpace(backend.AntigravityOptions().Home)
+		if home == "" {
+			continue
+		}
+		if resolved != "" && resolved != home {
+			return ""
+		}
+		resolved = home
+	}
+	return resolved
 }

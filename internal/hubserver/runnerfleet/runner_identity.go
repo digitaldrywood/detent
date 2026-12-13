@@ -240,6 +240,7 @@ type NativeMachineHeartbeatRequest struct {
 	Version               string                              `json:"version"`
 	OS                    string                              `json:"os,omitempty"`
 	Architecture          string                              `json:"architecture,omitempty"`
+	AntigravityHome       *string                             `json:"antigravity_home,omitempty"`
 	WorkspaceCapabilities *workspacesession.Capabilities      `json:"workspace_capabilities,omitempty"`
 	WorkspaceIsolation    string                              `json:"workspace_isolation,omitempty"`
 	Skills                *[]skills.ProviderSkill             `json:"skills,omitempty"`
