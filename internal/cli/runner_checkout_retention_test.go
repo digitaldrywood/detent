@@ -144,7 +144,10 @@ func TestRunnerCheckoutRetentionFixture(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	interruptedStaging := createInterruptedStagingWithIdentityFixture(t, workspaceRoot, "crashed", installed.Workdir, installed.ID, repo, origin, cloneURL)
+	interruptedStaging := createInterruptedStagingFixture(t, workspaceRoot, "crashed", installed.Workdir, installed.ID, repo, origin, cloneURL)
+	if _, err := os.Stat(filepath.Join(interruptedStaging, "checkout", ".git", workspace.CheckoutIdentityFile)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("interrupted staging unexpectedly has inner identity marker: %v", err)
+	}
 
 	var logs bytes.Buffer
 	logger := slog.New(slog.NewTextHandler(&logs, nil))
@@ -203,6 +206,73 @@ func TestRunnerCheckoutRetentionFixture(t *testing.T) {
 	}
 	if !strings.Contains(logs.String(), "workspace retention sweep") {
 		t.Fatalf("expected retention diagnostics in logs, got:\n%s", logs.String())
+	}
+}
+
+func TestPrepareRunnerCheckoutPreservesReplacedStagingPayload(t *testing.T) {
+	t.Parallel()
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	origin := initRetentionOriginRepo(t, filepath.Join(base, "origin"))
+	workspaceRoot := filepath.Join(base, "workspaces")
+	if err := os.MkdirAll(workspaceRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	const (
+		repo     = "example-org/example-project"
+		cloneURL = "https://github.com/" + repo + ".git"
+	)
+	borrowed := filepath.Join(base, "borrowed-replacement")
+	baseClone := cloneOriginForRetentionTest(t, origin, cloneURL)
+	if err := baseClone(t.Context(), cloneURL, borrowed); err != nil {
+		t.Fatalf("clone borrowed replacement: %v", err)
+	}
+	borrowedID := workspace.CheckoutPayloadIdentity(borrowed)
+	if borrowedID == "" {
+		t.Fatal("failed to resolve borrowed payload identity")
+	}
+
+	selected := globalconfig.Project{ID: "prj_replaced", Workdir: filepath.Join(workspaceRoot, "prj_replaced")}
+	var replacedTarget string
+	err = prepareRunnerCheckoutWithClone(t.Context(), selected, cloneURL, func(_ context.Context, _, target string) error {
+		replacedTarget = target
+		if rmErr := os.Remove(target); rmErr != nil {
+			return rmErr
+		}
+		return os.Rename(borrowed, target)
+	})
+	if err == nil {
+		t.Fatal("prepareRunnerCheckoutWithClone() succeeded despite replaced staging payload")
+	}
+	if _, statErr := os.Lstat(selected.Workdir); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("replaced staging payload was published to %s: %v", selected.Workdir, statErr)
+	}
+	if gotID := workspace.CheckoutPayloadIdentity(replacedTarget); gotID != borrowedID {
+		t.Fatalf("borrowed replacement did not survive deferred cleanup: got payload identity %q, want %q", gotID, borrowedID)
+	}
+	if _, statErr := os.Stat(filepath.Join(replacedTarget, "WORKFLOW.md")); statErr != nil {
+		t.Fatalf("borrowed replacement files did not survive: %v", statErr)
+	}
+	if _, statErr := os.Lstat(filepath.Join(replacedTarget, ".git", workspace.CheckoutIdentityFile)); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("borrowed replacement unexpectedly received runner marker: %v", statErr)
+	}
+
+	ctx := workspace.WithProcessSource(t.Context(), func(context.Context, string) ([]int, error) { return nil, nil })
+	report, sweepErr := workspace.SweepProjectCheckouts(ctx, workspace.RetentionRequest{
+		Now:              time.Now().UTC(),
+		ProjectCheckouts: &workspace.ProjectCheckoutRetention{WorkspaceRoot: workspaceRoot},
+	}, nil)
+	if sweepErr != nil {
+		t.Fatalf("SweepProjectCheckouts() error = %v", sweepErr)
+	}
+	if report.Clones.Count != 0 || report.Staging.Count != 0 {
+		t.Fatalf("unexpected removals after payload mismatch: clones=%+v staging=%+v", report.Clones, report.Staging)
+	}
+	if gotID := workspace.CheckoutPayloadIdentity(replacedTarget); gotID != borrowedID {
+		t.Fatalf("borrowed replacement did not survive retention sweep: got payload identity %q, want %q", gotID, borrowedID)
 	}
 }
 
@@ -760,6 +830,47 @@ func TestRunnerCheckoutRetentionPreservationGuards(t *testing.T) {
 				raw, err := os.ReadFile(filepath.Join(clonePath, ".git", "hooks", "pre-commit"))
 				if err != nil || string(raw) != "#!/bin/sh\necho local-hook\n" {
 					t.Fatalf("locally authored pre-commit hook did not survive: %q, %v", raw, err)
+				}
+			},
+		},
+		{
+			name: "edited pre-commit.sample hook",
+			setup: func(t *testing.T, _, _, _, clonePath string) (map[string]struct{}, workspace.ProcessSource, func()) {
+				hookPath := filepath.Join(clonePath, ".git", "hooks", "pre-commit.sample")
+				if err := os.MkdirAll(filepath.Dir(hookPath), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(hookPath, []byte("#!/bin/sh\n# operator edited sample hook\n"), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if status := strings.TrimSpace(runDoctorWorkflowSourceGit(t, clonePath, "status", "--porcelain", "--untracked-files=all", "--ignored")); status != "" {
+					t.Fatalf("expected clean status with edited pre-commit.sample, got %q", status)
+				}
+				return nil, nil, nil
+			},
+			verifySurvived: func(t *testing.T, _, clonePath string) {
+				raw, err := os.ReadFile(filepath.Join(clonePath, ".git", "hooks", "pre-commit.sample"))
+				if err != nil || string(raw) != "#!/bin/sh\n# operator edited sample hook\n" {
+					t.Fatalf("edited pre-commit.sample hook did not survive: %q, %v", raw, err)
+				}
+			},
+		},
+		{
+			name: "locally added custom.sample hook",
+			setup: func(t *testing.T, _, _, _, clonePath string) (map[string]struct{}, workspace.ProcessSource, func()) {
+				hookPath := filepath.Join(clonePath, ".git", "hooks", "custom.sample")
+				if err := os.MkdirAll(filepath.Dir(hookPath), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(hookPath, []byte("#!/bin/sh\necho custom-sample\n"), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				return nil, nil, nil
+			},
+			verifySurvived: func(t *testing.T, _, clonePath string) {
+				raw, err := os.ReadFile(filepath.Join(clonePath, ".git", "hooks", "custom.sample"))
+				if err != nil || string(raw) != "#!/bin/sh\necho custom-sample\n" {
+					t.Fatalf("locally added custom.sample hook did not survive: %q, %v", raw, err)
 				}
 			},
 		},

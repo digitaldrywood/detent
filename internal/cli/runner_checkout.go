@@ -93,10 +93,17 @@ func prepareRunnerCheckoutWithClone(ctx context.Context, selected globalconfig.P
 	checkoutTarget := filepath.Join(staging, "checkout")
 	releaseActive := workspace.TrackActiveCheckoutPath(staging, checkoutTarget, selected.Workdir)
 	defer releaseActive()
-	defer func() { resultErr = errors.Join(resultErr, os.RemoveAll(staging)) }()
+	var expectedPayloadID string
+	defer func() {
+		resultErr = errors.Join(resultErr, workspace.CleanupCheckoutStaging(staging, expectedPayloadID))
+	}()
 	repository, _ := doctorGitHubRepositoryFromRemoteURL(cloneURL)
 	if err := os.Mkdir(checkoutTarget, 0o700); err != nil {
 		return fmt.Errorf("create checkout staging target: %w", err)
+	}
+	expectedPayloadID = workspace.CheckoutPayloadIdentity(checkoutTarget)
+	if expectedPayloadID == "" {
+		return fmt.Errorf("resolve checkout staging filesystem identity: %s", checkoutTarget)
 	}
 	if err := workspace.WriteCheckoutStagingIdentity(staging, selected.Workdir, selected.ID, repository); err != nil {
 		return err
@@ -104,13 +111,19 @@ func prepareRunnerCheckoutWithClone(ctx context.Context, selected globalconfig.P
 	if err := clone(ctx, cloneURL, checkoutTarget); err != nil {
 		return err
 	}
-	if err := workspace.WriteCheckoutIdentity(ctx, checkoutTarget, selected.Workdir, selected.ID, repository); err != nil {
+	if err := workspace.WriteCheckoutIdentityForPayload(ctx, checkoutTarget, selected.Workdir, selected.ID, repository, expectedPayloadID); err != nil {
 		return err
+	}
+	if workspace.CheckoutPayloadIdentity(checkoutTarget) != expectedPayloadID {
+		return fmt.Errorf("checkout staging payload identity changed before publication")
 	}
 	if empty {
 		if err := os.Remove(selected.Workdir); err != nil {
 			return fmt.Errorf("checkout path is no longer empty: %w", err)
 		}
+	}
+	if workspace.CheckoutPayloadIdentity(checkoutTarget) != expectedPayloadID {
+		return fmt.Errorf("checkout staging payload identity changed before publication")
 	}
 	if err := os.Rename(checkoutTarget, selected.Workdir); err != nil {
 		return fmt.Errorf("install project checkout without overwriting existing files: %w", err)

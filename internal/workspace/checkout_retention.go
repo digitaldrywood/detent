@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -33,14 +34,15 @@ const (
 )
 
 type CheckoutIdentity struct {
-	Schema          int               `json:"schema"`
-	ProjectID       string            `json:"project_id,omitempty"`
-	Workdir         string            `json:"workdir"`
-	StagingDir      string            `json:"staging_dir,omitempty"`
-	PayloadIdentity string            `json:"payload_identity,omitempty"`
-	Repository      string            `json:"repository,omitempty"`
-	ProvisionedTags map[string]string `json:"provisioned_tags,omitempty"`
-	CreatedAt       time.Time         `json:"created_at"`
+	Schema           int               `json:"schema"`
+	ProjectID        string            `json:"project_id,omitempty"`
+	Workdir          string            `json:"workdir"`
+	StagingDir       string            `json:"staging_dir,omitempty"`
+	PayloadIdentity  string            `json:"payload_identity,omitempty"`
+	Repository       string            `json:"repository,omitempty"`
+	ProvisionedTags  map[string]string `json:"provisioned_tags,omitempty"`
+	ProvisionedHooks map[string]string `json:"provisioned_hooks,omitempty"`
+	CreatedAt        time.Time         `json:"created_at"`
 }
 
 type ProjectCheckoutRetention struct {
@@ -89,6 +91,10 @@ func isActiveCheckoutPath(path string) bool {
 	return activeCheckoutPaths.counts[key] > 0
 }
 
+func CheckoutPayloadIdentity(path string) string {
+	return checkoutPathIdentity(path)
+}
+
 func WriteCheckoutStagingIdentity(stagingDir, workdir, projectID, repository string) error {
 	return writeCheckoutStagingIdentityWithPayload(stagingDir, workdir, projectID, repository, checkoutPathIdentity(filepath.Join(stagingDir, "checkout")))
 }
@@ -109,6 +115,10 @@ func writeCheckoutStagingIdentityWithPayload(stagingDir, workdir, projectID, rep
 var errCheckoutNotGitDir = errors.New("checkout is not a git directory")
 
 func WriteCheckoutIdentity(ctx context.Context, checkoutDir, workdir, projectID, repository string) error {
+	return WriteCheckoutIdentityForPayload(ctx, checkoutDir, workdir, projectID, repository, "")
+}
+
+func WriteCheckoutIdentityForPayload(ctx context.Context, checkoutDir, workdir, projectID, repository, expectedPayloadID string) (resultErr error) {
 	dirInfo, err := os.Lstat(checkoutDir)
 	if err != nil {
 		return fmt.Errorf("inspect checkout directory: %w", err)
@@ -116,37 +126,183 @@ func WriteCheckoutIdentity(ctx context.Context, checkoutDir, workdir, projectID,
 	if !dirInfo.IsDir() || dirInfo.Mode()&os.ModeSymlink != 0 {
 		return fmt.Errorf("checkout path is not a directory: %s", checkoutDir)
 	}
-	payloadIdentity := checkoutPathIdentity(checkoutDir)
+	checkoutRoot, err := os.OpenRoot(checkoutDir)
+	if err != nil {
+		return fmt.Errorf("open checkout directory: %w", err)
+	}
+	defer func() { resultErr = errors.Join(resultErr, checkoutRoot.Close()) }()
+	rootInfo, err := checkoutRoot.Stat(".")
+	if err != nil {
+		return fmt.Errorf("stat checkout root: %w", err)
+	}
+	if !os.SameFile(dirInfo, rootInfo) {
+		return fmt.Errorf("checkout directory changed during inspection: %s", checkoutDir)
+	}
+	payloadIdentity := checkoutRootIdentity(checkoutRoot, ".")
 	if payloadIdentity == "" {
 		return fmt.Errorf("resolve checkout filesystem identity: %s", checkoutDir)
 	}
-	gitDir := filepath.Join(checkoutDir, ".git")
-	info, err := os.Lstat(gitDir)
-	if errors.Is(err, os.ErrNotExist) {
-		if mkErr := os.Mkdir(gitDir, 0o700); mkErr != nil {
+	if expectedPayloadID != "" && payloadIdentity != expectedPayloadID {
+		return fmt.Errorf("checkout payload identity mismatch: %s", checkoutDir)
+	}
+	gitInfo, err := checkoutRoot.Lstat(".git")
+	if errors.Is(err, fs.ErrNotExist) {
+		if mkErr := checkoutRoot.Mkdir(".git", 0o700); mkErr != nil {
 			return fmt.Errorf("create checkout metadata directory: %w", mkErr)
 		}
 	} else if err != nil {
 		return fmt.Errorf("inspect checkout git directory: %w", err)
-	} else if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("checkout git metadata is not a directory: %s", gitDir)
+	} else if !gitInfo.IsDir() || gitInfo.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("checkout git metadata is not a directory: %s", filepath.Join(checkoutDir, ".git"))
 	}
+	gitDir := filepath.Join(checkoutDir, ".git")
 	tagCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	provisionedTags, err := readCheckoutProvisionedTags(tagCtx, filepath.Dir(canonicalCheckoutRetentionPath(checkoutDir)), gitDir)
 	if err != nil && !errors.Is(err, errCheckoutNotGitDir) {
 		return err
 	}
-	record := CheckoutIdentity{
-		Schema:          checkoutIdentitySchema,
-		ProjectID:       projectID,
-		Workdir:         canonicalCheckoutRetentionPath(workdir),
-		PayloadIdentity: payloadIdentity,
-		Repository:      strings.ToLower(strings.TrimSpace(repository)),
-		ProvisionedTags: provisionedTags,
-		CreatedAt:       time.Now().UTC(),
+	provisionedHooks, err := readCheckoutProvisionedHooks(gitDir)
+	if err != nil {
+		return err
 	}
-	return writeCheckoutIdentityFile(filepath.Join(gitDir, CheckoutIdentityFile), record)
+	if expectedPayloadID != "" && checkoutRootIdentity(checkoutRoot, ".") != expectedPayloadID {
+		return fmt.Errorf("checkout payload identity mismatch: %s", checkoutDir)
+	}
+	record := CheckoutIdentity{
+		Schema:           checkoutIdentitySchema,
+		ProjectID:        projectID,
+		Workdir:          canonicalCheckoutRetentionPath(workdir),
+		PayloadIdentity:  payloadIdentity,
+		Repository:       strings.ToLower(strings.TrimSpace(repository)),
+		ProvisionedTags:  provisionedTags,
+		ProvisionedHooks: provisionedHooks,
+		CreatedAt:        time.Now().UTC(),
+	}
+	return writeCheckoutIdentityInRoot(checkoutRoot, filepath.Join(".git", CheckoutIdentityFile), record)
+}
+
+func CleanupCheckoutStaging(stagingDir, expectedPayloadID string) error {
+	stagingRoot, err := os.OpenRoot(stagingDir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("open checkout staging directory: %w", err)
+	}
+	preserved := false
+	if _, statErr := stagingRoot.Lstat("checkout"); statErr == nil {
+		actualPayloadID := checkoutRootIdentity(stagingRoot, "checkout")
+		if expectedPayloadID != "" && actualPayloadID == expectedPayloadID {
+			if rmErr := removeCheckoutTree(stagingRoot, "checkout"); rmErr != nil {
+				return errors.Join(rmErr, stagingRoot.Close())
+			}
+		} else {
+			preserved = true
+		}
+	} else if !errors.Is(statErr, fs.ErrNotExist) {
+		return errors.Join(statErr, stagingRoot.Close())
+	}
+	var removeMarkerErr error
+	if err := stagingRoot.Remove(CheckoutIdentityFile); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		removeMarkerErr = err
+	}
+	closeErr := stagingRoot.Close()
+	if err := errors.Join(removeMarkerErr, closeErr); err != nil {
+		return err
+	}
+	if preserved {
+		return nil
+	}
+	if err := os.Remove(stagingDir); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		if entries, readErr := os.ReadDir(stagingDir); readErr == nil && len(entries) > 0 {
+			return nil
+		}
+		return err
+	}
+	return nil
+}
+
+func readCheckoutProvisionedHooks(gitDir string) (map[string]string, error) {
+	hooksDir := filepath.Join(gitDir, "hooks")
+	info, err := os.Lstat(hooksDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("inspect checkout hooks directory: %w", err)
+	}
+	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return nil, nil
+	}
+	hooksRoot, err := os.OpenRoot(hooksDir)
+	if err != nil {
+		return nil, fmt.Errorf("open checkout hooks directory: %w", err)
+	}
+	defer func() { _ = hooksRoot.Close() }()
+	entries, err := os.ReadDir(hooksDir)
+	if err != nil {
+		return nil, fmt.Errorf("read checkout hooks directory: %w", err)
+	}
+	var hooks map[string]string
+	for _, entry := range entries {
+		name := entry.Name()
+		if !strings.HasSuffix(name, ".sample") {
+			continue
+		}
+		entryInfo, statErr := hooksRoot.Lstat(name)
+		if statErr != nil || !entryInfo.Mode().IsRegular() {
+			continue
+		}
+		digest, hashErr := hashRegularFileInRoot(hooksRoot, name)
+		if hashErr != nil {
+			return nil, fmt.Errorf("hash checkout hook %s: %w", name, hashErr)
+		}
+		if hooks == nil {
+			hooks = make(map[string]string)
+		}
+		hooks[name] = digest
+	}
+	return hooks, nil
+}
+
+func hashRegularFileInRoot(dirRoot *os.Root, name string) (string, error) {
+	info, err := dirRoot.Lstat(name)
+	if err != nil {
+		return "", err
+	}
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("not a regular file: %s", name)
+	}
+	f, err := dirRoot.Open(name)
+	if err != nil {
+		return "", err
+	}
+	h := sha256.New()
+	_, copyErr := io.Copy(h, f)
+	closeErr := f.Close()
+	if err := errors.Join(copyErr, closeErr); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func writeCheckoutIdentityInRoot(dirRoot *os.Root, relPath string, record CheckoutIdentity) error {
+	payload, err := json.Marshal(record)
+	if err != nil {
+		return fmt.Errorf("encode checkout identity: %w", err)
+	}
+	file, err := dirRoot.OpenFile(relPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return fmt.Errorf("write checkout identity: %w", err)
+	}
+	_, writeErr := file.Write(payload)
+	syncErr := file.Sync()
+	closeErr := file.Close()
+	if err := errors.Join(writeErr, syncErr, closeErr); err != nil {
+		return fmt.Errorf("persist checkout identity: %w", err)
+	}
+	return nil
 }
 
 func readCheckoutProvisionedTags(ctx context.Context, ceiling, gitDir string) (map[string]string, error) {
@@ -588,7 +744,7 @@ func reconcileInterruptedStaging(
 				}
 				if isRetire || movedIdentity.Schema != 0 {
 					lockedMovedIdentity, valid := readVerifiedCheckoutIdentityInRoot(checkoutRoot, canonicalCheckoutRetentionPath(stagingIdentity.Workdir))
-					if !valid || lockedMovedIdentity.ProjectID != movedIdentity.ProjectID || lockedMovedIdentity.Repository != movedIdentity.Repository || lockedMovedIdentity.PayloadIdentity != movedIdentity.PayloadIdentity || !lockedMovedIdentity.CreatedAt.Equal(movedIdentity.CreatedAt) || !maps.Equal(lockedMovedIdentity.ProvisionedTags, movedIdentity.ProvisionedTags) {
+					if !valid || lockedMovedIdentity.ProjectID != movedIdentity.ProjectID || lockedMovedIdentity.Repository != movedIdentity.Repository || lockedMovedIdentity.PayloadIdentity != movedIdentity.PayloadIdentity || !lockedMovedIdentity.CreatedAt.Equal(movedIdentity.CreatedAt) || !maps.Equal(lockedMovedIdentity.ProvisionedTags, movedIdentity.ProvisionedTags) || !maps.Equal(lockedMovedIdentity.ProvisionedHooks, movedIdentity.ProvisionedHooks) {
 						return false
 					}
 				} else {
@@ -615,7 +771,8 @@ func reconcileInterruptedStaging(
 		if isRetire {
 			expectedRepo = movedIdentity.Repository
 		}
-		if !stagingPayloadSafeToRemove(ctx, canonicalRoot, checkoutSubdir, checkoutRoot, expectedRepo, movedIdentity.ProvisionedTags, isRetire, scanWorkspacePaths) {
+		allowUnrecordedStaging := !isRetire && movedIdentity.Schema == 0
+		if !stagingPayloadSafeToRemove(ctx, canonicalRoot, checkoutSubdir, checkoutRoot, expectedRepo, movedIdentity.ProvisionedTags, movedIdentity.ProvisionedHooks, isRetire, allowUnrecordedStaging, scanWorkspacePaths) {
 			return nil
 		}
 		if !verifyStagingHandles() {
@@ -729,7 +886,7 @@ func retireDetachedClone(
 	if !ok {
 		return nil
 	}
-	if lockedIdentity.ProjectID != identity.ProjectID || lockedIdentity.Repository != identity.Repository || !lockedIdentity.CreatedAt.Equal(identity.CreatedAt) || !maps.Equal(lockedIdentity.ProvisionedTags, identity.ProvisionedTags) {
+	if lockedIdentity.ProjectID != identity.ProjectID || lockedIdentity.Repository != identity.Repository || !lockedIdentity.CreatedAt.Equal(identity.CreatedAt) || !maps.Equal(lockedIdentity.ProvisionedTags, identity.ProvisionedTags) || !maps.Equal(lockedIdentity.ProvisionedHooks, identity.ProvisionedHooks) {
 		return nil
 	}
 	if projectActive(lockedIdentity.ProjectID) {
@@ -746,7 +903,7 @@ func retireDetachedClone(
 	if !checkoutRepositoryMatches(ctx, canonicalRoot, fullPath, lockedIdentity.Repository) {
 		return nil
 	}
-	if !checkoutSafeToRetire(ctx, canonicalRoot, fullPath, lockedIdentity.ProvisionedTags, scanWorkspacePaths) {
+	if !checkoutSafeToRetire(ctx, canonicalRoot, fullPath, lockedIdentity.ProvisionedTags, lockedIdentity.ProvisionedHooks, false, scanWorkspacePaths) {
 		return nil
 	}
 
@@ -787,7 +944,7 @@ func retireDetachedClone(
 		return restoreMovedCheckout(root, name, retireName, retireCheckoutRel)
 	}
 	if !checkoutRepositoryMatches(ctx, canonicalRoot, retireCheckoutPath, lockedIdentity.Repository) ||
-		!checkoutSafeToRetire(ctx, canonicalRoot, retireCheckoutPath, lockedIdentity.ProvisionedTags, scanWorkspacePaths) ||
+		!checkoutSafeToRetire(ctx, canonicalRoot, retireCheckoutPath, lockedIdentity.ProvisionedTags, lockedIdentity.ProvisionedHooks, false, scanWorkspacePaths) ||
 		!verifyMovedCheckoutIdentity(root, retireCheckoutRel, fullPath, afterDirInfo, afterGitInfo, lockedIdentity) {
 		return restoreMovedCheckout(root, name, retireName, retireCheckoutRel)
 	}
@@ -839,7 +996,8 @@ func verifyMovedCheckoutIdentity(
 		movedIdentity.Repository == expectedIdentity.Repository &&
 		movedIdentity.PayloadIdentity == expectedIdentity.PayloadIdentity &&
 		movedIdentity.CreatedAt.Equal(expectedIdentity.CreatedAt) &&
-		maps.Equal(movedIdentity.ProvisionedTags, expectedIdentity.ProvisionedTags)
+		maps.Equal(movedIdentity.ProvisionedTags, expectedIdentity.ProvisionedTags) &&
+		maps.Equal(movedIdentity.ProvisionedHooks, expectedIdentity.ProvisionedHooks)
 }
 
 func readVerifiedStagingIdentityInRoot(dirRoot *os.Root, canonicalPath string) (CheckoutIdentity, bool) {
@@ -967,7 +1125,7 @@ func checkoutGitHubRepositoryFromRemoteURL(remote string) (string, bool) {
 	return "", false
 }
 
-func checkoutSafeToRetire(ctx context.Context, ceiling, fullPath string, provisionedTags map[string]string, scanWorkspacePaths workspaceProcessScanner) bool {
+func checkoutSafeToRetire(ctx context.Context, ceiling, fullPath string, provisionedTags, provisionedHooks map[string]string, allowUnrecordedStaging bool, scanWorkspacePaths workspaceProcessScanner) bool {
 	gitDir := filepath.Join(fullPath, ".git")
 	if !hasOnlyMainWorktree(ctx, ceiling, fullPath) {
 		return false
@@ -981,7 +1139,7 @@ func checkoutSafeToRetire(ctx context.Context, ceiling, fullPath string, provisi
 	if !workingTreeSafeToRetire(ctx, ceiling, fullPath) {
 		return false
 	}
-	if !gitDirRefsSafeToRetire(ctx, ceiling, gitDir, provisionedTags) {
+	if !gitDirRefsSafeToRetire(ctx, ceiling, gitDir, provisionedTags, provisionedHooks, allowUnrecordedStaging) {
 		return false
 	}
 	if !submodulesSafeToRetire(ctx, ceiling, fullPath, gitDir) {
@@ -994,14 +1152,14 @@ func checkoutSafeToRetire(ctx context.Context, ceiling, fullPath string, provisi
 	return true
 }
 
-func gitDirRefsSafeToRetire(ctx context.Context, ceiling, gitDir string, provisionedTags map[string]string) bool {
+func gitDirRefsSafeToRetire(ctx context.Context, ceiling, gitDir string, provisionedTags, provisionedHooks map[string]string, allowUnrecordedStaging bool) bool {
 	if hasWorktreeEntries(filepath.Join(gitDir, "worktrees")) {
 		return false
 	}
 	if hasInProgressGitState(gitDir) {
 		return false
 	}
-	if !gitDirHooksSafeToRetire(ctx, ceiling, gitDir) {
+	if !gitDirHooksSafeToRetire(ctx, ceiling, gitDir, provisionedHooks, allowUnrecordedStaging) {
 		return false
 	}
 	if _, err := runCheckoutRetentionGit(ctx, ceiling, gitDir, "--git-dir="+gitDir, "rev-parse", "--verify", "--quiet", "refs/stash"); err == nil {
@@ -1019,6 +1177,7 @@ func gitDirRefsSafeToRetire(ctx context.Context, ceiling, gitDir string, provisi
 		return false
 	}
 	hasRemote := false
+	var observedTags map[string]string
 	for _, line := range strings.Split(refs, "\n") {
 		line = strings.TrimRight(line, "\r\n")
 		if line == "" {
@@ -1036,10 +1195,10 @@ func gitDirRefsSafeToRetire(ctx context.Context, ceiling, gitDir string, provisi
 			return false
 		}
 		if strings.HasPrefix(refName, "refs/tags/") {
-			expectedOID, ok := provisionedTags[refName]
-			if !ok || expectedOID == "" || expectedOID != objectName {
-				return false
+			if observedTags == nil {
+				observedTags = make(map[string]string)
 			}
+			observedTags[refName] = objectName
 			continue
 		}
 		if objectType != "commit" {
@@ -1059,6 +1218,22 @@ func gitDirRefsSafeToRetire(ctx context.Context, ceiling, gitDir string, provisi
 	}
 	if !hasRemote {
 		return false
+	}
+	if len(observedTags) > 0 {
+		expectedTags := provisionedTags
+		if expectedTags == nil && allowUnrecordedStaging {
+			originTags, originErr := readOriginRemoteTags(ctx, ceiling, gitDir)
+			if originErr != nil {
+				return false
+			}
+			expectedTags = originTags
+		}
+		for refName, objectName := range observedTags {
+			expectedOID, ok := expectedTags[refName]
+			if !ok || expectedOID == "" || expectedOID != objectName {
+				return false
+			}
+		}
 	}
 	revListArgs := []string{"--git-dir=" + gitDir, "rev-list", "--count"}
 	if _, err := runCheckoutRetentionGit(ctx, ceiling, gitDir, "--git-dir="+gitDir, "rev-parse", "--verify", "--quiet", "HEAD"); err == nil {
@@ -1123,7 +1298,7 @@ func submodulesSafeToRetire(ctx context.Context, ceiling, fullPath, gitDir strin
 			continue
 		}
 		checkedGitDirs[subGitDir] = struct{}{}
-		if !gitDirRefsSafeToRetire(ctx, ceiling, subGitDir, nil) {
+		if !gitDirRefsSafeToRetire(ctx, ceiling, subGitDir, nil, nil, false) {
 			return false
 		}
 	}
@@ -1151,7 +1326,7 @@ func checkModulesDirSafeToRetire(ctx context.Context, ceiling, modulesDir string
 			if _, seen := checkedGitDirs[canon]; !seen {
 				checkedGitDirs[canon] = struct{}{}
 				if !gitDirIndexSafeToRetire(ctx, ceiling, candidate, candidate) ||
-					!gitDirRefsSafeToRetire(ctx, ceiling, candidate, nil) {
+					!gitDirRefsSafeToRetire(ctx, ceiling, candidate, nil, nil, false) {
 					return false
 				}
 			}
@@ -1268,7 +1443,7 @@ func hasInProgressGitState(gitDir string) bool {
 	return false
 }
 
-func gitDirHooksSafeToRetire(ctx context.Context, ceiling, gitDir string) bool {
+func gitDirHooksSafeToRetire(ctx context.Context, ceiling, gitDir string, provisionedHooks map[string]string, allowDefaultTemplate bool) bool {
 	hooksDir := filepath.Join(gitDir, "hooks")
 	info, err := os.Lstat(hooksDir)
 	if err != nil {
@@ -1283,12 +1458,36 @@ func gitDirHooksSafeToRetire(ctx context.Context, ceiling, gitDir string) bool {
 		if err != nil {
 			return false
 		}
-		for _, entry := range entries {
-			if entry.Type()&os.ModeSymlink != 0 || !entry.Type().IsRegular() {
+		if len(entries) > 0 {
+			expectedHooks := provisionedHooks
+			if expectedHooks == nil && allowDefaultTemplate {
+				templateHooks, tmplErr := defaultGitTemplateHooks(ctx)
+				if tmplErr != nil {
+					return false
+				}
+				expectedHooks = templateHooks
+			}
+			hooksRoot, openErr := os.OpenRoot(hooksDir)
+			if openErr != nil {
 				return false
 			}
-			if !strings.HasSuffix(entry.Name(), ".sample") {
-				return false
+			defer func() { _ = hooksRoot.Close() }()
+			for _, entry := range entries {
+				if entry.Type()&os.ModeSymlink != 0 || !entry.Type().IsRegular() {
+					return false
+				}
+				name := entry.Name()
+				if !strings.HasSuffix(name, ".sample") {
+					return false
+				}
+				expectedHash, ok := expectedHooks[name]
+				if !ok || expectedHash == "" {
+					return false
+				}
+				actualHash, hashErr := hashRegularFileInRoot(hooksRoot, name)
+				if hashErr != nil || actualHash != expectedHash {
+					return false
+				}
 			}
 		}
 	}
@@ -1314,6 +1513,65 @@ func gitDirHooksSafeToRetire(ctx context.Context, ceiling, gitDir string) bool {
 		}
 	}
 	return true
+}
+
+func defaultGitTemplateHooks(ctx context.Context) (map[string]string, error) {
+	templateDir, err := os.MkdirTemp("", "detent-git-template-*")
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = os.RemoveAll(templateDir) }()
+	initCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if _, err := runCheckoutRetentionGit(initCtx, filepath.Dir(templateDir), templateDir, "init", "--bare", "-q", templateDir); err != nil {
+		return nil, err
+	}
+	return readCheckoutProvisionedHooks(templateDir)
+}
+
+func readOriginRemoteTags(ctx context.Context, ceiling, gitDir string) (map[string]string, error) {
+	tagCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	args := []string{}
+	if _, err := exec.LookPath("gh"); err == nil {
+		args = append(args, "-c", "credential.https://github.com.helper=!gh auth git-credential")
+	}
+	args = append(args, "--git-dir="+gitDir, "ls-remote", "--tags", "origin")
+	cmd := exec.CommandContext(tagCtx, "git", args...)
+	cmd.Dir = gitDir
+	sshCmd := strings.TrimSpace(os.Getenv("GIT_SSH_COMMAND"))
+	if sshCmd == "" {
+		sshCmd = "ssh"
+	}
+	cmd.Env = append(os.Environ(),
+		"GIT_TERMINAL_PROMPT=0",
+		"GCM_INTERACTIVE=never",
+		"GIT_CEILING_DIRECTORIES="+ceiling,
+		"GIT_SSH_COMMAND="+sshCmd+" -o BatchMode=yes",
+	)
+	procgroup.Configure(tagCtx, cmd)
+	cmd.WaitDelay = time.Second
+	var stdout bytes.Buffer
+	cmd.Stdout = &stdout
+	if err := cmd.Run(); err != nil {
+		return nil, err
+	}
+	tags := make(map[string]string)
+	for _, line := range strings.Split(stdout.String(), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		oid, refName, ok := strings.Cut(line, "\t")
+		if !ok || oid == "" || !strings.HasPrefix(refName, "refs/tags/") {
+			continue
+		}
+		if strings.HasSuffix(refName, "^{}") {
+			continue
+		}
+		tags[refName] = oid
+	}
+	return tags, nil
 }
 
 func runCheckoutRetentionGit(ctx context.Context, ceiling, dir string, args ...string) (string, error) {
@@ -1411,11 +1669,13 @@ func stagingPayloadSafeToRemove(
 	checkoutRoot *os.Root,
 	expectedRepo string,
 	provisionedTags map[string]string,
+	provisionedHooks map[string]string,
 	isRetire bool,
+	allowUnrecordedStaging bool,
 	scanWorkspacePaths workspaceProcessScanner,
 ) bool {
 	if checkoutRepositoryMatches(ctx, canonicalRoot, checkoutSubdir, expectedRepo) &&
-		checkoutSafeToRetire(ctx, canonicalRoot, checkoutSubdir, provisionedTags, scanWorkspacePaths) {
+		checkoutSafeToRetire(ctx, canonicalRoot, checkoutSubdir, provisionedTags, provisionedHooks, allowUnrecordedStaging, scanWorkspacePaths) {
 		return true
 	}
 	if isRetire {
@@ -1428,7 +1688,7 @@ func stagingPayloadSafeToRemove(
 	if hasWorktreeEntriesInRoot(checkoutRoot, filepath.Join(".git", "worktrees")) ||
 		hasCheckoutLandingRecords(gitDir) ||
 		hasInProgressGitState(gitDir) ||
-		!gitDirHooksSafeToRetire(ctx, canonicalRoot, gitDir) {
+		!gitDirHooksSafeToRetire(ctx, canonicalRoot, gitDir, provisionedHooks, allowUnrecordedStaging) {
 		return false
 	}
 	if !checkModulesDirSafeToRetire(ctx, canonicalRoot, filepath.Join(gitDir, "modules"), make(map[string]struct{})) {
@@ -1439,7 +1699,7 @@ func stagingPayloadSafeToRemove(
 	}
 	if isCheckoutGitDir(gitDir) && !gitDirHasNoCommits(ctx, canonicalRoot, gitDir) {
 		if !checkoutRepositoryMatches(ctx, canonicalRoot, checkoutSubdir, expectedRepo) ||
-			!gitDirRefsSafeToRetire(ctx, canonicalRoot, gitDir, provisionedTags) {
+			!gitDirRefsSafeToRetire(ctx, canonicalRoot, gitDir, provisionedTags, provisionedHooks, allowUnrecordedStaging) {
 			return false
 		}
 	}
