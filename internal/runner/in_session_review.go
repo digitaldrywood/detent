@@ -488,7 +488,7 @@ func (r *Runner) runRemoteValidationCommand(ctx context.Context, req *RunRequest
 	}, remotecheck.SubmitOptions{
 		ExecutionTimeout: runRemoteCheckExecutionTimeout,
 		QueueTimeout:     runRemoteCheckQueueTimeout,
-		OnPoll:           r.remoteCheckPollHeartbeat(checkCtx, cancel, req, "validation"),
+		OnPoll:           r.remoteCheckPollHeartbeat(checkCtx, cancel, req, "finalizing"),
 	})
 	if err != nil {
 		return gate.CommandResult{}, fmt.Errorf("remote validation gate: %w", err)

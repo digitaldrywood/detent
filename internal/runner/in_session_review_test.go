@@ -479,3 +479,126 @@ func TestRemoteCheckPollHeartbeat(t *testing.T) {
 		t.Fatal("expected context cancellation on ErrExecutionAuthorityUnavailable")
 	}
 }
+
+func TestSourceFinalizationGatePhaseMatchesLocalAndRemote(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	bare := filepath.Join(root, "remote.git")
+	work := filepath.Join(root, "work")
+	runGit := func(dir string, args ...string) string {
+		t.Helper()
+		cmd := exec.CommandContext(t.Context(), "git", args...)
+		cmd.Dir = dir
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v (%s)", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	runGit(root, "init", "--bare", bare)
+	runGit(root, "clone", bare, work)
+	runGit(work, "config", "user.name", "Test")
+	runGit(work, "config", "user.email", "test@example.com")
+	if err := os.WriteFile(filepath.Join(work, "a.go"), []byte("package a\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGit(work, "add", ".")
+	runGit(work, "commit", "-m", "init")
+	runGit(work, "push", "origin", "HEAD:refs/heads/main")
+	headSHA := runGit(work, "rev-parse", "HEAD")
+
+	runCase := func(t *testing.T, remote bool) []string {
+		t.Helper()
+		t0 := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+		now := t0
+		execution := &postImplActivityExecution{headSHA: headSHA}
+		var gatePhases []string
+		ws := &postImplActivityWorkspace{
+			completedExecutionWorkspace: completedExecutionWorkspace{
+				retainedExecutionWorkspace: retainedExecutionWorkspace{
+					fakeWorkspaceBackend: &fakeWorkspaceBackend{
+						info: workspace.Info{Path: work, Key: "native", Branch: "native"},
+						recoveryStates: []workspace.RecoveryState{
+							{HeadSHA: headSHA, WorkspaceFingerprint: "finalized-digest"},
+						},
+					},
+				},
+				onValidation: func() {
+					gatePhases = append(gatePhases, execution.lastObservation().Phase)
+				},
+			},
+		}
+		var client *stubRemoteCheckClient
+		if remote {
+			exitZero := 0
+			client = &stubRemoteCheckClient{
+				result: tracker.RemoteCheckJob{
+					JobID:             "chk_finalization_gate",
+					Status:            tracker.RemoteCheckJobStatusCompleted,
+					ClaimedByRunnerID: "runner_sprite_1",
+					ExitCode:          &exitZero,
+					OutputSummary:     "PASS",
+				},
+			}
+		}
+		r, err := NewRunner(Dependencies{
+			ProcessSource: emptyProcessSource,
+			Now:           func() time.Time { return now },
+			Store:         &fakeSessionStore{sessionID: 1},
+			Workflow: config.Workflow{Config: config.Config{Gate: gate.Config{
+				Run: "true",
+			}}},
+			Workspace:    ws,
+			AgentBackend: &postImplActivityBackend{},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if client != nil {
+			r.remoteCheckClient = client
+		}
+		req := RunRequest{
+			Execution:          execution,
+			Issue:              connector.Issue{ID: "native", Identifier: "native#1"},
+			Mode:               RunModeImplement,
+			WorkAttemptID:      42,
+			Generation:         3,
+			finalizeNativeWork: true,
+		}
+		issue := workspace.Issue{
+			ID:                 "native",
+			Identifier:         "native#1",
+			PullRequestHeadSHA: headSHA,
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+		defer cancel()
+		if _, err := r.prepareExecutionCompletion(ctx, req, ws, ws.info, issue, AgentResume{}, true); err != nil {
+			t.Fatalf("prepareExecutionCompletion(remote=%v) error = %v", remote, err)
+		}
+		if remote {
+			for _, obs := range execution.observations {
+				gatePhases = append(gatePhases, obs.Phase)
+			}
+		}
+		return gatePhases
+	}
+
+	localPhases := runCase(t, false)
+	remotePhases := runCase(t, true)
+	if len(localPhases) == 0 {
+		t.Fatal("local source gate recorded no phase observations")
+	}
+	if len(remotePhases) < 2 {
+		t.Fatalf("remote source gate recorded %v, want finalizing observations including poll heartbeat", remotePhases)
+	}
+	for _, phase := range localPhases {
+		if phase != "finalizing" {
+			t.Fatalf("local source gate phases = %v, want only finalizing", localPhases)
+		}
+	}
+	for _, phase := range remotePhases {
+		if phase != "finalizing" {
+			t.Fatalf("remote source gate phases = %v, want only finalizing (matching local %v)", remotePhases, localPhases)
+		}
+	}
+}

@@ -1028,15 +1028,15 @@ func TestCompletedNativeTurnFinalization(t *testing.T) {
 				}
 				if !failed && !publicationFailed && test.validationDelay >= 2*finalizationHeartbeatInterval {
 					execution.heartbeatMu.Lock()
-					var implBeats int
+					var finalizingBeats int
 					for _, obs := range execution.heartbeats {
-						if obs.Phase == "implementation" {
-							implBeats++
+						if obs.Phase == "finalizing" {
+							finalizingBeats++
 						}
 					}
 					execution.heartbeatMu.Unlock()
-					if implBeats < int(test.validationDelay/finalizationHeartbeatInterval) {
-						t.Fatalf("long source validation emitted %d implementation heartbeats during %s, want at least %d", implBeats, test.validationDelay, int(test.validationDelay/finalizationHeartbeatInterval))
+					if finalizingBeats < int(test.validationDelay/finalizationHeartbeatInterval) {
+						t.Fatalf("long source validation emitted %d finalizing heartbeats during %s, want at least %d", finalizingBeats, test.validationDelay, int(test.validationDelay/finalizationHeartbeatInterval))
 					}
 				}
 				if test.validationTimeout {

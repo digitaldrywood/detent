@@ -840,3 +840,111 @@ func TestClaimStateLiveReviewHonorsExitAndDeadline(t *testing.T) {
 		}
 	})
 }
+
+func TestClaimStatePostImplementationFinalizationActivityAndStaleDetection(t *testing.T) {
+	t0 := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	worker := tracker.NativeAttemptWorker{
+		PID:       4242,
+		PGID:      4242,
+		StartedAt: t0,
+		StartKey:  "start-4242",
+	}
+
+	for _, tc := range []struct {
+		name            string
+		phase           string
+		openHandoff     bool
+		preparedOutcome string
+	}{
+		{name: "finalizing", phase: "finalizing", preparedOutcome: "succeeded"},
+		{name: "security_audit", phase: "security_audit", preparedOutcome: "succeeded"},
+		{name: "review", phase: "review", preparedOutcome: "succeeded"},
+		{name: "review_open_handoff", phase: "review", openHandoff: true},
+		{name: "validation", phase: "validation", preparedOutcome: "succeeded"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			phase := tc.phase
+			now := t0
+			origObserve := observeAttemptWorkers
+			t.Cleanup(func() { observeAttemptWorkers = origObserve })
+			observeAttemptWorkers = func(_ []procgroup.Identity) ([]procgroup.Observation, error) {
+				return []procgroup.Observation{{Alive: true, GroupObserved: true, ProcessCount: 1, ChildCount: 0}}, nil
+			}
+
+			ctx, cancel := context.WithCancelCause(t.Context())
+			defer cancel(nil)
+
+			supported := true
+			workerCopy := worker
+			e := &nativeExecution{
+				scheduler: &executionAuthority{
+					leaseTTL: 10 * time.Minute,
+					now:      func() time.Time { return now },
+				},
+				worker:             &workerCopy,
+				cancel:             cancel,
+				supervisorCause:    func() error { return context.Cause(ctx) },
+				runtimeSupported:   &supported,
+				runtimePublishedAt: t0,
+				preparedOutcome:    tc.preparedOutcome,
+				data: tracker.NativeRunData{
+					Runtime: &tracker.NativeRuntimeObservation{
+						Phase:       "implementation",
+						HeartbeatAt: t0,
+						Phases:      []tracker.NativePhase{{Name: "implementation", StartedAt: t0}},
+					},
+				},
+			}
+			if tc.openHandoff {
+				reviewDone := make(chan struct{})
+				t.Cleanup(func() { close(reviewDone) })
+				e.settled = true
+				e.change = &runner.NativeChange{VersionID: "version_1"}
+				e.BindReviewHandoff(reviewDone)
+			}
+
+			now = t0.Add(4 * time.Minute)
+			if err := e.ObserveRuntime(t.Context(), tracker.NativeRuntimeObservation{
+				Phase:       phase,
+				HeartbeatAt: now,
+			}); err != nil {
+				t.Fatalf("ObserveRuntime(%q) error = %v", phase, err)
+			}
+			if e.data.Runtime.Phase != phase || !e.data.Runtime.HeartbeatAt.Equal(now) {
+				t.Fatalf("runtime = %+v, want phase=%q heartbeat=%v", e.data.Runtime, phase, now)
+			}
+
+			// Active phase observation keeps the worker renewable past the original implementation deadline.
+			now = t0.Add(11 * time.Minute)
+			state, err := e.ClaimState(t.Context())
+			if err != nil {
+				t.Fatalf("ClaimState() during active %s error = %v", phase, err)
+			}
+			if state.Override != 1 || ctx.Err() != nil {
+				t.Fatalf("active %s worker was reaped: override=%d cause=%v", phase, state.Override, context.Cause(ctx))
+			}
+
+			// Lease renewal checks alone do not count as activity; silence reaches stale detection.
+			now = t0.Add(13 * time.Minute)
+			state, err = e.ClaimState(t.Context())
+			if err != nil {
+				t.Fatalf("ClaimState() during pre-expiry %s error = %v", phase, err)
+			}
+			if state.Override != 1 || ctx.Err() != nil {
+				t.Fatalf("active %s worker before expiry was reaped: override=%d cause=%v", phase, state.Override, context.Cause(ctx))
+			}
+
+			now = t0.Add(14 * time.Minute)
+			state, err = e.ClaimState(t.Context())
+			if err != nil {
+				t.Fatalf("ClaimState() during silent %s error = %v", phase, err)
+			}
+			if state.Override != -1 {
+				t.Fatalf("silent %s worker override = %d, want -1", phase, state.Override)
+			}
+			if !errors.Is(context.Cause(ctx), runner.ErrWorkerProcessReap) {
+				t.Fatalf("silent %s worker cancel cause = %v, want ErrWorkerProcessReap", phase, context.Cause(ctx))
+			}
+		})
+	}
+}

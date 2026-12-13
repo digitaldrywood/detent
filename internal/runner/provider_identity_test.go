@@ -340,8 +340,8 @@ type slowTurnObservation struct {
 	expectedArtifactChunks int
 }
 
-func (e *slowTurnObservation) ObserveRuntime(ctx context.Context, _ tracker.NativeRuntimeObservation) error {
-	if e.blocked != "runtime" {
+func (e *slowTurnObservation) ObserveRuntime(ctx context.Context, obs tracker.NativeRuntimeObservation) error {
+	if e.blocked != "runtime" || obs.Phase == "finalizing" {
 		return nil
 	}
 	return e.block(ctx)

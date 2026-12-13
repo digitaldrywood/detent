@@ -28,7 +28,7 @@ func PublicActivityProfile(p ActivityProfile) ActivityProfile {
 	p.AttemptRef = publicActivityHash(p.AttemptRef)
 	p.ProviderThreadRef = publicActivityHash(p.ProviderThreadRef)
 	p.ProviderSessionRef = publicActivityHash(p.ProviderSessionRef)
-	p.Stage = publicActivityLabel(p.Stage, "implementation", "rework", "planning", "merging", "validation")
+	p.Stage = publicActivityLabel(p.Stage, "implementation", "rework", "planning", "merging", "finalizing", "security_audit", "review", "validation")
 	p.Status = publicActivityLabel(p.Status, "running", "completed", "failed", "cancelled", "ended_without_terminal_event")
 	p.Coverage = "partial"
 	p.CoverageNotes = []string{"native_actions_have_no_individual_timing_or_outcomes", "provider_instruction_origin_unavailable", "read_requests_are_not_causal_proof", "instruction_versions_are_recorder_snapshots_not_provider_read_bytes", "instruction_snapshots_limited_to_workspace_regular_files_64_reads_64_sources_256KiB_each", "native_actions_limited_to_32_and_8KiB_per_event_4_inferred_candidates_per_action", "native_projection_bounded_to_128KiB"}
