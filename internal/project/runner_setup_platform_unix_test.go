@@ -1842,6 +1842,11 @@ func TestRunnerSetupRetainsBoundedRedactedDiagnostics(t *testing.T) {
 				payload:   "PWD=lead-pass;UID=runner;DSN=example\nError: MODULE_NOT_FOUND\n",
 				forbidden: []string{"lead-pass"},
 			},
+			{
+				name:      "ODBC connection string leading password before custom attribute",
+				payload:   "PWD=lead-pass;App=runner;DSN=example\nError: MODULE_NOT_FOUND\n",
+				forbidden: []string{"lead-pass"},
+			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				root := t.TempDir()

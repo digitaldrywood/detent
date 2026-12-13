@@ -171,6 +171,7 @@ const (
 	problemConnStringBracedValue   = `\{(?:[^}]|\}\})*(?:\}|$)`
 	problemConnStringEscQuoted     = `\\"(?:\\[^"]|[^"\\])*(?:\\"|$)`
 	problemConnStringUnquoted      = `(?:\\[^"\r\n]|[^;\r\n"'\\])+`
+	problemConnStringValue         = `(?:` + problemConnStringBracedValue + `|` + problemConnStringEscQuoted + `|` + problemSecretDoubleQuoted + `|` + problemSecretSingleQuoted + `|` + problemConnStringUnquoted + `)`
 )
 
 var problemSecrets = []*regexp.Regexp{
@@ -212,8 +213,8 @@ var problemSecrets = []*regexp.Regexp{
 var problemOpaqueSecret = regexp.MustCompile(`[a-zA-Z0-9_./+=-]{32,}`)
 var problemYAMLSecretBlockStart = regexp.MustCompile(`(?i)^([ \t]*)(?:-[ \t]+)?(?:["']?` + problemSecretKeyName + `["']?[ \t]*:(?:[ \t]*(?:#[^\r\n]*)?|[ \t]*[^\s"'{\[\\][^\r\n]*)|["']?` + problemAuthScalarKeyName + `["']?[ \t]*:[ \t]*[^\s"'#{\[\\][^\r\n]*)\r?$`)
 var problemStructuredSecretObjectStart = regexp.MustCompile(`(?i)["']?` + problemSecretKeyName + `["']?` + problemSecretColonSep + `\{`)
-var problemConnStringPwdBeforeKey = regexp.MustCompile(`(?i)\bpwd[ \t]*=[ \t]*(?:` + problemConnStringBracedValue + `|` + problemConnStringEscQuoted + `|` + problemSecretDoubleQuoted + `|` + problemSecretSingleQuoted + `|` + problemConnStringUnquoted + `)([ \t]*;[ \t]*` + problemConnStringKey + `[ \t]*=)`)
-var problemConnStringPwdAfterKey = regexp.MustCompile(`(?i)(\b` + problemConnStringKey + `[ \t]*=[^\r\n]*?;[ \t]*)pwd[ \t]*=[ \t]*(?:` + problemConnStringBracedValue + `|` + problemConnStringEscQuoted + `|` + problemSecretDoubleQuoted + `|` + problemSecretSingleQuoted + `|` + problemConnStringUnquoted + `)`)
+var problemConnStringPwdBeforeKey = regexp.MustCompile(`(?i)\bpwd[ \t]*=[ \t]*` + problemConnStringValue + `([ \t]*;(?:[^\r\n]*?;)?[ \t]*` + problemConnStringKey + `[ \t]*=)`)
+var problemConnStringPwdAfterKey = regexp.MustCompile(`(?i)(\b` + problemConnStringKey + `[ \t]*=[^\r\n]*?;[ \t]*)pwd[ \t]*=[ \t]*` + problemConnStringValue)
 
 func SanitizeProblem(p Problem) Problem {
 	p.Subject = boundedProblemText(p.Subject, false)
@@ -317,7 +318,13 @@ func redactConnStringPasswords(value string) string {
 	if !strings.Contains(value, ";") || !strings.Contains(value, "=") {
 		return value
 	}
-	value = problemConnStringPwdBeforeKey.ReplaceAllString(value, "[redacted]${1}")
+	for {
+		next := problemConnStringPwdBeforeKey.ReplaceAllString(value, "[redacted]${1}")
+		if next == value {
+			break
+		}
+		value = next
+	}
 	for {
 		next := problemConnStringPwdAfterKey.ReplaceAllString(value, "${1}[redacted]")
 		if next == value {

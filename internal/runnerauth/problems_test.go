@@ -322,8 +322,25 @@ func TestProblemDetails(t *testing.T) {
 			required:  "MODULE_NOT_FOUND",
 		},
 		{
+			name:      "ODBC connection string leading password before custom attribute",
+			input:     "PWD=lead-pass;App=runner;DSN=example\nError: MODULE_NOT_FOUND",
+			forbidden: []string{"lead-pass"},
+			required:  "MODULE_NOT_FOUND",
+		},
+		{
+			name:      "ODBC connection string repeated leading passwords",
+			input:     "PWD=first-pass;App=runner;PWD=second-pass;DSN=example\nError: MODULE_NOT_FOUND",
+			forbidden: []string{"first-pass", "second-pass"},
+			required:  "MODULE_NOT_FOUND",
+		},
+		{
 			name:     "Unix PWD environment variable preserved",
 			input:    "PWD=/tmp/example-workspace\nError: MODULE_NOT_FOUND",
+			required: "PWD=/tmp/example-workspace",
+		},
+		{
+			name:     "Unix PWD with shell semicolon preserved",
+			input:    "PWD=/tmp/example-workspace; echo ok\nError: MODULE_NOT_FOUND",
 			required: "PWD=/tmp/example-workspace",
 		},
 	} {
