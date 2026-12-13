@@ -204,7 +204,7 @@ func reportRunnerSetup(ctx context.Context, cfg globalconfig.Config, version str
 		if err != nil {
 			return err
 		}
-		if err := native.HeartbeatMachine(ctx, hubclient.Machine{ID: file.Identity.MachineID, DisplayName: cfg.Client.DisplayName, Capacity: cfg.Client.Capacity, Version: firstNonBlankString(version, "dev"), LocalChecks: &checks, Problems: report.Problems()}); err != nil {
+		if err := native.HeartbeatMachine(ctx, hubclient.Machine{ID: file.Identity.MachineID, DisplayName: cfg.Client.DisplayName, Capacity: cfg.Client.Capacity, Version: firstNonBlankString(version, "dev"), AntigravityHome: globalAntigravityHome(cfg), LocalChecks: &checks, Problems: report.Problems()}); err != nil {
 			return err
 		}
 	}

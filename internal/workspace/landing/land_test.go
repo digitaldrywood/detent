@@ -273,7 +273,6 @@ func TestLocalGitCreateReviewedLanding(t *testing.T) {
 		name, change, refusal string
 		external, detached    bool
 		unsafe                bool
-		wantError             string
 		verify                func(*testing.T)
 	}{
 		{name: "hydrate external reviewed head", external: true},
@@ -289,7 +288,7 @@ func TestLocalGitCreateReviewedLanding(t *testing.T) {
 		{name: "refuse moved landing workspace", change: "landing-head", refusal: workspace.LandRefusalHeadMoved},
 		{name: "refuse foreign landing workspace", change: "landing-repository", refusal: workspace.LandRefusalProtected},
 		{name: "refuse mutable head", change: "mutable", refusal: workspace.LandRefusalMissingHead},
-		{name: "unavailable reviewed commit retains hydration failure", change: "missing", wantError: "hydrate reviewed landing head"},
+		{name: "unavailable reviewed commit refuses head moved", change: "missing", refusal: workspace.LandRefusalHeadMoved},
 		{name: "refuse redirected landing parent", change: "path", unsafe: true},
 		{name: "another reviewed head preserves earlier landing checkout", change: "version"},
 		{name: "source lock cancellation preserves owners", change: "locked"},
@@ -451,10 +450,6 @@ func TestLocalGitCreateReviewedLanding(t *testing.T) {
 			} else if test.unsafe {
 				if !errors.Is(err, workspace.ErrUnsafePath) {
 					t.Fatalf("Create() error = %v, want unsafe path", err)
-				}
-			} else if test.wantError != "" {
-				if err == nil || !strings.Contains(err.Error(), test.wantError) {
-					t.Fatalf("Create() error = %v, want %s", err, test.wantError)
 				}
 			} else if test.refusal != "" {
 				var refusal *workspace.LandRefusal
@@ -1020,8 +1015,8 @@ func TestLocalGitLandChangeRefusals(t *testing.T) {
 			if test.wantKind == workspace.LandRefusalConflict && (!result.Rebased || !strings.Contains(refusal.Reason, "feature.txt")) {
 				t.Fatalf("conflict retry lost marker or files: result=%#v refusal=%v", result, refusal)
 			}
-			if test.wantKind == workspace.LandRefusalProtected && !strings.Contains(refusal.Reason, "enable GitHub pull request mode") {
-				t.Fatalf("protected refusal reason = %q", refusal.Reason)
+			if test.wantKind == workspace.LandRefusalProtected && (refusal.TargetBranch != "main" || !strings.Contains(refusal.Reason, "Changes must be made through a pull request.")) {
+				t.Fatalf("protected refusal = %#v", refusal)
 			}
 			if after := f.remoteMain(t); after != before {
 				t.Fatalf("a refused landing moved the base from %s to %s", before, after)
@@ -1245,6 +1240,82 @@ func TestLocalGitNativeLanding(t *testing.T) {
 				}
 			} else if err != nil || strings.Count(string(data), "push\n") != wantPushes {
 				t.Fatalf("pushes = %q, %v", data, err)
+			}
+		})
+	}
+}
+
+func TestNoChangeBaseVerification(t *testing.T) {
+	t.Parallel()
+	const repository = "https://github.com/example/no-change-base"
+	for _, tc := range []struct {
+		name        string
+		mutate      func(t *testing.T, f landingFixture)
+		wantRefusal string
+	}{
+		{
+			name:   "unchanged base succeeds",
+			mutate: func(*testing.T, landingFixture) {},
+		},
+		{
+			name: "clean fast-forward advance succeeds",
+			mutate: func(t *testing.T, f landingFixture) {
+				t.Helper()
+				f.advanceMain(t, "other1.txt", "advance 1\n")
+				f.advanceMain(t, "other2.txt", "advance 2\n")
+			},
+		},
+		{
+			name: "rewritten non-ancestor base returns base_moved",
+			mutate: func(t *testing.T, f landingFixture) {
+				t.Helper()
+				if err := os.WriteFile(filepath.Join(f.source, "README.md"), []byte("rewritten history\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				gitfixture.Git(t, f.source, "add", "README.md")
+				gitfixture.Git(t, f.source, "commit", "--amend", "-m", "rewrite main")
+				gitfixture.Git(t, f.source, "push", "--force", "origin", "main")
+			},
+			wantRefusal: workspace.LandRefusalBaseMoved,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			f := newLandingFixture(t)
+			reviewedBase := f.remoteMain(t)
+			gitfixture.Git(t, f.info.Path, "reset", "--hard", reviewedBase)
+			testenv.UseGitHubFixtureRemote(t, f.source, f.remote, repository)
+			tc.mutate(t, f)
+			remoteHead := f.remoteMain(t)
+
+			opts := workspace.LandOptions{
+				NoChangeNeeded: true,
+				HeadSHA:        reviewedBase,
+				Repository:     repository,
+				Method:         "squash",
+				TargetBranch:   "main",
+			}
+			integrated, integratedErr := f.backend.VerifyIntegratedChange(t.Context(), f.info, f.issue, opts, reviewedBase, reviewedBase)
+			remoteRes, remoteErr := workspace.VerifyNoChangeBase(t.Context(), f.remote, "main", reviewedBase)
+
+			for _, check := range []struct {
+				label string
+				res   workspace.LandResult
+				err   error
+			}{
+				{label: "VerifyIntegratedChange", res: integrated, err: integratedErr},
+				{label: "VerifyNoChangeBase", res: remoteRes, err: remoteErr},
+			} {
+				if tc.wantRefusal != "" {
+					var refusal *workspace.LandRefusal
+					if !errors.As(check.err, &refusal) || refusal.Kind != tc.wantRefusal || refusal.BaseSHA != remoteHead || refusal.TargetBranch != "main" {
+						t.Fatalf("%s() = (%+v, %v), want refusal kind=%s base=%s", check.label, check.res, check.err, tc.wantRefusal, remoteHead)
+					}
+					continue
+				}
+				if check.err != nil || check.res.BaseBefore != reviewedBase || check.res.BaseRef != "main" {
+					t.Fatalf("%s() = (%+v, %v), want BaseBefore=%s BaseRef=main", check.label, check.res, check.err, reviewedBase)
+				}
 			}
 		})
 	}

@@ -167,23 +167,28 @@ func runNoChangeRequiredGates(t *testing.T, factories scenariotest.Constructors)
 		ssh                 bool
 		advance             bool
 		advanceDuringReview bool
+		rewriteDuringReview bool
 		restart             bool
 		advanceAfterRun     bool
+		rewriteAfterRun     bool
 	}{
 		{name: "review and validation"},
 		{name: "base advances during implementation", advance: true},
-		{name: "base advances during review", advanceDuringReview: true},
+		{name: "base advances cleanly during review", advanceDuringReview: true},
+		{name: "base rewritten during review", rewriteDuringReview: true},
 		{name: "legacy security audit config ignored", audit: true},
 		{name: "SSH review and validation", audit: true, ssh: true},
 		{name: "restart deferred completion", audit: true, restart: true},
-		{name: "SSH base moves after exit", ssh: true, advanceAfterRun: true},
-		{name: "base moves during restart", restart: true, advanceAfterRun: true},
+		{name: "SSH base advances cleanly after exit", ssh: true, advanceAfterRun: true},
+		{name: "base advances cleanly during restart", restart: true, advanceAfterRun: true},
+		{name: "SSH base rewritten after exit", ssh: true, rewriteAfterRun: true},
+		{name: "base rewritten during restart", restart: true, rewriteAfterRun: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			h := scenariotest.NewPlannerHub(t, "In Review", []tracker.NativeState{{Name: "Todo", Dispatchable: true, Transitions: []string{"In Progress", "Done"}}, {Name: "In Progress", Dispatchable: true, Transitions: []string{"In Review", "Done", "Todo"}}, {Name: "In Review", Transitions: []string{"In Progress", "Done"}}, {Name: "Done", Terminal: true, Transitions: []string{"Todo"}}}, factories)
 			gateCfg := gate.Config{Run: "git status --porcelain", SecurityAudit: gate.SecurityAuditConfig{Enabled: test.audit}, AutomatedReview: gate.AutomatedReviewRequired, Validator: gate.ValidatorConfig{Enabled: true}}
 			workflow := config.Workflow{Config: config.Default(), Prompt: "Complete the issue"}
-			if test.advanceDuringReview {
+			if test.advanceDuringReview || test.rewriteDuringReview {
 				workflow.Config.Agent.MaxRetryBackoffMS = 1
 			}
 			workflow.Config.Gate = gateCfg
@@ -222,20 +227,23 @@ func runNoChangeRequiredGates(t *testing.T, factories scenariotest.Constructors)
 			sessions := api.NewRunnerSessions(h.Native)
 			message := "```detent-status\nschema: 1\nstatus: no_change_needed\nfields:\n  completion_verified_sha: " + strings.Repeat("a", 40) + "\n  completion_evidence: Inspect README.md and run git status --porcelain on current base\n```"
 			provider := &noChangeEvidenceAgent{CommittingAgent: scenariotest.CommittingAgent{FinalMessage: message, Validator: "pass"}}
-			if test.advanceDuringReview {
-				provider.OnVerifyResume = func(_ runner.AgentProcessRequest, resume runner.AgentResume) error {
+			if test.rewriteDuringReview {
+				provider.OnVerifyResume = func(req runner.AgentProcessRequest, resume runner.AgentResume) error {
 					if resume.ThreadID != "thread-native" {
 						return errors.New("no-change correction did not resume the original implementation session")
 					}
+					scenariotest.NativeChangeGit(t, req.Workspace, "fetch", "origin", "main")
+					scenariotest.NativeChangeGit(t, req.Workspace, "reset", "--hard", "FETCH_HEAD")
 					return nil
 				}
 			}
-			if test.advance || test.advanceDuringReview {
+			verifiedBase := base
+			if test.advance || test.advanceDuringReview || test.rewriteDuringReview {
 				remaining := 1
-				if test.advanceDuringReview {
+				if test.advanceDuringReview || test.rewriteDuringReview {
 					remaining = reviewAdvances
 				}
-				advance := func() {
+				mutate := func() {
 					if remaining == 0 {
 						return
 					}
@@ -244,18 +252,26 @@ func runNoChangeRequiredGates(t *testing.T, factories scenariotest.Constructors)
 						t.Fatal(err)
 					}
 					scenariotest.NativeChangeGit(t, source, "add", "LATEST.md")
-					scenariotest.NativeChangeGit(t, source, "commit", "-m", "advance current base")
-					scenariotest.NativeChangeGit(t, source, "push", "origin", "main")
+					if test.rewriteDuringReview {
+						scenariotest.NativeChangeGit(t, source, "commit", "--amend", "-m", "rewrite current base")
+						scenariotest.NativeChangeGit(t, source, "push", "--force", "origin", "main")
+					} else {
+						scenariotest.NativeChangeGit(t, source, "commit", "-m", "advance current base")
+						scenariotest.NativeChangeGit(t, source, "push", "origin", "main")
+					}
 					output, err := exec.CommandContext(t.Context(), "git", "-C", source, "rev-parse", "HEAD").Output()
 					if err != nil {
 						t.Fatal(err)
 					}
 					base = strings.TrimSpace(string(output))
+					if test.advance || test.rewriteDuringReview {
+						verifiedBase = base
+					}
 				}
 				if test.advance {
-					provider.DuringTurn = advance
+					provider.DuringTurn = mutate
 				} else {
-					provider.DuringValidation = func(runner.AgentTurnRequest) { advance() }
+					provider.DuringValidation = func(runner.AgentTurnRequest) { mutate() }
 				}
 			}
 
@@ -269,21 +285,21 @@ func runNoChangeRequiredGates(t *testing.T, factories scenariotest.Constructors)
 				runExecution, closePeers = scenariotest.NativeSSHExecution(t, t.Context(), execution, t.TempDir())
 				defer closePeers()
 			}
-			result, err := agent.Run(t.Context(), runner.RunRequest{Execution: runExecution, ProjectID: "local", Issue: candidate, Mode: runner.RunModeImplement, DeferExecutionFinish: test.restart || test.advanceDuringReview})
+			result, err := agent.Run(t.Context(), runner.RunRequest{Execution: runExecution, ProjectID: "local", Issue: candidate, Mode: runner.RunModeImplement, DeferExecutionFinish: test.restart || test.advanceDuringReview || test.rewriteDuringReview})
 			if err != nil {
 				t.Fatal(err)
 			}
 			owner := execution.(*scenariotest.OwnedExecution)
 			change := result.NativeChange
 			wantCalls := 3
-			if test.advanceDuringReview {
+			if test.rewriteDuringReview {
 				wantCalls *= reviewAdvances + 1
 			}
-			if change == nil || !change.NoChangeAccepted(gateCfg) || change.HeadSHA != base || change.ChangeID != "" || change.VersionID != "" || change.Landing != nil || provider.Calls != wantCalls {
-				t.Fatalf("no-change gates did not accept current base without publication: change=%+v calls=%d", change, provider.Calls)
+			if change == nil || !change.NoChangeAccepted(gateCfg) || change.HeadSHA != verifiedBase || change.ChangeID != "" || change.VersionID != "" || change.Landing != nil || provider.Calls != wantCalls {
+				t.Fatalf("no-change gates did not accept current base without publication: change=%+v calls=%d wantCalls=%d", change, provider.Calls, wantCalls)
 			}
-			if owner.CompletionSnapshot().WorktreeHead != base {
-				t.Fatalf("no-change completion created a commit instead of verifying base: head=%s base=%s", owner.CompletionSnapshot().WorktreeHead, base)
+			if owner.CompletionSnapshot().WorktreeHead != verifiedBase {
+				t.Fatalf("no-change completion created a commit instead of verifying base: head=%s base=%s", owner.CompletionSnapshot().WorktreeHead, verifiedBase)
 			}
 			seen := map[int64]bool{}
 			for _, result := range []*gate.ValidatorResult{change.ImplementationReview, change.Validator} {
@@ -303,7 +319,7 @@ func runNoChangeRequiredGates(t *testing.T, factories scenariotest.Constructors)
 				t.Fatalf("no-change run published a Change: %+v, %v", current, err)
 			}
 			closePeers()
-			if !test.ssh && !test.restart && !test.advanceDuringReview {
+			if !test.ssh && !test.restart && !test.advanceDuringReview && !test.rewriteDuringReview {
 				return
 			}
 			if test.restart {
@@ -332,21 +348,30 @@ func runNoChangeRequiredGates(t *testing.T, factories scenariotest.Constructors)
 				}
 				owner = h.Scheduler.RunExecution(issue.ID).(*scenariotest.OwnedExecution)
 			}
-			if test.advanceAfterRun {
-				if err := os.WriteFile(filepath.Join(source, "README.md"), []byte("changed verification input after worker exit\n"), 0o600); err != nil {
-					t.Fatal(err)
+			if test.advanceAfterRun || test.rewriteAfterRun {
+				if test.rewriteAfterRun {
+					if err := os.WriteFile(filepath.Join(source, "README.md"), []byte("changed verification input after worker exit\n"), 0o600); err != nil {
+						t.Fatal(err)
+					}
+					scenariotest.NativeChangeGit(t, source, "add", "README.md")
+					scenariotest.NativeChangeGit(t, source, "commit", "--amend", "-m", "rewrite after worker exit")
+					scenariotest.NativeChangeGit(t, source, "push", "--force", "origin", "main")
+				} else {
+					if err := os.WriteFile(filepath.Join(source, "OTHER.md"), []byte("unrelated advance after worker exit\n"), 0o600); err != nil {
+						t.Fatal(err)
+					}
+					scenariotest.NativeChangeGit(t, source, "add", "OTHER.md")
+					scenariotest.NativeChangeGit(t, source, "commit", "-m", "advance after worker exit")
+					scenariotest.NativeChangeGit(t, source, "push", "origin", "main")
 				}
-				scenariotest.NativeChangeGit(t, source, "add", "README.md")
-				scenariotest.NativeChangeGit(t, source, "commit", "-m", "advance after worker exit")
-				scenariotest.NativeChangeGit(t, source, "push", "origin", "main")
 			}
 			verified, err := owner.SourceReview(t.Context())
 			if err != nil {
 				t.Fatalf("completion could not verify source after worker exit or restart: %v", err)
 			}
-			if test.advanceAfterRun {
+			if test.rewriteAfterRun {
 				if verified.NoChangeAccepted(gateCfg) || !strings.Contains(verified.VersionError, "base advanced") {
-					t.Fatalf("completion accepted a moved base: %+v", verified)
+					t.Fatalf("completion accepted a rewritten base: %+v", verified)
 				}
 				return
 			}
@@ -382,7 +407,7 @@ func runNoChangeRequiredGates(t *testing.T, factories scenariotest.Constructors)
 				scenariotest.RunNativeCompletionBackend(t, h, &scenariotest.NativeCompletionRunner{Runner: agent, Prepared: &result, Gate: gateCfg, Completed: make(chan scenariotest.NativeCompletionRun, 1)}, runner.RunRequest{Execution: owner, ProjectID: "local", Issue: candidate, Mode: runner.RunModeImplement}, "Done")
 			}
 			verdict, err = h.Native.LatestRoundVerdict(t.Context(), item)
-			if err != nil || verdict == nil || verdict.Action != progresscheck.RoundDone || verdict.Disposition != progresscheck.NoChangeDisposition || verdict.HeadSHA != base || verdict.AttemptID != owner.CompletionData().AttemptID || verdict.LeaseID != owner.Recovery().Lease.ID {
+			if err != nil || verdict == nil || verdict.Action != progresscheck.RoundDone || verdict.Disposition != progresscheck.NoChangeDisposition || verdict.HeadSHA != verifiedBase || verdict.AttemptID != owner.CompletionData().AttemptID || verdict.LeaseID != owner.Recovery().Lease.ID {
 				t.Fatalf("no-change completion has no verified verdict for the original claim: %+v, %v", verdict, err)
 			}
 		})

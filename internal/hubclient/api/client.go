@@ -123,7 +123,20 @@ type Machine struct {
 	CurrentWorkspaceCapabilities func() workspacesession.Capabilities `json:"-"`
 	WorkspaceCapabilities        workspacesession.Capabilities        `json:"-"`
 	WorkspaceIsolation           string                               `json:"-"`
+	CurrentAntigravityHome       func() string                        `json:"-"`
+	AntigravityHome              string                               `json:"-"`
 	CheckoutRepository           *string                              `json:"-"`
+}
+
+func (m Machine) antigravityHome() *string {
+	if m.CurrentAntigravityHome != nil {
+		home := strings.TrimSpace(m.CurrentAntigravityHome())
+		return &home
+	}
+	if home := strings.TrimSpace(m.AntigravityHome); home != "" {
+		return &home
+	}
+	return nil
 }
 
 func (m Machine) workspaceReport() (*workspacesession.Capabilities, string) {

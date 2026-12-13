@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 
@@ -65,8 +66,11 @@ func TestExplicitConnectionAuthority(t *testing.T) {
 				}
 				return
 			}
-			if config.ConnConfig.DefaultQueryExecMode != pgx.QueryExecModeCacheStatement || config.ConnConfig.StatementCacheCapacity != 512 || config.ConnConfig.DescriptionCacheCapacity != 0 {
+			if config.ConnConfig.DefaultQueryExecMode != pgx.QueryExecModeCacheStatement || config.ConnConfig.StatementCacheCapacity != 128 || config.ConnConfig.DescriptionCacheCapacity != 0 {
 				t.Fatal("native execution is not enforced")
+			}
+			if config.MaxConnIdleTime != 5*time.Minute || config.MaxConnLifetime != time.Hour || config.MaxConnLifetimeJitter != 5*time.Minute {
+				t.Fatalf("unexpected pool lifecycle defaults: idle=%v lifetime=%v jitter=%v", config.MaxConnIdleTime, config.MaxConnLifetime, config.MaxConnLifetimeJitter)
 			}
 			if config.ConnConfig.Password != "fixture" || config.ConnConfig.User != "example" || config.ConnConfig.Port != 6432 {
 				t.Fatal("explicit connection authority changed")
@@ -90,5 +94,18 @@ func TestExplicitConnectionAuthority(t *testing.T) {
 			}
 		})
 	}
+	t.Run("Configure preserves caller pool lifecycle overrides", func(t *testing.T) {
+		config, err := pgtransport.ParsePoolConfig(base)
+		if err != nil {
+			t.Fatal(err)
+		}
+		config.MaxConnIdleTime = 2 * time.Minute
+		config.MaxConnLifetime = 20 * time.Minute
+		config.MaxConnLifetimeJitter = time.Minute
+		pgtransport.Configure(config)
+		if config.MaxConnIdleTime != 2*time.Minute || config.MaxConnLifetime != 20*time.Minute || config.MaxConnLifetimeJitter != time.Minute {
+			t.Fatalf("Configure overwrote pool lifecycle overrides: idle=%v lifetime=%v jitter=%v", config.MaxConnIdleTime, config.MaxConnLifetime, config.MaxConnLifetimeJitter)
+		}
+	})
 
 }
