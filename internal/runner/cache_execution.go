@@ -78,7 +78,9 @@ func (r *Runner) Validate(ctx context.Context, req ValidatorRequest) (result gat
 	if req.implementationReview {
 		phase = "review"
 	}
-	ctx = r.withCacheWaitObserver(ctx, RunRequest{Issue: req.Issue, Execution: req.usageExecution, WorkAttemptID: req.workAttemptID, Generation: req.generation, runtimePhase: phase})
+	runtimeReq := RunRequest{Issue: req.Issue, Execution: req.usageExecution, WorkAttemptID: req.workAttemptID, Generation: req.generation, runtimePhase: phase}
+	ctx = r.withCacheWaitObserver(ctx, runtimeReq)
+	ctx = r.withCommandOutputActivity(ctx, runtimeReq, nil)
 	ctx = r.withValidationProcessOwner(ctx, req.Issue, 0)
 	ctx = gotestreceipt.WithContext(ctx, r.goTestReceipts)
 	return r.validate(ctx, req)
@@ -95,7 +97,9 @@ func (r *Runner) Audit(ctx context.Context, req SecurityAuditRequest) (result Se
 	if req.landing {
 		phase = "merging"
 	}
-	ctx = r.withCacheWaitObserver(ctx, RunRequest{Issue: req.Issue, Execution: req.usageExecution, WorkAttemptID: req.workAttemptID, Generation: req.generation, runtimePhase: phase})
+	runtimeReq := RunRequest{Issue: req.Issue, Execution: req.usageExecution, WorkAttemptID: req.workAttemptID, Generation: req.generation, runtimePhase: phase}
+	ctx = r.withCacheWaitObserver(ctx, runtimeReq)
+	ctx = r.withCommandOutputActivity(ctx, runtimeReq, nil)
 	ctx = r.withValidationProcessOwner(ctx, req.Issue, 0)
 	return r.audit(ctx, req)
 }

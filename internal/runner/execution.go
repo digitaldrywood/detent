@@ -8,6 +8,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 	"unicode/utf8"
@@ -1098,7 +1099,12 @@ func (r *Runner) prepareExecutionCompletion(ctx context.Context, req RunRequest,
 	if req.finalizeNativeWork && !req.reviewOnly && !req.retainCheckpoint {
 		finalizationPhase = "finalizing"
 	}
-	defer r.startRuntimeHeartbeat(ctx, req, finalizationPhase)()
+	if finalizationPhase != nativeRuntimePhase(req) {
+		finalizationReq := req
+		finalizationReq.runtimePhase = finalizationPhase
+		ctx = r.withCacheWaitObserver(ctx, finalizationReq)
+	}
+	defer r.startRuntimeHeartbeat(ctx, req)()
 	finalizationErr := executionCancellation(req)
 	var incomplete *workspace.SourceFinalizationIncomplete
 	if req.finalizeNativeWork && !req.reviewOnly && finalizationErr == nil && ctx.Err() == nil && !req.retainCheckpoint {
@@ -1173,7 +1179,10 @@ func (r *Runner) prepareExecutionCompletion(ctx context.Context, req RunRequest,
 									if err != nil && r.logger != nil {
 										r.logger.Warn("native runtime observation unavailable", "issue_id", req.Issue.ID, "error", err)
 									}
-									receipt, runErr = commands.RunReviewCommand(ctx, info, validationIssue, command)
+									cmdCtx, cmdCancel := context.WithCancel(ctx)
+									cmdCtx = r.withCommandOutputActivity(cmdCtx, req, cmdCancel)
+									receipt, runErr = commands.RunReviewCommand(cmdCtx, info, validationIssue, command)
+									cmdCancel()
 								}
 							}
 						}
@@ -1704,7 +1713,40 @@ func prepareNoChangeReviewWorkspace(ctx context.Context, req RunRequest, input N
 	return &cloned, cleanup, nil
 }
 
-const finalizationHeartbeatInterval = time.Minute
+const (
+	finalizationHeartbeatInterval = time.Minute
+	commandOutputActivityInterval = 5 * time.Second
+)
+
+func (r *Runner) withCommandOutputActivity(ctx context.Context, req RunRequest, cancel context.CancelFunc) context.Context {
+	if _, ok := req.Execution.(RuntimeExecution); !ok {
+		return ctx
+	}
+	nowFn := r.now
+	if nowFn == nil {
+		nowFn = func() time.Time { return time.Now().UTC() }
+	}
+	var mu sync.Mutex
+	var lastReported time.Time
+	return workspace.WithReviewOutputActivityObserver(ctx, func() {
+		if ctx.Err() != nil {
+			return
+		}
+		at := nowFn()
+		mu.Lock()
+		if !lastReported.IsZero() && at.Sub(lastReported) < commandOutputActivityInterval {
+			mu.Unlock()
+			return
+		}
+		lastReported = at
+		mu.Unlock()
+		obsCtx, obsCancel := context.WithTimeout(ctx, 2*time.Second)
+		defer obsCancel()
+		if err := r.emitRuntimeHeartbeat(obsCtx, req, "", at); errors.Is(err, ErrExecutionAuthorityUnavailable) && cancel != nil {
+			cancel()
+		}
+	})
+}
 
 func (r *Runner) emitRuntimeHeartbeat(ctx context.Context, req RunRequest, phase string, at time.Time) error {
 	runtime, ok := req.Execution.(RuntimeExecution)
@@ -1719,7 +1761,7 @@ func (r *Runner) emitRuntimeHeartbeat(ctx context.Context, req RunRequest, phase
 	})
 }
 
-func (r *Runner) startRuntimeHeartbeat(ctx context.Context, req RunRequest, phase string) func() {
+func (r *Runner) startRuntimeHeartbeat(ctx context.Context, req RunRequest) func() {
 	if _, ok := req.Execution.(RuntimeExecution); !ok {
 		return func() {}
 	}
@@ -1739,7 +1781,7 @@ func (r *Runner) startRuntimeHeartbeat(ctx context.Context, req RunRequest, phas
 			case <-beatCtx.Done():
 				return
 			case <-ticker.C:
-				if err := r.emitRuntimeHeartbeat(beatCtx, req, phase, observedAt); errors.Is(err, ErrExecutionAuthorityUnavailable) {
+				if err := r.emitRuntimeHeartbeat(beatCtx, req, "", observedAt); errors.Is(err, ErrExecutionAuthorityUnavailable) {
 					return
 				}
 			}
@@ -1782,7 +1824,7 @@ func (r *Runner) validateNativeChange(ctx context.Context, req RunRequest) (err 
 	if err := r.observeRuntimePhase(ctx, req.Execution, req.WorkAttemptID, req.Generation, "validation", r.now()); err != nil {
 		r.logger.Warn("native runtime observation unavailable", "issue_id", req.Issue.ID, "error", err)
 	}
-	defer r.startRuntimeHeartbeat(ctx, req, "validation")()
+	defer r.startRuntimeHeartbeat(ctx, req)()
 	input, err := execution.ValidatorVersion(ctx)
 	if err != nil || input.Version == nil {
 		if err != nil {
@@ -1860,7 +1902,7 @@ func (r *Runner) reviewNativeChange(ctx context.Context, req RunRequest) (approv
 	if err := r.observeRuntimePhase(ctx, req.Execution, req.WorkAttemptID, req.Generation, "review", r.now()); err != nil {
 		r.logger.Warn("native runtime observation unavailable", "issue_id", req.Issue.ID, "error", err)
 	}
-	defer r.startRuntimeHeartbeat(ctx, req, "review")()
+	defer r.startRuntimeHeartbeat(ctx, req)()
 	input, err := execution.ReviewVersion(ctx)
 	if err != nil || input.Version == nil {
 		return err == nil, err

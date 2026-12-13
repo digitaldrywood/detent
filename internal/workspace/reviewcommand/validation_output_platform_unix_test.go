@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"unicode/utf8"
 
@@ -514,5 +515,45 @@ func TestRunValidationCommandNativeTrustedSkipsOSCacheSandbox(t *testing.T) {
 	}
 	if result.ExitCode != 0 {
 		t.Fatalf("exit=%d, want 0\noutput:\n%s", result.ExitCode, result.Output)
+	}
+}
+
+func TestRunValidationObservesCommandOutputActivity(t *testing.T) {
+	source := initSourceRepo(t)
+	runner := newTestRunner(t, "", nil)
+	info := model.Info{Path: source}
+
+	for _, test := range []struct {
+		name      string
+		command   string
+		selection *reviewcommand.OutputRange
+		wantMin   int64
+		wantMax   int64
+	}{
+		{name: "stdout triggers observer", command: "printf 'progress\\n'", wantMin: 1, wantMax: 10},
+		{name: "stderr triggers observer", command: "printf 'warn\\n' >&2", wantMin: 1, wantMax: 10},
+		{name: "paged stdout and stderr trigger observer", command: "printf 'out\\n'; printf 'err\\n' >&2", selection: &reviewcommand.OutputRange{Length: 1024}, wantMin: 1, wantMax: 10},
+		{name: "silent command does not trigger observer", command: "true", wantMin: 0, wantMax: 0},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var observations atomic.Int64
+			ctx := reviewcommand.WithOutputActivityObserver(t.Context(), func() {
+				observations.Add(1)
+			})
+			if test.selection != nil {
+				ctx = reviewcommand.WithOutputRange(ctx, *test.selection)
+			}
+			result, err := runner.RunValidation(ctx, info, reviewcommand.Request{}, test.command)
+			if err != nil {
+				t.Fatalf("RunValidation() error = %v", err)
+			}
+			if result.ExitCode != 0 {
+				t.Fatalf("exit = %d, want 0", result.ExitCode)
+			}
+			got := observations.Load()
+			if got < test.wantMin || got > test.wantMax {
+				t.Fatalf("output activity observations = %d, want [%d,%d]", got, test.wantMin, test.wantMax)
+			}
+		})
 	}
 }

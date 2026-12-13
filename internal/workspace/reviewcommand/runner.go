@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"os/exec"
@@ -44,6 +45,35 @@ func WithOutputRange(ctx context.Context, selection OutputRange) context.Context
 func OutputRangeFromContext(ctx context.Context) (OutputRange, bool) {
 	selection, ok := ctx.Value(outputRangeKey{}).(OutputRange)
 	return selection, ok
+}
+
+type outputActivityKey struct{}
+
+func WithOutputActivityObserver(ctx context.Context, observe func()) context.Context {
+	if observe == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, outputActivityKey{}, observe)
+}
+
+func OutputActivityObserverFromContext(ctx context.Context) func() {
+	if observe, ok := ctx.Value(outputActivityKey{}).(func()); ok {
+		return observe
+	}
+	return nil
+}
+
+type outputActivityWriter struct {
+	dst     io.Writer
+	observe func()
+}
+
+func (w *outputActivityWriter) Write(p []byte) (int, error) {
+	n, err := w.dst.Write(p)
+	if n > 0 && w.observe != nil {
+		w.observe()
+	}
+	return n, err
 }
 
 type Process interface {
@@ -501,12 +531,22 @@ func (r *Runner) RunValidation(ctx context.Context, info model.Info, req Request
 	started := time.Now()
 	result.StartedAt = started.UTC()
 	var output bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &output, &output
+	var stdout, stderr io.Writer = &output, &output
 	source := reviewoutput.Capture{Selection: selection}
 	diagnostics := reviewoutput.Capture{Selection: OutputRange{Length: 4 * 1024}}
 	if paged {
-		cmd.Stdout, cmd.Stderr = &source, &diagnostics
+		stdout, stderr = &source, &diagnostics
 	}
+	if observe := OutputActivityObserverFromContext(ctx); observe != nil {
+		if paged {
+			stdout = &outputActivityWriter{dst: stdout, observe: observe}
+			stderr = &outputActivityWriter{dst: stderr, observe: observe}
+		} else {
+			shared := &outputActivityWriter{dst: stdout, observe: observe}
+			stdout, stderr = shared, shared
+		}
+	}
+	cmd.Stdout, cmd.Stderr = stdout, stderr
 	if req.HookOwner != nil {
 		req.HookOwner.ConfigureCommand(cmd)
 	}

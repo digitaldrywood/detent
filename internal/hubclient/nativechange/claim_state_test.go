@@ -21,6 +21,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/runnerauth"
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workspace"
+	"github.com/digitaldrywood/detent/internal/workspace/reviewcommand"
 )
 
 func TestClaimStateDeadWorkerStopsLeaseRenewal(t *testing.T) {
@@ -969,8 +970,9 @@ func TestClaimStatePostImplementationFinalizationActivityAndStaleDetection(t *te
 }
 
 type silentReviewWorkspace struct {
-	info    workspace.Info
-	headSHA string
+	info               workspace.Info
+	headSHA            string
+	onRunReviewCommand func(ctx context.Context, command string) (gate.CommandResult, error)
 }
 
 func (w *silentReviewWorkspace) Create(context.Context, workspace.Issue) (workspace.Info, error) {
@@ -993,7 +995,13 @@ func (w *silentReviewWorkspace) Head(context.Context, workspace.Info, workspace.
 func (*silentReviewWorkspace) VerifyReviewTree(context.Context, workspace.Info, workspace.Issue) error {
 	return nil
 }
-func (w *silentReviewWorkspace) RunReviewCommand(_ context.Context, _ workspace.Info, _ workspace.Issue, command string) (gate.CommandResult, error) {
+func (w *silentReviewWorkspace) FinalizeNativeWork(context.Context, workspace.Info, workspace.Issue, string) (string, error) {
+	return strings.Repeat("a", 40), nil
+}
+func (w *silentReviewWorkspace) RunReviewCommand(ctx context.Context, _ workspace.Info, _ workspace.Issue, command string) (gate.CommandResult, error) {
+	if w.onRunReviewCommand != nil {
+		return w.onRunReviewCommand(ctx, command)
+	}
 	return gate.CommandResult{Command: command, HeadSHA: w.headSHA, TreeSHA: strings.Repeat("c", 40)}, nil
 }
 
@@ -1054,6 +1062,9 @@ func (e *silentReviewExecution) ReviewVersion(context.Context) (runner.NativeVal
 	}, nil
 }
 func (*silentReviewExecution) RecordReview(context.Context, gate.ValidatorResult) error { return nil }
+func (*silentReviewExecution) RecordSourceValidation(context.Context, gate.CommandResult) error {
+	return nil
+}
 
 type silentReviewAgent struct {
 	turns         int
@@ -1245,5 +1256,300 @@ func TestClaimStateSilentReviewerExpiresAfterLastActivity(t *testing.T) {
 		}
 
 		<-runDone
+	})
+}
+
+func TestClaimStateFinalizationLocalGateOutputAndSilence(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+	origObserve := observeAttemptWorkers
+	t.Cleanup(func() { observeAttemptWorkers = origObserve })
+	observeAttemptWorkers = func(_ []procgroup.Identity) ([]procgroup.Observation, error) {
+		return []procgroup.Observation{{Alive: true, GroupObserved: true, ProcessCount: 1, ChildCount: 1}}, nil
+	}
+
+	t.Run("output_across_deadline", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			t0 := time.Now().UTC()
+			const leaseTTL = 10 * time.Minute
+			headSHA := strings.Repeat("b", 40)
+
+			ctx, cancel := context.WithCancelCause(t.Context())
+			defer cancel(nil)
+
+			supported := true
+			worker := tracker.NativeAttemptWorker{
+				PID:       4242,
+				PGID:      4242,
+				StartedAt: t0,
+				StartKey:  "start-4242",
+			}
+			e := &nativeExecution{
+				scheduler: &executionAuthority{
+					leaseTTL: leaseTTL,
+					now:      func() time.Time { return time.Now().UTC() },
+				},
+				worker:             &worker,
+				cancel:             cancel,
+				supervisorCause:    func() error { return context.Cause(ctx) },
+				runtimeSupported:   &supported,
+				runtimePublishedAt: t0,
+				data: tracker.NativeRunData{
+					Runtime: &tracker.NativeRuntimeObservation{
+						Phase:       "implementation",
+						HeartbeatAt: t0,
+						Phases:      []tracker.NativePhase{{Name: "implementation", StartedAt: t0}},
+					},
+				},
+			}
+
+			gateStarted := make(chan struct{})
+			emit := make(chan struct{}, 1)
+			finishGate := make(chan struct{})
+			ws := &silentReviewWorkspace{
+				info:    workspace.Info{Path: t.TempDir(), Key: "native", Branch: "native"},
+				headSHA: headSHA,
+				onRunReviewCommand: func(cmdCtx context.Context, command string) (gate.CommandResult, error) {
+					observe := reviewcommand.OutputActivityObserverFromContext(cmdCtx)
+					if observe == nil {
+						return gate.CommandResult{}, errors.New("missing command output activity observer")
+					}
+					close(gateStarted)
+					for {
+						select {
+						case <-cmdCtx.Done():
+							return gate.CommandResult{}, cmdCtx.Err()
+						case <-emit:
+							for range 20 {
+								observe()
+							}
+						case <-finishGate:
+							return gate.CommandResult{Command: command, HeadSHA: headSHA, TreeSHA: strings.Repeat("c", 40)}, nil
+						}
+					}
+				},
+			}
+			r, err := runner.NewRunner(runner.Dependencies{
+				ProcessSource: func(context.Context, string) ([]int, error) { return nil, nil },
+				Workflow: config.Workflow{
+					Config: config.Config{
+						Agent: config.Agent{
+							MaxSessionDurationMS: int((30 * time.Minute).Milliseconds()),
+						},
+						Gate: gate.Config{
+							Run:             "make check-landing",
+							AutomatedReview: gate.AutomatedReviewOff,
+							Validator:       gate.ValidatorConfig{Enabled: false},
+						},
+					},
+					Prompt: "Implement the change",
+				},
+				Workspace:    ws,
+				AgentBackend: &silentReviewAgent{started: make(chan struct{}), activitySent: make(chan struct{})},
+			})
+			if err != nil {
+				t.Fatalf("NewRunner() error = %v", err)
+			}
+
+			exec := &silentReviewExecution{exec: e, headSHA: headSHA}
+			runDone := make(chan error, 1)
+			go func() {
+				_, runErr := r.Run(ctx, runner.RunRequest{
+					Execution: exec,
+					Mode:      runner.RunModeImplement,
+					Issue: connector.Issue{
+						ID:          "wi_example",
+						Identifier:  "prj_example#1",
+						State:       "In Progress",
+						Description: "## Acceptance criteria\n- Verify local gate output activity",
+					},
+				})
+				runDone <- runErr
+			}()
+			t.Cleanup(func() {
+				cancel(errors.New("test cleanup"))
+			})
+
+			select {
+			case <-gateStarted:
+			case err := <-runDone:
+				t.Fatalf("r.Run exited before gate started: %v", err)
+			}
+			synctest.Wait()
+
+			for _, step := range []time.Duration{4 * time.Minute, 4 * time.Minute, 4 * time.Minute} {
+				time.Sleep(step)
+				synctest.Wait()
+				emit <- struct{}{}
+				synctest.Wait()
+				state, err := e.ClaimState(t.Context())
+				if err != nil {
+					t.Fatalf("ClaimState() error = %v", err)
+				}
+				if state.Override != 1 || ctx.Err() != nil {
+					t.Fatalf("active local gate with output expired at %v: override=%d cause=%v", time.Now().UTC().Sub(t0), state.Override, context.Cause(ctx))
+				}
+				e.mu.Lock()
+				gotPhase := e.data.Runtime.Phase
+				gotHeartbeat := e.data.Runtime.HeartbeatAt
+				e.mu.Unlock()
+				if gotPhase != "finalizing" {
+					t.Fatalf("phase during active local gate = %q, want %q", gotPhase, "finalizing")
+				}
+				if !gotHeartbeat.Equal(time.Now().UTC()) {
+					t.Fatalf("HeartbeatAt after output = %v, want %v", gotHeartbeat, time.Now().UTC())
+				}
+			}
+
+			close(finishGate)
+			synctest.Wait()
+			if err := <-runDone; err != nil {
+				t.Fatalf("r.Run() error after active local gate = %v", err)
+			}
+		})
+	})
+
+	t.Run("silent_after_output", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			t0 := time.Now().UTC()
+			const leaseTTL = 10 * time.Minute
+			headSHA := strings.Repeat("b", 40)
+
+			ctx, cancel := context.WithCancelCause(t.Context())
+			defer cancel(nil)
+
+			supported := true
+			worker := tracker.NativeAttemptWorker{
+				PID:       4242,
+				PGID:      4242,
+				StartedAt: t0,
+				StartKey:  "start-4242",
+			}
+			e := &nativeExecution{
+				scheduler: &executionAuthority{
+					leaseTTL: leaseTTL,
+					now:      func() time.Time { return time.Now().UTC() },
+				},
+				worker:             &worker,
+				cancel:             cancel,
+				supervisorCause:    func() error { return context.Cause(ctx) },
+				runtimeSupported:   &supported,
+				runtimePublishedAt: t0,
+				data: tracker.NativeRunData{
+					Runtime: &tracker.NativeRuntimeObservation{
+						Phase:       "implementation",
+						HeartbeatAt: t0,
+						Phases:      []tracker.NativePhase{{Name: "implementation", StartedAt: t0}},
+					},
+				},
+			}
+
+			gateStarted := make(chan struct{})
+			emit := make(chan struct{}, 1)
+			ws := &silentReviewWorkspace{
+				info:    workspace.Info{Path: t.TempDir(), Key: "native", Branch: "native"},
+				headSHA: headSHA,
+				onRunReviewCommand: func(cmdCtx context.Context, _ string) (gate.CommandResult, error) {
+					observe := reviewcommand.OutputActivityObserverFromContext(cmdCtx)
+					if observe == nil {
+						return gate.CommandResult{}, errors.New("missing command output activity observer")
+					}
+					close(gateStarted)
+					select {
+					case <-cmdCtx.Done():
+						return gate.CommandResult{}, cmdCtx.Err()
+					case <-emit:
+						observe()
+					}
+					<-cmdCtx.Done()
+					return gate.CommandResult{}, cmdCtx.Err()
+				},
+			}
+			r, err := runner.NewRunner(runner.Dependencies{
+				ProcessSource: func(context.Context, string) ([]int, error) { return nil, nil },
+				Workflow: config.Workflow{
+					Config: config.Config{
+						Agent: config.Agent{
+							MaxSessionDurationMS: int((30 * time.Minute).Milliseconds()),
+						},
+						Gate: gate.Config{
+							Run:             "make check-landing",
+							AutomatedReview: gate.AutomatedReviewOff,
+							Validator:       gate.ValidatorConfig{Enabled: false},
+						},
+					},
+					Prompt: "Implement the change",
+				},
+				Workspace:    ws,
+				AgentBackend: &silentReviewAgent{started: make(chan struct{}), activitySent: make(chan struct{})},
+			})
+			if err != nil {
+				t.Fatalf("NewRunner() error = %v", err)
+			}
+
+			exec := &silentReviewExecution{exec: e, headSHA: headSHA}
+			runDone := make(chan error, 1)
+			go func() {
+				_, runErr := r.Run(ctx, runner.RunRequest{
+					Execution: exec,
+					Mode:      runner.RunModeImplement,
+					Issue: connector.Issue{
+						ID:          "wi_example",
+						Identifier:  "prj_example#1",
+						State:       "In Progress",
+						Description: "## Acceptance criteria\n- Verify silent local gate expires",
+					},
+				})
+				runDone <- runErr
+			}()
+			t.Cleanup(func() {
+				cancel(errors.New("test cleanup"))
+			})
+
+			select {
+			case <-gateStarted:
+			case err := <-runDone:
+				t.Fatalf("r.Run exited before gate started: %v", err)
+			}
+			synctest.Wait()
+
+			time.Sleep(2 * time.Minute)
+			synctest.Wait()
+			emit <- struct{}{}
+			synctest.Wait()
+			lastActivity := t0.Add(2 * time.Minute)
+
+			for minute := 1; minute < int(leaseTTL/time.Minute); minute++ {
+				time.Sleep(time.Minute)
+				synctest.Wait()
+				state, err := e.ClaimState(t.Context())
+				if err != nil {
+					t.Fatalf("ClaimState() at +%dm error = %v", minute, err)
+				}
+				if state.Override != 1 || ctx.Err() != nil {
+					t.Fatalf("ClaimState() at +%dm reaped early: override=%d cause=%v", minute, state.Override, context.Cause(ctx))
+				}
+				e.mu.Lock()
+				gotHeartbeat := e.data.Runtime.HeartbeatAt
+				e.mu.Unlock()
+				if !gotHeartbeat.Equal(lastActivity) {
+					t.Fatalf("timer tick at +%dm moved HeartbeatAt to %v, want preserved %v", minute, gotHeartbeat, lastActivity)
+				}
+			}
+
+			time.Sleep(time.Minute)
+			synctest.Wait()
+			state, err := e.ClaimState(t.Context())
+			if err != nil {
+				t.Fatalf("ClaimState() at TTL expiry error = %v", err)
+			}
+			if state.Override != -1 {
+				t.Fatalf("silent local gate override at TTL expiry = %d, want -1", state.Override)
+			}
+			if !errors.Is(context.Cause(ctx), runner.ErrWorkerProcessReap) {
+				t.Fatalf("silent local gate cancel cause = %v, want ErrWorkerProcessReap", context.Cause(ctx))
+			}
+
+			<-runDone
+		})
 	})
 }

@@ -42,7 +42,12 @@ func (r *Runner) audit(ctx context.Context, req SecurityAuditRequest) (SecurityA
 		if req.landing {
 			auditPhase = "merging"
 		}
-		defer r.startRuntimeHeartbeat(ctx, RunRequest{Execution: req.usageExecution, WorkAttemptID: req.workAttemptID, Generation: req.generation}, auditPhase)()
+		if err := r.observeRuntimePhase(ctx, req.usageExecution, req.workAttemptID, req.generation, auditPhase, r.now()); errors.Is(err, ErrExecutionAuthorityUnavailable) {
+			return SecurityAuditExecution{}, err
+		} else if err != nil && r.logger != nil {
+			r.logger.Warn("native runtime observation unavailable", "issue_id", req.Issue.ID, "error", err)
+		}
+		defer r.startRuntimeHeartbeat(ctx, RunRequest{Execution: req.usageExecution, WorkAttemptID: req.workAttemptID, Generation: req.generation})()
 	}
 	ctx, err := withNativePricing(ctx, workflow, backend, req.WorkspacePath)
 	if err != nil {

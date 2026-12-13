@@ -418,6 +418,10 @@ func WithReviewOutputRange(ctx context.Context, selection ReviewOutputRange) con
 	return reviewcommand.WithOutputRange(ctx, selection)
 }
 
+func WithReviewOutputActivityObserver(ctx context.Context, observe func()) context.Context {
+	return reviewcommand.WithOutputActivityObserver(ctx, observe)
+}
+
 type ReviewCommandRunner interface {
 	RunReviewCommand(context.Context, Info, Issue, string) (gate.CommandResult, error)
 }
