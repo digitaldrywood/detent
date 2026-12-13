@@ -69,7 +69,7 @@ var (
 	runnerSetupSafePathChars           = regexp.MustCompile(`^[a-zA-Z0-9_./-]+$`)
 	runnerSetupSafePathExtension       = regexp.MustCompile(`(?i)\.(?:ts|tsx|js|jsx|mjs|cjs|json|sh|bash|zsh|py|go|yaml|yml|toml|lock|txt|md)$`)
 	runnerSetupSecretPathFragment      = regexp.MustCompile(`(?i)(?:token|secret|password|passphrase|passwd|credential|auth|cookie|apikey|api[_-]key|private[_-]key)`)
-	runnerSetupSourceLock              = workspace.AcquireGitCommonDirLock
+	runnerSetupSourceLock              = workspace.AcquireGitCommonDirLockForPath
 )
 
 type runnerSetupOutput struct {
@@ -1896,7 +1896,7 @@ func readRunnerSetupFromGitDir(ctx context.Context, sourceDir, gitDir, revision,
 				return nil, fmt.Errorf("submodule %q exceeds maximum nesting depth %d", candidate, runnerSetupMaxSubmoduleDepth)
 			}
 			namesByPath := runnerSetupSubmoduleNamesByPath(ctx, gitDir, revision)
-			subGitDir := resolveRunnerSetupSubmoduleGitDir(ctx, sourceDir, gitDir, namesByPath[candidate], candidate, entry.oid)
+			subGitDir, _ := resolveRunnerSetupSubmoduleGitDir(ctx, sourceDir, gitDir, namesByPath[candidate], candidate, entry.oid)
 			if subGitDir == "" {
 				return nil, fmt.Errorf("submodule %q commit %s is unavailable in local repository", candidate, entry.oid)
 			}
@@ -1942,7 +1942,7 @@ func runnerSetupManagedWorktreeDir(gitCommonDir, runnerID, projectID string) str
 }
 
 func prepareRunnerSetupRevisionCheckout(ctx context.Context, repoDir, gitCommonDir, worktreeDir, revision, script string, logger *slog.Logger) (string, func(), error) {
-	unlock, err := runnerSetupSourceLock(ctx, repoDir)
+	unlock, err := runnerSetupSourceLock(ctx, gitCommonDir)
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return "", nil, fmt.Errorf("lock runner project repository: %w", err)
@@ -2031,9 +2031,6 @@ func materializeRunnerSetupSubmodules(ctx context.Context, parentSourceDir, pare
 	if len(entries) == 0 {
 		return nil
 	}
-	if depth >= runnerSetupMaxSubmoduleDepth {
-		return fmt.Errorf("submodule %q exceeds maximum nesting depth %d", entries[0].relPath, runnerSetupMaxSubmoduleDepth)
-	}
 
 	namesByPath := runnerSetupSubmoduleNamesByPath(ctx, parentGitDir, revision)
 	resolvedTargetRoot, err := filepath.EvalSymlinks(targetRoot)
@@ -2047,9 +2044,15 @@ func materializeRunnerSetupSubmodules(ctx context.Context, parentSourceDir, pare
 		if !filepath.IsLocal(relOS) {
 			return fmt.Errorf("submodule path %q escapes checkout", entry.relPath)
 		}
-		subGitDir := resolveRunnerSetupSubmoduleGitDir(ctx, parentSourceDir, parentGitDir, namesByPath[entry.relPath], entry.relPath, entry.oid)
+		subGitDir, initialized := resolveRunnerSetupSubmoduleGitDir(ctx, parentSourceDir, parentGitDir, namesByPath[entry.relPath], entry.relPath, entry.oid)
 		if subGitDir == "" {
+			if !initialized {
+				continue
+			}
 			return fmt.Errorf("submodule %q commit %s is unavailable in local repository", entry.relPath, entry.oid)
+		}
+		if depth >= runnerSetupMaxSubmoduleDepth {
+			return fmt.Errorf("submodule %q exceeds maximum nesting depth %d", entry.relPath, runnerSetupMaxSubmoduleDepth)
 		}
 		targetDir := filepath.Join(resolvedTargetRoot, relOS)
 		if info, lstatErr := os.Lstat(targetDir); lstatErr == nil {
@@ -2115,8 +2118,9 @@ func runnerSetupSubmoduleNamesByPath(ctx context.Context, gitDir, revision strin
 	return names
 }
 
-func resolveRunnerSetupSubmoduleGitDir(ctx context.Context, parentSourceDir, parentGitDir, subName, relPath, oid string) string {
+func resolveRunnerSetupSubmoduleGitDir(ctx context.Context, parentSourceDir, parentGitDir, subName, relPath, oid string) (string, bool) {
 	candidates := make([]string, 0, 3)
+	initialized := false
 	addModuleCandidate := func(name string) {
 		if name == "" {
 			return
@@ -2141,6 +2145,7 @@ func resolveRunnerSetupSubmoduleGitDir(ctx context.Context, parentSourceDir, par
 		if filepath.IsLocal(relOS) {
 			subSourceDir := filepath.Join(parentSourceDir, relOS)
 			if runnerSetupEntryExists(filepath.Join(subSourceDir, ".git")) {
+				initialized = true
 				if out, err := runRunnerSetupGitOutput(ctx, subSourceDir, "rev-parse", "--path-format=absolute", "--git-dir"); err == nil {
 					if gitDir := strings.TrimSpace(string(out)); gitDir != "" {
 						candidates = append(candidates, filepath.Clean(gitDir))
@@ -2155,11 +2160,12 @@ func resolveRunnerSetupSubmoduleGitDir(ctx context.Context, parentSourceDir, par
 		if err != nil || !info.IsDir() {
 			continue
 		}
+		initialized = true
 		if _, err := runRunnerSetupGitCommand(ctx, nil, "--git-dir="+cand, "cat-file", "-e", oid+"^{commit}"); err == nil {
-			return cand
+			return cand, true
 		}
 	}
-	return ""
+	return "", initialized
 }
 
 func checkoutRunnerSetupSubmoduleCommit(ctx context.Context, subGitDir, targetDir, oid string, logger *slog.Logger) error {
@@ -2185,7 +2191,7 @@ func checkoutRunnerSetupSubmoduleCommit(ctx context.Context, subGitDir, targetDi
 func cleanupManagedRunnerSetupWorktree(ctx context.Context, repoDir, worktreeDir, gitCommonDir, worktreeAdminDir string, logger *slog.Logger) {
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), runnerSetupCleanupTimeout)
 	defer cancel()
-	unlockCleanup, lockErr := runnerSetupSourceLock(cleanupCtx, repoDir)
+	unlockCleanup, lockErr := runnerSetupSourceLock(cleanupCtx, gitCommonDir)
 	if lockErr == nil {
 		removeRunnerSetupWorktreeLocked(cleanupCtx, repoDir, worktreeDir, gitCommonDir, worktreeAdminDir, logger)
 		unlockCleanup()

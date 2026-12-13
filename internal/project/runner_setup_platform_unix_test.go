@@ -1141,6 +1141,71 @@ func TestRunnerSetupSelectedCheckoutAndReuse(t *testing.T) {
 		}
 	})
 
+	t.Run("non-recursive clone with top-level helper and unrelated uninitialized gitlink", func(t *testing.T) {
+		writeFile := func(dir, rel, content string) {
+			t.Helper()
+			full := filepath.Join(dir, rel)
+			if err := os.MkdirAll(filepath.Dir(full), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		unrelatedSubRepo := initWorkflowSourceRepo(t)
+		writeFile(unrelatedSubRepo, "unused.txt", "unused\n")
+		runWorkflowSourceGit(t, unrelatedSubRepo, "add", "unused.txt")
+		runWorkflowSourceGit(t, unrelatedSubRepo, "commit", "-m", "commit unrelated submodule")
+
+		originRepo := initWorkflowSourceRepo(t)
+		sentinel := filepath.Join(t.TempDir(), "top-level-helper-ran")
+		writeFile(originRepo, "WORKFLOW.md", "---\ntracker:\n  kind: hub_native\nhooks:\n  runner_setup: tools/scripts/runner-setup.sh\n  shell: sh\n---\nRun work.\n")
+		writeFile(originRepo, "package.json", `{"name":"example","version":"3.0.0"}`)
+		writeFile(originRepo, "tools/scripts/helper.sh", "#!/bin/sh\nset -eu\ncat package.json >> "+sentinel+"\nprintf '\\n' >> "+sentinel+"\n")
+		writeFile(originRepo, "tools/scripts/runner-setup.sh", "#!/bin/sh\nset -eu\nsh tools/scripts/helper.sh\n")
+		runWorkflowSourceGit(t, originRepo, "-c", "protocol.file.allow=always", "submodule", "add", unrelatedSubRepo, "vendor/unrelated")
+		runWorkflowSourceGit(t, originRepo, "add", "WORKFLOW.md", "package.json", "tools/scripts/helper.sh", "tools/scripts/runner-setup.sh", ".gitmodules", "vendor/unrelated")
+		runWorkflowSourceGit(t, originRepo, "commit", "-m", "commit top-level hook and unrelated submodule")
+
+		cloneParent := t.TempDir()
+		cloneDir := filepath.Join(cloneParent, "non-recursive-clone")
+		runWorkflowSourceGit(t, cloneParent, "clone", originRepo, cloneDir)
+
+		if _, statErr := os.Stat(filepath.Join(cloneDir, ".git", "modules")); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("expected non-recursive clone to have no .git/modules, stat err = %v", statErr)
+		}
+		if _, statErr := os.Stat(filepath.Join(cloneDir, "vendor", "unrelated", ".git")); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("expected unrelated gitlink to be uninitialized, stat err = %v", statErr)
+		}
+
+		cfg := globalconfig.Project{
+			ID:          "project-uninitialized-gitlink",
+			Workdir:     cloneDir,
+			Workflow:    "WORKFLOW.md",
+			WorkflowRef: "HEAD",
+		}
+		localStore := &memoryRunnerSetupStore{}
+		setup := NewRunnerSetup("runner-one", localStore, nil)
+
+		if err := setup.Prepare(t.Context(), cfg); err != nil {
+			t.Fatalf("Prepare() error = %v", err)
+		}
+		wantOutput := `{"name":"example","version":"3.0.0"}` + "\n"
+		if got, readErr := os.ReadFile(sentinel); readErr != nil || string(got) != wantOutput {
+			t.Fatalf("top-level helper output = %q, err = %v; want %q", got, readErr, wantOutput)
+		}
+		if _, statErr := os.Stat(filepath.Join(cloneDir, "vendor", "unrelated", ".git")); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("uninitialized gitlink was unexpectedly initialized (stat err = %v)", statErr)
+		}
+		if err := setup.Prepare(t.Context(), cfg); err != nil {
+			t.Fatalf("second Prepare() error = %v", err)
+		}
+		if got, readErr := os.ReadFile(sentinel); readErr != nil || string(got) != wantOutput {
+			t.Fatalf("hook ran again on unchanged reuse: output = %q, err = %v", got, readErr)
+		}
+	})
+
 	t.Run("submodule beyond nesting depth limit", func(t *testing.T) {
 		writeFile := func(dir, rel, content string) {
 			t.Helper()
@@ -2812,94 +2877,151 @@ func TestRunnerSetupSerializesWithWorkspaceSourceOperationLock(t *testing.T) {
 	t.Setenv("GIT_CONFIG_GLOBAL", gitConfig)
 	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
 
-	repo := initWorkflowSourceRepo(t)
-	if err := os.WriteFile(filepath.Join(repo, "base.txt"), []byte("base\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	runWorkflowSourceGit(t, repo, "add", "base.txt")
-	runWorkflowSourceGit(t, repo, "commit", "-m", "base commit")
-	baseHead := strings.TrimSpace(runWorkflowSourceGit(t, repo, "rev-parse", "HEAD"))
-	runWorkflowSourceGit(t, repo, "checkout", "-b", "newer-setup")
-	if err := os.WriteFile(filepath.Join(repo, "WORKFLOW.md"), []byte("---\ntracker:\n  kind: hub_native\nhooks:\n  runner_setup: setup.sh\n  shell: sh\n---\nRun work.\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(repo, "setup.sh"), []byte("echo ok\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	runWorkflowSourceGit(t, repo, "add", "WORKFLOW.md", "setup.sh")
-	runWorkflowSourceGit(t, repo, "commit", "-m", "add setup hook")
-	runWorkflowSourceGit(t, repo, "checkout", baseHead)
+	for _, tc := range []struct {
+		name           string
+		overrideGitDir bool
+		setupFails     bool
+	}{
+		{name: "default environment"},
+		{name: "inherited GIT_DIR points to another repository", overrideGitDir: true},
+		{name: "inherited GIT_DIR points to another repository during failure cleanup", overrideGitDir: true, setupFails: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := initWorkflowSourceRepo(t)
+			if err := os.WriteFile(filepath.Join(repo, "base.txt"), []byte("base\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			runWorkflowSourceGit(t, repo, "add", "base.txt")
+			runWorkflowSourceGit(t, repo, "commit", "-m", "base commit")
+			baseHead := strings.TrimSpace(runWorkflowSourceGit(t, repo, "rev-parse", "HEAD"))
+			runWorkflowSourceGit(t, repo, "checkout", "-b", "newer-setup")
+			if err := os.WriteFile(filepath.Join(repo, "WORKFLOW.md"), []byte("---\ntracker:\n  kind: hub_native\nhooks:\n  runner_setup: setup.sh\n  shell: sh\n---\nRun work.\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			scriptBody := "echo ok\n"
+			if tc.setupFails {
+				scriptBody = "exit 1\n"
+			}
+			if err := os.WriteFile(filepath.Join(repo, "setup.sh"), []byte(scriptBody), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			runWorkflowSourceGit(t, repo, "add", "WORKFLOW.md", "setup.sh")
+			runWorkflowSourceGit(t, repo, "commit", "-m", "add setup hook")
+			runWorkflowSourceGit(t, repo, "checkout", baseHead)
 
-	rawReleaseWorkspaceLock, err := workspace.AcquireGitCommonDirLock(t.Context(), repo)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var releaseLockOnce sync.Once
-	releaseWorkspaceLock := func() {
-		releaseLockOnce.Do(rawReleaseWorkspaceLock)
-	}
-	t.Cleanup(releaseWorkspaceLock)
+			repoCommonDir, err := runnerSetupGitCommonDir(t.Context(), repo)
+			if err != nil {
+				t.Fatal(err)
+			}
 
-	prevLock := runnerSetupSourceLock
-	t.Cleanup(func() { runnerSetupSourceLock = prevLock })
+			rawReleaseWorkspaceLock, err := workspace.AcquireGitCommonDirLock(t.Context(), repo)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var releaseLockOnce sync.Once
+			releaseWorkspaceLock := func() {
+				releaseLockOnce.Do(rawReleaseWorkspaceLock)
+			}
+			t.Cleanup(releaseWorkspaceLock)
 
-	waiting := make(chan struct{})
-	acquired := make(chan struct{})
-	var waitOnce sync.Once
-	var acquireOnce sync.Once
-	runnerSetupSourceLock = func(ctx context.Context, dir string) (func(), error) {
-		waitOnce.Do(func() { close(waiting) })
-		unlock, lockErr := prevLock(ctx, dir)
-		if lockErr == nil {
-			acquireOnce.Do(func() { close(acquired) })
-		}
-		return unlock, lockErr
-	}
+			if tc.overrideGitDir {
+				otherRepo := initWorkflowSourceRepo(t)
+				if err := os.WriteFile(filepath.Join(otherRepo, "other.txt"), []byte("other\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				runWorkflowSourceGit(t, otherRepo, "add", "other.txt")
+				runWorkflowSourceGit(t, otherRepo, "commit", "-m", "other repo commit")
+				t.Setenv("GIT_DIR", filepath.Join(otherRepo, ".git"))
+			}
 
-	setup := NewRunnerSetup("runner-lock", nil, nil)
-	cfg := globalconfig.Project{
-		ID:          "project-lock",
-		Workdir:     repo,
-		Workflow:    "WORKFLOW.md",
-		WorkflowRef: "refs/heads/newer-setup",
-	}
+			prevLock := runnerSetupSourceLock
+			t.Cleanup(func() { runnerSetupSourceLock = prevLock })
 
-	cancelCtx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	done := make(chan error, 1)
-	go func() {
-		done <- setup.Prepare(cancelCtx, cfg)
-	}()
+			waiting := make(chan struct{})
+			acquired := make(chan struct{})
+			var waitOnce sync.Once
+			var acquireOnce sync.Once
+			var lockedMu sync.Mutex
+			var lockedDirs []string
+			runnerSetupSourceLock = func(ctx context.Context, dir string) (func(), error) {
+				lockedMu.Lock()
+				lockedDirs = append(lockedDirs, dir)
+				lockedMu.Unlock()
+				waitOnce.Do(func() { close(waiting) })
+				unlock, lockErr := prevLock(ctx, dir)
+				if lockErr == nil {
+					acquireOnce.Do(func() { close(acquired) })
+				}
+				return unlock, lockErr
+			}
 
-	select {
-	case <-waiting:
-	case err := <-done:
-		t.Fatalf("Prepare finished before waiting on shared lock: %v", err)
-	case <-t.Context().Done():
-		t.Fatal(t.Context().Err())
-	}
+			setup := NewRunnerSetup("runner-lock", nil, nil)
+			cfg := globalconfig.Project{
+				ID:          "project-lock",
+				Workdir:     repo,
+				Workflow:    "WORKFLOW.md",
+				WorkflowRef: "refs/heads/newer-setup",
+			}
 
-	canceledCtx, cancelImmediate := context.WithCancel(t.Context())
-	cancelImmediate()
-	if _, lockErr := workspace.AcquireGitCommonDirLock(canceledCtx, repo); !errors.Is(lockErr, context.Canceled) {
-		t.Fatalf("expected held shared lock to reject canceled acquisition, got %v", lockErr)
-	}
+			cancelCtx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			done := make(chan error, 1)
+			go func() {
+				done <- setup.Prepare(cancelCtx, cfg)
+			}()
 
-	select {
-	case <-acquired:
-		t.Fatal("Prepare acquired source lock while workspace.AcquireGitCommonDirLock held it")
-	default:
-	}
+			select {
+			case <-waiting:
+			case err := <-done:
+				t.Fatalf("Prepare finished before waiting on shared lock: %v", err)
+			case <-t.Context().Done():
+				t.Fatal(t.Context().Err())
+			}
 
-	releaseWorkspaceLock()
+			canceledCtx, cancelImmediate := context.WithCancel(t.Context())
+			cancelImmediate()
+			if _, lockErr := workspace.AcquireGitCommonDirLockForPath(canceledCtx, repoCommonDir); !errors.Is(lockErr, context.Canceled) {
+				t.Fatalf("expected held shared lock to reject canceled acquisition, got %v", lockErr)
+			}
 
-	select {
-	case <-acquired:
-	case <-t.Context().Done():
-		t.Fatal(t.Context().Err())
-	}
-	if err := <-done; err != nil {
-		t.Fatalf("Prepare failed after workspace lock release: %v", err)
+			select {
+			case <-acquired:
+				t.Fatal("Prepare acquired source lock while workspace.AcquireGitCommonDirLock held it")
+			default:
+			}
+
+			releaseWorkspaceLock()
+
+			select {
+			case <-acquired:
+			case <-t.Context().Done():
+				t.Fatal(t.Context().Err())
+			}
+			err = <-done
+			if tc.setupFails {
+				if err == nil {
+					t.Fatal("Prepare succeeded despite failing setup hook")
+				}
+			} else if err != nil {
+				t.Fatalf("Prepare failed after workspace lock release: %v", err)
+			}
+
+			lockedMu.Lock()
+			gotLocked := append([]string(nil), lockedDirs...)
+			lockedMu.Unlock()
+			wantLocks := 1
+			if tc.setupFails {
+				wantLocks = 2
+			}
+			if len(gotLocked) != wantLocks {
+				t.Fatalf("lock acquisition count = %d (%v), want %d", len(gotLocked), gotLocked, wantLocks)
+			}
+			for _, dir := range gotLocked {
+				if dir != repoCommonDir {
+					t.Fatalf("runnerSetupSourceLock target = %q, want selected repo common dir %q", dir, repoCommonDir)
+				}
+			}
+		})
 	}
 }
 
