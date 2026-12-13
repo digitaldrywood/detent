@@ -35,8 +35,10 @@ func RunMain(m *testing.M, cleanups ...func() error) int {
 			panic(err)
 		}
 	}
-	if err := isolatedPostgresBinaries(scratch); err != nil {
-		panic(err)
+	if !testing.Short() {
+		if err := isolatedPostgresBinaries(scratch); err != nil {
+			panic(err)
+		}
 	}
 	if err := os.Setenv("CODEX_HOME", filepath.Join(scratch, "codex")); err != nil {
 		panic(err)
