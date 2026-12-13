@@ -34,29 +34,32 @@ const (
 )
 
 type CheckoutIdentity struct {
-	Schema           int               `json:"schema"`
-	ProjectID        string            `json:"project_id,omitempty"`
-	Workdir          string            `json:"workdir"`
-	StagingDir       string            `json:"staging_dir,omitempty"`
-	PayloadIdentity  string            `json:"payload_identity,omitempty"`
-	Repository       string            `json:"repository,omitempty"`
-	ProvisionedTags  map[string]string `json:"provisioned_tags,omitempty"`
-	ProvisionedHooks map[string]string `json:"provisioned_hooks,omitempty"`
-	ProvisionedInfo  map[string]string `json:"provisioned_info,omitempty"`
-	CreatedAt        time.Time         `json:"created_at"`
+	Schema            int                 `json:"schema"`
+	ProjectID         string              `json:"project_id,omitempty"`
+	Workdir           string              `json:"workdir"`
+	StagingDir        string              `json:"staging_dir,omitempty"`
+	PayloadIdentity   string              `json:"payload_identity,omitempty"`
+	Repository        string              `json:"repository,omitempty"`
+	ProvisionedTags   map[string]string   `json:"provisioned_tags,omitempty"`
+	ProvisionedHooks  map[string]string   `json:"provisioned_hooks,omitempty"`
+	ProvisionedInfo   map[string]string   `json:"provisioned_info,omitempty"`
+	ProvisionedConfig map[string][]string `json:"provisioned_config,omitempty"`
+	CreatedAt         time.Time           `json:"created_at"`
 }
 
 type checkoutProvisionedMetadata struct {
-	tags  map[string]string
-	hooks map[string]string
-	info  map[string]string
+	tags   map[string]string
+	hooks  map[string]string
+	info   map[string]string
+	config map[string][]string
 }
 
 func (id CheckoutIdentity) provisionedMetadata() checkoutProvisionedMetadata {
 	return checkoutProvisionedMetadata{
-		tags:  id.ProvisionedTags,
-		hooks: id.ProvisionedHooks,
-		info:  id.ProvisionedInfo,
+		tags:   id.ProvisionedTags,
+		hooks:  id.ProvisionedHooks,
+		info:   id.ProvisionedInfo,
+		config: id.ProvisionedConfig,
 	}
 }
 
@@ -67,7 +70,8 @@ func checkoutIdentitiesMatch(a, b CheckoutIdentity) bool {
 		a.CreatedAt.Equal(b.CreatedAt) &&
 		maps.Equal(a.ProvisionedTags, b.ProvisionedTags) &&
 		maps.Equal(a.ProvisionedHooks, b.ProvisionedHooks) &&
-		maps.Equal(a.ProvisionedInfo, b.ProvisionedInfo)
+		maps.Equal(a.ProvisionedInfo, b.ProvisionedInfo) &&
+		maps.EqualFunc(a.ProvisionedConfig, b.ProvisionedConfig, slices.Equal)
 }
 
 type ProjectCheckoutRetention struct {
@@ -141,6 +145,7 @@ var (
 	errCheckoutNotGitDir  = errors.New("checkout is not a git directory")
 	errCheckoutNoHooksDir = errors.New("checkout has no hooks directory")
 	errCheckoutNoInfoDir  = errors.New("checkout has no info directory")
+	errCheckoutNoConfig   = errors.New("checkout has no config file")
 )
 
 func WriteCheckoutIdentity(ctx context.Context, checkoutDir, workdir, projectID, repository string) error {
@@ -185,9 +190,10 @@ func WriteCheckoutIdentityForPayload(ctx context.Context, checkoutDir, workdir, 
 		return fmt.Errorf("checkout git metadata is not a directory: %s", filepath.Join(checkoutDir, ".git"))
 	}
 	gitDir := filepath.Join(checkoutDir, ".git")
+	ceiling := filepath.Dir(canonicalCheckoutRetentionPath(checkoutDir))
 	tagCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	provisionedTags, err := readCheckoutProvisionedTags(tagCtx, filepath.Dir(canonicalCheckoutRetentionPath(checkoutDir)), gitDir)
+	provisionedTags, err := readCheckoutProvisionedTags(tagCtx, ceiling, gitDir)
 	if err != nil && !errors.Is(err, errCheckoutNotGitDir) {
 		return err
 	}
@@ -199,19 +205,24 @@ func WriteCheckoutIdentityForPayload(ctx context.Context, checkoutDir, workdir, 
 	if err != nil && !errors.Is(err, errCheckoutNoInfoDir) {
 		return err
 	}
+	provisionedConfig, err := readCheckoutProvisionedConfig(tagCtx, ceiling, gitDir)
+	if err != nil && !errors.Is(err, errCheckoutNoConfig) {
+		return err
+	}
 	if expectedPayloadID != "" && checkoutRootIdentity(checkoutRoot, ".") != expectedPayloadID {
 		return fmt.Errorf("checkout payload identity mismatch: %s", checkoutDir)
 	}
 	record := CheckoutIdentity{
-		Schema:           checkoutIdentitySchema,
-		ProjectID:        projectID,
-		Workdir:          canonicalCheckoutRetentionPath(workdir),
-		PayloadIdentity:  payloadIdentity,
-		Repository:       strings.ToLower(strings.TrimSpace(repository)),
-		ProvisionedTags:  provisionedTags,
-		ProvisionedHooks: provisionedHooks,
-		ProvisionedInfo:  provisionedInfo,
-		CreatedAt:        time.Now().UTC(),
+		Schema:            checkoutIdentitySchema,
+		ProjectID:         projectID,
+		Workdir:           canonicalCheckoutRetentionPath(workdir),
+		PayloadIdentity:   payloadIdentity,
+		Repository:        strings.ToLower(strings.TrimSpace(repository)),
+		ProvisionedTags:   provisionedTags,
+		ProvisionedHooks:  provisionedHooks,
+		ProvisionedInfo:   provisionedInfo,
+		ProvisionedConfig: provisionedConfig,
+		CreatedAt:         time.Now().UTC(),
 	}
 	return writeCheckoutIdentityInRoot(checkoutRoot, filepath.Join(".git", CheckoutIdentityFile), record)
 }
@@ -340,6 +351,40 @@ func readCheckoutProvisionedInfo(gitDir string) (infoFiles map[string]string, re
 		infoFiles[name] = digest
 	}
 	return infoFiles, nil
+}
+
+func readCheckoutProvisionedConfig(ctx context.Context, ceiling, gitDir string) (map[string][]string, error) {
+	configPath := filepath.Join(gitDir, "config")
+	info, err := os.Lstat(configPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, errCheckoutNoConfig
+	}
+	if err != nil {
+		return nil, fmt.Errorf("inspect checkout config: %w", err)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("checkout config is not a regular file: %s", configPath)
+	}
+	out, err := runCheckoutRetentionGit(ctx, ceiling, gitDir, "config", "--file", configPath, "--list", "-z")
+	if err != nil {
+		return nil, fmt.Errorf("read checkout config: %w", err)
+	}
+	return parseGitConfigNullList(out), nil
+}
+
+func parseGitConfigNullList(raw string) map[string][]string {
+	var entries map[string][]string
+	for _, entry := range strings.Split(raw, "\x00") {
+		if entry == "" {
+			continue
+		}
+		key, value, _ := strings.Cut(entry, "\n")
+		if entries == nil {
+			entries = make(map[string][]string)
+		}
+		entries[key] = append(entries[key], value)
+	}
+	return entries
 }
 
 func hashRegularFileInRoot(dirRoot *os.Root, name string) (string, error) {
@@ -1275,7 +1320,7 @@ func gitDirRefsSafeToRetire(ctx context.Context, ceiling, gitDir string, provisi
 		if objectType != "commit" {
 			return false
 		}
-		if strings.HasPrefix(refName, "refs/remotes/") {
+		if strings.HasPrefix(refName, "refs/remotes/origin/") {
 			hasRemote = true
 			continue
 		}
@@ -1310,7 +1355,7 @@ func gitDirRefsSafeToRetire(ctx context.Context, ceiling, gitDir string, provisi
 	if _, err := runCheckoutRetentionGit(ctx, ceiling, gitDir, "--git-dir="+gitDir, "rev-parse", "--verify", "--quiet", "HEAD"); err == nil {
 		revListArgs = append(revListArgs, "HEAD")
 	}
-	revListArgs = append(revListArgs, "--exclude=refs/tags/*", "--all", "--reflog", "--not", "--remotes")
+	revListArgs = append(revListArgs, "--exclude=refs/tags/*", "--all", "--reflog", "--not", "--glob=refs/remotes/origin/*")
 	unpushed, err := runCheckoutRetentionGit(ctx, ceiling, gitDir, revListArgs...)
 	if err != nil || strings.TrimSpace(unpushed) != "0" {
 		return false
@@ -1545,7 +1590,7 @@ func gitDirMetadataSafeToRetire(ctx context.Context, ceiling, gitDir string, pro
 	if !gitDirInfoSafeToRetire(gitDir, provisioned.info, allowDefaultTemplate, loadTemplate) {
 		return false
 	}
-	return gitDirLocalConfigSafeToRetire(ctx, ceiling, gitDir)
+	return gitDirLocalConfigSafeToRetire(ctx, ceiling, gitDir, provisioned.config, allowDefaultTemplate)
 }
 
 func gitDirHooksSafeToRetire(
@@ -1660,7 +1705,7 @@ func gitDirInfoSafeToRetire(
 	return infoRoot.Close() == nil && infoMatch
 }
 
-func gitDirLocalConfigSafeToRetire(ctx context.Context, ceiling, gitDir string) bool {
+func gitDirLocalConfigSafeToRetire(ctx context.Context, ceiling, gitDir string, provisionedConfig map[string][]string, allowDefaultConfig bool) bool {
 	configPath := filepath.Join(gitDir, "config")
 	configInfo, err := os.Lstat(configPath)
 	if errors.Is(err, os.ErrNotExist) {
@@ -1669,11 +1714,11 @@ func gitDirLocalConfigSafeToRetire(ctx context.Context, ceiling, gitDir string) 
 	if err != nil || !configInfo.Mode().IsRegular() {
 		return false
 	}
-	configOut, err := runCheckoutRetentionGit(ctx, ceiling, gitDir, "config", "--file", configPath, "--includes", "--list", "-z")
+	includedOut, err := runCheckoutRetentionGit(ctx, ceiling, gitDir, "config", "--file", configPath, "--includes", "--list", "-z")
 	if err != nil {
 		return false
 	}
-	for _, entry := range strings.Split(configOut, "\x00") {
+	for _, entry := range strings.Split(includedOut, "\x00") {
 		if entry == "" {
 			continue
 		}
@@ -1682,7 +1727,158 @@ func gitDirLocalConfigSafeToRetire(ctx context.Context, ceiling, gitDir string) 
 			return false
 		}
 	}
+	localOut, err := runCheckoutRetentionGit(ctx, ceiling, gitDir, "config", "--file", configPath, "--list", "-z")
+	if err != nil {
+		return false
+	}
+	actualConfig := parseGitConfigNullList(localOut)
+	if len(actualConfig) == 0 {
+		return true
+	}
+
+	var (
+		gitmodulesLoaded bool
+		gitmodulesURLs   map[string]string
+	)
+	loadGitmodules := func() map[string]string {
+		if !gitmodulesLoaded {
+			gitmodulesURLs = readGitmodulesSubmoduleURLs(ctx, ceiling, filepath.Dir(gitDir))
+			gitmodulesLoaded = true
+		}
+		return gitmodulesURLs
+	}
+
+	if provisionedConfig != nil {
+		for key, actualVals := range actualConfig {
+			if expectedVals, ok := provisionedConfig[key]; ok && slices.Equal(actualVals, expectedVals) {
+				continue
+			}
+			if isExpectedSubmoduleConfigEntry(key, actualVals, loadGitmodules()) {
+				continue
+			}
+			return false
+		}
+		return true
+	}
+	if !allowDefaultConfig {
+		return false
+	}
+
+	originURL := ""
+	if vals := actualConfig["remote.origin.url"]; len(vals) == 1 {
+		originURL = vals[0]
+	}
+	allowedBranch := ""
+	if originHead, symErr := runCheckoutRetentionGit(ctx, ceiling, gitDir, "--git-dir="+gitDir, "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"); symErr == nil {
+		originHead = strings.TrimSpace(originHead)
+		if branch, ok := strings.CutPrefix(originHead, "refs/remotes/origin/"); ok && branch != "" {
+			allowedBranch = branch
+		}
+	}
+	for key, actualVals := range actualConfig {
+		if !isDefaultCloneConfigEntry(key, actualVals, originURL, allowedBranch, loadGitmodules) {
+			return false
+		}
+	}
 	return true
+}
+
+func readGitmodulesSubmoduleURLs(ctx context.Context, ceiling, worktreeDir string) map[string]string {
+	gitmodulesPath := filepath.Join(worktreeDir, ".gitmodules")
+	info, err := os.Lstat(gitmodulesPath)
+	if err != nil || !info.Mode().IsRegular() {
+		return nil
+	}
+	out, err := runCheckoutRetentionGit(ctx, ceiling, worktreeDir, "config", "--file", gitmodulesPath, "--list", "-z")
+	if err != nil {
+		return nil
+	}
+	entries := parseGitConfigNullList(out)
+	var urls map[string]string
+	for key, vals := range entries {
+		if len(vals) != 1 {
+			continue
+		}
+		rest, ok := strings.CutPrefix(key, "submodule.")
+		if !ok {
+			continue
+		}
+		name, ok := strings.CutSuffix(rest, ".url")
+		if !ok || name == "" {
+			continue
+		}
+		if urls == nil {
+			urls = make(map[string]string)
+		}
+		urls[name] = vals[0]
+	}
+	return urls
+}
+
+func isExpectedSubmoduleConfigEntry(key string, actualVals []string, gitmodulesURLs map[string]string) bool {
+	if len(actualVals) != 1 || len(gitmodulesURLs) == 0 {
+		return false
+	}
+	rest, ok := strings.CutPrefix(key, "submodule.")
+	if !ok {
+		return false
+	}
+	if name, ok := strings.CutSuffix(rest, ".active"); ok && name != "" {
+		_, declared := gitmodulesURLs[name]
+		return declared && actualVals[0] == "true"
+	}
+	if name, ok := strings.CutSuffix(rest, ".url"); ok && name != "" {
+		expectedURL, declared := gitmodulesURLs[name]
+		return declared && expectedURL != "" && actualVals[0] == expectedURL
+	}
+	return false
+}
+
+func isDefaultCloneConfigEntry(
+	key string,
+	actualVals []string,
+	originURL string,
+	allowedBranch string,
+	loadGitmodules func() map[string]string,
+) bool {
+	if len(actualVals) == 0 {
+		return false
+	}
+	switch key {
+	case "core.repositoryformatversion",
+		"core.filemode",
+		"core.bare",
+		"core.logallrefupdates",
+		"core.ignorecase",
+		"core.precomposeunicode",
+		"core.symlinks",
+		"core.autocrlf",
+		"core.worktree",
+		"remote.origin.url":
+		return len(actualVals) == 1
+	case "remote.origin.fetch":
+		return len(actualVals) == 1 && actualVals[0] == "+refs/heads/*:refs/remotes/origin/*"
+	}
+	if allowedBranch != "" {
+		if key == "branch."+allowedBranch+".remote" {
+			return len(actualVals) == 1 && actualVals[0] == "origin"
+		}
+		if key == "branch."+allowedBranch+".merge" {
+			return len(actualVals) == 1 && actualVals[0] == "refs/heads/"+allowedBranch
+		}
+	}
+	if originURL != "" && strings.HasPrefix(key, "url.") && strings.HasSuffix(key, ".insteadof") {
+		for _, val := range actualVals {
+			if val != originURL {
+				return false
+			}
+		}
+		return true
+	}
+	if strings.HasPrefix(key, "submodule.") {
+		return isExpectedSubmoduleConfigEntry(key, actualVals, loadGitmodules())
+	}
+	return false
 }
 
 func defaultGitTemplateMetadata(ctx context.Context) (hooks map[string]string, infoFiles map[string]string, resultErr error) {

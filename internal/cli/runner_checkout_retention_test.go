@@ -1187,6 +1187,76 @@ func TestRunnerCheckoutRetentionPreservationGuards(t *testing.T) {
 			},
 		},
 		{
+			name: "local branch description in .git/config",
+			setup: func(t *testing.T, _, _, _, clonePath string) (map[string]struct{}, workspace.ProcessSource, func()) {
+				branch := strings.TrimSpace(runDoctorWorkflowSourceGit(t, clonePath, "symbolic-ref", "--short", "HEAD"))
+				runDoctorWorkflowSourceGit(t, clonePath, "config", "--local", "branch."+branch+".description", "operator branch notes\nkeep this description\n")
+				if status := strings.TrimSpace(runDoctorWorkflowSourceGit(t, clonePath, "status", "--porcelain", "--untracked-files=all", "--ignored")); status != "" {
+					t.Fatalf("expected clean status with branch description, got %q", status)
+				}
+				return nil, nil, nil
+			},
+			verifySurvived: func(t *testing.T, _, clonePath string) {
+				branch := strings.TrimSpace(runDoctorWorkflowSourceGit(t, clonePath, "symbolic-ref", "--short", "HEAD"))
+				got := runDoctorWorkflowSourceGit(t, clonePath, "config", "--local", "--get", "branch."+branch+".description")
+				if strings.TrimRight(got, "\r\n") != "operator branch notes\nkeep this description" {
+					t.Fatalf("branch description did not survive: got %q", got)
+				}
+			},
+		},
+		{
+			name: "interrupted staging with local branch description in .git/config",
+			setup: func(t *testing.T, _, origin, workspaceRoot, clonePath string) (map[string]struct{}, workspace.ProcessSource, func()) {
+				staging := createInterruptedStagingFixture(t, workspaceRoot, "branch-description", clonePath, "prj_target", repo, origin, cloneURL)
+				stagedCheckout := filepath.Join(staging, "checkout")
+				branch := strings.TrimSpace(runDoctorWorkflowSourceGit(t, stagedCheckout, "symbolic-ref", "--short", "HEAD"))
+				runDoctorWorkflowSourceGit(t, stagedCheckout, "config", "--local", "branch."+branch+".description", "operator staging branch notes\n")
+				return map[string]struct{}{"prj_target": {}}, nil, nil
+			},
+			verifySurvived: func(t *testing.T, base, _ string) {
+				stagedCheckout := filepath.Join(base, "workspaces", workspace.CheckoutStagingPrefix+"branch-description", "checkout")
+				branch := strings.TrimSpace(runDoctorWorkflowSourceGit(t, stagedCheckout, "symbolic-ref", "--short", "HEAD"))
+				got := runDoctorWorkflowSourceGit(t, stagedCheckout, "config", "--local", "--get", "branch."+branch+".description")
+				if strings.TrimSpace(got) != "operator staging branch notes" {
+					t.Fatalf("interrupted staging branch description did not survive: got %q", got)
+				}
+			},
+		},
+		{
+			name: "commit reachable only through second remote-tracking ref",
+			setup: func(t *testing.T, base, origin, _, clonePath string) (map[string]struct{}, workspace.ProcessSource, func()) {
+				sibling := filepath.Join(base, "sibling")
+				runDoctorWorkflowSourceGit(t, base, "clone", "-q", origin, sibling)
+				if err := os.WriteFile(filepath.Join(sibling, "sibling-only.txt"), []byte("last copy of sibling commit\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				runDoctorWorkflowSourceGit(t, sibling, "add", "sibling-only.txt")
+				runDoctorWorkflowSourceGit(t, sibling, "-c", "user.name=Detent Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", "commit", "-m", "sibling only commit")
+				siblingCommit := strings.TrimSpace(runDoctorWorkflowSourceGit(t, sibling, "rev-parse", "HEAD"))
+				runDoctorWorkflowSourceGit(t, clonePath, "fetch", "-q", sibling, "HEAD:refs/remotes/sibling/main")
+				if err := os.RemoveAll(sibling); err != nil {
+					t.Fatal(err)
+				}
+				if got := strings.TrimSpace(runDoctorWorkflowSourceGit(t, clonePath, "rev-parse", "--verify", "refs/remotes/sibling/main")); got != siblingCommit {
+					t.Fatalf("refs/remotes/sibling/main = %q, want %q", got, siblingCommit)
+				}
+				if status := strings.TrimSpace(runDoctorWorkflowSourceGit(t, clonePath, "status", "--porcelain", "--untracked-files=all", "--ignored")); status != "" {
+					t.Fatalf("expected clean status with second remote-tracking ref, got %q", status)
+				}
+				return nil, nil, nil
+			},
+			verifySurvived: func(t *testing.T, _, clonePath string) {
+				siblingCommit := strings.TrimSpace(runDoctorWorkflowSourceGit(t, clonePath, "rev-parse", "--verify", "refs/remotes/sibling/main"))
+				if siblingCommit == "" {
+					t.Fatal("refs/remotes/sibling/main missing after sweep")
+				}
+				content := runDoctorWorkflowSourceGit(t, clonePath, "show", siblingCommit+":sibling-only.txt")
+				if content != "last copy of sibling commit" {
+					t.Fatalf("sibling commit content = %q, want %q", content, "last copy of sibling commit")
+				}
+			},
+		},
+		{
 			name:        "clean detached runner clone retires",
 			wantRetired: true,
 		},
