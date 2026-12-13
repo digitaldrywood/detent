@@ -828,6 +828,14 @@ type postImplActivityExecution struct {
 	validatorRecorded bool
 	onPrepareFinish   func()
 	headSHA           string
+	recoveredSource   workspace.ChangeSource
+}
+
+func (e *postImplActivityExecution) SetChangeSource(func(context.Context, string, string) (tracker.ChangeSourceCapture, error)) {
+}
+
+func (e *postImplActivityExecution) RecoverChangeSource(context.Context) (workspace.ChangeSource, error) {
+	return e.recoveredSource, nil
 }
 
 func (e *postImplActivityExecution) ObserveRuntime(_ context.Context, observation tracker.NativeRuntimeObservation) error {
@@ -1212,4 +1220,160 @@ func TestRestoredSourceFinalizationReportsFinalizingDuringCommitAndGate(t *testi
 	if phaseDuringFinalizeGate.Phase != "finalizing" || !phaseDuringFinalizeGate.HeartbeatAt.Equal(t0.Add(2*time.Minute)) {
 		t.Fatalf("during RunReviewCommand: runtime = %+v, want phase=finalizing heartbeat=%v", phaseDuringFinalizeGate, t0.Add(2*time.Minute))
 	}
+
+	t.Run("restored_review_without_reusable_validation_step", func(t *testing.T) {
+		t.Parallel()
+		reviewNow := t0
+		version := tracker.ChangeVersion{
+			ID:       "version_1",
+			ChangeID: "chg_1",
+			ChangeVersionInput: tracker.ChangeVersionInput{
+				HeadSHA:   headSHA,
+				BaseSHA:   strings.Repeat("a", 40),
+				RunID:     "run_1",
+				AttemptID: "att_prior",
+				PolicyID:  "policy_1",
+				Source: &tracker.ChangeSource{
+					Format:  "git-bundle",
+					BaseSHA: strings.Repeat("a", 40),
+					HeadSHA: headSHA,
+				},
+				Validation: &gate.CommandResult{
+					Command:  "true",
+					ExitCode: 0,
+					HeadSHA:  headSHA,
+					TreeSHA:  "tree_1",
+				},
+			},
+		}
+		version.Policy.ID = version.PolicyID
+		version.Policy.Gates.AutomatedReview = gate.AutomatedReviewRequired
+		version.Policy.Gates.Validator = true
+		reviewRecovery := tracker.NativeRecovery{
+			Lease: tracker.NativeLease{
+				ID:           "lease_restored_review",
+				FencingToken: 11,
+				PolicyID:     "policy_1",
+			},
+			Issue: tracker.NativeIssue{
+				NativeReference: tracker.NativeReference{
+					WorkItemID: "native",
+					Revision:   1,
+				},
+			},
+			Change: &tracker.NativeChangeReference{
+				ChangeID:  "chg_1",
+				VersionID: "version_1",
+				HeadSHA:   headSHA,
+			},
+			ChangeDetail: &tracker.ChangeDetail{
+				Change: tracker.ChangeRequest{
+					ID:             "chg_1",
+					CurrentVersion: "version_1",
+				},
+				Versions: []tracker.ChangeVersion{version},
+			},
+			Attempts: []tracker.NativeAttempt{
+				{
+					Status: "interrupted",
+					NativeRunData: tracker.NativeRunData{
+						RunID:          "run_1",
+						AttemptID:      "att_prior",
+						PolicyID:       "policy_1",
+						CompletionBody: "Recorded implementation.\n```detent-status\nschema: 1\nstatus: complete\nblockers: []\nhuman_action: null\n```",
+						Disposition: &tracker.NativeDisposition{
+							Status: "complete",
+						},
+						Finalization: &tracker.NativeFinalization{
+							Changed:   true,
+							Reviewed:  false,
+							ChangeID:  "chg_1",
+							VersionID: "version_1",
+							HeadSHA:   headSHA,
+						},
+					},
+				},
+			},
+		}
+
+		reviewExec := &postImplActivityExecution{
+			headSHA:         headSHA,
+			recoveredSource: workspace.ChangeSource{Version: version, VerifiedGit: true},
+		}
+		reviewExec.recovery = reviewRecovery
+
+		var reviewGateObs tracker.NativeRuntimeObservation
+		reviewWS := &postImplActivityWorkspace{
+			completedExecutionWorkspace: completedExecutionWorkspace{
+				retainedExecutionWorkspace: retainedExecutionWorkspace{
+					fakeWorkspaceBackend: &fakeWorkspaceBackend{
+						info: workspace.Info{Path: t.TempDir(), Key: "native", Branch: "native"},
+						recoveryStates: []workspace.RecoveryState{
+							{HeadSHA: headSHA, WorkspaceFingerprint: "restored-review-digest"},
+						},
+					},
+				},
+				onValidation: func() {
+					if reviewGateObs.Phase == "" {
+						reviewGateObs = reviewExec.lastObservation()
+						reviewNow = reviewNow.Add(2 * time.Minute)
+					}
+				},
+			},
+		}
+		var unexpectedImpl bool
+		reviewBackend := &postImplActivityBackend{
+			onTurn: func(_ int, emit func(AgentUpdate) error) error {
+				if reviewExec.lastObservation().Phase == "implementation" {
+					unexpectedImpl = true
+					return errors.New("unexpected implementation turn during restored review")
+				}
+				reviewNow = reviewNow.Add(2 * time.Minute)
+				if err := emit(AgentUpdate{Type: AgentUpdateMessageDelta, Delta: `{"verdict":"pass","score":1.0,"summary":"Passed","criteria_evidence":[]}`}); err != nil {
+					return err
+				}
+				return emit(AgentUpdate{Type: AgentUpdateTurnCompleted, Status: "completed"})
+			},
+		}
+
+		reviewRunner, err := NewRunner(Dependencies{
+			ProcessSource: emptyProcessSource,
+			Now:           func() time.Time { return reviewNow },
+			Store:         &fakeSessionStore{sessionID: 1},
+			Workflow: config.Workflow{Config: config.Config{Gate: gate.Config{
+				Run:             "true",
+				AutomatedReview: gate.AutomatedReviewRequired,
+				Validator:       gate.ValidatorConfig{Enabled: true},
+			}}},
+			Workspace:    reviewWS,
+			AgentBackend: reviewBackend,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		_, err = reviewRunner.Run(t.Context(), RunRequest{
+			Execution:            reviewExec,
+			Issue:                connector.Issue{ID: "native", Identifier: "native#1", State: "In Progress"},
+			Mode:                 RunModeImplement,
+			WorkAttemptID:        43,
+			Generation:           4,
+			DeferExecutionFinish: true,
+		})
+		if err != nil {
+			t.Fatalf("Run() error = %v", err)
+		}
+		if unexpectedImpl || reviewBackend.turns != 2 {
+			t.Fatalf("provider turns = %d (unexpectedImpl=%v), want 2 (review + validation only)", reviewBackend.turns, unexpectedImpl)
+		}
+		if reviewWS.finalizationCalls != 0 {
+			t.Fatalf("FinalizeNativeWork calls = %d, want 0 for reviewOnly recovery", reviewWS.finalizationCalls)
+		}
+		if reviewExec.sourceValidations != 1 {
+			t.Fatalf("source validations = %d, want 1 when no reusable validation step exists", reviewExec.sourceValidations)
+		}
+		if reviewGateObs.Phase != "finalizing" {
+			t.Fatalf("during restored review RunReviewCommand: runtime = %+v, want phase=finalizing", reviewGateObs)
+		}
+	})
 }

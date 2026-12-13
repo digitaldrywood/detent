@@ -1084,7 +1084,7 @@ func (r *Runner) prepareExecutionCompletion(ctx context.Context, req RunRequest,
 	if req.Execution == nil {
 		return !req.retainCheckpoint, nil
 	}
-	if req.finalizeNativeWork && !req.reviewOnly && !req.retainCheckpoint {
+	if req.finalizeNativeWork && !req.retainCheckpoint {
 		req.activityProfile.SetRuntimePhase("")
 		if err := r.observeRuntimePhase(ctx, req.Execution, req.WorkAttemptID, req.Generation, "finalizing", time.Time{}); err != nil && r.logger != nil {
 			r.logger.Warn("native runtime observation unavailable", "issue_id", req.Issue.ID, "error", err)
@@ -1097,7 +1097,7 @@ func (r *Runner) prepareExecutionCompletion(ctx context.Context, req RunRequest,
 		}()
 	}
 	finalizationPhase := nativeRuntimePhase(req)
-	if req.finalizeNativeWork && !req.reviewOnly && !req.retainCheckpoint {
+	if req.finalizeNativeWork && !req.retainCheckpoint {
 		finalizationPhase = "finalizing"
 	}
 	if finalizationPhase != nativeRuntimePhase(req) {
@@ -1194,7 +1194,10 @@ func (r *Runner) prepareExecutionCompletion(ctx context.Context, req RunRequest,
 						if runErr != nil {
 							err = runErr
 						} else if receipt.ExitCode != 0 {
-							attributeCommandFailure(ctx, commands, info, validationIssue, issue.BaseRef, &receipt)
+							baseCtx, baseCancel := context.WithCancel(ctx)
+							baseCtx = r.withCommandOutputActivity(baseCtx, req, baseCancel)
+							attributeCommandFailure(baseCtx, commands, info, validationIssue, issue.BaseRef, &receipt)
+							baseCancel()
 							receipt.Stage = gate.StageSourceFinalization
 							receipt = tracker.PublicGateResult(receipt)
 							err = &workspace.ValidationError{Stage: workspace.ValidationStageSourceFinalization, Result: receipt, Output: receipt.Output, Err: fmt.Errorf("exit status %d", receipt.ExitCode)}
@@ -1323,7 +1326,7 @@ func (r *Runner) prepareExecutionCompletion(ctx context.Context, req RunRequest,
 	if completionErr != nil || checkpoint.WorktreeState != "clean" || req.retainCheckpoint || ctx.Err() != nil {
 		return false, errors.Join(completionErr, context.Cause(ctx))
 	}
-	if req.finalizeNativeWork && !req.reviewOnly && !req.retainCheckpoint {
+	if req.finalizeNativeWork && !req.retainCheckpoint {
 		if obsErr := r.observeRuntimePhase(ctx, req.Execution, req.WorkAttemptID, req.Generation, "finalizing", time.Time{}); obsErr != nil && r.logger != nil {
 			r.logger.Warn("native runtime observation unavailable", "issue_id", req.Issue.ID, "error", obsErr)
 		}

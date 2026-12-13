@@ -975,6 +975,7 @@ type silentReviewWorkspace struct {
 	info               workspace.Info
 	headSHA            string
 	onRunReviewCommand func(ctx context.Context, command string) (gate.CommandResult, error)
+	onRunBaseCommand   func(ctx context.Context, base, command string) (gate.CommandResult, error)
 }
 
 func (w *silentReviewWorkspace) Create(context.Context, workspace.Issue) (workspace.Info, error) {
@@ -1005,6 +1006,12 @@ func (w *silentReviewWorkspace) RunReviewCommand(ctx context.Context, _ workspac
 		return w.onRunReviewCommand(ctx, command)
 	}
 	return gate.CommandResult{Command: command, HeadSHA: w.headSHA, TreeSHA: strings.Repeat("c", 40)}, nil
+}
+func (w *silentReviewWorkspace) RunBaseCommand(ctx context.Context, _ workspace.Info, _ workspace.Issue, base, command string) (gate.CommandResult, error) {
+	if w.onRunBaseCommand != nil {
+		return w.onRunBaseCommand(ctx, base, command)
+	}
+	return gate.CommandResult{Command: command, HeadSHA: base, ExitCode: 1}, nil
 }
 
 type silentReviewExecution struct {
@@ -1724,6 +1731,192 @@ func TestClaimStateFinalizationLocalGateOutputAndSilence(t *testing.T) {
 			}
 
 			<-runDone
+		})
+	})
+
+	t.Run("base_reproduction_output_keeps_claim_alive", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			t0 := time.Now().UTC()
+			const leaseTTL = 10 * time.Minute
+			headSHA := strings.Repeat("b", 40)
+
+			ctx, cancel := context.WithCancelCause(t.Context())
+			defer cancel(nil)
+
+			supported := true
+			worker := tracker.NativeAttemptWorker{
+				PID:       4242,
+				PGID:      4242,
+				StartedAt: t0,
+				StartKey:  "start-4242",
+			}
+			e := &nativeExecution{
+				scheduler: &executionAuthority{
+					leaseTTL: leaseTTL,
+					now:      func() time.Time { return time.Now().UTC() },
+				},
+				worker:             &worker,
+				cancel:             cancel,
+				supervisorCause:    func() error { return context.Cause(ctx) },
+				runtimeSupported:   &supported,
+				runtimePublishedAt: t0,
+				data: tracker.NativeRunData{
+					Runtime: &tracker.NativeRuntimeObservation{
+						Phase:       "implementation",
+						HeartbeatAt: t0,
+						Phases:      []tracker.NativePhase{{Name: "implementation", StartedAt: t0}},
+					},
+				},
+			}
+
+			gateStarted := make(chan struct{})
+			emitCandidate := make(chan struct{}, 1)
+			baseStarted := make(chan struct{})
+			emitBase := make(chan struct{}, 1)
+			finishBase := make(chan struct{})
+			var candidateCalls int
+			ws := &silentReviewWorkspace{
+				info:    workspace.Info{Path: t.TempDir(), Key: "native", Branch: "native"},
+				headSHA: headSHA,
+				onRunReviewCommand: func(cmdCtx context.Context, command string) (gate.CommandResult, error) {
+					observe := reviewcommand.OutputActivityObserverFromContext(cmdCtx)
+					if observe == nil {
+						return gate.CommandResult{}, errors.New("missing command output activity observer")
+					}
+					candidateCalls++
+					if candidateCalls > 1 {
+						return gate.CommandResult{
+							Command: command,
+							HeadSHA: headSHA,
+							TreeSHA: strings.Repeat("c", 40),
+						}, nil
+					}
+					close(gateStarted)
+					select {
+					case <-cmdCtx.Done():
+						return gate.CommandResult{}, cmdCtx.Err()
+					case <-emitCandidate:
+						observe()
+					}
+					return gate.CommandResult{
+						Command:  command,
+						HeadSHA:  headSHA,
+						TreeSHA:  strings.Repeat("c", 40),
+						ExitCode: 1,
+						Output:   "candidate gate failed",
+					}, nil
+				},
+				onRunBaseCommand: func(baseCtx context.Context, base, command string) (gate.CommandResult, error) {
+					observe := reviewcommand.OutputActivityObserverFromContext(baseCtx)
+					close(baseStarted)
+					for {
+						select {
+						case <-baseCtx.Done():
+							return gate.CommandResult{}, baseCtx.Err()
+						case <-emitBase:
+							if observe != nil {
+								observe()
+							}
+						case <-finishBase:
+							return gate.CommandResult{
+								Command:  command,
+								HeadSHA:  base,
+								ExitCode: 1,
+								Output:   "base gate failed",
+							}, nil
+						}
+					}
+				},
+			}
+			r, err := runner.NewRunner(runner.Dependencies{
+				ProcessSource: func(context.Context, string) ([]int, error) { return nil, nil },
+				Workflow: config.Workflow{
+					Config: config.Config{
+						Agent: config.Agent{
+							MaxSessionDurationMS: int((30 * time.Minute).Milliseconds()),
+						},
+						Gate: gate.Config{
+							Run:             "make check-landing",
+							AutomatedReview: gate.AutomatedReviewOff,
+							Validator:       gate.ValidatorConfig{Enabled: false},
+						},
+					},
+					Prompt: "Implement the change",
+				},
+				Workspace:    ws,
+				AgentBackend: &silentReviewAgent{started: make(chan struct{}), activitySent: make(chan struct{})},
+			})
+			if err != nil {
+				t.Fatalf("NewRunner() error = %v", err)
+			}
+
+			exec := &silentReviewExecution{exec: e, headSHA: headSHA}
+			runDone := make(chan error, 1)
+			go func() {
+				_, runErr := r.Run(ctx, runner.RunRequest{
+					Execution: exec,
+					Mode:      runner.RunModeImplement,
+					Issue: connector.Issue{
+						ID:          "wi_example",
+						Identifier:  "prj_example#1",
+						State:       "In Progress",
+						Description: "## Acceptance criteria\n- Verify base reproduction output keeps finalizing alive",
+					},
+				})
+				runDone <- runErr
+			}()
+			t.Cleanup(func() {
+				cancel(errors.New("test cleanup"))
+			})
+
+			select {
+			case <-gateStarted:
+			case err := <-runDone:
+				t.Fatalf("r.Run exited before gate started: %v", err)
+			}
+			synctest.Wait()
+
+			time.Sleep(2 * time.Minute)
+			synctest.Wait()
+			emitCandidate <- struct{}{}
+			synctest.Wait()
+
+			select {
+			case <-baseStarted:
+			case err := <-runDone:
+				t.Fatalf("r.Run exited before base reproduction started: %v", err)
+			}
+			synctest.Wait()
+
+			for range 4 {
+				time.Sleep(3 * time.Minute)
+				synctest.Wait()
+				emitBase <- struct{}{}
+				synctest.Wait()
+				state, err := e.ClaimState(t.Context())
+				if err != nil {
+					t.Fatalf("ClaimState() error = %v", err)
+				}
+				if state.Override != 1 || ctx.Err() != nil {
+					t.Fatalf("active base reproduction with output expired at %v: override=%d cause=%v", time.Now().UTC().Sub(t0), state.Override, context.Cause(ctx))
+				}
+				e.mu.Lock()
+				gotPhase := e.data.Runtime.Phase
+				gotHeartbeat := e.data.Runtime.HeartbeatAt
+				e.mu.Unlock()
+				if gotPhase != "finalizing" {
+					t.Fatalf("phase during base reproduction = %q, want %q", gotPhase, "finalizing")
+				}
+				if !gotHeartbeat.Equal(time.Now().UTC()) {
+					t.Fatalf("HeartbeatAt after base output = %v, want %v", gotHeartbeat, time.Now().UTC())
+				}
+			}
+
+			close(finishBase)
+			synctest.Wait()
+			if runErr := <-runDone; runErr != nil {
+				t.Fatalf("r.Run() error after base reproduction = %v", runErr)
+			}
 		})
 	})
 }
