@@ -194,7 +194,7 @@ func (s *session) ReplaceRunnerUpdateObservation(ctx context.Context, runnerID s
 	if err != nil {
 		return err
 	}
-	return runnerfleet.ReplaceRunnerUpdateObservationTracked(ctx, s.transactionHandle(), identity, runnerID, observation, s.activeRunnerChangeTracker())
+	return runnerfleet.ReplaceRunnerUpdateObservationTracked(ctx, s.transactionHandle(), identity, runnerID, observation, s.changeClock(), s.activeRunnerChangeTracker())
 }
 
 func (s *session) SetRunnerUrgentUpdate(ctx context.Context, expectedRevision int64, requestID string, now time.Time) error {

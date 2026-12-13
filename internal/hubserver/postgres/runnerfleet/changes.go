@@ -458,7 +458,7 @@ func trimRunnerDeltas(ctx context.Context, tx pgcore.Transaction, head int64, li
 	return len(ctids), nil
 }
 
-func ReplaceRunnerUpdateObservationTracked(ctx context.Context, tx pgcore.Transaction, identity runnerstore.Identity, runnerID string, observation *runnerauth.UpdateObservation, tracker *ChangeTracker) error {
+func ReplaceRunnerUpdateObservationTracked(ctx context.Context, tx pgcore.Transaction, identity runnerstore.Identity, runnerID string, observation *runnerauth.UpdateObservation, now time.Time, tracker *ChangeTracker) error {
 	var prevVersion string
 	var prevVerified bool
 	if tracker != nil {
@@ -480,6 +480,14 @@ func ReplaceRunnerUpdateObservationTracked(ctx context.Context, tx pgcore.Transa
 	}
 	if prevVerified != nextVerified || (nextVerified && prevVersion != nextVersion) {
 		tracker.MarkVerifiedRelease(runnerID, nextVersion)
+		credRevoked, credCreatedAt, credExpiresAt, err := runnerTokenStatus(ctx, tx, identity.TokenID, identity.CreatedAt)
+		if err != nil {
+			return err
+		}
+		currentConn := runnerstore.ObserveConnectionStatus(identity.LastHeartbeatAt, identity.ExpiresAt, identity.RemovedAt, credRevoked, credCreatedAt, credExpiresAt, now)
+		if currentConn != "online" {
+			tracker.MarkPriorConnectionStatus(runnerID, currentConn)
+		}
 	}
 	return nil
 }

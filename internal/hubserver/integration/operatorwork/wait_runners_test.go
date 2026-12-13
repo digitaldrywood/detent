@@ -1052,8 +1052,18 @@ func TestWaitForRunnerChangesOfflineAndReconnect(t *testing.T) {
 		t.Fatal(err)
 	}
 	r6Replayed := decodeRunnerWaitMCPResult(t, r6ReplayReply)
-	if !r6Replayed.ResyncRequired || r6Replayed.ResyncReason != "history_gap" || r6Replayed.Cursor == "" || len(r6Replayed.Changes) != 0 {
-		t.Fatalf("offline-release-reconnect replay = %+v, want resync_required=true reason=history_gap with usable cursor", r6Replayed)
+	if r6Replayed.ResyncRequired {
+		if r6Replayed.ResyncReason != "history_gap" || r6Replayed.Cursor == "" || len(r6Replayed.Changes) != 0 {
+			t.Fatalf("offline-release-reconnect replay = %+v, want resync_required=true reason=history_gap with usable cursor", r6Replayed)
+		}
+	} else {
+		if len(r6Replayed.Changes) != 3 ||
+			r6Replayed.Changes[0].ConnectionStatus != "offline" || r6Replayed.Changes[0].VerifiedRunningRelease != "0.210.0" || !slices.Contains(r6Replayed.Changes[0].ChangedFields, "connection_status") ||
+			r6Replayed.Changes[1].ConnectionStatus != "offline" || r6Replayed.Changes[1].VerifiedRunningRelease != "0.211.0" || !slices.Contains(r6Replayed.Changes[1].ChangedFields, "verified_running_release") ||
+			r6Replayed.Changes[2].ConnectionStatus != "online" || r6Replayed.Changes[2].VerifiedRunningRelease != "0.211.0" || !slices.Contains(r6Replayed.Changes[2].ChangedFields, "connection_status") ||
+			r6Replayed.Changes[0].Sequence >= r6Replayed.Changes[1].Sequence || r6Replayed.Changes[1].Sequence >= r6Replayed.Changes[2].Sequence {
+			t.Fatalf("offline-release-reconnect replay = %+v, want ordered offline/0.210.0 -> offline/0.211.0 -> online/0.211.0 or history_gap", r6Replayed)
+		}
 	}
 	r6AfterReply, err := waitMCPCallWithContext(t.Context(), h.Handler(), mcpPath, token, operatortool.WaitForChangesArguments{
 		RunnerIDs:      []string{r6.runnerID},
@@ -1066,6 +1076,109 @@ func TestWaitForRunnerChangesOfflineAndReconnect(t *testing.T) {
 	r6After := decodeRunnerWaitMCPResult(t, r6AfterReply)
 	if r6After.ResyncRequired || len(r6After.Changes) != 0 {
 		t.Fatalf("after r6 resync = %+v, want idle", r6After)
+	}
+
+	for _, fillerRows := range []int{199, 198} {
+		r7 := seedWaitRunner(t, h, fmt.Sprintf("offline_release_page_%d", fillerRows), 2, "0.210.0")
+		r7Filler := seedWaitRunner(t, h, fmt.Sprintf("offline_release_filler_%d", fillerRows), 2, "0.210.0")
+		r7BootReply, err := waitMCPCallWithContext(t.Context(), h.Handler(), mcpPath, token, operatortool.WaitForChangesArguments{
+			RunnerIDs:      []string{r7.runnerID, r7Filler.runnerID},
+			TimeoutSeconds: &zero,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		r7Boot := decodeRunnerWaitMCPResult(t, r7BootReply)
+
+		for i := range fillerRows {
+			nextCap := int64(3 - (i % 2))
+			if err := h.Repository.WriteTenant(t.Context(), h.Primary, corestore.Serving, func(w tenantstore.Writer) error {
+				id, err := w.RunnerIdentity(t.Context(), r7Filler.runnerID)
+				if err != nil {
+					return err
+				}
+				id.CapacityLimit = nextCap
+				return w.UpdateRunnerRouting(t.Context(), id.Revision, id)
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		clk.Advance(runnerauth.HeartbeatTimeout + time.Second)
+		if err := h.Repository.WriteTenant(t.Context(), h.Primary, corestore.Serving, func(w tenantstore.Writer) error {
+			return w.ReplaceRunnerUpdateObservation(t.Context(), r7.runnerID, makeVerifiedUpdateObservation("0.211.0", clk.Now()))
+		}); err != nil {
+			t.Fatal(err)
+		}
+		clk.Advance(10 * time.Second)
+		if err := h.Repository.WriteTenant(t.Context(), h.Primary, corestore.Serving, func(w tenantstore.Writer) error {
+			id, err := w.RunnerIdentity(t.Context(), r7.runnerID)
+			if err != nil {
+				return err
+			}
+			id.LastHeartbeatAt = clk.Now()
+			return w.UpdateRunnerIdentity(t.Context(), id)
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		cursor := r7Boot.Cursor
+		var r7Changes []operatortool.RunnerChange
+		resynced := false
+		for page := 0; page < 4; page++ {
+			pageReply, err := waitMCPCallWithContext(t.Context(), h.Handler(), mcpPath, token, operatortool.WaitForChangesArguments{
+				RunnerIDs:      []string{r7.runnerID, r7Filler.runnerID},
+				Cursor:         cursor,
+				TimeoutSeconds: &zero,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			pageResult := decodeRunnerWaitMCPResult(t, pageReply)
+			if pageResult.ResyncRequired {
+				if pageResult.ResyncReason != "history_gap" || pageResult.Cursor == "" || len(pageResult.Changes) != 0 {
+					t.Fatalf("filler=%d page=%d resync = %+v, want history_gap with usable cursor and no changes", fillerRows, page, pageResult)
+				}
+				for _, ch := range r7Changes {
+					if ch.VerifiedRunningRelease == "0.211.0" && ch.ConnectionStatus == "online" {
+						t.Fatalf("filler=%d emitted stale online release before history_gap: %+v", fillerRows, r7Changes)
+					}
+				}
+				cursor = pageResult.Cursor
+				resynced = true
+				break
+			}
+			for _, ch := range pageResult.Changes {
+				if ch.RunnerID == r7.runnerID {
+					r7Changes = append(r7Changes, ch)
+				}
+			}
+			cursor = pageResult.Cursor
+			if !pageResult.HasMore {
+				break
+			}
+		}
+		if !resynced {
+			if len(r7Changes) != 3 ||
+				r7Changes[0].ConnectionStatus != "offline" || r7Changes[0].VerifiedRunningRelease != "0.210.0" || !slices.Contains(r7Changes[0].ChangedFields, "connection_status") ||
+				r7Changes[1].ConnectionStatus != "offline" || r7Changes[1].VerifiedRunningRelease != "0.211.0" || !slices.Contains(r7Changes[1].ChangedFields, "verified_running_release") ||
+				r7Changes[2].ConnectionStatus != "online" || r7Changes[2].VerifiedRunningRelease != "0.211.0" || !slices.Contains(r7Changes[2].ChangedFields, "connection_status") ||
+				r7Changes[0].Sequence >= r7Changes[1].Sequence || r7Changes[1].Sequence >= r7Changes[2].Sequence {
+				t.Fatalf("filler=%d r7 cross-page replay = %+v, want ordered offline/0.210.0 -> offline/0.211.0 -> online/0.211.0", fillerRows, r7Changes)
+			}
+		}
+		afterReply, err := waitMCPCallWithContext(t.Context(), h.Handler(), mcpPath, token, operatortool.WaitForChangesArguments{
+			RunnerIDs:      []string{r7.runnerID, r7Filler.runnerID},
+			Cursor:         cursor,
+			TimeoutSeconds: &zero,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		after := decodeRunnerWaitMCPResult(t, afterReply)
+		if after.ResyncRequired || len(after.Changes) != 0 {
+			t.Fatalf("filler=%d after cross-page replay = %+v, want idle", fillerRows, after)
+		}
 	}
 }
 
