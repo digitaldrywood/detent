@@ -1043,8 +1043,8 @@ func TestNativePostImplementationStagesReportActivePhasesAndActivity(t *testing.
 	if phaseDuringFinalizeCommit.Phase != "finalizing" || !phaseDuringFinalizeCommit.HeartbeatAt.Equal(t0.Add(1*time.Minute)) {
 		t.Fatalf("during FinalizeNativeWork: runtime = %+v, want phase=finalizing heartbeat=%v", phaseDuringFinalizeCommit, t0.Add(1*time.Minute))
 	}
-	if phaseDuringFinalizeGate.Phase != "finalizing" || !phaseDuringFinalizeGate.HeartbeatAt.Equal(t0.Add(1*time.Minute)) {
-		t.Fatalf("during RunReviewCommand: runtime = %+v, want phase=finalizing heartbeat=%v", phaseDuringFinalizeGate, t0.Add(1*time.Minute))
+	if phaseDuringFinalizeGate.Phase != "finalizing" || !phaseDuringFinalizeGate.HeartbeatAt.Equal(t0.Add(3*time.Minute)) {
+		t.Fatalf("during RunReviewCommand: runtime = %+v, want phase=finalizing heartbeat=%v", phaseDuringFinalizeGate, t0.Add(3*time.Minute))
 	}
 	if len(prepareFinishObservations) == 0 || prepareFinishObservations[0].Phase != "finalizing" || !prepareFinishObservations[0].HeartbeatAt.Equal(t0.Add(5*time.Minute)) {
 		t.Fatalf("during initial PrepareFinish: observations = %+v, want first phase=finalizing heartbeat=%v", prepareFinishObservations, t0.Add(5*time.Minute))
@@ -1206,10 +1206,10 @@ func TestRestoredSourceFinalizationReportsFinalizingDuringCommitAndGate(t *testi
 	if ws.finalizationCalls != 1 || execution.sourceValidations != 1 {
 		t.Fatalf("host finalization calls = (%d, %d), want (1, 1)", ws.finalizationCalls, execution.sourceValidations)
 	}
-	if phaseDuringFinalizeCommit.Phase != "finalizing" {
-		t.Fatalf("during FinalizeNativeWork: runtime = %+v, want phase=finalizing", phaseDuringFinalizeCommit)
+	if phaseDuringFinalizeCommit.Phase != "finalizing" || !phaseDuringFinalizeCommit.HeartbeatAt.Equal(t0) {
+		t.Fatalf("during FinalizeNativeWork: runtime = %+v, want phase=finalizing heartbeat=%v", phaseDuringFinalizeCommit, t0)
 	}
-	if phaseDuringFinalizeGate.Phase != "finalizing" {
-		t.Fatalf("during RunReviewCommand: runtime = %+v, want phase=finalizing", phaseDuringFinalizeGate)
+	if phaseDuringFinalizeGate.Phase != "finalizing" || !phaseDuringFinalizeGate.HeartbeatAt.Equal(t0.Add(2*time.Minute)) {
+		t.Fatalf("during RunReviewCommand: runtime = %+v, want phase=finalizing heartbeat=%v", phaseDuringFinalizeGate, t0.Add(2*time.Minute))
 	}
 }

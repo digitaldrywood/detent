@@ -1167,7 +1167,14 @@ func (r *Runner) prepareExecutionCompletion(ctx context.Context, req RunRequest,
 							} else if r.remoteCheckClient != nil && strings.TrimSpace(info.Path) != "" {
 								receipt, runErr = r.runRemoteValidationCommand(ctx, &req, info, validationIssue, command)
 							} else {
-								receipt, runErr = commands.RunReviewCommand(ctx, info, validationIssue, command)
+								if err := r.observeRuntimePhase(ctx, req.Execution, req.WorkAttemptID, req.Generation, finalizationPhase, time.Time{}); errors.Is(err, ErrExecutionAuthorityUnavailable) {
+									runErr = err
+								} else {
+									if err != nil && r.logger != nil {
+										r.logger.Warn("native runtime observation unavailable", "issue_id", req.Issue.ID, "error", err)
+									}
+									receipt, runErr = commands.RunReviewCommand(ctx, info, validationIssue, command)
+								}
 							}
 						}
 						if !receipt.StartedAt.IsZero() {

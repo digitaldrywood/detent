@@ -420,6 +420,34 @@ func (r *Runner) handleRunRemoteCheck(ctx context.Context, req *RunRequest, call
 	return AgentToolResult{Content: string(encoded), Success: true}, nil
 }
 
+type remoteCheckProgress struct {
+	status             string
+	attempt            int
+	claimedByRunnerID  string
+	startedAt          time.Time
+	outputSummary      string
+	outputTruncated    bool
+	artifactID         string
+	failureAttribution string
+}
+
+func remoteCheckProgressSnapshot(job tracker.RemoteCheckJob) remoteCheckProgress {
+	var startedAt time.Time
+	if job.StartedAt != nil {
+		startedAt = job.StartedAt.UTC()
+	}
+	return remoteCheckProgress{
+		status:             job.Status,
+		attempt:            job.Attempt,
+		claimedByRunnerID:  job.ClaimedByRunnerID,
+		startedAt:          startedAt,
+		outputSummary:      job.OutputSummary,
+		outputTruncated:    job.OutputTruncated,
+		artifactID:         job.ArtifactID,
+		failureAttribution: job.FailureAttribution,
+	}
+}
+
 func (r *Runner) remoteCheckPollHeartbeat(ctx context.Context, cancel context.CancelFunc, req *RunRequest, phase string) func(context.Context, tracker.RemoteCheckJob) {
 	if req == nil || req.Execution == nil {
 		return nil
@@ -436,15 +464,25 @@ func (r *Runner) remoteCheckPollHeartbeat(ctx context.Context, cancel context.Ca
 	if nowFn == nil {
 		nowFn = func() time.Time { return time.Now().UTC() }
 	}
-	lastBeat := nowFn()
-	emit(ctx, lastBeat)
-	return func(pollCtx context.Context, _ tracker.RemoteCheckJob) {
+	lastActivity := nowFn()
+	lastEmit := lastActivity
+	lastProgress := remoteCheckProgress{status: tracker.RemoteCheckJobStatusQueued}
+	emit(ctx, lastActivity)
+	return func(pollCtx context.Context, job tracker.RemoteCheckJob) {
 		now := nowFn()
-		if now.Sub(lastBeat) < remoteCheckHeartbeatInterval {
+		progress := remoteCheckProgressSnapshot(job)
+		if progress != lastProgress {
+			lastProgress = progress
+			lastActivity = now
+			lastEmit = now
+			emit(pollCtx, lastActivity)
 			return
 		}
-		lastBeat = now
-		emit(pollCtx, now)
+		if now.Sub(lastEmit) < remoteCheckHeartbeatInterval {
+			return
+		}
+		lastEmit = now
+		emit(pollCtx, lastActivity)
 	}
 }
 

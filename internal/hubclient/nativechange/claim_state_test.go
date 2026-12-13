@@ -863,8 +863,12 @@ func TestClaimStatePostImplementationFinalizationActivityAndStaleDetection(t *te
 		phase           string
 		openHandoff     bool
 		preparedOutcome string
+		hostOperation   bool
+		holdLock        bool
 	}{
 		{name: "finalizing", phase: "finalizing", preparedOutcome: "succeeded"},
+		{name: "finalizing_before_prepare_finish", phase: "finalizing", hostOperation: true},
+		{name: "finalizing_before_prepare_finish_contended", phase: "finalizing", hostOperation: true, holdLock: true},
 		{name: "security_audit", phase: "security_audit", preparedOutcome: "succeeded"},
 		{name: "review", phase: "review", preparedOutcome: "succeeded"},
 		{name: "review_open_handoff", phase: "review", openHandoff: true},
@@ -920,6 +924,13 @@ func TestClaimStatePostImplementationFinalizationActivityAndStaleDetection(t *te
 			}
 			if e.data.Runtime.Phase != phase || !e.data.Runtime.HeartbeatAt.Equal(now) {
 				t.Fatalf("runtime = %+v, want phase=%q heartbeat=%v", e.data.Runtime, phase, now)
+			}
+			if tc.hostOperation {
+				e.HostOperation("workspace.finalize_native_work", now, nil, true)
+			}
+			if tc.holdLock {
+				e.mu.Lock()
+				t.Cleanup(func() { e.mu.Unlock() })
 			}
 
 			// Active phase observation keeps the worker renewable past the original implementation deadline.

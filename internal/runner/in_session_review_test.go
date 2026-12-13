@@ -458,15 +458,52 @@ func TestRemoteCheckPollHeartbeat(t *testing.T) {
 	}
 
 	now = base.Add(remoteCheckHeartbeatInterval - time.Second)
-	onPoll(ctx, tracker.RemoteCheckJob{Status: tracker.RemoteCheckJobStatusRunning})
+	onPoll(ctx, tracker.RemoteCheckJob{Status: tracker.RemoteCheckJobStatusQueued})
 	if len(exec.observed) != 1 {
-		t.Fatalf("heartbeat emitted before interval elapsed: %+v", exec.observed)
+		t.Fatalf("heartbeat emitted before interval elapsed for unchanged queued job: %+v", exec.observed)
 	}
 
 	now = base.Add(remoteCheckHeartbeatInterval)
-	onPoll(ctx, tracker.RemoteCheckJob{Status: tracker.RemoteCheckJobStatusRunning})
-	if len(exec.observed) != 2 || !exec.observed[1].HeartbeatAt.Equal(now) {
-		t.Fatalf("expected heartbeat after interval, got %+v", exec.observed)
+	onPoll(ctx, tracker.RemoteCheckJob{Status: tracker.RemoteCheckJobStatusQueued})
+	if len(exec.observed) != 2 || !exec.observed[1].HeartbeatAt.Equal(base) {
+		t.Fatalf("unchanged queued job must preserve HeartbeatAt=%v, got %+v", base, exec.observed)
+	}
+
+	startedAt := base.Add(2 * time.Minute)
+	now = startedAt
+	runningJob := tracker.RemoteCheckJob{
+		Status:            tracker.RemoteCheckJobStatusRunning,
+		Attempt:           1,
+		ClaimedByRunnerID: "runner_sprite_1",
+		StartedAt:         &startedAt,
+		UpdatedAt:         startedAt,
+	}
+	onPoll(ctx, runningJob)
+	if len(exec.observed) != 3 || !exec.observed[2].HeartbeatAt.Equal(startedAt) {
+		t.Fatalf("transition to running must advance HeartbeatAt to %v, got %+v", startedAt, exec.observed)
+	}
+
+	for step := 1; step <= 12; step++ {
+		now = startedAt.Add(time.Duration(step) * time.Minute)
+		leaseExpires := now.Add(5 * time.Minute)
+		renewedOnly := runningJob
+		renewedOnly.LeaseExpiresAt = &leaseExpires
+		renewedOnly.UpdatedAt = now
+		onPoll(ctx, renewedOnly)
+		last := exec.observed[len(exec.observed)-1]
+		if !last.HeartbeatAt.Equal(startedAt) {
+			t.Fatalf("step %d: identical running job with lease renewal only moved HeartbeatAt to %v, want preserved %v", step, last.HeartbeatAt, startedAt)
+		}
+	}
+
+	now = startedAt.Add(13 * time.Minute)
+	retriedJob := runningJob
+	retriedJob.Attempt = 2
+	retriedJob.ClaimedByRunnerID = "runner_sprite_2"
+	onPoll(ctx, retriedJob)
+	last := exec.observed[len(exec.observed)-1]
+	if !last.HeartbeatAt.Equal(now) {
+		t.Fatalf("observed retry progress must advance HeartbeatAt to %v, got %+v", now, last)
 	}
 	if ctx.Err() != nil {
 		t.Fatalf("context cancelled unexpectedly: %v", ctx.Err())
@@ -474,7 +511,7 @@ func TestRemoteCheckPollHeartbeat(t *testing.T) {
 
 	exec.err = ErrExecutionAuthorityUnavailable
 	now = now.Add(remoteCheckHeartbeatInterval)
-	onPoll(ctx, tracker.RemoteCheckJob{Status: tracker.RemoteCheckJobStatusRunning})
+	onPoll(ctx, retriedJob)
 	if ctx.Err() == nil {
 		t.Fatal("expected context cancellation on ErrExecutionAuthorityUnavailable")
 	}

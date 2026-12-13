@@ -53,7 +53,8 @@ func (e *nativeExecution) syncDeadlineSnapshotLocked() {
 	prepared := e.preparedOutcome != ""
 	liveReview := e.settled && e.change != nil && e.change.VersionID != "" && e.data.Outcome == ""
 	completed := observation != nil && observation.Phase == "completed"
-	finalizing := pending || prepared || liveReview || completed || outage
+	finalizingPhase := observation != nil && observation.Phase == "finalizing"
+	finalizing := pending || prepared || liveReview || completed || finalizingPhase || outage
 	deadline := e.completionDeadline(observation)
 	e.deadlineSnapshot.Store(&finalizationDeadlineSnapshot{
 		deadline:   deadline,
@@ -243,7 +244,8 @@ func (e *nativeExecution) ClaimState(ctx context.Context) (executioncontract.Exe
 	outage := !e.completionOutageDeadline.IsZero()
 	liveReview := reviewing && e.settled && e.change != nil && e.change.VersionID != "" && e.data.Outcome == ""
 	completedOwner := (controller || localWorker) && observation != nil && observation.Phase == "completed"
-	lifecycle := e.classifyLifecycle(lost, pending, prepared, liveReview, completedOwner)
+	finalizingOwner := (controller || localWorker) && observation != nil && observation.Phase == "finalizing"
+	lifecycle := e.classifyLifecycle(lost, pending, prepared, liveReview, completedOwner || finalizingOwner)
 	if lifecycle == executionLifecycleRunning {
 		if opActive {
 			e.mu.Unlock()
@@ -299,6 +301,24 @@ func (e *nativeExecution) ClaimState(ctx context.Context) (executioncontract.Exe
 			e.cancelExecution(errors.Join(runner.ErrWorkerProcessReap, errors.New("completion finalization deadline expired")))
 		}
 		return executioncontract.ExecutionState{Override: -1}, err
+	}
+	if finalizingOwner {
+		deadline := e.completionDeadline(observation)
+		if !deadline.IsZero() && !now.Before(deadline) {
+			e.mu.Unlock()
+			if controller {
+				e.cancelExecution(errors.Join(runner.ErrWorkerProcessReap, errors.New("finalization deadline expired")))
+			}
+			return executioncontract.ExecutionState{Override: -1}, nil
+		}
+		e.mu.Unlock()
+		if !opActive && controller {
+			if worker, dead, reason := e.activeWorkerDead(now, observation, localWorker); dead && e.confirmActiveWorkerStillLive(worker, now) {
+				e.cancelExecution(errors.Join(runner.ErrWorkerProcessReap, reason))
+				return executioncontract.ExecutionState{Override: -1}, nil
+			}
+		}
+		return executioncontract.ExecutionState{Override: 1}, nil
 	}
 	if completedOwner {
 		deadline := e.completionDeadline(observation)
