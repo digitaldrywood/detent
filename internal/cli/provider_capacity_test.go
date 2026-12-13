@@ -1341,6 +1341,34 @@ func TestParseClaudeCommandProfileHomeOverride(t *testing.T) {
 			wantDisable: false,
 		},
 		{
+			name:        "leading HOME assignment expands into subsequent CLAUDE_CONFIG_DIR variable",
+			command:     fmt.Sprintf(`HOME=%q CLAUDE_CONFIG_DIR="$HOME/.claude" claude`, homeB),
+			ambientEnv:  map[string]string{"HOME": homeA},
+			wantDir:     filepath.Join(homeB, ".claude"),
+			wantDisable: false,
+		},
+		{
+			name:        "leading HOME assignment expands into subsequent CLAUDE_CONFIG_DIR tilde",
+			command:     fmt.Sprintf("HOME=%q CLAUDE_CONFIG_DIR=~/.claude claude", homeB),
+			ambientEnv:  map[string]string{"HOME": homeA},
+			wantDir:     filepath.Join(homeB, ".claude"),
+			wantDisable: false,
+		},
+		{
+			name:        "env HOME assignment does not expand into sibling CLAUDE_CONFIG_DIR argument",
+			command:     fmt.Sprintf(`env HOME=%q CLAUDE_CONFIG_DIR="$HOME/.claude" claude`, homeB),
+			ambientEnv:  map[string]string{"HOME": homeA},
+			wantDir:     filepath.Join(homeA, ".claude"),
+			wantDisable: false,
+		},
+		{
+			name:        "leading HOME assignment does not expand into env CLAUDE_CONFIG_DIR argument",
+			command:     fmt.Sprintf(`HOME=%q env CLAUDE_CONFIG_DIR="$HOME/.claude" claude`, homeB),
+			ambientEnv:  map[string]string{"HOME": homeA},
+			wantDir:     filepath.Join(homeA, ".claude"),
+			wantDisable: false,
+		},
+		{
 			name:        "CLAUDE_CONFIG_DIR takes precedence over HOME",
 			command:     fmt.Sprintf("HOME=%q CLAUDE_CONFIG_DIR=%q claude", homeB, explicitDir),
 			wantDir:     explicitDir,
@@ -1588,7 +1616,7 @@ func TestClaudeHomeOverrideReadsMatchingAccountAndUsage(t *testing.T) {
 		t.Fatal(err)
 	}
 	claudeBin := filepath.Join(binDir, "claude")
-	script := fmt.Sprintf("#!/bin/sh\nif [ \"$CLAUDE_CONFIG_DIR\" = %q ]; then\n  printf '{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"email\":\"design@example.com\"}'\nelif [ \"$HOME\" = %q ]; then\n  printf '{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"email\":\"runner@example.com\"}'\nelif [ \"$HOME\" = %q ]; then\n  printf '{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"email\":\"design@example.com\"}'\nelse\n  exit 1\nfi\n", ambientConfigDir, runnerHome, designHome)
+	script := fmt.Sprintf("#!/bin/sh\nif [ \"$CLAUDE_CONFIG_DIR\" = %q ] || [ \"$CLAUDE_CONFIG_DIR\" = %q ]; then\n  printf '{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"email\":\"design@example.com\"}'\nelif [ \"$CLAUDE_CONFIG_DIR\" = %q ]; then\n  printf '{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"email\":\"runner@example.com\"}'\nelif [ \"$HOME\" = %q ]; then\n  printf '{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"email\":\"runner@example.com\"}'\nelif [ \"$HOME\" = %q ]; then\n  printf '{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"email\":\"design@example.com\"}'\nelse\n  exit 1\nfi\n", ambientConfigDir, filepath.Join(designHome, ".claude"), filepath.Join(runnerHome, ".claude"), runnerHome, designHome)
 	if err := os.WriteFile(claudeBin, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -1642,6 +1670,19 @@ func TestClaudeHomeOverrideReadsMatchingAccountAndUsage(t *testing.T) {
 	}
 	if designObs.AccountLabel != "design@example.com" || designObs.RateLimits == nil || designObs.RateLimits.Primary == nil || *designObs.RateLimits.Primary.PercentUsed != 75 || *designObs.RateLimits.Secondary.PercentUsed != 88 {
 		t.Fatalf("design observation = %+v, want design@example.com with 75%%/88%%", designObs)
+	}
+
+	chainedBackend, err := buildClaudeAgentBackendWithOptions(fmt.Sprintf(`HOME=%q CLAUDE_CONFIG_DIR="$HOME/.claude" %q`, designHome, claudeBin), workflowconfig.ClaudeCodeOptions{}, overrides)
+	if err != nil {
+		t.Fatalf("buildClaudeAgentBackendWithOptions(chained HOME and CLAUDE_CONFIG_DIR) error = %v", err)
+	}
+	chainedObs, err := chainedBackend.(runner.AgentCapacityReader).ReadCapacity(t.Context())
+	if err != nil {
+		t.Fatalf("chained ReadCapacity() error = %v", err)
+	}
+	if chainedObs.AccountLabel != "design@example.com" || chainedObs.RateLimits == nil || chainedObs.RateLimits.Primary == nil || chainedObs.RateLimits.Secondary == nil ||
+		*chainedObs.RateLimits.Primary.PercentUsed != 75 || *chainedObs.RateLimits.Secondary.PercentUsed != 88 {
+		t.Fatalf("chained observation = %+v, want design@example.com with 75%%/88%%", chainedObs)
 	}
 
 	if err := os.Remove(filepath.Join(designHome, ".claude", ".credentials.json")); err != nil {

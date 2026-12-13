@@ -740,7 +740,7 @@ func parseClaudeCommandProfile(command string, lookupEnv func(string) (string, b
 	if lookupEnv == nil {
 		lookupEnv = os.LookupEnv
 	}
-	words, ok := splitSimpleShellWordsWithEnv(command, lookupEnv)
+	words, ok := splitSimpleShellWordsWithEnv(command, lookupEnv, userHomeDir)
 	if !ok || len(words) == 0 {
 		return claudeCommandProfile{disableDefaultConfigDir: true}
 	}
@@ -888,14 +888,18 @@ func parseClaudeCommandProfile(command string, lookupEnv func(string) (string, b
 			return "", false
 		}
 		if expandTilde && (dir == "~" || strings.HasPrefix(dir, "~/")) {
-			if userHomeDir == nil {
-				userHomeDir = os.UserHomeDir
+			home, ok := lookupEnv("HOME")
+			if !ok || strings.TrimSpace(home) == "" {
+				if userHomeDir == nil {
+					userHomeDir = os.UserHomeDir
+				}
+				var err error
+				home, err = userHomeDir()
+				if err != nil || strings.TrimSpace(home) == "" {
+					return "", false
+				}
 			}
-			home, err := userHomeDir()
-			if err != nil || strings.TrimSpace(home) == "" {
-				return "", false
-			}
-			dir = filepath.Join(home, strings.TrimPrefix(strings.TrimPrefix(dir, "~"), "/"))
+			dir = home + strings.TrimPrefix(dir, "~")
 		}
 		if abs, err := filepath.Abs(dir); err == nil {
 			return filepath.Clean(abs), true
@@ -966,22 +970,76 @@ func isShellEnvAssignment(word string) bool {
 	return true
 }
 
-func splitSimpleShellWordsWithEnv(command string, lookupEnv func(string) (string, bool)) ([]shellWord, bool) {
+func splitSimpleShellWordsWithEnv(command string, lookupEnv func(string) (string, bool), userHomeDir func() (string, error)) ([]shellWord, bool) {
 	var words []shellWord
 	var current strings.Builder
 	inToken := false
 	leadingTilde := false
 	afterEquals := false
+	sawEquals := false
+	inLeadingAssignments := true
+	canBeAssignment := true
+	seenAssignmentEq := false
+	leadingEnv := make(map[string]string)
 	var quote byte
-	flush := func() {
-		if !inToken {
-			return
+	lookupLeadingEnv := func(name string) (string, bool) {
+		if value, ok := leadingEnv[name]; ok {
+			return value, true
 		}
-		words = append(words, shellWord{text: current.String(), leadingTilde: leadingTilde})
+		return lookupEnv(name)
+	}
+	currentLookupEnv := func() func(string) (string, bool) {
+		if inLeadingAssignments && seenAssignmentEq {
+			return lookupLeadingEnv
+		}
+		return lookupEnv
+	}
+	resolveLeadingHome := func() (string, bool) {
+		if home, ok := leadingEnv["HOME"]; ok {
+			return home, true
+		}
+		if home, ok := lookupEnv("HOME"); ok && strings.TrimSpace(home) != "" {
+			return home, true
+		}
+		if userHomeDir == nil {
+			userHomeDir = os.UserHomeDir
+		}
+		home, err := userHomeDir()
+		if err != nil || strings.TrimSpace(home) == "" {
+			return "", false
+		}
+		return home, true
+	}
+	flush := func() bool {
+		if !inToken {
+			return true
+		}
+		text := current.String()
+		wordLeadingTilde := leadingTilde
+		if inLeadingAssignments && seenAssignmentEq {
+			name, value, _ := strings.Cut(text, "=")
+			if wordLeadingTilde && (value == "~" || strings.HasPrefix(value, "~/")) {
+				home, ok := resolveLeadingHome()
+				if !ok {
+					return false
+				}
+				value = home + strings.TrimPrefix(value, "~")
+				text = name + "=" + value
+				wordLeadingTilde = false
+			}
+			leadingEnv[name] = value
+		} else {
+			inLeadingAssignments = false
+		}
+		words = append(words, shellWord{text: text, leadingTilde: wordLeadingTilde})
 		current.Reset()
 		inToken = false
 		leadingTilde = false
 		afterEquals = false
+		sawEquals = false
+		canBeAssignment = inLeadingAssignments
+		seenAssignmentEq = false
+		return true
 	}
 	for i := 0; i < len(command); i++ {
 		ch := command[i]
@@ -1007,7 +1065,7 @@ func splitSimpleShellWordsWithEnv(command string, lookupEnv func(string) (string
 				continue
 			}
 			if quote == '"' && ch == '$' {
-				expanded, next, ok := expandShellVar(command, i, lookupEnv)
+				expanded, next, ok := expandShellVar(command, i, currentLookupEnv())
 				if !ok {
 					return nil, false
 				}
@@ -1022,10 +1080,16 @@ func splitSimpleShellWordsWithEnv(command string, lookupEnv func(string) (string
 		case ';', '|', '&', '`', '\n', '\r':
 			return nil, false
 		case '\'', '"':
+			if !seenAssignmentEq {
+				canBeAssignment = false
+			}
 			quote = ch
 			inToken = true
 			afterEquals = false
 		case '\\':
+			if !seenAssignmentEq {
+				canBeAssignment = false
+			}
 			if i+1 >= len(command) {
 				return nil, false
 			}
@@ -1034,7 +1098,10 @@ func splitSimpleShellWordsWithEnv(command string, lookupEnv func(string) (string
 			inToken = true
 			afterEquals = false
 		case '$':
-			expanded, next, ok := expandShellVar(command, i, lookupEnv)
+			if !seenAssignmentEq {
+				canBeAssignment = false
+			}
+			expanded, next, ok := expandShellVar(command, i, currentLookupEnv())
 			if !ok {
 				return nil, false
 			}
@@ -1043,7 +1110,9 @@ func splitSimpleShellWordsWithEnv(command string, lookupEnv func(string) (string
 			inToken = true
 			afterEquals = false
 		case ' ', '\t':
-			flush()
+			if !flush() {
+				return nil, false
+			}
 		default:
 			if afterEquals && ch == '~' {
 				leadingTilde = true
@@ -1052,8 +1121,12 @@ func splitSimpleShellWordsWithEnv(command string, lookupEnv func(string) (string
 				leadingTilde = true
 			}
 			afterEquals = false
-			if ch == '=' && isShellEnvAssignment(current.String()+"=") {
+			if ch == '=' && !sawEquals && isShellEnvAssignment(current.String()+"=") {
+				sawEquals = true
 				afterEquals = true
+				if canBeAssignment {
+					seenAssignmentEq = true
+				}
 			}
 			current.WriteByte(ch)
 			inToken = true
@@ -1062,7 +1135,9 @@ func splitSimpleShellWordsWithEnv(command string, lookupEnv func(string) (string
 	if quote != 0 {
 		return nil, false
 	}
-	flush()
+	if !flush() {
+		return nil, false
+	}
 	return words, true
 }
 
