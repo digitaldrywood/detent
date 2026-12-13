@@ -91,6 +91,15 @@ func Hash(value string) string {
 	return activityHash(value)
 }
 
+func (r *Recorder) SetRuntimePhase(phase string) {
+	if r == nil {
+		return
+	}
+	r.runtimeMu.Lock()
+	defer r.runtimeMu.Unlock()
+	r.phase = phase
+}
+
 func (r *Recorder) SetCacheWait(lock string) {
 	if r == nil {
 		return

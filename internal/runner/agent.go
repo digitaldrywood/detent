@@ -3673,6 +3673,7 @@ func (s *runnerRun) runWithCheckpoint(_ context.Context, sessionCtx context.Cont
 
 func (s *runnerRun) runTurnLoop(ctx context.Context, sessionCtx context.Context, cancelSession context.CancelFunc) (RunResult, error) {
 	for {
+		s.req.activityProfile.SetRuntimePhase(nativeRuntimePhase(s.req))
 		execution := s.runWithCheckpoint(ctx, sessionCtx, s.turnRequest, s.req, s.runtimeIdentity)
 		if retirementErr := errors.Join(execution.err, execution.cleanupErr); StopProviderSupervision(s.req.Execution, retirementErr) {
 			s.afterRunPending = false
@@ -4020,6 +4021,7 @@ func (s *runnerRun) observeResumeFallback(ctx context.Context, verifyErr error) 
 }
 
 func (s *runnerRun) handleInSessionReview(sessionCtx context.Context, afterRunCtx context.Context, execution *agentTurnExecution, result *RunResult) (bool, error) {
+	s.req.activityProfile.SetRuntimePhase("")
 	feedback, reviewErr := s.req.reviewSource(afterRunCtx, result, s.req.retainedReview)
 	turnErr := reviewErr
 	change := result.NativeChange

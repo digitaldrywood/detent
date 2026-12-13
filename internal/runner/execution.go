@@ -1085,6 +1085,7 @@ func (r *Runner) prepareExecutionCompletion(ctx context.Context, req RunRequest,
 		return !req.retainCheckpoint, nil
 	}
 	if req.finalizeNativeWork && !req.reviewOnly && !req.retainCheckpoint {
+		req.activityProfile.SetRuntimePhase("")
 		if err := r.observeRuntimePhase(ctx, req.Execution, req.WorkAttemptID, req.Generation, "finalizing", time.Time{}); err != nil && r.logger != nil {
 			r.logger.Warn("native runtime observation unavailable", "issue_id", req.Issue.ID, "error", err)
 		}

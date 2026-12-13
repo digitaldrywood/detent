@@ -19,7 +19,9 @@ import (
 	"github.com/digitaldrywood/detent/internal/procgroup"
 	"github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
+	"github.com/digitaldrywood/detent/internal/store"
 	"github.com/digitaldrywood/detent/internal/tracker"
+	"github.com/digitaldrywood/detent/internal/workflowmetrics"
 	"github.com/digitaldrywood/detent/internal/workspace"
 	"github.com/digitaldrywood/detent/internal/workspace/reviewcommand"
 )
@@ -1259,6 +1261,21 @@ func TestClaimStateSilentReviewerExpiresAfterLastActivity(t *testing.T) {
 	})
 }
 
+type activitySessionStore struct{}
+
+func (*activitySessionStore) StartSession(context.Context, store.SessionStart) (int64, error) {
+	return 1, nil
+}
+func (*activitySessionStore) FinishSession(context.Context, int64, store.SessionFinish) error {
+	return nil
+}
+func (*activitySessionStore) RecordUsageEvent(context.Context, store.UsageEvent) (int64, error) {
+	return 1, nil
+}
+func (*activitySessionStore) SaveWorkflowActivityProfile(context.Context, int64, store.WorkflowPhaseEvent, workflowmetrics.ActivityProfile) (int64, error) {
+	return 1, nil
+}
+
 func TestClaimStateFinalizationLocalGateOutputAndSilence(t *testing.T) {
 	t.Setenv("PATH", t.TempDir())
 	origObserve := observeAttemptWorkers
@@ -1537,6 +1554,163 @@ func TestClaimStateFinalizationLocalGateOutputAndSilence(t *testing.T) {
 			}
 
 			time.Sleep(time.Minute)
+			synctest.Wait()
+			state, err := e.ClaimState(t.Context())
+			if err != nil {
+				t.Fatalf("ClaimState() at TTL expiry error = %v", err)
+			}
+			if state.Override != -1 {
+				t.Fatalf("silent local gate override at TTL expiry = %d, want -1", state.Override)
+			}
+			if !errors.Is(context.Cause(ctx), runner.ErrWorkerProcessReap) {
+				t.Fatalf("silent local gate cancel cause = %v, want ErrWorkerProcessReap", context.Cause(ctx))
+			}
+
+			<-runDone
+		})
+	})
+
+	t.Run("queued_turn_completion_flush_preserves_finalizing", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			t0 := time.Now().UTC()
+			const leaseTTL = 10 * time.Minute
+			headSHA := strings.Repeat("b", 40)
+
+			ctx, cancel := context.WithCancelCause(t.Context())
+			defer cancel(nil)
+
+			supported := true
+			worker := tracker.NativeAttemptWorker{
+				PID:       4242,
+				PGID:      4242,
+				StartedAt: t0,
+				StartKey:  "start-4242",
+			}
+			e := &nativeExecution{
+				scheduler: &executionAuthority{
+					leaseTTL: leaseTTL,
+					now:      func() time.Time { return time.Now().UTC() },
+				},
+				worker:             &worker,
+				cancel:             cancel,
+				supervisorCause:    func() error { return context.Cause(ctx) },
+				runtimeSupported:   &supported,
+				runtimePublishedAt: t0,
+				data: tracker.NativeRunData{
+					Runtime: &tracker.NativeRuntimeObservation{
+						Phase:       "implementation",
+						HeartbeatAt: t0,
+						Phases:      []tracker.NativePhase{{Name: "implementation", StartedAt: t0}},
+					},
+				},
+			}
+
+			gateStarted := make(chan struct{})
+			emit := make(chan struct{}, 1)
+			ws := &silentReviewWorkspace{
+				info:    workspace.Info{Path: t.TempDir(), Key: "native", Branch: "native"},
+				headSHA: headSHA,
+				onRunReviewCommand: func(cmdCtx context.Context, _ string) (gate.CommandResult, error) {
+					observe := reviewcommand.OutputActivityObserverFromContext(cmdCtx)
+					if observe == nil {
+						return gate.CommandResult{}, errors.New("missing command output activity observer")
+					}
+					close(gateStarted)
+					select {
+					case <-cmdCtx.Done():
+						return gate.CommandResult{}, cmdCtx.Err()
+					case <-emit:
+						observe()
+					}
+					<-cmdCtx.Done()
+					return gate.CommandResult{}, cmdCtx.Err()
+				},
+			}
+			r, err := runner.NewRunner(runner.Dependencies{
+				Store:         &activitySessionStore{},
+				ProcessSource: func(context.Context, string) ([]int, error) { return nil, nil },
+				Workflow: config.Workflow{
+					Config: config.Config{
+						Agent: config.Agent{
+							MaxSessionDurationMS: int((30 * time.Minute).Milliseconds()),
+						},
+						Gate: gate.Config{
+							Run:             "make check-landing",
+							AutomatedReview: gate.AutomatedReviewOff,
+							Validator:       gate.ValidatorConfig{Enabled: false},
+						},
+					},
+					Prompt: "Implement the change",
+				},
+				Workspace:    ws,
+				AgentBackend: &silentReviewAgent{started: make(chan struct{}), activitySent: make(chan struct{})},
+			})
+			if err != nil {
+				t.Fatalf("NewRunner() error = %v", err)
+			}
+
+			exec := &silentReviewExecution{exec: e, headSHA: headSHA}
+			runDone := make(chan error, 1)
+			go func() {
+				_, runErr := r.Run(ctx, runner.RunRequest{
+					Execution: exec,
+					Mode:      runner.RunModeImplement,
+					Issue: connector.Issue{
+						ID:          "wi_example",
+						Identifier:  "prj_example#1",
+						State:       "In Progress",
+						Description: "## Acceptance criteria\n- Verify queued turn completion flush preserves finalizing",
+					},
+				})
+				runDone <- runErr
+			}()
+			t.Cleanup(func() {
+				cancel(errors.New("test cleanup"))
+			})
+
+			select {
+			case <-gateStarted:
+			case err := <-runDone:
+				t.Fatalf("r.Run exited before gate started: %v", err)
+			}
+			synctest.Wait()
+
+			time.Sleep(5 * time.Second)
+			synctest.Wait()
+
+			e.mu.Lock()
+			gotPhase := e.data.Runtime.Phase
+			gotHeartbeat := e.data.Runtime.HeartbeatAt
+			gotActivity := e.data.Runtime.Activity
+			e.mu.Unlock()
+			if gotActivity == nil || gotActivity.Status != "completed" {
+				t.Fatalf("activity after recorder flush = %+v, want flushed completed turn", gotActivity)
+			}
+			if gotPhase != "finalizing" {
+				t.Fatalf("phase after queued turn completion flush = %q, want %q", gotPhase, "finalizing")
+			}
+			if !gotHeartbeat.Equal(t0) {
+				t.Fatalf("HeartbeatAt after queued turn completion flush = %v, want %v", gotHeartbeat, t0)
+			}
+
+			time.Sleep(2*time.Minute - 5*time.Second)
+			synctest.Wait()
+			emit <- struct{}{}
+			synctest.Wait()
+			lastActivity := t0.Add(2 * time.Minute)
+
+			e.mu.Lock()
+			gotPhase = e.data.Runtime.Phase
+			gotHeartbeat = e.data.Runtime.HeartbeatAt
+			e.mu.Unlock()
+			if gotPhase != "finalizing" {
+				t.Fatalf("phase after gate output = %q, want %q", gotPhase, "finalizing")
+			}
+			if !gotHeartbeat.Equal(lastActivity) {
+				t.Fatalf("HeartbeatAt after gate output = %v, want %v", gotHeartbeat, lastActivity)
+			}
+
+			time.Sleep(leaseTTL)
 			synctest.Wait()
 			state, err := e.ClaimState(t.Context())
 			if err != nil {
