@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 
 	globalconfig "github.com/digitaldrywood/detent/internal/config/global"
@@ -1578,6 +1579,7 @@ func TestRunnerSetupRetainsBoundedRedactedDiagnostics(t *testing.T) {
 			"echo '//registry.example.org/:_auth=dXNlcjpwdw==' >&2",
 			"echo 'machine registry.example.org login build password fixture-pass' >&2",
 			`printf 'password: |\n  yml-pw-1\nauth:\n  token: >-\n    yml-tok-1\n    yml-tok-2\n  user: yml-user-kept\n' >&2`,
+			"echo 'redis-cli -a sample9 ping' >&2",
 			"echo 'Error: MODULE_NOT_FOUND tools/scripts/runner-setup.ts' >&2",
 			"exit 1",
 		}, "\n") + "\n"
@@ -1593,18 +1595,25 @@ func TestRunnerSetupRetainsBoundedRedactedDiagnostics(t *testing.T) {
 			t.Fatal("expected setup failure")
 		}
 		msg := err.Error()
-		if !strings.Contains(msg, "MODULE_NOT_FOUND") || !strings.Contains(msg, "json-diag-kept") || !strings.Contains(msg, "json-header-diag-kept") || !strings.Contains(msg, "nv-header-diag-kept") || !strings.Contains(msg, "yml-user-kept") {
+		if !strings.Contains(msg, "Error: MODULE_NOT_FOUND tools/scripts/runner-setup.ts") {
 			t.Fatalf("error missing diagnostic tail: %q", msg)
 		}
 		if len(msg) > 2500 {
 			t.Fatalf("error output not bounded: len=%d", len(msg))
 		}
-		for _, secret := range []string{"top-secret-bearer-value", githubToken, "sample", "part1", "part2", "ss9", "trace1", "trace2", "trace3", "exp1", "exp2", "exp3", "arg1", "arg2", "arg3", "tail1", "tail2", "short-secret-val", "first", "second", "quoted", "escaped-secret", "alpha", "beta", "superpass", "pa'ss9", "tokenonlysecret", "dbpass9", "shortpw", "rdpw7", "mltail1", "mltail2", "cu1pass", "cu2pass", "cu3pass", "cu4pass", "cu5pass", "suffix9", "flagsuffix9", "json-secret-val", "json-cookie-9", "json-setcookie-9", "anNvbjoxMjM=", "ml-cookie-1", "ml-cookie-2", "nv-cookie-9", "rev-cookie-9", "tup-cookie-9", "nv-nl-cookie-9", "short123", "ckeq123", "ckshort456", "dXNlcjpwdw==", "fixture-pass", "yml-pw-1", "yml-tok-1", "yml-tok-2"} {
+		problems := runnerauth.WorkflowLoadProblems(cfg.ID, err)
+		if len(problems) != 1 || !strings.Contains(problems[0].ErrorOutput, "Error: MODULE_NOT_FOUND tools/scripts/runner-setup.ts") {
+			t.Fatalf("reported problem missing diagnostic: %+v", problems)
+		}
+		for _, secret := range []string{"sample9", "redis-cli", "top-secret-bearer-value", githubToken, "sample", "part1", "part2", "ss9", "trace1", "trace2", "trace3", "exp1", "exp2", "exp3", "arg1", "arg2", "arg3", "tail1", "tail2", "short-secret-val", "first", "second", "quoted", "escaped-secret", "alpha", "beta", "superpass", "pa'ss9", "tokenonlysecret", "dbpass9", "shortpw", "rdpw7", "mltail1", "mltail2", "cu1pass", "cu2pass", "cu3pass", "cu4pass", "cu5pass", "suffix9", "flagsuffix9", "json-secret-val", "json-cookie-9", "json-setcookie-9", "anNvbjoxMjM=", "ml-cookie-1", "ml-cookie-2", "nv-cookie-9", "rev-cookie-9", "tup-cookie-9", "nv-nl-cookie-9", "short123", "ckeq123", "ckshort456", "dXNlcjpwdw==", "fixture-pass", "yml-pw-1", "yml-tok-1", "yml-tok-2"} {
 			if strings.Contains(msg, secret) {
 				t.Fatalf("error leaked secret %q: %q", secret, msg)
 			}
 			if strings.Contains(logs.String(), secret) {
 				t.Fatalf("log leaked secret %q: %s", secret, logs.String())
+			}
+			if strings.Contains(problems[0].ErrorOutput, secret) {
+				t.Fatalf("reported problem leaked secret %q: %+v", secret, problems)
 			}
 		}
 		if !strings.Contains(logs.String(), "MODULE_NOT_FOUND") || !strings.Contains(logs.String(), `"attribution":"instance"`) {
@@ -2447,7 +2456,7 @@ func TestRunnerSetupRetainsBoundedRedactedDiagnostics(t *testing.T) {
 				envKey:   "PGPASSWORD",
 				envValue: "7",
 				script:   "printf 'lookup failed for [%s]\\n' \"$PGPASSWORD\" >&2\necho 'Error: MODULE_NOT_FOUND' >&2\nexit 1\n",
-				want:     []string{"lookup failed for", "Error: MODULE_NOT_FOUND", "exit status 1"},
+				want:     []string{"Error: MODULE_NOT_FOUND", "exit status 1"},
 				forbid:   []string{"[7]", "7"},
 			},
 			{
@@ -2455,7 +2464,7 @@ func TestRunnerSetupRetainsBoundedRedactedDiagnostics(t *testing.T) {
 				envKey:   "PGPASSWORD",
 				envValue: "7",
 				script:   "printf 'lookup failed for %s\\n' \"$PGPASSWORD\" >&2\necho 'Error: MODULE_NOT_FOUND' >&2\nexit 1\n",
-				want:     []string{"lookup failed for", "Error: MODULE_NOT_FOUND", "exit status 1"},
+				want:     []string{"Error: MODULE_NOT_FOUND", "exit status 1"},
 				forbid:   []string{"7"},
 			},
 		} {
@@ -2841,5 +2850,133 @@ func TestRunnerSetupSerializesWithWorkspaceSourceOperationLock(t *testing.T) {
 	}
 	if err := <-done; err != nil {
 		t.Fatalf("Prepare failed after workspace lock release: %v", err)
+	}
+}
+
+func TestRunnerSetupReleasesSourceLockDuringCheckoutFilter(t *testing.T) {
+	for _, entry := range os.Environ() {
+		key, _, _ := strings.Cut(entry, "=")
+		if strings.HasPrefix(key, "GIT_") {
+			t.Setenv(key, "")
+			if err := os.Unsetenv(key); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	gitConfig := filepath.Join(t.TempDir(), "gitconfig")
+	if err := os.WriteFile(gitConfig, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GIT_CONFIG_GLOBAL", gitConfig)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+	repo := initWorkflowSourceRepo(t)
+	if err := os.WriteFile(filepath.Join(repo, "base.txt"), []byte("base\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runWorkflowSourceGit(t, repo, "add", "base.txt")
+	runWorkflowSourceGit(t, repo, "commit", "-m", "base commit")
+	baseHead := strings.TrimSpace(runWorkflowSourceGit(t, repo, "rev-parse", "HEAD"))
+	runWorkflowSourceGit(t, repo, "checkout", "-b", "newer-setup")
+	if err := os.WriteFile(filepath.Join(repo, "WORKFLOW.md"), []byte("---\ntracker:\n  kind: hub_native\nhooks:\n  runner_setup: setup.sh\n  shell: sh\n---\nRun work.\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "setup.sh"), []byte("test -f filtered.txt\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, ".gitattributes"), []byte("filtered.txt filter=signaled\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "filtered.txt"), []byte("hello\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runWorkflowSourceGit(t, repo, "add", "WORKFLOW.md", "setup.sh", ".gitattributes", "filtered.txt")
+	runWorkflowSourceGit(t, repo, "commit", "-m", "add filtered setup revision")
+	runWorkflowSourceGit(t, repo, "checkout", baseHead)
+
+	sigDir := t.TempDir()
+	readyFIFO := filepath.Join(sigDir, "ready.fifo")
+	releaseFIFO := filepath.Join(sigDir, "release.fifo")
+	if err := syscall.Mkfifo(readyFIFO, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mkfifo(releaseFIFO, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	readyFD, err := os.OpenFile(readyFIFO, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	releaseFD, err := os.OpenFile(releaseFIFO, os.O_RDWR, 0)
+	if err != nil {
+		_ = readyFD.Close()
+		t.Fatal(err)
+	}
+	var releaseOnce sync.Once
+	releaseFilter := func() {
+		releaseOnce.Do(func() {
+			_, _ = releaseFD.WriteString("go\n")
+			_ = releaseFD.Close()
+		})
+	}
+	t.Cleanup(releaseFilter)
+
+	filterScript := filepath.Join(sigDir, "signaled-filter.sh")
+	filterBody := strings.Join([]string{
+		"#!/bin/sh",
+		"set -eu",
+		"printf 'ready\\n' > " + readyFIFO,
+		"IFS= read -r _ < " + releaseFIFO,
+		"cat",
+	}, "\n") + "\n"
+	if err := os.WriteFile(filterScript, []byte(filterBody), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	runWorkflowSourceGit(t, repo, "config", "filter.signaled.smudge", filterScript)
+	runWorkflowSourceGit(t, repo, "config", "filter.signaled.required", "true")
+
+	filterStarted := make(chan struct{})
+	go func() {
+		var buf [8]byte
+		_, _ = readyFD.Read(buf[:])
+		close(filterStarted)
+	}()
+	t.Cleanup(func() {
+		_, _ = readyFD.WriteString("stop\n")
+		<-filterStarted
+		_ = readyFD.Close()
+	})
+
+	setup := NewRunnerSetup("runner-filter-lock", nil, nil)
+	cfg := globalconfig.Project{
+		ID:          "project-filter-lock",
+		Workdir:     repo,
+		Workflow:    "WORKFLOW.md",
+		WorkflowRef: "refs/heads/newer-setup",
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		done <- setup.Prepare(t.Context(), cfg)
+	}()
+
+	select {
+	case <-filterStarted:
+	case err := <-done:
+		t.Fatalf("Prepare finished before checkout filter started: %v", err)
+	case <-t.Context().Done():
+		t.Fatal(t.Context().Err())
+	}
+
+	unlock, lockErr := workspace.AcquireGitCommonDirLock(t.Context(), repo)
+	if lockErr != nil {
+		t.Fatalf("AcquireGitCommonDirLock while checkout filter was running: %v", lockErr)
+	}
+	unlock()
+
+	releaseFilter()
+
+	if err := <-done; err != nil {
+		t.Fatalf("Prepare() error = %v", err)
 	}
 }

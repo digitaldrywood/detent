@@ -63,6 +63,12 @@ var (
 	runnerSetupHeaderFieldStart        = regexp.MustCompile(`(?i)["']?(?:name|key|header)["']?\s*[:=]`)
 	runnerSetupHeaderValueStart        = regexp.MustCompile(`(?i)["']?values?["']?\s*[:=]\s*`)
 	runnerSetupSecretEnvKey            = regexp.MustCompile(`(?i)^(?:` + runnerSetupSecretKeyName + `|` + runnerSetupAuthScalarKeyName + `)$`)
+	runnerSetupDiagnosticCode          = regexp.MustCompile(`\b(?:ERR_[A-Z0-9_]{2,48}|MODULE_NOT_FOUND|E(?:NOENT|ACCES|PERM|ISDIR|NOTDIR|EXIST|NOSPC|NOMEM|MFILE|CONNREFUSED|CONNRESET|TIMEDOUT|NOTFOUND|AI_AGAIN|PIPE|RESOLVE|LIFECYCLE|TARGET|401|403|404|500|502|503))\b`)
+	runnerSetupDiagnosticClass         = regexp.MustCompile(`\b(SyntaxError|TypeError|ReferenceError|RangeError|ModuleNotFoundError|FileNotFoundError|PermissionError|ImportError|OSError|AssertionError)\b(?:\s*:|$)`)
+	runnerSetupDiagnosticHTTP          = regexp.MustCompile(`(?i)\b(?:HTTP(?:/[0-9.]+)?|status(?:\s+code)?)\s+([45][0-9]{2})\b`)
+	runnerSetupSafePathChars           = regexp.MustCompile(`^[a-zA-Z0-9_./-]+$`)
+	runnerSetupSafePathExtension       = regexp.MustCompile(`(?i)\.(?:ts|tsx|js|jsx|mjs|cjs|json|sh|bash|zsh|py|go|yaml|yml|toml|lock|txt|md)$`)
+	runnerSetupSecretPathFragment      = regexp.MustCompile(`(?i)(?:token|secret|password|passphrase|passwd|credential|auth|cookie|apikey|api[_-]key|private[_-]key)`)
 	runnerSetupSourceLock              = workspace.AcquireGitCommonDirLock
 )
 
@@ -1055,6 +1061,189 @@ func sanitizeRunnerSetupOutput(raw string) string {
 	return runnerauth.SanitizeProblem(runnerauth.Problem{ErrorOutput: redacted}).ErrorOutput
 }
 
+func extractRunnerSetupHookDiagnostic(sanitized string) string {
+	if sanitized == "" {
+		return ""
+	}
+	truncated := false
+	if sanitized == "[output truncated]" {
+		return "[output truncated]"
+	}
+	if rest, ok := strings.CutPrefix(sanitized, "[output truncated]\n"); ok {
+		truncated = true
+		sanitized = rest
+	}
+	var kept []string
+	seen := make(map[string]struct{})
+	for rawLine := range strings.SplitSeq(sanitized, "\n") {
+		line := strings.TrimSpace(strings.TrimSuffix(rawLine, "\r"))
+		if line == "" {
+			continue
+		}
+		diag := extractRunnerSetupHookLine(line)
+		if diag == "" {
+			continue
+		}
+		if _, dup := seen[diag]; dup {
+			continue
+		}
+		seen[diag] = struct{}{}
+		kept = append(kept, diag)
+	}
+	if len(kept) == 0 {
+		if truncated {
+			return "[output truncated]"
+		}
+		return ""
+	}
+	const truncPrefix = "[output truncated]\n"
+	if !truncated {
+		if joined := strings.Join(kept, "\n"); len(joined) <= runnerSetupOutputLimit {
+			return joined
+		}
+	}
+	limit := runnerSetupOutputLimit - len(truncPrefix)
+	var out []string
+	total := 0
+	for i := len(kept) - 1; i >= 0; i-- {
+		add := len(kept[i])
+		if len(out) > 0 {
+			add++
+		}
+		if total+add > limit {
+			break
+		}
+		out = append(out, kept[i])
+		total += add
+	}
+	slices.Reverse(out)
+	if len(out) == 0 {
+		return "[output truncated]"
+	}
+	return truncPrefix + strings.Join(out, "\n")
+}
+
+func extractRunnerSetupHookLine(line string) string {
+	if loc := runnerSetupDiagnosticCode.FindStringIndex(line); loc != nil {
+		code := line[loc[0]:loc[1]]
+		prefix := ""
+		if strings.HasSuffix(strings.TrimSpace(line[:loc[0]]), "Error:") {
+			prefix = "Error: "
+		}
+		rest := line[loc[1]:]
+		hasColon := strings.HasPrefix(rest, ":")
+		rest = strings.TrimSpace(strings.TrimPrefix(rest, ":"))
+		if fields := strings.Fields(rest); len(fields) > 0 {
+			if safePath := runnerSetupSafeRelPath(fields[0]); safePath != "" {
+				if hasColon {
+					return prefix + code + ": " + safePath
+				}
+				return prefix + code + " " + safePath
+			}
+		}
+		return prefix + code
+	}
+
+	for _, phrase := range []string{"Cannot find module", "Cannot find package"} {
+		if idx := strings.Index(line, phrase); idx >= 0 {
+			rest := strings.TrimSpace(line[idx+len(phrase):])
+			if fields := strings.Fields(rest); len(fields) > 0 {
+				if safePath := runnerSetupSafeRelPath(fields[0]); safePath != "" {
+					return phrase + " " + safePath
+				}
+			}
+			return phrase
+		}
+	}
+
+	for _, phrase := range []string{"No such file or directory", "Permission denied"} {
+		if idx := strings.Index(line, phrase); idx >= 0 {
+			if safePath := runnerSetupColonPrefixPath(line[:idx]); safePath != "" {
+				return safePath + ": " + phrase
+			}
+			return phrase
+		}
+	}
+
+	if strings.Contains(line, "command not found") {
+		return "command not found"
+	}
+	if idx := strings.Index(line, ": not found"); idx >= 0 {
+		if safePath := runnerSetupColonPrefixPath(line[:idx]); safePath != "" {
+			return safePath + ": not found"
+		}
+		return "not found"
+	}
+
+	lower := strings.ToLower(line)
+	for _, phrase := range []string{
+		"Exec format error",
+		"No space left on device",
+		"Cannot allocate memory",
+		"out of memory",
+		"Connection refused",
+		"Connection timed out",
+		"Could not resolve host",
+		"Temporary failure in name resolution",
+		"TLS handshake timeout",
+		"certificate has expired",
+		"self-signed certificate",
+	} {
+		if strings.Contains(lower, strings.ToLower(phrase)) {
+			return phrase
+		}
+	}
+
+	if match := runnerSetupDiagnosticClass.FindStringSubmatch(line); len(match) == 2 {
+		return match[1]
+	}
+	if match := runnerSetupDiagnosticHTTP.FindStringSubmatch(line); len(match) == 2 {
+		return "HTTP " + match[1]
+	}
+	return ""
+}
+
+func runnerSetupColonPrefixPath(before string) string {
+	trimmed := strings.TrimSuffix(strings.TrimSpace(before), ":")
+	if trimmed == "" {
+		return ""
+	}
+	if idx := strings.LastIndexByte(trimmed, ':'); idx >= 0 {
+		trimmed = trimmed[idx+1:]
+	}
+	return runnerSetupSafeRelPath(trimmed)
+}
+
+func runnerSetupSafeRelPath(raw string) string {
+	s := strings.TrimSpace(raw)
+	s = strings.Trim(s, `"'`+"`"+`,;:)`)
+	s = strings.TrimPrefix(s, "./")
+	if s == "" || len(s) > 128 {
+		return ""
+	}
+	if strings.HasPrefix(s, "-") || strings.HasPrefix(s, "/") || strings.Contains(s, "..") {
+		return ""
+	}
+	if !runnerSetupSafePathChars.MatchString(s) {
+		return ""
+	}
+	if runnerSetupSecretPathFragment.MatchString(s) {
+		return ""
+	}
+	if strings.Contains(s, "/") {
+		for seg := range strings.SplitSeq(s, "/") {
+			if seg == "" || seg == "." || seg == ".." {
+				return ""
+			}
+		}
+		return s
+	}
+	if runnerSetupSafePathExtension.MatchString(s) || s == "Makefile" {
+		return s
+	}
+	return ""
+}
+
 func runRunnerSetupGit(ctx context.Context, dir string, args ...string) error {
 	cmd := exec.CommandContext(ctx, "git")
 	cmd.Args = append([]string{"git", "-C", dir}, args...)
@@ -1319,7 +1508,7 @@ func (s *RunnerSetup) Prepare(ctx context.Context, cfg globalconfig.Project) (er
 		if setupCtx.Err() != nil {
 			err = setupCtx.Err()
 		}
-		if detail := sanitizeRunnerSetupOutput(output.String()); detail != "" {
+		if detail := extractRunnerSetupHookDiagnostic(sanitizeRunnerSetupOutput(output.String())); detail != "" {
 			return fmt.Errorf("runner project setup %s: %w: %s", hooks.RunnerSetup, err, detail)
 		}
 		return fmt.Errorf("runner project setup %s: %w", hooks.RunnerSetup, err)
@@ -1570,7 +1759,7 @@ func prepareRunnerSetupRevisionCheckout(ctx context.Context, repoDir, gitCommonD
 		return "", nil, fmt.Errorf("lock runner project repository: %s", sanitizeRunnerSetupOutput(err.Error()))
 	}
 	removeRunnerSetupWorktreeLocked(ctx, repoDir, worktreeDir, gitCommonDir, "", logger)
-	addErr := runRunnerSetupGit(ctx, repoDir, "-c", "core.hooksPath="+os.DevNull, "-c", "core.sparseCheckout=false", "worktree", "add", "--detach", worktreeDir, revision)
+	addErr := runRunnerSetupGit(ctx, repoDir, "-c", "core.hooksPath="+os.DevNull, "-c", "core.sparseCheckout=false", "worktree", "add", "--no-checkout", "--detach", worktreeDir, revision)
 	var worktreeAdminDir string
 	if addErr == nil {
 		worktreeAdminDir = runnerSetupWorktreeAdminDir(ctx, worktreeDir, gitCommonDir, logger)
@@ -1582,6 +1771,11 @@ func prepareRunnerSetupRevisionCheckout(ctx context.Context, repoDir, gitCommonD
 
 	cleanup := func() {
 		cleanupManagedRunnerSetupWorktree(ctx, repoDir, worktreeDir, gitCommonDir, worktreeAdminDir, logger)
+	}
+
+	if err := runRunnerSetupGit(ctx, worktreeDir, "-c", "core.hooksPath="+os.DevNull, "-c", "core.sparseCheckout=false", "reset", "--hard", revision); err != nil {
+		cleanup()
+		return "", nil, fmt.Errorf("prepare runner project setup checkout: %w", err)
 	}
 
 	if err := materializeRunnerSetupSubmodules(ctx, repoDir, gitCommonDir, worktreeDir, revision, 0, logger); err != nil {
