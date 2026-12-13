@@ -203,7 +203,7 @@ func bindMutationObservedAt(state *State, mutation *tracker.ProviderOutageMutati
 	mutation.ReportedAt = &rep
 }
 
-func (o *Orchestrator) syncProviderOutagesFromHub(ctx context.Context, state *State, now time.Time) bool {
+func (o *Orchestrator) syncProviderOutagesFromHub(ctx context.Context, state *State) bool {
 	client := o.providerOutageClient()
 	if client == nil || state == nil {
 		return false
@@ -218,13 +218,14 @@ func (o *Orchestrator) syncProviderOutagesFromHub(ctx context.Context, state *St
 		}
 		return false
 	}
-	state.recordProviderOutageClock(list.ServerTime, now)
+	syncNow := o.clockNow()
+	state.recordProviderOutageClock(list.ServerTime, syncNow)
 	if state.BackendOutages == nil {
 		state.BackendOutages = map[string]BackendOutage{}
 	}
 	seen := make(map[string]bool, len(list.Items))
 	for _, item := range list.Items {
-		outage := backendOutageFromHub(item, list.ServerTime, now)
+		outage := backendOutageFromHub(item, list.ServerTime, syncNow)
 		if o.subscriptionQuotaOutage(outage) {
 			continue
 		}
@@ -238,7 +239,7 @@ func (o *Orchestrator) syncProviderOutagesFromHub(ctx context.Context, state *St
 		}
 		if !seen[key] {
 			delete(state.BackendOutages, key)
-			releaseBackendCapacityRetries(state, existing.Scope, now)
+			releaseBackendCapacityRetries(state, existing.Scope, syncNow)
 		}
 	}
 	return true
@@ -430,7 +431,7 @@ func (o *Orchestrator) registerBackendOutageWithProbe(
 			if o.logger != nil {
 				o.logger.Warn("provider outage hub report failed", "project_id", o.cfg.Project.ID, "backend_id", existing.Scope.BackendID, "error", err)
 			}
-			o.syncProviderOutagesFromHub(context.WithoutCancel(ctx), state, syncNow)
+			o.syncProviderOutagesFromHub(context.WithoutCancel(ctx), state)
 			if _, current, exists := matchingBackendOutage(state.BackendOutages, scope); exists {
 				return current
 			}
@@ -473,8 +474,11 @@ func backendCapacityCanary(outage BackendOutage) bool {
 }
 
 func (o *Orchestrator) refreshBackendCapacity(ctx context.Context, state *State, now time.Time) {
-	if o.providerOutageClient() != nil && !o.syncProviderOutagesFromHub(ctx, state, now) {
-		return
+	if o.providerOutageClient() != nil {
+		if !o.syncProviderOutagesFromHub(ctx, state) {
+			return
+		}
+		now = o.clockNow()
 	}
 	if o.cfg.subscriptionBilling() {
 		clearedQuota := false
@@ -567,7 +571,7 @@ func (o *Orchestrator) refreshBackendCapacity(ctx context.Context, state *State,
 				if o.logger != nil {
 					o.logger.Warn("provider outage hub status observation failed", "project_id", o.cfg.Project.ID, "backend_id", outage.Scope.BackendID, "error", mutateErr)
 				}
-				o.syncProviderOutagesFromHub(context.WithoutCancel(ctx), state, syncNow)
+				o.syncProviderOutagesFromHub(context.WithoutCancel(ctx), state)
 				continue
 			}
 			if response.Outage == nil {
@@ -864,7 +868,7 @@ func (o *Orchestrator) releaseBackendCapacityProbe(ctx context.Context, state *S
 			if o.logger != nil {
 				o.logger.Warn("provider outage hub release probe failed", "project_id", o.cfg.Project.ID, "backend_id", outage.Scope.BackendID, "error", err)
 			}
-			o.syncProviderOutagesFromHub(ctx, state, o.clockNow())
+			o.syncProviderOutagesFromHub(ctx, state)
 			return
 		}
 		if response.Outage != nil {
@@ -953,8 +957,9 @@ func (o *Orchestrator) markBackendCapacityProbeWithLease(ctx context.Context, st
 		if response.Outage == nil {
 			return BackendOutage{}, false
 		}
-		state.recordProviderOutageClock(response.ServerTime, startedAt)
-		outage = backendOutageFromHub(*response.Outage, response.ServerTime, startedAt)
+		syncNow := o.clockNow()
+		state.recordProviderOutageClock(response.ServerTime, syncNow)
+		outage = backendOutageFromHub(*response.Outage, response.ServerTime, syncNow)
 	} else {
 		outage.ProbeIssueID = strings.TrimSpace(issueID)
 		outage.ProbeLeaseID = strings.TrimSpace(leaseID)
@@ -1014,9 +1019,10 @@ func (o *Orchestrator) adoptLeaseClaimedBackendOutage(ctx context.Context, state
 	leaseID := strings.TrimSpace(claim.LeaseID)
 	issueID = strings.TrimSpace(issueID)
 	if claim.CapacityProbe != nil {
-		adopted := backendOutageFromHub(*claim.CapacityProbe, claim.ServerTime, now)
+		syncNow := o.clockNow()
+		adopted := backendOutageFromHub(*claim.CapacityProbe, claim.ServerTime, syncNow)
 		if key := adopted.Scope.Normalize().Key(); key != "" {
-			state.recordProviderOutageClock(claim.ServerTime, now)
+			state.recordProviderOutageClock(claim.ServerTime, syncNow)
 			if state.BackendOutages == nil {
 				state.BackendOutages = map[string]BackendOutage{}
 			}
@@ -1024,7 +1030,7 @@ func (o *Orchestrator) adoptLeaseClaimedBackendOutage(ctx context.Context, state
 			if strings.TrimSpace(adopted.ProbeLeaseID) == leaseID &&
 				adopted.ProbeFencingToken == claim.FencingToken &&
 				(issueID == "" || strings.TrimSpace(adopted.ProbeIssueID) == issueID) {
-				o.recordBackendCapacityProbeStarted(state, adopted, issueID, now)
+				o.recordBackendCapacityProbeStarted(state, adopted, issueID, syncNow)
 				return key, adopted, true
 			}
 		}
@@ -1036,9 +1042,10 @@ func (o *Orchestrator) adoptLeaseClaimedBackendOutage(ctx context.Context, state
 		o.recordBackendCapacityProbeStarted(state, outage, issueID, now)
 		return key, outage, true
 	}
-	if !state.providerOutagesSynced && o.syncProviderOutagesFromHub(ctx, state, now) {
-		if key, outage, ok := findLeaseClaimedBackendOutage(state.BackendOutages, leaseID, claim.FencingToken, now); ok {
-			o.recordBackendCapacityProbeStarted(state, outage, issueID, now)
+	if !state.providerOutagesSynced && o.syncProviderOutagesFromHub(ctx, state) {
+		syncNow := o.clockNow()
+		if key, outage, ok := findLeaseClaimedBackendOutage(state.BackendOutages, leaseID, claim.FencingToken, syncNow); ok {
+			o.recordBackendCapacityProbeStarted(state, outage, issueID, syncNow)
 			return key, outage, true
 		}
 	}
@@ -1193,7 +1200,7 @@ func (o *Orchestrator) completeBackendCapacityRecovery(
 			if o.logger != nil {
 				o.logger.Warn("provider outage hub recovery failed", "project_id", o.cfg.Project.ID, "backend_id", outage.Scope.BackendID, "error", err)
 			}
-			if !o.syncProviderOutagesFromHub(context.WithoutCancel(ctx), state, o.clockNow()) {
+			if !o.syncProviderOutagesFromHub(context.WithoutCancel(ctx), state) {
 				return
 			}
 			if _, stillActive := state.BackendOutages[key]; stillActive {
@@ -1266,7 +1273,7 @@ func (o *Orchestrator) deferBackendCapacityProbe(ctx context.Context, state *Sta
 			if o.logger != nil {
 				o.logger.Warn("provider outage hub defer probe failed", "project_id", o.cfg.Project.ID, "backend_id", outage.Scope.BackendID, "error", err)
 			}
-			o.syncProviderOutagesFromHub(ctx, state, syncNow)
+			o.syncProviderOutagesFromHub(ctx, state)
 			return
 		}
 		if response.Outage != nil {
@@ -1370,7 +1377,7 @@ func (o *Orchestrator) clearBackendCapacity(state *State, scopeFilter string, cl
 			if o.logger != nil {
 				o.logger.Warn("provider outage hub clear failed", "project_id", o.cfg.Project.ID, "scope", scopeFilter, "error", err)
 			}
-			hubSynced = o.syncProviderOutagesFromHub(context.Background(), state, o.clockNow())
+			hubSynced = o.syncProviderOutagesFromHub(context.Background(), state)
 			if hubSynced {
 				for _, key := range sortedKeys(hubCandidates) {
 					if _, stillActive := state.BackendOutages[key]; stillActive {

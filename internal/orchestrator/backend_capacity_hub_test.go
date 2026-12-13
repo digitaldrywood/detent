@@ -1630,7 +1630,7 @@ func TestOrchestratorSpecificReportPreservesWideOutageForSiblingProvider(t *test
 	controller := backendCapacityTestController{scope: anthropicScope}
 	runnerA := &Orchestrator{cfg: cfg, scheduling: hub, capacityController: controller, now: clock}
 	stateA := newState(cfg)
-	runnerA.syncProviderOutagesFromHub(t.Context(), &stateA, current)
+	runnerA.syncProviderOutagesFromHub(t.Context(), &stateA)
 
 	current = baseTime.Add(time.Minute)
 	specificErr, _ := backendcapacity.As(backendcapacity.NewError(
@@ -1651,7 +1651,7 @@ func TestOrchestratorSpecificReportPreservesWideOutageForSiblingProvider(t *test
 
 	runnerB := &Orchestrator{cfg: cfg, scheduling: hub, capacityController: controller, now: clock}
 	stateB := newState(cfg)
-	runnerB.syncProviderOutagesFromHub(t.Context(), &stateB, current)
+	runnerB.syncProviderOutagesFromHub(t.Context(), &stateB)
 
 	siblingReq := runpkg.RunRequest{Issue: connector.Issue{ID: "wi_sibling", State: "Todo"}}
 	scopeA, reasonA, pausedA := runnerA.backendCapacityDispatch(&stateA, siblingReq, current)
@@ -1991,17 +1991,18 @@ func TestUnavailableHubConnectionPreservesRetryHoldsAndDefersValidator(t *testin
 	// Once the Hub connection recovers and reports no active outage, cached outage clears and retry hold releases.
 	listErr = nil
 	delete(hub.outages, hubKey)
-	orch.refreshBackendCapacity(t.Context(), &state, now.Add(time.Minute))
+	now = now.Add(time.Minute)
+	orch.refreshBackendCapacity(t.Context(), &state, now)
 	if !state.providerOutagesSynced {
 		t.Fatal("providerOutagesSynced = false after successful Hub read, want true")
 	}
 	if len(state.BackendOutages) != 0 {
 		t.Fatalf("cached outages = %+v, want cleared after successful Hub read", state.BackendOutages)
 	}
-	if retry := state.Retry[issue.ID]; !retry.DueAt.Equal(now.Add(time.Minute)) {
-		t.Fatalf("retry hold DueAt = %s, want released at %s", retry.DueAt, now.Add(time.Minute))
+	if retry := state.Retry[issue.ID]; !retry.DueAt.Equal(now) {
+		t.Fatalf("retry hold DueAt = %s, want released at %s", retry.DueAt, now)
 	}
-	if _, probeKey, paused := orch.validatorCapacityDispatch(&state, issue, now.Add(time.Minute)); paused || probeKey != "" {
+	if _, probeKey, paused := orch.validatorCapacityDispatch(&state, issue, now); paused || probeKey != "" {
 		t.Fatalf("validatorCapacityDispatch() after recovery = (probeKey=%q, paused=%t), want unpaused", probeKey, paused)
 	}
 }
@@ -2300,7 +2301,7 @@ func TestDefaultCodexReplacementDispatchStartsWithWaitingSiblingProviderOutage(t
 	orch.capacityController = realRunner
 
 	state := newState(cfg)
-	orch.syncProviderOutagesFromHub(t.Context(), &state, now)
+	orch.syncProviderOutagesFromHub(t.Context(), &state)
 
 	outcome := orch.dispatchIssueWithGlobalGrant(t.Context(), &state, issue, 1, now, "", false, false, nil, nil)
 	if !outcome.dispatched {
@@ -2460,7 +2461,7 @@ func TestRefreshBackendCapacityFromUnrelatedRunnerPreservesHubOutage(t *testing.
 				now:            clock,
 			}
 			state := newState(cfg)
-			orch.syncProviderOutagesFromHub(t.Context(), &state, now)
+			orch.syncProviderOutagesFromHub(t.Context(), &state)
 
 			orch.refreshBackendCapacity(t.Context(), &state, now)
 
@@ -2859,5 +2860,118 @@ func TestLaggingClockRunnerReportAndRecoveryBindHubClockDomain(t *testing.T) {
 	}
 	if capturedRecover.ReportedAt != nil {
 		t.Fatalf("synced recovery ReportedAt = %v, want nil (already in Hub clock domain)", capturedRecover.ReportedAt)
+	}
+}
+
+func TestSyncProviderOutagesFromHubDelayedListPreservesHubDeadline(t *testing.T) {
+	t.Parallel()
+
+	current := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return current }
+	scope := backendcapacity.Scope{BackendID: "codex", BackendKind: "codex", Provider: "openai"}
+	hubScope := providerScopeFromBackend(scope)
+	hubKey := hubScope.BackendID + "\x00" + hubScope.BackendKind + "\x00" + hubScope.Provider
+	probeDeadline := current.Add(8 * time.Second)
+
+	advanceOnList := false
+	hub := &memoryHubProviderOutageScheduling{
+		now: clock,
+		onList: func() error {
+			if advanceOnList {
+				current = current.Add(5 * time.Second)
+			}
+			return nil
+		},
+		outages: map[string]providercapacity.Outage{
+			hubKey: {
+				Scope:          hubScope,
+				Kind:           "http_503",
+				Reason:         "provider outage",
+				DetectedAt:     current.Add(-time.Minute),
+				LastObservedAt: current.Add(-time.Minute),
+				ResumeAt:       probeDeadline,
+				NextProbeAt:    probeDeadline,
+				UpdatedAt:      current.Add(-time.Minute),
+			},
+		},
+	}
+
+	cfg := normalizeConfig(Config{BillingMode: "metered"})
+	controller := backendCapacityTestController{scope: scope}
+	runnerA := &Orchestrator{
+		cfg:                cfg,
+		scheduling:         hub,
+		capacityController: controller,
+		now:                clock,
+	}
+	runnerB := &Orchestrator{
+		cfg:                cfg,
+		scheduling:         hub,
+		capacityController: controller,
+		now:                clock,
+	}
+	stateA := newState(cfg)
+	stateB := newState(cfg)
+
+	startNow := current
+	if !runnerA.syncProviderOutagesFromHub(t.Context(), &stateA) {
+		t.Fatal("runnerA.syncProviderOutagesFromHub() = false, want true")
+	}
+
+	advanceOnList = true
+	runnerB.refreshBackendCapacity(t.Context(), &stateB, startNow)
+	advanceOnList = false
+	if !stateB.providerOutagesSynced {
+		t.Fatal("runnerB.refreshBackendCapacity() did not sync provider outages from Hub")
+	}
+	if !stateB.providerOutageHubTime.Equal(current) || !stateB.providerOutageLocalSync.Equal(current) {
+		t.Fatalf("runnerB clock sync = (hub=%s, local=%s), want both %s", stateB.providerOutageHubTime, stateB.providerOutageLocalSync, current)
+	}
+
+	outageA := stateA.BackendOutages[scope.Key()]
+	outageB := stateB.BackendOutages[scope.Key()]
+
+	runnerB.scheduleBackendCapacityRetry(&stateB, Running{
+		Issue:   connector.Issue{ID: "wi_retry", Identifier: "PRJ#1", State: "Todo"},
+		Attempt: 1,
+	}, outageB)
+	retryEntry, ok := stateB.Retry["wi_retry"]
+	if !ok {
+		t.Fatal("replacement did not schedule capacity retry")
+	}
+	if !retryEntry.DueAt.Equal(probeDeadline) {
+		t.Fatalf("replacement retry DueAt = %s, want %s", retryEntry.DueAt, probeDeadline)
+	}
+
+	for _, checkAt := range []time.Time{
+		current,
+		probeDeadline.Add(-time.Second),
+	} {
+		current = checkAt
+		eligibleA, dueA, reasonA, _ := outageA.ProbeDecision(current)
+		eligibleB, dueB, reasonB, _ := outageB.ProbeDecision(current)
+		if eligibleA || reasonA != "waiting_for_next_probe" || !dueA.Equal(probeDeadline) {
+			t.Fatalf("runnerA at %s = (eligible=%t, due=%s, reason=%q), want (false, %s, waiting_for_next_probe)", checkAt, eligibleA, dueA, reasonA, probeDeadline)
+		}
+		if eligibleB || reasonB != "waiting_for_next_probe" || !dueB.Equal(probeDeadline) {
+			t.Fatalf("runnerB at %s = (eligible=%t, due=%s, reason=%q), want (false, %s, waiting_for_next_probe)", checkAt, eligibleB, dueB, reasonB, probeDeadline)
+		}
+		if _, claimed := runnerB.markBackendCapacityProbeWithLease(t.Context(), &stateB, scope.Key(), "wi_early", "lease-early", 1, current); claimed {
+			t.Fatalf("runnerB claimed probe early at %s before deadline %s", checkAt, probeDeadline)
+		}
+	}
+
+	current = probeDeadline
+	eligibleA, dueA, reasonA, _ := outageA.ProbeDecision(current)
+	eligibleB, dueB, reasonB, _ := outageB.ProbeDecision(current)
+	if !eligibleA || reasonA != "next_probe_due" || !dueA.Equal(probeDeadline) {
+		t.Fatalf("runnerA at deadline %s = (eligible=%t, due=%s, reason=%q), want (true, %s, next_probe_due)", probeDeadline, eligibleA, dueA, reasonA, probeDeadline)
+	}
+	if !eligibleB || reasonB != "next_probe_due" || !dueB.Equal(probeDeadline) {
+		t.Fatalf("runnerB at deadline %s = (eligible=%t, due=%s, reason=%q), want (true, %s, next_probe_due)", probeDeadline, eligibleB, dueB, reasonB, probeDeadline)
+	}
+	claimedOutage, claimed := runnerB.markBackendCapacityProbeWithLease(t.Context(), &stateB, scope.Key(), "wi_due", "lease-due", 2, current)
+	if !claimed || claimedOutage.ProbeIssueID != "wi_due" {
+		t.Fatalf("runnerB claim at deadline = (claimed=%t, outage=%+v), want claimed for wi_due", claimed, claimedOutage)
 	}
 }

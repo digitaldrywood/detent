@@ -74,7 +74,7 @@ func (o *Orchestrator) scheduleBackendCredentialProbe(ctx context.Context, state
 			return false, err
 		}
 		if response.Outage == nil {
-			o.syncProviderOutagesFromHub(ctx, state, changedAt)
+			o.syncProviderOutagesFromHub(ctx, state)
 			return false, nil
 		}
 		outage = backendOutageFromHub(*response.Outage, response.ServerTime, changedAt)

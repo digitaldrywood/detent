@@ -935,7 +935,7 @@ func (o *Orchestrator) dispatchIssueWithGlobalGrant(
 			if abandonErr := o.releaseClaimWithRetry(ctx, state, issue, issue.ID, dispatchIssueFailureBackendCapacityPaused); abandonErr != nil && o.logger != nil {
 				o.logger.Warn("abandon claim after provider probe claim rejected failed", "issue_id", issue.ID, "error", abandonErr)
 			}
-			o.syncProviderOutagesFromHub(ctx, state, now)
+			o.syncProviderOutagesFromHub(ctx, state)
 			return dispatchIssueOutcome{reason: dispatchIssueFailureBackendCapacityPaused}
 		}
 	}

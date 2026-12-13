@@ -2200,7 +2200,7 @@ func (o *Orchestrator) startValidatorStage(ctx context.Context, state *State, is
 			delete(o.validatorRuns, identity.Key)
 			o.validatorMu.Unlock()
 			progress.close()
-			o.syncProviderOutagesFromHub(ctx, state, now)
+			o.syncProviderOutagesFromHub(ctx, state)
 			return
 		}
 		capacityScope = claimedProbe.Scope
