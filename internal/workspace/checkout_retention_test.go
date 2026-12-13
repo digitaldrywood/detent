@@ -293,6 +293,189 @@ func TestRunnerCheckoutRetentionReclaimsInterruptedRetirementAfterRestart(t *tes
 		}
 	})
 
+	t.Run("preserves interrupted retirement when project or workdir is reassigned before restart", func(t *testing.T) {
+		t.Parallel()
+		subBase, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		subOrigin := filepath.Join(subBase, "origin")
+		if err := os.MkdirAll(subOrigin, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		runGit(subOrigin, "init", "-q")
+		if err := os.WriteFile(filepath.Join(subOrigin, "README.md"), []byte("hello\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		runGit(subOrigin, "add", "README.md")
+		runGit(subOrigin, "-c", "user.name=Detent Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "initial")
+
+		subWorkspaceRoot := filepath.Join(subBase, "workspaces")
+		if err := os.MkdirAll(subWorkspaceRoot, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		reassignedCloneDir := filepath.Join(subWorkspaceRoot, "prj_retire_reassigned")
+		runGit(subBase, "clone", "-q", subOrigin, reassignedCloneDir)
+		runGit(reassignedCloneDir, "remote", "set-url", "origin", cloneURL)
+		if err := WriteCheckoutIdentity(t.Context(), reassignedCloneDir, reassignedCloneDir, "prj_retire_reassigned", repo); err != nil {
+			t.Fatalf("WriteCheckoutIdentity() error = %v", err)
+		}
+
+		var stagedPath string
+		crashCtx := WithProcessSource(t.Context(), noProcs)
+		crashCtx = context.WithValue(crashCtx, retireAfterRenameHookKey{}, func(path string) error {
+			stagedPath = path
+			return context.Canceled
+		})
+		_, err = SweepProjectCheckouts(crashCtx, RetentionRequest{
+			Now: time.Now().UTC(),
+			ProjectCheckouts: &ProjectCheckoutRetention{
+				WorkspaceRoot: subWorkspaceRoot,
+			},
+		}, nil)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("interrupted retirement sweep error = %v, want context.Canceled", err)
+		}
+		if stagedPath == "" {
+			t.Fatal("expected retireAfterRenameHook to record staged path")
+		}
+
+		report, err := SweepProjectCheckouts(WithProcessSource(t.Context(), noProcs), RetentionRequest{
+			Now: time.Now().UTC(),
+			ProjectCheckouts: &ProjectCheckoutRetention{
+				WorkspaceRoot:    subWorkspaceRoot,
+				ActiveProjectIDs: map[string]struct{}{"prj_retire_reassigned": {}},
+			},
+		}, nil)
+		if err != nil {
+			t.Fatalf("restart sweep with reassigned project error = %v", err)
+		}
+		if report.Clones.Count != 0 {
+			t.Fatalf("restart sweep deleted reassigned project retirement payload: %+v", report.Clones)
+		}
+		if _, err := os.Stat(filepath.Join(stagedPath, "checkout", ".git")); err != nil {
+			t.Fatalf("reassigned project retirement payload did not survive restart: %v", err)
+		}
+
+		report, err = SweepProjectCheckouts(WithProcessSource(t.Context(), noProcs), RetentionRequest{
+			Now: time.Now().UTC(),
+			ProjectCheckouts: &ProjectCheckoutRetention{
+				WorkspaceRoot:  subWorkspaceRoot,
+				ActiveWorkdirs: map[string]struct{}{reassignedCloneDir: {}},
+			},
+		}, nil)
+		if err != nil {
+			t.Fatalf("restart sweep with active recorded workdir error = %v", err)
+		}
+		if report.Clones.Count != 0 {
+			t.Fatalf("restart sweep deleted active recorded workdir retirement payload: %+v", report.Clones)
+		}
+		if _, err := os.Stat(filepath.Join(stagedPath, "checkout", ".git")); err != nil {
+			t.Fatalf("active recorded workdir retirement payload did not survive restart: %v", err)
+		}
+
+		report, err = SweepProjectCheckouts(WithProcessSource(t.Context(), noProcs), RetentionRequest{
+			Now: time.Now().UTC(),
+			ProjectCheckouts: &ProjectCheckoutRetention{
+				WorkspaceRoot: subWorkspaceRoot,
+			},
+		}, nil)
+		if err != nil {
+			t.Fatalf("detach sweep error = %v", err)
+		}
+		if report.Clones.Count != 1 || report.Clones.Bytes <= 0 {
+			t.Fatalf("detach sweep clones = %+v, want 1 reclaimed with bytes > 0", report.Clones)
+		}
+		if _, err := os.Lstat(stagedPath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("detached retirement wrapper still exists: %v", err)
+		}
+	})
+
+	t.Run("preserves sibling file added beside checkout during normal retirement", func(t *testing.T) {
+		t.Parallel()
+		subBase, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		subOrigin := filepath.Join(subBase, "origin")
+		if err := os.MkdirAll(subOrigin, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		runGit(subOrigin, "init", "-q")
+		if err := os.WriteFile(filepath.Join(subOrigin, "README.md"), []byte("hello\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		runGit(subOrigin, "add", "README.md")
+		runGit(subOrigin, "-c", "user.name=Detent Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "initial")
+
+		subWorkspaceRoot := filepath.Join(subBase, "workspaces")
+		if err := os.MkdirAll(subWorkspaceRoot, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		siblingCloneDir := filepath.Join(subWorkspaceRoot, "prj_retire_sibling")
+		runGit(subBase, "clone", "-q", subOrigin, siblingCloneDir)
+		runGit(siblingCloneDir, "remote", "set-url", "origin", cloneURL)
+		if err := WriteCheckoutIdentity(t.Context(), siblingCloneDir, siblingCloneDir, "prj_retire_sibling", repo); err != nil {
+			t.Fatalf("WriteCheckoutIdentity() error = %v", err)
+		}
+
+		siblingContent := strings.Repeat("preserve-sibling-file\n", 12000)
+		var stagedPath string
+		var siblingPath string
+		normalCtx := WithProcessSource(t.Context(), noProcs)
+		normalCtx = context.WithValue(normalCtx, retireAfterRenameHookKey{}, func(path string) error {
+			stagedPath = path
+			siblingPath = filepath.Join(path, "sibling.txt")
+			return os.WriteFile(siblingPath, []byte(siblingContent), 0o600)
+		})
+
+		report, err := SweepProjectCheckouts(normalCtx, RetentionRequest{
+			Now: time.Now().UTC(),
+			ProjectCheckouts: &ProjectCheckoutRetention{
+				WorkspaceRoot: subWorkspaceRoot,
+			},
+		}, nil)
+		if err != nil {
+			t.Fatalf("normal retirement sweep with sibling file error = %v", err)
+		}
+		if stagedPath == "" || siblingPath == "" {
+			t.Fatal("expected retireAfterRenameHook to write sibling file")
+		}
+		if report.Clones.Count != 1 || report.Clones.Bytes <= 0 {
+			t.Fatalf("normal retirement sweep clones = %+v, want 1 reclaimed with bytes > 0", report.Clones)
+		}
+		if report.Clones.Bytes >= int64(len(siblingContent)) {
+			t.Fatalf("reclaimed bytes %d unexpectedly included sibling file size %d", report.Clones.Bytes, len(siblingContent))
+		}
+		if _, err := os.Lstat(filepath.Join(stagedPath, "checkout")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("retired checkout payload still exists: %v", err)
+		}
+		if _, err := os.Lstat(filepath.Join(stagedPath, CheckoutIdentityFile)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("retired checkout marker still exists: %v", err)
+		}
+		raw, err := os.ReadFile(siblingPath)
+		if err != nil || string(raw) != siblingContent {
+			t.Fatalf("sibling file did not survive normal retirement: len=%d, err=%v", len(raw), err)
+		}
+
+		followUp, err := SweepProjectCheckouts(WithProcessSource(t.Context(), noProcs), RetentionRequest{
+			Now: time.Now().UTC(),
+			ProjectCheckouts: &ProjectCheckoutRetention{
+				WorkspaceRoot: subWorkspaceRoot,
+			},
+		}, nil)
+		if err != nil {
+			t.Fatalf("follow-up sweep error = %v", err)
+		}
+		if followUp.Clones.Count != 0 || followUp.Staging.Count != 0 {
+			t.Fatalf("follow-up sweep unexpectedly reclaimed sibling wrapper: %+v", followUp)
+		}
+		raw, err = os.ReadFile(siblingPath)
+		if err != nil || string(raw) != siblingContent {
+			t.Fatalf("sibling file did not survive follow-up sweep: len=%d, err=%v", len(raw), err)
+		}
+	})
+
 	t.Run("preserves borrowed replacement swapped during staging process scan", func(t *testing.T) {
 		t.Parallel()
 		for _, tc := range []struct {

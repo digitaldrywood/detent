@@ -389,7 +389,7 @@ func sweepProjectCheckouts(
 			if strings.HasPrefix(name, checkoutRetirePrefix) {
 				targetTotal = clones
 			}
-			if err := reconcileInterruptedStaging(ctx, root, canonicalRoot, name, fullPath, workdirActive, scanWorkspacePaths, targetTotal); err != nil {
+			if err := reconcileInterruptedStaging(ctx, root, canonicalRoot, name, fullPath, workdirActive, projectActive, scanWorkspacePaths, targetTotal); err != nil {
 				failures = append(failures, err)
 			}
 			continue
@@ -412,6 +412,7 @@ func reconcileInterruptedStaging(
 	name string,
 	fullPath string,
 	workdirActive func(string) bool,
+	projectActive func(string) bool,
 	scanWorkspacePaths workspaceProcessScanner,
 	total *RemovalTotal,
 ) (resultErr error) {
@@ -454,6 +455,16 @@ func reconcileInterruptedStaging(
 	}
 
 	isRetire := strings.HasPrefix(name, checkoutRetirePrefix)
+	recordedWorkdir := canonicalCheckoutRetentionPath(stagingIdentity.Workdir)
+	retirementTargetActive := func() bool {
+		if !isRetire {
+			return false
+		}
+		return isActiveCheckoutPath(recordedWorkdir) || workdirActive(recordedWorkdir) || projectActive(stagingIdentity.ProjectID)
+	}
+	if retirementTargetActive() {
+		return nil
+	}
 	var checkoutRoot *os.Root
 	var beforeCheckoutInfo os.FileInfo
 	var beforeCheckoutGitInfo os.FileInfo
@@ -553,7 +564,7 @@ func reconcileInterruptedStaging(
 		if statErr != nil || !afterDirInfo.IsDir() || afterDirInfo.Mode()&os.ModeSymlink != 0 || !os.SameFile(beforeDirInfo, afterDirInfo) {
 			return false
 		}
-		if isActiveCheckoutPath(fullPath) || workdirActive(fullPath) || isActiveCheckoutPath(checkoutSubdir) || workdirActive(checkoutSubdir) {
+		if isActiveCheckoutPath(fullPath) || workdirActive(fullPath) || isActiveCheckoutPath(checkoutSubdir) || workdirActive(checkoutSubdir) || retirementTargetActive() {
 			return false
 		}
 		if _, ok := readVerifiedStagingIdentityInRoot(stagingRoot, fullPath); !ok {
@@ -753,14 +764,14 @@ func retireDetachedClone(
 		return fmt.Errorf("create retire staging directory for %s: %w", name, err)
 	}
 	if err := writeCheckoutStagingIdentityWithPayload(retirePath, fullPath, lockedIdentity.ProjectID, lockedIdentity.Repository, lockedIdentity.PayloadIdentity); err != nil {
-		cleanupErr := removeCheckoutTree(root, retireName)
+		cleanupErr := removeRetireWrapperIfEmpty(root, retireName)
 		return errors.Join(fmt.Errorf("record retire staging identity for %s: %w", name, err), cleanupErr)
 	}
 	if isActiveCheckoutPath(fullPath) || workdirActive(fullPath) || projectActive(lockedIdentity.ProjectID) {
-		return removeCheckoutTree(root, retireName)
+		return removeRetireWrapperIfEmpty(root, retireName)
 	}
 	if err := root.Rename(name, retireCheckoutRel); err != nil {
-		cleanupErr := removeCheckoutTree(root, retireName)
+		cleanupErr := removeRetireWrapperIfEmpty(root, retireName)
 		if errors.Is(err, fs.ErrNotExist) {
 			return cleanupErr
 		}
@@ -771,7 +782,8 @@ func retireDetachedClone(
 			return err
 		}
 	}
-	if !verifyMovedCheckoutIdentity(root, retireCheckoutRel, fullPath, afterDirInfo, afterGitInfo, lockedIdentity) {
+	if isActiveCheckoutPath(fullPath) || workdirActive(fullPath) || projectActive(lockedIdentity.ProjectID) ||
+		!verifyMovedCheckoutIdentity(root, retireCheckoutRel, fullPath, afterDirInfo, afterGitInfo, lockedIdentity) {
 		return restoreMovedCheckout(root, name, retireName, retireCheckoutRel)
 	}
 	if !checkoutRepositoryMatches(ctx, canonicalRoot, retireCheckoutPath, lockedIdentity.Repository) ||
@@ -779,17 +791,23 @@ func retireDetachedClone(
 		!verifyMovedCheckoutIdentity(root, retireCheckoutRel, fullPath, afterDirInfo, afterGitInfo, lockedIdentity) {
 		return restoreMovedCheckout(root, name, retireName, retireCheckoutRel)
 	}
-	size, err := retentionBytesWritable(root, retireName)
+	size, err := retentionBytesWritable(root, retireCheckoutRel)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
 	}
 	if err != nil {
 		return fmt.Errorf("measure retired checkout %s: %w", name, err)
 	}
+	retireMarkerRel := filepath.Join(retireName, CheckoutIdentityFile)
+	if markerInfo, statErr := root.Lstat(retireMarkerRel); statErr == nil && markerInfo.Mode().IsRegular() {
+		size += markerInfo.Size()
+	} else if statErr != nil && !errors.Is(statErr, fs.ErrNotExist) {
+		return fmt.Errorf("measure retired checkout identity %s: %w", name, statErr)
+	}
 	if err := removeCheckoutTree(root, retireCheckoutRel); err != nil {
 		return fmt.Errorf("remove retired checkout payload %s: %w", name, err)
 	}
-	if err := removeCheckoutTree(root, retireName); err != nil {
+	if err := removeRetireWrapperIfEmpty(root, retireName); err != nil {
 		return fmt.Errorf("remove retired checkout %s: %w", name, err)
 	}
 	total.Count++
@@ -1277,10 +1295,38 @@ func newCheckoutRetireName() (string, error) {
 func restoreMovedCheckout(root *os.Root, name, retireName, retireCheckoutRel string) error {
 	if _, statErr := root.Lstat(name); errors.Is(statErr, fs.ErrNotExist) {
 		if restoreErr := root.Rename(retireCheckoutRel, name); restoreErr == nil {
-			return removeCheckoutTree(root, retireName)
+			return removeRetireWrapperIfEmpty(root, retireName)
 		}
 	}
 	return nil
+}
+
+func removeRetireWrapperIfEmpty(root *os.Root, retireName string) error {
+	retireMarkerRel := filepath.Join(retireName, CheckoutIdentityFile)
+	if markerInfo, err := root.Lstat(retireMarkerRel); err == nil && markerInfo.Mode().IsRegular() {
+		if err := root.Remove(retireMarkerRel); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+	} else if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	if err := root.Remove(retireName); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		if dirIsNonEmpty(root, retireName) {
+			return nil
+		}
+		return err
+	}
+	return nil
+}
+
+func dirIsNonEmpty(root *os.Root, name string) bool {
+	f, err := root.Open(name)
+	if err != nil {
+		return false
+	}
+	entries, _ := f.Readdirnames(1)
+	_ = f.Close()
+	return len(entries) > 0
 }
 
 func dirRootHasOnlyExpectedEntries(dirRoot *os.Root, allowed ...string) bool {
