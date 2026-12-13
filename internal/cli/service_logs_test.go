@@ -3806,6 +3806,13 @@ func TestEnrolledRunnerServiceLogRetention(t *testing.T) {
 					if len(data) != baseUnmarkedMaxSize || !strings.HasSuffix(string(data), wantTail) {
 						return fmt.Errorf("rotation %d err.1 = %q (len %d), want len %d ending %q", i+1, string(data), len(data), baseUnmarkedMaxSize, wantTail)
 					}
+					active, activeErr := os.ReadFile(baseErrPath)
+					if activeErr != nil {
+						return activeErr
+					}
+					if len(active) != 0 {
+						return fmt.Errorf("rotation %d active err size = %d, waiting for truncate", i+1, len(active))
+					}
 					return nil
 				})
 			}
