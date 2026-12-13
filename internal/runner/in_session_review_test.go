@@ -560,8 +560,15 @@ func TestSourceFinalizationGatePhaseMatchesLocalAndRemote(t *testing.T) {
 						},
 					},
 				},
+				onFinalize: func() {
+					execution.waitForObservation(t, func(obs tracker.NativeRuntimeObservation) bool {
+						return obs.Phase != ""
+					})
+				},
 				onValidation: func() {
-					gatePhases = append(gatePhases, execution.lastObservation().Phase)
+					gatePhases = append(gatePhases, execution.waitForObservation(t, func(obs tracker.NativeRuntimeObservation) bool {
+						return obs.Phase != ""
+					}).Phase)
 				},
 			},
 		}
@@ -613,7 +620,7 @@ func TestSourceFinalizationGatePhaseMatchesLocalAndRemote(t *testing.T) {
 			t.Fatalf("prepareExecutionCompletion(remote=%v) error = %v", remote, err)
 		}
 		if remote {
-			for _, obs := range execution.observations {
+			for _, obs := range execution.snapshotObservations() {
 				gatePhases = append(gatePhases, obs.Phase)
 			}
 		}

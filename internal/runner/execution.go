@@ -1084,11 +1084,37 @@ func (r *Runner) prepareExecutionCompletion(ctx context.Context, req RunRequest,
 	if req.Execution == nil {
 		return !req.retainCheckpoint, nil
 	}
+	var observeRuntime func(func(context.Context) error)
+	if _, ok := req.Execution.(RuntimeExecution); ok {
+		var finishObservations func() error
+		ctx, observeRuntime, finishObservations = runobserve.Start(ctx, ErrExecutionAuthorityUnavailable, func(err error) {
+			if r.logger != nil {
+				r.logger.Warn("native runtime observation unavailable", "issue_id", req.Issue.ID, "error", err)
+			}
+		})
+		defer func() {
+			if err := finishObservations(); err != nil {
+				resultErr = errors.Join(resultErr, err)
+			}
+		}()
+	}
+	observePhase := func(phase string) {
+		if observeRuntime == nil || phase == "" {
+			return
+		}
+		var at time.Time
+		if r != nil && r.now != nil {
+			at = r.now()
+		} else {
+			at = time.Now().UTC()
+		}
+		observeRuntime(func(obsCtx context.Context) error {
+			return r.observeRuntimePhase(obsCtx, req.Execution, req.WorkAttemptID, req.Generation, phase, at)
+		})
+	}
 	if req.finalizeNativeWork && !req.retainCheckpoint {
 		req.activityProfile.SetRuntimePhase("")
-		if err := r.observeRuntimePhase(ctx, req.Execution, req.WorkAttemptID, req.Generation, "finalizing", time.Time{}); err != nil && r.logger != nil {
-			r.logger.Warn("native runtime observation unavailable", "issue_id", req.Issue.ID, "error", err)
-		}
+		observePhase("finalizing")
 	}
 	if diagnostics, ok := req.Execution.(HostDiagnosticsExecution); ok {
 		diagnostics.HostOperation("workspace.finalize_native_work", r.now(), nil, true)
@@ -1174,17 +1200,11 @@ func (r *Runner) prepareExecutionCompletion(ctx context.Context, req RunRequest,
 							} else if r.remoteCheckClient != nil && strings.TrimSpace(info.Path) != "" {
 								receipt, runErr = r.runRemoteValidationCommand(ctx, &req, info, validationIssue, command)
 							} else {
-								if err := r.observeRuntimePhase(ctx, req.Execution, req.WorkAttemptID, req.Generation, finalizationPhase, time.Time{}); errors.Is(err, ErrExecutionAuthorityUnavailable) {
-									runErr = err
-								} else {
-									if err != nil && r.logger != nil {
-										r.logger.Warn("native runtime observation unavailable", "issue_id", req.Issue.ID, "error", err)
-									}
-									cmdCtx, cmdCancel := context.WithCancel(ctx)
-									cmdCtx = r.withCommandOutputActivity(cmdCtx, req, cmdCancel)
-									receipt, runErr = commands.RunReviewCommand(cmdCtx, info, validationIssue, command)
-									cmdCancel()
-								}
+								observePhase(finalizationPhase)
+								cmdCtx, cmdCancel := context.WithCancel(ctx)
+								cmdCtx = r.withCommandOutputActivity(cmdCtx, req, cmdCancel)
+								receipt, runErr = commands.RunReviewCommand(cmdCtx, info, validationIssue, command)
+								cmdCancel()
 							}
 						}
 						if !receipt.StartedAt.IsZero() {
@@ -1327,9 +1347,7 @@ func (r *Runner) prepareExecutionCompletion(ctx context.Context, req RunRequest,
 		return false, errors.Join(completionErr, context.Cause(ctx))
 	}
 	if req.finalizeNativeWork && !req.retainCheckpoint {
-		if obsErr := r.observeRuntimePhase(ctx, req.Execution, req.WorkAttemptID, req.Generation, "finalizing", time.Time{}); obsErr != nil && r.logger != nil {
-			r.logger.Warn("native runtime observation unavailable", "issue_id", req.Issue.ID, "error", obsErr)
-		}
+		observePhase("finalizing")
 	}
 	return true, nil
 }

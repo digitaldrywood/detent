@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -26,6 +27,7 @@ import (
 
 type nativeStageFailureExecution struct {
 	readToolTestExecution
+	mu            sync.Mutex
 	stage         string
 	err           error
 	prepared      string
@@ -44,7 +46,9 @@ func (e *nativeStageFailureExecution) RecordRoundVerdict(context.Context, progre
 }
 
 func (e *nativeStageFailureExecution) ObserveRuntime(_ context.Context, observation tracker.NativeRuntimeObservation) error {
+	e.mu.Lock()
 	e.observations = append(e.observations, observation)
+	e.mu.Unlock()
 	return e.readToolTestExecution.ObserveRuntime(context.Background(), observation)
 }
 
@@ -820,6 +824,8 @@ func TestNativeRuntimePhaseMapping(t *testing.T) {
 
 type postImplActivityExecution struct {
 	attachmentValidatorExecution
+	mu                sync.Mutex
+	observed          chan struct{}
 	observations      []tracker.NativeRuntimeObservation
 	preparedOutcome   string
 	sourceValidations int
@@ -839,15 +845,56 @@ func (e *postImplActivityExecution) RecoverChangeSource(context.Context) (worksp
 }
 
 func (e *postImplActivityExecution) ObserveRuntime(_ context.Context, observation tracker.NativeRuntimeObservation) error {
+	e.mu.Lock()
 	e.observations = append(e.observations, observation)
+	ch := e.observed
+	e.observed = nil
+	e.mu.Unlock()
+	if ch != nil {
+		close(ch)
+	}
 	return nil
 }
 
 func (e *postImplActivityExecution) lastObservation() tracker.NativeRuntimeObservation {
+	e.mu.Lock()
+	defer e.mu.Unlock()
 	if len(e.observations) == 0 {
 		return tracker.NativeRuntimeObservation{}
 	}
 	return e.observations[len(e.observations)-1]
+}
+
+func (e *postImplActivityExecution) snapshotObservations() []tracker.NativeRuntimeObservation {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	out := make([]tracker.NativeRuntimeObservation, len(e.observations))
+	copy(out, e.observations)
+	return out
+}
+
+func (e *postImplActivityExecution) waitForObservation(t *testing.T, match func(tracker.NativeRuntimeObservation) bool) tracker.NativeRuntimeObservation {
+	t.Helper()
+	for {
+		e.mu.Lock()
+		if len(e.observations) > 0 {
+			last := e.observations[len(e.observations)-1]
+			if match(last) {
+				e.mu.Unlock()
+				return last
+			}
+		}
+		if e.observed == nil {
+			e.observed = make(chan struct{})
+		}
+		ch := e.observed
+		e.mu.Unlock()
+		select {
+		case <-ch:
+		case <-t.Context().Done():
+			t.Fatalf("timed out waiting for runtime observation; last=%+v", e.lastObservation())
+		}
+	}
 }
 
 func (e *postImplActivityExecution) PrepareFinish(_ context.Context, outcome, _ string, _ *tracker.NativeTerminalFailure) error {
@@ -961,12 +1008,16 @@ func TestNativePostImplementationStagesReportActivePhasesAndActivity(t *testing.
 				},
 			},
 			onFinalize: func() {
-				phaseDuringFinalizeCommit = execution.lastObservation()
+				phaseDuringFinalizeCommit = execution.waitForObservation(t, func(obs tracker.NativeRuntimeObservation) bool {
+					return obs.Phase == "finalizing"
+				})
 				now = now.Add(2 * time.Minute)
 			},
 			onValidation: func() {
 				if phaseDuringFinalizeGate.Phase == "" {
-					phaseDuringFinalizeGate = execution.lastObservation()
+					phaseDuringFinalizeGate = execution.waitForObservation(t, func(obs tracker.NativeRuntimeObservation) bool {
+						return obs.Phase == "finalizing" && obs.HeartbeatAt.Equal(t0.Add(3*time.Minute))
+					})
 					now = now.Add(2 * time.Minute)
 				}
 			},
@@ -1068,7 +1119,7 @@ func TestNativePostImplementationStagesReportActivePhasesAndActivity(t *testing.
 	}
 
 	var stages []string
-	for _, obs := range execution.observations {
+	for _, obs := range execution.snapshotObservations() {
 		if obs.LocalAttemptID != 42 || obs.Generation != 3 {
 			t.Fatalf("observation identity = (%d, %d), want (42, 3) for phase %q", obs.LocalAttemptID, obs.Generation, obs.Phase)
 		}
@@ -1155,12 +1206,16 @@ func TestRestoredSourceFinalizationReportsFinalizingDuringCommitAndGate(t *testi
 				},
 			},
 			onFinalize: func() {
-				phaseDuringFinalizeCommit = execution.lastObservation()
+				phaseDuringFinalizeCommit = execution.waitForObservation(t, func(obs tracker.NativeRuntimeObservation) bool {
+					return obs.Phase == "finalizing"
+				})
 				now = now.Add(2 * time.Minute)
 			},
 			onValidation: func() {
 				if phaseDuringFinalizeGate.Phase == "" {
-					phaseDuringFinalizeGate = execution.lastObservation()
+					phaseDuringFinalizeGate = execution.waitForObservation(t, func(obs tracker.NativeRuntimeObservation) bool {
+						return obs.Phase == "finalizing" && obs.HeartbeatAt.Equal(t0.Add(2*time.Minute))
+					})
 					now = now.Add(2 * time.Minute)
 				}
 			},
@@ -1315,7 +1370,9 @@ func TestRestoredSourceFinalizationReportsFinalizingDuringCommitAndGate(t *testi
 				},
 				onValidation: func() {
 					if reviewGateObs.Phase == "" {
-						reviewGateObs = reviewExec.lastObservation()
+						reviewGateObs = reviewExec.waitForObservation(t, func(obs tracker.NativeRuntimeObservation) bool {
+							return obs.Phase == "finalizing"
+						})
 						reviewNow = reviewNow.Add(2 * time.Minute)
 					}
 				},
