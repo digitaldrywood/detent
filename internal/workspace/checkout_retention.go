@@ -1858,6 +1858,12 @@ func isDefaultCloneConfigEntry(
 		return len(actualVals) == 1
 	case "remote.origin.fetch":
 		return len(actualVals) == 1 && actualVals[0] == "+refs/heads/*:refs/remotes/origin/*"
+	case "extensions.partialclone":
+		return len(actualVals) == 1 && actualVals[0] == "origin"
+	case "remote.origin.promisor":
+		return len(actualVals) == 1 && actualVals[0] == "true"
+	case "remote.origin.partialclonefilter":
+		return len(actualVals) == 1 && actualVals[0] == "blob:none"
 	}
 	if allowedBranch != "" {
 		if key == "branch."+allowedBranch+".remote" {
