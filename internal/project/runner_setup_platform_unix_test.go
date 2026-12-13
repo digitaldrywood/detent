@@ -721,6 +721,51 @@ func TestRunnerSetupSelectedCheckoutAndReuse(t *testing.T) {
 		})
 	}
 
+	t.Run("legacy dirty linked worktree rejects untracked hook", func(t *testing.T) {
+		repo := initWorkflowSourceRepo(t)
+		writeFile := func(dir, rel, content string) {
+			t.Helper()
+			full := filepath.Join(dir, rel)
+			if err := os.MkdirAll(filepath.Dir(full), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		writeFile(repo, "WORKFLOW.md", "---\ntracker:\n  kind: hub_native\nhooks:\n  runner_setup: tools/scripts/runner-setup.sh\n  shell: sh\n---\nRun work.\n")
+		writeFile(repo, "package.json", `{"name":"example","version":"2.0.0"}`)
+		runWorkflowSourceGit(t, repo, "add", "WORKFLOW.md", "package.json")
+		runWorkflowSourceGit(t, repo, "commit", "-m", "workflow without committed setup hook")
+
+		linkedWorktree := filepath.Join(t.TempDir(), "active-worktree")
+		runWorkflowSourceGit(t, repo, "worktree", "add", "-b", "active-feature", linkedWorktree, "HEAD")
+		expectedHead := strings.TrimSpace(runWorkflowSourceGit(t, linkedWorktree, "rev-parse", "HEAD"))
+
+		sentinelPath := filepath.Join(linkedWorktree, "tools", "bin", "setup-cli")
+		const sentinelContent = "keep-me\n"
+		writeFile(linkedWorktree, "tools/bin/setup-cli", sentinelContent)
+		writeFile(linkedWorktree, "tools/scripts/runner-setup.sh", "#!/bin/sh\nset -eu\nprintf 'overwritten\\n' > tools/bin/setup-cli\n")
+
+		cfg := globalconfig.Project{
+			ID:       "project-legacy-dirty-linked-untracked-hook",
+			Workdir:  linkedWorktree,
+			Workflow: filepath.Join(linkedWorktree, "WORKFLOW.md"),
+		}
+		setup := NewRunnerSetup("runner-one", &memoryRunnerSetupStore{}, nil)
+		if err := setup.Prepare(t.Context(), cfg); err == nil {
+			t.Fatal("Prepare succeeded by executing untracked hook in dirty linked worktree")
+		}
+		gotSentinel, err := os.ReadFile(sentinelPath)
+		if err != nil || string(gotSentinel) != sentinelContent {
+			t.Fatalf("dirty sentinel in linked worktree was modified: %q, want %q, err = %v", gotSentinel, sentinelContent, err)
+		}
+		if actualHead := strings.TrimSpace(runWorkflowSourceGit(t, linkedWorktree, "rev-parse", "HEAD")); actualHead != expectedHead {
+			t.Fatalf("linked worktree HEAD mutated: got %s, want %s", actualHead, expectedHead)
+		}
+	})
+
 	t.Run("matching head with ignored local helper absent from commit", func(t *testing.T) {
 		repo := initWorkflowSourceRepo(t)
 		writeFile := func(dir, rel, content string) {
@@ -2220,6 +2265,75 @@ func TestRunnerSetupRetainsBoundedRedactedDiagnostics(t *testing.T) {
 					if strings.Contains(problems[0].ErrorOutput, word) {
 						t.Fatalf("reported problem leaked YAML password word %q: %+v", word, problems)
 					}
+				}
+			})
+		}
+	})
+
+	t.Run("inherited secret environment value without label", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			envKey   string
+			envValue string
+			script   string
+		}{
+			{
+				name:     "printenv PGPASSWORD short unlabeled value",
+				envKey:   "PGPASSWORD",
+				envValue: "pw9",
+				script:   "printenv PGPASSWORD\necho 'Error: MODULE_NOT_FOUND' >&2\nexit 1\n",
+			},
+			{
+				name:     "inline inherited PGPASSWORD value",
+				envKey:   "PGPASSWORD",
+				envValue: "shortpw9",
+				script:   "printf 'auth failed for %s\\n' \"$PGPASSWORD\" >&2\necho 'Error: MODULE_NOT_FOUND' >&2\nexit 1\n",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Setenv(tc.envKey, tc.envValue)
+				root := t.TempDir()
+				cfg := globalconfig.Project{
+					ID:       "prj_inherited_env_secret_diag",
+					Workdir:  root,
+					Workflow: filepath.Join(root, "WORKFLOW.md"),
+				}
+				if err := os.WriteFile(cfg.Workflow, []byte("---\ntracker:\n  kind: hub_native\nhooks:\n  runner_setup: setup.sh\n  shell: sh\n---\nRun work.\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(root, "setup.sh"), []byte(tc.script), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				var logs bytes.Buffer
+				logger := slog.New(slog.NewJSONHandler(&logs, nil))
+				setup := NewRunnerSetup("runner-diag", nil, logger)
+
+				err := setup.Prepare(t.Context(), cfg)
+				if err == nil {
+					t.Fatal("expected setup failure")
+				}
+				msg := err.Error()
+				logOutput := logs.String()
+				problems := runnerauth.WorkflowLoadProblems(cfg.ID, err)
+				for _, want := range []string{"Error: MODULE_NOT_FOUND", "exit status 1"} {
+					if !strings.Contains(msg, want) {
+						t.Fatalf("error missing diagnostic %q: %q", want, msg)
+					}
+					if !strings.Contains(logOutput, want) {
+						t.Fatalf("log missing diagnostic %q: %s", want, logOutput)
+					}
+				}
+				if len(problems) != 1 || !strings.Contains(problems[0].ErrorOutput, "Error: MODULE_NOT_FOUND") {
+					t.Fatalf("reported problem missing diagnostic: %+v", problems)
+				}
+				if strings.Contains(msg, tc.envValue) {
+					t.Fatalf("error leaked inherited %s value %q: %q", tc.envKey, tc.envValue, msg)
+				}
+				if strings.Contains(logOutput, tc.envValue) {
+					t.Fatalf("log leaked inherited %s value %q: %s", tc.envKey, tc.envValue, logOutput)
+				}
+				if strings.Contains(problems[0].ErrorOutput, tc.envValue) {
+					t.Fatalf("reported problem leaked inherited %s value %q: %+v", tc.envKey, tc.envValue, problems)
 				}
 			})
 		}

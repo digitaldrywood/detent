@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -62,6 +63,7 @@ var (
 	runnerSetupTupleHeaderNameStart    = regexp.MustCompile(`(?i)^(?:"` + runnerSetupSecretHeaderName + `"|'` + runnerSetupSecretHeaderName + `')`)
 	runnerSetupHeaderFieldStart        = regexp.MustCompile(`(?i)["']?(?:name|key|header)["']?\s*[:=]`)
 	runnerSetupHeaderValueStart        = regexp.MustCompile(`(?i)["']?values?["']?\s*[:=]\s*`)
+	runnerSetupSecretEnvKey            = regexp.MustCompile(`(?i)^(?:` + runnerSetupSecretKeyName + `|` + runnerSetupAuthScalarKeyName + `)$`)
 	runnerSetupSourceLock              = workspace.AcquireGitCommonDirLock
 )
 
@@ -69,6 +71,8 @@ type runnerSetupOutput struct {
 	mu                     sync.Mutex
 	data                   []byte
 	pending                []byte
+	envSecrets             [][]byte
+	envSecretMaxLen        int
 	inPEM                  bool
 	secretXMLTag           string
 	inShellTrace           bool
@@ -720,7 +724,132 @@ func runnerSetupPGPassPrefixEnd(line []byte) int {
 	return i
 }
 
+func newRunnerSetupOutput(env []string) *runnerSetupOutput {
+	secrets := runnerSetupEnvSecrets(env)
+	maxLen := 0
+	if len(secrets) > 0 {
+		maxLen = len(secrets[0])
+	}
+	return &runnerSetupOutput{
+		envSecrets:      secrets,
+		envSecretMaxLen: maxLen,
+	}
+}
+
+func runnerSetupEnvSecrets(env []string) [][]byte {
+	seen := make(map[string]struct{})
+	var secrets [][]byte
+	addValue := func(raw string) {
+		for _, candidate := range []string{raw, strings.TrimSpace(raw)} {
+			if candidate == "" {
+				continue
+			}
+			if _, ok := seen[candidate]; !ok {
+				seen[candidate] = struct{}{}
+				secrets = append(secrets, []byte(candidate))
+			}
+		}
+		if strings.Contains(raw, "\n") {
+			for line := range strings.SplitSeq(raw, "\n") {
+				trimmed := strings.TrimSpace(line)
+				if trimmed == "" {
+					continue
+				}
+				if _, ok := seen[trimmed]; !ok {
+					seen[trimmed] = struct{}{}
+					secrets = append(secrets, []byte(trimmed))
+				}
+			}
+		}
+	}
+	for _, entry := range env {
+		key, val, ok := strings.Cut(entry, "=")
+		if !ok || val == "" {
+			continue
+		}
+		if runnerSetupSecretEnvKey.MatchString(key) {
+			addValue(val)
+			continue
+		}
+		for _, loc := range runnerSetupURLCredentials.FindAllStringSubmatchIndex(val, -1) {
+			if len(loc) < 4 {
+				continue
+			}
+			userinfo := val[loc[3] : loc[1]-1]
+			if _, pass, hasColon := strings.Cut(userinfo, ":"); hasColon {
+				addValue(pass)
+			} else {
+				addValue(userinfo)
+			}
+		}
+	}
+	slices.SortFunc(secrets, func(a, b []byte) int {
+		if len(a) != len(b) {
+			return len(b) - len(a)
+		}
+		return bytes.Compare(a, b)
+	})
+	return secrets
+}
+
+func isRunnerSetupIdentByte(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+func (b *runnerSetupOutput) redactEnvSecrets(line []byte) []byte {
+	if len(b.envSecrets) == 0 || len(line) == 0 {
+		return line
+	}
+	trimmed := bytes.TrimSpace(line)
+	if len(trimmed) > 0 {
+		for _, secret := range b.envSecrets {
+			if bytes.Equal(trimmed, secret) {
+				if line[len(line)-1] == '\n' {
+					return []byte("[redacted]\n")
+				}
+				return []byte("[redacted]")
+			}
+		}
+	}
+	var out []byte
+	last := 0
+	for i := 0; i < len(line); {
+		matchedLen := 0
+		for _, secret := range b.envSecrets {
+			if len(secret) < 2 || i+len(secret) > len(line) {
+				continue
+			}
+			if !bytes.HasPrefix(line[i:], secret) {
+				continue
+			}
+			if len(secret) < 4 {
+				if i > 0 && isRunnerSetupIdentByte(line[i-1]) {
+					continue
+				}
+				if i+len(secret) < len(line) && isRunnerSetupIdentByte(line[i+len(secret)]) {
+					continue
+				}
+			}
+			matchedLen = len(secret)
+			break
+		}
+		if matchedLen > 0 {
+			out = append(out, line[last:i]...)
+			out = append(out, "[redacted]"...)
+			i += matchedLen
+			last = i
+			continue
+		}
+		i++
+	}
+	if out == nil {
+		return line
+	}
+	return append(out, line[last:]...)
+}
+
 func (b *runnerSetupOutput) processLine(line []byte) {
+	line = b.redactEnvSecrets(line)
 	if !b.midLine {
 		b.lineIndent = leadingIndent(line)
 		if !b.inShellTrace && b.atPlainLineStart() && isRunnerSetupShellTraceLine(line) {
@@ -777,7 +906,7 @@ func (b *runnerSetupOutput) flushOversizedPending() {
 		}
 		b.midLine = true
 	}
-	rem := b.pending
+	rem := b.redactEnvSecrets(b.pending)
 	if b.inShellTrace {
 		rem = b.consumeShellTrace(rem)
 	}
@@ -788,7 +917,11 @@ func (b *runnerSetupOutput) flushOversizedPending() {
 		b.pending = append(b.pending[:0], rem...)
 		return
 	}
-	flush := len(rem) - runnerSetupPEMMarkerOverlap
+	overlap := max(runnerSetupPEMMarkerOverlap, b.envSecretMaxLen)
+	if overlap >= len(rem) {
+		overlap = runnerSetupPEMMarkerOverlap
+	}
+	flush := len(rem) - overlap
 	if b.atPlainLineStart() && !b.inShellTrace {
 		b.appendRing(rem[:flush])
 	}
@@ -835,6 +968,8 @@ func (b *runnerSetupOutput) String() string {
 	snap := runnerSetupOutput{
 		data:                   append([]byte(nil), b.data...),
 		pending:                append([]byte(nil), b.pending...),
+		envSecrets:             b.envSecrets,
+		envSecretMaxLen:        b.envSecretMaxLen,
 		inPEM:                  b.inPEM,
 		secretXMLTag:           b.secretXMLTag,
 		inShellTrace:           b.inShellTrace,
@@ -897,9 +1032,9 @@ func runRunnerSetupGit(ctx context.Context, dir string, args ...string) error {
 	cmd := exec.CommandContext(ctx, "git")
 	cmd.Args = append([]string{"git", "-C", dir}, args...)
 	cmd.WaitDelay = workflowGitWaitDelay
-	var output runnerSetupOutput
-	cmd.Stdout = &output
-	cmd.Stderr = &output
+	output := newRunnerSetupOutput(os.Environ())
+	cmd.Stdout = output
+	cmd.Stderr = output
 	if err := cmd.Run(); err != nil {
 		return formatRunnerSetupGitError(ctx, args, err, output.String())
 	}
@@ -910,13 +1045,16 @@ func runRunnerSetupGitCommand(ctx context.Context, env []string, args ...string)
 	cmd := exec.CommandContext(ctx, "git")
 	cmd.Args = append([]string{"git"}, args...)
 	cmd.WaitDelay = workflowGitWaitDelay
+	scrubEnv := env
 	if len(env) > 0 {
 		cmd.Env = env
+	} else {
+		scrubEnv = os.Environ()
 	}
 	var stdout bytes.Buffer
-	var stderr runnerSetupOutput
+	stderr := newRunnerSetupOutput(scrubEnv)
 	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
+	cmd.Stderr = stderr
 	if err := cmd.Run(); err != nil {
 		return nil, formatRunnerSetupGitError(ctx, args, err, stderr.String())
 	}
@@ -942,9 +1080,9 @@ func runRunnerSetupGitOutput(ctx context.Context, dir string, args ...string) ([
 	cmd.Args = append([]string{"git", "-C", dir}, args...)
 	cmd.WaitDelay = workflowGitWaitDelay
 	var stdout bytes.Buffer
-	var stderr runnerSetupOutput
+	stderr := newRunnerSetupOutput(os.Environ())
 	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
+	cmd.Stderr = stderr
 	if err := cmd.Run(); err != nil {
 		return nil, formatRunnerSetupGitError(ctx, args, err, stderr.String())
 	}
@@ -1066,13 +1204,15 @@ func (s *RunnerSetup) Prepare(ctx context.Context, cfg globalconfig.Project) (er
 		if commonDir, commonErr := runnerSetupGitCommonDir(ctx, sourceDir); commonErr == nil {
 			if headOut, headErr := runRunnerSetupGitOutput(ctx, sourceDir, "rev-parse", "--verify", "HEAD^{commit}"); headErr == nil {
 				if headRev := strings.TrimSpace(string(headOut)); headRev != "" {
-					if revContent, revErr := readRunnerSetupFromRevision(ctx, sourceDir, headRev, hooks.RunnerSetup); revErr == nil {
-						useRevisionCheckout = true
-						repoDir = sourceDir
-						gitCommonDir = commonDir
-						hashRevision = headRev
-						content = revContent
+					revContent, revErr := readRunnerSetupFromRevision(ctx, sourceDir, headRev, hooks.RunnerSetup)
+					if revErr != nil {
+						return fmt.Errorf("read runner project setup from revision: %w", revErr)
 					}
+					useRevisionCheckout = true
+					repoDir = sourceDir
+					gitCommonDir = commonDir
+					hashRevision = headRev
+					content = revContent
 				}
 			}
 		}
@@ -1159,9 +1299,9 @@ func (s *RunnerSetup) Prepare(ctx context.Context, cfg globalconfig.Project) (er
 	cmd.Dir = execDir
 	cmd.Env = os.Environ()
 	cmd.WaitDelay = time.Second
-	var output runnerSetupOutput
-	cmd.Stdout = &output
-	cmd.Stderr = &output
+	output := newRunnerSetupOutput(cmd.Env)
+	cmd.Stdout = output
+	cmd.Stderr = output
 	s.logger.Info("running runner project setup", "runner_id", s.runnerID, "project_id", cfg.ID, "script", hooks.RunnerSetup, "content_hash", hash)
 	err = procgroup.Start(cmd)
 	if err == nil {
