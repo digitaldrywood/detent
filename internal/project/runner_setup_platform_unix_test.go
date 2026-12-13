@@ -2226,6 +2226,16 @@ func TestRunnerSetupRetainsBoundedRedactedDiagnostics(t *testing.T) {
 				payload:   "pgpass entry db.internal:6432:prod:svc:embed9\nError: MODULE_NOT_FOUND\n",
 				forbidden: []string{"embed9"},
 			},
+			{
+				name:      "PostgreSQL pgpass database name with space",
+				payload:   "db:5432:team db:role:sample9\nError: MODULE_NOT_FOUND\n",
+				forbidden: []string{"sample9"},
+			},
+			{
+				name:      "PostgreSQL pgpass embedded database name with space",
+				payload:   "pgpass entry db:5432:team db:app role:embed9\nError: MODULE_NOT_FOUND\n",
+				forbidden: []string{"embed9"},
+			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				root := t.TempDir()

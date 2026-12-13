@@ -386,6 +386,12 @@ func TestProblemDetails(t *testing.T) {
 			forbidden: []string{"wild-pw", "embed9"},
 			required:  "MODULE_NOT_FOUND",
 		},
+		{
+			name:      "PostgreSQL pgpass database name with space",
+			input:     "db:5432:team db:role:sample9\nentry db:5432:team db:app role:embed9\nError: MODULE_NOT_FOUND",
+			forbidden: []string{"sample9", "embed9"},
+			required:  "MODULE_NOT_FOUND",
+		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			p := SanitizeProblem(Problem{ErrorOutput: test.input, Check: test.input})

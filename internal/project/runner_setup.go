@@ -700,7 +700,10 @@ func runnerSetupPGPassPrefixEnd(line []byte) int {
 			if line[i] == ':' {
 				break
 			}
-			if line[i] == ' ' || line[i] == '\t' || line[i] == '\r' || line[i] == '\n' {
+			if line[i] == '\r' || line[i] == '\n' {
+				return -1
+			}
+			if fieldIdx < 2 && (line[i] == ' ' || line[i] == '\t') {
 				return -1
 			}
 			i++
@@ -713,6 +716,9 @@ func runnerSetupPGPassPrefixEnd(line []byte) int {
 			return -1
 		}
 		if fieldIdx == 1 && !isRunnerSetupPGPassPort(field) {
+			return -1
+		}
+		if fieldIdx >= 2 && (field[0] == ' ' || field[0] == '\t') {
 			return -1
 		}
 		i++

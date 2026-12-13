@@ -422,7 +422,10 @@ func pgpassPrefixEnd(s string) int {
 			if s[i] == ':' {
 				break
 			}
-			if s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n' {
+			if s[i] == '\r' || s[i] == '\n' {
+				return -1
+			}
+			if fieldIdx < 2 && (s[i] == ' ' || s[i] == '\t') {
 				return -1
 			}
 			i++
@@ -435,6 +438,9 @@ func pgpassPrefixEnd(s string) int {
 			return -1
 		}
 		if fieldIdx == 1 && !isPGPassPort(field) {
+			return -1
+		}
+		if fieldIdx >= 2 && (field[0] == ' ' || field[0] == '\t') {
 			return -1
 		}
 		i++
@@ -478,6 +484,14 @@ func redactPGPassLine(line string) string {
 			}
 			out.WriteString(tok[:prefixEnd])
 			out.WriteString("[redacted]")
+		} else if prefixEnd := pgpassPrefixEnd(line[start:]); prefixEnd > 0 {
+			if !changed {
+				out.WriteString(line[:start])
+				changed = true
+			}
+			out.WriteString(line[start : start+prefixEnd])
+			out.WriteString("[redacted]")
+			break
 		} else if changed {
 			out.WriteString(tok)
 		}
