@@ -1606,7 +1606,7 @@ func (s *RunnerSetup) Prepare(ctx context.Context, cfg globalconfig.Project) (er
 		if err != nil {
 			return err
 		}
-		hasGitEntry := runnerSetupEntryExists(filepath.Join(sourceDir, ".git"))
+		hasGitEntry := runnerSetupFindGitEntryRoot(sourceDir) != ""
 		commonDir, commonErr := runnerSetupGitCommonDir(ctx, sourceDir)
 		if hasGitEntry || commonErr == nil {
 			if commonErr != nil {
@@ -2484,6 +2484,9 @@ func runnerSetupLocalSourceDir(ctx context.Context, cfg globalconfig.Project, wo
 		if toplevel, err := runnerSetupGitToplevel(ctx, workflowDir); err == nil && toplevel != "" {
 			return toplevel, nil
 		}
+		if gitRoot := runnerSetupFindGitEntryRoot(workflowDir); gitRoot != "" {
+			return gitRoot, nil
+		}
 	}
 	if workdir != "" && runnerSetupEntryExists(filepath.Join(workdir, ".git")) {
 		return workdir, nil
@@ -2523,6 +2526,70 @@ func runnerSetupPathExists(path string) bool {
 func runnerSetupEntryExists(path string) bool {
 	_, err := os.Lstat(path)
 	return err == nil
+}
+
+func runnerSetupFindGitEntryRoot(dir string) string {
+	dir = strings.TrimSpace(dir)
+	if dir == "" {
+		return ""
+	}
+	absDir, err := filepath.Abs(dir)
+	if err != nil {
+		return ""
+	}
+	if resolved, err := filepath.EvalSymlinks(absDir); err == nil && resolved != "" {
+		absDir = resolved
+	}
+	cur := filepath.Clean(absDir)
+	ceilings := runnerSetupGitCeilingDirs()
+	for {
+		if runnerSetupEntryExists(filepath.Join(cur, ".git")) {
+			return cur
+		}
+		if runnerSetupMatchesCeilingDir(cur, ceilings) {
+			return ""
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur || runnerSetupMatchesCeilingDir(parent, ceilings) {
+			return ""
+		}
+		cur = parent
+	}
+}
+
+func runnerSetupGitCeilingDirs() map[string]struct{} {
+	raw := os.Getenv("GIT_CEILING_DIRECTORIES")
+	if raw == "" {
+		return nil
+	}
+	ceilings := make(map[string]struct{})
+	for entry := range strings.SplitSeq(raw, string(filepath.ListSeparator)) {
+		if entry == "" || !filepath.IsAbs(entry) {
+			continue
+		}
+		clean := filepath.Clean(entry)
+		ceilings[clean] = struct{}{}
+		if resolved, err := filepath.EvalSymlinks(clean); err == nil && resolved != "" {
+			ceilings[filepath.Clean(resolved)] = struct{}{}
+		}
+	}
+	return ceilings
+}
+
+func runnerSetupMatchesCeilingDir(dir string, ceilings map[string]struct{}) bool {
+	if len(ceilings) == 0 {
+		return false
+	}
+	clean := filepath.Clean(dir)
+	if _, ok := ceilings[clean]; ok {
+		return true
+	}
+	if resolved, err := filepath.EvalSymlinks(clean); err == nil && resolved != "" {
+		if _, ok := ceilings[filepath.Clean(resolved)]; ok {
+			return true
+		}
+	}
+	return false
 }
 
 func runnerSetupManagedDirExists(path string) bool {

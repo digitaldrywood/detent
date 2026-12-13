@@ -839,6 +839,28 @@ func TestRunnerSetupSelectedCheckoutAndReuse(t *testing.T) {
 		if err != nil || string(gotSentinel) != sentinelContent {
 			t.Fatalf("dirty sentinel in linked worktree with unavailable git directory was modified: %q, want %q, err = %v", gotSentinel, sentinelContent, err)
 		}
+		if recordedHash, hashErr := localStore.ProjectRunnerSetupHash(t.Context(), "runner-one", cfg.ID); hashErr != nil || recordedHash != "" {
+			t.Fatalf("setup hash recorded for linked worktree with unavailable git directory: %q (err=%v)", recordedHash, hashErr)
+		}
+
+		outsideWorkdir := t.TempDir()
+		writeFile(linkedWorktree, "config/WORKFLOW.md", "---\ntracker:\n  kind: hub_native\nhooks:\n  runner_setup: tools/scripts/runner-setup.sh\n  shell: sh\n---\nRun work.\n")
+		writeFile(linkedWorktree, "config/tools/scripts/runner-setup.sh", "#!/bin/sh\nset -eu\nprintf 'overwritten\\n' > ../tools/bin/setup-cli\n")
+		nestedCfg := globalconfig.Project{
+			ID:       "project-legacy-dirty-linked-nested-unavailable-git",
+			Workdir:  outsideWorkdir,
+			Workflow: filepath.Join(linkedWorktree, "config", "WORKFLOW.md"),
+		}
+		if err := setup.Prepare(t.Context(), nestedCfg); err == nil {
+			t.Fatal("Prepare succeeded by executing untracked hook in nested workflow of dirty linked worktree with unavailable git directory")
+		}
+		gotSentinel, err = os.ReadFile(sentinelPath)
+		if err != nil || string(gotSentinel) != sentinelContent {
+			t.Fatalf("dirty sentinel in nested linked worktree with unavailable git directory was modified: %q, want %q, err = %v", gotSentinel, sentinelContent, err)
+		}
+		if recordedHash, hashErr := localStore.ProjectRunnerSetupHash(t.Context(), "runner-one", nestedCfg.ID); hashErr != nil || recordedHash != "" {
+			t.Fatalf("setup hash recorded for nested linked worktree with unavailable git directory: %q (err=%v)", recordedHash, hashErr)
+		}
 	})
 
 	t.Run("legacy unreadable existing commit rejects local fallback", func(t *testing.T) {
