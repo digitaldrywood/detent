@@ -7,8 +7,15 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+const (
+	defaultMaxConnIdleTime       = 5 * time.Minute
+	defaultMaxConnLifetime       = time.Hour
+	defaultMaxConnLifetimeJitter = 5 * time.Minute
 )
 
 type Connection struct {
@@ -115,6 +122,9 @@ func ParsePoolConfig(dsn string) (*pgxpool.Config, error) {
 	if err != nil {
 		return nil, ErrConnectionConfig
 	}
+	config.MaxConnIdleTime = defaultMaxConnIdleTime
+	config.MaxConnLifetime = defaultMaxConnLifetime
+	config.MaxConnLifetimeJitter = defaultMaxConnLifetimeJitter
 	Configure(config)
 	return config, nil
 }
