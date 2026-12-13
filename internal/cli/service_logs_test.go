@@ -3486,6 +3486,15 @@ func TestEnrolledRunnerServiceLogRetention(t *testing.T) {
 				if _, err := os.Lstat(rotatedLogPath(stoppedErrPath, 1)); !errors.Is(err, os.ErrNotExist) {
 					t.Fatalf("%s: unexpected err.1 backup created from foreign active file: %v", stage, err)
 				}
+				entries, err := os.ReadDir(filepath.Dir(stoppedErrPath))
+				if err != nil {
+					t.Fatalf("%s: read stopped log dir: %v", stage, err)
+				}
+				for _, entry := range entries {
+					if strings.HasPrefix(entry.Name(), filepath.Base(stoppedErrPath)+".preserved-") {
+						t.Fatalf("%s: unexpected preserved file created from foreign active file: %s", stage, entry.Name())
+					}
+				}
 			}
 			assertForeignStoppedPreserved("after startup and maintenance", foreignActiveBody)
 			if _, err := stoppedStderr1.WriteString("-still-writable"); err != nil {
@@ -3523,9 +3532,6 @@ func TestEnrolledRunnerServiceLogRetention(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			// Replace the active file while the runner is stopped with the active marker absent:
-			// enrolled runner maintenance must preserve the unmarked replacement's inode and contents aside
-			// and establish a new owned active stream so the next restart rotates within policy.
 			stoppedActiveMarkerPath := filepath.Join(filepath.Dir(stoppedErrPath), service.ActiveLogMarkerName(filepath.Base(stoppedErrPath)))
 			if err := os.Remove(stoppedActiveMarkerPath); err != nil {
 				t.Fatalf("remove stopped active marker: %v", err)
@@ -3533,11 +3539,11 @@ func TestEnrolledRunnerServiceLogRetention(t *testing.T) {
 			if err := os.Rename(stoppedErrPath, filepath.Join(t.TempDir(), "first-foreign-err-aside.log")); err != nil {
 				t.Fatal(err)
 			}
-			unmarkedForeignBody := strings.Repeat("U", 80) + "UNMARKED-STOP-16"
-			if err := os.WriteFile(stoppedErrPath, []byte(unmarkedForeignBody), 0o600); err != nil {
+			unmarkedLegacyBody := strings.Repeat("U", 80) + "UNMARKED-STOP-16"
+			if err := os.WriteFile(stoppedErrPath, []byte(unmarkedLegacyBody), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			unmarkedForeignInfo, err := os.Lstat(stoppedErrPath)
+			unmarkedLegacyInfo, err := os.Lstat(stoppedErrPath)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -3569,28 +3575,28 @@ func TestEnrolledRunnerServiceLogRetention(t *testing.T) {
 				}
 			}
 			if preservedUnmarkedPath == "" {
-				t.Fatal("expected unmarked replacement to be preserved aside")
+				t.Fatal("expected unmarked legacy log to be preserved aside")
 			}
 			preservedUnmarkedInfo, err := os.Lstat(preservedUnmarkedPath)
-			if err != nil || !os.SameFile(unmarkedForeignInfo, preservedUnmarkedInfo) {
-				t.Fatalf("preserved unmarked replacement inode changed: err=%v", err)
+			if err != nil || !os.SameFile(unmarkedLegacyInfo, preservedUnmarkedInfo) {
+				t.Fatalf("preserved unmarked legacy log inode changed: err=%v", err)
 			}
-			assertServiceLogText(t, preservedUnmarkedPath, unmarkedForeignBody)
+			assertServiceLogText(t, preservedUnmarkedPath, unmarkedLegacyBody)
 			if _, err := os.Lstat(rotatedLogPath(stoppedErrPath, 1)); !errors.Is(err, os.ErrNotExist) {
-				t.Fatalf("unexpected err.1 backup created from unmarked replacement: %v", err)
+				t.Fatalf("unexpected err.1 backup created from unmarked legacy log: %v", err)
 			}
 			upgradedStoppedInfo, err := os.Lstat(stoppedErrPath)
-			if err != nil || os.SameFile(unmarkedForeignInfo, upgradedStoppedInfo) {
-				t.Fatalf("expected new owned active file at %s after preserving unmarked replacement: err=%v", stoppedErrPath, err)
+			if err != nil || os.SameFile(unmarkedLegacyInfo, upgradedStoppedInfo) {
+				t.Fatalf("expected new owned active file at %s after preserving unmarked legacy log: err=%v", stoppedErrPath, err)
 			}
 			assertServiceLogText(t, stoppedErrPath, "")
 			if _, err := stoppedStderrUnmarked.WriteString("-still-open"); err != nil {
 				t.Fatal(err)
 			}
-			assertServiceLogText(t, preservedUnmarkedPath, unmarkedForeignBody+"-still-open")
+			assertServiceLogText(t, preservedUnmarkedPath, unmarkedLegacyBody+"-still-open")
 			assertServiceLogText(t, stoppedErrPath, "")
 			if _, err := os.Lstat(stoppedActiveMarkerPath); err != nil {
-				t.Fatalf("expected active marker for newly created stream after preserving unmarked replacement: %v", err)
+				t.Fatalf("expected active marker for newly created stream after preserving unmarked legacy log: %v", err)
 			}
 			sCancelUnmarked()
 			if err := <-sDoneUnmarked; !errors.Is(err, context.Canceled) {
@@ -3600,8 +3606,6 @@ func TestEnrolledRunnerServiceLogRetention(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			// Restart opening the newly established owned stream by path (launchd/systemd behavior):
-			// bounded rotation must succeed while the preserved unmarked replacement stays untouched.
 			stoppedStdout3 := openServiceLogFixture(t, stoppedOutPath)
 			defer stoppedStdout3.Close()
 			stoppedStderr3, err := os.OpenFile(stoppedErrPath, os.O_WRONLY|os.O_APPEND, 0o600)
@@ -3628,10 +3632,10 @@ func TestEnrolledRunnerServiceLogRetention(t *testing.T) {
 			}
 			assertServiceLogText(t, stoppedErrPath, "-recovered")
 			preservedAfterRestartInfo, err := os.Lstat(preservedUnmarkedPath)
-			if err != nil || !os.SameFile(unmarkedForeignInfo, preservedAfterRestartInfo) {
-				t.Fatalf("preserved unmarked replacement inode changed after restart rotation: err=%v", err)
+			if err != nil || !os.SameFile(unmarkedLegacyInfo, preservedAfterRestartInfo) {
+				t.Fatalf("preserved unmarked legacy log inode changed after restart rotation: err=%v", err)
 			}
-			assertServiceLogText(t, preservedUnmarkedPath, unmarkedForeignBody+"-still-open")
+			assertServiceLogText(t, preservedUnmarkedPath, unmarkedLegacyBody+"-still-open")
 			sCancel3()
 			if err := <-sDone3; !errors.Is(err, context.Canceled) {
 				t.Fatalf("stopped run 3 exit = %v, want context.Canceled", err)
