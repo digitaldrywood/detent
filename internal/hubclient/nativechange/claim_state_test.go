@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1291,6 +1292,7 @@ func (*activitySessionStore) SaveWorkflowActivityProfile(context.Context, int64,
 }
 
 func TestClaimStateFinalizationLocalGateOutputAndSilence(t *testing.T) {
+	origPath := os.Getenv("PATH")
 	t.Setenv("PATH", t.TempDir())
 	origObserve := observeAttemptWorkers
 	t.Cleanup(func() { observeAttemptWorkers = origObserve })
@@ -2105,6 +2107,233 @@ func TestClaimStateFinalizationLocalGateOutputAndSilence(t *testing.T) {
 
 			<-runDone
 		})
+	})
+
+	t.Run("gate_exit_refreshes_deadline_before_cleanup", func(t *testing.T) {
+		t.Setenv("PATH", origPath)
+
+		t0 := time.Date(2026, 12, 13, 20, 0, 0, 0, time.UTC)
+		const leaseTTL = 10 * time.Minute
+
+		var clockMu sync.Mutex
+		now := t0
+		nowClock := func() time.Time {
+			clockMu.Lock()
+			defer clockMu.Unlock()
+			return now
+		}
+		advanceClock := func(d time.Duration) time.Time {
+			clockMu.Lock()
+			defer clockMu.Unlock()
+			now = now.Add(d)
+			return now
+		}
+
+		runGit := func(dir string, args ...string) string {
+			t.Helper()
+			cmd := exec.CommandContext(t.Context(), "git", args...)
+			cmd.Dir = dir
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("git %v: %v\n%s", args, err, out)
+			}
+			return strings.TrimSpace(string(out))
+		}
+
+		repo := t.TempDir()
+		runGit(repo, "init", "-b", "develop")
+		runGit(repo, "config", "user.name", "Detent Test")
+		runGit(repo, "config", "user.email", "detent-test@example.invalid")
+		runGit(repo, "config", "commit.gpgsign", "false")
+		if err := os.WriteFile(filepath.Join(repo, "README.md"), []byte("hello\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		runGit(repo, "add", "README.md")
+		runGit(repo, "commit", "-m", "initial")
+		headSHA := runGit(repo, "rev-parse", "HEAD")
+		treeSHA := runGit(repo, "rev-parse", "HEAD^{tree}")
+
+		localGit, err := workspace.NewLocalGit(workspace.LocalGitOptions{
+			ProcessSource: func(context.Context, string) ([]int, error) { return nil, nil },
+			Root:          filepath.Dir(repo),
+			SourceRoot:    repo,
+		})
+		if err != nil {
+			t.Fatalf("NewLocalGit() error = %v", err)
+		}
+
+		ctx, cancel := context.WithCancelCause(t.Context())
+		defer cancel(nil)
+
+		supported := true
+		worker := tracker.NativeAttemptWorker{
+			PID:       4242,
+			PGID:      4242,
+			StartedAt: t0,
+			StartKey:  "start-4242",
+		}
+		e := &nativeExecution{
+			scheduler: &executionAuthority{
+				leaseTTL: leaseTTL,
+				now:      nowClock,
+			},
+			claim: nativeClaim{
+				lease: tracker.NativeLease{
+					ExpiresAt: t0.Add(leaseTTL),
+				},
+			},
+			worker:             &worker,
+			cancel:             cancel,
+			supervisorCause:    func() error { return context.Cause(ctx) },
+			runtimeSupported:   &supported,
+			runtimePublishedAt: t0,
+			data: tracker.NativeRunData{
+				Runtime: &tracker.NativeRuntimeObservation{
+					Phase:       "implementation",
+					HeartbeatAt: t0,
+					Phases:      []tracker.NativePhase{{Name: "implementation", StartedAt: t0}},
+				},
+			},
+		}
+
+		cleanupPaused := make(chan struct{})
+		releaseCleanup := make(chan struct{})
+		var releaseOnce sync.Once
+		unblockCleanup := func() {
+			releaseOnce.Do(func() { close(releaseCleanup) })
+		}
+		t.Cleanup(func() {
+			unblockCleanup()
+			cancel(errors.New("test cleanup"))
+		})
+
+		var exitAtNanos atomic.Int64
+		quietCommand := "true"
+		if runtime.GOOS == "windows" {
+			quietCommand = "rem"
+		}
+
+		ws := &phasePublishingWorkspace{
+			silentReviewWorkspace: &silentReviewWorkspace{
+				info:    workspace.Info{Path: repo, Key: "native", Branch: "develop"},
+				headSHA: headSHA,
+				onRunReviewCommand: func(cmdCtx context.Context, command string) (gate.CommandResult, error) {
+					procCtx := workspace.WithValidationProcessOwner(cmdCtx, func(context.Context, workspace.Info, workspace.Issue, string) (workspace.ValidationProcess, error) {
+						return &gateCleanupBlockingProcess{
+							onStarted: func() {
+								exitAtNanos.Store(advanceClock(leaseTTL - time.Second).UnixNano())
+							},
+							onFinished: func() {
+								close(cleanupPaused)
+								<-releaseCleanup
+							},
+						}, nil
+					})
+					return localGit.RunReviewCommand(procCtx, workspace.Info{Path: repo, Key: "native", Branch: "develop"}, workspace.Issue{
+						ID:                 "wi_example",
+						Identifier:         "prj_example#1",
+						PullRequestHeadSHA: headSHA,
+					}, command)
+				},
+			},
+			treeSHA: treeSHA,
+		}
+		r, err := runner.NewRunner(runner.Dependencies{
+			ProcessSource: func(context.Context, string) ([]int, error) { return nil, nil },
+			Now:           nowClock,
+			Workflow: config.Workflow{
+				Config: config.Config{
+					Agent: config.Agent{
+						MaxSessionDurationMS: int((30 * time.Minute).Milliseconds()),
+					},
+					Gate: gate.Config{
+						Run:             quietCommand,
+						AutomatedReview: gate.AutomatedReviewOff,
+						Validator:       gate.ValidatorConfig{Enabled: false},
+					},
+				},
+				Prompt: "Implement the change",
+			},
+			Workspace:    ws,
+			AgentBackend: &silentReviewAgent{started: make(chan struct{}), activitySent: make(chan struct{})},
+		})
+		if err != nil {
+			t.Fatalf("NewRunner() error = %v", err)
+		}
+
+		exec := &phasePublishingExecution{
+			silentReviewExecution: &silentReviewExecution{exec: e, headSHA: headSHA},
+		}
+		runDone := make(chan error, 1)
+		go func() {
+			_, runErr := r.Run(ctx, runner.RunRequest{
+				Execution: exec,
+				Mode:      runner.RunModeImplement,
+				Issue: connector.Issue{
+					ID:          "wi_example",
+					Identifier:  "prj_example#1",
+					State:       "In Progress",
+					Description: "## Acceptance criteria\n- Verify quiet gate exit refreshes deadline before scratch cleanup",
+				},
+			})
+			runDone <- runErr
+		}()
+
+		select {
+		case <-cleanupPaused:
+		case err := <-runDone:
+			t.Fatalf("r.Run exited before gate cleanup paused: %v", err)
+		}
+
+		exitAt := time.Unix(0, exitAtNanos.Load()).UTC()
+
+		advanceClock(2 * time.Second)
+		e.mu.Lock()
+		state, err := e.ClaimState(t.Context())
+		gotPhase := e.data.Runtime.Phase
+		gotHeartbeat := e.data.Runtime.HeartbeatAt
+		e.mu.Unlock()
+		if err != nil {
+			t.Fatalf("ClaimState() across original deadline error = %v", err)
+		}
+		if state.Override != 1 || ctx.Err() != nil {
+			t.Fatalf("quiet gate exit before cleanup expired against pre-exit deadline: override=%d cause=%v", state.Override, context.Cause(ctx))
+		}
+		if gotPhase != "finalizing" || !gotHeartbeat.Equal(exitAt) {
+			t.Fatalf("runtime during gate cleanup = (phase=%q heartbeat=%v), want (finalizing, %v)", gotPhase, gotHeartbeat, exitAt)
+		}
+
+		advanceClock(leaseTTL - 3*time.Second)
+		e.mu.Lock()
+		state, err = e.ClaimState(t.Context())
+		e.mu.Unlock()
+		if err != nil {
+			t.Fatalf("ClaimState() before post-exit deadline error = %v", err)
+		}
+		if state.Override != 1 || ctx.Err() != nil {
+			t.Fatalf("paused gate cleanup expired early at %v after exit: override=%d cause=%v", nowClock().Sub(exitAt), state.Override, context.Cause(ctx))
+		}
+
+		e.mu.Lock()
+		e.claim.lease.ExpiresAt = nowClock().Add(leaseTTL)
+		e.mu.Unlock()
+
+		advanceClock(time.Second)
+		e.mu.Lock()
+		state, err = e.ClaimState(t.Context())
+		e.mu.Unlock()
+		if err != nil {
+			t.Fatalf("ClaimState() at post-exit deadline error = %v", err)
+		}
+		if state.Override != -1 {
+			t.Fatalf("silent paused gate cleanup override at exitAt+leaseTTL despite lease renewal = %d, want -1", state.Override)
+		}
+		if !errors.Is(context.Cause(ctx), runner.ErrWorkerProcessReap) {
+			t.Fatalf("silent paused gate cleanup cancel cause = %v, want ErrWorkerProcessReap", context.Cause(ctx))
+		}
+
+		unblockCleanup()
+		<-runDone
 	})
 
 	t.Run("reused_validation_receipt_preserves_original_activity_time", func(t *testing.T) {
@@ -3497,4 +3726,23 @@ func TestClaimStateFinalizationRemoteGateOutputAndSilence(t *testing.T) {
 		<-runDone
 		<-workerDone
 	})
+}
+
+type gateCleanupBlockingProcess struct {
+	onStarted  func()
+	onFinished func()
+}
+
+func (p *gateCleanupBlockingProcess) Started(context.Context, procgroup.Identity) error {
+	if p.onStarted != nil {
+		p.onStarted()
+	}
+	return nil
+}
+
+func (p *gateCleanupBlockingProcess) Finished(context.Context, gate.CommandResult, error) error {
+	if p.onFinished != nil {
+		p.onFinished()
+	}
+	return nil
 }

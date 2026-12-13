@@ -520,40 +520,79 @@ func TestRunValidationCommandNativeTrustedSkipsOSCacheSandbox(t *testing.T) {
 
 func TestRunValidationObservesCommandOutputActivity(t *testing.T) {
 	source := initSourceRepo(t)
-	runner := newTestRunner(t, "", nil)
 	info := model.Info{Path: source}
 
 	for _, test := range []struct {
-		name      string
-		command   string
-		selection *reviewcommand.OutputRange
-		wantMin   int64
-		wantMax   int64
+		name             string
+		command          string
+		selection        *reviewcommand.OutputRange
+		cancelOnStart    bool
+		wantMin          int64
+		wantMax          int64
+		wantBeforeClean  int64
+		wantContextError bool
 	}{
-		{name: "stdout triggers observer", command: "printf 'progress\\n'", wantMin: 1, wantMax: 10},
-		{name: "stderr triggers observer", command: "printf 'warn\\n' >&2", wantMin: 1, wantMax: 10},
-		{name: "paged stdout and stderr trigger observer", command: "printf 'out\\n'; printf 'err\\n' >&2", selection: &reviewcommand.OutputRange{Length: 1024}, wantMin: 1, wantMax: 10},
-		{name: "silent command does not trigger observer", command: "true", wantMin: 0, wantMax: 0},
+		{name: "stdout triggers observer", command: "printf 'progress\\n'", wantMin: 2, wantMax: 11, wantBeforeClean: 2},
+		{name: "stderr triggers observer", command: "printf 'warn\\n' >&2", wantMin: 2, wantMax: 11, wantBeforeClean: 2},
+		{name: "paged stdout and stderr trigger observer", command: "printf 'out\\n'; printf 'err\\n' >&2", selection: &reviewcommand.OutputRange{Length: 1024}, wantMin: 2, wantMax: 11, wantBeforeClean: 2},
+		{name: "silent command exit triggers observer once before cleanup", command: "true", wantMin: 1, wantMax: 1, wantBeforeClean: 1},
+		{name: "cancelled silent command does not trigger observer", command: "sleep 60", cancelOnStart: true, wantMin: 0, wantMax: 0, wantContextError: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			var observations atomic.Int64
-			ctx := reviewcommand.WithOutputActivityObserver(t.Context(), func() {
+			var observedBeforeCleanup atomic.Int64
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			ctx = reviewcommand.WithOutputActivityObserver(ctx, func() {
 				observations.Add(1)
 			})
 			if test.selection != nil {
 				ctx = reviewcommand.WithOutputRange(ctx, *test.selection)
 			}
-			result, err := runner.RunValidation(ctx, info, reviewcommand.Request{}, test.command)
-			if err != nil {
-				t.Fatalf("RunValidation() error = %v", err)
+			runner := newTestRunner(t, "", nil)
+			origCleanup := runner.CleanupWorkerScratch
+			runner.CleanupWorkerScratch = func(cleanupCtx context.Context, workspacePath, scratch string) error {
+				observedBeforeCleanup.Store(observations.Load())
+				return origCleanup(cleanupCtx, workspacePath, scratch)
 			}
-			if result.ExitCode != 0 {
-				t.Fatalf("exit = %d, want 0", result.ExitCode)
+			if test.cancelOnStart {
+				runner.ReserveProcess = func(context.Context, model.Info, string) (reviewcommand.Process, error) {
+					return &cancelOnStartProcess{cancel: cancel}, nil
+				}
+			}
+			result, err := runner.RunValidation(ctx, info, reviewcommand.Request{}, test.command)
+			if test.wantContextError {
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("RunValidation() error = %v, want context.Canceled", err)
+				}
+			} else {
+				if err != nil {
+					t.Fatalf("RunValidation() error = %v", err)
+				}
+				if result.ExitCode != 0 {
+					t.Fatalf("exit = %d, want 0", result.ExitCode)
+				}
 			}
 			got := observations.Load()
 			if got < test.wantMin || got > test.wantMax {
 				t.Fatalf("output activity observations = %d, want [%d,%d]", got, test.wantMin, test.wantMax)
 			}
+			if beforeClean := observedBeforeCleanup.Load(); beforeClean < test.wantBeforeClean {
+				t.Fatalf("observations before scratch cleanup = %d, want >= %d", beforeClean, test.wantBeforeClean)
+			}
 		})
 	}
+}
+
+type cancelOnStartProcess struct {
+	cancel context.CancelFunc
+}
+
+func (p *cancelOnStartProcess) Started(context.Context, procgroup.Identity) error {
+	p.cancel()
+	return nil
+}
+
+func (p *cancelOnStartProcess) Finished(context.Context, gate.CommandResult, error) error {
+	return nil
 }

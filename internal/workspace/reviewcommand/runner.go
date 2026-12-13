@@ -537,7 +537,8 @@ func (r *Runner) RunValidation(ctx context.Context, info model.Info, req Request
 	if paged {
 		stdout, stderr = &source, &diagnostics
 	}
-	if observe := OutputActivityObserverFromContext(ctx); observe != nil {
+	observe := OutputActivityObserverFromContext(ctx)
+	if observe != nil {
 		if paged {
 			stdout = &outputActivityWriter{dst: stdout, observe: observe}
 			stderr = &outputActivityWriter{dst: stderr, observe: observe}
@@ -582,6 +583,9 @@ func (r *Runner) RunValidation(ctx context.Context, info model.Info, req Request
 	}
 	result.FinishedAt = time.Now().UTC()
 	result.DurationNS = time.Since(started).Nanoseconds()
+	if observe != nil && ctx.Err() == nil {
+		observe()
+	}
 	result.Output = tracker.RedactGateOutput(output.String())
 	if paged {
 		if err == nil {
