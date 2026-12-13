@@ -45,7 +45,7 @@ func fileIdentityWithStatx(
 	return fmt.Sprintf("%x_%x_%x_%x", stat.Dev, stat.Ino, stx.Btime.Sec, stx.Btime.Nsec), true
 }
 
-func FileIdentityInRoot(root *os.Root, name string, info os.FileInfo) (string, bool) {
+func FileIdentityInRoot(root *os.Root, name string, info os.FileInfo) (identity string, ok bool) {
 	if root == nil || !SingleLinkFileInfo(info) {
 		return "", false
 	}
@@ -54,7 +54,10 @@ func FileIdentityInRoot(root *os.Root, name string, info os.FileInfo) (string, b
 		return "", false
 	}
 	defer func() {
-		_ = file.Close()
+		if file.Close() != nil {
+			identity = ""
+			ok = false
+		}
 	}()
 	opened, err := file.Stat()
 	if err != nil || !os.SameFile(opened, info) {
