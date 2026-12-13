@@ -248,6 +248,10 @@ func (s *Service) applyLinkedIssueRecordOnce(ctx context.Context, scope hubscope
 	originalIssue := issue
 	initialImport := source.SnapshotObjectKey == ""
 	labelUpdate := scope.ScheduledRepair != nil && scope.ScheduledRepair.LabelUpdate
+	initialImportReason := ""
+	if scope.ScheduledRepair != nil && scope.ScheduledRepair.ImportURL == canonical {
+		initialImportReason = scope.ScheduledRepair.ImportReason
+	}
 	untouchedImportHold := false
 	if scope.ScheduledRepair != nil && hasScheduledIntent {
 		untouchedImportHold, err = untouchedScheduledImportTriage(ctx, content, originalIssue, source, scheduledIntent, initialImport, row.EventSequence)
@@ -265,9 +269,9 @@ func (s *Service) applyLinkedIssueRecordOnce(ctx context.Context, scope hubscope
 		}
 		if request.Snapshot.Provenance.UpdatedAt.Before(old.Provenance.UpdatedAt) {
 			snapshotStale = true
-			canAdmitOnStaleSnapshot = labelUpdate && sameLabels(request.Snapshot.Labels, old.Labels) && request.Snapshot.Body == old.Body
+			canAdmitOnStaleSnapshot = labelUpdate && sameSnapshotAdmissionState(request.Snapshot, old)
 		} else if request.Snapshot.Provenance.UpdatedAt.Equal(old.Provenance.UpdatedAt) {
-			if sameLabels(request.Snapshot.Labels, old.Labels) && request.Snapshot.Body == old.Body {
+			if sameSnapshotAdmissionState(request.Snapshot, old) {
 				snapshotStale = true
 				canAdmitOnStaleSnapshot = labelUpdate
 			} else if operation != "github.webhook" || !request.Snapshot.SourceAuthenticated {
@@ -275,10 +279,12 @@ func (s *Service) applyLinkedIssueRecordOnce(ctx context.Context, scope hubscope
 			} else if live, liveErr := s.resolveLinkedIssueSnapshot(ctx, scope, canonical); liveErr != nil || live == nil || live.Provenance.UpdatedAt.Before(old.Provenance.UpdatedAt) {
 				mergedLabels := mergeConflictLabels(old.Labels, request.Snapshot.Labels)
 				mergedBody := s.mergeConflictBody(ctx, scope, old.Body, request.Snapshot.Body)
-				if !sameLabels(mergedLabels, old.Labels) || mergedBody != old.Body {
+				mergedProvenance := mergeConflictProvenance(old.Provenance, request.Snapshot.Provenance)
+				if !sameLabels(mergedLabels, old.Labels) || mergedBody != old.Body || !sameSnapshotSourceIdentity(mergedProvenance, old.Provenance) {
 					narrowedSnapshot := old
 					narrowedSnapshot.Labels = mergedLabels
 					narrowedSnapshot.Body = mergedBody
+					narrowedSnapshot.Provenance = mergedProvenance
 					narrowedSnapshot.Comments = request.Snapshot.Comments
 					request.Snapshot = narrowedSnapshot
 					conflictNarrowed = true
@@ -294,7 +300,7 @@ func (s *Service) applyLinkedIssueRecordOnce(ctx context.Context, scope hubscope
 				if labelUpdate {
 					scope.ScheduledRepair = s.observeImportedScheduledRepair(ctx, scope, request.Snapshot, true)
 				}
-				if request.Snapshot.Provenance.UpdatedAt.Equal(old.Provenance.UpdatedAt) && sameLabels(request.Snapshot.Labels, old.Labels) && request.Snapshot.Body == old.Body {
+				if request.Snapshot.Provenance.UpdatedAt.Equal(old.Provenance.UpdatedAt) && sameSnapshotAdmissionState(request.Snapshot, old) {
 					snapshotStale = true
 					canAdmitOnStaleSnapshot = labelUpdate
 				}
@@ -405,6 +411,12 @@ func (s *Service) applyLinkedIssueRecordOnce(ctx context.Context, scope hubscope
 				}
 			} else if verified.ImportReason != "" {
 				reason += ": " + verified.ImportReason
+			}
+		} else if initialImport && !admitted {
+			if initialImportReason != "" {
+				reason += ": " + initialImportReason
+			} else if isScheduledImportReportBody(request.Snapshot.Body) {
+				reason += ": Scheduled CI import requires an approved repair delegation and verified GitHub Actions provenance"
 			}
 		}
 		issueEventRaw, err := json.Marshal(tracker.CollaborationEvent{OrganizationID: scope.Organization, ProjectID: scope.Project, AggregateType: "issue", AggregateID: itemID, ID: hubcontent.PayloadNativeID(ctx, "evt"), Type: "github.imported", SchemaVersion: 1, Actor: *nativeIntegrationActor("github"), RecordedAt: issue.UpdatedAt, Data: tracker.CollaborationData{Revision: issue.Revision, Operation: "source_intake", FromState: fromState, ToState: toState, Reason: reason}})
@@ -539,6 +551,23 @@ func (s *Service) applyLinkedIssueRecordOnce(ctx context.Context, scope hubscope
 	return response, nil
 }
 
+func sameSnapshotSourceIdentity(a, b tracker.Provenance) bool {
+	return a.Provider == b.Provider && a.ExternalID == b.ExternalID && a.AuthorID == b.AuthorID
+}
+
+func sameSnapshotAdmissionState(a, b tracker.GitHubIssueSnapshot) bool {
+	return sameSnapshotSourceIdentity(a.Provenance, b.Provenance) && sameLabels(a.Labels, b.Labels) && a.Body == b.Body
+}
+
+func mergeConflictProvenance(existing, incoming tracker.Provenance) tracker.Provenance {
+	if sameSnapshotSourceIdentity(existing, incoming) {
+		return existing
+	}
+	merged := existing
+	merged.AuthorID = "unavailable"
+	return merged
+}
+
 func sameLabels(a, b []string) bool {
 	if len(a) != len(b) {
 		return false
@@ -628,17 +657,17 @@ func untouchedScheduledImportTriage(ctx context.Context, content *eventstore.Con
 	if source.TitleSupplied || source.TitleOwned || source.BodySupplied || source.BodyOwned {
 		return false, nil
 	}
-	if strings.Contains(strings.ToLower(issue.Body), "detent:no-dispatch") || hasLabelFold(issue.Labels, "requires-human-review") {
+	if hasNoDispatchHold(issue.Body) || hasLabelFold(issue.Labels, "requires-human-review") {
 		return false, nil
 	}
 	if issue.IssueContract != nil && (issue.IssueContract.HumanAction != "" || len(issue.IssueContract.ConfirmedSections) > 0) {
 		return false, nil
 	}
-	if eventSequence <= 0 || intent.HasNativeEvent {
+	if eventSequence <= 0 || intent.HasNativeEvent || issue.Actor.Kind != "integration" {
 		return false, nil
 	}
 	if initialImport {
-		return issue.Actor.Kind == "integration", nil
+		return true, nil
 	}
 	if intent.FirstImportEvent == nil {
 		return false, nil

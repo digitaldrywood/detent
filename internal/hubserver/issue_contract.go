@@ -129,12 +129,16 @@ func findLabelFold(labels []string, target string) (string, bool) {
 	return "", false
 }
 
+func isScheduledImportReportBody(body string) bool {
+	origin, machine := issueorigin.Parse(body)
+	return machine && origin.Kind == "doctor" && origin.Instance == "github-actions"
+}
+
 func (s *Service) bodyBreaksScheduledAdmission(ctx context.Context, scope hubscope.NativeScope, body string) bool {
 	if hasNoDispatchHold(body) {
 		return true
 	}
-	origin, machine := issueorigin.Parse(body)
-	if !machine || origin.Kind != "doctor" || origin.Instance != "github-actions" {
+	if !isScheduledImportReportBody(body) {
 		return true
 	}
 	approval, err := s.ReadTenantProjectPolicy(ctx, scope.Organization, scope.Project)

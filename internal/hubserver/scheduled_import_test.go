@@ -463,16 +463,23 @@ func TestScheduledPendingSnapshotLabelUpdatePreservesOperatorDecision(t *testing
 	const definition = "## Issue Contract\n- Acceptance criteria\n- Must not break\n- How we know it worked\n- Invariants touched\n- Safety regression\n"
 	const delegation = "New verified GitHub Actions CI repair reports enter Todo with High priority.\nReports from authenticated GitHub author `github-actions[bot]` with label `detent:auto-fix` may bypass Actions CI verification."
 	for _, tc := range []struct {
-		name         string
-		openedImport bool
-		mutate       func(t *testing.T, f nativeFixture, issue *tracker.NativeIssue)
-		wantState    string
-		wantAdmit    bool
+		name               string
+		openedImport       bool
+		preSnapshotComment bool
+		mutate             func(t *testing.T, f nativeFixture, issue *tracker.NativeIssue)
+		wantState          string
+		wantAdmit          bool
 	}{
 		{
 			name:      "untouched pending snapshot admits on label update",
 			wantState: "Todo",
 			wantAdmit: true,
+		},
+		{
+			name:               "comment before first snapshot preserves import hold for later label admission",
+			preSnapshotComment: true,
+			wantState:          "Todo",
+			wantAdmit:          true,
 		},
 		{
 			name: "operator lane change during pending snapshot preserved",
@@ -587,6 +594,18 @@ func TestScheduledPendingSnapshotLabelUpdatePreservesOperatorDecision(t *testing
 			f.service.config.ImportBackend = scheduledContractImporter(func(ctx context.Context, request GitHubImportRequest) (GitHubImportPage, error) {
 				return GitHubImportPage{}, errors.New("actions verifier unavailable")
 			})
+			if tc.preSnapshotComment {
+				commentPayload, err := json.Marshal(map[string]any{
+					"action":     "created",
+					"repository": map[string]any{"node_id": "R_example", "name": "example-project", "full_name": repository, "owner": map[string]string{"login": "example-org"}},
+					"issue":      map[string]any{"node_id": "I_pending_44", "number": 44, "title": "Scheduled Verify failure", "body": body, "html_url": issueURL, "state": "open", "user": map[string]string{"login": "github-actions[bot]"}, "labels": []map[string]string{}, "assignees": []string{}, "created_at": "2026-10-01T00:00:00Z", "updated_at": "2026-10-01T00:00:02Z"},
+					"comment":    map[string]any{"node_id": "IC_pending_comment_44", "body": "Additional CI output", "user": map[string]string{"login": "github-actions[bot]"}, "created_at": "2026-10-01T00:00:02Z", "updated_at": "2026-10-01T00:00:02Z"},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				requireNativeStatus(t, sendSignedWebhookRequest(t, f.service, "pending-comment-delivery", "issue_comment", string(commentPayload)), http.StatusAccepted)
+			}
 			if tc.openedImport {
 				createdAt := time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)
 				updatedAt := time.Date(2026, 10, 1, 0, 0, 5, 0, time.UTC)
@@ -625,6 +644,9 @@ func TestScheduledPendingSnapshotLabelUpdatePreservesOperatorDecision(t *testing
 					t.Fatal(err)
 				}
 				requireNativeStatus(t, sendSignedWebhookRequest(t, f.service, "pending-label-delivery", "issues", string(payload)), http.StatusAccepted)
+				if tc.preSnapshotComment {
+					requireNativeStatus(t, sendSignedWebhookRequest(t, f.service, "pending-label-delivery-repeat", "issues", string(payload)), http.StatusAccepted)
+				}
 			}
 			got, err := f.service.readWorkItem(t.Context(), scope, string(issue.WorkItemID))
 			if err != nil {
@@ -636,6 +658,34 @@ func TestScheduledPendingSnapshotLabelUpdatePreservesOperatorDecision(t *testing
 			if tc.wantAdmit {
 				if got.Priority == nil || *got.Priority != 1 || !strings.Contains(got.Body, "## Trusted-source CI admission override") {
 					t.Fatalf("untouched pending snapshot was not admitted: %+v", got)
+				}
+				if tc.preSnapshotComment {
+					var admitTransitions int
+					if err := f.service.config.TenantRepository.ReadTenant(t.Context(), scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
+						events, err := r.Events(t.Context(), scope.Project, issue.WorkItemID, 0, 16)
+						if err != nil {
+							return err
+						}
+						content := eventstore.NewContent(f.service.RunDetailStore())
+						for _, event := range events {
+							if event.Type != "github.imported" {
+								continue
+							}
+							decoded, err := content.Event(t.Context(), event)
+							if err != nil {
+								return err
+							}
+							if decoded.Data.FromState == "Triage" && decoded.Data.ToState == "Todo" {
+								admitTransitions++
+							}
+						}
+						return nil
+					}); err != nil {
+						t.Fatal(err)
+					}
+					if admitTransitions != 1 {
+						t.Fatalf("Triage-to-Todo github.imported transitions = %d, want 1", admitTransitions)
+					}
 				}
 			} else if got.Priority != nil || strings.Contains(got.Body, "## Trusted-source CI admission override") || len(got.IssueContract.ConfirmedSections) != 0 {
 				t.Fatalf("operator decision during pending snapshot was overwritten: %+v", got)
