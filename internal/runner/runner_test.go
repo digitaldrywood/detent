@@ -1896,8 +1896,8 @@ func TestRunnerValidateUsesValidatorRouteModelOverrideAndParsesJSON(t *testing.T
 
 func TestRunnerValidateRejectsReviewWorkspaceMutation(t *testing.T) {
 	for _, tt := range []struct {
-		name        string
-		heads       []string
+		name          string
+		heads         []string
 		verifyErrAt   int
 		turnErr       error
 		reapFailure   bool

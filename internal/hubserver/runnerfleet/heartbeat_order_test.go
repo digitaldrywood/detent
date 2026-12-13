@@ -111,13 +111,15 @@ func TestHeartbeatDefersUpdateRevisionBumpUntilPendingConfigurationSettles(t *te
 	var configRevisions []int64
 	var order []string
 	deps := HeartbeatDeps{
-		Repository:       repo,
-		Now:              clock.Now,
-		HTTPError:        func(c echo.Context, err error, _ ...any) error { return err },
-		NotifyDispatch:   func(tracker.OrganizationID) {},
-		CheckAdmission:   func(context.Context, billingstore.Writer, time.Time, int64, ...string) error { return nil },
-		ApplyUsage:       func(context.Context, billingstore.Writer, time.Time, string, bool, bool) error { return nil },
-		ReadGitHubTask:   func(context.Context, hubscope.NativeScope) (*tracker.GitHubBatchTask, bool, error) { return nil, false, nil },
+		Repository:     repo,
+		Now:            clock.Now,
+		HTTPError:      func(c echo.Context, err error, _ ...any) error { return err },
+		NotifyDispatch: func(tracker.OrganizationID) {},
+		CheckAdmission: func(context.Context, billingstore.Writer, time.Time, int64, ...string) error { return nil },
+		ApplyUsage:     func(context.Context, billingstore.Writer, time.Time, string, bool, bool) error { return nil },
+		ReadGitHubTask: func(context.Context, hubscope.NativeScope) (*tracker.GitHubBatchTask, bool, error) {
+			return nil, false, nil
+		},
 		ReleasePublished: func(context.Context, string, string, string) bool { return false },
 		StoreUpdateObservation: func(ctx context.Context, w tenantstore.Writer, identity runnerstore.Identity, report *runnerauth.UpdateObservation, _ int, _, _, _ string, _ time.Time, _ bool) error {
 			order = append(order, "update")
@@ -130,11 +132,15 @@ func TestHeartbeatDefersUpdateRevisionBumpUntilPendingConfigurationSettles(t *te
 		ValidateConfigurationRunner: func(*runnerauth.ProjectConfiguration, runnerstore.Identity) error { return nil },
 		ValidateCheckoutReport:      func(hubscope.NativeScope, *string) error { return nil },
 		ValidSpriteSlug:             func(string) bool { return true },
-		StoreProjectObservation:     func(context.Context, hubscope.NativeScope, runnerauth.ProjectConfiguration, time.Time, runnerstore.Writer) error { return nil },
-		PrepareAdmissionDecisions:   func(context.Context, hubapi.APICredential, *runnerauth.ProjectConfiguration) (PreparedRunnerAdmissionDecisions, error) { return PreparedRunnerAdmissionDecisions{}, nil },
-		Logger:                      slog.Default(),
-		Version:                     "v1.2.4",
-		Plans:                       func() *hostedplans.HostedPlansConfig { return nil },
+		StoreProjectObservation: func(context.Context, hubscope.NativeScope, runnerauth.ProjectConfiguration, time.Time, runnerstore.Writer) error {
+			return nil
+		},
+		PrepareAdmissionDecisions: func(context.Context, hubapi.APICredential, *runnerauth.ProjectConfiguration) (PreparedRunnerAdmissionDecisions, error) {
+			return PreparedRunnerAdmissionDecisions{}, nil
+		},
+		Logger:  slog.Default(),
+		Version: "v1.2.4",
+		Plans:   func() *hostedplans.HostedPlansConfig { return nil },
 		PrepareConfiguration: func(_ context.Context, _ hubapi.APICredential, target tracker.ProjectID, _ *runnerauth.ProjectConfiguration) (ApplyHeartbeatConfiguration, error) {
 			return func(ctx context.Context, w tenantstore.Writer, identity runnerstore.Identity, snapshot *runnerauth.RoutingSnapshot) error {
 				order = append(order, "configuration:"+string(target))
