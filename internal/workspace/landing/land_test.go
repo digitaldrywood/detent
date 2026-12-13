@@ -1311,3 +1311,79 @@ func TestLocalGitNativeLanding(t *testing.T) {
 		})
 	}
 }
+
+func TestNoChangeBaseVerification(t *testing.T) {
+	t.Parallel()
+	const repository = "https://github.com/example/no-change-base"
+	for _, tc := range []struct {
+		name        string
+		mutate      func(t *testing.T, f landingFixture)
+		wantRefusal string
+	}{
+		{
+			name:   "unchanged base succeeds",
+			mutate: func(*testing.T, landingFixture) {},
+		},
+		{
+			name: "clean fast-forward advance succeeds",
+			mutate: func(t *testing.T, f landingFixture) {
+				t.Helper()
+				f.advanceMain(t, "other1.txt", "advance 1\n")
+				f.advanceMain(t, "other2.txt", "advance 2\n")
+			},
+		},
+		{
+			name: "rewritten non-ancestor base returns base_moved",
+			mutate: func(t *testing.T, f landingFixture) {
+				t.Helper()
+				if err := os.WriteFile(filepath.Join(f.source, "README.md"), []byte("rewritten history\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				gitfixture.Git(t, f.source, "add", "README.md")
+				gitfixture.Git(t, f.source, "commit", "--amend", "-m", "rewrite main")
+				gitfixture.Git(t, f.source, "push", "--force", "origin", "main")
+			},
+			wantRefusal: workspace.LandRefusalBaseMoved,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			f := newLandingFixture(t)
+			reviewedBase := f.remoteMain(t)
+			gitfixture.Git(t, f.info.Path, "reset", "--hard", reviewedBase)
+			testenv.UseGitHubFixtureRemote(t, f.source, f.remote, repository)
+			tc.mutate(t, f)
+			remoteHead := f.remoteMain(t)
+
+			opts := workspace.LandOptions{
+				NoChangeNeeded: true,
+				HeadSHA:        reviewedBase,
+				Repository:     repository,
+				Method:         "squash",
+				TargetBranch:   "main",
+			}
+			integrated, integratedErr := f.backend.VerifyIntegratedChange(t.Context(), f.info, f.issue, opts, reviewedBase, reviewedBase)
+			remoteRes, remoteErr := workspace.VerifyNoChangeBase(t.Context(), f.remote, "main", reviewedBase)
+
+			for _, check := range []struct {
+				label string
+				res   workspace.LandResult
+				err   error
+			}{
+				{label: "VerifyIntegratedChange", res: integrated, err: integratedErr},
+				{label: "VerifyNoChangeBase", res: remoteRes, err: remoteErr},
+			} {
+				if tc.wantRefusal != "" {
+					var refusal *workspace.LandRefusal
+					if !errors.As(check.err, &refusal) || refusal.Kind != tc.wantRefusal || refusal.BaseSHA != remoteHead || refusal.TargetBranch != "main" {
+						t.Fatalf("%s() = (%+v, %v), want refusal kind=%s base=%s", check.label, check.res, check.err, tc.wantRefusal, remoteHead)
+					}
+					continue
+				}
+				if check.err != nil || check.res.BaseBefore != reviewedBase || check.res.BaseRef != "main" {
+					t.Fatalf("%s() = (%+v, %v), want BaseBefore=%s BaseRef=main", check.label, check.res, check.err, reviewedBase)
+				}
+			}
+		})
+	}
+}
