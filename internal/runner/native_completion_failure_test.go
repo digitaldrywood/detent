@@ -1130,7 +1130,7 @@ func TestNativePostImplementationStagesReportActivePhasesAndActivity(t *testing.
 			stages = append(stages, obs.Phase)
 		}
 	}
-	want := []string{"implementation", "finalizing", "security_audit", "review", "validation", "completed"}
+	want := []string{"implementation", "finalizing", "security_audit", "finalizing", "review", "finalizing", "validation", "finalizing", "completed"}
 	if len(stages) != len(want) {
 		t.Fatalf("observed phases = %v, want %v", stages, want)
 	}

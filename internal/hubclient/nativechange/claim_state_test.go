@@ -1930,6 +1930,7 @@ func TestClaimStateFinalizationLocalGateOutputAndSilence(t *testing.T) {
 		for _, tc := range []struct {
 			name              string
 			pauseAfterStage   string
+			pauseInVerdict    string
 			pauseInReceipt    bool
 			pushDuration      time.Duration
 			pauseReceiptPhase string
@@ -1937,6 +1938,9 @@ func TestClaimStateFinalizationLocalGateOutputAndSilence(t *testing.T) {
 			{name: "security_audit", pauseAfterStage: "security_audit"},
 			{name: "implementation_review", pauseAfterStage: "review"},
 			{name: "acceptance", pauseAfterStage: "validation"},
+			{name: "security_audit_delayed_verdict", pauseInVerdict: "security_audit"},
+			{name: "implementation_review_delayed_verdict", pauseInVerdict: "review"},
+			{name: "acceptance_delayed_verdict", pauseInVerdict: "validation"},
 			{name: "security_audit_delayed_receipt", pauseAfterStage: "security_audit", pauseInReceipt: true, pushDuration: 6 * time.Minute, pauseReceiptPhase: "security_audit"},
 			{name: "implementation_review_delayed_receipt", pauseAfterStage: "review", pauseInReceipt: true, pushDuration: 6 * time.Minute, pauseReceiptPhase: "implementation_review"},
 			{name: "acceptance_delayed_receipt", pauseAfterStage: "validation", pauseInReceipt: true, pushDuration: 6 * time.Minute, pauseReceiptPhase: "acceptance"},
@@ -1979,6 +1983,7 @@ func TestClaimStateFinalizationLocalGateOutputAndSilence(t *testing.T) {
 
 					var lastProviderStage string
 					var prePushHeartbeat time.Time
+					var verdictHandoffAt time.Time
 					paused := make(chan struct{})
 					ws := &phasePublishingWorkspace{
 						silentReviewWorkspace: &silentReviewWorkspace{
@@ -2034,6 +2039,9 @@ func TestClaimStateFinalizationLocalGateOutputAndSilence(t *testing.T) {
 							default:
 								return errors.New("unexpected turn")
 							}
+							if tc.pauseInVerdict != "" && lastProviderStage == tc.pauseInVerdict {
+								time.Sleep(2 * time.Minute)
+							}
 							return nil
 						},
 					}
@@ -2062,8 +2070,26 @@ func TestClaimStateFinalizationLocalGateOutputAndSilence(t *testing.T) {
 						t.Fatalf("NewRunner() error = %v", err)
 					}
 
+					pauseVerdict := func(stage string, verdictCtx context.Context) error {
+						if tc.pauseInVerdict == stage {
+							verdictHandoffAt = time.Now().UTC()
+							close(paused)
+							<-verdictCtx.Done()
+							return verdictCtx.Err()
+						}
+						return nil
+					}
 					exec := &phasePublishingExecution{
 						silentReviewExecution: &silentReviewExecution{exec: e, headSHA: headSHA},
+						onRecordSecurityAudit: func(verdictCtx context.Context) error {
+							return pauseVerdict("security_audit", verdictCtx)
+						},
+						onRecordReview: func(verdictCtx context.Context) error {
+							return pauseVerdict("review", verdictCtx)
+						},
+						onRecordValidator: func(verdictCtx context.Context) error {
+							return pauseVerdict("validation", verdictCtx)
+						},
 						onRecordPhaseReceipt: func(receiptCtx context.Context, phase string) error {
 							if tc.pauseInReceipt && phase == tc.pauseReceiptPhase {
 								close(paused)
@@ -2110,6 +2136,9 @@ func TestClaimStateFinalizationLocalGateOutputAndSilence(t *testing.T) {
 					if tc.pauseInReceipt && !publishHeartbeat.Equal(prePushHeartbeat.Add(tc.pushDuration)) {
 						t.Fatalf("HeartbeatAt after %s push = %v, want %v (pre-push %v + %v)", tc.name, publishHeartbeat, prePushHeartbeat.Add(tc.pushDuration), prePushHeartbeat, tc.pushDuration)
 					}
+					if tc.pauseInVerdict != "" && !publishHeartbeat.Equal(verdictHandoffAt) {
+						t.Fatalf("HeartbeatAt during paused %s verdict = %v, want handoff %v", tc.name, publishHeartbeat, verdictHandoffAt)
+					}
 
 					if tc.pauseInReceipt {
 						pastPrePushDeadline := leaseTTL - tc.pushDuration + 1*time.Minute
@@ -2131,6 +2160,14 @@ func TestClaimStateFinalizationLocalGateOutputAndSilence(t *testing.T) {
 						time.Sleep(leaseTTL - 1*time.Minute - pastPrePushDeadline)
 					} else {
 						time.Sleep(leaseTTL - 1*time.Minute)
+						if tc.pauseInVerdict != "" {
+							synctest.Wait()
+							e.mu.Lock()
+							e.claim.lease.RenewedAt = time.Now().UTC()
+							e.claim.lease.ExpiresAt = time.Now().UTC().Add(leaseTTL)
+							e.syncDeadlineSnapshotLocked()
+							e.mu.Unlock()
+						}
 					}
 					synctest.Wait()
 
@@ -2192,7 +2229,10 @@ func (w *phasePublishingWorkspace) ItemPhaseHead(context.Context, workspace.Info
 
 type phasePublishingExecution struct {
 	*silentReviewExecution
-	onRecordPhaseReceipt func(ctx context.Context, phase string) error
+	onRecordSecurityAudit func(ctx context.Context) error
+	onRecordReview        func(ctx context.Context) error
+	onRecordValidator     func(ctx context.Context) error
+	onRecordPhaseReceipt  func(ctx context.Context, phase string) error
 }
 
 func (*phasePublishingExecution) Recovery() tracker.NativeRecovery {
@@ -2226,7 +2266,17 @@ func (e *phasePublishingExecution) SecurityAuditVersion(ctx context.Context) (ru
 	return v, nil
 }
 
-func (*phasePublishingExecution) RecordSecurityAudit(context.Context, tracker.SecurityAuditReview) error {
+func (e *phasePublishingExecution) RecordSecurityAudit(ctx context.Context, _ tracker.SecurityAuditReview) error {
+	if e.onRecordSecurityAudit != nil {
+		return e.onRecordSecurityAudit(ctx)
+	}
+	return nil
+}
+
+func (e *phasePublishingExecution) RecordReview(ctx context.Context, _ gate.ValidatorResult) error {
+	if e.onRecordReview != nil {
+		return e.onRecordReview(ctx)
+	}
 	return nil
 }
 
@@ -2239,7 +2289,10 @@ func (e *phasePublishingExecution) ValidatorVersion(ctx context.Context) (runner
 	return v, nil
 }
 
-func (*phasePublishingExecution) RecordValidator(context.Context, gate.ValidatorResult) error {
+func (e *phasePublishingExecution) RecordValidator(ctx context.Context, _ gate.ValidatorResult) error {
+	if e.onRecordValidator != nil {
+		return e.onRecordValidator(ctx)
+	}
 	return nil
 }
 

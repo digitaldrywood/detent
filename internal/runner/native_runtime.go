@@ -2,6 +2,7 @@ package runner
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/agentidentity"
@@ -53,4 +54,16 @@ func (r *Runner) observeRuntimePhase(ctx context.Context, execution Execution, l
 		obs.Identity = identity[0]
 	}
 	return runtime.ObserveRuntime(ctx, obs)
+}
+
+func (r *Runner) observeFinalizingPhase(ctx context.Context, req RunRequest) error {
+	if err := r.observeRuntimePhase(ctx, req.Execution, req.WorkAttemptID, req.Generation, "finalizing", time.Time{}); err != nil {
+		if errors.Is(err, ErrExecutionAuthorityUnavailable) {
+			return err
+		}
+		if r.logger != nil {
+			r.logger.Warn("native runtime observation unavailable", "issue_id", req.Issue.ID, "error", err)
+		}
+	}
+	return nil
 }

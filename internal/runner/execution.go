@@ -1899,6 +1899,9 @@ func (r *Runner) validateNativeChange(ctx context.Context, req RunRequest) (err 
 	if err != nil {
 		return fmt.Errorf("%w: acceptance review: %w", ErrValidatorInfrastructure, err)
 	}
+	if err := r.observeFinalizingPhase(ctx, req); err != nil {
+		return failedStep("validator_publication", fmt.Errorf("%w: acceptance publication: %w", ErrValidatorInfrastructure, err))
+	}
 	if err := execution.RecordValidator(ctx, result); err != nil {
 		return failedStep("validator_publication", fmt.Errorf("%w: acceptance publication: %w", ErrValidatorInfrastructure, err))
 	}
@@ -1972,6 +1975,9 @@ func (r *Runner) reviewNativeChange(ctx context.Context, req RunRequest) (approv
 	}
 	if err != nil {
 		return false, err
+	}
+	if err := r.observeFinalizingPhase(ctx, req); err != nil {
+		return false, failedStep("review_publication", err)
 	}
 	if err := execution.RecordReview(ctx, result); err != nil {
 		return false, failedStep("review_publication", err)

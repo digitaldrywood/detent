@@ -87,6 +87,9 @@ func (r *Runner) auditNativeChange(ctx context.Context, req RunRequest) (approve
 		return false, failedStep("security_audit", err)
 	}
 	if previous.Step != "" && previous.SecurityAudit != nil {
+		if err := r.observeFinalizingPhase(ctx, req); err != nil {
+			return false, failedStep("security_audit_publication", err)
+		}
 		err := execution.RecordSecurityAudit(ctx, *previous.SecurityAudit)
 		return previous.SecurityAudit.Verdict == "pass", failedStep("security_audit_publication", err)
 	}
@@ -141,6 +144,9 @@ func (r *Runner) auditNativeChange(ctx context.Context, req RunRequest) (approve
 			binding.CompletedAt, binding.SecurityAudit = r.now(), &review
 			if err := recordStep(ctx, req.Execution, binding); err != nil {
 				return err
+			}
+			if err := r.observeFinalizingPhase(ctx, req); err != nil {
+				return failedStep("security_audit_publication", err)
 			}
 			if err := execution.RecordSecurityAudit(ctx, review); err != nil {
 				return failedStep("security_audit_publication", err)
@@ -200,6 +206,9 @@ func (r *Runner) auditNativeLanding(ctx context.Context, req RunRequest, target 
 			result := &tracker.SecurityAuditReview{VersionID: target.VersionID, Landing: true, Identity: audit.RuntimeIdentity, SessionID: audit.SessionID, DiffDigest: diff.Digest, Run: run, Verdict: "pass"}
 			if !evaluation.Allowed {
 				result.Verdict = "rework"
+			}
+			if err := r.observeFinalizingPhase(ctx, req); err != nil {
+				return err
 			}
 			if err := execution.RecordSecurityAudit(ctx, *result); err != nil {
 				return err

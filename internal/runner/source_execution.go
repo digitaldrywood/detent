@@ -157,15 +157,7 @@ func (r *Runner) publishItemPhase(ctx context.Context, req RunRequest, backend w
 		issue.ExpectedPhaseRemoteHead = req.publishedPhaseSource.HeadSHA
 	}
 	observeFinalizing := func(obsCtx context.Context) error {
-		if err := r.observeRuntimePhase(obsCtx, req.Execution, req.WorkAttemptID, req.Generation, "finalizing", time.Time{}); err != nil {
-			if errors.Is(err, ErrExecutionAuthorityUnavailable) {
-				return err
-			}
-			if r.logger != nil {
-				r.logger.Warn("native runtime observation unavailable", "issue_id", req.Issue.ID, "error", err)
-			}
-		}
-		return nil
+		return r.observeFinalizingPhase(obsCtx, req)
 	}
 	if _, ok := backend.(runworkspace.PhasePublisher); ok {
 		if err := observeFinalizing(ctx); err != nil {
