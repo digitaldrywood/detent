@@ -718,9 +718,9 @@ func verifyUntrackedFilesIgnored(ctx context.Context, sourceCommonDir, checkoutP
 		input.WriteString(rel)
 		input.WriteByte(0)
 	}
-	cmd := exec.CommandContext(ctx, "git", "--git-dir", filepath.Clean(sourceCommonDir), "--work-tree", checkoutPath, "check-ignore", "--no-index", "--stdin", "-z")
+	cmd := exec.CommandContext(ctx, "git", "check-ignore", "--no-index", "--stdin", "-z")
 	cmd.Dir = checkoutPath
-	cmd.Env = gitexec.IsolatedEnvironment()
+	cmd.Env = append(gitexec.IsolatedEnvironment(), "GIT_DIR="+filepath.Clean(sourceCommonDir), "GIT_WORK_TREE="+checkoutPath)
 	cmd.Stdin = &input
 	cmd.WaitDelay = gitexec.WaitDelay
 	procgroup.Configure(ctx, cmd)
