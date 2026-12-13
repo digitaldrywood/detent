@@ -142,6 +142,9 @@ func (r *Runner) auditNativeChange(ctx context.Context, req RunRequest) (approve
 				review.Verdict = "rework"
 			}
 			binding.CompletedAt, binding.SecurityAudit = r.now(), &review
+			if err := r.observeFinalizingPhase(ctx, req); err != nil {
+				return err
+			}
 			if err := recordStep(ctx, req.Execution, binding); err != nil {
 				return err
 			}

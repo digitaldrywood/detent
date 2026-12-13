@@ -1884,6 +1884,9 @@ func (r *Runner) validateNativeChange(ctx context.Context, req RunRequest) (err 
 			result.Verdict = gate.ValidatorVerdictPass
 		}
 		binding.CompletedAt, binding.Validator, binding.SessionFinalization = r.now(), &result, finalization
+		if err := r.observeFinalizingPhase(ctx, req); err != nil {
+			return result, err
+		}
 		return result, recordStep(ctx, req.Execution, binding)
 	}
 	var result gate.ValidatorResult
@@ -1961,6 +1964,9 @@ func (r *Runner) reviewNativeChange(ctx context.Context, req RunRequest) (approv
 			result.Verdict = gate.ValidatorVerdictPass
 		}
 		binding.CompletedAt, binding.Validator, binding.SessionFinalization = r.now(), &result, finalization
+		if err := r.observeFinalizingPhase(ctx, req); err != nil {
+			return result, err
+		}
 		return result, recordStep(ctx, req.Execution, binding)
 	}
 	var result gate.ValidatorResult

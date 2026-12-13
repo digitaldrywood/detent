@@ -1930,6 +1930,7 @@ func TestClaimStateFinalizationLocalGateOutputAndSilence(t *testing.T) {
 		for _, tc := range []struct {
 			name              string
 			pauseAfterStage   string
+			pauseInStep       string
 			pauseInVerdict    string
 			pauseInReceipt    bool
 			pushDuration      time.Duration
@@ -1938,6 +1939,9 @@ func TestClaimStateFinalizationLocalGateOutputAndSilence(t *testing.T) {
 			{name: "security_audit", pauseAfterStage: "security_audit"},
 			{name: "implementation_review", pauseAfterStage: "review"},
 			{name: "acceptance", pauseAfterStage: "validation"},
+			{name: "security_audit_delayed_step", pauseInStep: "security_audit"},
+			{name: "implementation_review_delayed_step", pauseInStep: "review"},
+			{name: "acceptance_delayed_step", pauseInStep: "validator"},
 			{name: "security_audit_delayed_verdict", pauseInVerdict: "security_audit"},
 			{name: "implementation_review_delayed_verdict", pauseInVerdict: "review"},
 			{name: "acceptance_delayed_verdict", pauseInVerdict: "validation"},
@@ -2039,7 +2043,11 @@ func TestClaimStateFinalizationLocalGateOutputAndSilence(t *testing.T) {
 							default:
 								return errors.New("unexpected turn")
 							}
-							if tc.pauseInVerdict != "" && lastProviderStage == tc.pauseInVerdict {
+							stepPauseStage := tc.pauseInStep
+							if stepPauseStage == "validator" {
+								stepPauseStage = "validation"
+							}
+							if (tc.pauseInVerdict != "" && lastProviderStage == tc.pauseInVerdict) || (stepPauseStage != "" && lastProviderStage == stepPauseStage) {
 								time.Sleep(2 * time.Minute)
 							}
 							return nil
@@ -2081,6 +2089,15 @@ func TestClaimStateFinalizationLocalGateOutputAndSilence(t *testing.T) {
 					}
 					exec := &phasePublishingExecution{
 						silentReviewExecution: &silentReviewExecution{exec: e, headSHA: headSHA},
+						onRecordStep: func(stepCtx context.Context, receipt tracker.NativeStepReceipt) error {
+							if tc.pauseInStep != "" && receipt.Step == tc.pauseInStep {
+								verdictHandoffAt = time.Now().UTC()
+								close(paused)
+								<-stepCtx.Done()
+								return stepCtx.Err()
+							}
+							return nil
+						},
 						onRecordSecurityAudit: func(verdictCtx context.Context) error {
 							return pauseVerdict("security_audit", verdictCtx)
 						},
@@ -2136,7 +2153,7 @@ func TestClaimStateFinalizationLocalGateOutputAndSilence(t *testing.T) {
 					if tc.pauseInReceipt && !publishHeartbeat.Equal(prePushHeartbeat.Add(tc.pushDuration)) {
 						t.Fatalf("HeartbeatAt after %s push = %v, want %v (pre-push %v + %v)", tc.name, publishHeartbeat, prePushHeartbeat.Add(tc.pushDuration), prePushHeartbeat, tc.pushDuration)
 					}
-					if tc.pauseInVerdict != "" && !publishHeartbeat.Equal(verdictHandoffAt) {
+					if (tc.pauseInVerdict != "" || tc.pauseInStep != "") && !publishHeartbeat.Equal(verdictHandoffAt) {
 						t.Fatalf("HeartbeatAt during paused %s verdict = %v, want handoff %v", tc.name, publishHeartbeat, verdictHandoffAt)
 					}
 
@@ -2160,7 +2177,7 @@ func TestClaimStateFinalizationLocalGateOutputAndSilence(t *testing.T) {
 						time.Sleep(leaseTTL - 1*time.Minute - pastPrePushDeadline)
 					} else {
 						time.Sleep(leaseTTL - 1*time.Minute)
-						if tc.pauseInVerdict != "" {
+						if tc.pauseInVerdict != "" || tc.pauseInStep != "" {
 							synctest.Wait()
 							e.mu.Lock()
 							e.claim.lease.RenewedAt = time.Now().UTC()
@@ -2227,12 +2244,31 @@ func (w *phasePublishingWorkspace) ItemPhaseHead(context.Context, workspace.Info
 	return w.headSHA, w.treeSHA, nil
 }
 
+func (w *phasePublishingWorkspace) RecoveryState(context.Context, workspace.Info, workspace.Issue) (workspace.RecoveryState, error) {
+	return workspace.RecoveryState{
+		HeadSHA:              w.headSHA,
+		WorkspaceFingerprint: w.treeSHA,
+	}, nil
+}
+
 type phasePublishingExecution struct {
 	*silentReviewExecution
+	onRecordStep          func(ctx context.Context, receipt tracker.NativeStepReceipt) error
 	onRecordSecurityAudit func(ctx context.Context) error
 	onRecordReview        func(ctx context.Context) error
 	onRecordValidator     func(ctx context.Context) error
 	onRecordPhaseReceipt  func(ctx context.Context, phase string) error
+}
+
+func (e *phasePublishingExecution) RecordStep(ctx context.Context, receipt tracker.NativeStepReceipt) error {
+	if e.onRecordStep != nil {
+		return e.onRecordStep(ctx, receipt)
+	}
+	return nil
+}
+
+func (*phasePublishingExecution) Step(context.Context, tracker.NativeStepReceipt) (tracker.NativeStepReceipt, error) {
+	return tracker.NativeStepReceipt{}, nil
 }
 
 func (*phasePublishingExecution) Recovery() tracker.NativeRecovery {

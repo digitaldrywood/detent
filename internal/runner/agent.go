@@ -5483,6 +5483,7 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 			return gate.ValidatorResult{}, errors.New("native validation session is unavailable")
 		}
 		finalization = r.sessionFinalization(ctx, sessionID, req.Issue, startedAt, finishedAt, runResult, sessionModel, backendConfig.Kind, 1, turnResult, 0)
+		activityProfile.SetRuntimePhase("")
 		return req.complete(ctx, validation, finalization)
 	}
 	return validation, nil
