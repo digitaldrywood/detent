@@ -754,17 +754,11 @@ func testNativeExecutionLandsReviewedVersion(t *testing.T, linked, github, ssh b
 			t.Fatal(err)
 		}
 		candidates, err := other.FetchCandidateIssues(t.Context(), orchestrator.SchedulingRequest{ProjectID: "local", Policy: h.Descriptor, WorkflowStates: []string{"Merging"}})
-		want := 0
-		if otherMachine == "clean" {
-			want = 1
+		if err != nil || len(candidates) != 1 {
+			t.Fatalf("landing candidates for head availability %s: candidates=%v want=1 err=%v", otherMachine, candidates, err)
 		}
-		if err != nil || len(candidates) != want {
-			t.Fatalf("landing candidates for head availability %s: candidates=%v want=%d err=%v", otherMachine, candidates, want, err)
-		}
-		if otherMachine == "clean" {
-			if err := other.ReleaseClaim(t.Context(), issue.ID, "released"); err != nil {
-				t.Fatal(err)
-			}
+		if err := other.ReleaseClaim(t.Context(), issue.ID, "released"); err != nil {
+			t.Fatal(err)
 		}
 		if otherMachine == "unpushed" {
 			if _, err := h.Native.Claim(t.Context(), tracker.NativeClaim{PolicyID: h.Descriptor.ID, WorkItemID: item, MachineID: otherHost.ID, SessionID: "wrong-host", TTLSeconds: 90, ProtocolMajor: 2, Capabilities: []string{"native_issues", "scoped_collaboration"}}); err == nil {

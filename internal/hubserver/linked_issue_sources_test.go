@@ -800,7 +800,7 @@ func TestClaimPreviewLinkedSourceMissingAccessAndOwnership(t *testing.T) {
 		{name: "missing_linked_source_row", mode: "missing", wantStatus: http.StatusOK, wantLinkedPresent: false},
 		{name: "existing_linked_source", mode: "existing", wantStatus: http.StatusOK, wantLinkedPresent: true},
 		{name: "denied_project_access", mode: "denied", wantStatus: http.StatusNotFound, wantLinkedPresent: true},
-		{name: "mismatched_linked_source_ownership", mode: "mismatch", wantStatus: http.StatusInternalServerError, wantLinkedPresent: true},
+		{name: "mismatched_linked_source_ownership", mode: "mismatch", wantStatus: http.StatusOK, wantLinkedPresent: false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
@@ -975,14 +975,20 @@ func TestClaimPreviewLinkedSourceMissingAccessAndOwnership(t *testing.T) {
 					byID[item.WorkItemID] = item
 				}
 				gotFirst, ok := byID[first.WorkItemID]
-				if !ok {
-					t.Fatalf("preview omitted affected work item %s; got %+v", first.WorkItemID, page.Items)
-				}
-				if (gotFirst.LinkedSource != nil) != test.wantLinkedPresent {
-					t.Fatalf("first preview item linked source = %+v, want present=%t", gotFirst.LinkedSource, test.wantLinkedPresent)
-				}
-				if test.wantLinkedPresent && gotFirst.LinkedSource.Status != "complete" {
-					t.Fatalf("first preview item linked source = %+v, want complete", gotFirst.LinkedSource)
+				if test.mode == "mismatch" {
+					if ok {
+						t.Fatalf("preview included corrupted work item %s; got %+v", first.WorkItemID, gotFirst)
+					}
+				} else {
+					if !ok {
+						t.Fatalf("preview omitted affected work item %s; got %+v", first.WorkItemID, page.Items)
+					}
+					if (gotFirst.LinkedSource != nil) != test.wantLinkedPresent {
+						t.Fatalf("first preview item linked source = %+v, want present=%t", gotFirst.LinkedSource, test.wantLinkedPresent)
+					}
+					if test.wantLinkedPresent && gotFirst.LinkedSource.Status != "complete" {
+						t.Fatalf("first preview item linked source = %+v, want complete", gotFirst.LinkedSource)
+					}
 				}
 				gotSecond, ok := byID[second.WorkItemID]
 				if !ok {

@@ -5,6 +5,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
@@ -14,7 +15,7 @@ import (
 func (s *Delivery) checkReleasePublicationRules(ctx context.Context, plan releaseDeliveryCheck, approved hubrecords.ChangeVersionApproval) error {
 	if plan.publishing {
 		issue := plan.issue
-		if issue.IssueContract != nil && issue.IssueContract.HumanAction != "" || strings.EqualFold(issue.State, "Blocked") || !plan.facts.DependencyReady || strings.Contains(strings.ToLower(issue.Body), "detent:no-dispatch") {
+		if issue.IssueContract != nil && issue.IssueContract.HumanAction != "" || strings.EqualFold(issue.State, "Blocked") || !plan.facts.DependencyReady || connector.DispatchOptOut(issue.Body) {
 			return hubapi.NativePublicInvalid("Held delivery cannot publish a release PR")
 		}
 		for _, state := range plan.project.States {

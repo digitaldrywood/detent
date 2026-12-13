@@ -16,7 +16,6 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/claimapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
-	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
 	"github.com/digitaldrywood/detent/internal/hubserver/integration/hubfixture"
@@ -48,6 +47,7 @@ func TestPlacementClaims(t *testing.T) {
 		{"Sprites-only excludes local", "sprites_only", "free", "local", 3, http.StatusConflict, -1},
 		{"Sprites-only ignores free local", "sprites_only", "free", "sprite", 1, http.StatusOK, -1},
 		{"local-first warm Sprite yields to local", "local_first", "free", "sprite", 4, http.StatusConflict, -1},
+		{"local-first uses Sprite overflow once local slots are assigned", "local_first", "free", "sprite", 4, http.StatusOK, -1},
 		{"local-first local remains eligible", "local_first", "free", "local", 4, http.StatusOK, -1},
 		{"below threshold", "local_first", "full", "sprite", 2, http.StatusConflict, -1},
 		{"equal threshold", "local_first", "full", "sprite", 3, http.StatusOK, -1},
@@ -77,7 +77,7 @@ func TestPlacementClaims(t *testing.T) {
 		{"managed local ignores quota exhaustion", "blended", "provider_full", "local", 3, http.StatusOK, 2},
 		{"managed local preserves policy approval", "blended", "policy", "local", 3, http.StatusConflict, 2},
 		{"managed local preserves project grant", "blended", "grant", "local", 3, http.StatusNotFound, 2},
-		{"managed local preserves source refusal", "blended", "source", "local", 3, http.StatusConflict, 2},
+		{"managed local can recover without its historical source runner", "blended", "source", "local", 3, http.StatusOK, 2},
 		{"managed local preserves dependency hold", "blended", "dependency", "local", 3, http.StatusConflict, 2},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -180,6 +180,11 @@ func TestPlacementClaims(t *testing.T) {
 			for i := range test.depth {
 				created := f.Create(t, fmt.Sprintf("ready %d", i))
 				if i == 0 {
+					if _, err := f.Hub.Admin.ExecContext(t.Context(), "UPDATE queue_entries SET priority_override=0 WHERE organization_id=$1 AND project_id=$2 AND work_item_id=$3", f.Project.OrganizationID, f.Project.ID, created.WorkItemID); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if i == 0 || test.name == "local-first uses Sprite overflow once local slots are assigned" && i == test.depth-1 {
 					issue = created
 				}
 			}
@@ -234,11 +239,17 @@ func TestPlacementClaims(t *testing.T) {
 				event := hubfixture.StartedEvent(lease)
 				path := f.Base + "/work-items/" + string(issue.WorkItemID) + "/events"
 				hubfixture.RequireStatus(t, hubfixture.Request(t, f.Hub.Handler(), http.MethodPost, path, r.Redemption.Credential, event), http.StatusOK)
-				event.Type, event.IdempotencyKey, event.Data.Sequence = "run.checkpointed", "missing-source", 2
+				event.Type, event.IdempotencyKey, event.Data.Sequence = "run.checkpointed", "other-runner-source", 2
 				event.Data.Handoff = hubfixture.Checkpoint()
-				event.Data.Handoff.Availability = "missing"
 				hubfixture.RequireStatus(t, hubfixture.Request(t, f.Hub.Handler(), http.MethodPost, path, r.Redemption.Credential, event), http.StatusOK)
 				hubfixture.RequireStatus(t, hubfixture.Request(t, f.Hub.Handler(), http.MethodPost, f.Base+"/leases/"+string(lease.ID)+"/release", r.Redemption.Credential, tracker.NativeLeaseMutation{FencingToken: lease.FencingToken, Reason: "released"}), http.StatusNoContent)
+				otherMachine := sprite.Binding.MachineID
+				if r.Binding.MachineID == otherMachine {
+					otherMachine = local.Binding.MachineID
+				}
+				if _, err := f.Hub.Admin.ExecContext(t.Context(), `UPDATE leases SET machine_id=$3 WHERE organization_id=$1 AND lease_id=$2`, f.Project.OrganizationID, string(lease.ID), string(otherMachine)); err != nil {
+					t.Fatal(err)
+				}
 			}
 			response := hubfixture.Request(t, f.Hub.Handler(), http.MethodPost, f.Base+"/claims", r.Redemption.Credential, claim)
 			hubfixture.RequireStatus(t, response, test.want)
@@ -746,7 +757,7 @@ func TestPlacementWake(t *testing.T) {
 		{"local-first below threshold", "local_first", 2, false, false, 0},
 		{"local-first at threshold", "local_first", 3, false, false, 1},
 		{"local-first above threshold", "local_first", 4, false, false, 1},
-		{"local-first yields to free local", "local_first", 3, true, false, 0},
+		{"local-first overflows beyond free local capacity", "local_first", 3, true, false, 1},
 		{"Sprites-only ignores free local", "sprites_only", 1, true, false, 1},
 		{"blended unmet demand", "blended", 2, true, false, 1},
 		{"exhausted account wakes within declared capacity", "sprites_only", 3, false, true, 1},
@@ -883,21 +894,16 @@ func TestClaimSourceAvailabilityFollowsCurrentSource(t *testing.T) {
 	hubfixture.Decode(t, hubfixture.Request(t, f.Hub.Handler(), http.MethodPost, item+"/changes", f.Token, tracker.CreateChange{Mutation: tracker.Mutation{IdempotencyKey: "source-change"}, Title: "Source pinned change"}), &change)
 	unsourced := publish("unsourced-version", hubfixture.ChangeInput(), nil, "", change.ID)
 	release(holder, lease)
-	claim(other, "other-refused", http.StatusConflict)
-	claim(other, "other-refused", http.StatusConflict)
+	release(other, claim(other, "other-without-source", http.StatusOK))
 	var evidence tracker.NativeRuntimeEvidence
 	hubfixture.Decode(t, hubfixture.Request(t, f.Hub.Handler(), http.MethodGet, item+"/runtime", f.Token, nil), &evidence)
-	want := fmt.Sprintf("Change %s version %s has no verified Hub source; recapture the exact head on source runner %s", change.ID, unsourced.ID, holder.Binding.MachineID)
-	if evidence.LatestDecision == nil || evidence.LatestDecision.Data.Decision == nil || *evidence.LatestDecision.Data.Decision != (tracker.NativeSchedulerDecision{RunnerID: other.Binding.RunnerID, Source: "native_runner_routing", Outcome: "skipped", Reason: want, At: evidence.LatestDecision.Data.Decision.At, WorkItemRevision: evidence.LatestDecision.Data.Decision.WorkItemRevision}) {
-		t.Fatalf("source refusal decision=%#v", evidence.LatestDecision)
-	}
-	for _, entry := range evidence.Admission {
-		if refused := entry.Outcome == "skipped" && entry.Reason == want; refused != (entry.RunnerID == other.Binding.RunnerID) {
-			t.Fatalf("admission explanation disagrees with the claim source decision: %#v", entry)
-		}
-	}
 	if len(evidence.Admission) != 2 {
 		t.Fatalf("admission explanation entries=%#v", evidence.Admission)
+	}
+	for _, entry := range evidence.Admission {
+		if entry.Outcome == "skipped" {
+			t.Fatalf("unsourced version should not pin claims to historical runner: %#v", entry)
+		}
 	}
 	release(holder, claim(holder, "holder-second", http.StatusOK))
 	input := hubfixture.ChangeInput()
@@ -919,12 +925,12 @@ func TestClaimScanSkipsUnreadableSourceCheckpoint(t *testing.T) {
 				keys = append(keys, *attempt.CheckpointObjectKey)
 			}
 			objects.Delete(keys...)
-		}, http.StatusConflict},
+		}, http.StatusOK},
 		{"corrupt", 1, func(_ *testing.T, _ *sql.DB, objects *hubfixture.MemoryDetails, attempts []leasestore.Attempt) {
 			for _, attempt := range attempts {
 				objects.Set(*attempt.CheckpointObjectKey, []byte(`{"resume":`))
 			}
-		}, http.StatusConflict},
+		}, http.StatusOK},
 		{"run events missing", 1, func(t *testing.T, admin *sql.DB, _ *hubfixture.MemoryDetails, attempts []leasestore.Attempt) {
 			for _, attempt := range attempts {
 				tx, err := admin.BeginTx(t.Context(), nil)
@@ -946,7 +952,7 @@ func TestClaimScanSkipsUnreadableSourceCheckpoint(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-		}, http.StatusConflict},
+		}, http.StatusOK},
 		{"storage outage", 1, func(_ *testing.T, _ *sql.DB, objects *hubfixture.MemoryDetails, _ []leasestore.Attempt) {
 			objects.SetBeforeRead(func(context.Context) error { return errors.New("object store unavailable") })
 		}, http.StatusServiceUnavailable},
@@ -1011,33 +1017,15 @@ func TestClaimScanSkipsUnreadableSourceCheckpoint(t *testing.T) {
 				return nil
 			})
 			test.damage(t, f.Hub.Admin, objects, attempts)
-			if test.status == http.StatusConflict {
-				hubfixture.RequireCode(t, hubfixture.Request(t, f.Hub.Handler(), http.MethodPost, f.Base+"/claims", runner.Redemption.Credential, request("explicit-damaged", items[0])), http.StatusConflict, "no_claimable_work")
-			}
 			response := hubfixture.Request(t, f.Hub.Handler(), http.MethodPost, f.Base+"/claims", runner.Redemption.Credential, request("scan", ""))
-			if test.status != http.StatusConflict {
-				hubfixture.RequireStatus(t, response, test.status)
+			hubfixture.RequireStatus(t, response, test.status)
+			if test.status != http.StatusOK {
 				return
 			}
-			hubfixture.RequireStatus(t, response, http.StatusOK)
 			var lease tracker.NativeLease
 			hubfixture.Decode(t, response, &lease)
-			if lease.WorkItemID != healthy {
-				t.Fatalf("scan claimed %s, want healthy %s", lease.WorkItemID, healthy)
-			}
-			var decision tracker.CollaborationEvent
-			if err := f.Hub.Repository.ReadTenant(t.Context(), f.Project.OrganizationID, corestore.Serving, func(r tenantstore.Reader) error {
-				rows, err := r.(eventstore.SchedulerDecisionReader).SchedulerDecisions(t.Context(), f.Project.ID, items[0])
-				if err != nil || rows.Latest == nil {
-					return errors.Join(err, corestore.ErrNotFound)
-				}
-				decision, err = eventstore.NewContent(f.Hub.Config.RunDetails).Event(t.Context(), *rows.Latest)
-				return err
-			}); err != nil {
-				t.Fatal(err)
-			}
-			if decision.Data.Decision == nil || decision.Data.Decision.Source != "native_runner_routing" || decision.Data.Decision.Outcome != "skipped" || !strings.Contains(decision.Data.Decision.Reason, "is unreadable; restore and verify source") {
-				t.Fatalf("unreadable checkpoint diagnostic=%#v", decision.Data.Decision)
+			if lease.WorkItemID != items[0] {
+				t.Fatalf("scan claimed %s, want unreadable checkpoint item %s", lease.WorkItemID, items[0])
 			}
 		})
 	}

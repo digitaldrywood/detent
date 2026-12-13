@@ -809,8 +809,8 @@ func TestInvalidReworkWaitPreservesIndependentParks(t *testing.T) {
 			if state.Blocked[issue.ID].Reason != reason {
 				t.Fatal("independent park was cleared")
 			}
-			if decision := orch.dispatchPlanner().dispatchableIssueDecision(issue, &state, false, now, ""); decision.dispatchable || decision.reason == dispatchSkipAwaitingGate {
-				t.Fatalf("dispatch=%#v", decision)
+			if decision := orch.dispatchPlanner().dispatchableIssueDecision(issue, &state, false, now, ""); !decision.dispatchable {
+				t.Fatalf("historical park blocked repair: %#v", decision)
 			}
 		})
 	}

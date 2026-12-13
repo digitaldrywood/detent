@@ -56,13 +56,15 @@ func TestHydrateNativeClaimPlanLinkedSourceRequirement(t *testing.T) {
 	deps := Deps{
 		Details:    func() attachment.DetailStore { return details },
 		DetailsFor: func(context.Context) attachment.DetailStore { return details },
-		AnsweredExclusion: func(context.Context, hubscope.NativeScope, hubrecords.NativeClaimPlan, time.Time) (*tracker.NativeAnsweredExclusion, bool, error) {
-			return nil, false, nil
-		},
 	}
 	scope := hubscope.NativeScope{Organization: organization, Project: project}
 	request := tracker.NativeClaim{PolicyID: policyID}
 
+	if _, err := deps.HydrateNativeClaimPlan(t.Context(), scope, request, now, hubrecords.NativeClaimPlan{
+		SnapshotLoaded: true, Policy: policystore.Revision{OrganizationID: organization, ProjectID: project, PolicyID: policyID},
+	}, nil); err == nil || incompleteClaimCandidate(err) {
+		t.Fatalf("missing shared policy treated as an individual candidate error: %v", err)
+	}
 	for _, test := range []struct {
 		name              string
 		sourceKey         string

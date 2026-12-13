@@ -1529,7 +1529,7 @@ func RunSettlement(t *testing.T, scenarios []SettlementScenario, factories Const
 							return
 						}
 						_, err = h.Scheduler.RestoreCompletion(t.Context(), orchestrator.SchedulingRequest{ProjectID: "local", Policy: leasePolicy, Repository: NativeChangeRepository}, candidate, saved)
-						if test.RestoreRefusal != "" && test.RestoreRefusal != "renewed" && test.RestoreRefusal != "policy" {
+						if test.RestoreRefusal != "" && test.RestoreRefusal != "same_lease" && test.RestoreRefusal != "policy" {
 							if !errors.Is(err, runner.ErrExecutionAuthorityUnavailable) || len(h.Scheduler.ActiveExecutions()) != 0 {
 								t.Fatalf("invalid authority restored: claims=%v err=%v", h.Scheduler.ActiveExecutions(), err)
 							}
@@ -1538,12 +1538,18 @@ func RunSettlement(t *testing.T, scenarios []SettlementScenario, factories Const
 						if err != nil {
 							t.Fatal(err)
 						}
-						if test.RestoreRefusal == "renewed" {
-							if _, err := h.Scheduler.RenewClaim(t.Context(), issue.ID, time.Now()); err != nil {
-								t.Fatal(err)
+						if test.RestoreRefusal == "same_lease" {
+							deadline := h.Scheduler.ClaimHeartbeatDeadline(issue.ID)
+							if _, err := h.Scheduler.RenewClaim(t.Context(), issue.ID, time.Now()); !errors.Is(err, orchestrator.ErrSchedulingClaimAwaitingDelivery) {
+								t.Fatalf("idle completion was renewed or discarded: %v", err)
 							}
 							if _, err := h.Scheduler.RestoreCompletion(t.Context(), orchestrator.SchedulingRequest{ProjectID: "local", Policy: h.Descriptor, Repository: NativeChangeRepository}, candidate, saved); err != nil {
 								t.Fatal(err)
+							}
+							original := before.Claim.Lease
+							validated, err := h.Native.ValidateLease(t.Context(), original)
+							if err != nil || !validated.Lease.RenewedAt.Equal(original.RenewedAt) || !validated.Lease.ExpiresAt.Equal(original.ExpiresAt) || !h.Scheduler.ClaimHeartbeatDeadline(issue.ID).Equal(deadline) {
+								t.Fatalf("replay changed the original lease: before=%+v after=%+v error=%v", original, validated.Lease, err)
 							}
 						}
 						execution = h.Scheduler.RunExecution(issue.ID)

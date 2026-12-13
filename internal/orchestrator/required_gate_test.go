@@ -87,6 +87,7 @@ func TestRequiredGateRetainsConfiguredPassiveWaits(t *testing.T) {
 	t.Parallel()
 	issue := reworkGateWaitTestIssue(workpad.StatusComplete)
 	now := time.Date(2026, 9, 5, 19, 18, 8, 0, time.UTC)
+	issue.UpdatedAt = &now
 	for _, tt := range []struct {
 		name string
 		cfg  AutoPromoteConfig
@@ -103,7 +104,7 @@ func TestRequiredGateRetainsConfiguredPassiveWaits(t *testing.T) {
 			if got.State != "pending" || got.Reason != tt.want {
 				t.Fatalf("gate=%#v, want pending/%s", got, tt.want)
 			}
-			orch := &Orchestrator{cfg: Config{AutoPromote: tt.cfg}, connector: &implementProgressConnector{refreshed: issue}}
+			orch := &Orchestrator{cfg: Config{AutoPromote: tt.cfg}, connector: &implementProgressConnector{refreshed: issue}, now: func() time.Time { return now }}
 			state := newState(orch.cfg)
 			orch.refreshRequiredGateEvidence(t.Context(), &state, []connector.Issue{issue})
 			if state.RequiredGates[issue.ID].State == "passed" {

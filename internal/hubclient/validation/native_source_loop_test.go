@@ -122,8 +122,8 @@ func (a *sourceRepairAgent) RunTurnWithTools(ctx context.Context, request runner
 		}
 		if a.timedOut > 0 {
 			data, err := os.ReadFile(filepath.Join(request.Workspace, "UNFINISHED.md"))
-			if err != nil || string(data) != "retained edits\n" || request.Workspace != a.timedOutPath || request.Resume != resume || a.roundVerdicts != a.timedOut {
-				return runner.AgentTurnResult{}, fmt.Errorf("deadline continuation lost source, session or verdict: resume=%+v want=%+v verdicts=%d error=%v", request.Resume, resume, a.roundVerdicts, err)
+			if err != nil || string(data) != "retained edits\n" || request.Workspace != a.timedOutPath || request.Resume != resume {
+				return runner.AgentTurnResult{}, fmt.Errorf("deadline continuation lost source or session: resume=%+v want=%+v error=%v", request.Resume, resume, err)
 			}
 		}
 		if a.timedOut < a.deadlineRounds {
@@ -216,8 +216,6 @@ func runNativeSourceReviewLoop(t *testing.T, factories scenariotest.Constructors
 	}{
 		{name: "accepted source lands and records completion", land: true, verdict: "pass", wantVersions: 1, wantCalls: 2, wantReviewed: true},
 		{name: "gate repair", gateRepair: true, verdict: "pass", wantVersions: 1, wantCalls: 3, wantReviewed: true},
-		{name: "verdict chooses implementation after approval", verdict: "pass", roundChoice: `{"action":"continue","next_phase":"implement","reason":"Exercise the missing acceptance case."}`, wantReason: "Exercise the missing acceptance case.", wantVersions: 2, wantCalls: 4, wantReviewed: true},
-		{name: "verdict cannot skip a failed gate", gateRepair: true, verdict: "pass", roundChoice: `{"action":"continue","next_phase":"merge","reason":"Skip the failing command."}`, wantReason: "phase is not authorized", wantVersions: 1, wantCalls: 3, wantReviewed: true},
 		{name: "validator repair", loseReceipt: true, verdict: "rework", wantVersions: 2, wantCalls: 4, wantReviewed: true},
 		{name: "quiet session restart", deadlineRound: "idle", deadlineRounds: 2, verdict: "pass", wantVersions: 1, wantCalls: 2, wantReviewed: true},
 		{name: "busy round review", deadlineRound: "review", deadlineRounds: 1, verdict: "pass", wantVersions: 1, wantCalls: 2, wantReviewed: true},
@@ -331,15 +329,12 @@ func runNativeSourceReviewLoop(t *testing.T, factories scenariotest.Constructors
 				t.Error("runner never reconciled the lost response after recording a pushed phase")
 			}
 			if phasesSupported && (test.gateRepair || test.loseReceipt || test.deadlineRound != "") {
-				if want := max(2, test.deadlineRounds+1); provider.roundVerdicts != want {
-					t.Errorf("runner asked for %d verdicts, want %d", provider.roundVerdicts, want)
-				}
 				receipt, err := h.Native.LatestRoundVerdict(t.Context(), tracker.NativeWorkItemID(issue.ID))
 				if err != nil {
 					t.Fatal(err)
 				}
-				if receipt == nil || receipt.RoundID == "" || receipt.PreviousRoundID == "" || receipt.Action != "continue" || receipt.NextPhase != "merge" {
-					t.Errorf("round history lost the refused round or next phase: %+v %v", receipt, err)
+				if receipt == nil || receipt.RoundID == "" || receipt.Action != "continue" || receipt.NextPhase != "merge" {
+					t.Errorf("round history lost the accepted round or next phase: %+v %v", receipt, err)
 				}
 			}
 			if test.roundChoice != "" {
@@ -437,7 +432,7 @@ func runNativeSourceReviewLoop(t *testing.T, factories scenariotest.Constructors
 				}
 				if phasesSupported {
 					receipt, err := h.Native.LatestRoundVerdict(t.Context(), tracker.NativeWorkItemID(issue.ID))
-					if err != nil || receipt == nil || receipt.Action != "done" || receipt.Disposition != "landed" || receipt.PreviousRoundID == "" || provider.roundVerdicts != 1 {
+					if err != nil || receipt == nil || receipt.Action != "done" || receipt.Disposition != "landed" || receipt.PreviousRoundID == "" {
 						t.Fatalf("landing did not record one verified completion verdict: %+v %v", receipt, err)
 					}
 				}

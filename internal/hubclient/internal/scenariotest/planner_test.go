@@ -97,7 +97,7 @@ func testNativePlannerHandoff(t *testing.T, planReview string, answerHistory, lo
 	legacy := legacyCheckpoint != ""
 	planningRecovery := planRecoveryRole != ""
 	manualCheckpoint := failure == "recovery" && resumeCase == ""
-	cleanCheckpoint := resumeCase == "identity" || resumeCase == "policy"
+	cleanCheckpoint := resumeCase == "identity" || resumeCase == "policy" || resumeCase == "dirty"
 	refusalMode, dispatchState := runner.RunModePlan, "Todo"
 	if resumeCase != "" {
 		refusalMode, dispatchState = runner.RunModeImplement, "In Progress"
@@ -776,11 +776,7 @@ func testNativePlannerHandoff(t *testing.T, planReview string, answerHistory, lo
 	}
 
 	if failure == "provider" || failure == "refused" {
-		wantVerdicts := int64(0)
-		if failure == "provider" {
-			wantVerdicts = 1
-		}
-		if len(changes) != 0 || provider.calls.Load() != 1 || provider.verdictCalls.Load() != wantVerdicts {
+		if len(changes) != 0 || provider.calls.Load() != 1 || provider.verdictCalls.Load() != 0 {
 			t.Fatalf("failed native run created a Change or repeated coding: changes=%v work_turns=%d verdict_turns=%d", changes, provider.calls.Load(), provider.verdictCalls.Load())
 		}
 		if failure != "refused" {

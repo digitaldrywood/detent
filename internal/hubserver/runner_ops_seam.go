@@ -188,6 +188,7 @@ func (s *Service) runnerOps() *runnerops.Service {
 			return s.reserveNativeLandingRenewal(ctx, w, scope, &nativeLandingRenewal{lease: p.Lease, prepared: p.Prepared}, lease, capacity)
 		},
 		CheckLegacyLeaseSelector: s.checkLegacyLeaseSelector,
+		ReadAttemptRun:           s.readNativeAttemptRunTenant,
 		ReadNativeRunCommand:     s.readNativeRunCommand,
 		WriteNativeRunCommand:    s.writeNativeRunCommand,
 		ValidateHumanLease: func(ctx context.Context, r tenantstore.Reader, authority *NativeLeaseAuthority) error {

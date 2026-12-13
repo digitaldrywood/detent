@@ -85,7 +85,7 @@ func coordinatorSettingsArguments(t *testing.T, f coordinatorFixture, tool, runn
 			value = map[string]any{"runner_id": r.Identity.RunnerID, "change": runnerfleet.RunnerRoutingRequest{RoutingChange: runnerauth.RoutingChange{Routing: routing, ExpectedRevision: r.Identity.Revision}}}
 		}
 	case operatortool.UpdateProjectModelSelection:
-		value = map[string]any{"input": map[string]any{"expected_revision": "1", "selection": map[string]any{"normal_model": "chat-model"}}}
+		value = map[string]any{"input": map[string]any{"expected_revision": "1", "selection": map[string]any{"stages": map[string]any{"code": map[string]any{"model": "chat-model"}}}}}
 	case "bind_native_repository":
 		var settingsRevision int64
 		if err := f.Repository.ReadTenant(t.Context(), f.Primary, corestore.Serving, func(r tenantstore.Reader) error {

@@ -11,7 +11,7 @@ import (
 )
 
 func (o *Orchestrator) refreshRequiredGateEvidence(ctx context.Context, state *State, issues []connector.Issue) []connector.Issue {
-	now := time.Now()
+	now := o.clockNow()
 	cfg := normalizeAutoPromoteConfig(o.cfg.AutoPromote)
 	state.RequiredGates = make(map[string]telemetry.RequiredGate, len(issues))
 	for _, issue := range issues {

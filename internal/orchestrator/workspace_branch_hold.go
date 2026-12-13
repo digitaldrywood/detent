@@ -35,7 +35,7 @@ func (o *Orchestrator) handleWorkspaceBranchHoldCompletion(
 	running Running,
 ) bool {
 	var heldErr *runpkg.WorkspaceBranchHeldError
-	if !errors.As(event.Err, &heldErr) || heldErr == nil {
+	if o.nativeWorkflow() || !errors.As(event.Err, &heldErr) || heldErr == nil {
 		return false
 	}
 	detectedAt := event.CompletedAt.UTC()
@@ -98,6 +98,11 @@ func (o *Orchestrator) pollWorkspaceBranchHold(
 	now time.Time,
 ) (Retry, bool, string) {
 	if retry.Wait.Kind != retryWaitWorkspaceBranchHeld {
+		return retry, false, ""
+	}
+	if o.nativeWorkflow() {
+		retry.Issue, retry.Wait, retry.Error = cloneIssue(issue), RetryWait{}, ""
+		state.Retry[issue.ID] = retry
 		return retry, false, ""
 	}
 	if o.workspaceHoldInspector == nil {
@@ -180,7 +185,7 @@ func workspaceBranchHoldMetadataFromAttempt(attempt store.WorkAttempt) (workspac
 }
 
 func (o *Orchestrator) recoverWorkspaceBranchHolds(ctx context.Context, state *State, attempts []store.WorkAttempt, now time.Time) {
-	if state == nil || len(attempts) == 0 {
+	if state == nil || len(attempts) == 0 || o.nativeWorkflow() {
 		return
 	}
 	latest := latestStoreTerminalAttemptsByIssue(attempts)

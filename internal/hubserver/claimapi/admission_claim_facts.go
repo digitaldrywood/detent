@@ -5,6 +5,7 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/hubserver/hubrecords"
 	"github.com/digitaldrywood/detent/internal/tracker"
+	"github.com/digitaldrywood/detent/internal/workpad"
 )
 
 type AttemptFactsDeps struct {
@@ -19,15 +20,12 @@ func AnsweredClaimKind(data tracker.NativeRunData, checkpoint *tracker.NativeChe
 	if publication && (disposition == nil || checkpoint.EffectState == "pending" || checkpoint.EffectState == "ambiguous") {
 		return ""
 	}
-	if disposition != nil {
-		if disposition.Status == "in_progress" && !disposition.Blockers && !disposition.HumanAction && disposition.ReasonCode == "" {
-			return ""
-		}
-		if disposition.HumanAction {
+	if disposition != nil && disposition.Status == workpad.StatusInProgress && !disposition.Blockers && !disposition.HumanAction && disposition.ReasonCode == "" {
+		return ""
+	}
+	if disposition == nil || disposition.HumanAction {
+		if signal, reported := workpad.SignalFromComment(data.CompletionBody, "", ""); reported && signal != nil && signal.Invalid == nil && signal.HumanAction != "" {
 			return "human_action"
-		}
-		if disposition.ReasonCode == "permission_wait" {
-			return "permission_wait"
 		}
 	}
 	if data.Runtime != nil && data.Runtime.Completion != nil && data.Runtime.Completion.AcceptanceRecorded {

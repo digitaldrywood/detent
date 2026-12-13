@@ -566,13 +566,16 @@ func evaluateCommand(cfg Config, summary Summary, now time.Time, opts Evaluation
 	if out, ok := EvaluateValidator(cfg.Validator, summary.Validator); ok {
 		return out
 	}
-	if !opts.AutomatedReviewWaitExpired && automatedReviewWaits(cfg) && (summary.ReviewPending || !automatedReviewSubmitted(summary.ReviewState)) {
+	if automatedReviewWaits(cfg) && (summary.ReviewPending || !automatedReviewSubmitted(summary.ReviewState)) &&
+		(cfg.AutomatedReview == AutomatedReviewRequired || !opts.AutomatedReviewWaitExpired) {
 		return decision(ActionWait, ReasonAutomatedReviewMissing)
 	}
-	if remaining := quietRemaining(summary, opts, now); remaining > 0 {
-		out := decision(ActionWait, ReasonAutomatedReviewNotQuiet)
-		out.QuietRemaining = remaining
-		return out
+	if opts.QuietDuration > 0 && summary.LastActivityAt != nil {
+		if remaining := opts.QuietDuration - max(now.Sub(*summary.LastActivityAt), 0); remaining > 0 {
+			out := decision(ActionWait, ReasonAutomatedReviewNotQuiet)
+			out.QuietRemaining = remaining
+			return out
+		}
 	}
 	return decision(ActionPass, ReasonReady)
 }
@@ -660,21 +663,6 @@ func automatedReviewSubmitted(state string) bool {
 
 func automatedReviewHasP1(state string) bool {
 	return strings.ToUpper(strings.TrimSpace(state)) == "P1"
-}
-
-func quietRemaining(summary Summary, opts EvaluationOptions, now time.Time) time.Duration {
-	if opts.QuietDuration <= 0 {
-		return 0
-	}
-	if summary.LastActivityAt == nil {
-		return opts.QuietDuration
-	}
-
-	remaining := opts.QuietDuration - now.Sub(*summary.LastActivityAt)
-	if remaining < 0 {
-		return 0
-	}
-	return remaining
 }
 
 func cloneFindings(findings []Finding) []Finding {
@@ -857,9 +845,7 @@ func EvaluateValidator(cfg ValidatorConfig, result ValidatorResult) (Decision, b
 		return Decision{}, false
 	}
 	if normalizeValidatorVerdict(result.Verdict) == ValidatorVerdictError {
-		out := decision(ActionRework, ReasonValidatorError)
-		out.Findings = cloneFindings(result.Findings)
-		return out, true
+		return decision(ActionWait, ReasonValidatorError), true
 	}
 	if !result.Submitted {
 		return decision(ActionWait, ReasonValidatorMissing), true
@@ -871,12 +857,10 @@ func EvaluateValidator(cfg ValidatorConfig, result ValidatorResult) (Decision, b
 		out.Findings = findings
 		return out, true
 	}
-	if len(result.UnsatisfiableCriteria()) > 0 && normalizeValidatorVerdict(result.Verdict) != ValidatorVerdictRework && result.Score >= cfg.MinScore {
-		return decision(ActionWait, ReasonValidatorWait), true
-	}
-	if len(result.UnsatisfiableCriteria()) > 0 || cfg.UnverifiedCriteria != UnverifiedCriteriaDisclose && len(result.NotVerified) > 0 {
+	unsatisfiable := result.UnsatisfiableCriteria()
+	if len(unsatisfiable) > 0 || cfg.UnverifiedCriteria != UnverifiedCriteriaDisclose && len(result.NotVerified) > 0 {
 		out := decision(ActionRework, ReasonValidatorRework)
-		out.Findings = append(findings, Finding{Attribution: "unknown", Severity: "p2", Body: "Acceptance criteria not verified: " + strings.Join(result.NotVerified, "; ")})
+		out.Findings = append(findings, Finding{Attribution: "unknown", Severity: "p2", Body: "Acceptance criteria not verified: " + strings.Join(slices.Compact(append(slices.Clone(result.NotVerified), unsatisfiable...)), "; ")})
 		return out, true
 	}
 
@@ -893,6 +877,9 @@ func EvaluateValidator(cfg ValidatorConfig, result ValidatorResult) (Decision, b
 	}
 
 	if result.Score < cfg.MinScore {
+		if len(findings) == 0 {
+			return decision(ActionWait, ReasonValidatorScoreBelowThreshold), true
+		}
 		out := decision(ActionRework, ReasonValidatorScoreBelowThreshold)
 		out.Findings = findings
 		return out, true

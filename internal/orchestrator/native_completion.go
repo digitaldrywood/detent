@@ -67,6 +67,19 @@ func (o *Orchestrator) completeNativeChangeRun(
 	if errors.Is(event.Err, runpkg.ErrExecutionAuthorityUnavailable) {
 		return handoff(event.Err)
 	}
+	handoffPublished := func(issue connector.Issue, message string) bool {
+		o.observeNativeCompletion(ctx, event, false)
+		if err := o.abandonClaim(ctx, issue.ID); !claimReleaseSettled(err) {
+			return handoff(err)
+		}
+		delete(state.Claimed, issue.ID)
+		delete(state.Completed, issue.ID)
+		attempt := nextAttempt(max(running.Attempt, state.Retry[issue.ID].Attempt))
+		o.scheduleRetryAfter(state, issue, attempt, event.CompletedAt, o.machineRetryDelay(attempt), message, running.WorkerHost)
+		o.completeDurableWorkAttemptWithMetadata(ctx, state, running, event.CompletedAt, store.WorkAttemptTerminalSuccess, "", "", "completed", message, nativeChangeMetadata(event.Result.NativeChange))
+		o.recordCompletionUsage(ctx, state, event, issue)
+		return true
+	}
 	report, reported := phaserecovery.CompletionSignalFromMessage(event.Result.FinalMessage)
 	if event.Err == nil && event.Result.Output == runpkg.RunOutputPlanApprovalWait {
 		if !reported || report.Invalid != nil || report.Status != workpad.StatusBlocked || report.HumanAction != tracker.PlanApprovalQuestion {
@@ -229,13 +242,14 @@ func (o *Orchestrator) completeNativeChangeRun(
 		retryMessage = nativeCompletionReason(retryMessage, nil, "", change.ImplementationReview)
 		retryMessage = nativeCompletionReason(retryMessage, nil, "", change.Validator)
 		if change.SecurityAudit != nil {
-			retryMessage += "\n\n" + change.SecurityAudit.Run.Summary
+			retryMessage += "\n\n" + change.SecurityAudit.Run.RepairEvidence()
 		}
 	}
-	if reported && report != nil && report.Invalid == nil && strings.TrimSpace(report.HumanAction) != "" {
+	reportedHumanAction := reported && report != nil && report.Invalid == nil && strings.TrimSpace(report.HumanAction) != ""
+	if reportedHumanAction {
 		issue.WorkpadSignal = report
 	}
-	humanReview = humanReview || reported && report != nil && report.Invalid == nil && report.HumanAction != ""
+	humanReview = humanReview || reportedHumanAction
 	blocked := reported && report != nil && report.Invalid == nil && report.Status == workpad.StatusBlocked
 	clearedBlockers := false
 	dependencyWait := false
@@ -333,7 +347,7 @@ func (o *Orchestrator) completeNativeChangeRun(
 	}
 	needsReview := change != nil && change.VersionError != "" || !changed && !noChangeAccepted || reported && !accepted
 	review := cfg.reviewTargetState()
-	if explicitHumanAction(issue) != "" {
+	if reportedHumanAction || explicitHumanAction(issue) != "" {
 		review = blockedStatusState
 	}
 	if autoPromoteOptoutLabel(issue, cfg) {
@@ -363,26 +377,19 @@ func (o *Orchestrator) completeNativeChangeRun(
 	}
 	validatorRework := change != nil && change.Validator != nil && change.Validator.Verdict == "rework" && (report == nil || len(report.Blockers) == 0 && report.HumanAction == "")
 	implementationRework := change != nil && change.ImplementationReview != nil && change.ImplementationReview.Verdict == gate.ValidatorVerdictRework && (report == nil || len(report.Blockers) == 0 && report.HumanAction == "")
-	auditRework := change != nil && change.SecurityAudit != nil && change.SecurityAudit.Verdict == "rework" && (report == nil || len(report.Blockers) == 0 && report.HumanAction == "")
+	auditRework := change != nil && change.SecurityAudit != nil && (change.SecurityAudit.Verdict == "rework" || change.SecurityAudit.Verdict == "wait") && (report == nil || len(report.Blockers) == 0 && report.HumanAction == "")
+	if auditRework && change.NoChange == nil {
+		retryMessage += "\n\n" + change.SecurityAudit.Run.RepairEvidence()
+	}
 	var unsatisfiableCriteria []string
-	if !blocked && !clearedBlockers && !reviewChangesRequested && !validatorRework && !implementationRework && !auditRework && (report == nil || len(report.Blockers) == 0 && report.HumanAction == "") && change != nil && change.VersionError == "" {
-		switch {
-		case change.Validator != nil && change.Validator.Verdict == gate.ValidatorVerdictWait:
+	if !blocked && !clearedBlockers && (report == nil || len(report.Blockers) == 0 && report.HumanAction == "") && change != nil && change.VersionError == "" {
+		unsatisfiableCriteria = reviewUnsatisfiableCriteria
+		if change.Validator != nil {
 			unsatisfiableCriteria = change.Validator.UnsatisfiableCriteria()
-		case change.Validator == nil:
-			unsatisfiableCriteria = reviewUnsatisfiableCriteria
 		}
 		if len(unsatisfiableCriteria) > 0 {
-			if o.cfg.IssueContract != nil && !o.cfg.IssueContract.RequiresHumanConfirmation() {
-				validatorRework = true
-			} else {
-				gated := event
-				gated.Result.FinalState = runpkg.FinalStateNeedsHumanAttention
-				if !permissionWaitCompletionAllowed(gated) {
-					return false
-				}
-				return o.parkPermissionWait(ctx, state, event, running, unsatisfiableCriteriaWait(unsatisfiableCriteria))
-			}
+			validatorRework = true
+			retryMessage += "\n\nPropose an equivalent pre-merge check for each unverified criterion. Preserve the original acceptance requirement and ask for a specific decision if meeting it requires a scope change.\n- " + strings.Join(unsatisfiableCriteria, "\n- ")
 		}
 	}
 	unfinished := publicationRefused || (reviewChangesRequested || auditRework || validatorRework || implementationRework || change != nil && reported && report != nil && report.Invalid == nil && report.Status == workpad.StatusInProgress && len(report.Blockers) == 0 && report.HumanAction == "")
@@ -396,13 +403,6 @@ func (o *Orchestrator) completeNativeChangeRun(
 		retryMessage = nativeCompletionReason(retryMessage, nil, "", change.ImplementationReview)
 		var rejection strings.Builder
 		rejection.WriteString(retryMessage)
-		if change.SecurityAudit != nil {
-			for _, finding := range change.SecurityAudit.Run.Findings {
-				if finding.Status != "resolved" {
-					fmt.Fprintf(&rejection, "\n\n%s %s: %s", finding.ID, finding.Severity, finding.Body)
-				}
-			}
-		}
 		if execution := event.Request.Execution; execution != nil {
 			if detail := execution.Recovery().ChangeDetail; detail != nil && detail.Change.ID == change.ChangeID && detail.Change.CurrentVersion == change.VersionID {
 				for _, review := range detail.Reviews {
@@ -421,10 +421,26 @@ func (o *Orchestrator) completeNativeChangeRun(
 	}
 	if !humanReview && !blocked && !unfinished && !staleRework && changed && change.VersionID != "" && change.VersionError == "" && !change.Reviewed && (!reported || accepted) {
 		event.Result.NativeChange = change
-		if reviewInfrastructureErr != nil {
-			return handoff(fmt.Errorf("%w: %w", errNativeReviewPending, reviewInfrastructureErr))
+		if execution := o.nativeCompletionExecution(event); o.supervisor != nil && execution != nil {
+			if _, available := execution.(runpkg.NativeReviewContinuationExecution); available {
+				if err := o.continueNativeRun(ctx, state, event, running, true); err == nil {
+					return true
+				} else {
+					o.warnNativeCompletion(issue, err)
+				}
+			}
 		}
-		return handoff(errNativeReviewPending)
+		message := "Review the published Change version using its retained source and check receipts."
+		if reviewInfrastructureErr != nil {
+			message += "\n\n" + reviewInfrastructureErr.Error()
+		}
+		if target, allowed := nativeMachineRetryLane(states, issue.State, issue.State, cfg.ReworkState, "Todo"); allowed && normalizeState(target) != normalizeState(issue.State) {
+			if err := o.updateIssueStateByIDStrictWithMetadata(ctx, state, issueID, issue, target, event.CompletedAt, "state_transition", workflowLaneMetadata{}); err != nil {
+				return handoff(err)
+			}
+			issue.State = target
+		}
+		return handoffPublished(issue, message)
 	}
 	if !humanReview && !blocked && !publicationRefused && (staleRework || change != nil && change.VersionError != "" || !ok && (needsReview || changed && !change.Reviewed)) {
 		o.observeNativeCompletion(ctx, event, false)
@@ -470,9 +486,9 @@ func (o *Orchestrator) completeNativeChangeRun(
 		}
 	}
 	if unaddressedRefusal != "" {
-		target, ok = nativeRetryLane(states, issue.State, cfg.ReworkState)
+		target, ok = nativeMachineRetryLane(states, issue.State, cfg.ReworkState, issue.State)
 		if !ok {
-			return handoff(fmt.Errorf("native workflow allows no move from %s to the review lane %s", strings.TrimSpace(issue.State), review))
+			return handoffPublished(issue, unaddressedRefusal)
 		}
 	} else if changed && change.Reviewed && !needsReview && !unfinished && !autoPromoteOptoutLabel(issue, cfg) {
 		landing, direct := connector.CompletionLane(states, issue.State, autoPromoteMergingState, true)
@@ -480,7 +496,7 @@ func (o *Orchestrator) completeNativeChangeRun(
 		_, terminal := connector.CompletionLane(states, issue.State, "", false)
 		_, landingExecution := o.nativeCompletionExecution(event).(runpkg.LandingExecution)
 		canContinue := landingExecution && o.supervisor != nil
-		if canContinue && !terminal && landingLane {
+		if landingLane && (!terminal || normalizeState(issue.State) == normalizeState(cfg.ReworkState)) {
 			if _, allowed := connector.CompletionLane(states, landing, "", false); allowed {
 				if err := o.updateIssueStateByIDStrictWithMetadata(ctx, state, issueID, issue, landing, event.CompletedAt, string(AutoPromoteReasonReady), workflowLaneMetadata{}); err != nil {
 					return handoff(err)
@@ -492,21 +508,34 @@ func (o *Orchestrator) completeNativeChangeRun(
 			}
 		}
 		if terminal && canContinue {
-			if err := o.continueNativeRun(ctx, state, event, running, false); err != nil {
-				return handoff(err)
-			}
-			comment := nativeReusedDispositionComment(change)
-			if resolvedRefusal {
-				comment = strings.TrimSpace(comment + "\n\n" + workspace.ReviewConversationsResolvedText)
-			}
-			if comment != "" {
-				if err := o.connector.CreateComment(ctx, issueID, comment); err != nil {
-					o.warnNativeCompletion(issue, fmt.Errorf("comment on the landing continuation: %w", err))
+			if err := o.continueNativeRun(ctx, state, event, running, false); err == nil {
+				comment := nativeReusedDispositionComment(change)
+				if resolvedRefusal {
+					comment = strings.TrimSpace(comment + "\n\n" + workspace.ReviewConversationsResolvedText)
 				}
+				if comment != "" {
+					if err := o.connector.CreateComment(ctx, issueID, comment); err != nil {
+						o.warnNativeCompletion(issue, fmt.Errorf("comment on the landing continuation: %w", err))
+					}
+				}
+				return true
+			} else {
+				o.warnNativeCompletion(issue, err)
 			}
-			return true
 		}
-		return handoff(fmt.Errorf("native workflow allows no held landing path from %s", strings.TrimSpace(issue.State)))
+		event.Result.NativeChange = change
+		if !terminal {
+			message := fmt.Sprintf("The reviewed version is ready for landing. The workflow has no terminal path from %s.", strings.TrimSpace(issue.State))
+			o.warnNativeCompletion(issue, errors.New(message))
+			return handoffPublished(issue, message)
+		}
+		if runtime, ok := o.nativeCompletionExecution(event).(runpkg.LandingRuntimeExecution); ok {
+			if err := runtime.ObserveLanding(ctx, runpkg.NativeLanding{ChangeID: change.ChangeID, VersionID: change.VersionID, HeadSHA: change.HeadSHA, Waiting: true}); err != nil {
+				return handoff(fmt.Errorf("record reviewed version awaiting landing: %w", err))
+			}
+		}
+		issue.NativeLandingHeadSHA = change.HeadSHA
+		return handoffPublished(issue, "Land the reviewed Change version using its current receipts.")
 	}
 	if !ok {
 		if change != nil && change.VersionError != "" {
@@ -548,18 +577,25 @@ func (o *Orchestrator) completeNativeChangeRun(
 			comment += "\n\n" + change.VersionError
 		}
 	}
+	if auditRework {
+		comment += "\n\n" + change.SecurityAudit.Run.RepairEvidence()
+	}
 	reason := "completed_active_review_transition"
 	if validatorRework {
 		reason = string(AutoPromoteReasonValidatorRework)
 		comment = nativeCompletionComment(change, issue.State, target)
-		if len(unsatisfiableCriteria) > 0 && o.cfg.IssueContract != nil && !o.cfg.IssueContract.RequiresHumanConfirmation() {
-			comment = fmt.Sprintf("The validator requires source-verifiable criteria for Change Request %s (head %s). Moved from %s to %s.", change.ChangeID, shortCommit(change.HeadSHA), displayStateName(issue.State), displayStateName(target))
-			comment = nativeCompletionReason(comment, nil, "", change.Validator)
-			comment += "\n\nRecord equivalent pre-merge criteria and evidence through the existing Change outcome; do not wait for human verification:\n- " + strings.Join(unsatisfiableCriteria, "\n- ")
+		if len(unsatisfiableCriteria) > 0 {
+			if change.Validator == nil {
+				comment = fmt.Sprintf("The validator requested changes to the acceptance evidence for Change Request %s (head %s). Moved from %s to %s.", change.ChangeID, shortCommit(change.HeadSHA), displayStateName(issue.State), displayStateName(target))
+			}
+			comment += "\n\nPropose equivalent pre-merge criteria and evidence in the Change outcome. Preserve the original acceptance requirement and ask for a specific decision if scope must change:\n- " + strings.Join(unsatisfiableCriteria, "\n- ")
 		}
 	}
 	if normalizeState(issue.State) != normalizeState(target) {
 		metadata := workflowLaneMetadata{ReasonDetail: workpad.FinalSummary(comment)}
+		if reportedHumanAction && normalizeState(target) == normalizeState(blockedStatusState) {
+			metadata.ReasonDetail = workpad.BlockedDetail(comment, report.HumanAction)
+		}
 		if err := o.updateIssueStateByIDWithMetadata(ctx, state, issueID, issue, target, event.CompletedAt, reason, metadata); err != nil {
 			return handoff(fmt.Errorf("move native item to %s: %w", target, err))
 		}
@@ -936,7 +972,7 @@ func nativeSourceReviewWait(event runpkg.Completion) bool {
 		return false
 	}
 	disposition := runpkg.NativeDispositionFromMessage(event.Result.FinalMessage)
-	if disposition == nil || disposition.Status != workpad.StatusComplete || disposition.Blockers || disposition.HumanAction || disposition.ReasonCode != "" {
+	if disposition == nil || disposition.Status != workpad.StatusComplete || disposition.Blockers || disposition.HumanAction {
 		return false
 	}
 	if change.Validator != nil && change.Validator.Verdict == gate.ValidatorVerdictRework || change.SecurityAudit != nil && change.SecurityAudit.Verdict == gate.ValidatorVerdictRework {

@@ -182,12 +182,18 @@ func (s *Service) uploadAttemptDiff(c echo.Context, organization Organization, c
 	if err != nil || status != http.StatusNoContent {
 		return nil, status, result, err
 	}
-	unlock := s.attachmentLocks.lock(organization.ID, false)
-	defer unlock()
 	project := diffProject(c.Request().URL.Path)
 	if err := runDiffBodyBatch(c.Request().Context(), len(files), func(ctx context.Context, i int) error {
 		if files[i].PatchBody == nil {
 			return nil
+		}
+		unlock := s.attachmentLocks.lockNamespace(organization.ID, attachmentNamespaceDiffs, false)
+		defer unlock()
+		if s.registry != nil {
+			current, err := s.readyOrganization(ctx, organization.ID)
+			if err != nil || current.Generation != organization.Generation {
+				return ErrOrganizationConflict
+			}
 		}
 		return s.storeDiffBody(ctx, organization.ID, project, *files[i].PatchBody, patches[i])
 	}); err != nil {
@@ -205,7 +211,9 @@ func (s *Service) hydrateAttemptDiff(ctx context.Context, organization, project 
 		if file.PatchBody == nil {
 			return nil
 		}
+		unlock := s.attachmentLocks.lockNamespace(organization, attachmentNamespaceDiffs, false)
 		patch, err := s.readDiffBody(ctx, organization, project, *file.PatchBody)
+		unlock()
 		if err != nil {
 			return err
 		}
@@ -241,8 +249,6 @@ func (s *Service) attemptDiffResponse(c echo.Context, organization Organization,
 	if err = errors.Join(err, response.Body.Close()); err != nil {
 		return err
 	}
-	unlock := s.attachmentLocks.lock(organization.ID, false)
-	defer unlock()
 	if isMCP {
 		var frame map[string]json.RawMessage
 		var result struct {

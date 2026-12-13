@@ -412,8 +412,8 @@ func TestEntryOAuthKeyringState(t *testing.T) {
 		request.AddCookie(&http.Cookie{Name: s.cookieName("oauth"), Value: value})
 		recorder := httptest.NewRecorder()
 		s.Handler().ServeHTTP(recorder, request)
-		if recorder.Code != http.StatusBadRequest || !strings.Contains(recorder.Body.String(), "invalid_request") {
-			t.Fatal("invalid keyring consent returned wrong OAuth error")
+		if recorder.Code != http.StatusBadRequest || !strings.HasPrefix(recorder.Header().Get("Content-Type"), "text/html") || !strings.Contains(recorder.Body.String(), "This approval link is no longer valid") {
+			t.Fatalf("invalid keyring consent returned status %d and content type %q", recorder.Code, recorder.Header().Get("Content-Type"))
 		}
 	}
 	access, err := s.auth.sealToken("provider-access", "binding", "access")

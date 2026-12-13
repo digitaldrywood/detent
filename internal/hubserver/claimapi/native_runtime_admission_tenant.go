@@ -13,9 +13,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/auth"
 	"github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/connector"
-	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
-	"github.com/digitaldrywood/detent/internal/hubserver/claimsource"
 	"github.com/digitaldrywood/detent/internal/hubserver/claimstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
@@ -41,7 +39,6 @@ type AdmissionDeps struct {
 	Details                func() attachment.DetailStore
 	AuthorizeAccess        func(context.Context, accessstore.Reader, hubscope.NativeScope, bool) error
 	DetailsFor             func(ctx context.Context) attachment.DetailStore
-	ReadCheckpoint         func(ctx context.Context, snapshot hubrecords.TenantAttemptSnapshot) (*tracker.NativeCheckpoint, error)
 	AnsweredExclusion      func(ctx context.Context, scope hubscope.NativeScope, plan hubrecords.NativeClaimPlan, now time.Time) (*tracker.NativeAnsweredExclusion, bool, error)
 	IssueResponse          func(issue tracker.NativeIssue) tracker.NativeIssue
 	ReadReleaseDelivery    func(ctx context.Context, r tenantstore.Reader, scope hubscope.NativeScope, item tracker.NativeWorkItemID, states []tracker.NativeState) (hubrecords.ReleaseDeliveryContractFacts, error)
@@ -328,12 +325,6 @@ func (d AdmissionDeps) ReadRuntimeAdmissionTenant(ctx context.Context, scope hub
 			evidence.Unavailable = append(evidence.Unavailable, "project_landing_capacity")
 		}
 	}
-	var source hubrecords.ClaimSourceFacts
-	if len(candidates.Items) > 0 && evidence.CurrentLease == nil {
-		if source, err = claimsource.Read(ctx, claimsource.Deps{Repository: d.Repository, Details: d.Details(), Checkpoint: d.ReadCheckpoint}, scope.Organization, scope.Project, corestore.WorkItem{ID: candidates.Items[0].ID, NativeID: issue.WorkItemID}); err != nil {
-			evidence.Unavailable, source = append(evidence.Unavailable, "claim_source_availability"), hubrecords.ClaimSourceFacts{}
-		}
-	}
 	runners := d.RuntimeRunners(capacity, scope, now)
 	redactAccountLabels := !hubscope.CanViewProviderAccountLabels(scope.Credential)
 	for index, record := range records {
@@ -396,8 +387,6 @@ func (d AdmissionDeps) ReadRuntimeAdmissionTenant(ctx context.Context, scope hub
 			Contract:                 contract,
 			RunnerID:                 runner.RunnerID,
 			MachineID:                string(runner.MachineID),
-			Source:                   source,
-			CheckSource:              source.Loaded && len(candidates.Items) > 0 && answered == nil,
 			LandingRequired:          landingRequired,
 			LandingReadyKnown:        true,
 			LandingReady:             landingClaimable,
@@ -433,13 +422,9 @@ func (d AdmissionDeps) ReadRuntimeAdmissionTenant(ctx context.Context, scope hub
 			if dependencyPartial {
 				entry.Unavailable = append(entry.Unavailable, "unresolved_dependencies")
 			}
-		case !sharedDecision.Eligible && sharedDecision.ReasonCode == "missing_claim_disposition":
-			entry.Outcome, entry.ReasonCode, entry.Reason = "skipped", sharedDecision.ReasonCode, sharedDecision.Reason
 		case answered != nil:
 			entry.Outcome, entry.ReasonCode, entry.Reason, entry.AnsweredExclusion = "skipped", "no_claimable_work", nativeAnsweredExclusionReason(*answered), answered
 			entry.Unavailable = append(entry.Unavailable, "other_native_candidate_exclusions")
-		case !sharedDecision.Eligible && sharedDecision.ReasonCode == "source_unavailable":
-			entry.Outcome, entry.ReasonCode, entry.Reason = "skipped", "no_claimable_work", sharedDecision.Reason
 		case runnerRetry != nil:
 			entry.Outcome, entry.ReasonCode, entry.Reason, entry.AnsweredExclusion = "skipped", "retry_backoff", "Waiting for pre-provider retry deadline", runnerRetry
 		case !found:
@@ -504,7 +489,7 @@ func runtimeAdmissionSelects(selected tracker.NativeAdmissionContext, item claim
 
 func NativeRuntimeIssueContractEvaluation(releaseDeliveryCurrent func(hubrecords.NativeClaimPlan, config.IssueContract) bool, plan hubrecords.NativeClaimPlan) (ContractEvaluation, error) {
 	allowed := ContractEvaluation{Allowed: true}
-	if strings.Contains(strings.ToLower(plan.Issue.Body), "detent:no-dispatch") {
+	if connector.DispatchOptOut(plan.Issue.Body) {
 		return ContractEvaluation{ReasonCode: "no_claimable_work", Reason: "The issue contains detent:no-dispatch; remove the marker to permit dispatch"}, nil
 	}
 	if plan.Issue.LinkedSource != nil && plan.Issue.LinkedSource.Status != "complete" || strings.EqualFold(plan.Issue.State, "Triage") || plan.Issue.IssueContract == nil || plan.Issue.IssueContract.Exempt || plan.Issue.IssueContract.ReleaseDelivery == nil {
@@ -614,10 +599,7 @@ func (d AdmissionDeps) ReadRuntimeUnresolvedDependencies(ctx context.Context, r 
 }
 
 func nativeAnsweredExclusionReason(answered tracker.NativeAnsweredExclusion) string {
-	if answered.Kind == string(gate.ReasonAutomatedReviewMissing) {
-		return "The existing native claim candidate query does not select this item; waiting on review evidence for the published current Change version"
-	}
-	return "The existing native claim candidate query does not select this item; current answered exclusion: " + answered.Kind
+	return "Current dispatch already has a recorded answer (" + answered.Kind + ")"
 }
 
 func nativeRuntimeStateExclusion(project projectstore.Record, state string) string {

@@ -12,16 +12,20 @@ import (
 type Limiter struct {
 	mu          sync.Mutex
 	entries     map[string]*bucket
+	oldest      *bucket
+	newest      *bucket
 	limit       rate.Limit
 	limitHeader int
 	burst       int
-	lastCleanup time.Time
 	stopped     bool
 }
 
 type bucket struct {
+	key      string
 	limiter  *rate.Limiter
 	lastSeen time.Time
+	older    *bucket
+	newer    *bucket
 }
 
 func New(requestsPerMinute int, burst int) *Limiter {
@@ -52,11 +56,20 @@ func (l *Limiter) Allow(key string, now time.Time) (bool, int) {
 	if l.stopped {
 		return true, l.burst
 	}
-	l.cleanupLocked(now)
+	cutoff := now.Add(-10 * time.Minute)
+	l.cleanupLocked(cutoff)
 	entry := l.entries[key]
+	if entry != nil && entry.lastSeen.Before(cutoff) {
+		l.unlinkLocked(entry)
+		entry = nil
+	}
 	if entry == nil {
-		entry = &bucket{limiter: rate.NewLimiter(l.limit, l.burst)}
+		entry = &bucket{key: key, limiter: rate.NewLimiter(l.limit, l.burst)}
 		l.entries[key] = entry
+		l.appendLocked(entry)
+	} else if entry != l.newest {
+		l.unlinkLocked(entry)
+		l.appendLocked(entry)
 	}
 	entry.lastSeen = now
 	allowed := entry.limiter.AllowN(now, 1)
@@ -82,17 +95,42 @@ func (l *Limiter) Stop() {
 	defer l.mu.Unlock()
 	l.stopped = true
 	l.entries = nil
+	l.oldest = nil
+	l.newest = nil
 }
 
-func (l *Limiter) cleanupLocked(now time.Time) {
-	if !l.lastCleanup.IsZero() && now.Sub(l.lastCleanup) < 5*time.Minute {
-		return
-	}
-	l.lastCleanup = now
-	cutoff := now.Add(-10 * time.Minute)
-	for key, entry := range l.entries {
-		if entry.lastSeen.Before(cutoff) {
-			delete(l.entries, key)
+func (l *Limiter) cleanupLocked(cutoff time.Time) {
+	for range 32 {
+		entry := l.oldest
+		if entry == nil || !entry.lastSeen.Before(cutoff) {
+			return
 		}
+		delete(l.entries, entry.key)
+		l.unlinkLocked(entry)
 	}
+}
+
+func (l *Limiter) unlinkLocked(entry *bucket) {
+	if entry.older == nil {
+		l.oldest = entry.newer
+	} else {
+		entry.older.newer = entry.newer
+	}
+	if entry.newer == nil {
+		l.newest = entry.older
+	} else {
+		entry.newer.older = entry.older
+	}
+	entry.older = nil
+	entry.newer = nil
+}
+
+func (l *Limiter) appendLocked(entry *bucket) {
+	entry.older = l.newest
+	if l.newest == nil {
+		l.oldest = entry
+	} else {
+		l.newest.newer = entry
+	}
+	l.newest = entry
 }

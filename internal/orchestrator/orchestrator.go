@@ -61,11 +61,12 @@ const (
 )
 
 var (
-	ErrMissingConnector       = errors.New("orchestrator connector is required")
-	ErrSchedulingClaimLost    = errors.New("scheduling claim lost")
-	ErrSchedulingUnavailable  = errors.New("scheduling source unavailable")
-	ErrStopped                = errors.New("orchestrator stopped")
-	ErrCapacityClearQueueFull = errors.New("capacity clear already pending")
+	ErrMissingConnector                = errors.New("orchestrator connector is required")
+	ErrSchedulingClaimLost             = errors.New("scheduling claim lost")
+	ErrSchedulingClaimAwaitingDelivery = errors.New("completion awaits delivery within the current lease")
+	ErrSchedulingUnavailable           = errors.New("scheduling source unavailable")
+	ErrStopped                         = errors.New("orchestrator stopped")
+	ErrCapacityClearQueueFull          = errors.New("capacity clear already pending")
 )
 
 type Config struct {

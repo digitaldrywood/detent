@@ -2,7 +2,6 @@ package api
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -89,7 +88,9 @@ func (c *NativeClient) ResolveProjectWorkflow(ctx context.Context, workflow work
 	}
 	var selection workflowconfig.ModelSelection
 	if len(project.ModelSelection) > 0 {
-		if err := json.Unmarshal(project.ModelSelection, &selection); err != nil {
+		var err error
+		selection, err = workflowconfig.UnmarshalStoredModelSelection(project.ModelSelection)
+		if err != nil {
 			return workflowconfig.Workflow{}, fmt.Errorf("decode Cloud model selection: %w", err)
 		}
 	}
@@ -97,7 +98,7 @@ func (c *NativeClient) ResolveProjectWorkflow(ctx context.Context, workflow work
 		selection.Sources = map[string]string{}
 	}
 	selection.Sources["authority"] = "cloud"
-	if problems := selection.Validate(); len(problems) > 0 {
+	if problems := selection.ValidateWithBackends(workflow.Config.Agents.Backends); len(problems) > 0 {
 		return workflowconfig.Workflow{}, fmt.Errorf("invalid Cloud model selection: %s", strings.Join(problems, "; "))
 	}
 	workflow.Config.Agents.ModelSelection = selection
@@ -119,8 +120,8 @@ func (c *NativeClient) ResolveProjectWorkflow(ctx context.Context, workflow work
 	return workflowconfig.ApplyExecutionConfiguration(workflow, approval.Policy, approval.ExecutionConfiguration)
 }
 
-func (c *NativeClient) ValidateLease(ctx context.Context, lease tracker.NativeLease) (runnerauth.Runner, error) {
-	var result runnerauth.Runner
+func (c *NativeClient) ValidateLease(ctx context.Context, lease tracker.NativeLease) (runnerauth.LeaseValidation, error) {
+	var result runnerauth.LeaseValidation
 	err := c.client.request(ctx, http.MethodPost, c.base()+"/leases/"+url.PathEscape(string(lease.ID))+"/validate", tracker.NativeLeaseMutation{FencingToken: lease.FencingToken}, &result)
 	return result, err
 }

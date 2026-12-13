@@ -3949,14 +3949,19 @@ func TestConversationAttachmentPostgresReclaimRunnerEventOverlap(t *testing.T) {
 				Receipt: func(context.Context, string, string, string) (json.RawMessage, bool, error) { return nil, false, nil },
 			})
 			wantModel := fmt.Sprintf("%s-model-%d", org, i)
-			modelSelection := &config.ModelSelection{Enabled: new(true), Preset: new("sol_first"), NormalModel: new(wantModel)}
+			modelSelection := &config.ModelSelection{
+				Enabled: new(true),
+				Stages: map[string]config.ModelSelectionStage{
+					"code": {Model: new(wantModel)},
+				},
+			}
 			if _, err := orgSettings.UpdateModels(t.Context(), orgScope, "models", orgsettings.ModelRequest{
 				Mutation:  tracker.Mutation{IdempotencyKey: fmt.Sprintf("models-overlap-%d", i)},
 				Selection: modelSelection,
 			}); err != nil {
 				t.Fatalf("update organization models: %v", err)
 			}
-			modelRaw, err := json.Marshal(modelSelection)
+			_, modelRaw, err := orgSettings.ReadModelsRaw(t.Context(), org)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -3968,8 +3973,8 @@ func TestConversationAttachmentPostgresReclaimRunnerEventOverlap(t *testing.T) {
 				t.Fatalf("organization model selection blob deleted by sweep: %v", err)
 			}
 			gotModels, err := orgSettings.ReadModels(t.Context(), org)
-			if err != nil || gotModels.Selection == nil || gotModels.Selection.NormalModel == nil || *gotModels.Selection.NormalModel != wantModel {
-				t.Fatalf("ReadModels after sweeping matching attachment = %+v, %v; want NormalModel=%q", gotModels, err, wantModel)
+			if err != nil || gotModels.Selection == nil || gotModels.Selection.Stages["code"].Model == nil || *gotModels.Selection.Stages["code"].Model != wantModel {
+				t.Fatalf("ReadModels after sweeping matching attachment = %+v, %v; want Stages[code].Model=%q", gotModels, err, wantModel)
 			}
 
 			// Coordinator PrepareAnswerComment protects publication through commit against a sweep between prepare and commit.

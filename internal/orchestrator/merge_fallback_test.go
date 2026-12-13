@@ -260,8 +260,8 @@ func TestMergeFallbackResolvedHeadHandoff(t *testing.T) {
 							skipReason = decision.SkipReason
 						}
 					}})
-					if len(plan.DispatchOrder()) != 0 || skipReason != dispatchSkipCurrentHeadCIWait {
-						t.Fatalf("post-push dispatch = %v, skip = %q; want current-head CI wait", plan.DispatchOrder(), skipReason)
+					if len(plan.DispatchOrder()) != 1 || plan.DispatchOrder()[0] != issue.ID {
+						t.Fatalf("lost repair after missing completion: dispatch=%v skip=%q", plan.DispatchOrder(), skipReason)
 					}
 				}
 				return

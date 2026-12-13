@@ -12,7 +12,6 @@ import (
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/policy"
 	"github.com/digitaldrywood/detent/internal/progresscheck"
-	"github.com/digitaldrywood/detent/internal/runner/agentselect"
 	"github.com/digitaldrywood/detent/internal/runner/phaserecovery"
 	"github.com/digitaldrywood/detent/internal/runner/runworkspace"
 	"github.com/digitaldrywood/detent/internal/runtimeoutput"
@@ -23,33 +22,33 @@ import (
 
 var errNativeLandingSetup = errors.New("native landing setup is unavailable")
 
-type roundJudgeUnavailableError struct {
-	err error
-}
-
-func (e *roundJudgeUnavailableError) Error() string { return e.err.Error() }
-func (e *roundJudgeUnavailableError) Unwrap() error { return e.err }
-
 type RoundVerdictExecution interface {
 	LatestRoundVerdict(context.Context) (*progresscheck.RoundVerdict, error)
 	RecordRoundVerdict(context.Context, progresscheck.RoundInput) error
 }
 
-func (r *Runner) decideRound(ctx context.Context, req RunRequest, backend workspace.Backend, info workspace.Info, issue workspace.Issue, phase, feedback string, result RunResult, runErr error, canReimplement bool, _ func(error) error) (progresscheck.RoundAssessment, error) {
-	if !req.phaseReceipts {
-		return progresscheck.RoundAssessment{}, nil
-	}
+func (r *Runner) recordRound(ctx context.Context, req RunRequest, backend workspace.Backend, info workspace.Info, issue workspace.Issue, phase, feedback string, result RunResult, runErr error) error {
 	execution, ok := req.Execution.(RoundVerdictExecution)
-	if !ok {
-		return progresscheck.RoundAssessment{}, errors.New("round verdict owner is unavailable")
+	if !req.phaseReceipts || !ok {
+		return nil
 	}
-	authority, ok := req.Execution.(PhaseReceiptExecution)
-	if !ok {
-		return progresscheck.RoundAssessment{}, errors.New("phase receipt authority is unavailable")
+	bounded, cancel := context.WithTimeout(ctx, r.afterRunTimeout)
+	defer cancel()
+	err := req.verifyPhaseAuthority(bounded)
+	if err == nil {
+		var input progresscheck.RoundInput
+		_, input, err = r.assessRound(bounded, req, backend, info, issue, phase, feedback, result, runErr)
+		if err == nil {
+			err = execution.RecordRoundVerdict(bounded, input)
+		}
 	}
-	return progresscheck.RunRound(ctx, authority.VerifyPhaseAuthority, execution.RecordRoundVerdict, func(ctx context.Context) (progresscheck.RoundAssessment, progresscheck.RoundInput, error) {
-		return r.assessRound(ctx, execution, req, backend, info, issue, phase, feedback, result, runErr, canReimplement)
-	})
+	if errors.Is(err, ErrExecutionAuthorityUnavailable) || cooperativeStopError(err) {
+		return err
+	}
+	if err != nil {
+		r.logWorkerEventLevel(slog.LevelWarn, req.Issue, "worker_round_evidence_unavailable", "phase", phase, "error", err)
+	}
+	return nil
 }
 
 func roundRetryDelay(maxBackoffMS int) func(int) time.Duration {
@@ -64,7 +63,7 @@ func roundRetryDelay(maxBackoffMS int) func(int) time.Duration {
 
 func (r *Runner) roundRetry(ctx context.Context, req RunRequest, phase string, timeout *sessiontimeout.Error, deadlines *progresscheck.RoundDeadlines, retryDelay func(int) time.Duration) func(error) error {
 	return func(err error) error {
-		r.logWorkerEventLevel(slog.LevelWarn, req.Issue, "worker_round_judge_instance_failure", "phase", phase, "provider_timeout", timeout, "error", err)
+		r.logWorkerEventLevel(slog.LevelWarn, req.Issue, "worker_phase_authority_unavailable", "phase", phase, "provider_timeout", timeout, "error", err)
 		if StopProviderSupervision(req.Execution, err) || cooperativeStopError(err) || errors.Is(err, ErrExecutionAuthorityUnavailable) || errors.Is(err, ErrWorkerProcessReap) {
 			return err
 		}
@@ -72,21 +71,27 @@ func (r *Runner) roundRetry(ctx context.Context, req RunRequest, phase string, t
 	}
 }
 
-func (r *Runner) waitForSourceCorrection(ctx context.Context, req RunRequest, deadlines *progresscheck.RoundDeadlines, assessment progresscheck.RoundAssessment, retryDelay func(int) time.Duration) error {
-	if assessment.Action != progresscheck.RoundContinue || assessment.NextPhase != RunModeImplement {
-		return errors.New("round did not authorize a source correction")
+func (s *runnerRun) waitForSourceCorrection(ctx context.Context) error {
+	if !s.req.phaseReceipts {
+		return nil
 	}
-	if err := deadlines.WaitForSource(ctx, assessment.SourceTree, retryDelay); err != nil {
+	source, ok := s.runWorkspace.(interface {
+		ItemPhaseHead(context.Context, workspace.Info, workspace.Issue) (string, string, error)
+	})
+	if !ok {
+		return errors.New("source correction requires a Git source")
+	}
+	_, tree, err := source.ItemPhaseHead(ctx, s.info, s.workspaceIssue)
+	if err != nil {
 		return err
 	}
-	authority, ok := req.Execution.(PhaseReceiptExecution)
-	if !ok {
-		return errors.New("phase receipt authority is unavailable")
+	if err := s.deadlines.WaitForSource(ctx, tree, s.retryDelay); err != nil {
+		return err
 	}
-	return authority.VerifyPhaseAuthority(ctx)
+	return s.req.verifyPhaseAuthority(ctx)
 }
 
-func (r *Runner) assessRound(ctx context.Context, execution RoundVerdictExecution, req RunRequest, backend workspace.Backend, info workspace.Info, issue workspace.Issue, phase, feedback string, result RunResult, runErr error, canReimplement bool) (progresscheck.RoundAssessment, progresscheck.RoundInput, error) {
+func (r *Runner) assessRound(ctx context.Context, req RunRequest, backend workspace.Backend, info workspace.Info, issue workspace.Issue, phase, feedback string, result RunResult, runErr error) (progresscheck.RoundAssessment, progresscheck.RoundInput, error) {
 	source, ok := backend.(interface {
 		ItemPhaseHead(context.Context, workspace.Info, workspace.Issue) (string, string, error)
 	})
@@ -97,11 +102,7 @@ func (r *Runner) assessRound(ctx context.Context, execution RoundVerdictExecutio
 	if err != nil {
 		return progresscheck.RoundAssessment{}, progresscheck.RoundInput{}, err
 	}
-	previous, err := execution.LatestRoundVerdict(ctx)
-	if err != nil {
-		return progresscheck.RoundAssessment{}, progresscheck.RoundInput{}, fmt.Errorf("read prior round verdict: %w", err)
-	}
-	workflow, runtime, _, _ := r.runtimeSnapshot()
+	workflow, _, _, _ := r.runtimeSnapshot()
 	fallback := progresscheck.RoundAssessment{Action: progresscheck.RoundContinue, NextPhase: "implement"}
 	completion := "none"
 	var criteria []gate.CriterionEvidence
@@ -116,7 +117,7 @@ func (r *Runner) assessRound(ctx context.Context, execution RoundVerdictExecutio
 		}
 		if change.SecurityAudit != nil {
 			phase = "security_audit"
-			findings = change.SecurityAudit.Run.Summary
+			findings = change.SecurityAudit.Run.RepairEvidence()
 		}
 		if review := change.ImplementationReview; review != nil {
 			phase = "implementation_review"
@@ -125,10 +126,10 @@ func (r *Runner) assessRound(ctx context.Context, execution RoundVerdictExecutio
 		}
 		if validation := change.Validator; validation != nil {
 			phase = "acceptance"
-			findings = validation.Summary
+			findings = strings.TrimSpace(validation.Summary + "\n" + strings.Join(validation.NotVerified, "\n"))
 			criteria = validation.CriteriaEvidence
 		}
-		if runErr == nil && feedback == "" && completedSourceDisposition(result.FinalMessage) {
+		if runErr == nil && completedSourceDisposition(result.FinalMessage) {
 			switch {
 			case change.NoChangeAccepted(workflow.Config.Gate) && change.NoChange.VerifiedSHA == head:
 				phase, completion = "acceptance", "independently verified no-change evidence on the current base"
@@ -171,7 +172,7 @@ func (r *Runner) assessRound(ctx context.Context, execution RoundVerdictExecutio
 	}
 	implementMode := runworkspace.NormalizeRunMode(req.Mode) == RunModeImplement
 	if runErr == nil && failure == nil && result.terminalFailure == nil && !hasChangeFailure &&
-		result.NativeLanding == nil && implementMode && phase == "implement" && feedback == "" {
+		result.NativeLanding == nil && implementMode && phase == "implement" {
 		if signal, ok := phaserecovery.CompletionSignalFromMessage(result.FinalMessage); ok && signal.Invalid == nil && signal.Status == "blocked" && strings.TrimSpace(signal.HumanAction) != "" {
 			human, _ := runtimeoutput.Diagnostic(signal.HumanAction, 1024)
 			fallback = progresscheck.RoundAssessment{Action: progresscheck.RoundHumanAction, HumanAction: human}
@@ -181,27 +182,26 @@ func (r *Runner) assessRound(ctx context.Context, execution RoundVerdictExecutio
 		findings = strings.TrimSpace(findings + "\nProvider round outcome: " + providerBoundary)
 		fallback = progresscheck.RoundAssessment{Action: progresscheck.RoundContinue, NextPhase: phase}
 	}
-	selectorCtx := runworkspace.SelectorContext(req.SelectorContext, workflow)
-	role, selection, agent, backendConfig, err := agentselect.SelectReadOnlyBackend(runtime.backendSet(), req.Issue, selectorCtx, RunModeImplement)
-	if err != nil {
-		return progresscheck.RoundAssessment{}, progresscheck.RoundInput{}, &roundJudgeUnavailableError{err: err}
-	}
-	modelProvider, serviceTier, effort := agentselect.AgentTurnIdentityOptions(backendConfig)
-	request := AgentTurnRequest{Model: agentselect.EffectiveModel("", selection.Model, agentselect.DefaultModelForSelection(runtime.router, role, selection)), ModelProvider: modelProvider, ServiceTier: serviceTier, ReasoningEffort: effort, MaxDuration: progresscheck.MaxDuration}
-	rawGenerate := r.textGenerator(agent, request, req.Execution, backendConfig.Kind, progresscheck.MaxOutputBytes, "Assess the recorded round evidence. Do not call tools or read files.")
-	generate := func(ctx context.Context, prompt string) (string, error) {
-		out, genErr := rawGenerate(ctx, prompt)
-		if genErr != nil {
-			var textGenErr *textGenerationError
-			if errors.As(genErr, &textGenErr) {
-				return "", &roundJudgeUnavailableError{err: genErr}
-			}
-			return "", genErr
+
+	var criteriaRevision string
+	if contract, contractErr := workflow.Config.PolicyIssueContract(); contractErr == nil {
+		if rev, revErr := progresscheck.CriteriaRevision(contract.AcceptanceCriteria(req.Issue.Description)); revErr == nil {
+			criteriaRevision = rev
 		}
-		return out, nil
 	}
-	var discussion strings.Builder
-	for _, comment := range slices.Backward(req.Execution.Recovery().Discussion) {
+	if fallback.Action != progresscheck.RoundHumanAction {
+		fallback.Reason = strings.TrimSpace(strings.Join([]string{completion, providerBoundary, feedback, findings}, "\n"))
+	}
+	return progresscheck.RoundEvidenceInput(progresscheck.RoundEvidence{
+		Phase: phase, Head: head, Tree: tree, Signature: signature,
+		Criteria: criteria, CriteriaRevision: criteriaRevision, ProviderError: runErr,
+	}, fallback)
+}
+
+func humanDirection(discussion []tracker.NativeComment) string {
+	var notes []string
+	var size int
+	for _, comment := range slices.Backward(discussion) {
 		humanAuthor := comment.Actor.Kind == "human" && comment.Actor.PrincipalID != ""
 		humanEditor := comment.EditedBy != nil && comment.EditedBy.Kind == "human" && comment.EditedBy.PrincipalID != ""
 		if comment.Deleted || !humanAuthor && !humanEditor {
@@ -209,41 +209,22 @@ func (r *Runner) assessRound(ctx context.Context, execution RoundVerdictExecutio
 		}
 		note, _ := runtimeoutput.Diagnostic(comment.Body, 2<<10)
 		if note != "" {
-			discussion.WriteString(note)
-			discussion.WriteString("\n\n")
+			notes = append(notes, note)
+			size += len(note)
 		}
-		if discussion.Len() >= 8<<10 {
+		if size >= 8<<10 {
 			break
 		}
 	}
-	attemptHistory := formatAttemptHistory(req.Execution.Recovery().Attempts)
-	if key, ids := progresscheck.RepeatedSetupRefusals(req.Execution.Recovery(), head); len(ids) >= 2 {
-		attemptHistory = fmt.Sprintf("Repeated fenced pre-start or review-setup refusal (%s) across %d distinct attempts (%s).\n%s", key, len(ids), strings.Join(ids, ", "), attemptHistory)
+	return strings.Join(notes, "\n\n")
+}
+
+func priorAttemptEvidence(recovery tracker.NativeRecovery, head string) string {
+	history := formatAttemptHistory(recovery.Attempts)
+	if key, ids := progresscheck.RepeatedSetupRefusals(recovery, head); len(ids) >= 2 {
+		history = fmt.Sprintf("Repeated fenced pre-start or review-setup refusal (%s) across %d distinct attempts (%s).\n%s", key, len(ids), strings.Join(ids, ", "), history)
 	}
-	if staleNoChange {
-		findings += "\nThis round lost base freshness after no-change verification. A different base SHA or tree does not show progress when the same freshness refusal recurs. Use prior verdicts and attempt history to distinguish an isolated race from repeated non-convergence."
-	}
-	if previous != nil && signature != "" &&
-		(previous.FailureSignature == signature || slices.Contains(previous.RecentFailures, signature)) {
-		if staleNoChange {
-			if previous.PolicyID == workflow.Config.Policy.ID {
-				attemptHistory = "Repeated no-change base freshness refusal.\n" + attemptHistory
-			}
-		} else if tree != "" && previous.TreeSHA == tree {
-			attemptHistory = fmt.Sprintf("Repeated failure signature detected on unchanged source tree %s. On an actionable project_gate, lint, format, or test failure, an unchanged tree means the prior turn did not apply the fix yet: choose continue with next_phase \"implement\" and concrete instructions naming the exact failing file, line, and command, not blocked. Also choose continue for transient provider/transport outages.\n%s", tree, attemptHistory)
-		}
-	}
-	var criteriaRevision string
-	if contract, contractErr := workflow.Config.PolicyIssueContract(); contractErr == nil {
-		if rev, revErr := progresscheck.CriteriaRevision(contract.AcceptanceCriteria(req.Issue.Description)); revErr == nil {
-			criteriaRevision = rev
-		}
-	}
-	return progresscheck.AssessRound(ctx, progresscheck.RoundEvidence{
-		Phase: phase, Head: head, Tree: tree, Signature: signature,
-		Issue: req.Issue.Description, Findings: findings, Feedback: feedback, Completion: completion,
-		HumanDiscussion: discussion.String(), AttemptHistory: attemptHistory, Criteria: criteria, CriteriaRevision: criteriaRevision, Previous: previous, ProviderBoundary: providerBoundary, ProviderError: runErr,
-	}, fallback, canReimplement, false, generate)
+	return strings.TrimSpace(history)
 }
 
 func formatAttemptHistory(attempts []tracker.NativeAttempt) string {

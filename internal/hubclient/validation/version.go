@@ -23,7 +23,6 @@ type VersionAuthority interface {
 	Retain(context.Context, tracker.AttemptDiffRequest) error
 	Retained() *tracker.ChangeSourceCapture
 	SetDiscussion([]tracker.NativeComment)
-	ApplyAuditHumanAction(*tracker.SecurityAuditReview)
 }
 type VersionState struct {
 	Change         *runner.NativeChange
@@ -64,7 +63,6 @@ func PrepareVersion(ctx context.Context, reader VersionReader, host VersionAutho
 			if !NeedsImplementationReview(version, detail.Reviews, discussion) {
 				return runner.NativeValidation{}, nil
 			}
-
 		} else if !version.Policy.Gates.Validator || detail.Summary.Status == "reviewed" {
 			return runner.NativeValidation{}, nil
 		}

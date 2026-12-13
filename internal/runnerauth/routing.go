@@ -194,6 +194,11 @@ type RunnerLease struct {
 	Exclusions          []Exclusion                   `json:"exclusions"`
 }
 
+type LeaseValidation struct {
+	Runner
+	Lease tracker.NativeLease `json:"lease"`
+}
+
 type Exclusion struct {
 	Code    string `json:"code"`
 	Message string `json:"message"`

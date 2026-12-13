@@ -6,7 +6,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/gate"
 	executioncontract "github.com/digitaldrywood/detent/internal/hubclient/execution"
+	"github.com/digitaldrywood/detent/internal/orchestrator"
 	"github.com/digitaldrywood/detent/internal/procgroup"
 	"github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
@@ -249,6 +251,22 @@ func TestObserveRuntimeUpdatesLocalHeartbeatBeforeHubPublishWindow(t *testing.T)
 	if state.Override != 1 || ctx.Err() != nil {
 		t.Fatalf("live worker waiting on remote check was reaped: override=%d cause=%v", state.Override, context.Cause(ctx))
 	}
+
+	validationFinished := t0.Add(8 * time.Minute)
+	if err := e.ObserveRuntime(t.Context(), tracker.NativeRuntimeObservation{
+		Validation: &gate.CommandResult{
+			Command:    "make check-landing",
+			FinishedAt: validationFinished,
+		},
+	}); err != nil {
+		t.Fatalf("validation ObserveRuntime() error = %v", err)
+	}
+	if e.data.Runtime.Phase != "validation" {
+		t.Fatalf("Runtime.Phase = %q, want %q", e.data.Runtime.Phase, "validation")
+	}
+	if !e.data.Runtime.HeartbeatAt.Equal(validationFinished) {
+		t.Fatalf("Runtime.HeartbeatAt = %v, want %v", e.data.Runtime.HeartbeatAt, validationFinished)
+	}
 }
 
 func TestClaimStateGhostLeaseRenewalBounds(t *testing.T) {
@@ -277,15 +295,17 @@ func TestClaimStateGhostLeaseRenewalBounds(t *testing.T) {
 		observed         *procgroup.Observation
 		wantOverride     int
 		wantCanceled     bool
+		wantErr          error
 	}{
 		{
-			name:            "prepared outcome without controller within leaseTTL stays renewable",
+			name:            "prepared outcome without controller does not extend the lease",
 			leaseTTL:        10 * time.Minute,
 			now:             base.Add(9*time.Minute + 59*time.Second),
 			preparedOutcome: "succeeded",
 			phase:           "implementation",
 			heartbeatAt:     base,
-			wantOverride:    1,
+			wantOverride:    -1,
+			wantErr:         orchestrator.ErrSchedulingClaimAwaitingDelivery,
 		},
 		{
 			name:            "prepared outcome without controller and zero outage deadline past leaseTTL stops renewal",
@@ -497,8 +517,8 @@ func TestClaimStateGhostLeaseRenewalBounds(t *testing.T) {
 			}
 
 			state, err := e.ClaimState(t.Context())
-			if err != nil {
-				t.Fatalf("ClaimState() error = %v", err)
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("ClaimState() error = %v, want %v", err, tc.wantErr)
 			}
 			if state.Override != tc.wantOverride {
 				t.Fatalf("ClaimState().Override = %d, want %d", state.Override, tc.wantOverride)

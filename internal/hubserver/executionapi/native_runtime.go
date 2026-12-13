@@ -180,7 +180,7 @@ func ValidateNativeRuntime(nativeRejection func(error, string, string) error, va
 			if !hubapi.ValidID(l.ChangeID, "change") || !hubapi.ValidID(l.VersionID, "version") || !hubapi.ValidCommitID(l.HeadSHA) || l.RefusalKind != "" || l.GateFailed || l.Waiting || !hubapi.ValidCommitID(l.MergeSHA) || !slices.Contains([]string{"squash", "merge", "rebase"}, l.Method) || !ValidExecutionName(l.BaseRef) {
 				return nativeRejection(hubapi.NativePublicInvalid("Invalid landing receipt"), "runtime_validation", "data.runtime.landing")
 			}
-		} else if l.MergeSHA != "" || !waitingCI && (!l.GateFailed || l.RefusalKind != "") && !slices.Contains([]string{"head_moved", "missing_head", "conflict", "nothing_to_land", "base_protected", "base_moved"}, l.RefusalKind) {
+		} else if l.MergeSHA != "" || !waitingCI && (!l.GateFailed || l.RefusalKind != "") && !slices.Contains([]string{"head_moved", "missing_head", "conflict", "nothing_to_land", "base_protected", "base_moved", "checks_pending", "checks_failed", "hook_declined", "security_audit_findings"}, l.RefusalKind) {
 			return nativeRejection(hubapi.NativePublicInvalid("Invalid landing refusal"), "runtime_validation", "data.runtime.landing")
 		}
 	}

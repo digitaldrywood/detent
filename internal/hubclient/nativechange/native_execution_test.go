@@ -733,7 +733,7 @@ func TestNativeLeaseRenewalRequiresActiveWork(t *testing.T) {
 		wantFailure  bool
 		wantRetained bool
 		wantRenewed  bool
-		wantFinished bool
+		wantDelivery string
 	}{
 		{name: "live worker", phase: "implementation", localWorker: true, wantRenewed: true},
 		{name: "fresh reported worker", phase: "implementation", wantRenewed: true},
@@ -742,13 +742,13 @@ func TestNativeLeaseRenewalRequiresActiveWork(t *testing.T) {
 		{name: "controller receives completion handoff", phase: "completed", age: 89 * time.Second, controller: true, wantRenewed: true},
 		{name: "live controller expires after the runtime heartbeat expires", phase: "completed", age: 20 * time.Minute, controller: true, wantRetained: true, wantFailure: true},
 		{name: "controller stopped without prepared outcome", phase: "completed", controller: true, stopped: true},
-		{name: "prepared outcome awaiting publication", phase: "completed", age: 89 * time.Second, controller: true, stopped: true, prepared: true, pending: true, wantRenewed: true},
+		{name: "prepared outcome awaiting publication", phase: "completed", age: 89 * time.Second, controller: true, stopped: true, prepared: true, pending: true, wantDelivery: "failed"},
 		{name: "prepared outcome awaiting publication past finalization deadline", phase: "completed", age: 2 * time.Minute, controller: true, stopped: true, prepared: true, pending: true, wantRetained: true, wantFailure: true},
 		{name: "completed worker retains fresh cleanup", phase: "completed", localWorker: true, staleProcess: true, wantRenewed: true},
 		{name: "completed worker expires after long finalization cleanup", phase: "completed", age: 20 * time.Minute, localWorker: true, staleProcess: true, wantRetained: true, wantFailure: true},
-		{name: "publication outage retains completed result", phase: "completed", age: 2 * time.Minute, controller: true, stopped: true, prepared: true, outage: true, wantRenewed: true, wantFinished: true},
+		{name: "publication outage retains completed result", phase: "completed", age: 2 * time.Minute, controller: true, stopped: true, prepared: true, outage: true, wantDelivery: "succeeded"},
 		{name: "publication outage bound releases completion", published: true, phase: "completed", age: 2 * time.Minute, controller: true, stopped: true, prepared: true, outage: true, exhausted: true, wantRetained: true, wantFailure: true},
-		{name: "abandoned published handoff", published: true, phase: "completed", age: 20 * time.Minute, wantRetained: true, wantFailure: true},
+		{name: "published handoff survives an old worker heartbeat", published: true, phase: "completed", age: 20 * time.Minute, wantDelivery: "succeeded"},
 		{name: "dead completed worker expires", phase: "completed", age: 20 * time.Minute, wantRetained: true, wantFailure: true},
 		{name: "prepared outcome never published", phase: "completed", age: 2 * time.Minute, controller: true, stopped: true, prepared: true, wantRetained: true, wantFailure: true},
 		{name: "worker exited after completion", phase: "completed"},
@@ -784,7 +784,7 @@ func TestNativeLeaseRenewalRequiresActiveWork(t *testing.T) {
 			execution := h.scheduler.RunExecution(issue.ID).(*nativeExecution)
 			now := time.Now().UTC()
 			fixtureSetNow(h.scheduler, now)
-			if test.wantFailure || test.wantFinished {
+			if test.wantFailure || test.wantDelivery != "" {
 				fixtureSetNow(h.scheduler, now.Add(-test.age))
 				role := "implement"
 				if test.published {
@@ -866,7 +866,7 @@ func TestNativeLeaseRenewalRequiresActiveWork(t *testing.T) {
 					t.Fatalf("completion outage = %v", err)
 				}
 				if test.exhausted {
-					now = now.Add(h.scheduler.LeaseDuration() + time.Second)
+					now = fixtureClaims(h.scheduler)[issue.ID].deadline
 					fixtureSetNow(h.scheduler, now)
 					testsupport.NativeChangeExpireLease(t, h.config, execution.claim.lease.ID)
 				}
@@ -923,27 +923,29 @@ func TestNativeLeaseRenewalRequiresActiveWork(t *testing.T) {
 				return transport.RoundTrip(request)
 			}))
 			renewed, err := h.scheduler.RenewClaim(t.Context(), issue.ID, now)
+			if test.wantDelivery != "" {
+				if !errors.Is(err, orchestrator.ErrSchedulingClaimAwaitingDelivery) || renewals != 0 || releases != 0 {
+					t.Fatalf("idle completion was renewed or discarded: renewals=%d releases=%d error=%v", renewals, releases, err)
+				}
+				validated, err := h.native.ValidateLease(t.Context(), before)
+				if err != nil || !validated.Lease.RenewedAt.Equal(beforeHub.RenewedAt) || !validated.Lease.ExpiresAt.Equal(beforeHub.ExpiresAt) {
+					t.Fatalf("idle completion changed its Hub lease: before=%+v after=%+v error=%v", beforeHub, validated.Lease, err)
+				}
+				if err := h.scheduler.ReleaseClaim(t.Context(), issue.ID, "completed"); err != nil {
+					t.Fatal(err)
+				}
+				page, err := h.admin.AttemptsDetailPage(t.Context(), tracker.NativeWorkItemID(issue.ID), "", 10)
+				if err != nil || len(page.Items) != 1 || page.Items[0].Status != test.wantDelivery || (page.Items[0].TerminalFailure != nil) != (test.wantDelivery == "failed") || page.Items[0].ClaimReleasedAt == nil {
+					t.Fatalf("completion could not replay within its original lease: %+v, error=%v", page.Items, err)
+				}
+				return
+			}
 			if test.wantRenewed {
 				if err != nil || !renewed.LeaseRenewedAt.After(before.RenewedAt) {
 					t.Fatalf("lease was not renewed: %+v, %v", renewed, err)
 				}
 				if fixtureClaims(h.scheduler)[issue.ID].lease.FencingToken != before.FencingToken {
 					t.Fatal("renewal changed the fencing token")
-				}
-				if test.wantFinished {
-					if err := execution.Finish(t.Context(), "succeeded"); err != nil {
-						t.Fatal(err)
-					}
-					if err := h.scheduler.ReleaseClaim(t.Context(), issue.ID, "completed"); err != nil {
-						t.Fatal(err)
-					}
-					page, err := h.admin.AttemptsDetailPage(t.Context(), tracker.NativeWorkItemID(issue.ID), "", 10)
-					if err != nil {
-						t.Fatal(err)
-					}
-					if len(page.Items) != 1 || page.Items[0].Status != "succeeded" || page.Items[0].TerminalFailure != nil || page.Items[0].ClaimReleasedAt == nil {
-						t.Fatalf("live finalization lost its completion: %+v", page.Items)
-					}
 				}
 			} else {
 				if !errors.Is(err, orchestrator.ErrSchedulingClaimLost) {
@@ -2429,8 +2431,9 @@ func TestCompletedAttemptSurvivesHubOutage(t *testing.T) {
 				if err := scheduler.Heartbeat(ctx); err != nil {
 					t.Fatal(err)
 				}
-				if _, err := scheduler.RenewClaim(ctx, "wi_test", now()); err != nil {
-					t.Fatalf("renew completed attempt: %v", err)
+				state, err := execution.ClaimState(ctx)
+				if !errors.Is(err, orchestrator.ErrSchedulingClaimAwaitingDelivery) || state.Override != -1 {
+					t.Fatalf("expected deferred delivery without renewal: %+v %v", state, err)
 				}
 			}
 			retryStarted := time.Now()
