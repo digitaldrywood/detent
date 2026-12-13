@@ -1676,7 +1676,19 @@ func hasInProgressGitState(gitDir string) bool {
 	return false
 }
 
+func hasGitDirRecoveryMetadata(gitDir string) bool {
+	for _, marker := range []string{"lost-found", "rr-cache", "sequencer"} {
+		if _, err := os.Lstat(filepath.Join(gitDir, marker)); err == nil || !errors.Is(err, os.ErrNotExist) {
+			return true
+		}
+	}
+	return false
+}
+
 func gitDirMetadataSafeToRetire(ctx context.Context, ceiling, gitDir string, provisioned checkoutProvisionedMetadata, allowDefaultTemplate bool) bool {
+	if hasGitDirRecoveryMetadata(gitDir) {
+		return false
+	}
 	var (
 		templateLoaded bool
 		templateHooks  map[string]string

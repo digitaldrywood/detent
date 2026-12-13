@@ -1291,6 +1291,51 @@ func TestRunnerCheckoutRetentionPreservationGuards(t *testing.T) {
 			},
 		},
 		{
+			name: "recovered blob under .git/lost-found",
+			setup: func(t *testing.T, base, _, _, clonePath string) (map[string]struct{}, workspace.ProcessSource, func()) {
+				const recoveredContent = "recovered operator blob bytes\nkeep this intact\n"
+				sourceFile := filepath.Join(base, "dangling-blob-input.txt")
+				if err := os.WriteFile(sourceFile, []byte(recoveredContent), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				blobOID := strings.TrimSpace(runDoctorWorkflowSourceGit(t, clonePath, "hash-object", "-w", sourceFile))
+				if err := os.Remove(sourceFile); err != nil {
+					t.Fatal(err)
+				}
+				runDoctorWorkflowSourceGit(t, clonePath, "fsck", "--lost-found")
+				recoveredPath := filepath.Join(clonePath, ".git", "lost-found", "other", blobOID)
+				got, err := os.ReadFile(recoveredPath)
+				if err != nil {
+					t.Fatalf("expected recovered blob at %s: %v", recoveredPath, err)
+				}
+				if string(got) != recoveredContent {
+					t.Fatalf("recovered blob before sweep = %q, want %q", string(got), recoveredContent)
+				}
+				if status := strings.TrimSpace(runDoctorWorkflowSourceGit(t, clonePath, "status", "--porcelain", "--untracked-files=all", "--ignored")); status != "" {
+					t.Fatalf("expected clean status with .git/lost-found recovery data, got %q", status)
+				}
+				return nil, nil, nil
+			},
+			verifySurvived: func(t *testing.T, _, clonePath string) {
+				const recoveredContent = "recovered operator blob bytes\nkeep this intact\n"
+				otherDir := filepath.Join(clonePath, ".git", "lost-found", "other")
+				entries, err := os.ReadDir(otherDir)
+				if err != nil {
+					t.Fatalf("read .git/lost-found/other after sweep: %v", err)
+				}
+				if len(entries) != 1 {
+					t.Fatalf("expected 1 recovered blob in %s, got %d", otherDir, len(entries))
+				}
+				got, err := os.ReadFile(filepath.Join(otherDir, entries[0].Name()))
+				if err != nil {
+					t.Fatalf("read recovered blob after sweep: %v", err)
+				}
+				if string(got) != recoveredContent {
+					t.Fatalf("recovered blob after sweep = %q, want %q", string(got), recoveredContent)
+				}
+			},
+		},
+		{
 			name:        "clean detached runner clone retires",
 			wantRetired: true,
 		},
