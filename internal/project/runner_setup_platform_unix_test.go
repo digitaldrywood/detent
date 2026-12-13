@@ -252,6 +252,7 @@ func TestRunnerSetupSelectedCheckoutAndReuse(t *testing.T) {
 		{name: "stale dirty bootstrap checkout with workflow ref", mode: "stale_checkout_ref"},
 		{name: "matching head with untracked sentinel at install path", mode: "matching_head_untracked_sentinel"},
 		{name: "matching head with assume-unchanged manifest edit", mode: "matching_head_assume_unchanged"},
+		{name: "matching head with fileMode false and non-executable helper", mode: "matching_head_filemode_false_exec_bit"},
 		{name: "clean sparse checkout at matching head with workflow ref", mode: "sparse_checkout_ref"},
 		{name: "legacy non-checkout workdir with source_root", mode: "legacy_source_root"},
 		{name: "legacy non-checkout workdir via workflow path", mode: "legacy_workflow_path"},
@@ -371,6 +372,34 @@ func TestRunnerSetupSelectedCheckoutAndReuse(t *testing.T) {
 				}
 				cfg = globalconfig.Project{
 					ID:          "project-matching-head-assume-unchanged",
+					Workdir:     repo,
+					Workflow:    "WORKFLOW.md",
+					WorkflowRef: "HEAD",
+				}
+
+			case "matching_head_filemode_false_exec_bit":
+				execHookScript := "#!/bin/sh\nset -eu\n./tools/scripts/runner-setup.ts\n"
+				writeFile(repo, "WORKFLOW.md", "---\ntracker:\n  kind: hub_native\nhooks:\n  runner_setup: tools/scripts/runner-setup.sh\n  shell: sh\n---\nRun work.\n")
+				writeFile(repo, "package.json", `{"name":"example","version":"2.0.0"}`)
+				writeFile(repo, "tools/scripts/runner-setup.ts", helperScript)
+				if err := os.Chmod(filepath.Join(repo, "tools", "scripts", "runner-setup.ts"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				writeFile(repo, "tools/scripts/runner-setup.sh", execHookScript)
+				runWorkflowSourceGit(t, repo, "add", "WORKFLOW.md", "package.json", "tools/scripts/runner-setup.ts", "tools/scripts/runner-setup.sh")
+				runWorkflowSourceGit(t, repo, "commit", "-m", "commit executable helper")
+				expectedHead = strings.TrimSpace(runWorkflowSourceGit(t, repo, "rev-parse", "HEAD"))
+
+				runWorkflowSourceGit(t, repo, "config", "core.fileMode", "false")
+				helperPath := filepath.Join(repo, "tools", "scripts", "runner-setup.ts")
+				if err := os.Chmod(helperPath, 0o644); err != nil {
+					t.Fatal(err)
+				}
+				if status := strings.TrimSpace(runWorkflowSourceGit(t, repo, "status", "--porcelain=v1")); status != "" {
+					t.Fatalf("expected empty porcelain status with core.fileMode=false, status = %q", status)
+				}
+				cfg = globalconfig.Project{
+					ID:          "project-matching-head-filemode-false",
 					Workdir:     repo,
 					Workflow:    "WORKFLOW.md",
 					WorkflowRef: "HEAD",
@@ -641,6 +670,15 @@ func TestRunnerSetupSelectedCheckoutAndReuse(t *testing.T) {
 					}
 					if dirty, err := os.ReadFile(dirtyFile); err != nil || string(dirty) != wantDirty {
 						t.Fatalf("dirty file in stale checkout was modified: %q, want %q, err = %v", dirty, wantDirty, err)
+					}
+				}
+				if tc.mode == "matching_head_filemode_false_exec_bit" {
+					helperInfo, statErr := os.Stat(filepath.Join(repo, "tools", "scripts", "runner-setup.ts"))
+					if statErr != nil {
+						t.Fatalf("stat bootstrap helper: %v", statErr)
+					}
+					if helperInfo.Mode().Perm()&0o111 != 0 {
+						t.Fatalf("bootstrap helper execute bit was mutated: mode = %o, want non-executable", helperInfo.Mode().Perm())
 					}
 				}
 				if tc.mode == "sparse_checkout_ref" {
@@ -2008,6 +2046,21 @@ func TestRunnerSetupRetainsBoundedRedactedDiagnostics(t *testing.T) {
 				name:      "shell xtrace nested subshell printf short password",
 				script:    "set -x\nPASSWORD='nested-pw'\n(printf '%s\\n' \"$PASSWORD\" | cat >/dev/null)\necho 'Error: MODULE_NOT_FOUND' >&2\nexit 1\n",
 				forbidden: []string{"nested-pw"},
+			},
+			{
+				name:      "Maven settings XML password",
+				payload:   "<settings><servers><server><id>repo</id><username>ci</username><password>fixture</password></server></servers></settings>\nError: MODULE_NOT_FOUND\n",
+				forbidden: []string{"fixture"},
+			},
+			{
+				name:      "Maven settings XML multiline password",
+				payload:   "<server>\n  <password>\n    xml-line-one\n    xml-line-two\n  </password>\n</server>\nError: MODULE_NOT_FOUND\n",
+				forbidden: []string{"xml-line-one", "xml-line-two"},
+			},
+			{
+				name:      "Maven settings XML namespaced attributed password",
+				payload:   "<mvn:password type=\"plain\">xml-attr-pw</mvn:password>\nError: MODULE_NOT_FOUND\n",
+				forbidden: []string{"xml-attr-pw"},
 			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {

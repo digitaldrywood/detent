@@ -147,6 +147,7 @@ func sameProblem(a, b Problem) bool {
 
 const (
 	problemSecretKeyName           = `(?:[a-z0-9_]*(?:token|secret|password|passphrase|passwd|private[_-]?key|api[_-]?key|credential)[a-z0-9_]*|[a-z0-9_]*_auth|[a-z0-9_]+[_-]pwd[a-z0-9_]*|(?:proxy[_-])?authorization|(?:set[_-])?cookie)`
+	problemSecretXMLTagName        = `(?:[a-z0-9_.-]+:)?(?:[a-z0-9_-]*(?:token|secret|password|passphrase|passwd|private[_-]?key|api[_-]?key|credential)[a-z0-9_-]*|(?:[a-z0-9_-]*[_-])?auth|[a-z0-9_-]+[_-]pwd[a-z0-9_-]*|(?:proxy[_-])?authorization|(?:set[_-])?cookie)`
 	problemAuthScalarKeyName       = `\bauth\b`
 	problemSecretHeaderField       = `(?:name|key|header)`
 	problemSecretHeaderName        = `(?:(?:proxy[_-])?authorization|(?:set[_-])?cookie|[a-z0-9_-]*(?:token|secret|password|passphrase|passwd|private[_-]?key|api[_-]?key|credential)[a-z0-9_-]*|[a-z0-9_-]+[_-]pwd[a-z0-9_-]*)`
@@ -215,6 +216,7 @@ var problemYAMLSecretBlockStart = regexp.MustCompile(`(?i)^([ \t]*)(?:-[ \t]+)?(
 var problemStructuredSecretObjectStart = regexp.MustCompile(`(?i)["']?` + problemSecretKeyName + `["']?` + problemSecretColonSep + `\{`)
 var problemConnStringPwdBeforeKey = regexp.MustCompile(`(?i)\bpwd[ \t]*=[ \t]*` + problemConnStringValue + `([ \t]*;(?:[^\r\n]*?;)?[ \t]*` + problemConnStringKey + `[ \t]*=)`)
 var problemConnStringPwdAfterKey = regexp.MustCompile(`(?i)(\b` + problemConnStringKey + `[ \t]*=[^\r\n]*?;[ \t]*)pwd[ \t]*=[ \t]*` + problemConnStringValue)
+var problemXMLSecretElementStart = regexp.MustCompile(`(?i)<(` + problemSecretXMLTagName + `)(?:\s+[^<>]*|/)?>`)
 
 func SanitizeProblem(p Problem) Problem {
 	p.Subject = boundedProblemText(p.Subject, false)
@@ -334,6 +336,59 @@ func redactConnStringPasswords(value string) string {
 	}
 }
 
+func findXMLCloseTag(s, tag string) int {
+	tagLen := len(tag)
+	for offset := 0; offset < len(s); {
+		idx := strings.Index(s[offset:], "</")
+		if idx < 0 {
+			return -1
+		}
+		pos := offset + idx + 2
+		if pos+tagLen <= len(s) && strings.EqualFold(s[pos:pos+tagLen], tag) {
+			end := pos + tagLen
+			for end < len(s) && (s[end] == ' ' || s[end] == '\t' || s[end] == '\r' || s[end] == '\n') {
+				end++
+			}
+			if end < len(s) && s[end] == '>' {
+				return end + 1
+			}
+		}
+		offset = pos
+	}
+	return -1
+}
+
+func redactXMLSecretElements(value string) string {
+	if !strings.Contains(value, "<") {
+		return value
+	}
+	var out strings.Builder
+	rest := value
+	for {
+		loc := problemXMLSecretElementStart.FindStringSubmatchIndex(rest)
+		if loc == nil {
+			if out.Len() == 0 {
+				return value
+			}
+			out.WriteString(rest)
+			return out.String()
+		}
+		out.WriteString(rest[:loc[0]])
+		out.WriteString("[redacted]")
+		openTag := rest[loc[0]:loc[1]]
+		tag := rest[loc[2]:loc[3]]
+		rest = rest[loc[1]:]
+		if strings.HasSuffix(strings.TrimSpace(openTag[:len(openTag)-1]), "/") {
+			continue
+		}
+		endIdx := findXMLCloseTag(rest, tag)
+		if endIdx < 0 {
+			return out.String()
+		}
+		rest = rest[endIdx:]
+	}
+}
+
 func boundedProblemText(value string, redactOpaque bool) string {
 	value = strings.Map(func(r rune) rune {
 		if r < 32 && r != '\n' && r != '\t' {
@@ -343,6 +398,7 @@ func boundedProblemText(value string, redactOpaque bool) string {
 	}, value)
 	value = redactYAMLSecretBlocks(value)
 	value = redactStructuredSecretObjects(value)
+	value = redactXMLSecretElements(value)
 	value = redactConnStringPasswords(value)
 	for _, pattern := range problemSecrets {
 		value = pattern.ReplaceAllString(value, "[redacted]")

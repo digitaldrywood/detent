@@ -360,6 +360,18 @@ func TestProblemDetails(t *testing.T) {
 			forbidden: []string{"fixture1", "fixture2"},
 			required:  "MODULE_NOT_FOUND",
 		},
+		{
+			name:      "Maven settings XML password",
+			input:     "<settings><servers><server><id>repo</id><password>fixture</password></server></servers></settings>\nError: MODULE_NOT_FOUND",
+			forbidden: []string{"fixture"},
+			required:  "MODULE_NOT_FOUND",
+		},
+		{
+			name:      "XML multiline and unclosed password",
+			input:     "<passphrase>\n  line-one\n  line-two\n</passphrase>\nError: MODULE_NOT_FOUND\n<apiKey>truncated-tail",
+			forbidden: []string{"line-one", "line-two", "truncated-tail"},
+			required:  "MODULE_NOT_FOUND",
+		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			p := SanitizeProblem(Problem{ErrorOutput: test.input, Check: test.input})

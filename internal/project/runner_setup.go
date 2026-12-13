@@ -13,6 +13,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -35,6 +36,7 @@ const (
 	runnerSetupSecretKeyName     = `(?:[a-z0-9_]*(?:token|secret|password|passphrase|passwd|private[_-]?key|api[_-]?key|credential)[a-z0-9_]*|[a-z0-9_]*_auth|[a-z0-9_]+[_-]pwd[a-z0-9_]*|(?:proxy[_-])?authorization|(?:set[_-])?cookie)`
 	runnerSetupAuthScalarKeyName = `\bauth\b`
 	runnerSetupSecretHeaderName  = `(?:(?:proxy[_-])?authorization|(?:set[_-])?cookie|[a-z0-9_-]*(?:token|secret|password|passphrase|passwd|private[_-]?key|api[_-]?key|credential)[a-z0-9_-]*|[a-z0-9_-]+[_-]pwd[a-z0-9_-]*)`
+	runnerSetupSecretXMLTagName  = `(?:[a-z0-9_.-]+:)?(?:[a-z0-9_-]*(?:token|secret|password|passphrase|passwd|private[_-]?key|api[_-]?key|credential)[a-z0-9_-]*|(?:[a-z0-9_-]*[_-])?auth|[a-z0-9_-]+[_-]pwd[a-z0-9_-]*|(?:proxy[_-])?authorization|(?:set[_-])?cookie)`
 	runnerSetupSecretFlagName    = `(?:[a-z_-]*(?:token|secret|password|passphrase|passwd|private[_-]?key|api[_-]?key|credential)[a-z_-]*|[a-z_-]*_auth|[a-z_-]+[_-]pwd[a-z_-]*)`
 )
 
@@ -50,6 +52,7 @@ var (
 	runnerSetupURLCredentials          = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)[^\s/?#"]+@`)
 	runnerSetupPEMBegin                = regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY[A-Z0-9 ]*-----`)
 	runnerSetupPEMEnd                  = regexp.MustCompile(`-----END [A-Z0-9 ]*PRIVATE KEY[A-Z0-9 ]*-----`)
+	runnerSetupXMLSecretTagStart       = regexp.MustCompile(`(?i)<(` + runnerSetupSecretXMLTagName + `)(?:\s+[^<>]*|/)?>`)
 	runnerSetupQuotedSecretStart       = regexp.MustCompile(`(?i)(?:'(?:` + runnerSetupSecretKeyName + `|` + runnerSetupAuthScalarKeyName + `)=|"(?:` + runnerSetupSecretKeyName + `|` + runnerSetupAuthScalarKeyName + `)=|["']?(?:` + runnerSetupSecretKeyName + `|` + runnerSetupAuthScalarKeyName + `)["']?\s*[:=]\s*['"]|["']?(?:` + runnerSetupSecretKeyName + `|` + runnerSetupAuthScalarKeyName + `)["']?\s*:\s*\[|--` + runnerSetupSecretFlagName + `\s+['"]|\B--(?:proxy-)?user(?:=|[ \t]+)['"]|\B-[uU][ \t]*(?:'[^'\r\n:]*:|"[^"\r\n:]*:)|\B--cookie(?:=|[ \t]+)['"]|(?-i:\B-b[ \t]*(?:'[^'\r\n=]*=|"[^"\r\n=]*=))|\b(?:machine[ \t]+\S+|default)(?:[ \t]+(?:login|account)[ \t]+\S+)*[ \t]+password[ \t]+['"]|(?m:^[ \t]*(?:(?:login|account)[ \t]+\S+[ \t]+)*password[ \t]+['"]))`)
 	runnerSetupStructuredSecretPending = regexp.MustCompile(`(?i)["']?` + runnerSetupSecretKeyName + `["']?[ \t]*:`)
 	runnerSetupAuthPlainSecret         = regexp.MustCompile(`(?i)["']?` + runnerSetupAuthScalarKeyName + `["']?[ \t]*:[ \t]*[^\s"'#{\[\r\n]`)
@@ -67,6 +70,7 @@ type runnerSetupOutput struct {
 	data                   []byte
 	pending                []byte
 	inPEM                  bool
+	secretXMLTag           string
 	inShellTrace           bool
 	shellTraceQuote        byte
 	shellTraceEscaped      bool
@@ -160,6 +164,15 @@ func (b *runnerSetupOutput) consumeSecrets(buf []byte) []byte {
 			}
 			b.inPEM = false
 			buf = buf[loc[1]:]
+			continue
+		}
+		if b.secretXMLTag != "" {
+			endIdx := findRunnerSetupXMLCloseTag(buf, b.secretXMLTag)
+			if endIdx < 0 {
+				return buf
+			}
+			b.secretXMLTag = ""
+			buf = buf[endIdx:]
 			continue
 		}
 		if b.secretContainerDepth > 0 {
@@ -375,13 +388,30 @@ func (b *runnerSetupOutput) consumeSecrets(buf []byte) []byte {
 			continue
 		}
 		pemLoc := runnerSetupPEMBegin.FindIndex(buf)
+		xmlLoc := runnerSetupXMLSecretTagStart.FindSubmatchIndex(buf)
 		quotedLoc := runnerSetupQuotedSecretStart.FindIndex(buf)
 		headerNameLoc := runnerSetupHeaderNameStart.FindIndex(buf)
 		pendingLoc := runnerSetupStructuredSecretPending.FindIndex(buf)
 		authPlainLoc := runnerSetupAuthPlainSecret.FindIndex(buf)
 		tupleOpenIdx := bytes.IndexByte(buf, '[')
-		if pemLoc == nil && quotedLoc == nil && headerNameLoc == nil && pendingLoc == nil && authPlainLoc == nil && tupleOpenIdx < 0 {
+		if pemLoc == nil && xmlLoc == nil && quotedLoc == nil && headerNameLoc == nil && pendingLoc == nil && authPlainLoc == nil && tupleOpenIdx < 0 {
 			return buf
+		}
+		if xmlLoc != nil &&
+			(pemLoc == nil || xmlLoc[0] < pemLoc[0]) &&
+			(quotedLoc == nil || xmlLoc[0] < quotedLoc[0]) &&
+			(headerNameLoc == nil || xmlLoc[0] < headerNameLoc[0]) &&
+			(pendingLoc == nil || xmlLoc[0] < pendingLoc[0]) &&
+			(authPlainLoc == nil || xmlLoc[0] < authPlainLoc[0]) &&
+			(tupleOpenIdx < 0 || xmlLoc[0] < tupleOpenIdx) {
+			b.appendRing(buf[:xmlLoc[0]])
+			b.appendRing([]byte("[redacted]"))
+			openTag := buf[xmlLoc[0]:xmlLoc[1]]
+			if !bytes.HasSuffix(bytes.TrimSpace(openTag[:len(openTag)-1]), []byte("/")) {
+				b.secretXMLTag = strings.ToLower(string(buf[xmlLoc[2]:xmlLoc[3]]))
+			}
+			buf = buf[xmlLoc[1]:]
+			continue
 		}
 		if tupleOpenIdx >= 0 &&
 			(pemLoc == nil || tupleOpenIdx < pemLoc[0]) &&
@@ -568,8 +598,30 @@ func isRunnerSetupShellTraceLine(line []byte) bool {
 	return i > 0 && i < len(line) && (line[i] == ' ' || line[i] == '\t')
 }
 
+func findRunnerSetupXMLCloseTag(buf []byte, tag string) int {
+	tagLen := len(tag)
+	for offset := 0; offset < len(buf); {
+		idx := bytes.Index(buf[offset:], []byte("</"))
+		if idx < 0 {
+			return -1
+		}
+		pos := offset + idx + 2
+		if pos+tagLen <= len(buf) && strings.EqualFold(string(buf[pos:pos+tagLen]), tag) {
+			end := pos + tagLen
+			for end < len(buf) && (buf[end] == ' ' || buf[end] == '\t' || buf[end] == '\r' || buf[end] == '\n') {
+				end++
+			}
+			if end < len(buf) && buf[end] == '>' {
+				return end + 1
+			}
+		}
+		offset = pos
+	}
+	return -1
+}
+
 func (b *runnerSetupOutput) atPlainLineStart() bool {
-	return !b.inPEM && b.secretQuote == 0 && !b.secretTail && b.secretContainerDepth == 0 && !b.secretValuePending && !b.secretPlainScalar && !b.secretBlockActive && !b.secretBlockSkipLine
+	return !b.inPEM && b.secretXMLTag == "" && b.secretQuote == 0 && !b.secretTail && b.secretContainerDepth == 0 && !b.secretValuePending && !b.secretPlainScalar && !b.secretBlockActive && !b.secretBlockSkipLine
 }
 
 func (b *runnerSetupOutput) consumeShellTrace(buf []byte) []byte {
@@ -705,6 +757,7 @@ func (b *runnerSetupOutput) String() string {
 		data:                   append([]byte(nil), b.data...),
 		pending:                append([]byte(nil), b.pending...),
 		inPEM:                  b.inPEM,
+		secretXMLTag:           b.secretXMLTag,
 		inShellTrace:           b.inShellTrace,
 		shellTraceQuote:        b.shellTraceQuote,
 		shellTraceEscaped:      b.shellTraceEscaped,
@@ -1247,7 +1300,11 @@ func runnerSetupCheckoutIsSparse(ctx context.Context, toplevel string) bool {
 }
 
 func runnerSetupCheckoutIsClean(ctx context.Context, toplevel string) bool {
-	statusOut, err := runRunnerSetupGitOutput(ctx, toplevel, "status", "--porcelain=v1", "-z", "--untracked-files=normal", "--ignored=matching", "--ignore-submodules=none")
+	statusArgs := []string{"status", "--porcelain=v1", "-z", "--untracked-files=normal", "--ignored=matching", "--ignore-submodules=none"}
+	if runtime.GOOS != "windows" {
+		statusArgs = append([]string{"-c", "core.fileMode=true"}, statusArgs...)
+	}
+	statusOut, err := runRunnerSetupGitOutput(ctx, toplevel, statusArgs...)
 	if err != nil || len(statusOut) != 0 {
 		return false
 	}
