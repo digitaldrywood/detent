@@ -57,8 +57,12 @@ func (r *Runner) observeRuntimePhase(ctx context.Context, execution Execution, l
 }
 
 func (r *Runner) observeFinalizingPhase(ctx context.Context, req RunRequest) error {
+	return r.observeFinalizingPhaseAt(ctx, req, time.Time{})
+}
+
+func (r *Runner) observeFinalizingPhaseAt(ctx context.Context, req RunRequest, at time.Time) error {
 	req.activityProfile.SetRuntimePhase("")
-	if err := r.observeRuntimePhase(ctx, req.Execution, req.WorkAttemptID, req.Generation, "finalizing", time.Time{}); err != nil {
+	if err := r.observeRuntimePhase(ctx, req.Execution, req.WorkAttemptID, req.Generation, "finalizing", at); err != nil {
 		if errors.Is(err, ErrExecutionAuthorityUnavailable) {
 			return err
 		}

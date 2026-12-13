@@ -1002,8 +1002,8 @@ func TestWorkerRenewalCarriesLiveOutputAndSilentRenewalsOmitOutput(t *testing.T)
 		}
 		hub.mu.Unlock()
 
-		// Identical 8 KiB blocks at minutes 4, 8, and 12 keep OutputSummary identical after truncation
-		// while monotonically advancing OutputBytes on each renewal.
+		// Identical 8 KiB blocks at minutes 4, 8, and 12 advance OutputBytes monotonically
+		// on each renewal without publishing live partial output text.
 		repeatedBlock := strings.Repeat("still-running-check-output-line\n", 256)
 		var wantBytes int64
 		for _, label := range []string{"block-1", "block-2", "block-3"} {
@@ -1019,10 +1019,32 @@ func TestWorkerRenewalCarriesLiveOutputAndSilentRenewalsOmitOutput(t *testing.T)
 			gotBytes := hub.job.OutputBytes
 			lastRenew := hub.renewals[len(hub.renewals)-1]
 			hub.mu.Unlock()
-			if !strings.Contains(gotSummary, "still-running-check-output-line") || lastRenew.OutputSummary != gotSummary || gotBytes != wantBytes || lastRenew.OutputBytes != wantBytes || !lastRenew.OutputTruncated {
-				t.Fatalf("renewal after %s did not publish live output/bytes: summary_len=%d gotBytes=%d wantBytes=%d lastRenew=%+v", label, len(gotSummary), gotBytes, wantBytes, lastRenew)
+			if gotSummary != "" || lastRenew.OutputSummary != "" || lastRenew.OutputTruncated || gotBytes != wantBytes || lastRenew.OutputBytes != wantBytes {
+				t.Fatalf("renewal after %s must send OutputBytes without live output text: summary=%q gotBytes=%d wantBytes=%d lastRenew=%+v", label, gotSummary, gotBytes, wantBytes, lastRenew)
 			}
 		}
+
+		// Partial quoted credential containing spaces across a renewal must never publish partial text.
+		partialSecret := `TOKEN="first-part second-part`
+		emit <- partialSecret
+		wantBytes += int64(len(partialSecret))
+		synctest.Wait()
+		time.Sleep(30 * time.Second)
+		synctest.Wait()
+		hub.mu.Lock()
+		secretRenew := hub.renewals[len(hub.renewals)-1]
+		secretSummary := hub.job.OutputSummary
+		secretBytes := hub.job.OutputBytes
+		hub.mu.Unlock()
+		if secretSummary != "" || secretRenew.OutputSummary != "" || secretRenew.OutputTruncated || secretBytes != wantBytes || secretRenew.OutputBytes != wantBytes {
+			t.Fatalf("renewal during partial quoted credential must omit output text and report bytes: summary=%q renew=%+v gotBytes=%d wantBytes=%d", secretSummary, secretRenew, secretBytes, wantBytes)
+		}
+		tailSecret := " third-part\"\n"
+		emit <- tailSecret
+		wantBytes += int64(len(tailSecret))
+		synctest.Wait()
+		time.Sleep(30 * time.Second)
+		synctest.Wait()
 
 		// Subsequent silent renewal omits OutputSummary and OutputBytes and preserves last observed values.
 		hub.mu.Lock()
@@ -1036,7 +1058,7 @@ func TestWorkerRenewalCarriesLiveOutputAndSilentRenewalsOmitOutput(t *testing.T)
 		afterSilent := hub.job.OutputSummary
 		afterSilentBytes := hub.job.OutputBytes
 		hub.mu.Unlock()
-		if silentRenew.OutputSummary != "" || silentRenew.OutputBytes != 0 || afterSilent != beforeSilent || afterSilentBytes != beforeSilentBytes {
+		if silentRenew.OutputSummary != "" || silentRenew.OutputBytes != 0 || afterSilent != beforeSilent || afterSilentBytes != beforeSilentBytes || afterSilentBytes != wantBytes {
 			t.Fatalf("silent renewal after output must omit OutputSummary/OutputBytes and preserve (%q, %d), got renew=%+v summary=%q bytes=%d", beforeSilent, beforeSilentBytes, silentRenew, afterSilent, afterSilentBytes)
 		}
 
@@ -1044,6 +1066,12 @@ func TestWorkerRenewalCarriesLiveOutputAndSilentRenewalsOmitOutput(t *testing.T)
 		synctest.Wait()
 		if err := <-done; err != nil {
 			t.Fatalf("RunOnce() error = %v", err)
+		}
+		hub.mu.Lock()
+		completed := hub.completed
+		hub.mu.Unlock()
+		if len(completed) != 1 || strings.Contains(completed[0].OutputSummary, "first-part") || strings.Contains(completed[0].OutputSummary, "second-part") || strings.Contains(completed[0].OutputSummary, "third-part") {
+			t.Fatalf("completed output must redact full quoted credential, got %+v", completed)
 		}
 	})
 }

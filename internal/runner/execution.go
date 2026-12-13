@@ -1194,9 +1194,11 @@ func (r *Runner) prepareExecutionCompletion(ctx context.Context, req RunRequest,
 						}
 						var receipt gate.CommandResult
 						runErr := bindingErr
+						reusedReceipt := false
 						if runErr == nil {
 							if previous.Step != "" && previous.Validation != nil && previous.Validation.Command == command && previous.Validation.ExitCode == 0 && previous.Validation.HeadSHA == head {
 								receipt = *previous.Validation
+								reusedReceipt = true
 							} else if r.remoteCheckClient != nil && strings.TrimSpace(info.Path) != "" {
 								receipt, runErr = r.runRemoteValidationCommand(ctx, &req, info, validationIssue, command)
 							} else {
@@ -1227,8 +1229,15 @@ func (r *Runner) prepareExecutionCompletion(ctx context.Context, req RunRequest,
 								return false, &sourceRepair{err: failedStep("validation", err), output: receipt.Output}
 							}
 						} else {
+							if !reusedReceipt {
+								if _, ok := stepExecution(req.Execution); ok {
+									err = r.observeFinalizingPhaseAt(ctx, req, receipt.FinishedAt)
+								}
+							}
 							binding.Validation = &receipt
-							err = recordStep(ctx, req.Execution, binding)
+							if err == nil {
+								err = recordStep(ctx, req.Execution, binding)
+							}
 							if err == nil {
 								err = recorder.RecordSourceValidation(ctx, receipt)
 							}

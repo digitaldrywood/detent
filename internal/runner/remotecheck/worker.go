@@ -10,7 +10,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-	"unicode/utf8"
 
 	"github.com/digitaldrywood/detent/internal/procgroup"
 	"github.com/digitaldrywood/detent/internal/runtimeoutput"
@@ -18,13 +17,12 @@ import (
 )
 
 const (
-	defaultWorkerLeaseSec        = 120
-	defaultWorkerRenewEvery      = 30 * time.Second
-	defaultWorkerOutputLimit     = 64 << 10
-	defaultWorkerLiveOutputLimit = 4 << 10
-	defaultWorkerBufferLimit     = 256 << 10
-	defaultCompleteTimeout       = 15 * time.Second
-	maxConsecutiveRenewFailures  = 3
+	defaultWorkerLeaseSec       = 120
+	defaultWorkerRenewEvery     = 30 * time.Second
+	defaultWorkerOutputLimit    = 64 << 10
+	defaultWorkerBufferLimit    = 256 << 10
+	defaultCompleteTimeout      = 15 * time.Second
+	maxConsecutiveRenewFailures = 3
 )
 
 const (
@@ -147,9 +145,7 @@ func (w *Worker) RunOnce(ctx context.Context) (bool, error) {
 	defer cancelRun()
 
 	var stopReason atomic.Int32
-	liveOutput := &liveOutputTracker{
-		buf: boundedBuffer{limit: defaultWorkerLiveOutputLimit * 2},
-	}
+	liveOutput := &liveOutputTracker{}
 	renewEvery := w.RenewInterval
 	if renewEvery <= 0 {
 		renewEvery = defaultWorkerRenewEvery
@@ -171,9 +167,7 @@ func (w *Worker) RunOnce(ctx context.Context) (bool, error) {
 					LeaseDurationSecond: leaseSec,
 				}
 				var reportedBytes int64
-				if summary, truncated, observedBytes, ok := liveOutput.pendingSnapshot(); ok {
-					renewReq.OutputSummary = summary
-					renewReq.OutputTruncated = truncated
+				if observedBytes, ok := liveOutput.pendingBytes(); ok {
 					renewReq.OutputBytes = observedBytes
 					reportedBytes = observedBytes
 				}
@@ -313,7 +307,6 @@ func (w *Worker) RunLoop(ctx context.Context, pollInterval time.Duration) error 
 
 type liveOutputTracker struct {
 	mu                sync.Mutex
-	buf               boundedBuffer
 	totalBytes        int64
 	lastReportedBytes int64
 }
@@ -324,26 +317,16 @@ func (t *liveOutputTracker) observe(p []byte) {
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.buf.append(p)
 	t.totalBytes += int64(len(p))
 }
 
-func (t *liveOutputTracker) pendingSnapshot() (summary string, truncated bool, observedBytes int64, ok bool) {
+func (t *liveOutputTracker) pendingBytes() (int64, bool) {
 	t.mu.Lock()
+	defer t.mu.Unlock()
 	if t.totalBytes == t.lastReportedBytes {
-		t.mu.Unlock()
-		return "", false, 0, false
+		return 0, false
 	}
-	raw := string(t.buf.data)
-	observedBytes = t.totalBytes
-	t.mu.Unlock()
-
-	redacted := tracker.RedactGateOutput(strings.ToValidUTF8(raw, ""))
-	summary, truncated = boundedUTF8Tail(redacted, defaultWorkerLiveOutputLimit)
-	if observedBytes > int64(len(raw)) {
-		truncated = true
-	}
-	return summary, truncated, observedBytes, true
+	return t.totalBytes, true
 }
 
 func (t *liveOutputTracker) markReported(observedBytes int64) {
@@ -352,17 +335,6 @@ func (t *liveOutputTracker) markReported(observedBytes int64) {
 	if observedBytes > t.lastReportedBytes {
 		t.lastReportedBytes = observedBytes
 	}
-}
-
-func boundedUTF8Tail(s string, maxBytes int) (string, bool) {
-	if maxBytes <= 0 || len(s) <= maxBytes {
-		return s, false
-	}
-	start := len(s) - maxBytes
-	for start < len(s) && !utf8.RuneStart(s[start]) {
-		start++
-	}
-	return s[start:], true
 }
 
 type boundedBuffer struct {

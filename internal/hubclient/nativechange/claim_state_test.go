@@ -1926,6 +1926,349 @@ func TestClaimStateFinalizationLocalGateOutputAndSilence(t *testing.T) {
 		})
 	})
 
+	t.Run("gate_exit_refreshes_deadline_before_delayed_record_step", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			t0 := time.Now().UTC()
+			const leaseTTL = 10 * time.Minute
+			headSHA := strings.Repeat("b", 40)
+
+			ctx, cancel := context.WithCancelCause(t.Context())
+			defer cancel(nil)
+
+			supported := true
+			worker := tracker.NativeAttemptWorker{
+				PID:       4242,
+				PGID:      4242,
+				StartedAt: t0,
+				StartKey:  "start-4242",
+			}
+			e := &nativeExecution{
+				scheduler: &executionAuthority{
+					leaseTTL: leaseTTL,
+					now:      func() time.Time { return time.Now().UTC() },
+				},
+				worker:             &worker,
+				cancel:             cancel,
+				supervisorCause:    func() error { return context.Cause(ctx) },
+				runtimeSupported:   &supported,
+				runtimePublishedAt: t0,
+				data: tracker.NativeRunData{
+					Runtime: &tracker.NativeRuntimeObservation{
+						Phase:       "implementation",
+						HeartbeatAt: t0,
+						Phases:      []tracker.NativePhase{{Name: "implementation", StartedAt: t0}},
+					},
+				},
+			}
+
+			gateStarted := make(chan struct{})
+			finishGate := make(chan struct{})
+			stepPaused := make(chan struct{})
+			ws := &phasePublishingWorkspace{
+				silentReviewWorkspace: &silentReviewWorkspace{
+					info:    workspace.Info{Path: t.TempDir(), Key: "native", Branch: "native"},
+					headSHA: headSHA,
+					onRunReviewCommand: func(cmdCtx context.Context, command string) (gate.CommandResult, error) {
+						observe := reviewcommand.OutputActivityObserverFromContext(cmdCtx)
+						if observe == nil {
+							return gate.CommandResult{}, errors.New("missing command output activity observer")
+						}
+						observe()
+						close(gateStarted)
+						select {
+						case <-cmdCtx.Done():
+							return gate.CommandResult{}, cmdCtx.Err()
+						case <-finishGate:
+							finishedAt := time.Now().UTC()
+							return gate.CommandResult{
+								Command:    command,
+								HeadSHA:    headSHA,
+								TreeSHA:    strings.Repeat("c", 40),
+								StartedAt:  t0,
+								FinishedAt: finishedAt,
+								DurationNS: finishedAt.Sub(t0).Nanoseconds(),
+							}, nil
+						}
+					},
+				},
+				treeSHA: strings.Repeat("c", 40),
+			}
+			r, err := runner.NewRunner(runner.Dependencies{
+				ProcessSource: func(context.Context, string) ([]int, error) { return nil, nil },
+				Workflow: config.Workflow{
+					Config: config.Config{
+						Agent: config.Agent{
+							MaxSessionDurationMS: int((30 * time.Minute).Milliseconds()),
+						},
+						Gate: gate.Config{
+							Run:             "make check-landing",
+							AutomatedReview: gate.AutomatedReviewOff,
+							Validator:       gate.ValidatorConfig{Enabled: false},
+						},
+					},
+					Prompt: "Implement the change",
+				},
+				Workspace:    ws,
+				AgentBackend: &silentReviewAgent{started: make(chan struct{}), activitySent: make(chan struct{})},
+			})
+			if err != nil {
+				t.Fatalf("NewRunner() error = %v", err)
+			}
+
+			exec := &phasePublishingExecution{
+				silentReviewExecution: &silentReviewExecution{exec: e, headSHA: headSHA},
+				onRecordStep: func(stepCtx context.Context, receipt tracker.NativeStepReceipt) error {
+					if receipt.Step != "validation" {
+						return nil
+					}
+					close(stepPaused)
+					<-stepCtx.Done()
+					return stepCtx.Err()
+				},
+			}
+			runDone := make(chan error, 1)
+			go func() {
+				_, runErr := r.Run(ctx, runner.RunRequest{
+					Execution: exec,
+					Mode:      runner.RunModeImplement,
+					Issue: connector.Issue{
+						ID:          "wi_example",
+						Identifier:  "prj_example#1",
+						State:       "In Progress",
+						Description: "## Acceptance criteria\n- Verify gate exit refreshes deadline before delayed RecordStep",
+					},
+				})
+				runDone <- runErr
+			}()
+			t.Cleanup(func() {
+				cancel(errors.New("test cleanup"))
+			})
+
+			select {
+			case <-gateStarted:
+			case err := <-runDone:
+				t.Fatalf("r.Run exited before gate started: %v", err)
+			}
+			synctest.Wait()
+
+			time.Sleep(leaseTTL - time.Second)
+			synctest.Wait()
+			exitAt := time.Now().UTC()
+			close(finishGate)
+
+			select {
+			case <-stepPaused:
+			case err := <-runDone:
+				t.Fatalf("r.Run exited before validation RecordStep paused: %v", err)
+			}
+			synctest.Wait()
+
+			time.Sleep(2 * time.Second)
+			synctest.Wait()
+			e.mu.Lock()
+			state, err := e.ClaimState(t.Context())
+			e.mu.Unlock()
+			if err != nil {
+				t.Fatalf("ClaimState() across original deadline error = %v", err)
+			}
+			if state.Override != 1 || ctx.Err() != nil {
+				t.Fatalf("gate exit before delayed RecordStep expired against pre-exit deadline: override=%d cause=%v", state.Override, context.Cause(ctx))
+			}
+
+			time.Sleep(leaseTTL - 3*time.Second)
+			synctest.Wait()
+			e.mu.Lock()
+			state, err = e.ClaimState(t.Context())
+			e.mu.Unlock()
+			if err != nil {
+				t.Fatalf("ClaimState() before post-exit deadline error = %v", err)
+			}
+			if state.Override != 1 || ctx.Err() != nil {
+				t.Fatalf("delayed RecordStep expired early at %v after exit: override=%d cause=%v", time.Now().UTC().Sub(exitAt), state.Override, context.Cause(ctx))
+			}
+
+			time.Sleep(time.Second)
+			synctest.Wait()
+			e.mu.Lock()
+			state, err = e.ClaimState(t.Context())
+			e.mu.Unlock()
+			if err != nil {
+				t.Fatalf("ClaimState() at post-exit deadline error = %v", err)
+			}
+			if state.Override != -1 {
+				t.Fatalf("silent delayed RecordStep override at exitAt+leaseTTL = %d, want -1", state.Override)
+			}
+			if !errors.Is(context.Cause(ctx), runner.ErrWorkerProcessReap) {
+				t.Fatalf("silent delayed RecordStep cancel cause = %v, want ErrWorkerProcessReap", context.Cause(ctx))
+			}
+
+			<-runDone
+		})
+	})
+
+	t.Run("reused_validation_receipt_preserves_original_activity_time", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			t0 := time.Now().UTC()
+			const leaseTTL = 10 * time.Minute
+			headSHA := strings.Repeat("b", 40)
+
+			ctx, cancel := context.WithCancelCause(t.Context())
+			defer cancel(nil)
+
+			supported := true
+			worker := tracker.NativeAttemptWorker{
+				PID:       4242,
+				PGID:      4242,
+				StartedAt: t0,
+				StartKey:  "start-4242",
+			}
+			e := &nativeExecution{
+				scheduler: &executionAuthority{
+					leaseTTL: leaseTTL,
+					now:      func() time.Time { return time.Now().UTC() },
+				},
+				worker:             &worker,
+				cancel:             cancel,
+				supervisorCause:    func() error { return context.Cause(ctx) },
+				runtimeSupported:   &supported,
+				runtimePublishedAt: t0,
+				data: tracker.NativeRunData{
+					Runtime: &tracker.NativeRuntimeObservation{
+						Phase:       "implementation",
+						HeartbeatAt: t0,
+						Phases:      []tracker.NativePhase{{Name: "implementation", StartedAt: t0}},
+					},
+				},
+			}
+
+			stepLoaded := make(chan struct{})
+			releaseLoad := make(chan struct{})
+			stepPaused := make(chan struct{})
+			ws := &phasePublishingWorkspace{
+				silentReviewWorkspace: &silentReviewWorkspace{
+					info:    workspace.Info{Path: t.TempDir(), Key: "native", Branch: "native"},
+					headSHA: headSHA,
+					onRunReviewCommand: func(context.Context, string) (gate.CommandResult, error) {
+						return gate.CommandResult{}, errors.New("reused validation receipt must not rerun gate command")
+					},
+				},
+				treeSHA: strings.Repeat("c", 40),
+			}
+			r, err := runner.NewRunner(runner.Dependencies{
+				ProcessSource: func(context.Context, string) ([]int, error) { return nil, nil },
+				Workflow: config.Workflow{
+					Config: config.Config{
+						Agent: config.Agent{
+							MaxSessionDurationMS: int((30 * time.Minute).Milliseconds()),
+						},
+						Gate: gate.Config{
+							Run:             "make check-landing",
+							AutomatedReview: gate.AutomatedReviewOff,
+							Validator:       gate.ValidatorConfig{Enabled: false},
+						},
+					},
+					Prompt: "Implement the change",
+				},
+				Workspace:    ws,
+				AgentBackend: &silentReviewAgent{started: make(chan struct{}), activitySent: make(chan struct{})},
+			})
+			if err != nil {
+				t.Fatalf("NewRunner() error = %v", err)
+			}
+
+			oldFinishedAt := t0.Add(-15 * time.Minute)
+			exec := &phasePublishingExecution{
+				silentReviewExecution: &silentReviewExecution{exec: e, headSHA: headSHA},
+				onStep: func(stepCtx context.Context, binding tracker.NativeStepReceipt) (tracker.NativeStepReceipt, error) {
+					if binding.Step != "validation" {
+						return tracker.NativeStepReceipt{}, nil
+					}
+					close(stepLoaded)
+					select {
+					case <-stepCtx.Done():
+						return tracker.NativeStepReceipt{}, stepCtx.Err()
+					case <-releaseLoad:
+					}
+					return tracker.NativeStepReceipt{
+						Step: "validation",
+						Validation: &gate.CommandResult{
+							Command:    "make check-landing",
+							HeadSHA:    headSHA,
+							TreeSHA:    strings.Repeat("c", 40),
+							ExitCode:   0,
+							StartedAt:  oldFinishedAt.Add(-time.Minute),
+							FinishedAt: oldFinishedAt,
+							DurationNS: time.Minute.Nanoseconds(),
+						},
+					}, nil
+				},
+				onRecordStep: func(stepCtx context.Context, receipt tracker.NativeStepReceipt) error {
+					if receipt.Step != "validation" {
+						return nil
+					}
+					close(stepPaused)
+					<-stepCtx.Done()
+					return stepCtx.Err()
+				},
+			}
+			runDone := make(chan error, 1)
+			go func() {
+				_, runErr := r.Run(ctx, runner.RunRequest{
+					Execution: exec,
+					Mode:      runner.RunModeImplement,
+					Issue: connector.Issue{
+						ID:          "wi_example",
+						Identifier:  "prj_example#1",
+						State:       "In Progress",
+						Description: "## Acceptance criteria\n- Verify reused validation receipt preserves original activity time",
+					},
+				})
+				runDone <- runErr
+			}()
+			t.Cleanup(func() {
+				cancel(errors.New("test cleanup"))
+			})
+
+			select {
+			case <-stepLoaded:
+			case err := <-runDone:
+				t.Fatalf("r.Run exited before validation step load: %v", err)
+			}
+			synctest.Wait()
+
+			time.Sleep(6 * time.Minute)
+			synctest.Wait()
+			close(releaseLoad)
+
+			select {
+			case <-stepPaused:
+			case err := <-runDone:
+				t.Fatalf("r.Run exited before reused validation RecordStep paused: %v", err)
+			}
+			synctest.Wait()
+
+			snap := e.deadlineSnapshot.Load()
+			if snap == nil || !snap.deadline.Equal(t0.Add(leaseTTL)) {
+				t.Fatalf("reused validation receipt deadline = %+v, want %v", snap, t0.Add(leaseTTL))
+			}
+
+			time.Sleep(leaseTTL - 6*time.Minute)
+			synctest.Wait()
+			state, err := e.ClaimState(t.Context())
+			if err != nil {
+				t.Fatalf("ClaimState() at original deadline error = %v", err)
+			}
+			if state.Override != -1 {
+				t.Fatalf("reused validation receipt override at original deadline = %d, want -1", state.Override)
+			}
+			if !errors.Is(context.Cause(ctx), runner.ErrWorkerProcessReap) {
+				t.Fatalf("reused validation receipt cancel cause = %v, want ErrWorkerProcessReap", context.Cause(ctx))
+			}
+
+			<-runDone
+		})
+	})
+
 	t.Run("reviewed_phase_publication_reports_finalizing_and_expires_on_silence", func(t *testing.T) {
 		for _, tc := range []struct {
 			name              string
@@ -2253,11 +2596,16 @@ func (w *phasePublishingWorkspace) RecoveryState(context.Context, workspace.Info
 
 type phasePublishingExecution struct {
 	*silentReviewExecution
+	onStep                func(ctx context.Context, binding tracker.NativeStepReceipt) (tracker.NativeStepReceipt, error)
 	onRecordStep          func(ctx context.Context, receipt tracker.NativeStepReceipt) error
 	onRecordSecurityAudit func(ctx context.Context) error
 	onRecordReview        func(ctx context.Context) error
 	onRecordValidator     func(ctx context.Context) error
 	onRecordPhaseReceipt  func(ctx context.Context, phase string) error
+}
+
+func (e *phasePublishingExecution) RecordPipelineTiming(timing gate.PipelineTiming) {
+	e.exec.RecordPipelineTiming(timing)
 }
 
 func (e *phasePublishingExecution) RecordStep(ctx context.Context, receipt tracker.NativeStepReceipt) error {
@@ -2267,7 +2615,10 @@ func (e *phasePublishingExecution) RecordStep(ctx context.Context, receipt track
 	return nil
 }
 
-func (*phasePublishingExecution) Step(context.Context, tracker.NativeStepReceipt) (tracker.NativeStepReceipt, error) {
+func (e *phasePublishingExecution) Step(ctx context.Context, binding tracker.NativeStepReceipt) (tracker.NativeStepReceipt, error) {
+	if e.onStep != nil {
+		return e.onStep(ctx, binding)
+	}
 	return tracker.NativeStepReceipt{}, nil
 }
 
@@ -2661,10 +3012,9 @@ func TestClaimStateFinalizationRemoteGateOutputAndSilence(t *testing.T) {
 		repeatedBlock := strings.Repeat("still-running-check-output-line\n", 256)
 		var (
 			lastHeartbeat time.Time
-			prevSummary   string
 			prevBytes     int64
 		)
-		for i, step := range []struct {
+		for _, step := range []struct {
 			wait  time.Duration
 			chunk string
 			label string
@@ -2692,13 +3042,9 @@ func TestClaimStateFinalizationRemoteGateOutputAndSilence(t *testing.T) {
 			gotTruncated := hub.job.OutputTruncated
 			gotBytes := hub.job.OutputBytes
 			hub.mu.Unlock()
-			if !gotTruncated || gotBytes <= prevBytes {
-				t.Fatalf("remote gate output after %s did not advance truncated bytes: prev=%d got=%d truncated=%t", step.label, prevBytes, gotBytes, gotTruncated)
+			if gotSummary != "" || gotTruncated || gotBytes <= prevBytes {
+				t.Fatalf("remote gate renewal after %s must advance OutputBytes without live text: prev=%d got=%d summary=%q truncated=%t", step.label, prevBytes, gotBytes, gotSummary, gotTruncated)
 			}
-			if i > 0 && gotSummary != prevSummary {
-				t.Fatalf("expected identical bounded tail across repeated 8 KiB blocks at %s", step.label)
-			}
-			prevSummary = gotSummary
 			prevBytes = gotBytes
 
 			e.mu.Lock()
