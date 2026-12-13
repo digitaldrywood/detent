@@ -2715,3 +2715,81 @@ func TestLaggingClockQueuedCapacityRetryClaimsAtHubDeadline(t *testing.T) {
 		dispatched.cancel()
 	}
 }
+
+func TestRefreshBackendCapacityStatusReadClockAdvancePreservesHubDeadline(t *testing.T) {
+	t.Parallel()
+
+	current := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return current }
+	scope := backendcapacity.Scope{BackendID: "codex", BackendKind: "codex", Provider: "openai"}
+	hubScope := providerScopeFromBackend(scope)
+	hubKey := hubScope.BackendID + "\x00" + hubScope.BackendKind + "\x00" + hubScope.Provider
+	canaryDeadline := current.Add(30 * time.Second)
+	hub := &memoryHubProviderOutageScheduling{
+		now: clock,
+		outages: map[string]providercapacity.Outage{
+			hubKey: {
+				Scope:          hubScope,
+				Kind:           "usage_limit",
+				Reason:         "metered quota exhausted",
+				DetectedAt:     current.Add(-5 * time.Minute),
+				LastObservedAt: current.Add(-5 * time.Minute),
+				ResetAt:        canaryDeadline.Add(-providercapacity.OutageResetJitter),
+				ResumeAt:       canaryDeadline,
+				NextProbeAt:    current,
+				UpdatedAt:      current.Add(-5 * time.Minute),
+			},
+		},
+	}
+
+	cfg := normalizeConfig(Config{BillingMode: "metered"})
+	slowReader := backendCapacityTestController{
+		scope: scope,
+		read: func(_ context.Context, _ backendcapacity.Scope, _ time.Time) (runpkg.CapacityObservation, error) {
+			current = current.Add(10 * time.Second)
+			return runpkg.CapacityObservation{}, runpkg.ErrCapacityReadUnsupported
+		},
+	}
+	reporter := &Orchestrator{
+		cfg:                cfg,
+		scheduling:         hub,
+		capacityController: slowReader,
+		capacityReader:     slowReader,
+		now:                clock,
+	}
+	replacement := &Orchestrator{
+		cfg:                cfg,
+		scheduling:         hub,
+		capacityController: backendCapacityTestController{scope: scope},
+		now:                clock,
+	}
+	reporterState := newState(cfg)
+	replacementState := newState(cfg)
+
+	startNow := current
+	reporter.refreshBackendCapacity(t.Context(), &reporterState, startNow)
+	replacement.refreshBackendCapacity(t.Context(), &replacementState, current)
+
+	reported := reporterState.BackendOutages[scope.Key()]
+	recovered := replacementState.BackendOutages[scope.Key()]
+
+	current = canaryDeadline.Add(-5 * time.Second)
+	repEligible, repDue, repReason, _ := reported.ProbeDecision(current)
+	replEligible, replDue, replReason, _ := recovered.ProbeDecision(current)
+	if repEligible || repReason != "waiting_for_next_probe" || !repDue.Equal(canaryDeadline) {
+		t.Fatalf("reporting runner before canary deadline = (eligible=%t, due=%s, reason=%q), want (false, %s, waiting_for_next_probe)", repEligible, repDue, repReason, canaryDeadline)
+	}
+	if replEligible != repEligible || replReason != repReason || !replDue.Equal(repDue) {
+		t.Fatalf("runner decisions before canary deadline diverged: reporter=(%t,%s,%q) replacement=(%t,%s,%q)", repEligible, repDue, repReason, replEligible, replDue, replReason)
+	}
+
+	current = canaryDeadline
+	repEligible, repDue, repReason, _ = reported.ProbeDecision(current)
+	replEligible, replDue, replReason, _ = recovered.ProbeDecision(current)
+	if !repEligible || repReason != "next_probe_due" || !repDue.Equal(canaryDeadline) {
+		t.Fatalf("reporting runner at canary deadline = (eligible=%t, due=%s, reason=%q), want (true, %s, next_probe_due)", repEligible, repDue, repReason, canaryDeadline)
+	}
+	if replEligible != repEligible || replReason != repReason || !replDue.Equal(repDue) {
+		t.Fatalf("runner decisions at canary deadline diverged: reporter=(%t,%s,%q) replacement=(%t,%s,%q)", repEligible, repDue, repReason, replEligible, replDue, replReason)
+	}
+}

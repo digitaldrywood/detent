@@ -534,19 +534,20 @@ func (o *Orchestrator) refreshBackendCapacity(ctx context.Context, state *State,
 			writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 			response, mutateErr := client.MutateProviderOutage(writeCtx, o.cfg.Project.ID, mutation)
 			cancel()
+			syncNow := o.clockNow()
 			if mutateErr != nil {
 				if o.logger != nil {
 					o.logger.Warn("provider outage hub status observation failed", "project_id", o.cfg.Project.ID, "backend_id", outage.Scope.BackendID, "error", mutateErr)
 				}
-				o.syncProviderOutagesFromHub(context.WithoutCancel(ctx), state, now)
+				o.syncProviderOutagesFromHub(context.WithoutCancel(ctx), state, syncNow)
 				continue
 			}
 			if response.Outage == nil {
 				delete(state.BackendOutages, key)
-				releaseBackendCapacityRetries(state, outage.Scope, now)
+				releaseBackendCapacityRetries(state, outage.Scope, syncNow)
 				continue
 			}
-			state.BackendOutages[key] = backendOutageFromHub(*response.Outage, response.ServerTime, now)
+			state.BackendOutages[key] = backendOutageFromHub(*response.Outage, response.ServerTime, syncNow)
 			continue
 		}
 		state.BackendOutages[key] = outage
