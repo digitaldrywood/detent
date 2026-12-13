@@ -1750,7 +1750,7 @@ func TestClaudeHomeOverrideReadsMatchingAccountAndUsage(t *testing.T) {
 		if _, err := exec.LookPath(candidate); err != nil {
 			continue
 		}
-		resolvedDir, hasDir, _, _, ok := resolveLeadingAssignmentsWithShell(candidate)(fmt.Sprintf(`HOME=%q CLAUDE_CONFIG_DIR="$HOME/.claude"`, designHome))
+		resolvedDir, hasDir, _, _, ok := resolveLeadingAssignmentsWithShell(t.Context(), candidate)(fmt.Sprintf(`HOME=%q CLAUDE_CONFIG_DIR="$HOME/.claude"`, designHome))
 		if ok && hasDir && resolvedDir == filepath.Join(designHome, ".claude") {
 			leftToRightShell = candidate
 			break

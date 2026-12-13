@@ -214,7 +214,7 @@ func runnerProviderConfigs(ctx context.Context, cfg globalconfig.Config) ([]work
 }
 
 func runnerProviderModels(ctx context.Context, cfg workflowconfig.AgentBackend) ([]runner.AgentModel, error) {
-	backend, err := buildAgentBackend(cfg)
+	backend, err := buildAgentBackendContext(ctx, cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -278,7 +278,7 @@ func mergeUsageWindows(existing, observed []providercapacity.UsageWindow) []prov
 }
 
 func runnerProviderAccountInfo(ctx context.Context, cfg workflowconfig.AgentBackend) (runner.AgentAccountInfo, error) {
-	backend, err := buildAgentBackend(cfg)
+	backend, err := buildAgentBackendContext(ctx, cfg)
 	if err != nil {
 		return runner.AgentAccountInfo{Billing: "unknown"}, err
 	}
@@ -296,7 +296,7 @@ func runnerProviderCapacityRefresh(ctx context.Context, cfg workflowconfig.Agent
 	if usage == nil || cfg.Disabled {
 		return
 	}
-	backend, err := buildAgentBackend(cfg)
+	backend, err := buildAgentBackendContext(ctx, cfg)
 	if err != nil {
 		return
 	}

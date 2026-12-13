@@ -536,7 +536,7 @@ func buildRunnerDependenciesWithIdentity(
 			return buildWorkspaceBackendWithCurrentContext(ctx, cfg, projectWorkdir, logger, current, commitIdentity)
 		},
 		AgentBackendFactory: runnerpkg.AgentBackendFactoryFunc(func(backend workflowconfig.AgentBackend) (runnerpkg.AgentBackend, error) {
-			return buildAgentBackendWithIsolation(backend, isolationPolicies...)
+			return buildAgentBackendWithIsolationContext(ctx, backend, isolationPolicies...)
 		}),
 		Store:              sessionStore,
 		Pricing:            pricing,
@@ -673,10 +673,14 @@ func isInvalidConfiguredPath(err error) bool {
 }
 
 func buildAgentBackend(backend workflowconfig.AgentBackend) (runnerpkg.AgentBackend, error) {
-	return buildAgentBackendWithIsolation(backend)
+	return buildAgentBackendContext(context.Background(), backend)
 }
 
-func buildAgentBackendWithIsolation(backend workflowconfig.AgentBackend, policies ...func() (isolation.Policy, error)) (runnerpkg.AgentBackend, error) {
+func buildAgentBackendContext(ctx context.Context, backend workflowconfig.AgentBackend) (runnerpkg.AgentBackend, error) {
+	return buildAgentBackendWithIsolationContext(ctx, backend)
+}
+
+func buildAgentBackendWithIsolationContext(ctx context.Context, backend workflowconfig.AgentBackend, policies ...func() (isolation.Policy, error)) (runnerpkg.AgentBackend, error) {
 	switch backend.Kind {
 	case workflowconfig.AgentBackendOpenCode:
 		cfg := backend.OpenCodeOptions()
@@ -713,7 +717,7 @@ func buildAgentBackendWithIsolation(backend workflowconfig.AgentBackend, policie
 			TurnTimeout: durationFromMillis(cfg.TurnTimeoutMS), StallTimeout: durationFromMillis(cfg.StallTimeoutMS),
 		})
 	case workflowconfig.AgentBackendClaudeCode:
-		return buildClaudeAgentBackend(backend.Command, backend.ClaudeCodeOptions(), policies...)
+		return buildClaudeAgentBackend(ctx, backend.Command, backend.ClaudeCodeOptions(), policies...)
 	default:
 		return nil, fmt.Errorf("unsupported agent backend kind %q; supported kinds: %s, %s, %s, %s, %s",
 			backend.Kind,
@@ -744,10 +748,6 @@ type parsedShellCommand struct {
 	words                      []shellWord
 	leadingAssignmentEnd       int
 	dependentLeadingAssignment bool
-}
-
-func parseClaudeCommandProfile(command string, lookupEnv func(string) (string, bool), userHomeDir func() (string, error)) claudeCommandProfile {
-	return parseClaudeCommandProfileWithResolver(command, lookupEnv, userHomeDir, nil)
 }
 
 func parseClaudeCommandProfileWithResolver(command string, lookupEnv func(string) (string, bool), userHomeDir func() (string, error), resolveLeading leadingEnvResolver) claudeCommandProfile {
@@ -1023,7 +1023,7 @@ func isShellEnvAssignment(word string) bool {
 	return true
 }
 
-func resolveLeadingAssignmentsWithShell(shellName string) leadingEnvResolver {
+func resolveLeadingAssignmentsWithShell(ctx context.Context, shellName string) leadingEnvResolver {
 	return func(prefix string) (string, bool, string, bool, bool) {
 		prefix = strings.TrimSpace(prefix)
 		if prefix == "" {
@@ -1040,12 +1040,15 @@ func resolveLeadingAssignmentsWithShell(shellName string) leadingEnvResolver {
 		if shPath, err := exec.LookPath("sh"); err == nil && shPath != "" && !strings.Contains(shPath, "'") {
 			shCmd = "'" + shPath + "'"
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 		defer cancel()
 		probe := prefix + " " + shCmd + ` -c 'printf "%s\000%s\000%s\000%s" "${CLAUDE_CONFIG_DIR+1}" "$CLAUDE_CONFIG_DIR" "${HOME+1}" "$HOME"'`
-		cmd := commandshell.Command(ctx, probe, shellName)
-		procgroup.Configure(ctx, cmd)
-		out, err := commandshell.CommandOutput(ctx, cmd, false)
+		cmd := commandshell.Command(probeCtx, probe, shellName)
+		procgroup.Configure(probeCtx, cmd)
+		out, err := commandshell.CommandOutput(probeCtx, cmd, false)
 		if err != nil {
 			return "", false, "", false, false
 		}
@@ -1256,16 +1259,20 @@ func isShellVarName(name string) bool {
 	return true
 }
 
-func buildClaudeAgentBackend(command string, cfg workflowconfig.ClaudeCodeOptions, policies ...func() (isolation.Policy, error)) (runnerpkg.AgentBackend, error) {
-	return buildClaudeAgentBackendWithOptions(command, cfg, claudecode.Options{}, policies...)
+func buildClaudeAgentBackend(ctx context.Context, command string, cfg workflowconfig.ClaudeCodeOptions, policies ...func() (isolation.Policy, error)) (runnerpkg.AgentBackend, error) {
+	return buildClaudeAgentBackendWithOptionsContext(ctx, command, cfg, claudecode.Options{}, policies...)
 }
 
 func buildClaudeAgentBackendWithOptions(command string, cfg workflowconfig.ClaudeCodeOptions, overrides claudecode.Options, policies ...func() (isolation.Policy, error)) (runnerpkg.AgentBackend, error) {
+	return buildClaudeAgentBackendWithOptionsContext(context.Background(), command, cfg, overrides, policies...)
+}
+
+func buildClaudeAgentBackendWithOptionsContext(ctx context.Context, command string, cfg workflowconfig.ClaudeCodeOptions, overrides claudecode.Options, policies ...func() (isolation.Policy, error)) (runnerpkg.AgentBackend, error) {
 	command = strings.TrimSpace(command)
 	if command == "" {
 		return nil, errors.New("claude command is required")
 	}
-	profile := parseClaudeCommandProfileWithResolver(command, os.LookupEnv, os.UserHomeDir, resolveLeadingAssignmentsWithShell(cfg.Shell))
+	profile := parseClaudeCommandProfileWithResolver(command, os.LookupEnv, os.UserHomeDir, resolveLeadingAssignmentsWithShell(ctx, cfg.Shell))
 	capacityAccount := profile.configDir
 	if capacityAccount == "" && profile.homeDir != "" {
 		capacityAccount = filepath.Join(profile.homeDir, ".claude")
