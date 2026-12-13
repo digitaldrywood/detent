@@ -256,6 +256,7 @@ func TestRunnerSetupSelectedCheckoutAndReuse(t *testing.T) {
 	}{
 		{name: "non-checkout workdir inside repo with workflow ref", mode: "workdir_workspaces_ref"},
 		{name: "stale dirty bootstrap checkout with workflow ref", mode: "stale_checkout_ref"},
+		{name: "stale dirty bootstrap checkout with inherited git worktree override", mode: "stale_checkout_ref_inherited_git_worktree"},
 		{name: "matching head with untracked sentinel at install path", mode: "matching_head_untracked_sentinel"},
 		{name: "matching head with assume-unchanged manifest edit", mode: "matching_head_assume_unchanged"},
 		{name: "matching head with fileMode false and non-executable helper", mode: "matching_head_filemode_false_exec_bit"},
@@ -337,6 +338,34 @@ func TestRunnerSetupSelectedCheckoutAndReuse(t *testing.T) {
 				}
 				cfg = globalconfig.Project{
 					ID:          "project-stale-ref",
+					Workdir:     repo,
+					Workflow:    "WORKFLOW.md",
+					WorkflowRef: "refs/heads/newer-setup",
+				}
+
+			case "stale_checkout_ref_inherited_git_worktree":
+				writeFile(repo, "package.json", `{"name":"example","version":"1.0.0"}`)
+				runWorkflowSourceGit(t, repo, "add", "package.json")
+				runWorkflowSourceGit(t, repo, "commit", "-m", "stale base commit")
+				expectedHead = strings.TrimSpace(runWorkflowSourceGit(t, repo, "rev-parse", "HEAD"))
+
+				runWorkflowSourceGit(t, repo, "checkout", "-b", "newer-setup")
+				writeFile(repo, "WORKFLOW.md", "---\ntracker:\n  kind: hub_native\nhooks:\n  runner_setup: tools/scripts/runner-setup.sh\n  shell: sh\n---\nRun work.\n")
+				writeFile(repo, "package.json", `{"name":"example","version":"2.0.0"}`)
+				writeFile(repo, "tools/scripts/runner-setup.ts", helperScript)
+				writeFile(repo, "tools/scripts/runner-setup.sh", hookScript)
+				runWorkflowSourceGit(t, repo, "add", "WORKFLOW.md", "package.json", "tools/scripts/runner-setup.ts", "tools/scripts/runner-setup.sh")
+				runWorkflowSourceGit(t, repo, "commit", "-m", "newer setup revision")
+
+				runWorkflowSourceGit(t, repo, "checkout", expectedHead)
+				dirtyFile = filepath.Join(repo, "package.json")
+				dirtyContent = `{"name":"example","version":"9.9.9-dirty"}`
+				writeFile(repo, "package.json", dirtyContent)
+				t.Setenv("GIT_WORK_TREE", repo)
+				t.Setenv("GIT_DIR", filepath.Join(repo, ".git"))
+				t.Setenv("GIT_INDEX_FILE", filepath.Join(repo, ".git", "index"))
+				cfg = globalconfig.Project{
+					ID:          "project-stale-ref-git-work-tree",
 					Workdir:     repo,
 					Workflow:    "WORKFLOW.md",
 					WorkflowRef: "refs/heads/newer-setup",
@@ -2578,6 +2607,10 @@ func TestRunnerSetupRetainsBoundedRedactedDiagnostics(t *testing.T) {
 		runWorkflowSourceGit(t, repo, "commit", "-m", "add filtered checkout fixture")
 		runWorkflowSourceGit(t, repo, "checkout", baseHead)
 
+		secretFile := filepath.Join(t.TempDir(), "filter-secret.txt")
+		if err := os.WriteFile(secretFile, []byte("sample9\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
 		filterScript := filepath.Join(t.TempDir(), "fail-filter.sh")
 		filterBody := strings.Join([]string{
 			"#!/bin/sh",
@@ -2585,6 +2618,7 @@ func TestRunnerSetupRetainsBoundedRedactedDiagnostics(t *testing.T) {
 			"echo 'API_KEY=filter-secret-val' >&2",
 			"echo 'Authorization: Bearer filter-bearer-val' >&2",
 			"echo 'clone https://alice:filterpass@example.com/org/repo.git' >&2",
+			"cat " + secretFile + " >&2",
 			"echo 'Error: FILTER_CHECKOUT_BOOM' >&2",
 			"exit 1",
 		}, "\n") + "\n"
@@ -2609,21 +2643,21 @@ func TestRunnerSetupRetainsBoundedRedactedDiagnostics(t *testing.T) {
 			t.Fatal("expected checkout failure")
 		}
 		msg := err.Error()
-		if !strings.Contains(msg, "FILTER_CHECKOUT_BOOM") {
-			t.Fatalf("error missing checkout diagnostic tail: %q", msg)
+		if !strings.Contains(msg, "git reset") || !strings.Contains(msg, "external filter failed") {
+			t.Fatalf("error missing git operation or failure classification: %q", msg)
 		}
 		if len(msg) > 2500 {
 			t.Fatalf("checkout error output not bounded: len=%d", len(msg))
 		}
-		for _, secret := range []string{"filter-secret-val", "filter-bearer-val", "filterpass"} {
+		for _, secret := range []string{"filter-secret-val", "filter-bearer-val", "filterpass", "sample9", "FILTER_CHECKOUT_BOOM"} {
 			if strings.Contains(msg, secret) {
-				t.Fatalf("checkout error leaked secret %q: %q", secret, msg)
+				t.Fatalf("checkout error leaked %q: %q", secret, msg)
 			}
 			if strings.Contains(logs.String(), secret) {
-				t.Fatalf("checkout log leaked secret %q: %s", secret, logs.String())
+				t.Fatalf("checkout log leaked %q: %s", secret, logs.String())
 			}
 		}
-		if !strings.Contains(logs.String(), "FILTER_CHECKOUT_BOOM") || !strings.Contains(logs.String(), `"attribution":"instance"`) {
+		if !strings.Contains(logs.String(), "git reset") || !strings.Contains(logs.String(), "external filter failed") || !strings.Contains(logs.String(), `"attribution":"instance"`) {
 			t.Fatalf("log missing bounded checkout diagnostic: %s", logs.String())
 		}
 		if worktrees := runWorkflowSourceGit(t, repo, "worktree", "list", "--porcelain"); strings.Contains(worktrees, "detent-runner-setup-") {
@@ -2659,6 +2693,7 @@ func TestRunnerSetupRetainsBoundedRedactedDiagnostics(t *testing.T) {
 			"echo 'API_KEY=remote-secret-val' >&2",
 			"echo 'Authorization: Bearer remote-bearer-val' >&2",
 			"echo 'remote https://alice:remotepass@example.com/org/repo.git' >&2",
+			"echo 'sample9' >&2",
 			"echo 'Error: REMOTE_TRANSPORT_BOOM' >&2",
 			"exit 1",
 		}, "\n") + "\n"
@@ -2682,21 +2717,21 @@ func TestRunnerSetupRetainsBoundedRedactedDiagnostics(t *testing.T) {
 			t.Fatal("expected workflow resolution failure")
 		}
 		msg := err.Error()
-		if !strings.Contains(msg, "REMOTE_TRANSPORT_BOOM") {
-			t.Fatalf("error missing remote diagnostic tail: %q", msg)
+		if !strings.Contains(msg, "git ls-remote") || !strings.Contains(msg, "could not read from remote repository") {
+			t.Fatalf("error missing git operation or remote classification: %q", msg)
 		}
 		if len(msg) > 2500 {
 			t.Fatalf("remote error output not bounded: len=%d", len(msg))
 		}
-		for _, secret := range []string{"remote-secret-val", "remote-bearer-val", "remotepass"} {
+		for _, secret := range []string{"remote-secret-val", "remote-bearer-val", "remotepass", "sample9", "REMOTE_TRANSPORT_BOOM"} {
 			if strings.Contains(msg, secret) {
-				t.Fatalf("remote error leaked secret %q: %q", secret, msg)
+				t.Fatalf("remote error leaked %q: %q", secret, msg)
 			}
 			if strings.Contains(logs.String(), secret) {
-				t.Fatalf("remote log leaked secret %q: %s", secret, logs.String())
+				t.Fatalf("remote log leaked %q: %s", secret, logs.String())
 			}
 		}
-		if !strings.Contains(logs.String(), "REMOTE_TRANSPORT_BOOM") || !strings.Contains(logs.String(), `"attribution":"instance"`) {
+		if !strings.Contains(logs.String(), "git ls-remote") || !strings.Contains(logs.String(), "could not read from remote repository") || !strings.Contains(logs.String(), `"attribution":"instance"`) {
 			t.Fatalf("log missing bounded remote diagnostic: %s", logs.String())
 		}
 	})

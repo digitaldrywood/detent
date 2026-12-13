@@ -165,8 +165,11 @@ func TestRunWorkflowGitBoundsInheritedOutputPipe(t *testing.T) {
 					t.Fatalf("runWorkflowGit() error = %v, want exit code %d", got.err, tt.exitCode)
 				}
 			}
-			if !strings.Contains(got.err.Error(), "workflow git stdout") || !strings.Contains(got.err.Error(), "workflow git stderr") {
-				t.Fatalf("runWorkflowGit() error = %q, want captured stdout and stderr", got.err)
+			if !strings.Contains(got.err.Error(), "not a git repository") || !strings.Contains(got.err.Error(), "could not read from remote repository") {
+				t.Fatalf("runWorkflowGit() error = %q, want classified stdout and stderr diagnostics", got.err)
+			}
+			if strings.Contains(got.err.Error(), "unlabeled-helper-secret-9") {
+				t.Fatalf("runWorkflowGit() error = %q, leaked unlabeled output", got.err)
 			}
 			if got.output != nil {
 				t.Fatalf("runWorkflowGit() output = %q, want nil on error", got.output)
@@ -650,8 +653,9 @@ func runWorkflowGitParentHelper() int {
 		_ = procgroup.TerminateTree(cmd, procgroup.GroupID(cmd))
 		return 4
 	}
-	fmt.Fprintln(os.Stdout, "workflow git stdout")
-	fmt.Fprintln(os.Stderr, "workflow git stderr")
+	fmt.Fprintln(os.Stdout, "fatal: not a git repository")
+	fmt.Fprintln(os.Stderr, "unlabeled-helper-secret-9")
+	fmt.Fprintln(os.Stderr, "fatal: Could not read from remote repository.")
 	exitCode, err := strconv.Atoi(os.Getenv(workflowGitHelperExitCodeEnv))
 	if err != nil {
 		return 5

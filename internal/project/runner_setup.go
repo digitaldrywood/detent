@@ -1248,7 +1248,8 @@ func runRunnerSetupGit(ctx context.Context, dir string, args ...string) error {
 	cmd := exec.CommandContext(ctx, "git")
 	cmd.Args = append([]string{"git", "-C", dir}, args...)
 	cmd.WaitDelay = workflowGitWaitDelay
-	output := newRunnerSetupOutput(os.Environ())
+	cmd.Env = runnerSetupGitEnv()
+	output := newRunnerSetupOutput(cmd.Env)
 	cmd.Stdout = output
 	cmd.Stderr = output
 	if err := cmd.Run(); err != nil {
@@ -1261,14 +1262,13 @@ func runRunnerSetupGitCommand(ctx context.Context, env []string, args ...string)
 	cmd := exec.CommandContext(ctx, "git")
 	cmd.Args = append([]string{"git"}, args...)
 	cmd.WaitDelay = workflowGitWaitDelay
-	scrubEnv := env
 	if len(env) > 0 {
 		cmd.Env = env
 	} else {
-		scrubEnv = os.Environ()
+		cmd.Env = runnerSetupGitEnv()
 	}
 	var stdout bytes.Buffer
-	stderr := newRunnerSetupOutput(scrubEnv)
+	stderr := newRunnerSetupOutput(cmd.Env)
 	cmd.Stdout = &stdout
 	cmd.Stderr = stderr
 	if err := cmd.Run(); err != nil {
@@ -1277,26 +1277,42 @@ func runRunnerSetupGitCommand(ctx context.Context, env []string, args ...string)
 	return stdout.Bytes(), nil
 }
 
-func runnerSetupGitEnvWithIndex(indexPath string) []string {
+func runnerSetupGitEnv(extra ...string) []string {
 	base := os.Environ()
-	env := make([]string, 0, len(base)+1)
+	env := make([]string, 0, len(base)+len(extra))
 	for _, entry := range base {
 		key, _, _ := strings.Cut(entry, "=")
-		switch key {
-		case "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES":
+		switch strings.ToUpper(key) {
+		case "GIT_DIR",
+			"GIT_WORK_TREE",
+			"GIT_INDEX_FILE",
+			"GIT_COMMON_DIR",
+			"GIT_OBJECT_DIRECTORY",
+			"GIT_ALTERNATE_OBJECT_DIRECTORIES",
+			"GIT_REPLACE_REF_BASE",
+			"GIT_GRAFT_FILE",
+			"GIT_NAMESPACE",
+			"GIT_SUPER_PREFIX",
+			"GIT_PREFIX",
+			"GIT_SHALLOW_FILE":
 			continue
 		}
 		env = append(env, entry)
 	}
-	return append(env, "GIT_INDEX_FILE="+indexPath)
+	return append(env, extra...)
+}
+
+func runnerSetupGitEnvWithIndex(indexPath string) []string {
+	return runnerSetupGitEnv("GIT_INDEX_FILE=" + indexPath)
 }
 
 func runRunnerSetupGitOutput(ctx context.Context, dir string, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, "git")
 	cmd.Args = append([]string{"git", "-C", dir}, args...)
 	cmd.WaitDelay = workflowGitWaitDelay
+	cmd.Env = runnerSetupGitEnv()
 	var stdout bytes.Buffer
-	stderr := newRunnerSetupOutput(os.Environ())
+	stderr := newRunnerSetupOutput(cmd.Env)
 	cmd.Stdout = &stdout
 	cmd.Stderr = stderr
 	if err := cmd.Run(); err != nil {
@@ -1308,7 +1324,7 @@ func runRunnerSetupGitOutput(ctx context.Context, dir string, args ...string) ([
 func formatRunnerSetupGitError(ctx context.Context, args []string, err error, rawOutput string) error {
 	op := runnerSetupGitOp(args)
 	joined := errors.Join(err, ctx.Err())
-	detail := sanitizeRunnerSetupOutput(rawOutput)
+	detail := classifyRunnerSetupGitFailure(sanitizeRunnerSetupOutput(rawOutput))
 	switch {
 	case op != "" && detail != "":
 		return fmt.Errorf("git %s: %w: %s", op, joined, detail)
@@ -1321,9 +1337,182 @@ func formatRunnerSetupGitError(ctx context.Context, args []string, err error, ra
 	}
 }
 
+type runnerSetupGitFailurePattern struct {
+	label string
+	match func(lower string) bool
+}
+
+var runnerSetupGitFailurePatterns = []runnerSetupGitFailurePattern{
+	{
+		label: "external filter failed",
+		match: func(lower string) bool {
+			return strings.Contains(lower, "external filter") ||
+				strings.Contains(lower, "smudge filter") ||
+				strings.Contains(lower, "clean filter") ||
+				strings.Contains(lower, "filter process")
+		},
+	},
+	{
+		label: "authentication failed",
+		match: func(lower string) bool {
+			return strings.Contains(lower, "authentication failed") ||
+				strings.Contains(lower, "could not read username") ||
+				strings.Contains(lower, "could not read password") ||
+				strings.Contains(lower, "terminal prompts disabled")
+		},
+	},
+	{
+		label: "could not read from remote repository",
+		match: func(lower string) bool {
+			return strings.Contains(lower, "could not read from remote repository")
+		},
+	},
+	{
+		label: "remote repository not found",
+		match: func(lower string) bool {
+			return strings.Contains(lower, "repository not found") ||
+				strings.Contains(lower, "does not appear to be a git repository")
+		},
+	},
+	{
+		label: "remote transport failed",
+		match: func(lower string) bool {
+			return strings.Contains(lower, "unable to access") ||
+				strings.Contains(lower, "could not resolve host") ||
+				strings.Contains(lower, "failed to connect") ||
+				strings.Contains(lower, "connection refused") ||
+				strings.Contains(lower, "connection timed out") ||
+				strings.Contains(lower, "connection reset")
+		},
+	},
+	{
+		label: "remote protocol error",
+		match: func(lower string) bool {
+			return strings.Contains(lower, "protocol error") ||
+				strings.Contains(lower, "unexpected disconnect") ||
+				strings.Contains(lower, "early eof") ||
+				strings.Contains(lower, "the remote end hung up unexpectedly")
+		},
+	},
+	{
+		label: "not a git repository",
+		match: func(lower string) bool {
+			return strings.Contains(lower, "not a git repository")
+		},
+	},
+	{
+		label: "dubious repository ownership",
+		match: func(lower string) bool {
+			return strings.Contains(lower, "dubious ownership")
+		},
+	},
+	{
+		label: "invalid revision or ref",
+		match: func(lower string) bool {
+			return strings.Contains(lower, "not a valid object name") ||
+				strings.Contains(lower, "needed a single revision") ||
+				strings.Contains(lower, "bad revision") ||
+				strings.Contains(lower, "unknown revision") ||
+				strings.Contains(lower, "ambiguous argument")
+		},
+	},
+	{
+		label: "path not found in revision",
+		match: func(lower string) bool {
+			return strings.Contains(lower, "does not exist in") ||
+				strings.Contains(lower, "exists on disk, but not in") ||
+				(strings.Contains(lower, "pathspec") && strings.Contains(lower, "did not match"))
+		},
+	},
+	{
+		label: "missing or corrupt git object",
+		match: func(lower string) bool {
+			return strings.Contains(lower, "bad object") ||
+				strings.Contains(lower, "invalid object") ||
+				strings.Contains(lower, "missing blob") ||
+				strings.Contains(lower, "missing tree") ||
+				strings.Contains(lower, "corrupt")
+		},
+	},
+	{
+		label: "branch already checked out in another worktree",
+		match: func(lower string) bool {
+			return strings.Contains(lower, "already checked out") ||
+				strings.Contains(lower, "already used by worktree")
+		},
+	},
+	{
+		label: "worktree path already registered",
+		match: func(lower string) bool {
+			return strings.Contains(lower, "already exists") &&
+				(strings.Contains(lower, "worktree") || strings.Contains(lower, "already registered"))
+		},
+	},
+	{
+		label: "repository lock file exists",
+		match: func(lower string) bool {
+			return strings.Contains(lower, "index.lock") ||
+				strings.Contains(lower, "another git process seems to be running") ||
+				(strings.Contains(lower, "unable to create") && strings.Contains(lower, ".lock"))
+		},
+	},
+	{
+		label: "permission denied",
+		match: func(lower string) bool {
+			return strings.Contains(lower, "permission denied")
+		},
+	},
+	{
+		label: "no space left on device",
+		match: func(lower string) bool {
+			return strings.Contains(lower, "no space left on device")
+		},
+	},
+	{
+		label: "checkout failed",
+		match: func(lower string) bool {
+			return strings.Contains(lower, "unable to checkout") ||
+				strings.Contains(lower, "could not reset index file") ||
+				strings.Contains(lower, "cannot create directory")
+		},
+	},
+	{
+		label: "failed to start git subprocess",
+		match: func(lower string) bool {
+			return strings.Contains(lower, "unable to fork") ||
+				strings.Contains(lower, "cannot spawn")
+		},
+	},
+	{
+		label: "invalid git config",
+		match: func(lower string) bool {
+			return strings.Contains(lower, "bad config") ||
+				strings.Contains(lower, "unable to read config")
+		},
+	},
+}
+
+func classifyRunnerSetupGitFailure(sanitized string) string {
+	if sanitized == "" {
+		return ""
+	}
+	lower := strings.ToLower(sanitized)
+	var labels []string
+	for _, pattern := range runnerSetupGitFailurePatterns {
+		if pattern.match(lower) {
+			labels = append(labels, pattern.label)
+			if len(labels) == 3 {
+				break
+			}
+		}
+	}
+	return strings.Join(labels, "; ")
+}
+
 func runnerSetupGitOp(args []string) string {
 	for i := 0; i < len(args); i++ {
-		if args[i] == "-c" {
+		switch args[i] {
+		case "-c", "-C", "--git-dir", "--work-tree", "--namespace", "--config-env":
 			i++
 			continue
 		}
@@ -1590,6 +1779,7 @@ func runnerSetupIsUnbornBranch(ctx context.Context, dir string) bool {
 	cmd := exec.CommandContext(ctx, "git")
 	cmd.Args = []string{"git", "-C", dir, "rev-parse", "--verify", "--quiet", ref}
 	cmd.WaitDelay = workflowGitWaitDelay
+	cmd.Env = runnerSetupGitEnv()
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -1773,9 +1963,16 @@ func prepareRunnerSetupRevisionCheckout(ctx context.Context, repoDir, gitCommonD
 		cleanupManagedRunnerSetupWorktree(ctx, repoDir, worktreeDir, gitCommonDir, worktreeAdminDir, logger)
 	}
 
-	if err := runRunnerSetupGit(ctx, worktreeDir, "-c", "core.hooksPath="+os.DevNull, "-c", "core.sparseCheckout=false", "reset", "--hard", revision); err != nil {
+	var resetErr error
+	if worktreeAdminDir != "" {
+		resetEnv := runnerSetupGitEnvWithIndex(filepath.Join(worktreeAdminDir, "index"))
+		_, resetErr = runRunnerSetupGitCommand(ctx, resetEnv, "-C", worktreeDir, "--git-dir="+worktreeAdminDir, "--work-tree="+worktreeDir, "-c", "core.hooksPath="+os.DevNull, "-c", "core.sparseCheckout=false", "reset", "--hard", revision)
+	} else {
+		resetErr = runRunnerSetupGit(ctx, worktreeDir, "-c", "core.hooksPath="+os.DevNull, "-c", "core.sparseCheckout=false", "reset", "--hard", revision)
+	}
+	if resetErr != nil {
 		cleanup()
-		return "", nil, fmt.Errorf("prepare runner project setup checkout: %w", err)
+		return "", nil, fmt.Errorf("prepare runner project setup checkout: %w", resetErr)
 	}
 
 	if err := materializeRunnerSetupSubmodules(ctx, repoDir, gitCommonDir, worktreeDir, revision, 0, logger); err != nil {
