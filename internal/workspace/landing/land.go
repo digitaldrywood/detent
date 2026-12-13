@@ -724,7 +724,12 @@ func (h *Host) RemoveLandingWorktree(ctx context.Context, workspacePath, staging
 		return err
 	}
 	if _, err := runGitAt(ctx, workspacePath, "worktree", "remove", "--force", staging); err != nil {
-		h.Logger.Warn("landing worktree not removed by git", "path", staging, "error", err)
+		if h.Logger != nil {
+			h.Logger.Warn("landing worktree not removed by git", "path", staging, "error", err)
+		}
+		if _, verifyErr := verifyMatchingLandingAdminDir(sourceCommonDir, adminName, staging); verifyErr != nil {
+			return errors.Join(err, verifyErr)
+		}
 		if checkoutExists {
 			currentInfo, curStatErr := os.Lstat(staging)
 			if curStatErr == nil {
@@ -808,6 +813,50 @@ func matchingLandingAdminName(sourceCommonDir, staging string) (string, error) {
 	return adminName, nil
 }
 
+func verifyMatchingLandingAdminDirInRoot(adminRoot *os.Root, adminName, staging string) (bool, error) {
+	if _, err := adminRoot.Lstat(adminName); errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	} else if err != nil {
+		return false, fmt.Errorf("inspect landing worktree registration %s: %w", adminName, err)
+	}
+	if _, lockErr := adminRoot.Lstat(filepath.Join(adminName, "locked")); lockErr == nil {
+		return true, fmt.Errorf("landing worktree registration %s is locked", adminName)
+	} else if !errors.Is(lockErr, os.ErrNotExist) {
+		return true, fmt.Errorf("inspect landing worktree lock %s: %w", adminName, lockErr)
+	}
+	gitdirBytes, err := adminRoot.ReadFile(filepath.Join(adminName, "gitdir"))
+	if err != nil {
+		return true, fmt.Errorf("read landing worktree registration %s gitdir: %w", adminName, err)
+	}
+	recorded := filepath.Clean(strings.TrimSpace(string(gitdirBytes)))
+	want := filepath.Join(filepath.Clean(staging), ".git")
+	if resolved, err := filepath.EvalSymlinks(filepath.Dir(recorded)); err == nil {
+		recorded = filepath.Join(resolved, filepath.Base(recorded))
+	}
+	if resolved, err := filepath.EvalSymlinks(filepath.Dir(want)); err == nil {
+		want = filepath.Join(resolved, filepath.Base(want))
+	}
+	if filepath.Clean(recorded) != filepath.Clean(want) {
+		return true, fmt.Errorf("landing worktree registration %s does not match %s", adminName, staging)
+	}
+	return true, nil
+}
+
+func verifyMatchingLandingAdminDir(sourceCommonDir, adminName, staging string) (exists bool, returnErr error) {
+	worktreesDir := filepath.Join(filepath.Clean(sourceCommonDir), "worktrees")
+	adminRoot, err := os.OpenRoot(worktreesDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("open worktrees admin dir: %w", err)
+	}
+	defer func() {
+		returnErr = errors.Join(returnErr, adminRoot.Close())
+	}()
+	return verifyMatchingLandingAdminDirInRoot(adminRoot, adminName, staging)
+}
+
 func removeMatchingLandingAdminDir(sourceCommonDir, adminName, staging string) (returnErr error) {
 	worktreesDir := filepath.Join(filepath.Clean(sourceCommonDir), "worktrees")
 	adminRoot, err := os.OpenRoot(worktreesDir)
@@ -820,30 +869,9 @@ func removeMatchingLandingAdminDir(sourceCommonDir, adminName, staging string) (
 	defer func() {
 		returnErr = errors.Join(returnErr, adminRoot.Close())
 	}()
-	if _, err := adminRoot.Lstat(adminName); errors.Is(err, os.ErrNotExist) {
-		return nil
-	} else if err != nil {
-		return fmt.Errorf("inspect landing worktree registration %s: %w", adminName, err)
-	}
-	if _, lockErr := adminRoot.Lstat(filepath.Join(adminName, "locked")); lockErr == nil {
-		return fmt.Errorf("landing worktree registration %s is locked", adminName)
-	} else if !errors.Is(lockErr, os.ErrNotExist) {
-		return fmt.Errorf("inspect landing worktree lock %s: %w", adminName, lockErr)
-	}
-	gitdirBytes, err := adminRoot.ReadFile(filepath.Join(adminName, "gitdir"))
-	if err != nil {
-		return fmt.Errorf("read landing worktree registration %s gitdir: %w", adminName, err)
-	}
-	recorded := filepath.Clean(strings.TrimSpace(string(gitdirBytes)))
-	want := filepath.Join(filepath.Clean(staging), ".git")
-	if resolved, err := filepath.EvalSymlinks(filepath.Dir(recorded)); err == nil {
-		recorded = filepath.Join(resolved, filepath.Base(recorded))
-	}
-	if resolved, err := filepath.EvalSymlinks(filepath.Dir(want)); err == nil {
-		want = filepath.Join(resolved, filepath.Base(want))
-	}
-	if filepath.Clean(recorded) != filepath.Clean(want) {
-		return fmt.Errorf("landing worktree registration %s does not match %s", adminName, staging)
+	exists, err := verifyMatchingLandingAdminDirInRoot(adminRoot, adminName, staging)
+	if err != nil || !exists {
+		return err
 	}
 	return adminRoot.RemoveAll(adminName)
 }

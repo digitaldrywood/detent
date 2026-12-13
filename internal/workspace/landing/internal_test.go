@@ -205,7 +205,7 @@ func newTestRemovalHost(root, source string, logger *slog.Logger) *Host {
 }
 
 func TestLandingRemovalFailure(t *testing.T) {
-	testLandingRemovalFailure(t, []string{"locked"})
+	testLandingRemovalFailure(t, []string{"locked", "locked after registration check"})
 }
 
 func testLandingRemovalFailure(t *testing.T, modes []string) {
@@ -228,9 +228,21 @@ func testLandingRemovalFailure(t *testing.T, modes []string) {
 			gitfixture.Git(t, source, "worktree", "add", "--detach", path, head)
 			var logs bytes.Buffer
 			host := newTestRemovalHost(root, source, slog.New(slog.NewTextHandler(&logs, nil)))
-			if mode == "locked" {
+			switch mode {
+			case "locked":
 				gitfixture.Git(t, source, "worktree", "lock", path)
-			} else {
+			case "locked after registration check":
+				baseRunGit := host.RunGit
+				locked := false
+				host.RunGit = func(ctx context.Context, args ...string) (string, error) {
+					out, err := baseRunGit(ctx, args...)
+					if err == nil && !locked && len(args) >= 2 && args[0] == "worktree" && args[1] == "list" {
+						locked = true
+						gitfixture.Git(t, source, "worktree", "lock", path)
+					}
+					return out, err
+				}
+			default:
 				realGit, err := exec.LookPath("git")
 				if err != nil {
 					t.Fatal(err)
@@ -244,12 +256,23 @@ func testLandingRemovalFailure(t *testing.T, modes []string) {
 				t.Setenv("PATH", wrapper+string(os.PathListSeparator)+os.Getenv("PATH"))
 			}
 			err := host.RemoveLandingWorktree(t.Context(), source, path)
-			if mode == "locked" {
+			if mode == "locked" || mode == "locked after registration check" {
 				if err == nil {
 					t.Fatal("locked worktree removed")
 				}
 				if _, err := os.Stat(path); err != nil {
-					t.Fatal(err)
+					t.Fatalf("locked worktree checkout was deleted: %v", err)
+				}
+				if listed := gitfixture.Git(t, source, "worktree", "list", "--porcelain"); !strings.Contains(listed, filepath.ToSlash(path)) {
+					t.Fatalf("locked worktree registration was removed:\n%s", listed)
+				}
+				if mode == "locked after registration check" {
+					if !strings.Contains(err.Error(), "locked") {
+						t.Fatalf("expected locked error, got %v", err)
+					}
+					if !strings.Contains(logs.String(), "landing worktree not removed by git") {
+						t.Fatalf("expected git removal failure log, got %s", &logs)
+					}
 				}
 				return
 			}
