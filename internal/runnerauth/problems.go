@@ -146,13 +146,13 @@ func sameProblem(a, b Problem) bool {
 }
 
 const (
-	problemSecretKeyName           = `(?:[a-z0-9_]*(?:token|secret|password|passphrase|passwd|private[_-]?key|api[_-]?key|credential)[a-z0-9_]*|[a-z0-9_]*_auth|(?:proxy[_-])?authorization|(?:set[_-])?cookie)`
+	problemSecretKeyName           = `(?:[a-z0-9_]*(?:token|secret|password|passphrase|passwd|private[_-]?key|api[_-]?key|credential)[a-z0-9_]*|[a-z0-9_]*_auth|[a-z0-9_]+[_-]pwd[a-z0-9_]*|(?:proxy[_-])?authorization|(?:set[_-])?cookie)`
 	problemAuthScalarKeyName       = `\bauth\b`
 	problemSecretHeaderField       = `(?:name|key|header)`
-	problemSecretHeaderName        = `(?:(?:proxy[_-])?authorization|(?:set[_-])?cookie|[a-z0-9_-]*(?:token|secret|password|passphrase|passwd|private[_-]?key|api[_-]?key|credential)[a-z0-9_-]*)`
+	problemSecretHeaderName        = `(?:(?:proxy[_-])?authorization|(?:set[_-])?cookie|[a-z0-9_-]*(?:token|secret|password|passphrase|passwd|private[_-]?key|api[_-]?key|credential)[a-z0-9_-]*|[a-z0-9_-]+[_-]pwd[a-z0-9_-]*)`
 	problemSecretHeaderValue       = `(?:"` + problemSecretHeaderName + `"|'` + problemSecretHeaderName + `'|` + problemSecretHeaderName + `\b)`
 	problemSecretHeaderRecordValue = `(?:` + problemSecretStructuredArray + `|` + problemSecretDoubleQuoted + `|` + problemSecretSingleQuoted + `|[^\s"'\\,}\]]+)`
-	problemSecretFlagName          = `(?:[a-z_-]*(?:token|secret|password|passphrase|passwd|private[_-]?key|api[_-]?key|credential)[a-z_-]*|[a-z_-]*_auth)`
+	problemSecretFlagName          = `(?:[a-z_-]*(?:token|secret|password|passphrase|passwd|private[_-]?key|api[_-]?key|credential)[a-z_-]*|[a-z_-]*_auth|[a-z_-]+[_-]pwd[a-z_-]*)`
 	problemSecretSingleQuoted      = `(?:'[^']*'|'[^'\r\n]*)`
 	problemSecretDoubleQuoted      = `(?:"(?:\\[\s\S]|[^"\\])*"|"(?:\\[^\r\n]|[^"\\\r\n])*)`
 	problemSecretShellTail         = `(?:\\[^\r\n]|` + problemSecretSingleQuoted + `|` + problemSecretDoubleQuoted + `|[^\s"'\\]+)*`

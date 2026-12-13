@@ -1847,6 +1847,11 @@ func TestRunnerSetupRetainsBoundedRedactedDiagnostics(t *testing.T) {
 				payload:   "PWD=lead-pass;App=runner;DSN=example\nError: MODULE_NOT_FOUND\n",
 				forbidden: []string{"lead-pass"},
 			},
+			{
+				name:      "MYSQL_PWD environment assignment",
+				payload:   "MYSQL_PWD=fixture\nError: MODULE_NOT_FOUND\n",
+				forbidden: []string{"fixture"},
+			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				root := t.TempDir()

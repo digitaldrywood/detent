@@ -343,6 +343,23 @@ func TestProblemDetails(t *testing.T) {
 			input:    "PWD=/tmp/example-workspace; echo ok\nError: MODULE_NOT_FOUND",
 			required: "PWD=/tmp/example-workspace",
 		},
+		{
+			name:     "Unix OLDPWD environment variable preserved",
+			input:    "OLDPWD=/tmp/example-prev\nError: MODULE_NOT_FOUND",
+			required: "OLDPWD=/tmp/example-prev",
+		},
+		{
+			name:      "MYSQL_PWD environment assignment",
+			input:     "MYSQL_PWD=fixture\nError: MODULE_NOT_FOUND",
+			forbidden: []string{"fixture"},
+			required:  "MODULE_NOT_FOUND",
+		},
+		{
+			name:      "prefixed pwd key and flag",
+			input:     "mysql-pwd: fixture1\ncli --db-pwd fixture2\nError: MODULE_NOT_FOUND",
+			forbidden: []string{"fixture1", "fixture2"},
+			required:  "MODULE_NOT_FOUND",
+		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			p := SanitizeProblem(Problem{ErrorOutput: test.input, Check: test.input})
