@@ -398,6 +398,12 @@ func TestProblemDetails(t *testing.T) {
 			forbidden: []string{"sample9", "rolepw9", "embed9"},
 			required:  "MODULE_NOT_FOUND",
 		},
+		{
+			name:      "PostgreSQL pgpass prefixed multiword password",
+			input:     "notice db:5432:app:user:first second\nError: MODULE_NOT_FOUND",
+			forbidden: []string{"first", "second"},
+			required:  "MODULE_NOT_FOUND",
+		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			p := SanitizeProblem(Problem{ErrorOutput: test.input, Check: test.input})

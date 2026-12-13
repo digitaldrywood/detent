@@ -782,6 +782,115 @@ func TestRunnerSetupSelectedCheckoutAndReuse(t *testing.T) {
 		}
 	})
 
+	t.Run("legacy unreadable existing commit rejects local fallback", func(t *testing.T) {
+		writeFile := func(dir, rel, content string) {
+			t.Helper()
+			full := filepath.Join(dir, rel)
+			if err := os.MkdirAll(filepath.Dir(full), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		repo := initWorkflowSourceRepo(t)
+		sentinel := filepath.Join(t.TempDir(), "unreadable-commit-ran")
+		writeFile(repo, "WORKFLOW.md", "---\ntracker:\n  kind: hub_native\nhooks:\n  runner_setup: tools/scripts/runner-setup.sh\n  shell: sh\n---\nRun work.\n")
+		writeFile(repo, "tools/scripts/runner-setup.sh", "#!/bin/sh\nset -eu\nprintf 'ran\\n' > "+sentinel+"\n")
+		runWorkflowSourceGit(t, repo, "add", "WORKFLOW.md", "tools/scripts/runner-setup.sh")
+		runWorkflowSourceGit(t, repo, "commit", "-m", "commit hook")
+		headSHA := strings.TrimSpace(runWorkflowSourceGit(t, repo, "rev-parse", "HEAD"))
+		objPath := filepath.Join(repo, ".git", "objects", headSHA[:2], headSHA[2:])
+		if err := os.Remove(objPath); err != nil {
+			t.Fatalf("remove commit object %s: %v", objPath, err)
+		}
+
+		cfg := globalconfig.Project{
+			ID:       "project-legacy-unreadable-commit",
+			Workdir:  repo,
+			Workflow: filepath.Join(repo, "WORKFLOW.md"),
+		}
+		setup := NewRunnerSetup("runner-one", &memoryRunnerSetupStore{}, nil)
+		if err := setup.Prepare(t.Context(), cfg); err == nil {
+			t.Fatal("Prepare succeeded despite unreadable existing commit object")
+		}
+		if _, statErr := os.Stat(sentinel); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("hook wrote sentinel despite unreadable commit (stat err = %v)", statErr)
+		}
+
+		unbornRepo := t.TempDir()
+		runWorkflowSourceGit(t, unbornRepo, "init")
+		unbornSentinel := filepath.Join(t.TempDir(), "unborn-branch-ran")
+		writeFile(unbornRepo, "WORKFLOW.md", "---\ntracker:\n  kind: hub_native\nhooks:\n  runner_setup: tools/scripts/runner-setup.sh\n  shell: sh\n---\nRun work.\n")
+		writeFile(unbornRepo, "tools/scripts/runner-setup.sh", "#!/bin/sh\nset -eu\nprintf 'unborn\\n' > "+unbornSentinel+"\n")
+		unbornCfg := globalconfig.Project{
+			ID:       "project-legacy-unborn-branch",
+			Workdir:  unbornRepo,
+			Workflow: filepath.Join(unbornRepo, "WORKFLOW.md"),
+		}
+		if err := setup.Prepare(t.Context(), unbornCfg); err != nil {
+			t.Fatalf("Prepare on confirmed unborn branch failed: %v", err)
+		}
+		if got, readErr := os.ReadFile(unbornSentinel); readErr != nil || string(got) != "unborn\n" {
+			t.Fatalf("unborn branch sentinel = %q, err = %v; want %q", got, readErr, "unborn\n")
+		}
+	})
+
+	t.Run("legacy hook inside initialized submodule uses pinned commit", func(t *testing.T) {
+		writeFile := func(dir, rel, content string) {
+			t.Helper()
+			full := filepath.Join(dir, rel)
+			if err := os.MkdirAll(filepath.Dir(full), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		subRepo := initWorkflowSourceRepo(t)
+		committedSentinel := filepath.Join(t.TempDir(), "submodule-hook-committed")
+		writeFile(subRepo, "setup.sh", "#!/bin/sh\nset -eu\nprintf 'pinned-submodule-hook\\n' >> "+committedSentinel+"\n")
+		runWorkflowSourceGit(t, subRepo, "add", "setup.sh")
+		runWorkflowSourceGit(t, subRepo, "commit", "-m", "add submodule setup hook")
+
+		repo := initWorkflowSourceRepo(t)
+		writeFile(repo, "WORKFLOW.md", "---\ntracker:\n  kind: hub_native\nhooks:\n  runner_setup: tools/setup.sh\n  shell: sh\n---\nRun work.\n")
+		runWorkflowSourceGit(t, repo, "-c", "protocol.file.allow=always", "submodule", "add", subRepo, "tools")
+		runWorkflowSourceGit(t, repo, "add", "WORKFLOW.md", ".gitmodules", "tools")
+		runWorkflowSourceGit(t, repo, "commit", "-m", "commit legacy hook inside submodule")
+
+		dirtySentinel := filepath.Join(t.TempDir(), "submodule-hook-dirty")
+		dirtyContent := "#!/bin/sh\nset -eu\nprintf 'dirty-submodule-hook\\n' >> " + dirtySentinel + "\n"
+		writeFile(repo, "tools/setup.sh", dirtyContent)
+
+		cfg := globalconfig.Project{
+			ID:       "project-legacy-submodule-hook",
+			Workdir:  repo,
+			Workflow: filepath.Join(repo, "WORKFLOW.md"),
+		}
+		setup := NewRunnerSetup("runner-one", &memoryRunnerSetupStore{}, nil)
+		if err := setup.Prepare(t.Context(), cfg); err != nil {
+			t.Fatalf("Prepare with legacy submodule hook failed: %v", err)
+		}
+		if got, readErr := os.ReadFile(committedSentinel); readErr != nil || string(got) != "pinned-submodule-hook\n" {
+			t.Fatalf("committed submodule hook output = %q, err = %v; want %q", got, readErr, "pinned-submodule-hook\n")
+		}
+		if _, statErr := os.Stat(dirtySentinel); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("dirty bootstrap submodule hook executed (stat err = %v)", statErr)
+		}
+		if got, readErr := os.ReadFile(filepath.Join(repo, "tools", "setup.sh")); readErr != nil || string(got) != dirtyContent {
+			t.Fatalf("dirty bootstrap submodule hook was modified: %q, err = %v; want %q", got, readErr, dirtyContent)
+		}
+		if err := setup.Prepare(t.Context(), cfg); err != nil {
+			t.Fatalf("second Prepare with legacy submodule hook failed: %v", err)
+		}
+		if got, readErr := os.ReadFile(committedSentinel); readErr != nil || strings.Count(string(got), "\n") != 1 {
+			t.Fatalf("submodule hook ran more than once on reuse: %q, err = %v", got, readErr)
+		}
+	})
+
 	t.Run("matching head with ignored local helper absent from commit", func(t *testing.T) {
 		repo := initWorkflowSourceRepo(t)
 		writeFile := func(dir, rel, content string) {
@@ -2242,6 +2351,11 @@ func TestRunnerSetupRetainsBoundedRedactedDiagnostics(t *testing.T) {
 				payload:   "pgpass entry db:5432: team: role:embed9\nError: MODULE_NOT_FOUND\n",
 				forbidden: []string{"embed9"},
 			},
+			{
+				name:      "PostgreSQL pgpass prefixed multiword password",
+				payload:   "notice db:5432:app:user:first second\nError: MODULE_NOT_FOUND\n",
+				forbidden: []string{"first", "second"},
+			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				root := t.TempDir()
@@ -2570,6 +2684,49 @@ func TestRunnerSetupRetainsBoundedRedactedDiagnostics(t *testing.T) {
 		}
 		if !strings.Contains(logs.String(), "REMOTE_TRANSPORT_BOOM") || !strings.Contains(logs.String(), `"attribution":"instance"`) {
 			t.Fatalf("log missing bounded remote diagnostic: %s", logs.String())
+		}
+	})
+
+	t.Run("failing workflow ref lookup omits raw ref and git args", func(t *testing.T) {
+		repo := initWorkflowSourceRepo(t)
+		longPadding := strings.Repeat("a", 3000)
+		rawRef := "https://alice:refsecret42@example.com/org/repo/" + longPadding
+
+		var logs bytes.Buffer
+		logger := slog.New(slog.NewJSONHandler(&logs, nil))
+		setup := NewRunnerSetup("runner-diag", nil, logger)
+		cfg := globalconfig.Project{
+			ID:          "project-bad-workflow-ref",
+			Workdir:     repo,
+			Workflow:    "WORKFLOW.md",
+			WorkflowRef: rawRef,
+		}
+
+		err := setup.Prepare(t.Context(), cfg)
+		if err == nil {
+			t.Fatal("expected workflow ref resolution failure")
+		}
+		msg := err.Error()
+		logText := logs.String()
+		if !strings.Contains(msg, "git rev-parse") {
+			t.Fatalf("error missing git operation: %q", msg)
+		}
+		if len(msg) > 2500 {
+			t.Fatalf("error not bounded: len=%d", len(msg))
+		}
+		if len(logText) > 3500 {
+			t.Fatalf("log entry not bounded: len=%d", len(logText))
+		}
+		for _, forbidden := range []string{"refsecret42", strings.Repeat("a", 200), "git -C ", "--verify"} {
+			if strings.Contains(msg, forbidden) {
+				t.Fatalf("error leaked %q: %q", forbidden, msg)
+			}
+			if strings.Contains(logText, forbidden) {
+				t.Fatalf("log leaked %q: %s", forbidden, logText)
+			}
+		}
+		if !strings.Contains(logText, "git rev-parse") || !strings.Contains(logText, `"attribution":"instance"`) {
+			t.Fatalf("log missing git operation or instance attribution: %s", logText)
 		}
 	})
 }

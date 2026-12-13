@@ -456,47 +456,22 @@ func redactPGPassLine(line string) string {
 	if strings.Count(line, ":") < 4 {
 		return line
 	}
-	var out strings.Builder
-	changed := false
 	for i := 0; i < len(line); {
 		if line[i] == ' ' || line[i] == '\t' {
-			start := i
 			for i < len(line) && (line[i] == ' ' || line[i] == '\t') {
 				i++
-			}
-			if changed {
-				out.WriteString(line[start:i])
 			}
 			continue
 		}
 		start := i
+		if prefixEnd := pgpassPrefixEnd(line[start:]); prefixEnd > 0 {
+			return line[:start+prefixEnd] + "[redacted]"
+		}
 		for i < len(line) && line[i] != ' ' && line[i] != '\t' {
 			i++
 		}
-		tok := line[start:i]
-		if prefixEnd := pgpassPrefixEnd(tok); prefixEnd > 0 {
-			if !changed {
-				out.WriteString(line[:start])
-				changed = true
-			}
-			out.WriteString(tok[:prefixEnd])
-			out.WriteString("[redacted]")
-		} else if prefixEnd := pgpassPrefixEnd(line[start:]); prefixEnd > 0 {
-			if !changed {
-				out.WriteString(line[:start])
-				changed = true
-			}
-			out.WriteString(line[start : start+prefixEnd])
-			out.WriteString("[redacted]")
-			break
-		} else if changed {
-			out.WriteString(tok)
-		}
 	}
-	if !changed {
-		return line
-	}
-	return out.String()
+	return line
 }
 
 func redactPGPassLines(value string) string {

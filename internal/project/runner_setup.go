@@ -1186,13 +1186,13 @@ func (s *RunnerSetup) Prepare(ctx context.Context, cfg globalconfig.Project) (er
 	)
 	if useWorkflowRef {
 		hashRevision = workflow.Definition.Revision
-		content, err = readRunnerSetupFromRevision(ctx, repoDir, workflow.Definition.Revision, hooks.RunnerSetup)
-		if err != nil {
-			return fmt.Errorf("read runner project setup from workflow ref: %w", err)
-		}
 		gitCommonDir, err = runnerSetupGitCommonDir(ctx, repoDir)
 		if err != nil {
 			return fmt.Errorf("resolve runner project repository: %w", err)
+		}
+		content, err = readRunnerSetupFromRevision(ctx, repoDir, gitCommonDir, workflow.Definition.Revision, hooks.RunnerSetup)
+		if err != nil {
+			return fmt.Errorf("read runner project setup from workflow ref: %w", err)
 		}
 	} else {
 		sourceDir, err := runnerSetupLocalSourceDir(ctx, cfg, workflow.Config, hooks.RunnerSetup)
@@ -1211,7 +1211,7 @@ func (s *RunnerSetup) Prepare(ctx context.Context, cfg globalconfig.Project) (er
 				if headRev == "" {
 					return errors.New("resolve runner project revision: empty revision")
 				}
-				revContent, revErr := readRunnerSetupFromRevision(ctx, sourceDir, headRev, hooks.RunnerSetup)
+				revContent, revErr := readRunnerSetupFromRevision(ctx, sourceDir, commonDir, headRev, hooks.RunnerSetup)
 				if revErr != nil {
 					return fmt.Errorf("read runner project setup from revision: %w", revErr)
 				}
@@ -1220,7 +1220,7 @@ func (s *RunnerSetup) Prepare(ctx context.Context, cfg globalconfig.Project) (er
 				gitCommonDir = commonDir
 				hashRevision = headRev
 				content = revContent
-			} else if _, symErr := runRunnerSetupGitOutput(ctx, sourceDir, "symbolic-ref", "--quiet", "HEAD"); symErr != nil {
+			} else if !runnerSetupIsUnbornBranch(ctx, sourceDir) {
 				return fmt.Errorf("resolve runner project revision: %w", headErr)
 			}
 		}
@@ -1364,8 +1364,34 @@ type runnerSetupTreeEntry struct {
 	oid  string
 }
 
-func lookupRunnerSetupTreeEntry(ctx context.Context, repoDir, revision, treePath string) (runnerSetupTreeEntry, bool, error) {
-	output, err := runRunnerSetupGitOutput(ctx, repoDir, "--literal-pathspecs", "ls-tree", "--full-tree", "-z", revision, "--", treePath)
+func runnerSetupIsUnbornBranch(ctx context.Context, dir string) bool {
+	symOut, err := runRunnerSetupGitOutput(ctx, dir, "symbolic-ref", "--quiet", "HEAD")
+	if err != nil {
+		return false
+	}
+	ref := strings.TrimSpace(string(symOut))
+	if !strings.HasPrefix(ref, "refs/heads/") {
+		return false
+	}
+	cmd := exec.CommandContext(ctx, "git")
+	cmd.Args = []string{"git", "-C", dir, "rev-parse", "--verify", "--quiet", ref}
+	cmd.WaitDelay = workflowGitWaitDelay
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err = cmd.Run()
+	if err == nil || ctx.Err() != nil {
+		return false
+	}
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
+		return false
+	}
+	return len(bytes.TrimSpace(stdout.Bytes())) == 0 && len(bytes.TrimSpace(stderr.Bytes())) == 0
+}
+
+func lookupRunnerSetupTreeEntry(ctx context.Context, gitDir, revision, treePath string) (runnerSetupTreeEntry, bool, error) {
+	output, err := runRunnerSetupGitCommand(ctx, nil, "--git-dir="+gitDir, "--literal-pathspecs", "ls-tree", "--full-tree", "-z", revision, "--", treePath)
 	if err != nil {
 		return runnerSetupTreeEntry{}, false, err
 	}
@@ -1387,21 +1413,26 @@ func lookupRunnerSetupTreeEntry(ctx context.Context, repoDir, revision, treePath
 	return runnerSetupTreeEntry{mode: fields[0], kind: fields[1], oid: fields[2]}, true, nil
 }
 
-func readRunnerSetupFromRevision(ctx context.Context, repoDir, revision, script string) ([]byte, error) {
-	relPath := path.Clean(filepath.ToSlash(script))
+func readRunnerSetupFromRevision(ctx context.Context, repoDir, gitDir, revision, script string) ([]byte, error) {
+	return readRunnerSetupFromGitDir(ctx, repoDir, gitDir, revision, script, script, 0, 0)
+}
+
+func readRunnerSetupFromGitDir(ctx context.Context, sourceDir, gitDir, revision, subPath, script string, depth, hops int) ([]byte, error) {
+	relPath := path.Clean(filepath.ToSlash(subPath))
 	if relPath == "" || relPath == "." || strings.HasPrefix(relPath, "/") || relPath == ".." || strings.HasPrefix(relPath, "../") {
 		return nil, errors.New("runner project setup must remain inside the repository")
 	}
 
-	if entry, ok, err := lookupRunnerSetupTreeEntry(ctx, repoDir, revision, relPath); err != nil {
+	if entry, ok, err := lookupRunnerSetupTreeEntry(ctx, gitDir, revision, relPath); err != nil {
 		return nil, err
 	} else if ok && entry.kind == "blob" && entry.mode != "120000" {
-		return runRunnerSetupGitOutput(ctx, repoDir, "cat-file", "blob", entry.oid)
+		return runRunnerSetupGitCommand(ctx, nil, "--git-dir="+gitDir, "cat-file", "blob", entry.oid)
 	}
 
 	resolved := make([]string, 0, 8)
 	remaining := strings.Split(relPath, "/")
-	hops := 0
+	var namesByPath map[string]string
+	loadedSubmoduleNames := false
 
 	for len(remaining) > 0 {
 		comp := remaining[0]
@@ -1418,7 +1449,7 @@ func readRunnerSetupFromRevision(ctx context.Context, repoDir, revision, script 
 		}
 
 		candidate := strings.Join(append(resolved, comp), "/")
-		entry, ok, err := lookupRunnerSetupTreeEntry(ctx, repoDir, revision, candidate)
+		entry, ok, err := lookupRunnerSetupTreeEntry(ctx, gitDir, revision, candidate)
 		if err != nil {
 			return nil, err
 		}
@@ -1431,7 +1462,7 @@ func readRunnerSetupFromRevision(ctx context.Context, repoDir, revision, script 
 			if hops > runnerSetupMaxSymlinkHops {
 				return nil, fmt.Errorf("resolve runner project setup %s: too many symbolic links", script)
 			}
-			targetBytes, err := runRunnerSetupGitOutput(ctx, repoDir, "cat-file", "blob", entry.oid)
+			targetBytes, err := runRunnerSetupGitCommand(ctx, nil, "--git-dir="+gitDir, "cat-file", "blob", entry.oid)
 			if err != nil {
 				return nil, err
 			}
@@ -1454,7 +1485,28 @@ func readRunnerSetupFromRevision(ctx context.Context, repoDir, revision, script 
 			if entry.kind != "blob" {
 				return nil, fmt.Errorf("runner project setup %s must be a file", script)
 			}
-			return runRunnerSetupGitOutput(ctx, repoDir, "cat-file", "blob", entry.oid)
+			return runRunnerSetupGitCommand(ctx, nil, "--git-dir="+gitDir, "cat-file", "blob", entry.oid)
+		}
+
+		if entry.mode == "160000" && entry.kind == "commit" {
+			if depth >= runnerSetupMaxSubmoduleDepth {
+				return nil, fmt.Errorf("submodule %q exceeds maximum nesting depth %d", candidate, runnerSetupMaxSubmoduleDepth)
+			}
+			if !loadedSubmoduleNames {
+				namesByPath = runnerSetupSubmoduleNamesByPath(ctx, gitDir, revision)
+				loadedSubmoduleNames = true
+			}
+			subGitDir := resolveRunnerSetupSubmoduleGitDir(ctx, sourceDir, gitDir, namesByPath[candidate], candidate, entry.oid)
+			if subGitDir == "" {
+				return nil, fmt.Errorf("submodule %q commit %s is unavailable in local repository", candidate, entry.oid)
+			}
+			subSourceDir := ""
+			if sourceDir != "" {
+				if relOS := filepath.FromSlash(candidate); filepath.IsLocal(relOS) {
+					subSourceDir = filepath.Join(sourceDir, relOS)
+				}
+			}
+			return readRunnerSetupFromGitDir(ctx, subSourceDir, subGitDir, entry.oid, strings.Join(remaining, "/"), script, depth+1, hops)
 		}
 
 		if entry.kind != "tree" {

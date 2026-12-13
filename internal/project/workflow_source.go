@@ -307,7 +307,7 @@ func (s workflowGitRefSource) loadSource(ctx context.Context, includeLocal bool)
 
 	raw, _, err := s.loadOptionalRefFile(ctx, revision, s.path)
 	if err != nil {
-		return workflowconfig.Workflow{}, revision, fmt.Errorf("load workflow from %s: %w", s.displayPath(), err)
+		return workflowconfig.Workflow{}, revision, fmt.Errorf("load workflow from %s:%s: %w", revision, s.path, err)
 	}
 	configPath := path.Join(path.Dir(s.path), "detent.yaml")
 	configRaw, hasConfig, err := s.loadOptionalRefFile(ctx, revision, configPath)
@@ -471,11 +471,11 @@ func (s workflowGitRefSource) revision(ctx context.Context) (string, error) {
 	}
 	output, err := runWorkflowGit(ctx, s.sourceRoot, "rev-parse", "--verify", s.ref+"^{commit}")
 	if err != nil {
-		return "", fmt.Errorf("resolve workflow ref %s: %w", s.ref, err)
+		return "", fmt.Errorf("resolve workflow ref: %w", err)
 	}
 	revision := strings.TrimSpace(string(output))
 	if revision == "" {
-		return "", fmt.Errorf("resolve workflow ref %s: empty revision", s.ref)
+		return "", errors.New("resolve workflow ref: empty revision")
 	}
 	return revision, nil
 }
@@ -504,10 +504,7 @@ func runWorkflowGit(ctx context.Context, dir string, args ...string) ([]byte, er
 		if stderrText != "" {
 			combined.append([]byte(stderrText))
 		}
-		if detail := sanitizeRunnerSetupOutput(combined.String()); detail != "" {
-			return nil, fmt.Errorf("git -C %s %s: %w\n%s", dir, strings.Join(args, " "), errors.Join(err, ctx.Err()), detail)
-		}
-		return nil, fmt.Errorf("git -C %s %s: %w", dir, strings.Join(args, " "), errors.Join(err, ctx.Err()))
+		return nil, formatRunnerSetupGitError(ctx, args, err, combined.String())
 	}
 	return stdout.Bytes(), nil
 }
