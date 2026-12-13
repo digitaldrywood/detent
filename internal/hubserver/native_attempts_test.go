@@ -917,7 +917,7 @@ func TestNativeAttemptPageBounds(t *testing.T) {
 		now = now.Add(time.Millisecond)
 		finish := start
 		finish.Type, finish.IdempotencyKey, finish.Data.Sequence, finish.Data.Outcome = "run.finished", fmt.Sprintf("finish-%d", index), 3, "succeeded"
-		finish.Data.CompletionBody = "Completed attempt details"
+		finish.Data.CompletionBody = "Completed attempt details\n\n```detent-status\nschema: 1\nstatus: blocked\nblockers: []\nhuman_action: Confirm release\n```"
 		finish.Data.Usage = []tracker.NativeUsage{{Provider: "codex", Model: "test-model", Input: 123, Output: 45, Currency: "USD"}}
 		finish.Data.Disposition = &tracker.NativeDisposition{Status: "blocked", HumanAction: true, FinalSummary: strings.Repeat("x", workpad.MaxFinalSummaryBytes)}
 		finish.Data.Runtime = &tracker.NativeRuntimeObservation{Phase: "completed", HeartbeatAt: f.service.config.Clock(),

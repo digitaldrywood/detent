@@ -288,10 +288,12 @@ func (o *Orchestrator) handleBackendCapacityError(
 		nil,
 	)
 	if workspaceIssueTerminal(running.Issue, o.cfg.TerminalStates) {
+		o.releaseTerminalAttemptClaim(ctx, state, running.Issue, event.CompletedAt)
 		o.releaseClaim(state, running.Issue.ID)
 		return
 	}
 	running.Issue, _ = o.demoteTerminalAttemptRetry(ctx, state, running.Issue, running.WorkProductPushed, event.CompletedAt)
+	o.releaseTerminalAttemptClaim(ctx, state, running.Issue, event.CompletedAt)
 	if outage.Scope.Normalize() == (backendcapacity.Scope{}) {
 		o.releaseClaim(state, running.Issue.ID)
 		return

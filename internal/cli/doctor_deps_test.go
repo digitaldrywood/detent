@@ -333,8 +333,9 @@ func TestDoctorBlockedRecoveryDistinguishesHeldFromDeferred(t *testing.T) {
 	held := doctorDependencyIssue("issue-held", nil)
 	held.Identifier = "digitaldrywood/detent#6"
 	held.WorkpadSignal = &workpad.Signal{
-		Source:  workpad.SourceStructured,
-		Invalid: &workpad.Invalid{Message: "status must be in_progress, blocked, or complete"},
+		Source:      workpad.SourceStructured,
+		Status:      workpad.StatusBlocked,
+		HumanAction: "Approve the external deployment.",
 	}
 	dependent := doctorDependencyIssue("issue-dependent", []connector.BlockedRef{{ID: held.ID, Identifier: held.Identifier}})
 	deferred := doctorDependencyIssue("issue-deferred", []connector.BlockedRef{{Identifier: "digitaldrywood/detent#999"}})
@@ -379,10 +380,10 @@ func TestDoctorBlockedRecoveryDistinguishesHeldFromDeferred(t *testing.T) {
 				return
 			}
 			diagnostic := check.PermanentlyHeldRecoveries[0]
-			if diagnostic.IssueIdentifier != held.Identifier || diagnostic.Action != "hold" || diagnostic.Reason != "invalid_workpad_signal" || !diagnostic.NeedsHumanAttention {
+			if diagnostic.IssueIdentifier != held.Identifier || diagnostic.Action != "hold" || diagnostic.Reason != "human_action" || !diagnostic.NeedsHumanAttention {
 				t.Fatalf("diagnostic = %#v", diagnostic)
 			}
-			if !strings.Contains(diagnostic.Remedy, "fresh-work lane") || !strings.Contains(diagnostic.Remedy, "no pull request") {
+			if !strings.Contains(diagnostic.Remedy, "Approve the external deployment.") {
 				t.Fatalf("Remedy = %q", diagnostic.Remedy)
 			}
 			if strings.Contains(check.Detail, dependent.ID) {
@@ -406,7 +407,11 @@ func TestDoctorBlockedRecoveryClassifiesHumanHolds(t *testing.T) {
 			name: "structured human action",
 			issue: func() connector.Issue {
 				issue := doctorDependencyIssue("issue-human-action", nil)
-				issue.WorkpadSignal = &workpad.Signal{Source: workpad.SourceStructured, HumanAction: "Approve the external deployment."}
+				issue.WorkpadSignal = &workpad.Signal{
+					Source:      workpad.SourceStructured,
+					Status:      workpad.StatusBlocked,
+					HumanAction: "Approve the external deployment.",
+				}
 				return issue
 			}(),
 			wantReason: "human_action",

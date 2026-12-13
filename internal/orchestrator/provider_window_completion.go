@@ -40,6 +40,7 @@ func (o *Orchestrator) handleModelPermitDeferred(
 	if completedAt.IsZero() {
 		completedAt = time.Now()
 	}
+	o.releaseTerminalAttemptClaim(ctx, state, running.Issue, completedAt)
 	state.Retry[event.IssueID] = Retry{
 		Issue:         cloneIssue(running.Issue),
 		Attempt:       max(1, running.Attempt),

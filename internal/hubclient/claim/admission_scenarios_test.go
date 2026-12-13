@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/config"
+	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/hubclient/api"
 	executioncontract "github.com/digitaldrywood/detent/internal/hubclient/execution"
 	"github.com/digitaldrywood/detent/internal/hubclient/internal/scenariohooks"
@@ -65,16 +66,16 @@ func runNativeRecordedDependencyAdmission(t *testing.T, factories scenariotest.C
 		{name: "reported prerequisite registers dependency hold"},
 		{name: "instance failure retries on another runner without a dependency", instance: true, retryInPlace: true},
 		{name: "typed instance reason retries after a later ended claim", instance: true, retryInPlace: true, reasonCode: "instance_limitation", laterLease: "released", dirty: true},
-		{name: "bare human action on instance failure stays dispatchable", instance: true, retryInPlace: true, reasonCode: "instance_limitation", refusal: "bare human"},
+		{name: "bare human action on instance failure preserves human hold", instance: true, reasonCode: "instance_limitation", refusal: "bare human"},
 		{name: "typed instance reason preserves human hold", instance: true, reasonCode: "instance_limitation", refusal: "human"},
 		{name: "configuration change permits instance retry", instance: true, retryInPlace: true, reasonCode: "instance_limitation", refusal: "policy"},
-		{name: "instance evidence preserves permission reason", instance: true, reasonCode: "permission_wait", refusal: "reason"},
+		{name: "instance evidence with permission reason stays dispatchable", instance: true, retryInPlace: true, reasonCode: "permission_wait", refusal: "reason"},
 		{name: "instance evidence with unknown reason stays dispatchable", instance: true, retryInPlace: true, reasonCode: "unknown_hold"},
 		{name: "canonical native reference", qualified: true},
 		{name: "bound repository references retain both dependencies", repositoryAlias: true, second: true},
 		{name: "bound repository reference preserves human hold", repositoryAlias: true, refusal: "human"},
 		{name: "last reported prerequisite releases hold", second: true},
-		{name: "external prerequisite retains hold", repositoryAlias: true, external: true, refusal: "external"},
+		{name: "external prerequisite recovers without native edge", repositoryAlias: true, external: true, refusal: "external"},
 		{name: "dirty1067 canonical prerequisite retains checkpoint and recovery", qualified: true, dirty: true},
 		{name: "new approved policy recovers historical report", advancePolicy: true},
 		{name: "later released claim retains recorded recovery", laterLease: "released", dirty: true},
@@ -203,11 +204,17 @@ func runNativeRecordedDependencyAdmission(t *testing.T, factories scenariotest.C
 			if test.dirty && (execution.(runner.ChangeExecution).NativeChange() != nil || len(h.Changes(t, issue.ID)) != 0) {
 				t.Fatal("dirty prerequisite report published unfinished source")
 			}
-			if err := h.Connector.UpdateIssueState(t.Context(), issue.ID, "Blocked"); err != nil {
+			if err := h.Connector.UpdateIssueState(connector.WithLaneTransitionReason(t.Context(), "worker_progress", report), issue.ID, "Blocked"); err != nil {
 				t.Fatal(err)
 			}
 			if err := h.Scheduler.ReleaseClaim(t.Context(), issue.ID, "completed"); err != nil {
 				t.Fatal(err)
+			}
+			if !test.retryInPlace && human == "null" {
+				if state := h.State(t, issue.ID); state != "In Progress" {
+					t.Fatalf("untyped worker hold moved lane to %q, want In Progress", state)
+				}
+				seedLegacyRunnerBlocked(t, h, issue.ID)
 			}
 			recovery, err := h.Native.Recovery(t.Context(), tracker.NativeWorkItemID(issue.ID))
 			if err != nil {
@@ -225,7 +232,7 @@ func runNativeRecordedDependencyAdmission(t *testing.T, factories scenariotest.C
 				t.Fatal("dependency assertion requires the authoritative relationship read")
 			}
 			wantDependencies := 1
-			if test.refusal == "human" || test.external || test.instance {
+			if test.refusal == "human" || test.refusal == "bare human" || test.external || test.instance {
 				wantDependencies = 0
 			} else if test.refusal == "relation" || test.second {
 				wantDependencies = 2
@@ -245,6 +252,14 @@ func runNativeRecordedDependencyAdmission(t *testing.T, factories scenariotest.C
 			if test.retryInPlace {
 				if signal != nil {
 					t.Fatalf("dispatchable issue has a Blocked signal: %+v", signal)
+				}
+			} else if human != "null" {
+				if signal == nil || signal.HumanAction != human {
+					t.Fatalf("native disposition lost its human action: signal=%+v, want %q", signal, human)
+				}
+			} else if test.external {
+				if signal == nil || len(signal.Blockers) != 0 {
+					t.Fatalf("external blocker survived native dependency authority: signal=%+v", signal)
 				}
 			} else if signal == nil || len(signal.Blockers) != wantBlockers {
 				t.Fatalf("native disposition lost its prerequisite: signal=%+v, want %d blockers", signal, wantBlockers)
@@ -409,26 +424,6 @@ func runNativeRecordedDependencyAdmission(t *testing.T, factories scenariotest.C
 					t.Fatal(err)
 				}
 				candidates := scenariotest.CandidatesIn(t, secondRunner, h.Descriptor, wantState)
-				if test.dirty {
-					if len(candidates) != 0 {
-						t.Fatalf("second runner claimed dirty local checkpoint = %+v, want none", candidates)
-					}
-					ownerCandidates := scenariotest.CandidatesIn(t, h.Scheduler, h.Descriptor, wantState)
-					if len(ownerCandidates) != 1 || ownerCandidates[0].ID != issue.ID {
-						t.Fatalf("source runner candidates = %+v, want %s", ownerCandidates, issue.ID)
-					}
-					if _, err := h.Scheduler.AdoptClaim(t.Context(), ownerCandidates[0], h.Clock()); err != nil {
-						t.Fatal(err)
-					}
-					claim, ok := h.Scheduler.ExecutionClaim(issue.ID)
-					if !ok || claim.Lease.FencingToken <= latestFence {
-						t.Fatalf("source runner lease = %+v, want fence above %d", claim.Lease, latestFence)
-					}
-					if err := h.Scheduler.ReleaseClaim(t.Context(), issue.ID, "completed"); err != nil {
-						t.Fatal(err)
-					}
-					return
-				}
 				if len(candidates) != 1 || candidates[0].ID != issue.ID {
 					t.Fatalf("second runner candidates = %+v, want %s", candidates, issue.ID)
 				}
@@ -441,6 +436,12 @@ func runNativeRecordedDependencyAdmission(t *testing.T, factories scenariotest.C
 				}
 				if err := secondRunner.ReleaseClaim(t.Context(), issue.ID, "completed"); err != nil {
 					t.Fatal(err)
+				}
+				return
+			}
+			if test.external {
+				if _, err := h.Native.Transition(t.Context(), recordedIssue.WorkItemID, request); err != nil || h.State(t, issue.ID) != prior {
+					t.Fatalf("external non-native prerequisite prevented recovery: state=%s err=%v", h.State(t, issue.ID), err)
 				}
 				return
 			}
@@ -474,6 +475,7 @@ func runNativeRecordedDependencyAdmission(t *testing.T, factories scenariotest.C
 				request.ExpectedRevision = current.Revision
 			case "policy":
 				h.Repolicy(t)
+				request.PolicyID = h.Descriptor.ID
 			}
 			if test.refusal == "policy" {
 				if _, err := h.Native.Transition(t.Context(), recordedIssue.WorkItemID, request); err != nil || h.State(t, issue.ID) != prior {
@@ -521,12 +523,12 @@ func runNativeRecordedDependencyAdmission(t *testing.T, factories scenariotest.C
 					}
 					entry := current.Blocked[issue.ID]
 					holding := 0
-					for _, evidence := range entry.BlockerEvidence {
-						if evidence.Status == "holds" {
+					for _, ref := range entry.Issue.BlockedBy {
+						if !strings.EqualFold(ref.State, "Done") {
 							holding++
 						}
 					}
-					if len(entry.BlockerEvidence) == wantBlockers && holding == want {
+					if entry.RecoveryReason == "dependency_blocker" && len(entry.Issue.BlockedBy) == wantBlockers && holding == want {
 						if h.State(t, issue.ID) != "Blocked" {
 							t.Fatal("unfinished prerequisite released the dependency hold")
 						}
@@ -1071,4 +1073,59 @@ func (e *nativeDependencyUnlinkedExecution) Finish(ctx context.Context, outcome 
 		return err
 	}
 	return e.afterFinish(ctx)
+}
+
+func seedLegacyRunnerBlocked(t *testing.T, h *scenariotest.NativeChangeHub, issueID string) {
+	t.Helper()
+	item, err := h.Admin.Issue(t.Context(), tracker.NativeWorkItemID(issueID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	identity, err := h.Native.Transport().RunnerIdentity(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	from := item.State
+	item.State = "Blocked"
+	item.Revision++
+	content := eventstore.NewContent(h.Config.RunDetails)
+	raw, err := json.Marshal(item)
+	if err != nil {
+		t.Fatal(err)
+	}
+	version, err := content.PrepareCollaborationVersion(t.Context(), eventstore.CollaborationVersion{
+		OrganizationID: item.OrganizationID, ProjectID: item.ProjectID, WorkItemID: item.WorkItemID,
+		RecordID: string(item.WorkItemID), Revision: int64(item.Revision),
+	}, raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eventRaw, err := json.Marshal(tracker.CollaborationEvent{
+		ID: "evt_legacy_blocked_" + string(item.WorkItemID), OrganizationID: item.OrganizationID, ProjectID: item.ProjectID,
+		AggregateType: "issue", AggregateID: item.WorkItemID, Type: "workflow.transitioned", SchemaVersion: 1,
+		RecordedAt: h.Clock().UTC(), Actor: tracker.Actor{Kind: "runner", PrincipalID: identity.RunnerID},
+		Data: tracker.CollaborationData{Revision: item.Revision, FromState: from, ToState: item.State, Reason: "worker_progress"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	event, err := content.PrepareEvent(t.Context(), item.OrganizationID, eventRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.Seed(func(w tenantstore.Writer) error {
+		row, err := w.LockWorkItem(t.Context(), item.ProjectID, item.WorkItemID)
+		if err != nil {
+			return err
+		}
+		row.WorkflowStateName = &item.State
+		if _, err := w.UpdateWorkItem(t.Context(), row); err != nil {
+			return err
+		}
+		if _, err := w.CreateCollaborationVersion(t.Context(), version); err != nil {
+			return err
+		}
+		_, err = w.AppendEvent(t.Context(), event)
+		return err
+	})
 }

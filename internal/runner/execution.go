@@ -709,7 +709,7 @@ func (r *Runner) runExecution(ctx context.Context, req RunRequest) (RunResult, e
 				sourceUnavailable = errors.Is(err, ErrNativeRecoveryRequired) && errors.Is(err, connector.ErrTrackerUnavailable)
 				outcome = "failed"
 				var reviewErr *NativeImplementationReviewError
-				if errors.As(err, &reviewErr) || guarded.Err() != nil || errors.Is(err, ErrOperatorStopped) {
+				if errors.As(err, &reviewErr) || errors.Is(err, ErrNativeRecoveryRequired) || guarded.Err() != nil || errors.Is(err, ErrOperatorStopped) {
 					outcome = "interrupted"
 				}
 				// Deferred lease release publishes the prepared outcome after Run returns.
@@ -1101,7 +1101,7 @@ func (r *Runner) prepareExecutionCompletion(ctx context.Context, req RunRequest,
 				if err != nil {
 					finalizationErr = nativeGitError("finalize native work", err)
 					if errors.As(err, &incomplete) {
-						finalizationErr = errors.Join(ErrNativeRecoveryRequired, finalizationErr)
+						finalizationErr = fmt.Errorf("%w: %w", ErrNativeRecoveryRequired, finalizationErr)
 					}
 				} else if base != "" {
 					issue.BaseRef = base
@@ -1659,6 +1659,14 @@ func (r *Runner) nativeWorkTimeout(cfg config.Config, backend config.AgentBacken
 		}
 	}
 	return max(r.afterRunTimeout, workBudget, validatorTimeout)
+}
+
+func (r *Runner) sourceFinalizationTimeout(cfg config.Config, backend config.AgentBackend) time.Duration {
+	timeout := r.nativeWorkTimeout(cfg, backend, 0)
+	if r.remoteCheckClient != nil && gate.Effective(cfg.Gate).Run != "" {
+		timeout = max(timeout, runRemoteCheckDefaultAttempts*(runRemoteCheckQueueTimeout+runRemoteCheckExecutionTimeout)+r.afterRunTimeout)
+	}
+	return timeout
 }
 
 func prepareNoChangeReviewWorkspace(ctx context.Context, req RunRequest, input NativeValidation) (*retainedReviewWorkspace, func() error, error) {

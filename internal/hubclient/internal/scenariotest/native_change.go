@@ -3011,8 +3011,10 @@ func (a *CommittingAgent) RunTurn(ctx context.Context, request runner.AgentTurnR
 			return runner.AgentTurnResult{}, errors.New("native validator did not start a fresh read-only version review")
 		}
 		score := .95
+		findings := "[]"
 		if a.lowScore {
 			score = .5
+			findings = `[{"attribution":"change","severity":"p2","body":"Acceptance coverage is incomplete"}]`
 		}
 		var evidence []gate.CriterionEvidence
 		if match := regexp.MustCompile(`(?m)^receipt_id="([^"]+)" command="(?:\\.|[^"\\])*" head=(\S+) tree=(\S+) exit=0\b`).FindStringSubmatch(request.Prompt); len(match) == 4 {
@@ -3022,7 +3024,7 @@ func (a *CommittingAgent) RunTurn(ctx context.Context, request runner.AgentTurnR
 		if err != nil {
 			return runner.AgentTurnResult{}, err
 		}
-		if err := onUpdate(runner.AgentUpdate{Type: runner.AgentUpdateMessageDelta, Delta: fmt.Sprintf(`{"verdict":%q,"score":%f,"summary":"Checked acceptance","findings":[],"criteria_evidence":%s}`, a.Validator, score, encoded)}); err != nil {
+		if err := onUpdate(runner.AgentUpdate{Type: runner.AgentUpdateMessageDelta, Delta: fmt.Sprintf(`{"verdict":%q,"score":%f,"summary":"Checked acceptance","findings":%s,"criteria_evidence":%s}`, a.Validator, score, findings, encoded)}); err != nil {
 			return runner.AgentTurnResult{}, err
 		}
 		return runner.AgentTurnResult{ThreadID: "thread-validator", TurnID: "validator-turn"}, nil

@@ -143,6 +143,7 @@ budget:
 agent:
   auto_promote:
     enabled: true
+    quiet_seconds: 600
 gate:
   kind: command
   validator:

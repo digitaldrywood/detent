@@ -17,10 +17,12 @@ templ hostedEntryPage(data HostedPageData) {
 		</head>
 		<body class="detent-sign-in detent-entry">
 			<header>
-				<div class="entry-header">
-					if data.Mode == "oauth-error" || data.Mode == "oauth-device-result" {
+				if data.Mode == "oauth-error" || data.Mode == "oauth-device-result" {
+					<div class="entry-header">
 						<div class="entry-logo">@hostedEntryBrand()</div>
-					} else {
+					</div>
+				} else {
+					<nav class="entry-header" aria-label="Hosted workspace">
 						<a class="entry-logo" href={ hostedURL(data, "/organization") }>@hostedEntryBrand()</a>
 						if data.Email != "" {
 							<p class="entry-account">{ data.Email }</p>
@@ -33,8 +35,8 @@ templ hostedEntryPage(data HostedPageData) {
 						if data.CanSupport && data.SupportActor == "" {
 							<a class="entry-button" href="/support">Support access</a>
 						}
-					}
-				</div>
+					</nav>
+				}
 			</header>
 			<main id="hosted-content">
 				<section class="entry-card" aria-labelledby="entry-title">

@@ -35,8 +35,8 @@ GOVULNCHECK ?= go run golang.org/x/vuln/cmd/govulncheck@$(GOVULNCHECK_VERSION)
 GOSEC_VERSION ?= v2.30.0
 GOSEC_BINARY ?= tmp/gosec-$(GOSEC_VERSION)-deterministic
 GOSEC_PATCH ?= scripts/gosec-v2.30.0-deterministic.patch
-TEST_PROCS ?= $(shell n=$$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4); if [ "$$n" -ge 16 ]; then echo 16; elif [ "$$n" -ge 8 ]; then echo 8; else echo 4; fi)
-GOMAXPROCS ?= $(TEST_PROCS)
+TEST_PROCS ?= $(shell if [ -n "$${DETENT_WORKSPACE:-}" ]; then echo 2; else n=$$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4); if [ "$$n" -ge 16 ]; then echo 16; elif [ "$$n" -ge 8 ]; then echo 8; else echo 4; fi; fi)
+GOMAXPROCS ?= $(shell if [ -n "$${DETENT_WORKSPACE:-}" ]; then echo 4; else echo "$(TEST_PROCS)"; fi)
 export GOMAXPROCS
 TEST_TIMEOUT ?= 10m
 RACE_TEST_TIMEOUT ?= 30m

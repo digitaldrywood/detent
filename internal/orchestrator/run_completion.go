@@ -327,9 +327,6 @@ func (o *Orchestrator) handleRunResult(ctx context.Context, state *State, event 
 		return
 	}
 	if capacityErr, ok := backendcapacity.As(event.Err); ok && !failureUsesIssueRetry(event.Err) && (!o.cfg.subscriptionBilling() || capacityErr.Details.Type != backendcapacity.ErrorTypeUsageLimit) {
-		if !nativeCompletion {
-			o.releaseTerminalAttemptClaim(ctx, state, running.Issue, event.CompletedAt)
-		}
 		if capacityErr.Details.Type == backendcapacity.ErrorTypeTransientOverload {
 			o.handleTransientOverload(ctx, state, event, running, capacityErr)
 			return

@@ -36,6 +36,7 @@ func FromRecordWithCheckOnly(record runnerstore.FleetRecord, now time.Time, urge
 		CapacityConfig:      identity.CapacityConfig,
 		OS:                  identity.OS,
 		Architecture:        identity.Architecture,
+		AntigravityHome:     identity.AntigravityHome,
 		BackendIsolation:    record.Isolation,
 		Update:              record.Update.Observation,
 		UpdateTargetVersion: record.Update.TargetVersion,

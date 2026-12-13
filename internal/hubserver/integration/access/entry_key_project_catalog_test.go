@@ -181,7 +181,7 @@ func TestPostgresEntryKeyProjectCatalog(t *testing.T) {
 			}{
 				{"rename_project", fmt.Sprintf(`{"name":%q,"expected_revision":"1"}`, org+" renamed")},
 				{"update_project_integration", `{"expected_revision":"2","intake":"disabled","projection":"disabled","repository_enabled":false,"duplicate_challenge":false}`},
-				{operatortool.UpdateProjectModelSelection, fmt.Sprintf(`{"expected_revision":"1","selection":{"normal_model":%q}}`, org+"_model")},
+				{operatortool.UpdateProjectModelSelection, fmt.Sprintf(`{"expected_revision":"1","selection":{"stages":{"code":{"model":%q}}}}`, org+"_model")},
 			} {
 				t.Run(test.name, func(t *testing.T) {
 					arguments := fmt.Sprintf(`{"project_id":%q,"request_id":%q,"input":%s}`, project, org+"_"+test.name, test.input)

@@ -40,6 +40,39 @@ func TestHostedFleetRunnerViewBackendIsolationJSON(t *testing.T) {
 	}
 }
 
+func TestHostedFleetRunnerViewAntigravityHomeJSON(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name        string
+		home        string
+		wantPresent bool
+	}{
+		{name: "configured home is serialized", home: "/srv/example-agy-home", wantPresent: true},
+		{name: "empty home is omitted", home: "", wantPresent: false},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			view := hostedFleetRunnerView(runnerauth.Runner{AntigravityHome: test.home}, "test", nil, time.Unix(0, 0))
+			raw, err := json.Marshal(view)
+			if err != nil {
+				t.Fatalf("marshal runner view: %v", err)
+			}
+			var decoded map[string]any
+			if err := json.Unmarshal(raw, &decoded); err != nil {
+				t.Fatalf("unmarshal runner view: %v", err)
+			}
+			got, ok := decoded["antigravity_home"]
+			if ok != test.wantPresent {
+				t.Fatalf("antigravity_home present = %v (%v), want %v", ok, got, test.wantPresent)
+			}
+			if test.wantPresent && got != test.home {
+				t.Fatalf("antigravity_home = %v, want %q", got, test.home)
+			}
+		})
+	}
+}
+
 func TestTenantFleetProviderViewsSupersedesOldLimitWithoutModelMembership(t *testing.T) {
 	t.Parallel()
 	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)

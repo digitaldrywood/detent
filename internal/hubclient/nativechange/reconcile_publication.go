@@ -2,7 +2,6 @@ package nativechange
 
 import (
 	"context"
-	"errors"
 	"fmt"
 
 	"github.com/digitaldrywood/detent/internal/runner"
@@ -116,7 +115,7 @@ func (e *nativeExecution) ReconcilePublication(ctx context.Context, checkpoint t
 			e.recoveredSource = previousRecovered
 			e.publication = previousPublication
 		}
-		return errors.Join(runner.ErrNativeRecoveryRequired, err)
+		return fmt.Errorf("%w: %w", runner.ErrNativeRecoveryRequired, err)
 	}
 	if e.publication == nil || e.data.Handoff == nil || e.data.Handoff.UncertainForgeEffect() {
 		if e.data.Sequence == previousSequence {
