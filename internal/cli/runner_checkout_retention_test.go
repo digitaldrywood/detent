@@ -1336,6 +1336,54 @@ func TestRunnerCheckoutRetentionPreservationGuards(t *testing.T) {
 			},
 		},
 		{
+			name: "staged content in alternate index under .git/index.saved",
+			setup: func(t *testing.T, _, _, _, clonePath string) (map[string]struct{}, workspace.ProcessSource, func()) {
+				const altContent = "alternate index staged bytes\npreserve this blob\n"
+				altFile := filepath.Join(clonePath, "alt-staged.txt")
+				if err := os.WriteFile(altFile, []byte(altContent), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				altIndex := filepath.Join(clonePath, ".git", "index.saved")
+				addCmd := exec.CommandContext(t.Context(), "git", "add", "alt-staged.txt")
+				addCmd.Dir = clonePath
+				addCmd.Env = append(os.Environ(), "GIT_INDEX_FILE="+altIndex)
+				if out, err := addCmd.CombinedOutput(); err != nil {
+					t.Fatalf("git add with alternate index failed: %v\n%s", err, out)
+				}
+				if err := os.Remove(altFile); err != nil {
+					t.Fatal(err)
+				}
+				if status := strings.TrimSpace(runDoctorWorkflowSourceGit(t, clonePath, "status", "--porcelain", "--untracked-files=all", "--ignored")); status != "" {
+					t.Fatalf("expected clean default worktree/index status, got %q", status)
+				}
+				showCmd := exec.CommandContext(t.Context(), "git", "show", ":alt-staged.txt")
+				showCmd.Dir = clonePath
+				showCmd.Env = append(os.Environ(), "GIT_INDEX_FILE="+altIndex)
+				beforeOut, err := showCmd.CombinedOutput()
+				if err != nil {
+					t.Fatalf("git show from alternate index before sweep failed: %v\n%s", err, beforeOut)
+				}
+				if string(beforeOut) != altContent {
+					t.Fatalf("alternate index content before sweep = %q, want %q", string(beforeOut), altContent)
+				}
+				return nil, nil, nil
+			},
+			verifySurvived: func(t *testing.T, _, clonePath string) {
+				const altContent = "alternate index staged bytes\npreserve this blob\n"
+				altIndex := filepath.Join(clonePath, ".git", "index.saved")
+				showCmd := exec.CommandContext(t.Context(), "git", "show", ":alt-staged.txt")
+				showCmd.Dir = clonePath
+				showCmd.Env = append(os.Environ(), "GIT_INDEX_FILE="+altIndex)
+				afterOut, err := showCmd.CombinedOutput()
+				if err != nil {
+					t.Fatalf("git show from alternate index after sweep failed: %v\n%s", err, afterOut)
+				}
+				if string(afterOut) != altContent {
+					t.Fatalf("alternate index content after sweep = %q, want %q", string(afterOut), altContent)
+				}
+			},
+		},
+		{
 			name:        "clean detached runner clone retires",
 			wantRetired: true,
 		},

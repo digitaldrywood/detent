@@ -807,6 +807,39 @@ func TestRunnerCheckoutRetentionReclaimsInterruptedRetirementAfterRestart(t *tes
 		runGit(fetchedOnlyCheckout, "remote", "set-url", "origin", cloneURL)
 		assertOnlyGitDir(t, fetchedOnlyCheckout)
 
+		emptyGitDirStaging := filepath.Join(subWorkspaceRoot, CheckoutStagingPrefix+"interrupted-empty-git-dir")
+		emptyGitDirCheckout := filepath.Join(emptyGitDirStaging, "checkout")
+		if err := os.MkdirAll(filepath.Join(emptyGitDirCheckout, ".git"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := WriteCheckoutStagingIdentity(emptyGitDirStaging, filepath.Join(subWorkspaceRoot, "prj_empty_git_dir"), "prj_empty_git_dir", repo); err != nil {
+			t.Fatalf("WriteCheckoutStagingIdentity(emptyGitDir) error = %v", err)
+		}
+
+		unaccountedGitDirStaging := filepath.Join(subWorkspaceRoot, CheckoutStagingPrefix+"interrupted-unaccounted-git-dir")
+		unaccountedGitDirCheckout := filepath.Join(unaccountedGitDirStaging, "checkout")
+		if err := os.MkdirAll(filepath.Join(unaccountedGitDirCheckout, ".git"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(unaccountedGitDirCheckout, ".git", "unaccounted.txt"), []byte("keep-unaccounted\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := WriteCheckoutStagingIdentity(unaccountedGitDirStaging, filepath.Join(subWorkspaceRoot, "prj_unaccounted_git_dir"), "prj_unaccounted_git_dir", repo); err != nil {
+			t.Fatalf("WriteCheckoutStagingIdentity(unaccountedGitDir) error = %v", err)
+		}
+
+		unaccountedSiblingStaging := filepath.Join(subWorkspaceRoot, CheckoutStagingPrefix+"interrupted-empty-git-with-sibling")
+		unaccountedSiblingCheckout := filepath.Join(unaccountedSiblingStaging, "checkout")
+		if err := os.MkdirAll(filepath.Join(unaccountedSiblingCheckout, ".git"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(unaccountedSiblingCheckout, "unaccounted.txt"), []byte("keep-sibling\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := WriteCheckoutStagingIdentity(unaccountedSiblingStaging, filepath.Join(subWorkspaceRoot, "prj_unaccounted_sibling"), "prj_unaccounted_sibling", repo); err != nil {
+			t.Fatalf("WriteCheckoutStagingIdentity(unaccountedSibling) error = %v", err)
+		}
+
 		report, err := SweepProjectCheckouts(WithProcessSource(t.Context(), noProcs), RetentionRequest{
 			Now: time.Now().UTC(),
 			ProjectCheckouts: &ProjectCheckoutRetention{
@@ -816,14 +849,23 @@ func TestRunnerCheckoutRetentionReclaimsInterruptedRetirementAfterRestart(t *tes
 		if err != nil {
 			t.Fatalf("SweepProjectCheckouts() error = %v", err)
 		}
-		if report.Staging.Count != 2 || report.Clones.Count != 0 {
-			t.Fatalf("unexpected removals: staging=%+v clones=%+v, want staging=2 clones=0", report.Staging, report.Clones)
+		if report.Staging.Count != 3 || report.Clones.Count != 0 {
+			t.Fatalf("unexpected removals: staging=%+v clones=%+v, want staging=3 clones=0", report.Staging, report.Clones)
 		}
 		if _, err := os.Lstat(emptyInitStaging); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("interrupted empty git init staging should be reclaimed: %v", err)
 		}
 		if _, err := os.Lstat(fetchedOnlyStaging); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("interrupted no-checkout clone staging should be reclaimed: %v", err)
+		}
+		if _, err := os.Lstat(emptyGitDirStaging); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("interrupted empty .git dir staging should be reclaimed: %v", err)
+		}
+		if raw, err := os.ReadFile(filepath.Join(unaccountedGitDirCheckout, ".git", "unaccounted.txt")); err != nil || string(raw) != "keep-unaccounted\n" {
+			t.Fatalf("unaccounted file inside uninitialized .git did not survive: %q, %v", raw, err)
+		}
+		if raw, err := os.ReadFile(filepath.Join(unaccountedSiblingCheckout, "unaccounted.txt")); err != nil || string(raw) != "keep-sibling\n" {
+			t.Fatalf("unaccounted sibling next to empty .git did not survive: %q, %v", raw, err)
 		}
 
 		showCmd := exec.CommandContext(t.Context(), "git", "show", "-s", "--format=%s", unpublishedSHA)

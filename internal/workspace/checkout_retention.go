@@ -816,15 +816,28 @@ func reconcileInterruptedStaging(
 		return nil
 	}
 
+	var emptyUninitializedGit bool
 	if checkoutRoot != nil && checkoutHasGit {
+		expectedGitDir := canonicalCheckoutRetentionPath(filepath.Join(checkoutSubdir, ".git"))
 		commonDir, release, lockErr := AcquireSourceCommonDirLock(ctx, checkoutSubdir)
 		if lockErr != nil {
-			return nil
-		}
-		defer release()
-		expectedGitDir := canonicalCheckoutRetentionPath(filepath.Join(checkoutSubdir, ".git"))
-		if commonDir != expectedGitDir {
-			return nil
+			if isRetire || stagingIdentity.PayloadIdentity == "" || movedIdentity.Schema != 0 {
+				return nil
+			}
+			if !checkoutHasOnlyEmptyGitDir(checkoutRoot, beforeCheckoutGitInfo) {
+				return nil
+			}
+			releaseLock, acquireErr := sourceOperationLockFor(expectedGitDir).acquire(ctx)
+			if acquireErr != nil {
+				return nil
+			}
+			defer releaseLock()
+			emptyUninitializedGit = true
+		} else {
+			defer release()
+			if commonDir != expectedGitDir {
+				return nil
+			}
 		}
 	}
 
@@ -863,7 +876,11 @@ func reconcileInterruptedStaging(
 				if gitStatErr != nil || !afterCheckoutGitInfo.IsDir() || afterCheckoutGitInfo.Mode()&os.ModeSymlink != 0 || !os.SameFile(beforeCheckoutGitInfo, afterCheckoutGitInfo) {
 					return false
 				}
-				if isRetire || movedIdentity.Schema != 0 {
+				if emptyUninitializedGit {
+					if !checkoutHasOnlyEmptyGitDir(checkoutRoot, beforeCheckoutGitInfo) {
+						return false
+					}
+				} else if isRetire || movedIdentity.Schema != 0 {
 					lockedMovedIdentity, valid := readVerifiedCheckoutIdentityInRoot(checkoutRoot, canonicalCheckoutRetentionPath(stagingIdentity.Workdir))
 					if !valid || !checkoutIdentitiesMatch(lockedMovedIdentity, movedIdentity) {
 						return false
@@ -887,7 +904,7 @@ func reconcileInterruptedStaging(
 	if !verifyStagingHandles() {
 		return nil
 	}
-	if checkoutRoot != nil && checkoutHasGit {
+	if checkoutRoot != nil && checkoutHasGit && !emptyUninitializedGit {
 		expectedRepo := stagingIdentity.Repository
 		if isRetire {
 			expectedRepo = movedIdentity.Repository
@@ -1358,14 +1375,23 @@ func gitDirRefsSafeToRetire(ctx context.Context, ceiling, gitDir string, provisi
 	if !ok {
 		return false
 	}
+	origHeadCommit, ok := gitDirOrigHeadCommit(ctx, ceiling, gitDir)
+	if !ok {
+		return false
+	}
 	revListArgs := []string{"--git-dir=" + gitDir, "rev-list", "--count"}
 	if _, err := runCheckoutRetentionGit(ctx, ceiling, gitDir, "--git-dir="+gitDir, "rev-parse", "--verify", "--quiet", "HEAD"); err == nil {
 		revListArgs = append(revListArgs, "HEAD")
 	}
+	var extraCommits []string
+	extraCommits = append(extraCommits, fetchHeadCommits...)
+	if origHeadCommit != "" {
+		extraCommits = append(extraCommits, origHeadCommit)
+	}
 	var revListInput string
-	if len(fetchHeadCommits) > 0 {
+	if len(extraCommits) > 0 {
 		revListArgs = append(revListArgs, "--stdin")
-		revListInput = strings.Join(fetchHeadCommits, "\n") + "\n"
+		revListInput = strings.Join(extraCommits, "\n") + "\n"
 	}
 	revListArgs = append(revListArgs, "--exclude=refs/tags/*", "--all", "--reflog", "--not", "--glob=refs/remotes/origin/*")
 	unpushed, err := runCheckoutRetentionGitWithInput(ctx, ceiling, gitDir, revListInput, revListArgs...)
@@ -1373,6 +1399,26 @@ func gitDirRefsSafeToRetire(ctx context.Context, ceiling, gitDir string, provisi
 		return false
 	}
 	return true
+}
+
+func gitDirOrigHeadCommit(ctx context.Context, ceiling, gitDir string) (string, bool) {
+	origHeadPath := filepath.Join(gitDir, "ORIG_HEAD")
+	info, err := os.Lstat(origHeadPath)
+	if errors.Is(err, fs.ErrNotExist) {
+		return "", true
+	}
+	if err != nil || !info.Mode().IsRegular() {
+		return "", false
+	}
+	out, err := runCheckoutRetentionGit(ctx, ceiling, gitDir, "--git-dir="+gitDir, "rev-parse", "--verify", "--quiet", "ORIG_HEAD^{commit}")
+	if err != nil {
+		return "", false
+	}
+	oid := strings.ToLower(strings.TrimSpace(out))
+	if !isHexOID(oid) {
+		return "", false
+	}
+	return oid, true
 }
 
 func readCheckoutFetchHeadOIDs(gitDir string) ([]string, bool) {
@@ -1676,17 +1722,63 @@ func hasInProgressGitState(gitDir string) bool {
 	return false
 }
 
-func hasGitDirRecoveryMetadata(gitDir string) bool {
-	for _, marker := range []string{"lost-found", "rr-cache", "sequencer"} {
-		if _, err := os.Lstat(filepath.Join(gitDir, marker)); err == nil || !errors.Is(err, os.ErrNotExist) {
-			return true
+func checkoutHasOnlyEmptyGitDir(checkoutRoot *os.Root, expectedGitInfo os.FileInfo) bool {
+	if !dirRootHasOnlyExpectedEntries(checkoutRoot, ".git") {
+		return false
+	}
+	gitInfo, err := checkoutRoot.Lstat(".git")
+	if err != nil || !gitInfo.IsDir() || gitInfo.Mode()&os.ModeSymlink != 0 || !os.SameFile(expectedGitInfo, gitInfo) {
+		return false
+	}
+	gitRoot, err := checkoutRoot.OpenRoot(".git")
+	if err != nil {
+		return false
+	}
+	openedInfo, statErr := gitRoot.Stat(".")
+	empty := statErr == nil && os.SameFile(expectedGitInfo, openedInfo) && dirRootHasOnlyExpectedEntries(gitRoot)
+	return gitRoot.Close() == nil && empty
+}
+
+func gitDirEntriesSafeToRetire(gitDir string) bool {
+	entries, err := os.ReadDir(gitDir)
+	if err != nil {
+		return false
+	}
+	for _, entry := range entries {
+		mode := entry.Type()
+		if mode&os.ModeSymlink != 0 {
+			return false
+		}
+		name := entry.Name()
+		if entry.IsDir() {
+			switch name {
+			case "branches":
+				branchEntries, branchErr := os.ReadDir(filepath.Join(gitDir, name))
+				if branchErr != nil || len(branchEntries) > 0 {
+					return false
+				}
+				continue
+			case "hooks", "info", "logs", "modules", "objects", "refs", "reftable", "worktrees":
+				continue
+			default:
+				return false
+			}
+		}
+		if !mode.IsRegular() {
+			return false
+		}
+		switch name {
+		case "HEAD", "FETCH_HEAD", "ORIG_HEAD", "config", "description", "index", "packed-refs", "shallow", CheckoutIdentityFile:
+			continue
+		default:
+			return false
 		}
 	}
-	return false
+	return true
 }
 
 func gitDirMetadataSafeToRetire(ctx context.Context, ceiling, gitDir string, provisioned checkoutProvisionedMetadata, allowDefaultTemplate bool) bool {
-	if hasGitDirRecoveryMetadata(gitDir) {
+	if !gitDirEntriesSafeToRetire(gitDir) {
 		return false
 	}
 	var (
@@ -2245,6 +2337,9 @@ func gitDirHasNoCommits(ctx context.Context, ceiling, gitDir string) bool {
 		return false
 	}
 	if fetchHeadOIDs, ok := readCheckoutFetchHeadOIDs(gitDir); !ok || len(fetchHeadOIDs) > 0 {
+		return false
+	}
+	if _, err := os.Lstat(filepath.Join(gitDir, "ORIG_HEAD")); !errors.Is(err, fs.ErrNotExist) {
 		return false
 	}
 	refs, err := runCheckoutRetentionGit(ctx, ceiling, gitDir, "--git-dir="+gitDir, "for-each-ref", "--count=1", "--format=%(refname)")
