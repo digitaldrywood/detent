@@ -726,6 +726,31 @@ func runnerSetupPGPassPrefixEnd(line []byte) int {
 	return i
 }
 
+func runnerSetupPGPassLinePrefixEnd(line []byte) int {
+	if prefixEnd := runnerSetupPGPassPrefixEnd(line); prefixEnd > 0 {
+		return prefixEnd
+	}
+	if bytes.Count(line, []byte{':'}) < 4 {
+		return -1
+	}
+	for i := 0; i < len(line); {
+		if line[i] == ' ' || line[i] == '\t' {
+			for i < len(line) && (line[i] == ' ' || line[i] == '\t') {
+				i++
+			}
+			continue
+		}
+		start := i
+		if prefixEnd := runnerSetupPGPassPrefixEnd(line[start:]); prefixEnd > 0 {
+			return start + prefixEnd
+		}
+		for i < len(line) && line[i] != ' ' && line[i] != '\t' {
+			i++
+		}
+	}
+	return -1
+}
+
 func newRunnerSetupOutput(env []string) *runnerSetupOutput {
 	secrets := runnerSetupEnvSecrets(env)
 	maxLen := 0
@@ -859,7 +884,7 @@ func (b *runnerSetupOutput) processLine(line []byte) {
 			b.shellTraceQuote = 0
 			b.shellTraceEscaped = false
 		} else if !b.inShellTrace && b.atPlainLineStart() {
-			if prefixEnd := runnerSetupPGPassPrefixEnd(line); prefixEnd > 0 {
+			if prefixEnd := runnerSetupPGPassLinePrefixEnd(line); prefixEnd > 0 {
 				b.appendRing(line[:prefixEnd])
 				if len(line) > 0 && line[len(line)-1] == '\n' {
 					b.appendRing([]byte("[redacted]\n"))
@@ -897,7 +922,7 @@ func (b *runnerSetupOutput) flushOversizedPending() {
 			b.shellTraceQuote = 0
 			b.shellTraceEscaped = false
 		} else if !b.inShellTrace && b.atPlainLineStart() {
-			if prefixEnd := runnerSetupPGPassPrefixEnd(b.pending); prefixEnd > 0 {
+			if prefixEnd := runnerSetupPGPassLinePrefixEnd(b.pending); prefixEnd > 0 {
 				b.appendRing(b.pending[:prefixEnd])
 				b.appendRing([]byte("[redacted]\n"))
 				b.secretBlockSkipLine = true

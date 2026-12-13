@@ -2356,6 +2356,11 @@ func TestRunnerSetupRetainsBoundedRedactedDiagnostics(t *testing.T) {
 				payload:   "notice db:5432:app:user:first second\nError: MODULE_NOT_FOUND\n",
 				forbidden: []string{"first", "second"},
 			},
+			{
+				name:      "PostgreSQL pgpass oversized prefixed multiword password",
+				payload:   "notice db:5432:app:user:first " + strings.Repeat("p", 3000) + " second\nError: MODULE_NOT_FOUND\n",
+				forbidden: []string{"first", "second"},
+			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				root := t.TempDir()
