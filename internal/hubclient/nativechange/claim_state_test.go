@@ -1023,9 +1023,10 @@ func (w *silentReviewWorkspace) RunBaseCommand(ctx context.Context, _ workspace.
 }
 
 type silentReviewExecution struct {
-	exec      *nativeExecution
-	headSHA   string
-	validator bool
+	exec          *nativeExecution
+	headSHA       string
+	validator     bool
+	securityAudit bool
 }
 
 func (e *silentReviewExecution) ObserveRuntime(ctx context.Context, observation tracker.NativeRuntimeObservation) error {
@@ -1042,7 +1043,13 @@ func (*silentReviewExecution) Checkpoint(context.Context, tracker.NativeCheckpoi
 	return nil
 }
 func (*silentReviewExecution) Finish(context.Context, string) error { return nil }
-func (*silentReviewExecution) Recovery() tracker.NativeRecovery     { return tracker.NativeRecovery{} }
+func (*silentReviewExecution) Recovery() tracker.NativeRecovery {
+	return tracker.NativeRecovery{
+		Issue: tracker.NativeIssue{
+			NativeReference: tracker.NativeReference{ProjectID: "prj_example"},
+		},
+	}
+}
 func (*silentReviewExecution) PrepareFinish(context.Context, string, string, *tracker.NativeTerminalFailure) error {
 	return nil
 }
@@ -1056,8 +1063,9 @@ func (e *silentReviewExecution) ReviewVersion(context.Context) (runner.NativeVal
 	return runner.NativeValidation{
 		Version: &tracker.ChangeVersion{
 			ChangeVersionInput: tracker.ChangeVersionInput{
-				HeadSHA: e.headSHA,
-				BaseSHA: strings.Repeat("a", 40),
+				HeadSHA:    e.headSHA,
+				BaseSHA:    strings.Repeat("a", 40),
+				Repository: "owner/repository",
 				Source: &tracker.ChangeSource{
 					DiffSHA256: digest,
 				},
@@ -1068,23 +1076,31 @@ func (e *silentReviewExecution) ReviewVersion(context.Context) (runner.NativeVal
 				Gates: policy.Gates{
 					AutomatedReview: gate.AutomatedReviewRequired,
 					Validator:       e.validator,
+					SecurityAudit:   e.securityAudit,
 				},
 			},
 		},
 		Diff: &connector.ValidationDiff{
-			HeadSHA: e.headSHA,
-			BaseSHA: strings.Repeat("a", 40),
-			Files:   []string{"example.go"},
-			Patch:   patch,
-			Digest:  digest,
+			HeadSHA:    e.headSHA,
+			BaseSHA:    strings.Repeat("a", 40),
+			Repository: "owner/repository",
+			Files:      []string{"example.go"},
+			Patch:      patch,
+			Digest:     digest,
 		},
 	}, nil
 }
 func (e *silentReviewExecution) ValidatorVersion(ctx context.Context) (runner.NativeValidation, error) {
 	return e.ReviewVersion(ctx)
 }
+func (e *silentReviewExecution) SecurityAuditVersion(ctx context.Context) (runner.NativeValidation, error) {
+	return e.ReviewVersion(ctx)
+}
 func (*silentReviewExecution) RecordReview(context.Context, gate.ValidatorResult) error { return nil }
 func (*silentReviewExecution) RecordValidator(context.Context, gate.ValidatorResult) error {
+	return nil
+}
+func (*silentReviewExecution) RecordSecurityAudit(context.Context, tracker.SecurityAuditReview) error {
 	return nil
 }
 func (*silentReviewExecution) RecordSourceValidation(context.Context, gate.CommandResult) error {
@@ -1092,16 +1108,17 @@ func (*silentReviewExecution) RecordSourceValidation(context.Context, gate.Comma
 }
 
 type silentReviewAgent struct {
-	turns         int
-	started       chan struct{}
-	activityDelay time.Duration
-	activitySent  chan struct{}
-	completeWith  string
+	turns              int
+	started            chan struct{}
+	activityDelay      time.Duration
+	activitySent       chan struct{}
+	completeWith       string
+	holdImplementation bool
 }
 
 func (a *silentReviewAgent) RunTurn(ctx context.Context, req runner.AgentTurnRequest, onUpdate runner.AgentUpdateHandler) (runner.AgentTurnResult, error) {
 	a.turns++
-	if !req.ReadOnly {
+	if !req.ReadOnly && !a.holdImplementation {
 		if onUpdate != nil {
 			_ = onUpdate(runner.AgentUpdate{Type: runner.AgentUpdateMessageDelta, Delta: "```detent-status\nschema: 1\nstatus: complete\nblockers: []\nhuman_action: null\n```"})
 			_ = onUpdate(runner.AgentUpdate{Type: runner.AgentUpdateTurnCompleted, Status: "completed"})
@@ -1305,9 +1322,33 @@ func TestClaimStateSilentReviewerExpiresAfterLastActivity(t *testing.T) {
 			name            string
 			automatedReview string
 			validatorOn     bool
+			securityAuditOn bool
+			implementation  bool
+			completeWith    string
 		}{
-			{name: "review_cleanup", automatedReview: gate.AutomatedReviewRequired, validatorOn: false},
-			{name: "validation_cleanup", automatedReview: gate.AutomatedReviewOff, validatorOn: true},
+			{
+				name:            "review_cleanup",
+				automatedReview: gate.AutomatedReviewRequired,
+				completeWith:    `{"verdict":"pass","score":1.0,"summary":"passed","criteria_evidence":[]}`,
+			},
+			{
+				name:            "validation_cleanup",
+				automatedReview: gate.AutomatedReviewOff,
+				validatorOn:     true,
+				completeWith:    `{"verdict":"pass","score":1.0,"summary":"passed","criteria_evidence":[]}`,
+			},
+			{
+				name:            "security_audit_cleanup",
+				automatedReview: gate.AutomatedReviewOff,
+				securityAuditOn: true,
+				completeWith:    `{"verdict":"pass","summary":"No findings","findings":[]}`,
+			},
+			{
+				name:            "implementation_cleanup",
+				automatedReview: gate.AutomatedReviewOff,
+				implementation:  true,
+				completeWith:    "Implementation complete.",
+			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				synctest.Test(t, func(t *testing.T) {
@@ -1338,7 +1379,7 @@ func TestClaimStateSilentReviewerExpiresAfterLastActivity(t *testing.T) {
 						supervisorCause:    func() error { return context.Cause(ctx) },
 						runtimeSupported:   &supported,
 						runtimePublishedAt: t0,
-						settled:            true,
+						settled:            !tc.implementation,
 						change:             &runner.NativeChange{VersionID: "version_1"},
 						data: tracker.NativeRunData{
 							Runtime: &tracker.NativeRuntimeObservation{
@@ -1348,9 +1389,15 @@ func TestClaimStateSilentReviewerExpiresAfterLastActivity(t *testing.T) {
 							},
 						},
 					}
-					e.BindReviewHandoff(reviewDone)
+					if !tc.implementation {
+						e.BindReviewHandoff(reviewDone)
+					}
 
 					reapStarted := make(chan struct{})
+					var reapStartOnce sync.Once
+					markReapStarted := func() {
+						reapStartOnce.Do(func() { close(reapStarted) })
+					}
 					releaseReap := make(chan struct{})
 					var releaseOnce sync.Once
 					unblockReap := func() {
@@ -1358,16 +1405,17 @@ func TestClaimStateSilentReviewerExpiresAfterLastActivity(t *testing.T) {
 					}
 
 					agent := &silentReviewAgent{
-						started:       make(chan struct{}),
-						activityDelay: 2 * time.Minute,
-						activitySent:  make(chan struct{}),
-						completeWith:  `{"verdict":"pass","score":1.0,"summary":"passed","criteria_evidence":[]}`,
+						started:            make(chan struct{}),
+						activityDelay:      2 * time.Minute,
+						activitySent:       make(chan struct{}),
+						completeWith:       tc.completeWith,
+						holdImplementation: tc.implementation,
 					}
 					ws := &silentReviewWorkspace{info: workspace.Info{Path: t.TempDir(), Key: "native", Branch: "native"}, headSHA: headSHA}
-					r, err := runner.NewRunner(runner.Dependencies{
+					deps := runner.Dependencies{
 						ProcessSource: func(context.Context, string) ([]int, error) { return nil, nil },
 						ReapWorkspaceProcesses: func(context.Context, string, time.Duration) (int, error) {
-							close(reapStarted)
+							markReapStarted()
 							<-releaseReap
 							return 0, nil
 						},
@@ -1379,46 +1427,69 @@ func TestClaimStateSilentReviewerExpiresAfterLastActivity(t *testing.T) {
 								Gate: gate.Config{
 									AutomatedReview: tc.automatedReview,
 									Validator:       gate.ValidatorConfig{Enabled: tc.validatorOn},
+									SecurityAudit:   gate.SecurityAuditConfig{Enabled: tc.securityAuditOn},
 								},
 							},
 							Prompt: "Review the native change",
 						},
 						Workspace:    ws,
 						AgentBackend: agent,
-					})
+					}
+					if tc.securityAuditOn {
+						deps.Store = &workerProcessSessionStore{}
+						deps.SecurityAuditRoot = t.TempDir()
+						deps.ReapWorkerProcess = func(context.Context, procgroup.Identity, time.Duration) (procgroup.TerminationOutcome, error) {
+							markReapStarted()
+							<-releaseReap
+							return procgroup.TerminationOutcomeAlreadyExited, nil
+						}
+					}
+					r, err := runner.NewRunner(deps)
 					if err != nil {
 						t.Fatalf("NewRunner() error = %v", err)
 					}
 
-					exec := &silentReviewExecution{exec: e, headSHA: headSHA, validator: tc.validatorOn}
+					exec := &silentReviewExecution{
+						exec:          e,
+						headSHA:       headSHA,
+						validator:     tc.validatorOn,
+						securityAudit: tc.securityAuditOn,
+					}
+					runReq := runner.RunRequest{
+						Execution: exec,
+						Mode:      runner.RunModeImplement,
+						Issue: connector.Issue{
+							ID:          "wi_example",
+							Identifier:  "prj_example#1",
+							State:       "In Progress",
+							Description: "## Acceptance criteria\n- Verify blocked cleanup phase and expiry",
+						},
+					}
+					if !tc.implementation {
+						runReq.NativeReviewContinuation = &runner.NativeReviewContinuation{
+							Source:       tracker.NativeChangeReference{ChangeID: "change_1", VersionID: "version_1", HeadSHA: headSHA},
+							FinalMessage: "```detent-status\nschema: 1\nstatus: complete\nblockers: []\nhuman_action: null\n```",
+						}
+					}
 					runDone := make(chan error, 1)
+					runExited := false
 					go func() {
-						_, runErr := r.Run(ctx, runner.RunRequest{
-							Execution: exec,
-							Mode:      runner.RunModeImplement,
-							Issue: connector.Issue{
-								ID:          "wi_example",
-								Identifier:  "prj_example#1",
-								State:       "In Progress",
-								Description: "## Acceptance criteria\n- Verify blocked cleanup phase and expiry",
-							},
-							NativeReviewContinuation: &runner.NativeReviewContinuation{
-								Source:       tracker.NativeChangeReference{ChangeID: "change_1", VersionID: "version_1", HeadSHA: headSHA},
-								FinalMessage: "```detent-status\nschema: 1\nstatus: complete\nblockers: []\nhuman_action: null\n```",
-							},
-						})
+						_, runErr := r.Run(ctx, runReq)
 						runDone <- runErr
 					}()
 
 					defer func() {
 						unblockReap()
 						cancel(errors.New("test cleanup"))
-						<-runDone
+						if !runExited {
+							<-runDone
+						}
 					}()
 
 					select {
 					case <-reapStarted:
 					case err := <-runDone:
+						runExited = true
 						t.Fatalf("r.Run exited before worker reap started: %v", err)
 					}
 					synctest.Wait()
@@ -1482,6 +1553,35 @@ func (*activitySessionStore) StartSession(context.Context, store.SessionStart) (
 	return 1, nil
 }
 func (*activitySessionStore) FinishSession(context.Context, int64, store.SessionFinish) error {
+	return nil
+}
+
+type workerProcessSessionStore struct {
+	activitySessionStore
+	mu        sync.Mutex
+	processes []store.WorkerProcess
+}
+
+func (s *workerProcessSessionStore) UpdateSessionWorkerProcess(_ context.Context, sessionID int64, reg store.WorkerProcessRegistration) error {
+	if reg.PID <= 0 {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.processes = append(s.processes, store.WorkerProcess{
+		SessionID:             sessionID,
+		WorkerProcessIdentity: reg.WorkerProcessIdentity,
+	})
+	return nil
+}
+
+func (s *workerProcessSessionStore) ListActiveWorkerProcesses(context.Context) ([]store.WorkerProcess, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]store.WorkerProcess(nil), s.processes...), nil
+}
+
+func (s *workerProcessSessionStore) MarkSessionWorkerProcessReaped(context.Context, int64, store.WorkerProcessReap) error {
 	return nil
 }
 func (*activitySessionStore) RecordUsageEvent(context.Context, store.UsageEvent) (int64, error) {

@@ -1184,6 +1184,18 @@ func (r *Runner) runAgentTurn(
 			return nil
 		}
 	}
+	if runRequest.sessionUsageTurn > 1 {
+		phase := nativeRuntimePhase(runRequest)
+		runRequest.activityProfile.SetRuntimePhase(phase)
+		if err := r.observeRuntimePhase(ctx, runRequest.Execution, runRequest.WorkAttemptID, runRequest.Generation, phase, r.now(), result.RuntimeIdentity); err != nil {
+			if errors.Is(err, ErrExecutionAuthorityUnavailable) {
+				return agentTurnExecution{result: result, err: err}
+			}
+			if r.logger != nil {
+				r.logger.Warn("native runtime observation unavailable", "issue_id", runRequest.Issue.ID, "error", err)
+			}
+		}
+	}
 	turnResult, cleanupScratch, turnErr := runAgentBackendTurnWithToolsUsingLimitPreservingScratch(turnCtx, backend, turnRequest, runRequest.AgentTools, runRequest.AgentToolHandler, wrapConversationUpdates(conversation, func(updateCtx context.Context, update AgentUpdate) error {
 		eventAt := r.now()
 		r.providerUsage.ObserveUpdate(initialIdentity.BackendID, update)
@@ -1251,7 +1263,7 @@ func (r *Runner) runAgentTurn(
 		activity := providerUpdateIsActivity(update)
 		if observe != nil && activity {
 			if runtime, ok := runRequest.Execution.(RuntimeExecution); ok {
-				observation := tracker.NativeRuntimeObservation{LocalAttemptID: runRequest.WorkAttemptID, Generation: runRequest.Generation, HeartbeatAt: eventAt, Identity: result.RuntimeIdentity}
+				observation := tracker.NativeRuntimeObservation{LocalAttemptID: runRequest.WorkAttemptID, Generation: runRequest.Generation, Phase: nativeRuntimePhase(runRequest), HeartbeatAt: eventAt, Identity: result.RuntimeIdentity}
 				observe(func(ctx context.Context) error { return runtime.ObserveRuntime(ctx, observation) })
 			}
 			activity = false
@@ -1281,6 +1293,21 @@ func (r *Runner) runAgentTurn(
 		turnResult.SessionID = providerResume.SessionID
 	}
 	result.Compute = stopCompute()
+	var finishCleanupObservations func() error
+	if _, ok := runRequest.Execution.(RuntimeExecution); ok {
+		runRequest.activityProfile.SetRuntimePhase("")
+		var observeCleanup func(func(context.Context) error)
+		_, observeCleanup, finishCleanupObservations = runobserve.Start(context.WithoutCancel(ctx), ErrExecutionAuthorityUnavailable, func(err error) {
+			if r.logger != nil {
+				r.logger.Warn("native runtime observation unavailable", "issue_id", runRequest.Issue.ID, "error", err)
+			}
+		})
+		handoffAt := r.now()
+		handoffIdentity := result.RuntimeIdentity
+		observeCleanup(func(obsCtx context.Context) error {
+			return r.observeRuntimePhase(obsCtx, runRequest.Execution, runRequest.WorkAttemptID, runRequest.Generation, "finalizing", handoffAt, handoffIdentity)
+		})
+	}
 	finishConversationTurn(conversation, ctx, turnResult, turnErr)
 	workerReapErr := r.reapSessionWorkerProcessWithWorkspace(
 		ctx,
@@ -1331,6 +1358,9 @@ func (r *Runner) runAgentTurn(
 	usageCtx, usageCancel := context.WithTimeout(context.WithoutCancel(ctx), r.afterRunTimeout)
 	turnErr = errors.Join(turnErr, usageReport.report(usageCtx, runRequest.Execution, result, sessionModel, backendKind, r.usagePricerForContext(ctx), true))
 	usageCancel()
+	if finishCleanupObservations != nil {
+		turnErr = errors.Join(turnErr, finishCleanupObservations())
+	}
 	return agentTurnExecution{
 		turnResult:      turnResult,
 		result:          result,

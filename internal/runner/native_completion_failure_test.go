@@ -1555,6 +1555,115 @@ func TestNativePostImplementationStagesReportActivePhasesAndActivity(t *testing.
 			t.Fatalf("final runtime phase = %q, want completed", final.Phase)
 		}
 	})
+
+	t.Run("multi_turn_implementation_restores_provider_phase_after_cleanup", func(t *testing.T) {
+		var (
+			mu              sync.Mutex
+			reapPhases      []string
+			turn2EntryPhase string
+			gateRuns        int
+		)
+		baseExec := &postImplActivityExecution{headSHA: headSHA}
+		ws := &postImplActivityWorkspace{
+			completedExecutionWorkspace: completedExecutionWorkspace{
+				retainedExecutionWorkspace: retainedExecutionWorkspace{
+					fakeWorkspaceBackend: &fakeWorkspaceBackend{
+						info: workspace.Info{Path: t.TempDir(), Key: "native", Branch: "native"},
+						recoveryStates: []workspace.RecoveryState{
+							{HeadSHA: headSHA, WorkspaceFingerprint: "finalized-digest"},
+						},
+					},
+				},
+			},
+		}
+		ws.onValidation = func() {
+			mu.Lock()
+			gateRuns++
+			run := gateRuns
+			mu.Unlock()
+			if run == 1 {
+				ws.validationExit = 1
+				ws.validationOutput = "unit test failed"
+			} else {
+				ws.validationExit = 0
+				ws.validationOutput = "ok"
+			}
+		}
+		backend := &postImplActivityBackend{
+			onTurn: func(turn int, emit func(AgentUpdate) error) error {
+				if turn == 2 {
+					mu.Lock()
+					turn2EntryPhase = baseExec.lastObservation().Phase
+					mu.Unlock()
+				}
+				if err := emit(AgentUpdate{
+					Type:          AgentUpdateProcessStarted,
+					WorkerProcess: procgroup.Identity{PID: 4242 + turn, GroupID: 4242 + turn, StartedAt: t0},
+				}); err != nil {
+					return err
+				}
+				if err := emit(AgentUpdate{Type: AgentUpdateMessageDelta, Delta: "Source update."}); err != nil {
+					return err
+				}
+				return emit(AgentUpdate{Type: AgentUpdateTurnCompleted, Status: "completed"})
+			},
+		}
+		r, err := NewRunner(Dependencies{
+			ProcessSource: emptyProcessSource,
+			ReapWorkspaceProcesses: func(context.Context, string, time.Duration) (int, error) {
+				obs := baseExec.waitForObservation(t, func(obs tracker.NativeRuntimeObservation) bool {
+					return obs.Phase == "finalizing"
+				})
+				mu.Lock()
+				reapPhases = append(reapPhases, obs.Phase)
+				mu.Unlock()
+				return 0, nil
+			},
+			Now:   func() time.Time { return t0 },
+			Store: &fakeSessionStore{sessionID: 11},
+			Workflow: config.Workflow{Config: config.Config{Gate: gate.Config{
+				Kind:            gate.KindCommand,
+				Run:             "make check-landing",
+				AutomatedReview: gate.AutomatedReviewOff,
+				Validator:       gate.ValidatorConfig{Enabled: false},
+			}}},
+			Workspace:    ws,
+			AgentBackend: backend,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err := r.Run(t.Context(), RunRequest{
+			Execution:            baseExec,
+			Issue:                connector.Issue{ID: "native", Identifier: "native#1"},
+			Mode:                 RunModeImplement,
+			WorkAttemptID:        42,
+			Generation:           3,
+			DeferExecutionFinish: true,
+		}); err != nil {
+			t.Fatalf("Run() error = %v", err)
+		}
+
+		mu.Lock()
+		gotReapPhases := append([]string(nil), reapPhases...)
+		gotTurn2Entry := turn2EntryPhase
+		mu.Unlock()
+		if len(gotReapPhases) != 2 {
+			t.Fatalf("reap calls = %d (%v), want 2", len(gotReapPhases), gotReapPhases)
+		}
+		for i, phase := range gotReapPhases {
+			if phase != "finalizing" {
+				t.Fatalf("runtime phase during implementation reap[%d] = %q, want finalizing", i, phase)
+			}
+		}
+		if gotTurn2Entry != "implementation" {
+			t.Fatalf("runtime phase at start of second implementation turn = %q, want implementation", gotTurn2Entry)
+		}
+		if final := baseExec.lastObservation(); final.Phase != "completed" {
+			t.Fatalf("final runtime phase = %q, want completed", final.Phase)
+		}
+	})
 }
 
 type inSessionReviewRoundExecution struct {
