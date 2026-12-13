@@ -33,11 +33,11 @@ const (
 	runnerSetupCleanupTimeout    = 15 * time.Second
 	runnerSetupMaxSymlinkHops    = 40
 	runnerSetupMaxSubmoduleDepth = 8
-	runnerSetupSecretKeyName     = `(?:[a-z0-9_]*(?:token|secret|password|passphrase|passwd|private[_-]?key|api[_-]?key|credential)[a-z0-9_]*|[a-z0-9_]*_auth|[a-z0-9_]+[_-]pwd[a-z0-9_]*|(?:proxy[_-])?authorization|(?:set[_-])?cookie)`
+	runnerSetupSecretKeyName     = `(?:[a-z0-9_]*(?:token|secret|password|passphrase|passwd|private[_-]?key|api[_-]?key|credential)[a-z0-9_]*|[a-z0-9_]*_auth|[a-z0-9_]+[_-]pwd[a-z0-9_]*|\b(?:[a-z0-9_]*_)?pass\b|\b[a-z0-9_]*(?:ssh|pg|db|sql|mysql|ftp|smtp|imap|pop|ldap|redis|mongo|git|sudo|key|store|trust|user|root|admin|proxy|auth|vault|basic|http|https|registry|npm|pypi|docker|maven|gradle)pass[a-z0-9_]*|(?:proxy[_-])?authorization|(?:set[_-])?cookie)`
 	runnerSetupAuthScalarKeyName = `\bauth\b`
-	runnerSetupSecretHeaderName  = `(?:(?:proxy[_-])?authorization|(?:set[_-])?cookie|[a-z0-9_-]*(?:token|secret|password|passphrase|passwd|private[_-]?key|api[_-]?key|credential)[a-z0-9_-]*|[a-z0-9_-]+[_-]pwd[a-z0-9_-]*)`
-	runnerSetupSecretXMLTagName  = `(?:[a-z0-9_.-]+:)?(?:[a-z0-9_-]*(?:token|secret|password|passphrase|passwd|private[_-]?key|api[_-]?key|credential)[a-z0-9_-]*|(?:[a-z0-9_-]*[_-])?auth|[a-z0-9_-]+[_-]pwd[a-z0-9_-]*|(?:proxy[_-])?authorization|(?:set[_-])?cookie)`
-	runnerSetupSecretFlagName    = `(?:[a-z_-]*(?:token|secret|password|passphrase|passwd|private[_-]?key|api[_-]?key|credential)[a-z_-]*|[a-z_-]*_auth|[a-z_-]+[_-]pwd[a-z_-]*)`
+	runnerSetupSecretHeaderName  = `(?:(?:proxy[_-])?authorization|(?:set[_-])?cookie|[a-z0-9_-]*(?:token|secret|password|passphrase|passwd|private[_-]?key|api[_-]?key|credential)[a-z0-9_-]*|[a-z0-9_-]+[_-]pwd[a-z0-9_-]*|\b(?:[a-z0-9_-]*[_-])?pass\b|\b[a-z0-9_-]*(?:ssh|pg|db|sql|mysql|ftp|smtp|imap|pop|ldap|redis|mongo|git|sudo|key|store|trust|user|root|admin|proxy|auth|vault|basic|http|https|registry|npm|pypi|docker|maven|gradle)pass[a-z0-9_-]*)`
+	runnerSetupSecretXMLTagName  = `(?:[a-z0-9_.-]+:)?(?:[a-z0-9_-]*(?:token|secret|password|passphrase|passwd|private[_-]?key|api[_-]?key|credential)[a-z0-9_-]*|(?:[a-z0-9_-]*[_-])?auth|[a-z0-9_-]+[_-]pwd[a-z0-9_-]*|\b(?:[a-z0-9_-]*[_-])?pass\b|\b[a-z0-9_-]*(?:ssh|pg|db|sql|mysql|ftp|smtp|imap|pop|ldap|redis|mongo|git|sudo|key|store|trust|user|root|admin|proxy|auth|vault|basic|http|https|registry|npm|pypi|docker|maven|gradle)pass[a-z0-9_-]*|(?:proxy[_-])?authorization|(?:set[_-])?cookie)`
+	runnerSetupSecretFlagName    = `(?:[a-z_-]*(?:token|secret|password|passphrase|passwd|private[_-]?key|api[_-]?key|credential)[a-z_-]*|[a-z_-]*_auth|[a-z_-]+[_-]pwd[a-z_-]*|(?:[a-z_-]*[_-])?pass\b|[a-z_-]*(?:ssh|pg|db|sql|mysql|ftp|smtp|imap|pop|ldap|redis|mongo|git|sudo|key|store|trust|user|root|admin|proxy|auth|vault|basic|http|https|registry|npm|pypi|docker|maven|gradle)pass[a-z_-]*)`
 )
 
 type runnerSetupTupleState uint8
@@ -1030,6 +1030,8 @@ func (s *RunnerSetup) Prepare(ctx context.Context, cfg globalconfig.Project) (er
 	}
 
 	useWorkflowRef := strings.TrimSpace(cfg.WorkflowRef) != ""
+	useRevisionCheckout := useWorkflowRef
+	repoDir := cfg.Workdir
 	var (
 		content            []byte
 		hashRoot           string
@@ -1048,16 +1050,48 @@ func (s *RunnerSetup) Prepare(ctx context.Context, cfg globalconfig.Project) (er
 	)
 	if useWorkflowRef {
 		hashRevision = workflow.Definition.Revision
-		content, err = readRunnerSetupFromRevision(ctx, cfg.Workdir, workflow.Definition.Revision, hooks.RunnerSetup)
+		content, err = readRunnerSetupFromRevision(ctx, repoDir, workflow.Definition.Revision, hooks.RunnerSetup)
 		if err != nil {
 			return fmt.Errorf("read runner project setup from workflow ref: %w", err)
 		}
-		gitCommonDir, err = runnerSetupGitCommonDir(ctx, cfg.Workdir)
+		gitCommonDir, err = runnerSetupGitCommonDir(ctx, repoDir)
 		if err != nil {
 			return fmt.Errorf("resolve runner project repository: %w", err)
 		}
+	} else {
+		sourceDir, err := runnerSetupLocalSourceDir(ctx, cfg, workflow.Config, hooks.RunnerSetup)
+		if err != nil {
+			return err
+		}
+		if commonDir, commonErr := runnerSetupGitCommonDir(ctx, sourceDir); commonErr == nil {
+			if headOut, headErr := runRunnerSetupGitOutput(ctx, sourceDir, "rev-parse", "--verify", "HEAD^{commit}"); headErr == nil {
+				if headRev := strings.TrimSpace(string(headOut)); headRev != "" {
+					if revContent, revErr := readRunnerSetupFromRevision(ctx, sourceDir, headRev, hooks.RunnerSetup); revErr == nil {
+						useRevisionCheckout = true
+						repoDir = sourceDir
+						gitCommonDir = commonDir
+						hashRevision = headRev
+						content = revContent
+					}
+				}
+			}
+		}
+		if !useRevisionCheckout {
+			execDir, content, err = runnerSetupLocalContent(sourceDir, hooks.RunnerSetup)
+			if err != nil {
+				return err
+			}
+			hashRoot = filepath.Clean(sourceDir)
+			if s.store != nil && runnerSetupEntryExists(filepath.Join(sourceDir, ".git")) {
+				if gitDir, gitDirErr := runnerSetupGitDir(ctx, sourceDir); gitDirErr == nil {
+					marker = runnerSetupMarkerForOwner(gitDir, s.runnerID, cfg.ID)
+				}
+			}
+		}
+	}
+	if useRevisionCheckout {
 		managedWorktreeDir = runnerSetupManagedWorktreeDir(gitCommonDir, s.runnerID, cfg.ID)
-		directDir, directHeadMatches = runnerSetupDirectRootAtRevision(ctx, cfg.Workdir, workflow.Definition.Revision, hooks.RunnerSetup)
+		directDir, directHeadMatches = runnerSetupDirectRootAtRevision(ctx, repoDir, hashRevision, hooks.RunnerSetup)
 		if s.store != nil {
 			if directHeadMatches {
 				if directGitDir, gitDirErr := runnerSetupGitDir(ctx, directDir); gitDirErr == nil {
@@ -1074,21 +1108,6 @@ func (s *RunnerSetup) Prepare(ctx context.Context, cfg globalconfig.Project) (er
 		} else {
 			hashRoot = filepath.Clean(managedWorktreeDir)
 		}
-	} else {
-		sourceDir, err := runnerSetupLocalSourceDir(ctx, cfg, workflow.Config, hooks.RunnerSetup)
-		if err != nil {
-			return err
-		}
-		execDir, content, err = runnerSetupLocalContent(sourceDir, hooks.RunnerSetup)
-		if err != nil {
-			return err
-		}
-		hashRoot = filepath.Clean(sourceDir)
-		if s.store != nil && runnerSetupEntryExists(filepath.Join(sourceDir, ".git")) {
-			if gitDir, gitDirErr := runnerSetupGitDir(ctx, sourceDir); gitDirErr == nil {
-				marker = runnerSetupMarkerForOwner(gitDir, s.runnerID, cfg.ID)
-			}
-		}
 	}
 
 	hash := runnerSetupHash(hooks.Shell, hashRoot, hashRevision, content)
@@ -1097,17 +1116,17 @@ func (s *RunnerSetup) Prepare(ctx context.Context, cfg globalconfig.Project) (er
 		if err != nil {
 			return err
 		}
-		if useWorkflowRef && !useDirect && directHeadMatches {
+		if useRevisionCheckout && !useDirect && directHeadMatches {
 			directHash := runnerSetupHash(hooks.Shell, filepath.Clean(directDir), hashRevision, content)
 			if previous == directHash && directMarker != "" && runnerSetupMarkerMatches(directMarker, directHash) {
 				return nil
 			}
 		}
-		if useWorkflowRef && !useDirect {
+		if useRevisionCheckout && !useDirect {
 			if previous == hash && runnerSetupManagedCheckoutReady(ctx, managedWorktreeDir, gitCommonDir, hashRevision, hooks.RunnerSetup, managedMarkerName, hash, s.logger) {
 				return nil
 			}
-		} else if previous == hash && (!useWorkflowRef || marker != "") && runnerSetupMarkerMatches(marker, hash) {
+		} else if previous == hash && (!useRevisionCheckout || marker != "") && runnerSetupMarkerMatches(marker, hash) {
 			return nil
 		}
 		if err := s.store.SetProjectRunnerSetupHash(ctx, s.runnerID, cfg.ID, ""); err != nil {
@@ -1115,13 +1134,13 @@ func (s *RunnerSetup) Prepare(ctx context.Context, cfg globalconfig.Project) (er
 		}
 	}
 
-	if useWorkflowRef {
+	if useRevisionCheckout {
 		if useDirect {
 			if runnerSetupEntryExists(managedWorktreeDir) {
-				cleanupManagedRunnerSetupWorktree(ctx, cfg.Workdir, managedWorktreeDir, gitCommonDir, "", s.logger)
+				cleanupManagedRunnerSetupWorktree(ctx, repoDir, managedWorktreeDir, gitCommonDir, "", s.logger)
 			}
 		} else {
-			execDir, cleanup, err = prepareRunnerSetupRevisionCheckout(ctx, cfg.Workdir, gitCommonDir, managedWorktreeDir, workflow.Definition.Revision, hooks.RunnerSetup, s.logger)
+			execDir, cleanup, err = prepareRunnerSetupRevisionCheckout(ctx, repoDir, gitCommonDir, managedWorktreeDir, hashRevision, hooks.RunnerSetup, s.logger)
 			if err != nil {
 				return err
 			}
@@ -1157,7 +1176,7 @@ func (s *RunnerSetup) Prepare(ctx context.Context, cfg globalconfig.Project) (er
 		}
 		return fmt.Errorf("runner project setup %s: %w", hooks.RunnerSetup, err)
 	}
-	if useWorkflowRef && !useDirect {
+	if useRevisionCheckout && !useDirect {
 		if managedMarkerName != "" {
 			if err := writeRunnerSetupManagedMarker(execDir, managedMarkerName, hash); err != nil {
 				return fmt.Errorf("record runner project setup in checkout: %w", err)

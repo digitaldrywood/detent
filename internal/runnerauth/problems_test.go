@@ -85,6 +85,8 @@ func TestValidateReportedProblems(t *testing.T) {
 func TestProblemDetails(t *testing.T) {
 	for _, test := range []struct{ name, input, forbidden, required string }{
 		{"API key", "OPENAI_API_KEY=sk-private-key failed", "sk-private-key", ""},
+		{"SSHPASS environment assignment", "SSHPASS=fixture9\nError: MODULE_NOT_FOUND", "fixture9", "MODULE_NOT_FOUND"},
+		{"non-secret BYPASS preserved", "BYPASS=ok9\nError: MODULE_NOT_FOUND", "never-present-sentinel", "BYPASS=ok9"},
 		{"JSON", `{"access_token":"private-token", "error":"not signed in"}`, "private-token", "not signed in"},
 		{"compact JSON", `{"access_token":"private-token","error":"MODULE_NOT_FOUND"}`, "private-token", "MODULE_NOT_FOUND"},
 		{"JSON escaped quote", `{"access_token":"first\"second", "error":"MODULE_NOT_FOUND"}`, "second", "MODULE_NOT_FOUND"},

@@ -146,14 +146,14 @@ func sameProblem(a, b Problem) bool {
 }
 
 const (
-	problemSecretKeyName           = `(?:[a-z0-9_]*(?:token|secret|password|passphrase|passwd|private[_-]?key|api[_-]?key|credential)[a-z0-9_]*|[a-z0-9_]*_auth|[a-z0-9_]+[_-]pwd[a-z0-9_]*|(?:proxy[_-])?authorization|(?:set[_-])?cookie)`
-	problemSecretXMLTagName        = `(?:[a-z0-9_.-]+:)?(?:[a-z0-9_-]*(?:token|secret|password|passphrase|passwd|private[_-]?key|api[_-]?key|credential)[a-z0-9_-]*|(?:[a-z0-9_-]*[_-])?auth|[a-z0-9_-]+[_-]pwd[a-z0-9_-]*|(?:proxy[_-])?authorization|(?:set[_-])?cookie)`
+	problemSecretKeyName           = `(?:[a-z0-9_]*(?:token|secret|password|passphrase|passwd|private[_-]?key|api[_-]?key|credential)[a-z0-9_]*|[a-z0-9_]*_auth|[a-z0-9_]+[_-]pwd[a-z0-9_]*|\b(?:[a-z0-9_]*_)?pass\b|\b[a-z0-9_]*(?:ssh|pg|db|sql|mysql|ftp|smtp|imap|pop|ldap|redis|mongo|git|sudo|key|store|trust|user|root|admin|proxy|auth|vault|basic|http|https|registry|npm|pypi|docker|maven|gradle)pass[a-z0-9_]*|(?:proxy[_-])?authorization|(?:set[_-])?cookie)`
+	problemSecretXMLTagName        = `(?:[a-z0-9_.-]+:)?(?:[a-z0-9_-]*(?:token|secret|password|passphrase|passwd|private[_-]?key|api[_-]?key|credential)[a-z0-9_-]*|(?:[a-z0-9_-]*[_-])?auth|[a-z0-9_-]+[_-]pwd[a-z0-9_-]*|\b(?:[a-z0-9_-]*[_-])?pass\b|\b[a-z0-9_-]*(?:ssh|pg|db|sql|mysql|ftp|smtp|imap|pop|ldap|redis|mongo|git|sudo|key|store|trust|user|root|admin|proxy|auth|vault|basic|http|https|registry|npm|pypi|docker|maven|gradle)pass[a-z0-9_-]*|(?:proxy[_-])?authorization|(?:set[_-])?cookie)`
 	problemAuthScalarKeyName       = `\bauth\b`
 	problemSecretHeaderField       = `(?:name|key|header)`
-	problemSecretHeaderName        = `(?:(?:proxy[_-])?authorization|(?:set[_-])?cookie|[a-z0-9_-]*(?:token|secret|password|passphrase|passwd|private[_-]?key|api[_-]?key|credential)[a-z0-9_-]*|[a-z0-9_-]+[_-]pwd[a-z0-9_-]*)`
+	problemSecretHeaderName        = `(?:(?:proxy[_-])?authorization|(?:set[_-])?cookie|[a-z0-9_-]*(?:token|secret|password|passphrase|passwd|private[_-]?key|api[_-]?key|credential)[a-z0-9_-]*|[a-z0-9_-]+[_-]pwd[a-z0-9_-]*|\b(?:[a-z0-9_-]*[_-])?pass\b|\b[a-z0-9_-]*(?:ssh|pg|db|sql|mysql|ftp|smtp|imap|pop|ldap|redis|mongo|git|sudo|key|store|trust|user|root|admin|proxy|auth|vault|basic|http|https|registry|npm|pypi|docker|maven|gradle)pass[a-z0-9_-]*)`
 	problemSecretHeaderValue       = `(?:"` + problemSecretHeaderName + `"|'` + problemSecretHeaderName + `'|` + problemSecretHeaderName + `\b)`
 	problemSecretHeaderRecordValue = `(?:` + problemSecretStructuredArray + `|` + problemSecretDoubleQuoted + `|` + problemSecretSingleQuoted + `|[^\s"'\\,}\]]+)`
-	problemSecretFlagName          = `(?:[a-z_-]*(?:token|secret|password|passphrase|passwd|private[_-]?key|api[_-]?key|credential)[a-z_-]*|[a-z_-]*_auth|[a-z_-]+[_-]pwd[a-z_-]*)`
+	problemSecretFlagName          = `(?:[a-z_-]*(?:token|secret|password|passphrase|passwd|private[_-]?key|api[_-]?key|credential)[a-z_-]*|[a-z_-]*_auth|[a-z_-]+[_-]pwd[a-z_-]*|(?:[a-z_-]*[_-])?pass\b|[a-z_-]*(?:ssh|pg|db|sql|mysql|ftp|smtp|imap|pop|ldap|redis|mongo|git|sudo|key|store|trust|user|root|admin|proxy|auth|vault|basic|http|https|registry|npm|pypi|docker|maven|gradle)pass[a-z_-]*)`
 	problemSecretSingleQuoted      = `(?:'[^']*'|'[^'\r\n]*)`
 	problemSecretDoubleQuoted      = `(?:"(?:\\[\s\S]|[^"\\])*"|"(?:\\[^\r\n]|[^"\\\r\n])*)`
 	problemSecretShellTail         = `(?:\\[^\r\n]|` + problemSecretSingleQuoted + `|` + problemSecretDoubleQuoted + `|[^\s"'\\]+)*`

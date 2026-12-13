@@ -258,6 +258,7 @@ func TestRunnerSetupSelectedCheckoutAndReuse(t *testing.T) {
 		{name: "legacy non-checkout workdir via workflow path", mode: "legacy_workflow_path"},
 		{name: "legacy non-checkout workdir via nested workflow path", mode: "legacy_nested_workflow_path"},
 		{name: "legacy dirty checkout workdir via workflow path", mode: "legacy_workflow_path_dirty_workdir"},
+		{name: "legacy dirty linked worktree via workflow path", mode: "legacy_dirty_linked_worktree"},
 		{name: "symlinked hook to non-executable sibling in workflow ref", mode: "symlink_hook_ref"},
 	}
 
@@ -498,6 +499,27 @@ func TestRunnerSetupSelectedCheckoutAndReuse(t *testing.T) {
 					ID:       "project-legacy-workflow-dirty-workdir",
 					Workdir:  dirtyWorkdir,
 					Workflow: filepath.Join(repo, "WORKFLOW.md"),
+				}
+
+			case "legacy_dirty_linked_worktree":
+				writeFile(repo, "WORKFLOW.md", "---\ntracker:\n  kind: hub_native\nhooks:\n  runner_setup: tools/scripts/runner-setup.sh\n  shell: sh\n---\nRun work.\n")
+				writeFile(repo, "package.json", `{"name":"example","version":"2.0.0"}`)
+				writeFile(repo, "tools/scripts/runner-setup.ts", helperScript)
+				writeFile(repo, "tools/scripts/runner-setup.sh", hookScript)
+				runWorkflowSourceGit(t, repo, "add", "WORKFLOW.md", "package.json", "tools/scripts/runner-setup.ts", "tools/scripts/runner-setup.sh")
+				runWorkflowSourceGit(t, repo, "commit", "-m", "committed setup revision")
+
+				linkedWorktree := filepath.Join(t.TempDir(), "active-worktree")
+				runWorkflowSourceGit(t, repo, "worktree", "add", "-b", "active-feature", linkedWorktree, "HEAD")
+				expectedHeadRepo = linkedWorktree
+				expectedHead = strings.TrimSpace(runWorkflowSourceGit(t, linkedWorktree, "rev-parse", "HEAD"))
+				dirtyFile = filepath.Join(linkedWorktree, "tools", "bin", "setup-cli")
+				dirtyContent = "keep-me\n"
+				writeFile(linkedWorktree, "tools/bin/setup-cli", dirtyContent)
+				cfg = globalconfig.Project{
+					ID:       "project-legacy-dirty-linked-worktree",
+					Workdir:  linkedWorktree,
+					Workflow: filepath.Join(linkedWorktree, "WORKFLOW.md"),
 				}
 
 			case "symlink_hook_ref":
@@ -2096,6 +2118,11 @@ func TestRunnerSetupRetainsBoundedRedactedDiagnostics(t *testing.T) {
 				name:      "MYSQL_PWD environment assignment",
 				payload:   "MYSQL_PWD=fixture\nError: MODULE_NOT_FOUND\n",
 				forbidden: []string{"fixture"},
+			},
+			{
+				name:      "SSHPASS environment assignment",
+				payload:   "SSHPASS=fixture9\nError: MODULE_NOT_FOUND\n",
+				forbidden: []string{"fixture9"},
 			},
 			{
 				name:      "shell xtrace printf short password",
