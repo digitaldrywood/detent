@@ -1299,3 +1299,137 @@ func TestMoveFileNoReplaceInRootDirectoryReplacement(t *testing.T) {
 		t.Fatalf("replacement dir to.log = %q, %v; want to-b", data, err)
 	}
 }
+
+func TestUpgradeUnmarkedServiceLogInRootPreserveRollback(t *testing.T) {
+	t.Parallel()
+
+	t.Run("foreign-replacement", func(t *testing.T) {
+		t.Parallel()
+		dir := filepath.Join(t.TempDir(), "logs")
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		const base = "service.err.log"
+		logPath := filepath.Join(dir, base)
+		if err := os.WriteFile(logPath, []byte("legacy-content"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		dirInfo, err := os.Lstat(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		existingInfo, err := os.Lstat(logPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		installID, err := ActiveLogInstallIdentity(dir, base)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dirRoot, err := os.OpenRoot(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer dirRoot.Close()
+
+		var preservedPath string
+		var replacementInfo os.FileInfo
+		upgraded, err := upgradeUnmarkedServiceLogInRootWithHook(dir, dirInfo, dirRoot, base, installID, existingInfo, func(preservedName string) {
+			preservedPath = filepath.Join(dir, preservedName)
+			movedAside := filepath.Join(dir, "legacy-moved-aside")
+			if renameErr := os.Rename(preservedPath, movedAside); renameErr != nil {
+				t.Fatalf("rename preserved log aside: %v", renameErr)
+			}
+			if writeErr := os.WriteFile(preservedPath, []byte("foreign-replacement"), 0o600); writeErr != nil {
+				t.Fatalf("write foreign replacement: %v", writeErr)
+			}
+			var statErr error
+			replacementInfo, statErr = os.Lstat(preservedPath)
+			if statErr != nil {
+				t.Fatalf("lstat foreign replacement: %v", statErr)
+			}
+		})
+		if err == nil || upgraded {
+			t.Fatalf("upgradeUnmarkedServiceLogInRootWithHook(foreign replacement) = (%v, %v), want (false, error)", upgraded, err)
+		}
+		if preservedPath == "" || replacementInfo == nil {
+			t.Fatal("preserve hook did not run")
+		}
+		afterPreservedInfo, err := os.Lstat(preservedPath)
+		if err != nil {
+			t.Fatalf("foreign replacement missing from %s: %v", preservedPath, err)
+		}
+		if !os.SameFile(replacementInfo, afterPreservedInfo) {
+			t.Fatal("foreign replacement identity changed at preserved path")
+		}
+		if data, readErr := os.ReadFile(preservedPath); readErr != nil || string(data) != "foreign-replacement" {
+			t.Fatalf("foreign replacement content = %q, %v; want foreign-replacement", data, readErr)
+		}
+		if _, err := os.Lstat(logPath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("active log path %s after foreign replacement rollback = %v, want os.ErrNotExist", logPath, err)
+		}
+		if _, err := os.Lstat(filepath.Join(dir, ActiveLogMarkerName(base))); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("active marker after foreign replacement rollback = %v, want os.ErrNotExist", err)
+		}
+	})
+
+	t.Run("original-file-gained-hard-link", func(t *testing.T) {
+		t.Parallel()
+		dir := filepath.Join(t.TempDir(), "logs")
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		const base = "service.err.log"
+		logPath := filepath.Join(dir, base)
+		if err := os.WriteFile(logPath, []byte("legacy-content"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		dirInfo, err := os.Lstat(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		existingInfo, err := os.Lstat(logPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		installID, err := ActiveLogInstallIdentity(dir, base)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dirRoot, err := os.OpenRoot(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer dirRoot.Close()
+
+		var preservedPath string
+		upgraded, err := upgradeUnmarkedServiceLogInRootWithHook(dir, dirInfo, dirRoot, base, installID, existingInfo, func(preservedName string) {
+			preservedPath = filepath.Join(dir, preservedName)
+			if linkErr := os.Link(preservedPath, filepath.Join(dir, "extra-link")); linkErr != nil {
+				t.Fatalf("link preserved log: %v", linkErr)
+			}
+		})
+		if err == nil || upgraded {
+			t.Fatalf("upgradeUnmarkedServiceLogInRootWithHook(hard link) = (%v, %v), want (false, error)", upgraded, err)
+		}
+		if preservedPath == "" {
+			t.Fatal("preserve hook did not run")
+		}
+		restoredInfo, err := os.Lstat(logPath)
+		if err != nil {
+			t.Fatalf("restored legacy log missing from %s: %v", logPath, err)
+		}
+		if !os.SameFile(existingInfo, restoredInfo) {
+			t.Fatal("restored legacy log does not match original file identity")
+		}
+		if data, readErr := os.ReadFile(logPath); readErr != nil || string(data) != "legacy-content" {
+			t.Fatalf("restored legacy log content = %q, %v; want legacy-content", data, readErr)
+		}
+		if _, err := os.Lstat(preservedPath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("preserved path %s after original rollback = %v, want os.ErrNotExist", preservedPath, err)
+		}
+		if _, err := os.Lstat(filepath.Join(dir, ActiveLogMarkerName(base))); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("active marker after original rollback = %v, want os.ErrNotExist", err)
+		}
+	})
+}

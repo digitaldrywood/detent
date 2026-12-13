@@ -227,6 +227,10 @@ func openRegularServiceLogWithHooks(path string, beforeOpenRoot, beforeOpenFile 
 }
 
 func preserveUnmarkedServiceLogInRoot(dir string, dirInfo os.FileInfo, dirRoot *os.Root, base string, expected os.FileInfo) (string, os.FileInfo, error) {
+	return preserveUnmarkedServiceLogInRootWithHook(dir, dirInfo, dirRoot, base, expected, nil)
+}
+
+func preserveUnmarkedServiceLogInRootWithHook(dir string, dirInfo os.FileInfo, dirRoot *os.Root, base string, expected os.FileInfo, afterMove func(preservedName string)) (string, os.FileInfo, error) {
 	if expected == nil || !validRootEntryName(base) || !sameOwnedRegularFileInRoot(dir, dirInfo, dirRoot, base, expected) {
 		return "", nil, fmt.Errorf("preserve service log: %s changed during open", base)
 	}
@@ -245,10 +249,15 @@ func preserveUnmarkedServiceLogInRoot(dir string, dirInfo os.FileInfo, dirRoot *
 	if err := MoveFileNoReplaceInRoot(dirRoot, base, preservedName); err != nil {
 		return "", nil, fmt.Errorf("preserve unmarked service log %s: %w", base, err)
 	}
+	if afterMove != nil {
+		afterMove(preservedName)
+	}
 	preservedInfo, err := dirRoot.Lstat(preservedName)
-	if err != nil || !preservedInfo.Mode().IsRegular() || !SingleLinkInRoot(dirRoot, preservedName, preservedInfo) || !os.SameFile(expected, preservedInfo) {
+	rootInfo, rootErr := dirRoot.Stat(".")
+	sameDir := rootErr == nil && rootInfo.IsDir() && os.SameFile(dirInfo, rootInfo) && sameRegularLogDir(dir, dirInfo)
+	if err != nil || !sameDir || !preservedInfo.Mode().IsRegular() || !SingleLinkInRoot(dirRoot, preservedName, preservedInfo) || !os.SameFile(expected, preservedInfo) {
 		preserveErr := fmt.Errorf("preserve service log: %s changed during preserve", base)
-		if err == nil && preservedInfo.Mode().IsRegular() {
+		if err == nil && sameDir && preservedInfo.Mode().IsRegular() && os.SameFile(expected, preservedInfo) {
 			if restoreErr := MoveFileNoReplaceInRoot(dirRoot, preservedName, base); restoreErr != nil && !errors.Is(restoreErr, os.ErrExist) && !errors.Is(restoreErr, os.ErrNotExist) {
 				preserveErr = errors.Join(preserveErr, restoreErr)
 			}
@@ -259,10 +268,14 @@ func preserveUnmarkedServiceLogInRoot(dir string, dirInfo os.FileInfo, dirRoot *
 }
 
 func UpgradeUnmarkedServiceLogInRoot(dir string, dirInfo os.FileInfo, dirRoot *os.Root, base, installID string, existingInfo os.FileInfo) (bool, error) {
+	return upgradeUnmarkedServiceLogInRootWithHook(dir, dirInfo, dirRoot, base, installID, existingInfo, nil)
+}
+
+func upgradeUnmarkedServiceLogInRootWithHook(dir string, dirInfo os.FileInfo, dirRoot *os.Root, base, installID string, existingInfo os.FileInfo, afterPreserveMove func(preservedName string)) (bool, error) {
 	if installID == "" || existingInfo == nil || !validRootEntryName(base) || !sameOwnedRegularFileInRoot(dir, dirInfo, dirRoot, base, existingInfo) {
 		return false, nil
 	}
-	preservedName, preservedInfo, err := preserveUnmarkedServiceLogInRoot(dir, dirInfo, dirRoot, base, existingInfo)
+	preservedName, preservedInfo, err := preserveUnmarkedServiceLogInRootWithHook(dir, dirInfo, dirRoot, base, existingInfo, afterPreserveMove)
 	if err != nil {
 		return false, err
 	}
