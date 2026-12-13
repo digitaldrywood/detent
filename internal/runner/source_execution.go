@@ -131,6 +131,20 @@ func (req RunRequest) verifyPhaseAuthority(ctx context.Context) error {
 	return execution.VerifyPhaseAuthority(ctx)
 }
 
+type observedPhaseReceiptExecution struct {
+	PhaseReceiptExecution
+	onBeforeRecord func(context.Context) error
+}
+
+func (e observedPhaseReceiptExecution) RecordPhaseReceipt(ctx context.Context, phase, branch, head, tree, input string) error {
+	if e.onBeforeRecord != nil {
+		if err := e.onBeforeRecord(ctx); err != nil {
+			return err
+		}
+	}
+	return e.PhaseReceiptExecution.RecordPhaseReceipt(ctx, phase, branch, head, tree, input)
+}
+
 func (r *Runner) publishItemPhase(ctx context.Context, req RunRequest, backend workspace.Backend, info workspace.Info, issue workspace.Issue, phase, input string) error {
 	if !req.phaseReceipts {
 		return nil
@@ -142,12 +156,26 @@ func (r *Runner) publishItemPhase(ctx context.Context, req RunRequest, backend w
 	if issue.ExpectedPhaseRemoteHead == "" && req.publishedPhaseSource != nil {
 		issue.ExpectedPhaseRemoteHead = req.publishedPhaseSource.HeadSHA
 	}
+	observeFinalizing := func(obsCtx context.Context) error {
+		if err := r.observeRuntimePhase(obsCtx, req.Execution, req.WorkAttemptID, req.Generation, "finalizing", time.Time{}); err != nil {
+			if errors.Is(err, ErrExecutionAuthorityUnavailable) {
+				return err
+			}
+			if r.logger != nil {
+				r.logger.Warn("native runtime observation unavailable", "issue_id", req.Issue.ID, "error", err)
+			}
+		}
+		return nil
+	}
 	if _, ok := backend.(runworkspace.PhasePublisher); ok {
-		if err := r.observeRuntimePhase(ctx, req.Execution, req.WorkAttemptID, req.Generation, "finalizing", time.Time{}); err != nil && r.logger != nil {
-			r.logger.Warn("native runtime observation unavailable", "issue_id", req.Issue.ID, "error", err)
+		if err := observeFinalizing(ctx); err != nil {
+			return failedStep("publication", err)
 		}
 	}
-	source, err := runworkspace.PublishPhase(ctx, execution, backend, info, issue, req.phaseContinuation, phase, input)
+	source, err := runworkspace.PublishPhase(ctx, observedPhaseReceiptExecution{
+		PhaseReceiptExecution: execution,
+		onBeforeRecord:        observeFinalizing,
+	}, backend, info, issue, req.phaseContinuation, phase, input)
 	if req.publishedPhaseSource != nil && source.HeadSHA != "" {
 		*req.publishedPhaseSource = source
 	}

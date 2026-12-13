@@ -1928,12 +1928,18 @@ func TestClaimStateFinalizationLocalGateOutputAndSilence(t *testing.T) {
 
 	t.Run("reviewed_phase_publication_reports_finalizing_and_expires_on_silence", func(t *testing.T) {
 		for _, tc := range []struct {
-			name            string
-			pauseAfterStage string
+			name              string
+			pauseAfterStage   string
+			pauseInReceipt    bool
+			pushDuration      time.Duration
+			pauseReceiptPhase string
 		}{
 			{name: "security_audit", pauseAfterStage: "security_audit"},
 			{name: "implementation_review", pauseAfterStage: "review"},
 			{name: "acceptance", pauseAfterStage: "validation"},
+			{name: "security_audit_delayed_receipt", pauseAfterStage: "security_audit", pauseInReceipt: true, pushDuration: 6 * time.Minute, pauseReceiptPhase: "security_audit"},
+			{name: "implementation_review_delayed_receipt", pauseAfterStage: "review", pauseInReceipt: true, pushDuration: 6 * time.Minute, pauseReceiptPhase: "implementation_review"},
+			{name: "acceptance_delayed_receipt", pauseAfterStage: "validation", pauseInReceipt: true, pushDuration: 6 * time.Minute, pauseReceiptPhase: "acceptance"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				synctest.Test(t, func(t *testing.T) {
@@ -1972,7 +1978,8 @@ func TestClaimStateFinalizationLocalGateOutputAndSilence(t *testing.T) {
 					}
 
 					var lastProviderStage string
-					pushPaused := make(chan struct{})
+					var prePushHeartbeat time.Time
+					paused := make(chan struct{})
 					ws := &phasePublishingWorkspace{
 						silentReviewWorkspace: &silentReviewWorkspace{
 							info:    workspace.Info{Path: t.TempDir(), Key: "native", Branch: "native"},
@@ -1981,7 +1988,14 @@ func TestClaimStateFinalizationLocalGateOutputAndSilence(t *testing.T) {
 						treeSHA: treeSHA,
 						onPushItemPhase: func(pushCtx context.Context) (string, string, string, error) {
 							if lastProviderStage == tc.pauseAfterStage {
-								close(pushPaused)
+								if tc.pauseInReceipt {
+									e.mu.Lock()
+									prePushHeartbeat = e.data.Runtime.HeartbeatAt
+									e.mu.Unlock()
+									time.Sleep(tc.pushDuration)
+									return "native", headSHA, treeSHA, nil
+								}
+								close(paused)
 								<-pushCtx.Done()
 								return "", "", "", pushCtx.Err()
 							}
@@ -2050,6 +2064,14 @@ func TestClaimStateFinalizationLocalGateOutputAndSilence(t *testing.T) {
 
 					exec := &phasePublishingExecution{
 						silentReviewExecution: &silentReviewExecution{exec: e, headSHA: headSHA},
+						onRecordPhaseReceipt: func(receiptCtx context.Context, phase string) error {
+							if tc.pauseInReceipt && phase == tc.pauseReceiptPhase {
+								close(paused)
+								<-receiptCtx.Done()
+								return receiptCtx.Err()
+							}
+							return nil
+						},
 					}
 					runDone := make(chan error, 1)
 					go func() {
@@ -2069,7 +2091,7 @@ func TestClaimStateFinalizationLocalGateOutputAndSilence(t *testing.T) {
 					})
 
 					select {
-					case <-pushPaused:
+					case <-paused:
 					case err := <-runDone:
 						t.Fatalf("r.Run exited before %s publication paused: %v", tc.name, err)
 					}
@@ -2085,8 +2107,31 @@ func TestClaimStateFinalizationLocalGateOutputAndSilence(t *testing.T) {
 					if publishHeartbeat.IsZero() {
 						t.Fatalf("HeartbeatAt during paused %s publication is zero", tc.name)
 					}
+					if tc.pauseInReceipt && !publishHeartbeat.Equal(prePushHeartbeat.Add(tc.pushDuration)) {
+						t.Fatalf("HeartbeatAt after %s push = %v, want %v (pre-push %v + %v)", tc.name, publishHeartbeat, prePushHeartbeat.Add(tc.pushDuration), prePushHeartbeat, tc.pushDuration)
+					}
 
-					time.Sleep(leaseTTL - 1*time.Minute)
+					if tc.pauseInReceipt {
+						pastPrePushDeadline := leaseTTL - tc.pushDuration + 1*time.Minute
+						time.Sleep(pastPrePushDeadline)
+						synctest.Wait()
+						e.mu.Lock()
+						e.claim.lease.RenewedAt = time.Now().UTC()
+						e.claim.lease.ExpiresAt = time.Now().UTC().Add(leaseTTL)
+						e.syncDeadlineSnapshotLocked()
+						e.mu.Unlock()
+
+						state, err := e.ClaimState(t.Context())
+						if err != nil {
+							t.Fatalf("ClaimState() after push past pre-push deadline error = %v", err)
+						}
+						if state.Override != 1 || ctx.Err() != nil {
+							t.Fatalf("delayed %s receipt expired against pre-push deadline: override=%d cause=%v", tc.name, state.Override, context.Cause(ctx))
+						}
+						time.Sleep(leaseTTL - 1*time.Minute - pastPrePushDeadline)
+					} else {
+						time.Sleep(leaseTTL - 1*time.Minute)
+					}
 					synctest.Wait()
 
 					state, err := e.ClaimState(t.Context())
@@ -2147,6 +2192,7 @@ func (w *phasePublishingWorkspace) ItemPhaseHead(context.Context, workspace.Info
 
 type phasePublishingExecution struct {
 	*silentReviewExecution
+	onRecordPhaseReceipt func(ctx context.Context, phase string) error
 }
 
 func (*phasePublishingExecution) Recovery() tracker.NativeRecovery {
@@ -2163,7 +2209,10 @@ func (*phasePublishingExecution) VerifyPhaseAuthority(context.Context) error {
 	return nil
 }
 
-func (*phasePublishingExecution) RecordPhaseReceipt(context.Context, string, string, string, string, string) error {
+func (e *phasePublishingExecution) RecordPhaseReceipt(ctx context.Context, phase, _, _, _, _ string) error {
+	if e.onRecordPhaseReceipt != nil {
+		return e.onRecordPhaseReceipt(ctx, phase)
+	}
 	return nil
 }
 
