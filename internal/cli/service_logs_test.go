@@ -2208,14 +2208,14 @@ func TestEnrolledRunnerServiceLogRetention(t *testing.T) {
 			assertReplacementPreserved("after restart")
 			overBudgetErrTail := overBudgetErr[len(overBudgetErr)-replaceMaxSize:]
 			assertServiceLogText(t, replaceErrPath, overBudgetErrTail)
-			if _, err := replaceStderr2.WriteString("-still-writable"); err != nil {
-				t.Fatal(err)
-			}
-			assertServiceLogText(t, replaceErrPath, overBudgetErrTail+"-still-writable")
 			rCancel2()
 			if err := <-rDone2; !errors.Is(err, context.Canceled) {
 				t.Fatalf("replace run 2 exit = %v, want context.Canceled", err)
 			}
+			if _, err := replaceStderr2.WriteString("-still-writable"); err != nil {
+				t.Fatal(err)
+			}
+			assertServiceLogText(t, replaceErrPath, overBudgetErrTail+"-still-writable")
 			prevErrInfo, err := os.Lstat(replaceErrPath)
 			if err != nil {
 				t.Fatal(err)
@@ -2289,11 +2289,10 @@ func TestEnrolledRunnerServiceLogRetention(t *testing.T) {
 			assertReplacementPreserved("after over-budget write on recreated active inode")
 			recreatedTail := recreatedOverBudgetErr[len(recreatedOverBudgetErr)-replaceMaxSize:]
 			assertServiceLogText(t, replaceErrPath, recreatedTail)
-			if _, err := replaceStderr3.WriteString("-new-inode-writable"); err != nil {
+			if err := os.Remove(replaceBackup1); err != nil {
 				t.Fatal(err)
 			}
-			assertServiceLogText(t, replaceErrPath, recreatedTail+"-new-inode-writable")
-			if err := os.Remove(replaceBackup1); err != nil {
+			if _, err := replaceStderr3.WriteString("-new-inode-writable"); err != nil {
 				t.Fatal(err)
 			}
 			testenv.WaitUntil(t, rCtx3, func() error {
