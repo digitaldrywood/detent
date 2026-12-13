@@ -1101,6 +1101,78 @@ func TestRunnerSetupSelectedCheckoutAndReuse(t *testing.T) {
 		}
 		runWorkflowSourceGit(t, repo, "worktree", "remove", "--force", linkedDir)
 	})
+
+	t.Run("recreating linked worktree at same path reruns direct setup", func(t *testing.T) {
+		root := t.TempDir()
+		repo := filepath.Join(root, "repo")
+		traceFile := filepath.Join(root, "setup-trace.log")
+		if err := os.MkdirAll(repo, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		writeFile := func(dir, rel, content string) {
+			t.Helper()
+			full := filepath.Join(dir, rel)
+			if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		runWorkflowSourceGit(t, repo, "init", "-b", "main")
+		runWorkflowSourceGit(t, repo, "config", "user.name", "Detent Test")
+		runWorkflowSourceGit(t, repo, "config", "user.email", "test@example.com")
+		writeFile(repo, "WORKFLOW.md", "---\ntracker:\n  kind: hub_native\nhooks:\n  runner_setup: tools/scripts/runner-setup.sh\n  shell: sh\n---\nRun work.\n")
+		writeFile(repo, "package.json", `{"name":"example","version":"1.0.0"}`)
+		setupScript := "#!/bin/sh\nset -eu\nmkdir -p tools/bin\nprintf '#!/bin/sh\\nprintf cli-ready' > tools/bin/setup-cli\nchmod +x tools/bin/setup-cli\nprintf 'run\\n' >> " + traceFile + "\n"
+		writeFile(repo, "tools/scripts/runner-setup.sh", setupScript)
+		runWorkflowSourceGit(t, repo, "add", "WORKFLOW.md", "package.json", "tools/scripts/runner-setup.sh")
+		runWorkflowSourceGit(t, repo, "commit", "-m", "setup commit")
+		headSHA := strings.TrimSpace(runWorkflowSourceGit(t, repo, "rev-parse", "HEAD"))
+
+		linkedDir := filepath.Join(root, "linked-checkout")
+		runWorkflowSourceGit(t, repo, "worktree", "add", "--detach", linkedDir, headSHA)
+		defer func() {
+			if _, err := os.Stat(linkedDir); err == nil {
+				runWorkflowSourceGit(t, repo, "worktree", "remove", "--force", linkedDir)
+			}
+		}()
+
+		localStore := &memoryRunnerSetupStore{}
+		setup := NewRunnerSetup("runner-recreate", localStore, nil)
+		cfg := globalconfig.Project{ID: "project-recreate", Workdir: linkedDir, Workflow: "WORKFLOW.md", WorkflowRef: "refs/heads/main"}
+
+		if err := setup.Prepare(t.Context(), cfg); err != nil {
+			t.Fatalf("first Prepare failed: %v", err)
+		}
+		cliPath := filepath.Join(linkedDir, "tools", "bin", "setup-cli")
+		if out, err := exec.CommandContext(t.Context(), cliPath).Output(); err != nil || string(out) != "cli-ready" {
+			t.Fatalf("first installed CLI = %q, err = %v", out, err)
+		}
+		if err := setup.Prepare(t.Context(), cfg); err != nil {
+			t.Fatalf("cached Prepare failed: %v", err)
+		}
+		if raw, err := os.ReadFile(traceFile); err != nil || strings.Count(string(raw), "\n") != 1 {
+			t.Fatalf("setup runs before recreate = %q, err = %v; want 1", raw, err)
+		}
+
+		runWorkflowSourceGit(t, repo, "worktree", "remove", "--force", linkedDir)
+		runWorkflowSourceGit(t, repo, "worktree", "add", "--detach", linkedDir, headSHA)
+		if _, err := os.Stat(cliPath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected recreated worktree to lack installed CLI, stat err = %v", err)
+		}
+
+		if err := setup.Prepare(t.Context(), cfg); err != nil {
+			t.Fatalf("Prepare after linked worktree recreate failed: %v", err)
+		}
+		if out, err := exec.CommandContext(t.Context(), cliPath).Output(); err != nil || string(out) != "cli-ready" {
+			t.Fatalf("reinstalled CLI after worktree recreate = %q, err = %v", out, err)
+		}
+		if raw, err := os.ReadFile(traceFile); err != nil || strings.Count(string(raw), "\n") != 2 {
+			t.Fatalf("setup runs after recreate = %q, err = %v; want 2", raw, err)
+		}
+	})
 }
 
 func TestRunnerSetupRetainsBoundedRedactedDiagnostics(t *testing.T) {
@@ -1602,45 +1674,55 @@ func TestRunnerSetupRetainsBoundedRedactedDiagnostics(t *testing.T) {
 	})
 
 	t.Run("YAML block scalar password spanning truncation boundary", func(t *testing.T) {
-		root := t.TempDir()
-		cfg := globalconfig.Project{ID: "project-diag-yaml-block", Workdir: root, Workflow: filepath.Join(root, "WORKFLOW.md")}
-		if err := os.WriteFile(cfg.Workflow, []byte("---\ntracker:\n  kind: hub_native\nhooks:\n  runner_setup: setup.sh\n  shell: sh\n---\nRun work.\n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
 		const yamlSecretTail = "yml-trunc-pw9"
 		prefix := strings.Repeat("noise line padding padding padding\n", 50)
 		blockBody := strings.Repeat("  indented secret line padding\n", 60) + "\n  " + yamlSecretTail + "\n"
-		payload := prefix + "password: |\n" + blockBody + "Error: MODULE_NOT_FOUND\n"
-		if err := os.WriteFile(filepath.Join(root, "stderr.txt"), []byte(payload), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(root, "setup.sh"), []byte("cat stderr.txt >&2\nexit 1\n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		var logs bytes.Buffer
-		logger := slog.New(slog.NewJSONHandler(&logs, nil))
-		setup := NewRunnerSetup("runner-diag", nil, logger)
+		for _, tc := range []struct {
+			name string
+			key  string
+		}{
+			{name: "password", key: "password"},
+			{name: "MYSQL_PWD", key: "MYSQL_PWD"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				root := t.TempDir()
+				cfg := globalconfig.Project{ID: "project-diag-yaml-block", Workdir: root, Workflow: filepath.Join(root, "WORKFLOW.md")}
+				if err := os.WriteFile(cfg.Workflow, []byte("---\ntracker:\n  kind: hub_native\nhooks:\n  runner_setup: setup.sh\n  shell: sh\n---\nRun work.\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				payload := prefix + tc.key + ": |\n" + blockBody + "Error: MODULE_NOT_FOUND\n"
+				if err := os.WriteFile(filepath.Join(root, "stderr.txt"), []byte(payload), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(root, "setup.sh"), []byte("cat stderr.txt >&2\nexit 1\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				var logs bytes.Buffer
+				logger := slog.New(slog.NewJSONHandler(&logs, nil))
+				setup := NewRunnerSetup("runner-diag", nil, logger)
 
-		err := setup.Prepare(t.Context(), cfg)
-		if err == nil {
-			t.Fatal("expected setup failure")
-		}
-		msg := err.Error()
-		if !strings.Contains(msg, "Error: MODULE_NOT_FOUND") {
-			t.Fatalf("error missing later diagnostic: %q", msg)
-		}
-		if !strings.Contains(logs.String(), "Error: MODULE_NOT_FOUND") {
-			t.Fatalf("log missing later diagnostic: %s", logs.String())
-		}
-		if strings.Contains(msg, yamlSecretTail) {
-			t.Fatalf("error leaked YAML block password %q: %q", yamlSecretTail, msg)
-		}
-		if strings.Contains(logs.String(), yamlSecretTail) {
-			t.Fatalf("log leaked YAML block password %q: %s", yamlSecretTail, logs.String())
-		}
-		problems := runnerauth.WorkflowLoadProblems(cfg.ID, err)
-		if len(problems) != 1 || !strings.Contains(problems[0].ErrorOutput, "Error: MODULE_NOT_FOUND") || strings.Contains(problems[0].ErrorOutput, yamlSecretTail) {
-			t.Fatalf("reported problem diagnostics = %+v", problems)
+				err := setup.Prepare(t.Context(), cfg)
+				if err == nil {
+					t.Fatal("expected setup failure")
+				}
+				msg := err.Error()
+				if !strings.Contains(msg, "Error: MODULE_NOT_FOUND") {
+					t.Fatalf("error missing later diagnostic: %q", msg)
+				}
+				if !strings.Contains(logs.String(), "Error: MODULE_NOT_FOUND") {
+					t.Fatalf("log missing later diagnostic: %s", logs.String())
+				}
+				if strings.Contains(msg, yamlSecretTail) {
+					t.Fatalf("error leaked YAML block password %q: %q", yamlSecretTail, msg)
+				}
+				if strings.Contains(logs.String(), yamlSecretTail) {
+					t.Fatalf("log leaked YAML block password %q: %s", yamlSecretTail, logs.String())
+				}
+				problems := runnerauth.WorkflowLoadProblems(cfg.ID, err)
+				if len(problems) != 1 || !strings.Contains(problems[0].ErrorOutput, "Error: MODULE_NOT_FOUND") || strings.Contains(problems[0].ErrorOutput, yamlSecretTail) {
+					t.Fatalf("reported problem diagnostics = %+v", problems)
+				}
+			})
 		}
 	})
 

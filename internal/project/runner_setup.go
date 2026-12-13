@@ -32,9 +32,10 @@ const (
 	runnerSetupCleanupTimeout    = 15 * time.Second
 	runnerSetupMaxSymlinkHops    = 40
 	runnerSetupMaxSubmoduleDepth = 8
-	runnerSetupSecretKeyName     = `(?:[a-z0-9_]*(?:token|secret|password|passphrase|passwd|private[_-]?key|api[_-]?key|credential)[a-z0-9_]*|[a-z0-9_]*_auth|(?:proxy[_-])?authorization|(?:set[_-])?cookie)`
+	runnerSetupSecretKeyName     = `(?:[a-z0-9_]*(?:token|secret|password|passphrase|passwd|private[_-]?key|api[_-]?key|credential)[a-z0-9_]*|[a-z0-9_]*_auth|[a-z0-9_]+[_-]pwd[a-z0-9_]*|(?:proxy[_-])?authorization|(?:set[_-])?cookie)`
 	runnerSetupAuthScalarKeyName = `\bauth\b`
-	runnerSetupSecretHeaderName  = `(?:(?:proxy[_-])?authorization|(?:set[_-])?cookie|[a-z0-9_-]*(?:token|secret|password|passphrase|passwd|private[_-]?key|api[_-]?key|credential)[a-z0-9_-]*)`
+	runnerSetupSecretHeaderName  = `(?:(?:proxy[_-])?authorization|(?:set[_-])?cookie|[a-z0-9_-]*(?:token|secret|password|passphrase|passwd|private[_-]?key|api[_-]?key|credential)[a-z0-9_-]*|[a-z0-9_-]+[_-]pwd[a-z0-9_-]*)`
+	runnerSetupSecretFlagName    = `(?:[a-z_-]*(?:token|secret|password|passphrase|passwd|private[_-]?key|api[_-]?key|credential)[a-z_-]*|[a-z_-]*_auth|[a-z_-]+[_-]pwd[a-z_-]*)`
 )
 
 type runnerSetupTupleState uint8
@@ -49,7 +50,7 @@ var (
 	runnerSetupURLCredentials          = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)[^\s/?#"]+@`)
 	runnerSetupPEMBegin                = regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY[A-Z0-9 ]*-----`)
 	runnerSetupPEMEnd                  = regexp.MustCompile(`-----END [A-Z0-9 ]*PRIVATE KEY[A-Z0-9 ]*-----`)
-	runnerSetupQuotedSecretStart       = regexp.MustCompile(`(?i)(?:'(?:` + runnerSetupSecretKeyName + `|` + runnerSetupAuthScalarKeyName + `)=|"(?:` + runnerSetupSecretKeyName + `|` + runnerSetupAuthScalarKeyName + `)=|["']?(?:` + runnerSetupSecretKeyName + `|` + runnerSetupAuthScalarKeyName + `)["']?\s*[:=]\s*['"]|["']?(?:` + runnerSetupSecretKeyName + `|` + runnerSetupAuthScalarKeyName + `)["']?\s*:\s*\[|--(?:[a-z_-]*(?:token|secret|password|passphrase|passwd|private[_-]?key|api[_-]?key|credential)[a-z_-]*|[a-z_-]*_auth)\s+['"]|\B--(?:proxy-)?user(?:=|[ \t]+)['"]|\B-[uU][ \t]*(?:'[^'\r\n:]*:|"[^"\r\n:]*:)|\B--cookie(?:=|[ \t]+)['"]|(?-i:\B-b[ \t]*(?:'[^'\r\n=]*=|"[^"\r\n=]*=))|\b(?:machine[ \t]+\S+|default)(?:[ \t]+(?:login|account)[ \t]+\S+)*[ \t]+password[ \t]+['"]|(?m:^[ \t]*(?:(?:login|account)[ \t]+\S+[ \t]+)*password[ \t]+['"]))`)
+	runnerSetupQuotedSecretStart       = regexp.MustCompile(`(?i)(?:'(?:` + runnerSetupSecretKeyName + `|` + runnerSetupAuthScalarKeyName + `)=|"(?:` + runnerSetupSecretKeyName + `|` + runnerSetupAuthScalarKeyName + `)=|["']?(?:` + runnerSetupSecretKeyName + `|` + runnerSetupAuthScalarKeyName + `)["']?\s*[:=]\s*['"]|["']?(?:` + runnerSetupSecretKeyName + `|` + runnerSetupAuthScalarKeyName + `)["']?\s*:\s*\[|--` + runnerSetupSecretFlagName + `\s+['"]|\B--(?:proxy-)?user(?:=|[ \t]+)['"]|\B-[uU][ \t]*(?:'[^'\r\n:]*:|"[^"\r\n:]*:)|\B--cookie(?:=|[ \t]+)['"]|(?-i:\B-b[ \t]*(?:'[^'\r\n=]*=|"[^"\r\n=]*=))|\b(?:machine[ \t]+\S+|default)(?:[ \t]+(?:login|account)[ \t]+\S+)*[ \t]+password[ \t]+['"]|(?m:^[ \t]*(?:(?:login|account)[ \t]+\S+[ \t]+)*password[ \t]+['"]))`)
 	runnerSetupStructuredSecretPending = regexp.MustCompile(`(?i)["']?` + runnerSetupSecretKeyName + `["']?[ \t]*:`)
 	runnerSetupAuthPlainSecret         = regexp.MustCompile(`(?i)["']?` + runnerSetupAuthScalarKeyName + `["']?[ \t]*:[ \t]*[^\s"'#{\[\r\n]`)
 	runnerSetupYAMLSecretBlockStart    = regexp.MustCompile(`(?i)^([ \t]*)(?:-[ \t]+)?["']?(?:` + runnerSetupSecretKeyName + `|` + runnerSetupAuthScalarKeyName + `)["']?[ \t]*:[ \t]*[|>](?:[+-][1-9]?|[1-9][+-]?)?[ \t]*(?:#[^\r\n]*)?\r?\n`)
@@ -845,11 +846,15 @@ func (s *RunnerSetup) Prepare(ctx context.Context, cfg globalconfig.Project) (er
 			return fmt.Errorf("resolve runner project repository: %w", err)
 		}
 		managedWorktreeDir = runnerSetupManagedWorktreeDir(gitCommonDir, s.runnerID, cfg.ID)
+		directDir, directHeadMatches = runnerSetupDirectRootAtRevision(ctx, cfg.Workdir, workflow.Definition.Revision, hooks.RunnerSetup)
 		if s.store != nil {
-			directMarker = runnerSetupMarkerForOwner(gitCommonDir, s.runnerID, cfg.ID)
+			if directHeadMatches {
+				if directGitDir, gitDirErr := runnerSetupGitDir(ctx, directDir); gitDirErr == nil {
+					directMarker = runnerSetupMarkerForOwner(directGitDir, s.runnerID, cfg.ID)
+				}
+			}
 			managedMarkerName = runnerSetupManagedMarkerName(s.runnerID, cfg.ID)
 		}
-		directDir, directHeadMatches = runnerSetupDirectRootAtRevision(ctx, cfg.Workdir, workflow.Definition.Revision, hooks.RunnerSetup)
 		if directHeadMatches && runnerSetupCheckoutIsClean(ctx, directDir) {
 			useDirect = true
 			execDir = directDir
@@ -868,8 +873,10 @@ func (s *RunnerSetup) Prepare(ctx context.Context, cfg globalconfig.Project) (er
 			return err
 		}
 		hashRoot = filepath.Clean(sourceDir)
-		if s.store != nil {
-			marker = runnerSetupMarkerForOwner(filepath.Join(sourceDir, ".git"), s.runnerID, cfg.ID)
+		if s.store != nil && runnerSetupEntryExists(filepath.Join(sourceDir, ".git")) {
+			if gitDir, gitDirErr := runnerSetupGitDir(ctx, sourceDir); gitDirErr == nil {
+				marker = runnerSetupMarkerForOwner(gitDir, s.runnerID, cfg.ID)
+			}
 		}
 	}
 
@@ -881,7 +888,7 @@ func (s *RunnerSetup) Prepare(ctx context.Context, cfg globalconfig.Project) (er
 		}
 		if useWorkflowRef && !useDirect && directHeadMatches {
 			directHash := runnerSetupHash(hooks.Shell, filepath.Clean(directDir), hashRevision, content)
-			if previous == directHash && runnerSetupMarkerMatches(directMarker, directHash) {
+			if previous == directHash && directMarker != "" && runnerSetupMarkerMatches(directMarker, directHash) {
 				return nil
 			}
 		}
@@ -889,7 +896,7 @@ func (s *RunnerSetup) Prepare(ctx context.Context, cfg globalconfig.Project) (er
 			if previous == hash && runnerSetupManagedCheckoutReady(ctx, managedWorktreeDir, gitCommonDir, hashRevision, hooks.RunnerSetup, managedMarkerName, hash, s.logger) {
 				return nil
 			}
-		} else if previous == hash && runnerSetupMarkerMatches(marker, hash) {
+		} else if previous == hash && (!useWorkflowRef || marker != "") && runnerSetupMarkerMatches(marker, hash) {
 			return nil
 		}
 		if err := s.store.SetProjectRunnerSetupHash(ctx, s.runnerID, cfg.ID, ""); err != nil {
@@ -973,6 +980,21 @@ func runnerSetupGitCommonDir(ctx context.Context, dir string) (string, error) {
 		return filepath.Clean(resolved), nil
 	}
 	return filepath.Clean(commonDir), nil
+}
+
+func runnerSetupGitDir(ctx context.Context, dir string) (string, error) {
+	output, err := runRunnerSetupGitOutput(ctx, dir, "rev-parse", "--path-format=absolute", "--git-dir")
+	if err != nil {
+		return "", err
+	}
+	gitDir := strings.TrimSpace(string(output))
+	if gitDir == "" {
+		return "", errors.New("empty git directory")
+	}
+	if resolved, err := filepath.EvalSymlinks(gitDir); err == nil {
+		return filepath.Clean(resolved), nil
+	}
+	return filepath.Clean(gitDir), nil
 }
 
 func runnerSetupGitToplevel(ctx context.Context, dir string) (string, error) {
