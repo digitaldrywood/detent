@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -1317,6 +1318,7 @@ func TestParseClaudeCommandProfileHomeOverride(t *testing.T) {
 		name              string
 		command           string
 		ambientEnv        map[string]string
+		resolveLeading    leadingEnvResolver
 		wantDir           string
 		wantHome          string
 		wantDisable       bool
@@ -1341,18 +1343,64 @@ func TestParseClaudeCommandProfileHomeOverride(t *testing.T) {
 			wantDisable: false,
 		},
 		{
-			name:        "leading HOME assignment expands into subsequent CLAUDE_CONFIG_DIR variable",
+			name:        "leading HOME assignment into CLAUDE_CONFIG_DIR variable fails closed without shell resolver",
 			command:     fmt.Sprintf(`HOME=%q CLAUDE_CONFIG_DIR="$HOME/.claude" claude`, homeB),
 			ambientEnv:  map[string]string{"HOME": homeA},
+			wantDir:     "",
+			wantDisable: true,
+		},
+		{
+			name:       "leading HOME assignment into CLAUDE_CONFIG_DIR variable uses shell resolver",
+			command:    fmt.Sprintf(`HOME=%q CLAUDE_CONFIG_DIR="$HOME/.claude" claude`, homeB),
+			ambientEnv: map[string]string{"HOME": homeA},
+			resolveLeading: func(prefix string) (string, bool, string, bool, bool) {
+				wantPrefix := fmt.Sprintf(`HOME=%q CLAUDE_CONFIG_DIR="$HOME/.claude"`, homeB)
+				if prefix != wantPrefix {
+					t.Errorf("resolver prefix = %q, want %q", prefix, wantPrefix)
+					return "", false, "", false, false
+				}
+				return filepath.Join(homeB, ".claude"), true, homeB, true, true
+			},
 			wantDir:     filepath.Join(homeB, ".claude"),
 			wantDisable: false,
 		},
 		{
-			name:        "leading HOME assignment expands into subsequent CLAUDE_CONFIG_DIR tilde",
+			name:        "leading HOME assignment into CLAUDE_CONFIG_DIR tilde fails closed without shell resolver",
 			command:     fmt.Sprintf("HOME=%q CLAUDE_CONFIG_DIR=~/.claude claude", homeB),
 			ambientEnv:  map[string]string{"HOME": homeA},
-			wantDir:     filepath.Join(homeB, ".claude"),
+			wantDir:     "",
+			wantDisable: true,
+		},
+		{
+			name:       "leading HOME assignment into CLAUDE_CONFIG_DIR tilde uses shell resolver",
+			command:    fmt.Sprintf("HOME=%q CLAUDE_CONFIG_DIR=~/.claude claude", homeB),
+			ambientEnv: map[string]string{"HOME": homeA},
+			resolveLeading: func(prefix string) (string, bool, string, bool, bool) {
+				return filepath.Join(homeA, ".claude"), true, homeB, true, true
+			},
+			wantDir:     filepath.Join(homeA, ".claude"),
 			wantDisable: false,
+		},
+		{
+			name:       "leading HOME assignment into CLAUDE_CONFIG_DIR with wrapper skips shell resolver",
+			command:    fmt.Sprintf(`HOME=%q CLAUDE_CONFIG_DIR="$HOME/.claude" design-wrapper`, homeB),
+			ambientEnv: map[string]string{"HOME": homeA},
+			resolveLeading: func(string) (string, bool, string, bool, bool) {
+				t.Error("resolver should not run for opaque wrapper")
+				return "", false, "", false, false
+			},
+			wantDir:     "",
+			wantDisable: true,
+		},
+		{
+			name:       "leading dependent assignments preserve subsequent env -u CLAUDE_CONFIG_DIR",
+			command:    fmt.Sprintf(`HOME=%q CLAUDE_CONFIG_DIR="$HOME/.claude" env -u CLAUDE_CONFIG_DIR claude`, homeB),
+			ambientEnv: map[string]string{"HOME": homeA, "CLAUDE_CONFIG_DIR": explicitDir},
+			resolveLeading: func(string) (string, bool, string, bool, bool) {
+				return filepath.Join(homeB, ".claude"), true, homeB, true, true
+			},
+			wantHome:          homeB,
+			wantIgnoreAmbient: true,
 		},
 		{
 			name:        "env HOME assignment does not expand into sibling CLAUDE_CONFIG_DIR argument",
@@ -1572,9 +1620,9 @@ func TestParseClaudeCommandProfileHomeOverride(t *testing.T) {
 				v, ok := tc.ambientEnv[key]
 				return v, ok
 			}
-			got := parseClaudeCommandProfile(tc.command, lookup, func() (string, error) {
+			got := parseClaudeCommandProfileWithResolver(tc.command, lookup, func() (string, error) {
 				return runnerHome, nil
-			})
+			}, tc.resolveLeading)
 			want := claudeCommandProfile{
 				configDir:               tc.wantDir,
 				homeDir:                 tc.wantHome,
@@ -1672,7 +1720,8 @@ func TestClaudeHomeOverrideReadsMatchingAccountAndUsage(t *testing.T) {
 		t.Fatalf("design observation = %+v, want design@example.com with 75%%/88%%", designObs)
 	}
 
-	chainedBackend, err := buildClaudeAgentBackendWithOptions(fmt.Sprintf(`HOME=%q CLAUDE_CONFIG_DIR="$HOME/.claude" %q`, designHome, claudeBin), workflowconfig.ClaudeCodeOptions{}, overrides)
+	chainedCommand := fmt.Sprintf(`HOME=%q CLAUDE_CONFIG_DIR="$HOME/.claude" %q`, designHome, claudeBin)
+	chainedBackend, err := buildClaudeAgentBackendWithOptions(chainedCommand, workflowconfig.ClaudeCodeOptions{}, overrides)
 	if err != nil {
 		t.Fatalf("buildClaudeAgentBackendWithOptions(chained HOME and CLAUDE_CONFIG_DIR) error = %v", err)
 	}
@@ -1680,9 +1729,72 @@ func TestClaudeHomeOverrideReadsMatchingAccountAndUsage(t *testing.T) {
 	if err != nil {
 		t.Fatalf("chained ReadCapacity() error = %v", err)
 	}
-	if chainedObs.AccountLabel != "design@example.com" || chainedObs.RateLimits == nil || chainedObs.RateLimits.Primary == nil || chainedObs.RateLimits.Secondary == nil ||
-		*chainedObs.RateLimits.Primary.PercentUsed != 75 || *chainedObs.RateLimits.Secondary.PercentUsed != 88 {
-		t.Fatalf("chained observation = %+v, want design@example.com with 75%%/88%%", chainedObs)
+	if chainedObs.RateLimits == nil || chainedObs.RateLimits.Primary == nil || chainedObs.RateLimits.Secondary == nil {
+		t.Fatalf("chained observation missing rate limits: %+v", chainedObs)
+	}
+	switch chainedObs.AccountLabel {
+	case "design@example.com":
+		if *chainedObs.RateLimits.Primary.PercentUsed != 75 || *chainedObs.RateLimits.Secondary.PercentUsed != 88 {
+			t.Fatalf("chained observation = %+v, want design@example.com with 75%%/88%%", chainedObs)
+		}
+	case "runner@example.com":
+		if *chainedObs.RateLimits.Primary.PercentUsed != 15 || *chainedObs.RateLimits.Secondary.PercentUsed != 42 {
+			t.Fatalf("chained observation = %+v, want runner@example.com with 15%%/42%%", chainedObs)
+		}
+	default:
+		t.Fatalf("chained observation = %+v, want design@example.com (75%%/88%%) or runner@example.com (15%%/42%%)", chainedObs)
+	}
+
+	leftToRightShell := ""
+	for _, candidate := range []string{"bash", "zsh", "sh"} {
+		if _, err := exec.LookPath(candidate); err != nil {
+			continue
+		}
+		resolvedDir, hasDir, _, _, ok := resolveLeadingAssignmentsWithShell(candidate)(fmt.Sprintf(`HOME=%q CLAUDE_CONFIG_DIR="$HOME/.claude"`, designHome))
+		if ok && hasDir && resolvedDir == filepath.Join(designHome, ".claude") {
+			leftToRightShell = candidate
+			break
+		}
+	}
+	if leftToRightShell == "" {
+		t.Fatal("expected at least one POSIX shell (bash, zsh, or sh) with left-to-right leading assignment expansion")
+	}
+	leftToRightBackend, err := buildClaudeAgentBackendWithOptions(chainedCommand, workflowconfig.ClaudeCodeOptions{Shell: leftToRightShell}, overrides)
+	if err != nil {
+		t.Fatalf("buildClaudeAgentBackendWithOptions(%s chained HOME and CLAUDE_CONFIG_DIR) error = %v", leftToRightShell, err)
+	}
+	leftToRightObs, err := leftToRightBackend.(runner.AgentCapacityReader).ReadCapacity(t.Context())
+	if err != nil {
+		t.Fatalf("%s chained ReadCapacity() error = %v", leftToRightShell, err)
+	}
+	if leftToRightObs.AccountLabel != "design@example.com" || leftToRightObs.RateLimits == nil || leftToRightObs.RateLimits.Primary == nil || leftToRightObs.RateLimits.Secondary == nil ||
+		*leftToRightObs.RateLimits.Primary.PercentUsed != 75 || *leftToRightObs.RateLimits.Secondary.PercentUsed != 88 {
+		t.Fatalf("%s chained observation = %+v, want design@example.com with 75%%/88%%", leftToRightShell, leftToRightObs)
+	}
+
+	tildeCommand := fmt.Sprintf("HOME=%q CLAUDE_CONFIG_DIR=~/.claude %q", designHome, claudeBin)
+	tildeBackend, err := buildClaudeAgentBackendWithOptions(tildeCommand, workflowconfig.ClaudeCodeOptions{Shell: leftToRightShell}, overrides)
+	if err != nil {
+		t.Fatalf("buildClaudeAgentBackendWithOptions(%s tilde HOME and CLAUDE_CONFIG_DIR) error = %v", leftToRightShell, err)
+	}
+	tildeObs, err := tildeBackend.(runner.AgentCapacityReader).ReadCapacity(t.Context())
+	if err != nil {
+		t.Fatalf("%s tilde ReadCapacity() error = %v", leftToRightShell, err)
+	}
+	if tildeObs.RateLimits == nil || tildeObs.RateLimits.Primary == nil || tildeObs.RateLimits.Secondary == nil {
+		t.Fatalf("%s tilde observation missing rate limits: %+v", leftToRightShell, tildeObs)
+	}
+	switch tildeObs.AccountLabel {
+	case "design@example.com":
+		if *tildeObs.RateLimits.Primary.PercentUsed != 75 || *tildeObs.RateLimits.Secondary.PercentUsed != 88 {
+			t.Fatalf("%s tilde observation = %+v, want design@example.com with 75%%/88%%", leftToRightShell, tildeObs)
+		}
+	case "runner@example.com":
+		if *tildeObs.RateLimits.Primary.PercentUsed != 15 || *tildeObs.RateLimits.Secondary.PercentUsed != 42 {
+			t.Fatalf("%s tilde observation = %+v, want runner@example.com with 15%%/42%%", leftToRightShell, tildeObs)
+		}
+	default:
+		t.Fatalf("%s tilde observation = %+v, want matching account and usage", leftToRightShell, tildeObs)
 	}
 
 	if err := os.Remove(filepath.Join(designHome, ".claude", ".credentials.json")); err != nil {
