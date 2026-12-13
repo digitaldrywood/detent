@@ -1335,6 +1335,7 @@ func gitDirRefsSafeToRetire(ctx context.Context, ceiling, gitDir string, provisi
 	if !hasRemote {
 		return emptyOriginCloneSafeToRetire(ctx, ceiling, gitDir)
 	}
+	var verifiedTagOIDs map[string]struct{}
 	if len(observedTags) > 0 {
 		expectedTags := provisioned.tags
 		if expectedTags == nil && allowUnrecordedStaging {
@@ -1344,23 +1345,128 @@ func gitDirRefsSafeToRetire(ctx context.Context, ceiling, gitDir string, provisi
 			}
 			expectedTags = originTags
 		}
+		verifiedTagOIDs = make(map[string]struct{}, len(observedTags))
 		for refName, objectName := range observedTags {
 			expectedOID, ok := expectedTags[refName]
 			if !ok || expectedOID == "" || expectedOID != objectName {
 				return false
 			}
+			verifiedTagOIDs[objectName] = struct{}{}
 		}
+	}
+	fetchHeadCommits, ok := gitDirFetchHeadCommits(ctx, ceiling, gitDir, verifiedTagOIDs)
+	if !ok {
+		return false
 	}
 	revListArgs := []string{"--git-dir=" + gitDir, "rev-list", "--count"}
 	if _, err := runCheckoutRetentionGit(ctx, ceiling, gitDir, "--git-dir="+gitDir, "rev-parse", "--verify", "--quiet", "HEAD"); err == nil {
 		revListArgs = append(revListArgs, "HEAD")
 	}
+	var revListInput string
+	if len(fetchHeadCommits) > 0 {
+		revListArgs = append(revListArgs, "--stdin")
+		revListInput = strings.Join(fetchHeadCommits, "\n") + "\n"
+	}
 	revListArgs = append(revListArgs, "--exclude=refs/tags/*", "--all", "--reflog", "--not", "--glob=refs/remotes/origin/*")
-	unpushed, err := runCheckoutRetentionGit(ctx, ceiling, gitDir, revListArgs...)
+	unpushed, err := runCheckoutRetentionGitWithInput(ctx, ceiling, gitDir, revListInput, revListArgs...)
 	if err != nil || strings.TrimSpace(unpushed) != "0" {
 		return false
 	}
 	return true
+}
+
+func readCheckoutFetchHeadOIDs(gitDir string) ([]string, bool) {
+	fetchHeadPath := filepath.Join(gitDir, "FETCH_HEAD")
+	info, err := os.Lstat(fetchHeadPath)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, true
+	}
+	if err != nil || !info.Mode().IsRegular() {
+		return nil, false
+	}
+	data, err := os.ReadFile(fetchHeadPath)
+	if err != nil {
+		return nil, false
+	}
+	var (
+		oids []string
+		seen map[string]struct{}
+	)
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimRight(line, "\r")
+		if line == "" {
+			continue
+		}
+		oid, _, ok := strings.Cut(line, "\t")
+		if !ok || !isHexOID(oid) {
+			return nil, false
+		}
+		oid = strings.ToLower(oid)
+		if seen == nil {
+			seen = make(map[string]struct{})
+		}
+		if _, dup := seen[oid]; dup {
+			continue
+		}
+		seen[oid] = struct{}{}
+		oids = append(oids, oid)
+	}
+	return oids, true
+}
+
+func isHexOID(s string) bool {
+	if len(s) != 40 && len(s) != 64 {
+		return false
+	}
+	for i := range len(s) {
+		c := s[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') && (c < 'A' || c > 'F') {
+			return false
+		}
+	}
+	return true
+}
+
+func gitDirFetchHeadCommits(ctx context.Context, ceiling, gitDir string, verifiedTagOIDs map[string]struct{}) ([]string, bool) {
+	oids, ok := readCheckoutFetchHeadOIDs(gitDir)
+	if !ok {
+		return nil, false
+	}
+	if len(oids) == 0 {
+		return nil, true
+	}
+	out, err := runCheckoutRetentionGitWithInput(
+		ctx,
+		ceiling,
+		gitDir,
+		strings.Join(oids, "\n")+"\n",
+		"--git-dir="+gitDir,
+		"cat-file",
+		"--batch-check=%(objecttype) %(objectname)",
+	)
+	if err != nil {
+		return nil, false
+	}
+	lines := strings.Split(strings.TrimSuffix(out, "\n"), "\n")
+	if len(lines) != len(oids) {
+		return nil, false
+	}
+	var commits []string
+	for i, line := range lines {
+		line = strings.TrimRight(line, "\r")
+		objectType, objectName, ok := strings.Cut(line, " ")
+		if !ok || objectName != oids[i] {
+			return nil, false
+		}
+		if _, verified := verifiedTagOIDs[objectName]; verified && (objectType == "tag" || objectType == "commit") {
+			continue
+		}
+		if objectType != "commit" {
+			return nil, false
+		}
+		commits = append(commits, objectName)
+	}
+	return commits, true
 }
 
 func emptyOriginCloneSafeToRetire(ctx context.Context, ceiling, gitDir string) bool {
@@ -1962,6 +2068,10 @@ func readOriginRemoteTags(ctx context.Context, ceiling, gitDir string) (map[stri
 }
 
 func runCheckoutRetentionGit(ctx context.Context, ceiling, dir string, args ...string) (string, error) {
+	return runCheckoutRetentionGitWithInput(ctx, ceiling, dir, "", args...)
+}
+
+func runCheckoutRetentionGitWithInput(ctx context.Context, ceiling, dir, input string, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, "git")
 	cmd.Args = append(cmd.Args, args...)
 	cmd.Dir = dir
@@ -1972,6 +2082,9 @@ func runCheckoutRetentionGit(ctx context.Context, ceiling, dir string, args ...s
 	)
 	procgroup.Configure(ctx, cmd)
 	cmd.WaitDelay = time.Second
+	if input != "" {
+		cmd.Stdin = strings.NewReader(input)
+	}
 	var stdout bytes.Buffer
 	cmd.Stdout = &stdout
 	if err := cmd.Run(); err != nil {
@@ -2117,6 +2230,9 @@ func gitDirHasNoCommits(ctx context.Context, ceiling, gitDir string) bool {
 		return false
 	}
 	if _, err := runCheckoutRetentionGit(ctx, ceiling, gitDir, "--git-dir="+gitDir, "rev-parse", "--verify", "--quiet", "HEAD"); err == nil {
+		return false
+	}
+	if fetchHeadOIDs, ok := readCheckoutFetchHeadOIDs(gitDir); !ok || len(fetchHeadOIDs) > 0 {
 		return false
 	}
 	refs, err := runCheckoutRetentionGit(ctx, ceiling, gitDir, "--git-dir="+gitDir, "for-each-ref", "--count=1", "--format=%(refname)")

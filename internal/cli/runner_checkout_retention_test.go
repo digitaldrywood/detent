@@ -1257,7 +1257,54 @@ func TestRunnerCheckoutRetentionPreservationGuards(t *testing.T) {
 			},
 		},
 		{
+			name: "commit held only by FETCH_HEAD",
+			setup: func(t *testing.T, base, origin, _, clonePath string) (map[string]struct{}, workspace.ProcessSource, func()) {
+				sibling := filepath.Join(base, "sibling-fetch-head")
+				runDoctorWorkflowSourceGit(t, base, "clone", "-q", origin, sibling)
+				if err := os.WriteFile(filepath.Join(sibling, "fetch-head-only.txt"), []byte("last copy in FETCH_HEAD\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				runDoctorWorkflowSourceGit(t, sibling, "add", "fetch-head-only.txt")
+				runDoctorWorkflowSourceGit(t, sibling, "-c", "user.name=Detent Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", "commit", "-m", "fetch head only commit")
+				fetchedCommit := strings.TrimSpace(runDoctorWorkflowSourceGit(t, sibling, "rev-parse", "HEAD"))
+				runDoctorWorkflowSourceGit(t, clonePath, "fetch", "-q", sibling, "HEAD")
+				if err := os.RemoveAll(sibling); err != nil {
+					t.Fatal(err)
+				}
+				if got := strings.TrimSpace(runDoctorWorkflowSourceGit(t, clonePath, "rev-parse", "--verify", "FETCH_HEAD")); got != fetchedCommit {
+					t.Fatalf("FETCH_HEAD = %q, want %q", got, fetchedCommit)
+				}
+				if status := strings.TrimSpace(runDoctorWorkflowSourceGit(t, clonePath, "status", "--porcelain", "--untracked-files=all", "--ignored")); status != "" {
+					t.Fatalf("expected clean status with FETCH_HEAD commit, got %q", status)
+				}
+				return nil, nil, nil
+			},
+			verifySurvived: func(t *testing.T, _, clonePath string) {
+				fetchedCommit := strings.TrimSpace(runDoctorWorkflowSourceGit(t, clonePath, "rev-parse", "--verify", "FETCH_HEAD"))
+				if fetchedCommit == "" {
+					t.Fatal("FETCH_HEAD missing after sweep")
+				}
+				content := runDoctorWorkflowSourceGit(t, clonePath, "show", fetchedCommit+":fetch-head-only.txt")
+				if content != "last copy in FETCH_HEAD" {
+					t.Fatalf("FETCH_HEAD commit content = %q, want %q", content, "last copy in FETCH_HEAD")
+				}
+			},
+		},
+		{
 			name:        "clean detached runner clone retires",
+			wantRetired: true,
+		},
+		{
+			name: "clean detached runner clone after origin fetch retires",
+			setup: func(t *testing.T, _, origin, _, clonePath string) (map[string]struct{}, workspace.ProcessSource, func()) {
+				runDoctorWorkflowSourceGit(t, clonePath, "remote", "set-url", "origin", origin)
+				runDoctorWorkflowSourceGit(t, clonePath, "fetch", "-q", "origin")
+				runDoctorWorkflowSourceGit(t, clonePath, "remote", "set-url", "origin", cloneURL)
+				if _, err := os.Stat(filepath.Join(clonePath, ".git", "FETCH_HEAD")); err != nil {
+					t.Fatalf("expected FETCH_HEAD after origin fetch: %v", err)
+				}
+				return nil, nil, nil
+			},
 			wantRetired: true,
 		},
 		{
