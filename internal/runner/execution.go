@@ -1720,6 +1720,7 @@ func (r *Runner) startRuntimeHeartbeat(ctx context.Context, req RunRequest, phas
 	if nowFn == nil {
 		nowFn = func() time.Time { return time.Now().UTC() }
 	}
+	observedAt := nowFn()
 	beatCtx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
 	go func() {
@@ -1731,7 +1732,7 @@ func (r *Runner) startRuntimeHeartbeat(ctx context.Context, req RunRequest, phas
 			case <-beatCtx.Done():
 				return
 			case <-ticker.C:
-				if err := r.emitRuntimeHeartbeat(beatCtx, req, phase, nowFn()); errors.Is(err, ErrExecutionAuthorityUnavailable) {
+				if err := r.emitRuntimeHeartbeat(beatCtx, req, phase, observedAt); errors.Is(err, ErrExecutionAuthorityUnavailable) {
 					return
 				}
 			}
