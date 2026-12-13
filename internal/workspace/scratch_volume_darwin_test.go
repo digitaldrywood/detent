@@ -479,11 +479,11 @@ func TestSweepScratchParentsDetachesScratchVolumes(t *testing.T) {
 		scanWorkspacePaths: func(context.Context, string) ([]int, error) { return nil, nil },
 	}
 	var total RemovalTotal
-	err = local.sweepScratchParents(ctx, root, base, []string{parent}, RetentionRequest{
+	err = local.sweepScratchParents(ctx, root, base, "", []scratchParent{{relPath: parent}}, RetentionRequest{
 		ScratchState: func(context.Context, string) (bool, bool, error) {
 			return false, true, nil
 		},
-	}, &total)
+	}, nil, &total)
 	if err != nil {
 		t.Fatalf("sweepScratchParents() = %v, want nil", err)
 	}
