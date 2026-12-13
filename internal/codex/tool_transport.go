@@ -18,7 +18,7 @@ import (
 
 const (
 	dynamicToolTimeout    = 30 * time.Minute
-	toolRetirementTimeout = 30 * time.Second
+	toolRetirementTimeout = 75 * time.Second
 )
 
 type ToolError struct{ Err error }

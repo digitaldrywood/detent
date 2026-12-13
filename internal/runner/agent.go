@@ -5324,6 +5324,9 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 	if cause := context.Cause(sessionCtx); cooperativeStopError(cause) || durationLimitError(cause) {
 		turnErr = errors.Join(firstCancellationCause(turnErr, cause, "runner.session"), turnErr, cause)
 	}
+	if turnErr != nil && workerReapErr != nil {
+		turnErr = errors.Join(turnErr, fmt.Errorf("%w: %w", ErrWorkerProcessReap, workerReapErr))
+	}
 	turnErr = errors.Join(turnErr, scratchCleanupErr, releaseCache())
 	turnErr = classifyAgentCapacityError(backend, selection, backendConfig, runResult.RuntimeIdentity, turnErr, runResult.RateLimits, runStartedAt)
 	checkFinishedAttrs := []any{
