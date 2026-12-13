@@ -10,11 +10,13 @@ import (
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/backendcapacity"
+	workflowconfig "github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/providercapacity"
 	runpkg "github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/telemetry"
 	"github.com/digitaldrywood/detent/internal/tracker"
+	"github.com/digitaldrywood/detent/internal/workspace"
 )
 
 type memoryHubProviderOutageScheduling struct {
@@ -2168,5 +2170,235 @@ func TestWorkAttemptRetryRecoveryAllowsExpiredProbeWithRetainedIssueIDAndSkewedC
 	}
 	if blockedResp.Status != "blocked" || len(blockedResp.Blockers) != 1 {
 		t.Fatalf("applyWorkAttemptRetryIntent() while claim active = (status=%q blockers=%v), want blocked with 1 blocker", blockedResp.Status, blockedResp.Blockers)
+	}
+}
+
+type capacityRunnerWorkspace struct {
+	workspace.Backend
+}
+
+type capacityRunnerStubAgent struct {
+	account     string
+	observation runpkg.CapacityObservation
+	err         error
+	reads       atomic.Int32
+}
+
+func (*capacityRunnerStubAgent) RunTurn(context.Context, runpkg.AgentTurnRequest, runpkg.AgentUpdateHandler) (runpkg.AgentTurnResult, error) {
+	return runpkg.AgentTurnResult{}, nil
+}
+
+func (a *capacityRunnerStubAgent) CapacityAccount() string {
+	return a.account
+}
+
+func (a *capacityRunnerStubAgent) ReadCapacity(context.Context) (runpkg.CapacityObservation, error) {
+	a.reads.Add(1)
+	return a.observation, a.err
+}
+
+func TestDefaultCodexReplacementDispatchStartsWithWaitingSiblingProviderOutage(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 13, 3, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+
+	wfCfg := workflowconfig.Default()
+	wfCfg.Agents.Backends = []workflowconfig.AgentBackend{
+		{ID: "codex", Kind: workflowconfig.AgentBackendCodex},
+	}
+	wfCfg.Agents.Routes = []workflowconfig.AgentRoute{
+		{Backend: "codex", Default: true},
+	}
+	stubAgent := &capacityRunnerStubAgent{account: "openai-acct"}
+	realRunner, err := runpkg.NewRunner(runpkg.Dependencies{
+		Workflow:      workflowconfig.Workflow{Config: wfCfg},
+		Workspace:     capacityRunnerWorkspace{},
+		ProviderUsage: &runpkg.ProviderUsage{},
+		AgentBackendFactory: runpkg.AgentBackendFactoryFunc(func(workflowconfig.AgentBackend) (runpkg.AgentBackend, error) {
+			return stubAgent, nil
+		}),
+	})
+	if err != nil {
+		t.Fatalf("runpkg.NewRunner() error = %v", err)
+	}
+
+	azureScope := backendcapacity.Scope{BackendID: "codex", BackendKind: "codex", Provider: "azure"}
+	resetAt := now.Add(10 * time.Minute)
+	hub := &memoryHubProviderOutageScheduling{now: clock}
+	_, err = hub.MutateProviderOutage(t.Context(), "proj-default-codex", tracker.ProviderOutageMutation{
+		Action:  "report",
+		Scope:   providerScopeFromBackend(azureScope),
+		Kind:    "http_503",
+		Reason:  "azure codex outage",
+		ResetAt: &resetAt,
+	})
+	if err != nil {
+		t.Fatalf("seed waiting azure outage error = %v", err)
+	}
+
+	issue := connector.Issue{ID: "issue-default-codex", Identifier: "ISSUE-DEFAULT-CODEX", State: "Todo"}
+	worker := &probeLaunchCountingRunner{started: make(chan runpkg.RunRequest, 1), release: make(chan struct{})}
+	cfg := normalizeConfig(Config{
+		ActiveStates:        []string{"Todo", "In Progress"},
+		MaxConcurrentAgents: 2,
+	})
+	cfg.Project.ID = "proj-default-codex"
+	orch, err := New(cfg, Dependencies{
+		Connector:  &hubSchedulingConnector{},
+		Runner:     worker,
+		Scheduling: hub,
+		Now:        clock,
+	})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	orch.capacityController = realRunner
+
+	state := newState(cfg)
+	orch.syncProviderOutagesFromHub(t.Context(), &state, now)
+
+	outcome := orch.dispatchIssueWithGlobalGrant(t.Context(), &state, issue, 1, now, "", false, false, nil, nil)
+	if !outcome.dispatched {
+		t.Fatalf("dispatchIssueWithGlobalGrant() = %+v, want dispatched healthy default-Codex worker", outcome)
+	}
+	<-worker.started
+	close(worker.release)
+
+	running, ok := state.Running[issue.ID]
+	if !ok {
+		t.Fatal("issue not present in state.Running")
+	}
+	wantScope := backendcapacity.Scope{BackendID: "codex", BackendKind: "codex", Provider: "openai"}
+	if running.CapacityScope != wantScope {
+		t.Fatalf("running.CapacityScope = %+v, want %+v", running.CapacityScope, wantScope)
+	}
+	if running.CapacityProbe {
+		t.Fatal("healthy default-Codex worker was unexpectedly marked as a capacity probe for sibling azure outage")
+	}
+	list, err := hub.ListProviderOutages(t.Context(), "proj-default-codex")
+	if err != nil {
+		t.Fatalf("ListProviderOutages() error = %v", err)
+	}
+	if len(list.Items) != 1 || list.Items[0].Scope.Provider != "azure" || list.Items[0].ProbeIssueID != "" {
+		t.Fatalf("hub outages = %+v, want waiting unclaimed azure outage preserved", list.Items)
+	}
+}
+
+func TestRefreshBackendCapacityFromUnrelatedRunnerPreservesHubOutage(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 13, 3, 15, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+	azureScope := backendcapacity.Scope{BackendID: "codex", BackendKind: "codex", Provider: "azure"}
+	initialResumeAt := now.Add(10 * time.Minute)
+	initialNextProbeAt := now.Add(-time.Minute)
+
+	tests := []struct {
+		name     string
+		backends []workflowconfig.AgentBackend
+		routes   []workflowconfig.AgentRoute
+	}{
+		{
+			name: "default codex runner with available openai capacity",
+			backends: []workflowconfig.AgentBackend{
+				{ID: "codex", Kind: workflowconfig.AgentBackendCodex},
+			},
+			routes: []workflowconfig.AgentRoute{
+				{Backend: "codex", Default: true},
+			},
+		},
+		{
+			name: "claude-only runner without codex backend",
+			backends: []workflowconfig.AgentBackend{
+				{ID: "claude", Kind: workflowconfig.AgentBackendClaudeCode},
+			},
+			routes: []workflowconfig.AgentRoute{
+				{Backend: "claude", Default: true},
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			wfCfg := workflowconfig.Default()
+			wfCfg.Agents.Backends = tt.backends
+			wfCfg.Agents.Routes = tt.routes
+			stubAgent := &capacityRunnerStubAgent{
+				account: "local-acct",
+				observation: runpkg.CapacityObservation{
+					Status: runpkg.CapacityStatus{Available: true, Detail: "local provider available"},
+				},
+			}
+			realRunner, err := runpkg.NewRunner(runpkg.Dependencies{
+				Workflow:      workflowconfig.Workflow{Config: wfCfg},
+				Workspace:     capacityRunnerWorkspace{},
+				ProviderUsage: &runpkg.ProviderUsage{},
+				AgentBackendFactory: runpkg.AgentBackendFactoryFunc(func(workflowconfig.AgentBackend) (runpkg.AgentBackend, error) {
+					return stubAgent, nil
+				}),
+			})
+			if err != nil {
+				t.Fatalf("runpkg.NewRunner() error = %v", err)
+			}
+
+			var observeCalls, recoverCalls atomic.Int32
+			hub := &memoryHubProviderOutageScheduling{
+				now: clock,
+				outages: map[string]providercapacity.Outage{
+					azureScope.Key(): {
+						Scope:           providerScopeFromBackend(azureScope),
+						Kind:            "http_503",
+						Reason:          "azure outage",
+						DetectedAt:      now.Add(-20 * time.Minute),
+						LastObservedAt:  now.Add(-10 * time.Minute),
+						ResumeAt:        initialResumeAt,
+						NextProbeAt:     initialNextProbeAt,
+						ProbeAttempts:   2,
+						LastProbeResult: "probe_failed",
+						LastProbeDetail: "azure still down",
+					},
+				},
+				onObserve: func(string, tracker.ProviderOutageMutation) error {
+					observeCalls.Add(1)
+					return nil
+				},
+				onRecover: func(string, tracker.ProviderOutageMutation) error {
+					recoverCalls.Add(1)
+					return nil
+				},
+			}
+
+			cfg := normalizeConfig(Config{
+				ActiveStates: []string{"Todo", "In Progress"},
+			})
+			cfg.Project.ID = "proj-unrelated-refresh"
+			orch := &Orchestrator{
+				cfg:            cfg,
+				scheduling:     hub,
+				capacityReader: realRunner,
+				now:            clock,
+			}
+			state := newState(cfg)
+			orch.syncProviderOutagesFromHub(t.Context(), &state, now)
+
+			orch.refreshBackendCapacity(t.Context(), &state, now)
+
+			if stubAgent.reads.Load() != 0 {
+				t.Fatalf("unrelated runner ReadCapacity calls = %d, want 0", stubAgent.reads.Load())
+			}
+			if observeCalls.Load() != 0 || recoverCalls.Load() != 0 {
+				t.Fatalf("Hub mutations = (observe=%d recover=%d), want 0", observeCalls.Load(), recoverCalls.Load())
+			}
+			stored, ok := hub.outages[azureScope.Key()]
+			if !ok {
+				t.Fatal("Hub outage was cleared by unrelated runner refresh")
+			}
+			if !stored.NextProbeAt.Equal(initialNextProbeAt) || stored.ProbeAttempts != 2 || stored.LastProbeResult != "probe_failed" {
+				t.Fatalf("stored Hub outage mutated = %+v, want NextProbeAt=%v ProbeAttempts=2 LastProbeResult=probe_failed", stored, initialNextProbeAt)
+			}
+		})
 	}
 }

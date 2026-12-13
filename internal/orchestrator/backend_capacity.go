@@ -483,6 +483,9 @@ func (o *Orchestrator) refreshBackendCapacity(ctx context.Context, state *State,
 		readCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 		observation, err := o.capacityReader.ReadBackendCapacity(readCtx, outage.Scope, now)
 		cancel()
+		if errors.Is(err, runpkg.ErrCapacityReadInapplicable) {
+			continue
+		}
 		outage.LastProbeAt = now
 		outage.QuotaReadUnsupported = errors.Is(err, runpkg.ErrCapacityReadUnsupported)
 		if outage.QuotaReadUnsupported {
