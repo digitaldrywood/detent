@@ -38,7 +38,11 @@ func (r *Runner) audit(ctx context.Context, req SecurityAuditRequest) (SecurityA
 		defer cancel()
 	}
 	if req.usageExecution != nil {
-		defer r.startRuntimeHeartbeat(ctx, RunRequest{Execution: req.usageExecution, WorkAttemptID: req.workAttemptID, Generation: req.generation}, "security_audit")()
+		auditPhase := "security_audit"
+		if req.landing {
+			auditPhase = "merging"
+		}
+		defer r.startRuntimeHeartbeat(ctx, RunRequest{Execution: req.usageExecution, WorkAttemptID: req.workAttemptID, Generation: req.generation}, auditPhase)()
 	}
 	ctx, err := withNativePricing(ctx, workflow, backend, req.WorkspacePath)
 	if err != nil {
