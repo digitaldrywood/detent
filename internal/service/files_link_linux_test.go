@@ -25,9 +25,9 @@ func TestLinuxFileIdentityRequiresBirthTime(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() {
+	t.Cleanup(func() {
 		_ = file.Close()
-	}()
+	})
 	info, err := file.Stat()
 	if err != nil {
 		t.Fatal(err)
@@ -51,12 +51,13 @@ func TestLinuxFileIdentityRequiresBirthTime(t *testing.T) {
 	}
 
 	cases := []struct {
-		name   string
-		file   *os.File
-		info   os.FileInfo
-		statx  func(int, string, int, int, *unix.Statx_t) error
-		wantID string
-		wantOK bool
+		name            string
+		file            *os.File
+		info            os.FileInfo
+		statx           func(int, string, int, int, *unix.Statx_t) error
+		wantID          string
+		wantOK          bool
+		wantStatxCalled bool
 	}{
 		{
 			name: "btime-unavailable",
@@ -66,8 +67,9 @@ func TestLinuxFileIdentityRequiresBirthTime(t *testing.T) {
 				stx.Mask = unix.STATX_INO
 				return nil
 			},
-			wantID: "",
-			wantOK: false,
+			wantID:          "",
+			wantOK:          false,
+			wantStatxCalled: true,
 		},
 		{
 			name: "statx-error",
@@ -76,8 +78,9 @@ func TestLinuxFileIdentityRequiresBirthTime(t *testing.T) {
 			statx: func(_ int, _ string, _ int, _ int, _ *unix.Statx_t) error {
 				return unix.ENOSYS
 			},
-			wantID: "",
-			wantOK: false,
+			wantID:          "",
+			wantOK:          false,
+			wantStatxCalled: true,
 		},
 		{
 			name: "syscallconn-error",
@@ -88,8 +91,9 @@ func TestLinuxFileIdentityRequiresBirthTime(t *testing.T) {
 				stx.Btime = unix.StatxTimestamp{Sec: 100, Nsec: 200}
 				return nil
 			},
-			wantID: "",
-			wantOK: false,
+			wantID:          "",
+			wantOK:          false,
+			wantStatxCalled: false,
 		},
 		{
 			name: "btime-available",
@@ -100,15 +104,23 @@ func TestLinuxFileIdentityRequiresBirthTime(t *testing.T) {
 				stx.Btime = unix.StatxTimestamp{Sec: 0x1234, Nsec: 0x5678}
 				return nil
 			},
-			wantID: fmt.Sprintf("%x_%x_%x_%x", stat.Dev, stat.Ino, int64(0x1234), uint32(0x5678)),
-			wantOK: true,
+			wantID:          fmt.Sprintf("%x_%x_%x_%x", stat.Dev, stat.Ino, int64(0x1234), uint32(0x5678)),
+			wantOK:          true,
+			wantStatxCalled: true,
 		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			gotID, gotOK := fileIdentityWithStatx(tc.file, tc.info, tc.statx)
+			statxCalled := false
+			gotID, gotOK := fileIdentityWithStatx(tc.file, tc.info, func(dirfd int, path string, flags int, mask int, stx *unix.Statx_t) error {
+				statxCalled = true
+				return tc.statx(dirfd, path, flags, mask, stx)
+			})
+			if statxCalled != tc.wantStatxCalled {
+				t.Fatalf("statx called = %t, want %t", statxCalled, tc.wantStatxCalled)
+			}
 			if gotOK != tc.wantOK || gotID != tc.wantID {
 				t.Fatalf("fileIdentityWithStatx() = (%q, %t), want (%q, %t)", gotID, gotOK, tc.wantID, tc.wantOK)
 			}
