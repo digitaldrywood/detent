@@ -3833,6 +3833,278 @@ func TestEnrolledRunnerServiceLogRetention(t *testing.T) {
 				t.Fatalf("base-unmarked run 2 exit = %v, want context.Canceled", err)
 			}
 
+			// Marker removal after activation: an ordinary periodic maintenance tick must leave
+			// the live log path and descriptor alone instead of renaming it to .preserved-*.
+			liveLossRoot := t.TempDir()
+			liveLossConfigPath := filepath.Join(liveLossRoot, "global.yaml")
+			liveLossMaxSize := 32
+			liveLossMaxBackups := 2
+			if err := globalconfig.Write(liveLossConfigPath, globalconfig.Config{
+				APIVersion:      globalconfig.APIVersion,
+				Kind:            globalconfig.Kind,
+				Global:          globalconfig.Settings{MaxConcurrentAgents: 1, Scheduling: globalconfig.SchedulingWeighted},
+				Client:          globalconfig.HubClient{URL: "https://hub.example.test", TokenEnvironment: "DETENT_TEST_HUB_WORKER_TOKEN"},
+				LogMaxSizeBytes: &liveLossMaxSize,
+				LogMaxBackups:   &liveLossMaxBackups,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			liveLossOutPath, liveLossErrPath := service.LogPaths(service.Config{ConfigPath: liveLossConfigPath})
+			liveLossStdout, err := service.OpenRegularServiceLog(liveLossOutPath)
+			if err != nil {
+				t.Fatalf("OpenRegularServiceLog(live-loss out) error = %v", err)
+			}
+			defer liveLossStdout.Close()
+			liveLossStderr, err := service.OpenRegularServiceLog(liveLossErrPath)
+			if err != nil {
+				t.Fatalf("OpenRegularServiceLog(live-loss err) error = %v", err)
+			}
+			defer liveLossStderr.Close()
+			liveLossErrBeforeInfo, err := os.Lstat(liveLossErrPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			liveLossCtx, liveLossCancel := context.WithCancel(t.Context())
+			liveLossController := NewShutdownController()
+			liveLossCmd := NewRootCommand(liveLossCtx, func(opts *options) {
+				opts.shutdown = liveLossController
+				opts.serviceLogRetentionInterval = 10 * time.Millisecond
+				opts.lookupEnv = func(key string) string {
+					switch key {
+					case service.ManagerEnvironment:
+						return string(manager)
+					case "DETENT_TEST_HUB_WORKER_TOKEN":
+						return "test-token"
+					default:
+						return ""
+					}
+				}
+			}, WithLoggerFunc(func(_ RuntimeSettings, _, _ io.Writer, _ bool) *slog.LevelVar {
+				return nil
+			}))
+			liveLossCmd.SilenceErrors = true
+			liveLossCmd.SetOut(liveLossStdout)
+			liveLossCmd.SetErr(liveLossStderr)
+			liveLossCmd.SetArgs([]string{"--config", liveLossConfigPath, "--headless"})
+			liveLossDone := make(chan error, 1)
+			go func() {
+				defer close(liveLossDone)
+				liveLossDone <- liveLossCmd.Execute()
+			}()
+			t.Cleanup(func() {
+				liveLossCancel()
+				<-liveLossDone
+			})
+			testenv.WaitUntil(t, liveLossCtx, func() error {
+				if liveLossController.Active() {
+					return nil
+				}
+				select {
+				case err := <-liveLossDone:
+					return fmt.Errorf("live-loss runner stopped before activation: %w", err)
+				default:
+					return errors.New("live-loss runner has not activated")
+				}
+			})
+			liveLossActiveMarkerPath := filepath.Join(filepath.Dir(liveLossErrPath), service.ActiveLogMarkerName(filepath.Base(liveLossErrPath)))
+			if err := os.Remove(liveLossActiveMarkerPath); err != nil {
+				t.Fatalf("remove live active marker: %v", err)
+			}
+			liveLossBody := strings.Repeat("L", 64) + "LIVE-LOSS-000016"
+			if _, err := liveLossStderr.WriteString(liveLossBody); err != nil {
+				t.Fatal(err)
+			}
+			for _, outTail := range []string{"LIVE-TICK-1-0016", "LIVE-TICK-2-0016"} {
+				if _, err := liveLossStdout.WriteString(strings.Repeat("o", 64) + outTail); err != nil {
+					t.Fatal(err)
+				}
+				wantOutTail := outTail
+				testenv.WaitUntil(t, liveLossCtx, func() error {
+					data, readErr := os.ReadFile(rotatedLogPath(liveLossOutPath, 1))
+					if readErr != nil {
+						return readErr
+					}
+					if len(data) != liveLossMaxSize || !strings.HasSuffix(string(data), wantOutTail) {
+						return fmt.Errorf("live-loss out.1 = %q, want suffix %q", string(data), wantOutTail)
+					}
+					active, activeErr := os.ReadFile(liveLossOutPath)
+					if activeErr != nil {
+						return activeErr
+					}
+					if len(active) != 0 {
+						return fmt.Errorf("live-loss active out size = %d, waiting for truncate", len(active))
+					}
+					return nil
+				})
+			}
+			liveLossEntries, err := os.ReadDir(filepath.Dir(liveLossErrPath))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, entry := range liveLossEntries {
+				if strings.HasPrefix(entry.Name(), filepath.Base(liveLossErrPath)+".preserved-") {
+					t.Fatalf("periodic tick unexpectedly preserved live log after marker removal: %s", entry.Name())
+				}
+			}
+			if _, err := os.Lstat(rotatedLogPath(liveLossErrPath, 1)); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("unexpected err.1 created after live marker removal: %v", err)
+			}
+			liveLossErrAfterInfo, err := os.Lstat(liveLossErrPath)
+			if err != nil || !os.SameFile(liveLossErrBeforeInfo, liveLossErrAfterInfo) {
+				t.Fatalf("live log pathname identity changed after marker removal during periodic tick: err=%v", err)
+			}
+			if _, err := liveLossStderr.WriteString("-still-at-path"); err != nil {
+				t.Fatal(err)
+			}
+			assertServiceLogText(t, liveLossErrPath, liveLossBody+"-still-at-path")
+			liveLossCancel()
+			if err := <-liveLossDone; !errors.Is(err, context.Canceled) {
+				t.Fatalf("live-loss runner exit = %v, want context.Canceled", err)
+			}
+
+			// Stale marker with reused (dev, ino) on restart: replacement file contents must survive.
+			reuseRoot := t.TempDir()
+			reuseConfigPath := filepath.Join(reuseRoot, "global.yaml")
+			reuseMaxSize := 32
+			reuseMaxBackups := 2
+			if err := globalconfig.Write(reuseConfigPath, globalconfig.Config{
+				APIVersion:      globalconfig.APIVersion,
+				Kind:            globalconfig.Kind,
+				Global:          globalconfig.Settings{MaxConcurrentAgents: 1, Scheduling: globalconfig.SchedulingWeighted},
+				Client:          globalconfig.HubClient{URL: "https://hub.example.test", TokenEnvironment: "DETENT_TEST_HUB_WORKER_TOKEN"},
+				LogMaxSizeBytes: &reuseMaxSize,
+				LogMaxBackups:   &reuseMaxBackups,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			reuseOutPath, reuseErrPath := service.LogPaths(service.Config{ConfigPath: reuseConfigPath})
+			reuseStdout, err := service.OpenRegularServiceLog(reuseOutPath)
+			if err != nil {
+				t.Fatalf("OpenRegularServiceLog(reuse out) error = %v", err)
+			}
+			defer reuseStdout.Close()
+			reuseForeignBody := strings.Repeat("R", 80) + "REUSED-INODE-016"
+			if err := os.WriteFile(reuseErrPath, []byte(reuseForeignBody), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			reuseStderr, err := os.OpenFile(reuseErrPath, os.O_WRONLY|os.O_APPEND, 0o600)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer reuseStderr.Close()
+			reuseErrBeforeInfo, err := reuseStderr.Stat()
+			if err != nil {
+				t.Fatal(err)
+			}
+			reuseActualID, ok := service.FileIdentity(reuseStderr, reuseErrBeforeInfo)
+			if !ok || reuseActualID == "" {
+				t.Fatal("FileIdentity(reuseStderr) returned empty")
+			}
+			if parts := strings.Split(reuseActualID, "_"); len(parts) > 2 {
+				reuseInstallID, err := service.ActiveLogInstallIdentity(filepath.Dir(reuseErrPath), filepath.Base(reuseErrPath))
+				if err != nil {
+					t.Fatal(err)
+				}
+				staleReuseID := strings.Join(parts[:len(parts)-2], "_") + "_1_1"
+				if staleReuseID == reuseActualID {
+					staleReuseID = strings.Join(parts[:len(parts)-2], "_") + "_2_2"
+				}
+				reuseMarkerPath := filepath.Join(filepath.Dir(reuseErrPath), service.ActiveLogMarkerName(filepath.Base(reuseErrPath)))
+				if err := os.WriteFile(reuseMarkerPath, []byte("active "+reuseInstallID+" "+staleReuseID+"\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				reuseCtx, reuseCancel := context.WithCancel(t.Context())
+				reuseController := NewShutdownController()
+				reuseCmd := NewRootCommand(reuseCtx, func(opts *options) {
+					opts.shutdown = reuseController
+					opts.serviceLogRetentionInterval = 10 * time.Millisecond
+					opts.lookupEnv = func(key string) string {
+						switch key {
+						case service.ManagerEnvironment:
+							return string(manager)
+						case "DETENT_TEST_HUB_WORKER_TOKEN":
+							return "test-token"
+						default:
+							return ""
+						}
+					}
+				}, WithLoggerFunc(func(_ RuntimeSettings, _, _ io.Writer, _ bool) *slog.LevelVar {
+					return nil
+				}))
+				reuseCmd.SilenceErrors = true
+				reuseCmd.SetOut(reuseStdout)
+				reuseCmd.SetErr(reuseStderr)
+				reuseCmd.SetArgs([]string{"--config", reuseConfigPath, "--headless"})
+				reuseDone := make(chan error, 1)
+				go func() {
+					defer close(reuseDone)
+					reuseDone <- reuseCmd.Execute()
+				}()
+				t.Cleanup(func() {
+					reuseCancel()
+					<-reuseDone
+				})
+				testenv.WaitUntil(t, reuseCtx, func() error {
+					if reuseController.Active() {
+						return nil
+					}
+					select {
+					case err := <-reuseDone:
+						return fmt.Errorf("reuse runner stopped before activation: %w", err)
+					default:
+						return errors.New("reuse runner has not activated")
+					}
+				})
+				for _, outTail := range []string{"REUSE-TK-1-00016", "REUSE-TK-2-00016"} {
+					if _, err := reuseStdout.WriteString(strings.Repeat("o", 64) + outTail); err != nil {
+						t.Fatal(err)
+					}
+					wantOutTail := outTail
+					testenv.WaitUntil(t, reuseCtx, func() error {
+						data, readErr := os.ReadFile(rotatedLogPath(reuseOutPath, 1))
+						if readErr != nil {
+							return readErr
+						}
+						if len(data) != reuseMaxSize || !strings.HasSuffix(string(data), wantOutTail) {
+							return fmt.Errorf("reuse out.1 = %q, want suffix %q", string(data), wantOutTail)
+						}
+						active, activeErr := os.ReadFile(reuseOutPath)
+						if activeErr != nil {
+							return activeErr
+						}
+						if len(active) != 0 {
+							return fmt.Errorf("reuse active out size = %d, waiting for truncate", len(active))
+						}
+						return nil
+					})
+				}
+				reuseErrAfterInfo, err := os.Lstat(reuseErrPath)
+				if err != nil || !os.SameFile(reuseErrBeforeInfo, reuseErrAfterInfo) {
+					t.Fatalf("replacement inode changed after restart with stale reused-inode marker: err=%v", err)
+				}
+				if _, err := os.Lstat(rotatedLogPath(reuseErrPath, 1)); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("unexpected err.1 created from replacement with stale reused-inode marker: %v", err)
+				}
+				reuseEntries, err := os.ReadDir(filepath.Dir(reuseErrPath))
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, entry := range reuseEntries {
+					if strings.HasPrefix(entry.Name(), filepath.Base(reuseErrPath)+".preserved-") {
+						t.Fatalf("unexpected preserved file for replacement with stale reused-inode marker: %s", entry.Name())
+					}
+				}
+				assertServiceLogText(t, reuseErrPath, reuseForeignBody)
+				if _, err := reuseStderr.WriteString("-survived"); err != nil {
+					t.Fatal(err)
+				}
+				assertServiceLogText(t, reuseErrPath, reuseForeignBody+"-survived")
+				reuseCancel()
+				if err := <-reuseDone; !errors.Is(err, context.Canceled) {
+					t.Fatalf("reuse runner exit = %v, want context.Canceled", err)
+				}
+			}
+
 			symlinkSlot1Root := t.TempDir()
 			symlinkSlot1ConfigPath := filepath.Join(symlinkSlot1Root, "global.yaml")
 			symlinkSlot1MaxSize := 32

@@ -1124,9 +1124,72 @@ func TestOpenRegularServiceLogActiveMarkerOwnership(t *testing.T) {
 	if err != nil || !os.SameFile(existingBeforeInfo, preservedInfo) {
 		t.Fatalf("preserved unmarked log identity changed: err=%v", err)
 	}
-	preservedData, err := os.ReadFile(preservedPath)
-	if err != nil || string(preservedData) != "existing-content" {
+	if preservedData, err := os.ReadFile(preservedPath); err != nil || string(preservedData) != "existing-content" {
 		t.Fatalf("preserved unmarked log contents = %q, %v; want existing-content", preservedData, err)
+	}
+
+	// FileIdentity must stay stable across writes and Truncate(0), and a stale marker
+	// that shares the same (dev, ino) with a different creation stamp must fail closed.
+	reuseDir := filepath.Join(t.TempDir(), "reuse-logs")
+	reuseLogPath := filepath.Join(reuseDir, "service.err.log")
+	reuseFile, err := OpenRegularServiceLog(reuseLogPath)
+	if err != nil {
+		t.Fatalf("OpenRegularServiceLog(reuse) error = %v", err)
+	}
+	reuseInfo1, err := reuseFile.Stat()
+	if err != nil {
+		_ = reuseFile.Close()
+		t.Fatal(err)
+	}
+	reuseID1, ok := FileIdentity(reuseFile, reuseInfo1)
+	if !ok || reuseID1 == "" {
+		_ = reuseFile.Close()
+		t.Fatal("FileIdentity(reuse) returned empty")
+	}
+	if _, err := reuseFile.WriteString("some-log-output\n"); err != nil {
+		_ = reuseFile.Close()
+		t.Fatal(err)
+	}
+	if err := reuseFile.Truncate(0); err != nil {
+		_ = reuseFile.Close()
+		t.Fatal(err)
+	}
+	reuseInfo2, err := reuseFile.Stat()
+	if err != nil {
+		_ = reuseFile.Close()
+		t.Fatal(err)
+	}
+	reuseID2, ok := FileIdentity(reuseFile, reuseInfo2)
+	if !ok || reuseID2 != reuseID1 {
+		_ = reuseFile.Close()
+		t.Fatalf("FileIdentity changed across write+truncate: got %q, want %q", reuseID2, reuseID1)
+	}
+	if err := reuseFile.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if parts := strings.Split(reuseID1, "_"); len(parts) > 2 {
+		reuseInstallID, err := ActiveLogInstallIdentity(reuseDir, "service.err.log")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(reuseLogPath, []byte("foreign-reused-inode-content"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		staleID := strings.Join(parts[:len(parts)-2], "_") + "_1_1"
+		if staleID == reuseID1 {
+			staleID = strings.Join(parts[:len(parts)-2], "_") + "_2_2"
+		}
+		reuseMarkerPath := filepath.Join(reuseDir, ActiveLogMarkerName("service.err.log"))
+		if err := os.WriteFile(reuseMarkerPath, []byte("active "+reuseInstallID+" "+staleID+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if f, err := OpenRegularServiceLog(reuseLogPath); err == nil {
+			_ = f.Close()
+			t.Fatal("OpenRegularServiceLog accepted stale reused-inode marker")
+		}
+		if data, readErr := os.ReadFile(reuseLogPath); readErr != nil || string(data) != "foreign-reused-inode-content" {
+			t.Fatalf("foreign file after stale reused-inode marker = %q, %v; want foreign-reused-inode-content", data, readErr)
+		}
 	}
 
 	for _, tc := range []struct {

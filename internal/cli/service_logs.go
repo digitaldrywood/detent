@@ -151,14 +151,14 @@ func startServiceLogRetentionWithInterval(ctx context.Context, manager, configPa
 	}
 	outPath, errPath := service.LogPaths(service.Config{ConfigPath: configPath})
 	logs := []serviceLog{{path: outPath, stream: stdout}, {path: errPath, stream: stderr}}
-	retain := func() {
+	retain := func(allowUnmarkedUpgrade bool) {
 		for i := range logs {
-			if err := logs[i].retain(rotation); err != nil {
+			if err := logs[i].retainWithOptions(rotation, io.Copy, allowUnmarkedUpgrade); err != nil {
 				slog.WarnContext(ctx, "retain service log failed", "path", logs[i].path, "error", err)
 			}
 		}
 	}
-	retain()
+	retain(true)
 	retentionCtx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
 	go func() {
@@ -177,7 +177,7 @@ func startServiceLogRetentionWithInterval(ctx context.Context, manager, configPa
 			case <-retentionCtx.Done():
 				return
 			case <-ticker.C:
-				retain()
+				retain(false)
 			}
 		}
 	}()
@@ -191,7 +191,11 @@ func (log *serviceLog) retain(rotation logRotation) error {
 	return log.retainWithCopy(rotation, io.Copy)
 }
 
-func (log *serviceLog) retainWithCopy(rotation logRotation, copySnapshot func(io.Writer, io.Reader) (int64, error)) (retErr error) {
+func (log *serviceLog) retainWithCopy(rotation logRotation, copySnapshot func(io.Writer, io.Reader) (int64, error)) error {
+	return log.retainWithOptions(rotation, copySnapshot, false)
+}
+
+func (log *serviceLog) retainWithOptions(rotation logRotation, copySnapshot func(io.Writer, io.Reader) (int64, error), allowUnmarkedUpgrade bool) (retErr error) {
 	if log.stream == nil {
 		return nil
 	}
@@ -249,8 +253,10 @@ func (log *serviceLog) retainWithCopy(rotation logRotation, copySnapshot func(io
 		return errors.Join(err, log.close())
 	}
 	if !ownedActive {
-		if upgradeErr := upgradeUnmarkedActiveLogInRoot(dir, dirInfo, dirRoot, base, installID, streamInfo); upgradeErr != nil {
-			return errors.Join(upgradeErr, log.close())
+		if allowUnmarkedUpgrade {
+			if upgradeErr := upgradeUnmarkedActiveLogInRoot(dir, dirInfo, dirRoot, base, installID, streamInfo); upgradeErr != nil {
+				return errors.Join(upgradeErr, log.close())
+			}
 		}
 		return log.close()
 	}
