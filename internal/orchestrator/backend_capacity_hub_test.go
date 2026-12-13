@@ -1373,12 +1373,20 @@ func TestBackendCapacityDispatchFollowsHubOutagePrecedence(t *testing.T) {
 			wantSelectedKey: "",
 		},
 		{
-			name:            "empty_request_provider_matches_hub_provider_desc_order",
+			name:            "empty_request_provider_selects_waiting_backend_wide_over_due_specific",
 			requestScope:    wideScope,
 			wideNextProbe:   baseTime.Add(5 * time.Minute),
 			specificNext:    baseTime,
+			wantPaused:      true,
+			wantSelectedKey: "",
+		},
+		{
+			name:            "empty_request_provider_selects_due_backend_wide_over_waiting_specific",
+			requestScope:    wideScope,
+			wideNextProbe:   baseTime,
+			specificNext:    baseTime.Add(5 * time.Minute),
 			wantPaused:      false,
-			wantSelectedKey: specificScope.Key(),
+			wantSelectedKey: wideScope.Key(),
 		},
 	}
 

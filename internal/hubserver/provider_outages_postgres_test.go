@@ -2152,3 +2152,196 @@ func TestProviderOutagesAndProbeRecoveryAcrossRunnersAndTenantsPostgres(t *testi
 	})
 
 }
+
+func TestProviderOutagePrecedenceMatchesHubClaimDecisionPostgres(t *testing.T) {
+	t.Parallel()
+
+	baseTime := time.Date(2026, 12, 10, 9, 0, 0, 0, time.UTC)
+	tenant := newDefaultNativeFixture(t, Config{Clock: func() time.Time { return baseTime }})
+	if err := tenant.service.stopGitHubWebhookMaintenance(); err != nil {
+		t.Fatal(err)
+	}
+	approveHubTestPolicy(t, tenant.service, tenant.base+"/policy", hubTestPolicy())
+
+	runnerSpecific := prepareRunner(t, tenant, runnerauth.Read, runnerauth.Claim, runnerauth.Heartbeat)
+	runnerSpecific.enroll(t)
+	runnerSpecific.reportCapacity(t)
+	specificReport := providercapacity.Report{
+		Provider:      "openai",
+		Backend:       "codex",
+		AccountAlias:  "local-openai",
+		Models:        []string{"test-model"},
+		MaxConcurrent: 4,
+		Availability:  "available",
+		ObservedAt:    baseTime,
+	}
+	publishCapacity(t, tenant, runnerSpecific, specificReport)
+
+	runnerOtherProvider := prepareRunner(t, tenant, runnerauth.Read, runnerauth.Claim, runnerauth.Heartbeat)
+	runnerOtherProvider.enroll(t)
+	runnerOtherProvider.reportCapacity(t)
+	otherProviderReport := providercapacity.Report{
+		Provider:      "azure",
+		Backend:       "codex",
+		AccountAlias:  "local-azure",
+		Models:        []string{"test-model"},
+		MaxConcurrent: 4,
+		Availability:  "available",
+		ObservedAt:    baseTime,
+	}
+	publishCapacity(t, tenant, runnerOtherProvider, otherProviderReport)
+
+	wideScope := providercapacity.OutageScope{BackendID: "codex", BackendKind: "codex"}
+	specificScope := providercapacity.OutageScope{BackendID: "codex", BackendKind: "codex", Provider: "openai"}
+
+	seedOutages := func(t *testing.T, wideNextProbe, specificNextProbe time.Time) {
+		t.Helper()
+		if err := tenant.service.config.TenantRepository.WriteTenant(t.Context(), tenant.project.OrganizationID, corestore.Serving, func(w tenantstore.Writer) error {
+			for _, outage := range []providercapacity.Outage{
+				{
+					Scope:          wideScope,
+					Kind:           "http_503",
+					Reason:         "wide outage",
+					DetectedAt:     baseTime.Add(-time.Minute),
+					LastObservedAt: baseTime.Add(-time.Minute),
+					ResumeAt:       wideNextProbe,
+					NextProbeAt:    wideNextProbe,
+					UpdatedAt:      baseTime.Add(-time.Minute),
+				},
+				{
+					Scope:          specificScope,
+					Kind:           "http_503",
+					Reason:         "specific outage",
+					DetectedAt:     baseTime.Add(-time.Minute),
+					LastObservedAt: baseTime.Add(-time.Minute),
+					ResumeAt:       specificNextProbe,
+					NextProbeAt:    specificNextProbe,
+					UpdatedAt:      baseTime.Add(-time.Minute),
+				},
+			} {
+				if _, err := w.UpsertProviderOutage(t.Context(), outage); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("seed provider outages: %v", err)
+		}
+	}
+
+	cases := []struct {
+		name              string
+		runner            runnerFixture
+		report            providercapacity.Report
+		wideNextProbe     time.Time
+		specificNextProbe time.Time
+		wantScope         providercapacity.OutageScope
+		wantEligible      bool
+		wantDueReason     string
+		wantClaimStatus   int
+	}{
+		{
+			name:              "advertised_provider_specific_due_beats_waiting_wide",
+			runner:            runnerSpecific,
+			report:            specificReport,
+			wideNextProbe:     baseTime.Add(5 * time.Minute),
+			specificNextProbe: baseTime,
+			wantScope:         specificScope,
+			wantEligible:      true,
+			wantDueReason:     "next_probe_due",
+			wantClaimStatus:   http.StatusOK,
+		},
+		{
+			name:              "advertised_provider_specific_waiting_beats_due_wide",
+			runner:            runnerSpecific,
+			report:            specificReport,
+			wideNextProbe:     baseTime,
+			specificNextProbe: baseTime.Add(5 * time.Minute),
+			wantScope:         specificScope,
+			wantEligible:      false,
+			wantDueReason:     "waiting_for_next_probe",
+			wantClaimStatus:   http.StatusConflict,
+		},
+		{
+			name:              "other_advertised_provider_wide_waiting_beats_due_specific",
+			runner:            runnerOtherProvider,
+			report:            otherProviderReport,
+			wideNextProbe:     baseTime.Add(5 * time.Minute),
+			specificNextProbe: baseTime,
+			wantScope:         wideScope,
+			wantEligible:      false,
+			wantDueReason:     "waiting_for_next_probe",
+			wantClaimStatus:   http.StatusConflict,
+		},
+		{
+			name:              "other_advertised_provider_wide_due_beats_waiting_specific",
+			runner:            runnerOtherProvider,
+			report:            otherProviderReport,
+			wideNextProbe:     baseTime,
+			specificNextProbe: baseTime.Add(5 * time.Minute),
+			wantScope:         wideScope,
+			wantEligible:      true,
+			wantDueReason:     "next_probe_due",
+			wantClaimStatus:   http.StatusOK,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			seedOutages(t, tc.wideNextProbe, tc.specificNextProbe)
+
+			var listed tracker.ProviderOutageList
+			decodeHubResponse(t, performHubAPIRequest(t, tenant.service, http.MethodGet, tenant.base+"/provider-outages", tc.runner.redemption.Credential, nil), &listed)
+			selected, matched := providercapacity.SelectMatchingOutageForReport(listed.Items, tc.report)
+			if !matched {
+				t.Fatalf("SelectMatchingOutageForReport(%+v) matched=false", tc.report)
+			}
+			if selected.Scope != tc.wantScope {
+				t.Fatalf("selected scope = %+v, want %+v", selected.Scope, tc.wantScope)
+			}
+			if selected.ProbeEligible != tc.wantEligible || selected.ProbeDueReason != tc.wantDueReason {
+				t.Fatalf("selected probe decision = (eligible=%t, reason=%q), want (eligible=%t, reason=%q)",
+					selected.ProbeEligible, selected.ProbeDueReason, tc.wantEligible, tc.wantDueReason)
+			}
+
+			issue := tenant.create(t, "precedence-"+tc.name)
+			claimRec := performHubAPIRequest(t, tenant.service, http.MethodPost, tenant.base+"/claims", tc.runner.redemption.Credential, tracker.NativeClaim{
+				PolicyID:      hubTestPolicy().ID,
+				WorkItemID:    issue.WorkItemID,
+				MachineID:     tc.runner.binding.MachineID,
+				SessionID:     "sess-" + tc.name,
+				TTLSeconds:    90,
+				ProtocolMajor: 2,
+				Capabilities:  []string{"native_issues", "scoped_collaboration", tracker.NativeExecutionCapability, tracker.NativeProviderCapacityCapability},
+				ProviderCandidates: []tracker.NativeCapacityCandidate{{
+					WorkItemID:  issue.WorkItemID,
+					Revision:    issue.Revision,
+					Requirement: providercapacity.Requirement{Role: "implement", Backend: "codex", Model: "test-model"},
+				}},
+			})
+			if claimRec.Code != tc.wantClaimStatus {
+				t.Fatalf("Hub claim status = %d, want %d (body=%s)", claimRec.Code, tc.wantClaimStatus, claimRec.Body.String())
+			}
+			if tc.wantClaimStatus == http.StatusOK {
+				var claimed tracker.NativeLease
+				decodeHubResponse(t, claimRec, &claimed)
+				if claimed.ProviderReservation == nil || claimed.ProviderReservation.Reason != selected.ProbeExplanation {
+					t.Fatalf("Hub claim reservation = %+v, want reason %q", claimed.ProviderReservation, selected.ProbeExplanation)
+				}
+				if claimed.CapacityProbe == nil || claimed.CapacityProbe.Scope != tc.wantScope {
+					t.Fatalf("Hub claim capacity_probe = %+v, want scope %+v", claimed.CapacityProbe, tc.wantScope)
+				}
+				if err := tenant.service.config.TenantRepository.WriteTenant(t.Context(), tenant.project.OrganizationID, corestore.Background, func(w tenantstore.Writer) error {
+					_, err := w.Release(t.Context(), leasestore.Fence{LeaseID: string(claimed.ID), FencingToken: int64(claimed.FencingToken)}, "test_cleanup")
+					return err
+				}); err != nil {
+					t.Fatalf("release claim lease: %v", err)
+				}
+				return
+			}
+			if !strings.Contains(claimRec.Body.String(), selected.ProbeExplanation) {
+				t.Fatalf("Hub 409 body = %q, want selected explanation %q", claimRec.Body.String(), selected.ProbeExplanation)
+			}
+		})
+	}
+}

@@ -111,3 +111,60 @@ func TestOutageScopeMatchesReport(t *testing.T) {
 		t.Fatal("codex outage scope matched unrelated claude_code/anthropic report")
 	}
 }
+
+func TestSelectMatchingOutageForReportPrecedence(t *testing.T) {
+	t.Parallel()
+
+	exact := Outage{Scope: OutageScope{BackendID: "codex", BackendKind: "codex", Provider: "openai"}, Reason: "exact"}
+	wide := Outage{Scope: OutageScope{BackendID: "codex", BackendKind: "codex"}, Reason: "wide"}
+	providerOnly := Outage{Scope: OutageScope{Provider: "openai"}, Reason: "provider-only"}
+	idOnlyAlpha := Outage{Scope: OutageScope{BackendID: "codex", BackendKind: "alpha", Provider: "openai"}, Reason: "id-alpha"}
+	idOnlyBeta := Outage{Scope: OutageScope{BackendID: "codex", BackendKind: "beta"}, Reason: "id-beta"}
+
+	tests := []struct {
+		name      string
+		outages   []Outage
+		report    Report
+		wantFound bool
+		wantScope OutageScope
+	}{
+		{
+			name:      "advertised_provider_prefers_exact_over_wide",
+			outages:   []Outage{providerOnly, wide, exact},
+			report:    Report{Backend: "codex", Provider: "openai"},
+			wantFound: true,
+			wantScope: exact.Scope,
+		},
+		{
+			name:      "empty_provider_prefers_wide_over_specific",
+			outages:   []Outage{exact, wide, providerOnly},
+			report:    Report{Backend: "codex"},
+			wantFound: true,
+			wantScope: wide.Scope,
+		},
+		{
+			name:      "backend_wide_beats_provider_only",
+			outages:   []Outage{providerOnly, wide},
+			report:    Report{Backend: "codex", Provider: "openai"},
+			wantFound: true,
+			wantScope: wide.Scope,
+		},
+		{
+			name:      "empty_provider_tie_breaks_by_backend_kind_asc",
+			outages:   []Outage{idOnlyBeta, idOnlyAlpha},
+			report:    Report{Backend: "codex"},
+			wantFound: true,
+			wantScope: idOnlyAlpha.Scope,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got, ok := SelectMatchingOutageForReport(tc.outages, tc.report)
+			if ok != tc.wantFound || got.Scope != tc.wantScope {
+				t.Fatalf("SelectMatchingOutageForReport() = (%+v, %t), want (%+v, %t)", got.Scope, ok, tc.wantScope, tc.wantFound)
+			}
+		})
+	}
+}

@@ -876,6 +876,28 @@ func TestMatchingProviderOutageForReportPrecedence(t *testing.T) {
 		t.Fatalf("first precedence match = (%+v, %v), want exact scope %+v", got, found, exactScope)
 	}
 
+	emptyProviderReport := providercapacity.Report{Backend: "codex"}
+	gotEmpty, foundEmpty := readMatch(orgA, emptyProviderReport)
+	if !foundEmpty || gotEmpty.Scope != backendWideScope || gotEmpty.Reason != "backend-wide" {
+		t.Fatalf("empty-provider precedence match = (%+v, %v), want backend-wide %+v", gotEmpty, foundEmpty, backendWideScope)
+	}
+
+	var allOrgA []providercapacity.Outage
+	if err := repository.ReadTenant(ctx, orgA, corestore.Serving, func(r tenantstore.Reader) error {
+		var err error
+		allOrgA, err = r.ListProviderOutages(ctx)
+		return err
+	}); err != nil {
+		t.Fatalf("ListProviderOutages(orgA): %v", err)
+	}
+	for _, rep := range []providercapacity.Report{report, emptyProviderReport, {Backend: "gemini", Provider: "google"}} {
+		pgMatch, pgFound := readMatch(orgA, rep)
+		goMatch, goFound := providercapacity.SelectMatchingOutageForReport(allOrgA, rep)
+		if pgFound != goFound || (pgFound && pgMatch.Scope != goMatch.Scope) {
+			t.Fatalf("report %+v: postgres=(%+v, %t), helper=(%+v, %t)", rep, pgMatch.Scope, pgFound, goMatch.Scope, goFound)
+		}
+	}
+
 	if err := repository.WriteTenant(ctx, orgA, corestore.Serving, func(w tenantstore.Writer) error {
 		deleted, ok, err := w.DeleteProviderOutage(ctx, exactScope)
 		if err != nil {

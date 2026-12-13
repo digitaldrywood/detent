@@ -203,7 +203,7 @@ func (s *session) MatchingProviderOutage(ctx context.Context, scope providercapa
 	item, err := scanProviderOutage(s.db.QueryRow(ctx, `SELECT `+providerOutageColumns+`
 		FROM provider_outages
 		WHERE organization_id=$1 AND backend_id=$2 AND backend_kind=$3 AND ($4='' OR provider='' OR provider=$4)
-		ORDER BY provider DESC
+		ORDER BY CASE WHEN provider=$4 THEN 1 ELSE 0 END DESC, provider ASC
 		LIMIT 1`, s.organization, scope.BackendID, scope.BackendKind, scope.Provider))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return providercapacity.Outage{}, false, nil

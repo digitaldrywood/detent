@@ -1,6 +1,7 @@
 package providercapacity
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"strings"
@@ -67,6 +68,66 @@ func (s OutageScope) MatchesReport(report Report) bool {
 		return true
 	}
 	return s.BackendKind == "" && s.BackendID == "" && s.Provider != "" && s.Provider == provider
+}
+
+func outageScopeReportBackendRank(scope OutageScope, backend string) int {
+	if backend == "" {
+		return 0
+	}
+	switch {
+	case scope.BackendID == backend && scope.BackendKind == backend:
+		return 3
+	case scope.BackendID == backend:
+		return 2
+	case scope.BackendKind == backend:
+		return 1
+	default:
+		return 0
+	}
+}
+
+func outageScopeReportProviderRank(scope OutageScope, provider string) int {
+	if provider != "" && scope.Provider == provider {
+		return 1
+	}
+	return 0
+}
+
+func CompareOutageScopeForReport(a, b OutageScope, report Report) int {
+	a = a.Normalize()
+	b = b.Normalize()
+	backend := strings.ToLower(strings.TrimSpace(report.Backend))
+	provider := strings.ToLower(strings.TrimSpace(report.Provider))
+	if diff := cmp.Compare(outageScopeReportBackendRank(b, backend), outageScopeReportBackendRank(a, backend)); diff != 0 {
+		return diff
+	}
+	if diff := cmp.Compare(outageScopeReportProviderRank(b, provider), outageScopeReportProviderRank(a, provider)); diff != 0 {
+		return diff
+	}
+	if diff := cmp.Compare(a.BackendID, b.BackendID); diff != 0 {
+		return diff
+	}
+	if diff := cmp.Compare(a.BackendKind, b.BackendKind); diff != 0 {
+		return diff
+	}
+	return cmp.Compare(a.Provider, b.Provider)
+}
+
+func SelectMatchingOutageForReport(outages []Outage, report Report) (Outage, bool) {
+	var (
+		best    Outage
+		matched bool
+	)
+	for _, outage := range outages {
+		if !outage.Scope.MatchesReport(report) {
+			continue
+		}
+		if !matched || CompareOutageScopeForReport(outage.Scope, best.Scope, report) < 0 {
+			best = outage
+			matched = true
+		}
+	}
+	return best, matched
 }
 
 func (s OutageScope) MatchesFilter(filter string) bool {

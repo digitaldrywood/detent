@@ -706,30 +706,26 @@ func (o *Orchestrator) validatorCapacityDispatch(
 func matchingBackendOutageForReport(outages map[string]BackendOutage, scope backendcapacity.Scope) (string, BackendOutage, bool) {
 	normalized := providerScopeFromBackend(scope)
 	report := providercapacity.Report{Backend: cmp.Or(normalized.BackendID, normalized.BackendKind), Provider: normalized.Provider}
-	bestRank := -1
-	var bestKey string
-	var bestProvider string
-	var bestOutage BackendOutage
+	var (
+		bestKey    string
+		bestScope  providercapacity.OutageScope
+		bestOutage BackendOutage
+		matched    bool
+	)
 	for key, outage := range outages {
 		match := providerScopeFromBackend(outage.Scope)
 		if !match.MatchesReport(report) {
 			continue
 		}
-		rank := 0
-		if match.BackendID != "" && match.BackendID == report.Backend {
-			rank += 4
+		if !matched {
+			bestKey, bestScope, bestOutage, matched = key, match, outage, true
+			continue
 		}
-		if match.BackendKind != "" && match.BackendKind == report.Backend {
-			rank += 2
-		}
-		if match.Provider != "" && match.Provider == report.Provider {
-			rank++
-		}
-		if rank > bestRank || (rank == bestRank && (match.Provider > bestProvider || (match.Provider == bestProvider && key < bestKey))) {
-			bestRank, bestKey, bestProvider, bestOutage = rank, key, match.Provider, outage
+		if diff := providercapacity.CompareOutageScopeForReport(match, bestScope, report); diff < 0 || (diff == 0 && key < bestKey) {
+			bestKey, bestScope, bestOutage = key, match, outage
 		}
 	}
-	return bestKey, bestOutage, bestRank >= 0
+	return bestKey, bestOutage, matched
 }
 
 func (o *Orchestrator) publishValidatorCapacityEvent(ctx context.Context, event validatorCapacityEvent) {
