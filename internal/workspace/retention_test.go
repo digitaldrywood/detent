@@ -3034,11 +3034,13 @@ func TestRetentionRetiresOwnedWorktreeAfterGitRemovalFailure(t *testing.T) {
 	t.Run("preserves broken-HEAD checkout when unpublished content or missing publication evidence prevents safe fallback", func(t *testing.T) {
 		t.Parallel()
 		for _, tc := range []struct {
-			name         string
-			attachOrigin bool
-			skipWindows  bool
-			mutate       func(t *testing.T, backend *LocalGit, info Info) string
-			verifyAfter  func(t *testing.T, backend *LocalGit, info Info, record cleanupOwnershipRecord)
+			name             string
+			attachOrigin     bool
+			skipWindows      bool
+			withEligiblePeer bool
+			prepareRepo      func(t *testing.T, backend *LocalGit)
+			mutate           func(t *testing.T, backend *LocalGit, info Info) string
+			verifyAfter      func(t *testing.T, backend *LocalGit, info Info, record cleanupOwnershipRecord)
 		}{
 			{
 				name:         "untracked unpublished file",
@@ -3047,6 +3049,39 @@ func TestRetentionRetiresOwnedWorktreeAfterGitRemovalFailure(t *testing.T) {
 					keep := filepath.Join(info.Path, "unpublished.txt")
 					retentionFixture(t, keep, now.Add(-2*time.Hour))
 					return keep
+				},
+			},
+			{
+				name:             "ignored file outside runtime scratch",
+				attachOrigin:     true,
+				withEligiblePeer: true,
+				prepareRepo: func(t *testing.T, backend *LocalGit) {
+					gitignorePath := filepath.Join(backend.sourceRoot, ".gitignore")
+					existing, err := os.ReadFile(gitignorePath)
+					if err != nil && !errors.Is(err, fs.ErrNotExist) {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(gitignorePath, append(existing, []byte("notes.local\n")...), 0o600); err != nil {
+						t.Fatal(err)
+					}
+					runGit(t, backend.sourceRoot, "add", ".gitignore")
+					runGit(t, backend.sourceRoot, "commit", "-m", "ignore notes.local")
+				},
+				mutate: func(t *testing.T, _ *LocalGit, info Info) string {
+					keep := filepath.Join(info.Path, "notes.local")
+					if err := os.WriteFile(keep, []byte("operator local notes\n"), 0o600); err != nil {
+						t.Fatal(err)
+					}
+					return keep
+				},
+				verifyAfter: func(t *testing.T, backend *LocalGit, info Info, _ cleanupOwnershipRecord) {
+					got, err := os.ReadFile(filepath.Join(info.Path, "notes.local"))
+					if err != nil || string(got) != "operator local notes\n" {
+						t.Fatalf("ignored file outside runtime scratch lost or changed: content=%q err=%v", string(got), err)
+					}
+					if list := runGit(t, backend.sourceRoot, "worktree", "list", "--porcelain"); !strings.Contains(list, filepath.ToSlash(info.Path)) {
+						t.Fatalf("worktree registration missing after preserving ignored file:\n%s", list)
+					}
 				},
 			},
 			{
@@ -3150,6 +3185,9 @@ func TestRetentionRetiresOwnedWorktreeAfterGitRemovalFailure(t *testing.T) {
 					t.Skip("POSIX executable bit check is Unix-only")
 				}
 				backend := retentionBackend(t)
+				if tc.prepareRepo != nil {
+					tc.prepareRepo(t, backend)
+				}
 				if tc.attachOrigin {
 					attachBareOrigin(t, backend.sourceRoot)
 				}
@@ -3165,6 +3203,19 @@ func TestRetentionRetiresOwnedWorktreeAfterGitRemovalFailure(t *testing.T) {
 				keep := tc.mutate(t, backend, info)
 				breakWorktreeAdminHead(t, record.WorktreeGitDir)
 
+				completed := map[string]time.Time{issue.ID: now.Add(-2 * time.Hour)}
+				var peerInfo Info
+				wantRemoved := 0
+				if tc.withEligiblePeer {
+					peerIssue := Issue{ID: "wi_unpub_fallback_peer", Identifier: "repo#1010"}
+					peerInfo, err = backend.Create(t.Context(), peerIssue)
+					if err != nil {
+						t.Fatal(err)
+					}
+					completed[peerIssue.ID] = now.Add(-2 * time.Hour)
+					wantRemoved = 1
+				}
+
 				restarted, err := NewLocalGit(LocalGitOptions{
 					Root:       backend.root,
 					SourceRoot: backend.sourceRoot,
@@ -3178,14 +3229,19 @@ func TestRetentionRetiresOwnedWorktreeAfterGitRemovalFailure(t *testing.T) {
 				totals, err := restarted.SweepRetention(t.Context(), RetentionRequest{
 					Now: now,
 					Completed: func(context.Context, []Issue) (map[string]time.Time, error) {
-						return map[string]time.Time{issue.ID: now.Add(-2 * time.Hour)}, nil
+						return completed, nil
 					},
 				})
 				if !errors.Is(err, ErrWorkspacePreserved) {
 					t.Fatalf("expected ErrWorkspacePreserved, got %v (totals=%+v)", err, totals)
 				}
-				if totals.Workspaces.Count != 0 || totals.Ownership.Count != 0 {
-					t.Fatalf("unexpected removals when publication evidence unavailable: %+v", totals)
+				if totals.Workspaces.Count != wantRemoved || totals.Ownership.Count != wantRemoved {
+					t.Fatalf("unexpected removals when publication evidence unavailable: got %+v, want %d", totals, wantRemoved)
+				}
+				if tc.withEligiblePeer {
+					if _, err := os.Stat(peerInfo.Path); !errors.Is(err, fs.ErrNotExist) {
+						t.Fatalf("independent eligible checkout was not retired: %v", err)
+					}
 				}
 				if _, err := os.Stat(keep); err != nil {
 					t.Fatalf("unpublished content was not preserved: %v", err)

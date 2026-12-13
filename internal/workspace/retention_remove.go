@@ -2,7 +2,6 @@ package workspace
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -16,7 +15,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/digitaldrywood/detent/internal/procgroup"
 	"github.com/digitaldrywood/detent/internal/workspace/gitexec"
 	"github.com/digitaldrywood/detent/internal/workspace/hookproc"
 )
@@ -639,7 +637,6 @@ func (l *LocalGit) verifyOwnedWorktreeFilesAgainstTree(ctx context.Context, root
 		}
 	}()
 	seenFiles := make(map[string]struct{}, len(treeEntries))
-	var untracked []string
 	rootSlash := filepath.ToSlash(relativePath)
 	if err := fs.WalkDir(root.FS(), rootSlash, func(walkPath string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
@@ -664,8 +661,7 @@ func (l *LocalGit) verifyOwnedWorktreeFilesAgainstTree(ctx context.Context, root
 		}
 		expected, ok := treeEntries[rel]
 		if !ok {
-			untracked = append(untracked, rel)
-			return nil
+			return fmt.Errorf("%w: checkout contains unpublished file %s", ErrWorkspacePreserved, rel)
 		}
 		if err := verifyOwnedWorktreeTrackedEntry(ctx, root, walkPath, rel, sourceCommonDir, checkoutPath, expected, d.Type(), verifier); err != nil {
 			return err
@@ -673,9 +669,6 @@ func (l *LocalGit) verifyOwnedWorktreeFilesAgainstTree(ctx context.Context, root
 		seenFiles[rel] = struct{}{}
 		return nil
 	}); err != nil {
-		return err
-	}
-	if err := verifyUntrackedFilesIgnored(ctx, sourceCommonDir, checkoutPath, untracked); err != nil {
 		return err
 	}
 	for rel, expected := range treeEntries {
@@ -707,42 +700,6 @@ func landingRefMatchesReviewedHead(path, refName, commitSHA string) bool {
 		return false
 	}
 	return refName == "refs/heads/"+autoBranchPrefix+"landing/"+strings.ToLower(key)+"/"+headSHA
-}
-
-func verifyUntrackedFilesIgnored(ctx context.Context, sourceCommonDir, checkoutPath string, untracked []string) error {
-	if len(untracked) == 0 {
-		return nil
-	}
-	var input bytes.Buffer
-	for _, rel := range untracked {
-		input.WriteString(rel)
-		input.WriteByte(0)
-	}
-	cmd := exec.CommandContext(ctx, "git", "check-ignore", "--no-index", "--stdin", "-z")
-	cmd.Dir = checkoutPath
-	cmd.Env = append(gitexec.IsolatedEnvironment(), "GIT_DIR="+filepath.Clean(sourceCommonDir), "GIT_WORK_TREE="+checkoutPath)
-	cmd.Stdin = &input
-	cmd.WaitDelay = gitexec.WaitDelay
-	procgroup.Configure(ctx, cmd)
-	output, err := cmd.Output()
-	if err != nil {
-		var exitErr *exec.ExitError
-		if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
-			return fmt.Errorf("%w: check ignored files: %w", ErrWorkspacePreserved, err)
-		}
-	}
-	ignored := make(map[string]struct{}, len(untracked))
-	for _, entry := range bytes.Split(output, []byte{0}) {
-		if len(entry) > 0 {
-			ignored[string(entry)] = struct{}{}
-		}
-	}
-	for _, rel := range untracked {
-		if _, ok := ignored[rel]; !ok {
-			return fmt.Errorf("%w: checkout contains unpublished file %s", ErrWorkspacePreserved, rel)
-		}
-	}
-	return nil
 }
 
 func verifyOwnedWorktreeDisposableTrackedEntry(
