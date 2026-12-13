@@ -4803,5 +4803,122 @@ func TestRetentionRetiresOwnedWorktreeAfterGitRemovalFailure(t *testing.T) {
 		if _, statErr := os.Stat(filepath.Join(restarted.root, cleanupOwnershipRecordRelativePath(unexpectedStaging))); statErr != nil {
 			t.Fatalf("deferred landing cleanup removed ownership record for preserved staging worktree: %v", statErr)
 		}
+
+		// Deferred landing detach must refuse ignored-file collisions when base tracks a
+		// file that the integrated head removed and ignored, preserving the unpublished bytes.
+		const (
+			baseCollisionContent        = "base tracked collision content\n"
+			unpublishedCollisionContent = "unpublished ignored collision bytes\n"
+		)
+		runGit(t, backend.sourceRoot, "fetch", "origin", targetBranch)
+		runGit(t, backend.sourceRoot, "reset", "--hard", "FETCH_HEAD")
+		baseCollisionFile := filepath.Join(backend.sourceRoot, "ignored-collision.txt")
+		if err := os.WriteFile(baseCollisionFile, []byte(baseCollisionContent), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		runGit(t, backend.sourceRoot, "add", "ignored-collision.txt")
+		runGit(t, backend.sourceRoot, "commit", "-m", "Track ignored-collision.txt on base")
+		runGit(t, backend.sourceRoot, "push", "origin", "HEAD:"+targetBranch)
+
+		collisionIssue := Issue{ID: "wi_landing_ignored_collision", Identifier: "repo#1055"}
+		collisionInfo, err := restarted.Create(t.Context(), collisionIssue)
+		if err != nil {
+			t.Fatalf("Create(collisionIssue) error = %v", err)
+		}
+		runGit(t, collisionInfo.Path, "rm", "ignored-collision.txt")
+		gitignorePath := filepath.Join(collisionInfo.Path, ".gitignore")
+		existingIgnore, readIgnoreErr := os.ReadFile(gitignorePath)
+		if readIgnoreErr != nil && !errors.Is(readIgnoreErr, fs.ErrNotExist) {
+			t.Fatal(readIgnoreErr)
+		}
+		if err := os.WriteFile(gitignorePath, append(existingIgnore, []byte("ignored-collision.txt\n")...), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		runGit(t, collisionInfo.Path, "add", ".gitignore")
+		runGit(t, collisionInfo.Path, "commit", "-m", "Remove and ignore ignored-collision.txt")
+		collisionHead := strings.TrimSpace(runGit(t, collisionInfo.Path, "rev-parse", "HEAD"))
+		collisionStaging := filepath.Join(restarted.root, "landing-"+collisionInfo.Key)
+
+		collisionCmd := `printf 'unpublished ignored collision bytes\n' > ignored-collision.txt && exit 1`
+		if _, landErr := restarted.LandChange(t.Context(), collisionInfo, collisionIssue, LandOptions{
+			HeadSHA:           collisionHead,
+			Method:            "squash",
+			Message:           "Land with ignored-file collision",
+			TargetBranch:      targetBranch,
+			ValidationCommand: collisionCmd,
+		}); landErr == nil {
+			t.Fatal("LandChange() with failing validation command succeeded, want error")
+		}
+		if _, statErr := os.Stat(collisionStaging); statErr != nil {
+			t.Fatalf("deferred landing cleanup removed staging worktree with unpublished ignored-file collision: %v", statErr)
+		}
+		if got, readErr := os.ReadFile(filepath.Join(collisionStaging, "ignored-collision.txt")); readErr != nil || string(got) != unpublishedCollisionContent {
+			t.Fatalf("unpublished ignored-file collision bytes lost or overwritten: content=%q err=%v", string(got), readErr)
+		}
+		if _, statErr := os.Stat(filepath.Join(restarted.root, cleanupOwnershipRecordRelativePath(collisionStaging))); statErr != nil {
+			t.Fatalf("deferred landing cleanup removed ownership record for preserved collision staging worktree: %v", statErr)
+		}
+
+		// Production native landing cleanup verifies staging contents outside the shared
+		// source-operation lock (INV-21) while still retiring the staging checkout and registration.
+		nativeIssue := Issue{ID: "wi_landing_native_lock", Identifier: "repo#1056"}
+		nativeInfo, err := restarted.Create(t.Context(), nativeIssue)
+		if err != nil {
+			t.Fatalf("Create(nativeIssue) error = %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(nativeInfo.Path, "native-lock.txt"), []byte("native landing lock test\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		runGit(t, nativeInfo.Path, "add", "native-lock.txt")
+		runGit(t, nativeInfo.Path, "commit", "-m", "Add native landing lock test")
+		nativeHead := strings.TrimSpace(runGit(t, nativeInfo.Path, "rev-parse", "HEAD"))
+		nativeStaging := filepath.Join(restarted.root, "landing-"+nativeInfo.Key)
+
+		var verifyPaths []string
+		var lockErrors []error
+		restarted.beforeLandingContentVerify = func(path string) {
+			verifyPaths = append(verifyPaths, path)
+			lockCtx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			rel, lockErr := restarted.acquireSourceOperation(lockCtx)
+			if lockErr != nil {
+				lockErrors = append(lockErrors, lockErr)
+				return
+			}
+			rel()
+		}
+		nativeLanded, nativeErr := restarted.LandChange(t.Context(), nativeInfo, nativeIssue, LandOptions{
+			Native:       true,
+			HeadSHA:      nativeHead,
+			Method:       "squash",
+			Message:      "Native land verifies staging outside shared lock",
+			TargetBranch: targetBranch,
+		})
+		restarted.beforeLandingContentVerify = nil
+		if nativeErr != nil {
+			t.Fatalf("native LandChange() error = %v", nativeErr)
+		}
+		if nativeLanded.MergeSHA == "" {
+			t.Fatalf("native LandChange() returned empty MergeSHA: %+v", nativeLanded)
+		}
+		if len(lockErrors) > 0 {
+			t.Fatalf("shared source-operation lock was held during native landing content verification: %v", lockErrors)
+		}
+		verifiedStaging := false
+		for _, path := range verifyPaths {
+			if filepath.Clean(path) == filepath.Clean(nativeStaging) {
+				verifiedStaging = true
+				break
+			}
+		}
+		if !verifiedStaging {
+			t.Fatalf("expected beforeLandingContentVerify for %s, got %v", nativeStaging, verifyPaths)
+		}
+		if _, statErr := os.Stat(nativeStaging); !errors.Is(statErr, fs.ErrNotExist) {
+			t.Fatalf("native landing staging checkout was not retired: %v", statErr)
+		}
+		if _, statErr := os.Stat(filepath.Join(restarted.root, cleanupOwnershipRecordRelativePath(nativeStaging))); !errors.Is(statErr, fs.ErrNotExist) {
+			t.Fatalf("native landing staging ownership record was not retired: %v", statErr)
+		}
 	})
 }

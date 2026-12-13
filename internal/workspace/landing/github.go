@@ -855,24 +855,25 @@ func githubLandingChecks(ctx context.Context, opts LandOptions, repository strin
 }
 
 func (h *Host) prepareGitHubLanding(ctx context.Context, info model.Info, issue Issue, opts LandOptions, base string) (string, gate.CommandResult, error) {
+	staging := filepath.Join(h.Root, "landing-"+info.Key)
+	if err := h.RemoveLandingWorktree(context.WithoutCancel(ctx), h.SourceRoot, staging); err != nil {
+		return "", gate.CommandResult{}, err
+	}
 	release, err := h.AcquireSourceOperation(ctx)
 	if err != nil {
 		return "", gate.CommandResult{}, fmt.Errorf("wait for source repository operation: %w", err)
 	}
-	staging := filepath.Join(h.Root, "landing-"+info.Key)
+	unlock := func() {
+		if release != nil {
+			release()
+			release = nil
+		}
+	}
 	stagingCreated := false
 	stagingExpectedHead := ""
 	defer func() {
 		cleanupCtx := context.WithoutCancel(ctx)
-		if release == nil {
-			var err error
-			release, err = h.AcquireSourceOperation(cleanupCtx)
-			if err != nil {
-				h.Logger.Warn("landing worktree left behind", "path", staging, "error", err)
-				return
-			}
-		}
-		defer release()
+		unlock()
 		if stagingCreated && base != "" {
 			h.detachCleanStagingWorktree(cleanupCtx, staging, base, stagingExpectedHead)
 		}
@@ -880,9 +881,6 @@ func (h *Host) prepareGitHubLanding(ctx context.Context, info model.Info, issue 
 			h.Logger.Warn("landing worktree left behind", "path", staging, "error", err)
 		}
 	}()
-	if err := h.RemoveLandingWorktree(context.WithoutCancel(ctx), h.SourceRoot, staging); err != nil {
-		return "", gate.CommandResult{}, err
-	}
 	if _, err := runGitAt(ctx, info.Path, "worktree", "add", "--detach", staging, base); err != nil {
 		return "", gate.CommandResult{}, fmt.Errorf("add landing validation worktree: %w", err)
 	}
@@ -901,8 +899,7 @@ func (h *Host) prepareGitHubLanding(ctx context.Context, info model.Info, issue 
 	validationInfo := info
 	validationInfo.Path = staging
 	validationInfo.Created = true
-	release()
-	release = nil
+	unlock()
 	if err := h.ExecuteHook(ctx, "after_create", h.AfterCreateHook, validationInfo); err != nil {
 		return "", gate.CommandResult{}, err
 	}

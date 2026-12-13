@@ -49,12 +49,12 @@ func (h *Host) CleanupLanding(ctx context.Context, info model.Info, issue Issue)
 	if err != nil || normalized.Path != expected {
 		return errors.Join(err, fmt.Errorf("landing cleanup path differs from the prepared workspace: %s", normalized.Path))
 	}
-	release, err := h.AcquireSourceOperation(ctx)
-	if err != nil {
-		return err
-	}
-	defer release()
 	if issue.RetainedLanding {
+		release, err := h.AcquireSourceOperation(ctx)
+		if err != nil {
+			return err
+		}
+		defer release()
 		return h.CleanupWorkspace(ctx, normalized)
 	}
 	if err := PreserveLandingRecord(ctx, normalized.Path); err != nil {
@@ -185,7 +185,13 @@ func (h *Host) CreateLandingWorktree(ctx context.Context, info model.Info, issue
 	if err != nil {
 		return info, false, err
 	}
-	defer release()
+	unlock := func() {
+		if release != nil {
+			release()
+			release = nil
+		}
+	}
+	defer unlock()
 	opts := *issue.Landing
 	if opts.Repository == "" || h.RepositoryURL(ctx, h.SourceRoot) != opts.Repository {
 		return info, false, Refuse(LandRefusalProtected, "the reviewed repository differs from the runner's authorized source")
@@ -284,6 +290,7 @@ func (h *Host) CreateLandingWorktree(ctx context.Context, info model.Info, issue
 	prepared := false
 	defer func() {
 		if !prepared {
+			unlock()
 			if err := h.RemoveLandingWorktree(context.WithoutCancel(ctx), h.SourceRoot, info.Path); err != nil {
 				h.Logger.Warn("landing worktree left behind", "path", info.Path, "error", err)
 			}
@@ -350,7 +357,13 @@ func (h *Host) LandChange(ctx context.Context, info model.Info, issue Issue, opt
 	if err != nil {
 		return LandResult{}, fmt.Errorf("wait for source repository operation: %w", err)
 	}
-	defer release()
+	unlock := func() {
+		if release != nil {
+			release()
+			release = nil
+		}
+	}
+	defer unlock()
 	if opts.Authorize != nil {
 		if err := opts.Authorize(ctx); err != nil {
 			return LandResult{}, err
@@ -402,6 +415,7 @@ func (h *Host) LandChange(ctx context.Context, info model.Info, issue Issue, opt
 	stagingExpectedHead := ""
 	defer func() {
 		cleanupCtx := context.WithoutCancel(ctx)
+		unlock()
 		if stagingCreated && stagingBase != "" {
 			h.detachCleanStagingWorktree(cleanupCtx, staging, stagingBase, stagingExpectedHead)
 		}
@@ -409,8 +423,13 @@ func (h *Host) LandChange(ctx context.Context, info model.Info, issue Issue, opt
 			h.Logger.Warn("landing worktree left behind", "path", staging, "error", err)
 		}
 	}()
+	unlock()
 	if err := h.RemoveLandingWorktree(context.WithoutCancel(ctx), h.SourceRoot, staging); err != nil {
 		return LandResult{}, err
+	}
+	release, err = h.AcquireSourceOperation(ctx)
+	if err != nil {
+		return LandResult{}, fmt.Errorf("wait for source repository operation: %w", err)
 	}
 	if _, err := runGitAt(ctx, normalized.Path, "worktree", "add", "--detach", staging, targetHead); err != nil {
 		return LandResult{}, fmt.Errorf("add landing worktree: %w", err)
@@ -679,7 +698,7 @@ func (h *Host) detachCleanStagingWorktree(ctx context.Context, staging, base, ex
 	if err != nil || strings.TrimSpace(status) != "" {
 		return
 	}
-	if _, err := runGitAt(ctx, staging, "checkout", "--detach", base); err != nil && h.Logger != nil {
+	if _, err := runGitAt(ctx, staging, "checkout", "--no-overwrite-ignore", "--detach", base); err != nil && h.Logger != nil {
 		h.Logger.Warn("landing worktree detach reset failed", "path", staging, "error", err)
 	}
 }

@@ -17,12 +17,7 @@ import (
 )
 
 func (h *Host) landNativeChange(ctx context.Context, info model.Info, issue Issue, opts LandOptions) (LandResult, error) {
-	release, err := h.AcquireSourceOperation(ctx)
-	if err != nil {
-		return LandResult{}, err
-	}
-	defer release()
-	info, err = h.NormalizeInfo(info)
+	info, err := h.NormalizeInfo(info)
 	if err != nil {
 		return LandResult{}, err
 	}
@@ -57,11 +52,26 @@ func (h *Host) landNativeChange(ctx context.Context, info model.Info, issue Issu
 	}
 	baseRef := "refs/remotes/" + remote + "/" + target
 	staging := filepath.Join(h.Root, "landing-"+info.Key)
+	if err := h.RemoveLandingWorktree(ctx, h.SourceRoot, staging); err != nil {
+		return LandResult{}, err
+	}
+	release, err := h.AcquireSourceOperation(ctx)
+	if err != nil {
+		return LandResult{}, err
+	}
+	unlock := func() {
+		if release != nil {
+			release()
+			release = nil
+		}
+	}
+	defer unlock()
 	stagingCreated := false
 	stagingBase := ""
 	stagingExpectedHead := ""
 	defer func() {
 		cleanupCtx := context.WithoutCancel(ctx)
+		unlock()
 		if stagingCreated && stagingBase != "" {
 			h.detachCleanStagingWorktree(cleanupCtx, staging, stagingBase, stagingExpectedHead)
 		}
@@ -69,9 +79,6 @@ func (h *Host) landNativeChange(ctx context.Context, info model.Info, issue Issu
 			h.Logger.Warn("landing worktree left behind", "path", staging, "error", err)
 		}
 	}()
-	if err := h.RemoveLandingWorktree(ctx, h.SourceRoot, staging); err != nil {
-		return LandResult{}, err
-	}
 	var rejectedBase string
 	var rejectedPush error
 	const maxPushRaceRetries = 4
@@ -117,6 +124,7 @@ func (h *Host) landNativeChange(ctx context.Context, info model.Info, issue Issu
 				if delivered.Incorporation != nil {
 					auditHead = delivered.Incorporation.SourceHeadSHA
 				}
+				unlock()
 				delivered.SecurityAudit, err = h.auditDeliveredLanding(ctx, info, delivered.BaseBefore, auditHead, opts)
 				if err != nil {
 					delivered.MergeSHA = ""
@@ -324,9 +332,26 @@ func (h *Host) auditDeliveredLanding(ctx context.Context, info model.Info, base,
 	if err := h.RemoveLandingWorktree(ctx, h.SourceRoot, path); err != nil {
 		return nil, err
 	}
-	if _, err := runGitAt(ctx, info.Path, "worktree", "add", "--detach", path, head); err != nil {
+	release, err := h.AcquireSourceOperation(ctx)
+	if err != nil {
 		return nil, err
 	}
+	if _, err := runGitAt(ctx, info.Path, "worktree", "add", "--detach", path, head); err != nil {
+		release()
+		return nil, err
+	}
+	if h.RecordOwnership != nil {
+		if err := h.RecordOwnership(ctx, path); err != nil {
+			release()
+			cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+			defer cancel()
+			if removeErr := h.RemoveLandingWorktree(cleanup, h.SourceRoot, path); removeErr != nil {
+				h.Logger.Warn("landing audit worktree left behind", "path", path, "error", removeErr)
+			}
+			return nil, err
+		}
+	}
+	release()
 	defer func() {
 		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 		defer cancel()
@@ -334,11 +359,6 @@ func (h *Host) auditDeliveredLanding(ctx context.Context, info model.Info, base,
 			h.Logger.Warn("landing audit worktree left behind", "path", path, "error", err)
 		}
 	}()
-	if h.RecordOwnership != nil {
-		if err := h.RecordOwnership(ctx, path); err != nil {
-			return nil, err
-		}
-	}
 	return h.auditIntegratedLanding(ctx, path, base, head, opts)
 }
 

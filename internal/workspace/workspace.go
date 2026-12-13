@@ -312,6 +312,7 @@ type LocalGit struct {
 	scanWorkspacePaths             workspaceProcessScanner
 	onRetentionDirPage             func(string, int)
 	onRetentionGit                 func(...string)
+	beforeLandingContentVerify     func(string)
 	afterRetentionGitRemoveFailure func(string)
 	afterRetentionGitRemoveSuccess func(string)
 	ownershipRegistryPager         *retentionDirPager

@@ -138,21 +138,16 @@ func (r *Runner) PrepareNoChangeReview(ctx context.Context, info model.Info, exp
 		addErr = r.RecordOwnership(ctx, basePath)
 	}
 	if addErr != nil {
+		release()
 		err := rollbackNoChangeReviewWorktree(ctx, basePath, scratch, addErr, func(cleanupCtx context.Context, path string) error {
 			return r.RemoveLandingWorktree(cleanupCtx, r.SourceRoot, path)
 		})
-		release()
 		return model.Info{}, "", noop, err
 	}
 	release()
 	cleanup := func() error {
 		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
 		defer cancel()
-		rel, lockErr := r.AcquireSourceOperation(cleanupCtx)
-		if lockErr != nil {
-			return lockErr
-		}
-		defer rel()
 		if err := r.RemoveLandingWorktree(cleanupCtx, r.SourceRoot, basePath); err != nil {
 			return err
 		}
