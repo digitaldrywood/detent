@@ -467,8 +467,12 @@ func TestAttemptAllowanceLiveHead(t *testing.T) {
 					}
 				}
 				if tt.validator {
-					if _, _, ready := orch.validatorStageResult(t.Context(), live); !ready {
-						t.Fatal("missing validator was not started")
+					if _, _, ready := orch.validatorStageResult(t.Context(), live); ready {
+						t.Fatal("missing validator produced a verdict")
+					}
+					identity := orch.validatorStageIdentity(live)
+					if failure := orch.validatorFailures[identity.Key]; failure.NextRetryAt.IsZero() {
+						t.Fatal("missing validator has no retry deadline")
 					}
 				}
 				if len(tracker.updates) != 0 || len(tracker.comments) != 0 {

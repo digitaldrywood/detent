@@ -743,9 +743,6 @@ func (e *nativeExecution) PrepareFinish(ctx context.Context, outcome, finalMessa
 	if outcome == "succeeded" && e.data.Runtime != nil && e.data.Runtime.Landing != nil && e.data.Runtime.Landing.Waiting {
 		e.preparedDisposition = &tracker.NativeDisposition{Status: "in_progress"}
 	}
-	if e.change != nil {
-		e.applySecurityAuditHumanAction(e.change.SecurityAudit)
-	}
 	if err := e.prepareFinish(ctx, outcome); err != nil {
 		err = e.executionError(ctx, err)
 		err = errors.Join(err, api.MutationEffectError(ctx))
@@ -1149,7 +1146,10 @@ func (e *nativeExecution) finishPrepared(ctx context.Context, reason string) (er
 	}
 	if rejection == nil && releasedAttempt == nil {
 		if err := e.publishAcceptedNoChangeVerdict(finishCtx); err != nil {
-			return err
+			if errors.Is(err, runner.ErrExecutionAuthorityUnavailable) {
+				return err
+			}
+			slog.Default().Warn("no-change round evidence publication unavailable", "work_item", e.claim.lease.WorkItemID, "error", err)
 		}
 	}
 	if !closeBeforeFinish {

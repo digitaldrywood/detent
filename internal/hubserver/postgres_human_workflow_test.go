@@ -146,13 +146,12 @@ func verifyPostgresHumanWorkflow(t *testing.T, service *Service, admin *sql.DB, 
 		if blocked.IssueContract == nil || blocked.IssueContract.ReturnState != "Todo" || blocked.IssueContract.HumanAction != "Complete the acceptance criteria" {
 			t.Fatal("contract hold must retain its typed human action and return lane")
 		}
-		requireNativeStatus(t, performHubAPIRequest(t, service, http.MethodPost, workflow(blocked), owner, transition(blocked, "human-contract-premature", "Todo")), http.StatusUnprocessableEntity)
-		response = performHubAPIRequest(t, service, http.MethodPost, workflow(blocked), owner, transition(blocked, "human-contract-cancel", "Cancelled"))
+		response = performHubAPIRequest(t, service, http.MethodPost, workflow(blocked), owner, transition(blocked, "human-contract-cleared", "Todo"))
 		requireNativeStatus(t, response, http.StatusOK)
-		var cancelled tracker.NativeIssue
-		decodeHubResponse(t, response, &cancelled)
-		if cancelled.IssueContract.HumanAction != "" || cancelled.IssueContract.ReturnState != "Todo" {
-			t.Fatal("explicit human cancellation must clear attention without erasing the return intent")
+		var resumed tracker.NativeIssue
+		decodeHubResponse(t, response, &resumed)
+		if resumed.State != "Todo" || resumed.Body != blocked.Body || resumed.IssueContract.HumanAction != "" || resumed.IssueContract.ReturnState != "" {
+			t.Fatalf("authorized human move failed to release the contract hold: %+v", resumed)
 		}
 	})
 	t.Run("configured human attention lane", func(t *testing.T) {

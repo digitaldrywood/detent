@@ -120,8 +120,8 @@ func (c *NativeClient) ResolveProjectWorkflow(ctx context.Context, workflow work
 	return workflowconfig.ApplyExecutionConfiguration(workflow, approval.Policy, approval.ExecutionConfiguration)
 }
 
-func (c *NativeClient) ValidateLease(ctx context.Context, lease tracker.NativeLease) (runnerauth.Runner, error) {
-	var result runnerauth.Runner
+func (c *NativeClient) ValidateLease(ctx context.Context, lease tracker.NativeLease) (runnerauth.LeaseValidation, error) {
+	var result runnerauth.LeaseValidation
 	err := c.client.request(ctx, http.MethodPost, c.base()+"/leases/"+url.PathEscape(string(lease.ID))+"/validate", tracker.NativeLeaseMutation{FencingToken: lease.FencingToken}, &result)
 	return result, err
 }

@@ -45,10 +45,10 @@ func (o *Orchestrator) completeNativeLandingRun(
 	}
 	pendingResolution := landing.Path == "merge_resolution_pending" && landing.RefusalKind == workspace.LandRefusalConflict
 	if !landing.Landed && pendingResolution {
-		if state.Draining || running.CompletionLane != "" || running.Cancellation != nil {
+		if running.CompletionLane != "" || running.Cancellation != nil {
 			return false
 		}
-		if event.Request.DeferExecutionFinish && event.Request.RetainItemWorkspace && o.supervisor != nil {
+		if !state.Draining && event.Request.DeferExecutionFinish && event.Request.RetainItemWorkspace && o.supervisor != nil {
 			err := o.continueNativeRun(ctx, state, event, running, false)
 			if err == nil {
 				return true
@@ -108,17 +108,18 @@ func (o *Orchestrator) completeNativeLandingRun(
 				from.State = target
 				lane, allowed := connector.CompletionLane(states, target, "", false)
 				if !allowed {
-					return handoff(fmt.Errorf("native workflow allows no move from %s to a terminal lane", target))
-				}
-				if execution := o.nativeCompletionExecution(event); execution != nil && execution.Recovery().Issue.ReleaseDelivery != nil {
-					if err := execution.Finish(ctx, "succeeded"); err != nil {
-						return handoff(fmt.Errorf("record reconciled release delivery: %w", err))
+					o.warnNativeCompletion(issue, fmt.Errorf("landed work has no terminal transition from %s", target))
+				} else {
+					if execution := o.nativeCompletionExecution(event); execution != nil && execution.Recovery().Issue.ReleaseDelivery != nil {
+						if err := execution.Finish(ctx, "succeeded"); err != nil {
+							return handoff(fmt.Errorf("record reconciled release delivery: %w", err))
+						}
 					}
+					if err := o.updateIssueStateByIDStrictWithMetadata(ctx, state, issueID, from, lane, event.CompletedAt, "completed_active_review_transition", workflowLaneMetadata{}); err != nil {
+						return handoff(fmt.Errorf("complete landed native item: %w", err))
+					}
+					target = lane
 				}
-				if err := o.updateIssueStateByIDStrictWithMetadata(ctx, state, issueID, from, lane, event.CompletedAt, "completed_active_review_transition", workflowLaneMetadata{}); err != nil {
-					return handoff(fmt.Errorf("complete landed native item: %w", err))
-				}
-				target = lane
 			}
 		}
 	} else {
@@ -127,27 +128,25 @@ func (o *Orchestrator) completeNativeLandingRun(
 			return handoff(fmt.Errorf("read native workflow states: %w", err))
 		}
 		cfg := normalizeAutoPromoteConfig(o.cfg.AutoPromote)
-		destination := cfg.ReworkState
-		lane, ok := nativeRetryLane(states, issue.State, destination)
-		if !ok && destination != autoPromoteReworkState {
-			lane, ok = nativeRetryLane(states, issue.State, autoPromoteReworkState)
-		}
+		lane, ok := nativeRetryLane(states, issue.State, cfg.ReworkState)
 		if !ok {
 			for _, candidate := range states {
-				if candidate.Terminal || candidate.OperatorOnly || !candidate.Dispatchable || normalizeState(candidate.Name) == normalizeState(issue.State) || normalizeState(candidate.Name) == normalizeState(blockedStatusState) {
+				if normalizeState(candidate.Name) == normalizeState(issue.State) {
 					continue
 				}
-				lane, ok = nativeRetryLane(states, issue.State, candidate.Name)
-				if ok {
+				if lane, ok = nativeRetryLane(states, issue.State, candidate.Name); ok {
 					break
 				}
 			}
 		}
 		if !ok {
-			return handoff(fmt.Errorf("native workflow allows no move from %s to the landing refusal lane %s", strings.TrimSpace(issue.State), destination))
+			o.warnNativeCompletion(issue, fmt.Errorf("native workflow allows no dispatchable landing repair lane from %s", strings.TrimSpace(issue.State)))
+			lane = issue.State
 		}
-		if err := o.updateIssueStateByIDWithMetadata(ctx, state, issueID, issue, lane, event.CompletedAt, "completed_active_review_transition", workflowLaneMetadata{ReasonDetail: workpad.FinalSummary(refusalDetail)}); err != nil {
-			return handoff(fmt.Errorf("move native item to %s: %w", lane, err))
+		if normalizeState(lane) != normalizeState(issue.State) {
+			if err := o.updateIssueStateByIDWithMetadata(ctx, state, issueID, issue, lane, event.CompletedAt, "completed_active_review_transition", workflowLaneMetadata{ReasonDetail: workpad.FinalSummary(refusalDetail)}); err != nil {
+				return handoff(fmt.Errorf("move native item to %s: %w", lane, err))
+			}
 		}
 		target = lane
 	}

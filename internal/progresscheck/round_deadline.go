@@ -3,7 +3,6 @@ package progresscheck
 import (
 	"context"
 	"errors"
-	"fmt"
 	"strings"
 	"time"
 
@@ -81,24 +80,6 @@ func AwaitRoundAuthority(ctx context.Context, verify func(context.Context) error
 			return errors.Join(err, stop)
 		}
 	}
-}
-
-func RunRound(ctx context.Context, verify func(context.Context) error, publish func(context.Context, RoundInput) error, assess func(context.Context) (RoundAssessment, RoundInput, error)) (RoundAssessment, error) {
-	bounded, cancel := context.WithTimeout(ctx, MaxDuration)
-	defer cancel()
-	if verify != nil {
-		if err := verify(bounded); err != nil {
-			return RoundAssessment{}, err
-		}
-	}
-	assessment, input, err := assess(bounded)
-	if err != nil {
-		return RoundAssessment{}, err
-	}
-	if err := publish(bounded, input); err != nil {
-		return RoundAssessment{}, fmt.Errorf("publish round verdict: %w", err)
-	}
-	return assessment, nil
 }
 
 func ProviderRoundOutcome(err, legacyDeadline, sessionDeadline error, assessment string) string {

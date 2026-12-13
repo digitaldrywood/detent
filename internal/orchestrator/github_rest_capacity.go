@@ -82,13 +82,7 @@ func (o *Orchestrator) syncGitHubRESTCapacityOutage(state *State, now time.Time)
 	if !exceeded {
 		if exists {
 			delete(state.BackendOutages, key)
-			o.activateDispatchRecovery(
-				state,
-				dispatchRecoveryGitHubREST,
-				existing.Reason,
-				now,
-				"",
-			)
+			delete(state.DispatchRecoveries, dispatchRecoveryGitHubREST)
 			recordStateEvent(state, telemetry.ActivityEvent{
 				At:      now,
 				Event:   "github_rest_capacity_recovered",

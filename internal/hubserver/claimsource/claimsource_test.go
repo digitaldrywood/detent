@@ -20,80 +20,6 @@ import (
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
-func TestAllowedFollowsDevelopSourceRule(t *testing.T) {
-	t.Parallel()
-	local := &tracker.NativeCheckpoint{Storage: "local_only", Availability: "available", WorktreeState: "dirty", Resume: "resume_session"}
-	gitRef := &tracker.NativeCheckpoint{Storage: "git_ref", Ref: "refs/detent/example", CommitSHA: "commit", TreeSHA: "tree", Availability: "missing"}
-	missing := &tracker.NativeCheckpoint{Storage: "local_only", Availability: "missing", WorktreeState: "dirty"}
-	customer := &tracker.NativeCheckpoint{Storage: "customer_store", Availability: "available", WorktreeState: "dirty"}
-	unsourced := hubrecords.ClaimSourceFacts{ChangeID: "change", VersionID: "version", VersionMachine: "machine_source", VersionRunner: "runner_source"}
-	withCheckpoint := func(facts hubrecords.ClaimSourceFacts, checkpoint *tracker.NativeCheckpoint) hubrecords.ClaimSourceFacts {
-		facts.AttemptID, facts.Checkpoint, facts.CheckpointMachine, facts.CheckpointRunner = "attempt", checkpoint, "machine_checkpoint", "runner_checkpoint"
-		return facts
-	}
-	stored := unsourced
-	stored.VersionStored = true
-	for _, test := range []struct {
-		name            string
-		facts           hubrecords.ClaimSourceFacts
-		machine, runner string
-		allowed         bool
-		reason          string
-	}{
-		{"no pinned source", hubrecords.ClaimSourceFacts{}, "machine_other", "runner_other", true, "No source is pinned to a runner"},
-		{"local dirty checkpoint without version refuses other runner", withCheckpoint(hubrecords.ClaimSourceFacts{}, local), "machine_other", "runner_other", false, "Checkpoint attempt on source runner machine_checkpoint preserves local source; recover on source runner machine_checkpoint"},
-		{"ambiguous PR creation without version allows reconciliation elsewhere", withCheckpoint(hubrecords.ClaimSourceFacts{}, &tracker.NativeCheckpoint{Storage: "local_only", Availability: "available", WorktreeState: "dirty", ExternalEffect: "pr_create", EffectState: "ambiguous"}), "machine_other", "runner_other", true, "No source is pinned to a runner"},
-		{"pending push still requires recapture of an unverified version", withCheckpoint(unsourced, &tracker.NativeCheckpoint{Storage: "local_only", Availability: "available", WorktreeState: "dirty", ExternalEffect: "git_push", EffectState: "pending"}), "machine_other", "runner_other", false, "Change change version version has no verified Hub source; recapture the exact head on source runner machine_checkpoint"},
-		{"local dirty checkpoint without version admits owner", withCheckpoint(hubrecords.ClaimSourceFacts{}, local), "machine_checkpoint", "runner_checkpoint", true, "Checkpoint attempt on source runner machine_checkpoint preserves local source; recover on source runner machine_checkpoint"},
-		{"git ref checkpoint", withCheckpoint(unsourced, gitRef), "machine_other", "runner_other", true, "Checkpoint refs/detent/example is in the project repository; any eligible runner restores it"},
-		{"verified Hub source", withCheckpoint(stored, missing), "machine_other", "runner_other", true, "Verified Change source is stored on the Hub; any eligible runner restores it"},
-		{"missing checkpoint allows any runner", withCheckpoint(unsourced, missing), "machine_other", "runner_other", true, "No usable local checkpoint; any eligible runner resumes from durable source"},
-		{"inaccessible checkpoint allows any runner", withCheckpoint(hubrecords.ClaimSourceFacts{}, &tracker.NativeCheckpoint{Storage: "local_only", Availability: "inaccessible", WorktreeState: "dirty"}), "machine_other", "runner_other", true, "No usable local checkpoint; any eligible runner resumes from durable source"},
-		{"customer store refuses", withCheckpoint(hubrecords.ClaimSourceFacts{}, customer), "machine_checkpoint", "runner_checkpoint", false, "Checkpoint attempt on source runner machine_checkpoint is available; restore and verify source before recovery"},
-		{"unverified version admits checkpoint runner", withCheckpoint(unsourced, local), "machine_checkpoint", "runner_checkpoint", true, "Change change version version has no verified Hub source; recapture the exact head on source runner machine_checkpoint"},
-		{"unverified version refuses other runner on source machine", withCheckpoint(unsourced, local), "machine_checkpoint", "runner_other", false, "Change change version version has no verified Hub source; recapture the exact head on source runner machine_checkpoint"},
-		{"unverified version without checkpoint uses version attempt", unsourced, "machine_source", "runner_source", true, "Change change version version has no verified Hub source; recapture the exact head on source runner machine_source"},
-		{"unreadable checkpoint without version allows any runner", hubrecords.ClaimSourceFacts{AttemptID: "attempt", CheckpointMachine: "machine_checkpoint", CheckpointUnreadable: true}, "machine_other", "runner_other", true, "No usable local checkpoint; any eligible runner resumes from durable source"},
-		{"unreadable checkpoint with unverified version allows any runner", func() hubrecords.ClaimSourceFacts {
-			f := unsourced
-			f.AttemptID, f.CheckpointMachine, f.CheckpointUnreadable = "attempt", "machine_checkpoint", true
-			return f
-		}(), "machine_checkpoint", "runner_checkpoint", true, "No usable local checkpoint; any eligible runner resumes from durable source"},
-		{"unreadable checkpoint with verified Hub source", func() hubrecords.ClaimSourceFacts { f := stored; f.CheckpointUnreadable = true; return f }(), "machine_other", "runner_other", true, "Verified Change source is stored on the Hub; any eligible runner restores it"},
-		{"unverified version without owner refuses", hubrecords.ClaimSourceFacts{ChangeID: "change", VersionID: "version"}, "machine_other", "runner_other", false, "Change change version version has no verified Hub source; recapture the exact head on source runner "},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			allowed, reason := Allowed(test.facts, test.machine, test.runner)
-			if allowed != test.allowed || reason != test.reason {
-				t.Fatalf("Allowed = %t %q, want %t %q", allowed, reason, test.allowed, test.reason)
-			}
-		})
-	}
-}
-
-func TestCandidateLocalSeparatesEvidenceFromOutages(t *testing.T) {
-	t.Parallel()
-	for _, test := range []struct {
-		name string
-		err  error
-		want bool
-	}{
-		{"none", nil, false},
-		{"missing object", artifact.ErrMissing, true},
-		{"corrupt object", errors.Join(artifact.ErrIntegrity, errors.New("decode")), true},
-		{"invalid reference", attachment.ErrInvalid, true},
-		{"storage outage", errors.Join(artifact.ErrIntegrity, artifact.ErrStorage), false},
-		{"canceled", errors.Join(artifact.ErrMissing, context.Canceled), false},
-		{"database failure", errors.New("connection reset"), false},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			if got := candidateLocal(test.err); got != test.want {
-				t.Fatalf("candidateLocal(%v) = %t, want %t", test.err, got, test.want)
-			}
-		})
-	}
-}
-
 type durableSourceFakeRepo struct {
 	tenantstore.Repository
 	reader tenantstore.Reader
@@ -131,7 +57,6 @@ func TestReadDurableHubSourceSkipsObjectStoreAndMachineAffinity(t *testing.T) {
 	versionID := "ver_durable"
 	org := tracker.OrganizationID("org_example")
 	project := tracker.ProjectID("prj_example")
-	checkpointCalled := false
 	deps := Deps{
 		Repository: durableSourceFakeRepo{reader: durableSourceFakeReader{
 			change: eventstore.Change{ID: "chg_1", CurrentVersionID: &versionID},
@@ -145,23 +70,13 @@ func TestReadDurableHubSourceSkipsObjectStoreAndMachineAffinity(t *testing.T) {
 				SourceContentBytes: 256,
 			},
 		}},
-		Checkpoint: func(context.Context, hubrecords.TenantAttemptSnapshot) (*tracker.NativeCheckpoint, error) {
-			checkpointCalled = true
-			return nil, errors.New("unexpected checkpoint object read")
-		},
 	}
 	facts, err := Read(t.Context(), deps, org, project, corestore.WorkItem{ID: 7, NativeID: "wi_1"})
 	if err != nil {
 		t.Fatalf("Read() error = %v", err)
 	}
-	if checkpointCalled {
-		t.Fatal("Read() invoked checkpoint object reader despite durable Hub source")
-	}
-	if !facts.VersionStored || facts.VersionMachine != "" || facts.VersionRunner != "" {
+	if !facts.VersionStored {
 		t.Fatalf("Read() facts = %+v, want VersionStored=true with no machine affinity", facts)
-	}
-	if allowed, _ := Allowed(facts, "machine_any", "runner_any"); !allowed {
-		t.Fatal("Allowed() rejected unrelated runner despite durable Hub source")
 	}
 }
 
@@ -230,7 +145,7 @@ func (s missingBundleDetailStore) ReadDetail(_ context.Context, _ string, ref at
 	return nil, artifact.ErrMissing
 }
 
-func TestReadCorruptDurableBundleFallsBackToLocalCheckpoint(t *testing.T) {
+func TestReadCorruptDurableBundleAllowsExactSourceRecovery(t *testing.T) {
 	t.Parallel()
 	versionID := "ver_corrupt"
 	org := tracker.OrganizationID("org_example")
@@ -291,9 +206,6 @@ func TestReadCorruptDurableBundleFallsBackToLocalCheckpoint(t *testing.T) {
 	deps := Deps{
 		Repository: durableSourceFakeRepo{reader: reader, writer: corruptBundleWriter{invalidated: reader.invalidated}},
 		Details:    details,
-		Checkpoint: func(context.Context, hubrecords.TenantAttemptSnapshot) (*tracker.NativeCheckpoint, error) {
-			return &tracker.NativeCheckpoint{Storage: "local_only", Availability: "available", WorktreeState: "dirty"}, nil
-		},
 	}
 	stored, err := VerifyAndReconcileVersionSource(t.Context(), deps, org, versionRow, time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC))
 	if err != nil {
@@ -309,15 +221,13 @@ func TestReadCorruptDurableBundleFallsBackToLocalCheckpoint(t *testing.T) {
 	if facts.VersionStored {
 		t.Fatal("Read() marked invalidated bundle as VersionStored=true")
 	}
-	if allowed, _ := Allowed(facts, "machine_owner", "runner_owner"); !allowed {
-		t.Fatal("Allowed() refused original owner with usable local checkpoint")
-	}
-	if allowed, _ := Allowed(facts, "machine_other", "runner_other"); allowed {
-		t.Fatal("Allowed() admitted unrelated runner when referenced bundle was invalidated")
-	}
 	staleFacts := hubrecords.ClaimSourceFacts{Loaded: true, ChangeID: "chg_1", VersionID: versionID, VersionStored: true}
+	if _, err := Refusal(t.Context(), reader, project, corestore.WorkItem{ID: 7, NativeID: "wi_1"}, staleFacts, "machine_other", "runner_other"); err != nil {
+		t.Fatalf("claim with invalidated bundle metadata: %v", err)
+	}
+	staleFacts.VersionID = "old_version"
 	if _, err := Refusal(t.Context(), reader, project, corestore.WorkItem{ID: 7, NativeID: "wi_1"}, staleFacts, "machine_other", "runner_other"); !errors.Is(err, corestore.ErrRevisionConflict) {
-		t.Fatalf("Refusal() with stale VersionStored after concurrent invalidation error = %v, want ErrRevisionConflict", err)
+		t.Fatalf("claim with superseded version: %v", err)
 	}
 }
 

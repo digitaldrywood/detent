@@ -80,63 +80,33 @@ func (s *Scheduler) reportObservedPolicy(ctx context.Context, project string, so
 
 type claimPolicy struct {
 	project    string
-	repository string
 	descriptor policy.Descriptor
 }
 
 func (s *Scheduler) checkClaimPolicy(ctx context.Context, issueID, pinnedID string) error {
-	if err := s.checkClaimPolicyApproval(ctx, issueID, pinnedID); err != nil {
-		return err
-	}
-	return s.checkClaimRunner(ctx, issueID, pinnedID)
-}
-
-func (s *Scheduler) checkClaimPolicyApproval(ctx context.Context, issueID, pinnedID string) error {
-	s.mu.Lock()
-	pinned, ok := s.claimPolicies[issueID]
-	_, native := s.nativeClaims[issueID]
-	s.mu.Unlock()
-	if !ok || pinnedID != pinned.descriptor.ID {
-		return &APIError{Status: http.StatusConflict, Code: "policy_mismatch", Message: "claim has no matching pinned repository policy; release it and request a new claim"}
-	}
-	s.projectsMu.RLock()
-	assigned := s.nativeProjects[pinned.project] != nil
-	s.projectsMu.RUnlock()
-	if native && !assigned {
-		return &APIError{Status: http.StatusForbidden, Code: "selector_no_match", Message: "project is no longer assigned to this runner"}
-	}
-	if assigned {
-		return pinned.descriptor.Validate()
-	}
-	return s.CheckProjectPolicy(ctx, pinned.project, pinned.repository, pinned.descriptor)
-}
-
-func (s *Scheduler) checkClaimRunner(ctx context.Context, issueID, pinnedID string) error {
 	s.mu.Lock()
 	pinned, ok := s.claimPolicies[issueID]
 	claim, native := s.nativeClaims[issueID]
 	s.mu.Unlock()
-	if !ok || pinnedID != pinned.descriptor.ID {
+	if !ok || !native || pinnedID != pinned.descriptor.ID {
 		return &APIError{Status: http.StatusConflict, Code: "policy_mismatch", Message: "claim has no matching pinned repository policy; release it and request a new claim"}
 	}
-	if native {
-		r, err := claim.source.NativeClient().ValidateLease(ctx, claim.lease)
-		if err != nil {
-			return err
-		}
-		if !s.client.Enrolled() {
-			return nil
-		}
-		file, err := runnerauth.Load(s.client.IdentityFile())
-		if err != nil {
-			return err
-		}
-		if r.Binding != file.Identity.Binding || r.MachineID != s.machine.ID || r.OrganizationID != file.Identity.OrganizationID {
-			return &APIError{Status: http.StatusForbidden, Code: "selector_no_match", Message: "Hub lease runner does not match this host's enrolled identity"}
-		}
-		if err := pinned.descriptor.Requirements.Match(r.RunnerID, string(r.MachineID), r.Tags); err != nil {
-			return &APIError{Status: http.StatusForbidden, Code: "selector_no_match", Message: err.Error()}
-		}
+	if s.nativeProject(pinned.project) != claim.source {
+		return &APIError{Status: http.StatusForbidden, Code: "selector_no_match", Message: "project is no longer assigned to this runner"}
+	}
+	r, err := claim.source.NativeClient().ValidateLease(ctx, claim.lease)
+	if err != nil || !s.client.Enrolled() {
+		return err
+	}
+	file, err := runnerauth.Load(s.client.IdentityFile())
+	if err != nil {
+		return err
+	}
+	if r.Binding != file.Identity.Binding || r.MachineID != s.machine.ID || r.OrganizationID != file.Identity.OrganizationID {
+		return &APIError{Status: http.StatusForbidden, Code: "selector_no_match", Message: "Hub lease runner does not match this host's enrolled identity"}
+	}
+	if err := pinned.descriptor.Requirements.Match(r.RunnerID, string(r.MachineID), r.Tags); err != nil {
+		return &APIError{Status: http.StatusForbidden, Code: "selector_no_match", Message: err.Error()}
 	}
 	return nil
 }

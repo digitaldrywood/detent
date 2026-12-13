@@ -148,11 +148,7 @@ func (s *runnerRun) runTriage(ctx context.Context) (result RunResult, err error)
 				return err
 			}
 		}
-		if err := r.enforceSessionTokenCeiling(workflow.Config.Agent, req.Issue, update); err != nil {
-			return err
-		}
-		observedModel := agentselect.EffectiveModel(result.RuntimeIdentity.ResolvedModel.Value, result.Model, model)
-		return r.enforceSessionBudgetProjection(ctx, budgetProjection, 0, observedModel, backendConfig.Kind, update)
+		return r.enforceSessionTokenCeiling(workflow.Config.Agent, req.Issue, update)
 	}, r.turnLimit)
 	if cause := context.Cause(sessionCtx); durationLimitError(cause) {
 		turnErr = errors.Join(firstCancellationCause(turnErr, cause, "runner.session"), cause)

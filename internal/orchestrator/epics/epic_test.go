@@ -29,9 +29,9 @@ func TestEpicIssueDetection(t *testing.T) {
 			want:  true,
 		},
 		{
-			name:  "epic title prefix",
+			name:  "title prefix alone",
 			issue: epicTestIssue("issue-title", "Todo", false, " epic: Release readiness ", nil, ""),
-			want:  true,
+			want:  false,
 		},
 		{
 			name:  "non epic",

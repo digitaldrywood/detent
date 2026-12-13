@@ -54,7 +54,7 @@ func TestHostedPagesExcludeInstanceSurfaces(t *testing.T) {
 				}
 			}
 			if tt.mode == "denied" || tt.mode == "unavailable" {
-				for _, want := range []string{`href="/static/css/entry.css"`, `class="detent-sign-in detent-entry"`, `class="entry-card"`} {
+				for _, want := range []string{`href="/static/css/entry.css"`, `class="detent-sign-in detent-entry"`, `<nav class="entry-header" aria-label="Hosted workspace">`, `<section class="entry-card" aria-labelledby="entry-title">`} {
 					if !strings.Contains(html, want) {
 						t.Errorf("entry page missing %q", want)
 					}

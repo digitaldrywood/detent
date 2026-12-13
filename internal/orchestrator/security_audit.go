@@ -56,13 +56,8 @@ func (o *Orchestrator) securityAuditEvaluation(ctx context.Context, issue connec
 	if !evaluation.Allowed && runningAudit() {
 		return securityaudit.Evaluation{Running: true}
 	}
-	if evaluation.Reason == securityaudit.ReasonFailed {
-		if !o.clockNow().Before(run.CompletedAt.Add(o.retryDelay(run.Attempt, false))) {
-			return securityaudit.Evaluation{RunID: run.ID, Reason: securityaudit.ReasonMissing}
-		}
-		return evaluation
-	}
-	if !evaluation.Allowed && evaluation.Reason != securityaudit.ReasonUnresolvedFindings && run.Attempt < cfg.MaxAttempts {
+	if !evaluation.Allowed && evaluation.Reason != securityaudit.ReasonUnresolvedFindings &&
+		!o.clockNow().Before(run.CompletedAt.Add(o.retryDelay(run.Attempt, false))) {
 		return securityaudit.Evaluation{RunID: run.ID, Reason: securityaudit.ReasonMissing}
 	}
 	return evaluation
@@ -119,7 +114,7 @@ func (o *Orchestrator) startSecurityAuditStage(ctx context.Context, issue connec
 		reader, readerOK := o.connector.(connector.ValidationDiffReader)
 		if !readerOK || o.securityAuditor == nil {
 			reason := errors.New("trusted security audit dependencies are unavailable")
-			o.recordSecurityAuditFailure(ctx, issue, securityAuditSnapshotFromIssue(o.workflowMetricsProjectID(), issue), cfg.MaxAttempts, now, reason)
+			o.recordSecurityAuditFailure(ctx, issue, securityAuditSnapshotFromIssue(o.workflowMetricsProjectID(), issue), o.nextSecurityAuditAttempt(ctx, identity.key), now, reason)
 			return
 		}
 

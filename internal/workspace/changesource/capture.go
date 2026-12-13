@@ -20,6 +20,7 @@ import (
 )
 
 type Source struct {
+	VerifiedGit   bool                        `json:"-"`
 	Version       tracker.ChangeVersion       `json:"version"`
 	Bundle        []byte                      `json:"bundle,omitempty"`
 	PreviousHeads []string                    `json:"previous_heads,omitempty"`

@@ -49,13 +49,13 @@ func (s *Service) getNativeSourceRecovery(c echo.Context) error {
 }
 
 type nativeSourceRecoverySnapshot struct {
-	item            corestore.WorkItem
-	itemVersion     eventstore.CollaborationVersion
-	version         *eventstore.Version
-	attempt         hubrecords.TenantAttemptSnapshot
-	attemptFound    bool
-	unreleasedLease bool
-	runnerName      string
+	item         corestore.WorkItem
+	itemVersion  eventstore.CollaborationVersion
+	version      *eventstore.Version
+	attempt      hubrecords.TenantAttemptSnapshot
+	attemptFound bool
+	activeLease  bool
+	runnerName   string
 }
 
 func (s *Service) readNativeSourceRecoveryTenant(ctx context.Context, scope hubscope.NativeScope, item string, supplied ...tracker.NativeIssue) (sourceRecoveryView, error) {
@@ -79,14 +79,11 @@ func (s *Service) readNativeSourceRecoveryTenant(ctx context.Context, scope hubs
 		if err != nil {
 			return err
 		}
-		leases, ok := r.(leasestore.UnreleasedIssueLeaseReader)
-		if !ok {
-			return hubapi.NativeRunEventStorageUnavailable()
-		}
-		snapshot.unreleasedLease, err = leases.HasUnreleasedIssueLease(ctx, snapshot.item.ID)
-		if err != nil {
+		_, err = r.ActiveLeaseForIssue(ctx, snapshot.item.ID)
+		if err != nil && !errors.Is(err, corestore.ErrNotFound) {
 			return err
 		}
+		snapshot.activeLease = err == nil
 		if !scope.ReporterOwns(tracker.Actor{Kind: hubapi.StringValue(snapshot.item.ActorKind), PrincipalID: hubapi.StringValue(snapshot.item.ActorPrincipalID)}) {
 			return corestore.ErrNotFound
 		}
@@ -122,12 +119,6 @@ func (s *Service) readNativeSourceRecoveryTenant(ctx context.Context, scope hubs
 			return hubapi.NativeRunEventStorageUnavailable()
 		}
 		attempt, err := reader.SourceCheckpointAttempt(ctx, snapshot.item.ID)
-		if err == nil && attempt.CheckpointPreservesSource == nil {
-			return hubapi.NativeRunEventStorageUnavailable()
-		}
-		if err == nil && (attempt.CheckpointObjectKey == nil || !*attempt.CheckpointPreservesSource) {
-			return artifact.ErrIntegrity
-		}
 		if errors.Is(err, corestore.ErrNotFound) {
 			if snapshot.version != nil && snapshot.version.AttemptID != "" {
 				attempt, err = r.Attempt(ctx, snapshot.version.AttemptID)
@@ -206,7 +197,7 @@ func (s *Service) readNativeSourceRecoveryTenant(ctx context.Context, scope hubs
 		}
 	}
 	view := sourceRecoveryView{Destinations: []sourceRecoveryRunner{}, WorkItemID: snapshot.item.NativeID, Revision: tracker.Revision(snapshot.item.Revision)}
-	releaseFailure, interrupted := false, false
+	releaseFailure, interrupted, expired := false, false, false
 	if snapshot.attemptFound {
 		run, err := s.readNativeAttemptRunTenant(ctx, snapshot.attempt)
 		if err != nil {
@@ -227,6 +218,7 @@ func (s *Service) readNativeSourceRecoveryTenant(ctx context.Context, scope hubs
 			view.HeadSHA = checkpoint.HeadSHA
 		}
 		attempt := snapshot.attempt.Attempt
+		expired = !snapshot.attempt.Lease.ExpiresAt.IsZero() && !snapshot.attempt.Lease.ExpiresAt.After(s.config.Clock())
 		releaseFailure = run.TerminalFailure != nil && run.TerminalFailure.Stage == "lease_release"
 		unacknowledged := releaseFailure && attempt.CleanupAcknowledgedAt == nil
 		interrupted = snapshot.attempt.Lease.ReleasedAt != nil && unacknowledged
@@ -252,16 +244,16 @@ func (s *Service) readNativeSourceRecoveryTenant(ctx context.Context, scope hubs
 	if snapshot.item.RecoveryVersionID == view.VersionID {
 		view.DestinationRunnerID = snapshot.item.RecoveryRunnerID
 	}
-	view.Quiesced = view.Quiesced && snapshot.attempt.Attempt.SourceExecutionFinished(view.Available && !releaseFailure) && !snapshot.unreleasedLease && !issue.Archived && !issue.Terminal
+	view.Quiesced = (expired || view.Quiesced && snapshot.attempt.Attempt.SourceExecutionFinished(view.Available && !releaseFailure)) && !snapshot.activeLease && !issue.Archived && !issue.Terminal
 	switch {
 	case issue.Archived || issue.Terminal:
 		view.Reason = "Restore or explicitly reopen this work item before changing recovery ownership"
 	case !view.Available:
 		view.Reason = "No verified Hub source is available for recovery"
-	case interrupted:
+	case !view.Quiesced && interrupted:
 		view.Reason = "Source execution has no acknowledged terminal outcome; acknowledge that work on the source runner has stopped before transfer"
 	case !view.Quiesced:
-		view.Reason = "Finish or cancel work on the source runner and release its lease before transfer; expiry or an unreachable owner does not prove quiescence"
+		view.Reason = "Release the active execution claim before transferring verified source"
 	default:
 		view.Reason = "Verified retained source can be restored before continuing; workflow, human and delivery holds remain in force"
 	}

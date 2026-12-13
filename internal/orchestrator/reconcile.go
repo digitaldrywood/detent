@@ -479,7 +479,6 @@ func (o *Orchestrator) finishRefresh(state *State, now time.Time, captureREST bo
 	}
 	o.syncGitHubRESTCapacityOutage(state, now)
 	if o.scheduling == nil {
-		o.finalizeGitHubLookupProviderProbe(state, now)
 		o.syncGitHubLookupBackoff(state, now)
 	}
 

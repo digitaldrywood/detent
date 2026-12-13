@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -18,6 +19,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/apikey"
 	"github.com/digitaldrywood/detent/internal/cloudassert"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
+	"github.com/digitaldrywood/detent/internal/hubserver/requestmetrics"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
@@ -143,9 +145,14 @@ func TestLargeBodyWorkerAdmissionBoundsConcurrentRequests(t *testing.T) {
 				validBody = raw
 			}
 
-			var firstBytes, secondBytes atomic.Int64
-			firstStarted := make(chan struct{})
-			firstServed := make(chan struct{})
+			perCaller := requestmetrics.MaxInFlightLargeBodiesPerCaller
+			var secondBytes atomic.Int64
+			firstStarted := make([]chan struct{}, perCaller)
+			firstServed := make([]chan struct{}, perCaller)
+			for i := range perCaller {
+				firstStarted[i] = make(chan struct{})
+				firstServed[i] = make(chan struct{})
+			}
 			releaseFirst := make(chan struct{})
 			var releaseOnce sync.Once
 			unblockFirst := func() { releaseOnce.Do(func() { close(releaseFirst) }) }
@@ -154,13 +161,17 @@ func TestLargeBodyWorkerAdmissionBoundsConcurrentRequests(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch r.Header.Get("X-Test-Request") {
 				case "first":
-					defer close(firstServed)
-					r.Body = &spyReadCloser{
-						ReadCloser: r.Body,
-						readBytes:  &firstBytes,
-						started:    firstStarted,
-						blockAfter: 20,
-						release:    releaseFirst,
+					idx, err := strconv.Atoi(r.Header.Get("X-Test-Slot"))
+					if err == nil && idx >= 0 && idx < perCaller {
+						defer close(firstServed[idx])
+						var counter atomic.Int64
+						r.Body = &spyReadCloser{
+							ReadCloser: r.Body,
+							readBytes:  &counter,
+							started:    firstStarted[idx],
+							blockAfter: 20,
+							release:    releaseFirst,
+						}
 					}
 				case "second":
 					r.Body = &spyReadCloser{
@@ -177,32 +188,40 @@ func TestLargeBodyWorkerAdmissionBoundsConcurrentRequests(t *testing.T) {
 			firstCtx, cancelFirst := context.WithCancel(t.Context())
 			t.Cleanup(cancelFirst)
 
-			firstDone := make(chan struct{})
-			go func() {
-				defer close(firstDone)
-				stalledPayload := append([]byte(`{"idempotency_key":"`), bytes.Repeat([]byte("a"), 1<<16)...)
-				req, err := http.NewRequestWithContext(firstCtx, http.MethodPost, server.URL+requestPath, bytes.NewReader(stalledPayload))
-				if err != nil {
-					return
-				}
-				req.Header.Set("Authorization", "Bearer "+worker1)
-				req.Header.Set("Content-Type", "application/json")
-				req.Header.Set("X-Test-Request", "first")
-				resp, err := client.Do(req)
-				if err == nil {
-					_ = resp.Body.Close()
-				}
-			}()
+			firstDone := make([]chan struct{}, perCaller)
+			stalledPayload := append([]byte(`{"idempotency_key":"`), bytes.Repeat([]byte("a"), 1<<16)...)
+			for i := range perCaller {
+				firstDone[i] = make(chan struct{})
+				go func(idx int) {
+					defer close(firstDone[idx])
+					req, err := http.NewRequestWithContext(firstCtx, http.MethodPost, server.URL+requestPath, bytes.NewReader(stalledPayload))
+					if err != nil {
+						return
+					}
+					req.Header.Set("Authorization", "Bearer "+worker1)
+					req.Header.Set("Content-Type", "application/json")
+					req.Header.Set("X-Test-Request", "first")
+					req.Header.Set("X-Test-Slot", strconv.Itoa(idx))
+					resp, err := client.Do(req)
+					if err == nil {
+						_ = resp.Body.Close()
+					}
+				}(i)
+			}
 			t.Cleanup(func() {
 				cancelFirst()
 				unblockFirst()
-				<-firstDone
+				for _, ch := range firstDone {
+					<-ch
+				}
 			})
 
-			select {
-			case <-firstStarted:
-			case <-firstDone:
-				t.Fatal("first worker request exited before reading body")
+			for i := range perCaller {
+				select {
+				case <-firstStarted[i]:
+				case <-firstDone[i]:
+					t.Fatalf("worker1 stalled request %d exited before reading body", i)
+				}
 			}
 
 			secondReq, err := http.NewRequestWithContext(t.Context(), http.MethodPost, server.URL+requestPath, bytes.NewReader(bytes.Repeat([]byte("b"), 1<<16)))
@@ -247,8 +266,10 @@ func TestLargeBodyWorkerAdmissionBoundsConcurrentRequests(t *testing.T) {
 
 			cancelFirst()
 			unblockFirst()
-			<-firstDone
-			<-firstServed
+			for i := range perCaller {
+				<-firstDone[i]
+				<-firstServed[i]
+			}
 
 			afterReq, err := http.NewRequestWithContext(t.Context(), http.MethodPost, server.URL+requestPath, strings.NewReader(`{}`))
 			if err != nil {
@@ -303,7 +324,8 @@ func TestLargeBodyAdmissionServiceCapAndHostedSharedEntry(t *testing.T) {
 	unblock := func() { releaseOnce.Do(func() { close(release) }) }
 	t.Cleanup(unblock)
 
-	started := make([]chan struct{}, 4)
+	perService := requestmetrics.MaxInFlightLargeBodiesPerService
+	started := make([]chan struct{}, perService)
 	for i := range started {
 		started[i] = make(chan struct{})
 	}
@@ -311,21 +333,22 @@ func TestLargeBodyAdmissionServiceCapAndHostedSharedEntry(t *testing.T) {
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch slot := r.Header.Get("X-Test-Slot"); slot {
-		case "0", "1", "2", "3":
-			idx := int(slot[0] - '0')
-			var counter atomic.Int64
-			r.Body = &spyReadCloser{
-				ReadCloser: r.Body,
-				readBytes:  &counter,
-				started:    started[idx],
-				blockAfter: 1,
-				release:    release,
-			}
 		case "overflow":
 			r.Body = &spyReadCloser{
 				ReadCloser: r.Body,
 				readBytes:  &overflowBytes,
 				blockAfter: -1,
+			}
+		default:
+			if idx, err := strconv.Atoi(slot); err == nil && idx >= 0 && idx < perService {
+				var counter atomic.Int64
+				r.Body = &spyReadCloser{
+					ReadCloser: r.Body,
+					readBytes:  &counter,
+					started:    started[idx],
+					blockAfter: 1,
+					release:    release,
+				}
 			}
 		}
 		f.service.Handler().ServeHTTP(w, r)
@@ -335,23 +358,23 @@ func TestLargeBodyAdmissionServiceCapAndHostedSharedEntry(t *testing.T) {
 	client := newTestHTTPClient(t)
 	stallCtx, cancelStalls := context.WithCancel(t.Context())
 	t.Cleanup(cancelStalls)
-	done := make([]chan struct{}, 4)
+	done := make([]chan struct{}, perService)
 	for i := range done {
 		done[i] = make(chan struct{})
 	}
 	payload := bytes.Repeat([]byte("z"), 1<<16)
 
-	for i := range 4 {
+	for i := range perService {
 		go func(idx int) {
 			defer close(done[idx])
 			req, err := http.NewRequestWithContext(stallCtx, http.MethodPost, server.URL+path, bytes.NewReader(payload))
 			if err != nil {
 				return
 			}
-			req.Header.Set("Authorization", "Bearer worker-token-"+string(rune('a'+idx)))
+			req.Header.Set("Authorization", "Bearer worker-token-"+strconv.Itoa(idx))
 			req.Header.Set(cloudassert.Header, signMachine(t, payload))
 			req.Header.Set("Content-Type", "application/json")
-			req.Header.Set("X-Test-Slot", string(rune('0'+idx)))
+			req.Header.Set("X-Test-Slot", strconv.Itoa(idx))
 			resp, err := client.Do(req)
 			if err == nil {
 				_ = resp.Body.Close()
@@ -366,7 +389,7 @@ func TestLargeBodyAdmissionServiceCapAndHostedSharedEntry(t *testing.T) {
 		}
 	})
 
-	for i := range 4 {
+	for i := range perService {
 		select {
 		case <-started[i]:
 		case <-done[i]:
@@ -378,7 +401,7 @@ func TestLargeBodyAdmissionServiceCapAndHostedSharedEntry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	overflowReq.Header.Set("Authorization", "Bearer worker-token-fifth")
+	overflowReq.Header.Set("Authorization", "Bearer worker-token-overflow")
 	overflowReq.Header.Set(cloudassert.Header, signMachine(t, payload))
 	overflowReq.Header.Set("Content-Type", "application/json")
 	overflowReq.Header.Set("X-Test-Slot", "overflow")
@@ -389,7 +412,7 @@ func TestLargeBodyAdmissionServiceCapAndHostedSharedEntry(t *testing.T) {
 	overflowBody, _ := io.ReadAll(overflowResp.Body)
 	_ = overflowResp.Body.Close()
 	if overflowResp.StatusCode != http.StatusServiceUnavailable {
-		t.Fatalf("fifth concurrent request status=%d want=%d body=%s", overflowResp.StatusCode, http.StatusServiceUnavailable, overflowBody)
+		t.Fatalf("overflow concurrent request status=%d want=%d body=%s", overflowResp.StatusCode, http.StatusServiceUnavailable, overflowBody)
 	}
 	if got := overflowBytes.Load(); got != 0 {
 		t.Fatalf("shared-entry overflow request buffered %d bytes on server, want 0", got)
@@ -430,9 +453,14 @@ func TestLargeBodyHostedSharedAuthenticatesBeforeAdmissionAndSeparatesEntryKeys(
 		return assertion
 	}
 
+	perCaller := requestmetrics.MaxInFlightLargeBodiesPerCaller
 	var invalidBytes, dupKeyBytes, secondKeyBytes atomic.Int64
-	firstKeyStarted := make(chan struct{})
-	firstKeyServed := make(chan struct{})
+	firstKeyStarted := make([]chan struct{}, perCaller)
+	firstKeyServed := make([]chan struct{}, perCaller)
+	for i := range perCaller {
+		firstKeyStarted[i] = make(chan struct{})
+		firstKeyServed[i] = make(chan struct{})
+	}
 	releaseFirstKey := make(chan struct{})
 	var releaseOnce sync.Once
 	unblockFirstKey := func() { releaseOnce.Do(func() { close(releaseFirstKey) }) }
@@ -443,9 +471,11 @@ func TestLargeBodyHostedSharedAuthenticatesBeforeAdmissionAndSeparatesEntryKeys(
 		case "invalid":
 			r.Body = &spyReadCloser{ReadCloser: r.Body, readBytes: &invalidBytes, blockAfter: -1}
 		case "key1-first":
-			defer close(firstKeyServed)
-			var counter atomic.Int64
-			r.Body = &spyReadCloser{ReadCloser: r.Body, readBytes: &counter, started: firstKeyStarted, blockAfter: 1, release: releaseFirstKey}
+			if idx, err := strconv.Atoi(r.Header.Get("X-Test-Slot")); err == nil && idx >= 0 && idx < perCaller {
+				defer close(firstKeyServed[idx])
+				var counter atomic.Int64
+				r.Body = &spyReadCloser{ReadCloser: r.Body, readBytes: &counter, started: firstKeyStarted[idx], blockAfter: 1, release: releaseFirstKey}
+			}
 		case "key1-second":
 			r.Body = &spyReadCloser{ReadCloser: r.Body, readBytes: &dupKeyBytes, blockAfter: -1}
 		case "key2":
@@ -499,31 +529,39 @@ func TestLargeBodyHostedSharedAuthenticatesBeforeAdmissionAndSeparatesEntryKeys(
 
 	firstCtx, cancelFirst := context.WithCancel(t.Context())
 	t.Cleanup(cancelFirst)
-	firstDone := make(chan struct{})
-	go func() {
-		defer close(firstDone)
-		req, err := http.NewRequestWithContext(firstCtx, http.MethodPost, server.URL+path, bytes.NewReader(payload))
-		if err != nil {
-			return
-		}
-		req.Header.Set(cloudassert.Header, signKey(t, "key_first", payload))
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("X-Test-Case", "key1-first")
-		resp, err := client.Do(req)
-		if err == nil {
-			_ = resp.Body.Close()
-		}
-	}()
+	firstDone := make([]chan struct{}, perCaller)
+	for i := range perCaller {
+		firstDone[i] = make(chan struct{})
+		go func(idx int) {
+			defer close(firstDone[idx])
+			req, err := http.NewRequestWithContext(firstCtx, http.MethodPost, server.URL+path, bytes.NewReader(payload))
+			if err != nil {
+				return
+			}
+			req.Header.Set(cloudassert.Header, signKey(t, "key_first", payload))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("X-Test-Case", "key1-first")
+			req.Header.Set("X-Test-Slot", strconv.Itoa(idx))
+			resp, err := client.Do(req)
+			if err == nil {
+				_ = resp.Body.Close()
+			}
+		}(i)
+	}
 	t.Cleanup(func() {
 		cancelFirst()
 		unblockFirstKey()
-		<-firstDone
+		for _, ch := range firstDone {
+			<-ch
+		}
 	})
 
-	select {
-	case <-firstKeyStarted:
-	case <-firstDone:
-		t.Fatal("first key request exited before reading body")
+	for i := range perCaller {
+		select {
+		case <-firstKeyStarted[i]:
+		case <-firstDone[i]:
+			t.Fatalf("first key request %d exited before reading body", i)
+		}
 	}
 
 	dupReq, err := http.NewRequestWithContext(t.Context(), http.MethodPost, server.URL+path, bytes.NewReader(payload))
@@ -569,8 +607,10 @@ func TestLargeBodyHostedSharedAuthenticatesBeforeAdmissionAndSeparatesEntryKeys(
 
 	cancelFirst()
 	unblockFirstKey()
-	<-firstDone
-	<-firstKeyServed
+	for i := range perCaller {
+		<-firstDone[i]
+		<-firstKeyServed[i]
+	}
 }
 
 func TestLargeBodyHostedSharedRejectsAssertionExpiredDuringBodyRead(t *testing.T) {

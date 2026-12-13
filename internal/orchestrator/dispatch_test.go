@@ -539,6 +539,11 @@ func TestDispatchableFiltersIneligibleCandidates(t *testing.T) {
 		want  bool
 	}{
 		{
+			name:  "title missing from projection",
+			issue: connector.Issue{ID: "item", Identifier: "example#1", State: "Todo", AssignedToWorker: true},
+			want:  true,
+		},
+		{
 			name:  "active issue",
 			issue: dispatchTestIssue("issue-active", "Todo"),
 			want:  true,
@@ -608,13 +613,22 @@ func TestDispatchableFiltersIneligibleCandidates(t *testing.T) {
 			want: false,
 		},
 		{
-			name:  "already blocked",
+			name:  "explicitly stopped",
 			issue: dispatchTestIssue("issue-blocked", "Todo"),
 			state: func(state State) {
 				issue := dispatchTestIssue("issue-blocked", "Todo")
-				state.Blocked[issue.ID] = Blocked{Issue: issue}
+				state.Blocked[issue.ID] = Blocked{Issue: issue, Source: BlockedSourceOperatorStop}
 			},
 			want: false,
+		},
+		{
+			name:  "historical blocker",
+			issue: dispatchTestIssue("issue-old-block", "Todo"),
+			state: func(state State) {
+				issue := dispatchTestIssue("issue-old-block", "Todo")
+				state.Blocked[issue.ID] = Blocked{Issue: issue, Source: BlockedSourceProjectStatus}
+			},
+			want: true,
 		},
 		{
 			name:  "budget cooldown active",
@@ -1228,6 +1242,12 @@ func TestDispatchableArtifactGateWaitStatus(t *testing.T) {
 			wantDispatch:   true,
 		},
 		{
+			name: "wait without timestamps is advisory", state: "Rework", status: "pending_review", wantDispatch: true,
+		},
+		{
+			name: "unrelated edit cannot refresh a wait", state: "Production", status: "queued", stageUpdatedAt: timePointer(now.Add(-time.Hour)), updatedAt: timePointer(now), wantDispatch: true,
+		},
+		{
 			name:           "post run wait item stays skipped",
 			state:          "Production",
 			status:         "pending_review",
@@ -1358,7 +1378,7 @@ func TestHandleRunResultRecordsBudgetRefusalAndComment(t *testing.T) {
 	}
 }
 
-func TestHandleRunResultCreatesPerIssueHardHoldWithoutRetry(t *testing.T) {
+func TestPerIssueBudgetWaitPreservesRetry(t *testing.T) {
 	t.Parallel()
 
 	now := time.Date(2026, 7, 12, 12, 0, 0, 0, time.UTC)
@@ -1397,8 +1417,13 @@ func TestHandleRunResultCreatesPerIssueHardHoldWithoutRetry(t *testing.T) {
 	if _, ok := state.BudgetRefusals[issue.ID]; !ok {
 		t.Fatal("BudgetRefusals missing per-issue hard hold")
 	}
-	if _, ok := state.Retry[issue.ID]; ok {
-		t.Fatal("Retry contains per-issue hard hold, want no scheduled retry")
+	retry, ok := state.Retry[issue.ID]
+	if !ok || retry.Attempt < 1 || retry.WorkerHost != "local" {
+		t.Fatalf("budget lost work: %+v", retry)
+	}
+	planner := orch.dispatchPlanner()
+	if _, allowed, _ := planner.retryAction(&state, issue, retry, retry.DueAt); allowed || state.Retry[issue.ID].Attempt != retry.Attempt {
+		t.Fatal("missing meter must keep the step without spending")
 	}
 	if _, ok := state.Claimed[issue.ID]; ok {
 		t.Fatal("Claimed contains per-issue hard hold, want claim released")
@@ -1407,6 +1432,10 @@ func TestHandleRunResultCreatesPerIssueHardHoldWithoutRetry(t *testing.T) {
 		if orch.dispatchable(issue, &state, now.Add(boundary)) {
 			t.Fatalf("dispatchable after %s = true, want hard hold", boundary)
 		}
+	}
+	planner.pruneBudgetRefusals(&state, now.Add(time.Hour), nil, map[string]IssueBudgetStatus{issue.ID: {Active: true, MaxUSD: 10}})
+	if _, allowed, reason := planner.retryAction(&state, issue, state.Retry[issue.ID], now.Add(time.Hour)); !allowed {
+		t.Fatalf("new budget did not release retry: %s", reason)
 	}
 }
 
@@ -2246,9 +2275,9 @@ func TestDispatchableSkipsDuplicatePullRequestWork(t *testing.T) {
 			want:  true,
 		},
 		{
-			name:       "github todo with open pull request skips",
-			issue:      dispatchTestIssueWithPullRequest("issue-todo-open-pr", "Todo", "OPEN"),
-			wantReason: dispatchSkipDuplicatePullRequest,
+			name:  "resume open pull request",
+			issue: dispatchTestIssueWithPullRequest("issue-todo-open-pr", "Todo", "OPEN"),
+			want:  true,
 		},
 		{
 			name:   "native release delivery without version dispatches",
@@ -2270,9 +2299,9 @@ func TestDispatchableSkipsDuplicatePullRequestWork(t *testing.T) {
 			wantReason: dispatchSkipMergedPullRequest,
 		},
 		{
-			name:  "todo with unavailable pull request hydration skips",
+			name:  "todo with unavailable pull request hydration can resume",
 			issue: dispatchTestIssueWithUnavailablePullRequestHydration("issue-todo-pr-rate-limited", "Todo"),
-			want:  false,
+			want:  true,
 		},
 		{
 			name:  "todo with unknown unavailable pull request hydration dispatches",
@@ -2290,9 +2319,9 @@ func TestDispatchableSkipsDuplicatePullRequestWork(t *testing.T) {
 			want:  true,
 		},
 		{
-			name:  "rework with unavailable pull request hydration skips",
+			name:  "rework with unavailable pull request hydration can resume",
 			issue: dispatchTestIssueWithUnavailablePullRequestHydration("issue-rework-pr-rate-limited", "Rework"),
-			want:  false,
+			want:  true,
 		},
 		{
 			name:  "merging with open pull request dispatches",
