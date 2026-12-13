@@ -741,7 +741,7 @@ func runnerSetupEnvSecrets(env []string) [][]byte {
 	var secrets [][]byte
 	addValue := func(raw string) {
 		for _, candidate := range []string{raw, strings.TrimSpace(raw)} {
-			if candidate == "" {
+			if strings.TrimSpace(candidate) == "" {
 				continue
 			}
 			if _, ok := seen[candidate]; !ok {
@@ -816,7 +816,7 @@ func (b *runnerSetupOutput) redactEnvSecrets(line []byte) []byte {
 	for i := 0; i < len(line); {
 		matchedLen := 0
 		for _, secret := range b.envSecrets {
-			if len(secret) < 2 || i+len(secret) > len(line) {
+			if len(secret) == 0 || i+len(secret) > len(line) {
 				continue
 			}
 			if !bytes.HasPrefix(line[i:], secret) {
@@ -1201,19 +1201,29 @@ func (s *RunnerSetup) Prepare(ctx context.Context, cfg globalconfig.Project) (er
 		if err != nil {
 			return err
 		}
-		if commonDir, commonErr := runnerSetupGitCommonDir(ctx, sourceDir); commonErr == nil {
-			if headOut, headErr := runRunnerSetupGitOutput(ctx, sourceDir, "rev-parse", "--verify", "HEAD^{commit}"); headErr == nil {
-				if headRev := strings.TrimSpace(string(headOut)); headRev != "" {
-					revContent, revErr := readRunnerSetupFromRevision(ctx, sourceDir, headRev, hooks.RunnerSetup)
-					if revErr != nil {
-						return fmt.Errorf("read runner project setup from revision: %w", revErr)
-					}
-					useRevisionCheckout = true
-					repoDir = sourceDir
-					gitCommonDir = commonDir
-					hashRevision = headRev
-					content = revContent
+		hasGitEntry := runnerSetupEntryExists(filepath.Join(sourceDir, ".git"))
+		commonDir, commonErr := runnerSetupGitCommonDir(ctx, sourceDir)
+		if hasGitEntry || commonErr == nil {
+			if commonErr != nil {
+				return fmt.Errorf("resolve runner project repository: %w", commonErr)
+			}
+			headOut, headErr := runRunnerSetupGitOutput(ctx, sourceDir, "rev-parse", "--verify", "HEAD^{commit}")
+			if headErr == nil {
+				headRev := strings.TrimSpace(string(headOut))
+				if headRev == "" {
+					return errors.New("resolve runner project revision: empty revision")
 				}
+				revContent, revErr := readRunnerSetupFromRevision(ctx, sourceDir, headRev, hooks.RunnerSetup)
+				if revErr != nil {
+					return fmt.Errorf("read runner project setup from revision: %w", revErr)
+				}
+				useRevisionCheckout = true
+				repoDir = sourceDir
+				gitCommonDir = commonDir
+				hashRevision = headRev
+				content = revContent
+			} else if _, symErr := runRunnerSetupGitOutput(ctx, sourceDir, "symbolic-ref", "--quiet", "HEAD"); symErr != nil {
+				return fmt.Errorf("resolve runner project revision: %w", headErr)
 			}
 		}
 		if !useRevisionCheckout {
@@ -1222,7 +1232,7 @@ func (s *RunnerSetup) Prepare(ctx context.Context, cfg globalconfig.Project) (er
 				return err
 			}
 			hashRoot = filepath.Clean(sourceDir)
-			if s.store != nil && runnerSetupEntryExists(filepath.Join(sourceDir, ".git")) {
+			if s.store != nil && commonErr == nil {
 				if gitDir, gitDirErr := runnerSetupGitDir(ctx, sourceDir); gitDirErr == nil {
 					marker = runnerSetupMarkerForOwner(gitDir, s.runnerID, cfg.ID)
 				}
@@ -2001,14 +2011,14 @@ func runnerSetupLocalSourceDir(ctx context.Context, cfg globalconfig.Project, wo
 	var workflowDir string
 	if workflowPath, err := plainWorkflowPath(cfg.Workflow); err == nil {
 		workflowDir = filepath.Dir(workflowPath)
-		if runnerSetupPathExists(filepath.Join(workflowDir, ".git")) {
+		if runnerSetupEntryExists(filepath.Join(workflowDir, ".git")) {
 			return workflowDir, nil
 		}
 		if toplevel, err := runnerSetupGitToplevel(ctx, workflowDir); err == nil && toplevel != "" {
 			return toplevel, nil
 		}
 	}
-	if workdir != "" && runnerSetupPathExists(filepath.Join(workdir, ".git")) {
+	if workdir != "" && runnerSetupEntryExists(filepath.Join(workdir, ".git")) {
 		return workdir, nil
 	}
 	if workflowDir != "" {

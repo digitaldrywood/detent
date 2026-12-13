@@ -5,6 +5,7 @@ package project
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"os"
@@ -763,6 +764,17 @@ func TestRunnerSetupSelectedCheckoutAndReuse(t *testing.T) {
 		}
 		if actualHead := strings.TrimSpace(runWorkflowSourceGit(t, linkedWorktree, "rev-parse", "HEAD")); actualHead != expectedHead {
 			t.Fatalf("linked worktree HEAD mutated: got %s, want %s", actualHead, expectedHead)
+		}
+
+		if err := os.RemoveAll(repo); err != nil {
+			t.Fatal(err)
+		}
+		if err := setup.Prepare(t.Context(), cfg); err == nil {
+			t.Fatal("Prepare succeeded by executing local hook in dirty linked worktree with unavailable git directory")
+		}
+		gotSentinel, err = os.ReadFile(sentinelPath)
+		if err != nil || string(gotSentinel) != sentinelContent {
+			t.Fatalf("dirty sentinel in linked worktree with unavailable git directory was modified: %q, want %q, err = %v", gotSentinel, sentinelContent, err)
 		}
 	})
 
@@ -2276,18 +2288,40 @@ func TestRunnerSetupRetainsBoundedRedactedDiagnostics(t *testing.T) {
 			envKey   string
 			envValue string
 			script   string
+			want     []string
+			forbid   []string
 		}{
 			{
 				name:     "printenv PGPASSWORD short unlabeled value",
 				envKey:   "PGPASSWORD",
 				envValue: "pw9",
 				script:   "printenv PGPASSWORD\necho 'Error: MODULE_NOT_FOUND' >&2\nexit 1\n",
+				want:     []string{"Error: MODULE_NOT_FOUND", "exit status 1"},
+				forbid:   []string{"pw9"},
 			},
 			{
 				name:     "inline inherited PGPASSWORD value",
 				envKey:   "PGPASSWORD",
 				envValue: "shortpw9",
 				script:   "printf 'auth failed for %s\\n' \"$PGPASSWORD\" >&2\necho 'Error: MODULE_NOT_FOUND' >&2\nexit 1\n",
+				want:     []string{"Error: MODULE_NOT_FOUND", "exit status 1"},
+				forbid:   []string{"shortpw9"},
+			},
+			{
+				name:     "bracketed one-byte inherited PGPASSWORD value",
+				envKey:   "PGPASSWORD",
+				envValue: "7",
+				script:   "printf 'lookup failed for [%s]\\n' \"$PGPASSWORD\" >&2\necho 'Error: MODULE_NOT_FOUND' >&2\nexit 1\n",
+				want:     []string{"lookup failed for", "Error: MODULE_NOT_FOUND", "exit status 1"},
+				forbid:   []string{"[7]", "7"},
+			},
+			{
+				name:     "space-delimited one-byte inherited PGPASSWORD value",
+				envKey:   "PGPASSWORD",
+				envValue: "7",
+				script:   "printf 'lookup failed for %s\\n' \"$PGPASSWORD\" >&2\necho 'Error: MODULE_NOT_FOUND' >&2\nexit 1\n",
+				want:     []string{"lookup failed for", "Error: MODULE_NOT_FOUND", "exit status 1"},
+				forbid:   []string{"7"},
 			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
@@ -2313,27 +2347,47 @@ func TestRunnerSetupRetainsBoundedRedactedDiagnostics(t *testing.T) {
 					t.Fatal("expected setup failure")
 				}
 				msg := err.Error()
-				logOutput := logs.String()
+				var logError string
+				for line := range bytes.SplitSeq(bytes.TrimSpace(logs.Bytes()), []byte("\n")) {
+					if len(bytes.TrimSpace(line)) == 0 {
+						continue
+					}
+					var entry struct {
+						Level string `json:"level"`
+						Error string `json:"error"`
+					}
+					if err := json.Unmarshal(line, &entry); err != nil {
+						t.Fatalf("unmarshal log entry %q: %v", string(line), err)
+					}
+					if entry.Level == "ERROR" {
+						logError = entry.Error
+					}
+				}
+				if logError == "" {
+					t.Fatalf("missing ERROR log entry in %q", logs.String())
+				}
 				problems := runnerauth.WorkflowLoadProblems(cfg.ID, err)
-				for _, want := range []string{"Error: MODULE_NOT_FOUND", "exit status 1"} {
+				for _, want := range tc.want {
 					if !strings.Contains(msg, want) {
 						t.Fatalf("error missing diagnostic %q: %q", want, msg)
 					}
-					if !strings.Contains(logOutput, want) {
-						t.Fatalf("log missing diagnostic %q: %s", want, logOutput)
+					if !strings.Contains(logError, want) {
+						t.Fatalf("log missing diagnostic %q: %q", want, logError)
 					}
 				}
 				if len(problems) != 1 || !strings.Contains(problems[0].ErrorOutput, "Error: MODULE_NOT_FOUND") {
 					t.Fatalf("reported problem missing diagnostic: %+v", problems)
 				}
-				if strings.Contains(msg, tc.envValue) {
-					t.Fatalf("error leaked inherited %s value %q: %q", tc.envKey, tc.envValue, msg)
-				}
-				if strings.Contains(logOutput, tc.envValue) {
-					t.Fatalf("log leaked inherited %s value %q: %s", tc.envKey, tc.envValue, logOutput)
-				}
-				if strings.Contains(problems[0].ErrorOutput, tc.envValue) {
-					t.Fatalf("reported problem leaked inherited %s value %q: %+v", tc.envKey, tc.envValue, problems)
+				for _, forbid := range tc.forbid {
+					if strings.Contains(msg, forbid) {
+						t.Fatalf("error leaked inherited %s value %q: %q", tc.envKey, forbid, msg)
+					}
+					if strings.Contains(logError, forbid) {
+						t.Fatalf("log leaked inherited %s value %q: %q", tc.envKey, forbid, logError)
+					}
+					if strings.Contains(problems[0].ErrorOutput, forbid) {
+						t.Fatalf("reported problem leaked inherited %s value %q: %+v", tc.envKey, forbid, problems)
+					}
 				}
 			})
 		}
