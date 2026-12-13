@@ -1456,8 +1456,6 @@ func readRunnerSetupFromGitDir(ctx context.Context, sourceDir, gitDir, revision,
 
 	resolved := make([]string, 0, 8)
 	remaining := strings.Split(relPath, "/")
-	var namesByPath map[string]string
-	loadedSubmoduleNames := false
 
 	for len(remaining) > 0 {
 		comp := remaining[0]
@@ -1517,10 +1515,7 @@ func readRunnerSetupFromGitDir(ctx context.Context, sourceDir, gitDir, revision,
 			if depth >= runnerSetupMaxSubmoduleDepth {
 				return nil, fmt.Errorf("submodule %q exceeds maximum nesting depth %d", candidate, runnerSetupMaxSubmoduleDepth)
 			}
-			if !loadedSubmoduleNames {
-				namesByPath = runnerSetupSubmoduleNamesByPath(ctx, gitDir, revision)
-				loadedSubmoduleNames = true
-			}
+			namesByPath := runnerSetupSubmoduleNamesByPath(ctx, gitDir, revision)
 			subGitDir := resolveRunnerSetupSubmoduleGitDir(ctx, sourceDir, gitDir, namesByPath[candidate], candidate, entry.oid)
 			if subGitDir == "" {
 				return nil, fmt.Errorf("submodule %q commit %s is unavailable in local repository", candidate, entry.oid)
