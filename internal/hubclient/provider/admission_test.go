@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"context"
 	"errors"
 	"testing"
 	"time"
@@ -150,11 +151,11 @@ func TestValidateStart(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
-			var source func() ([]providercapacity.Report, error)
+			var source func(context.Context) ([]providercapacity.Report, error)
 			if !test.noSource {
-				source = func() ([]providercapacity.Report, error) { return test.reports, nil }
+				source = func(context.Context) ([]providercapacity.Report, error) { return test.reports, nil }
 			}
-			err := ValidateStart(test.reservation, test.identity, source, reject)
+			err := ValidateStart(t.Context(), test.reservation, test.identity, source, reject)
 			if !test.wantErr {
 				if err != nil {
 					t.Fatalf("ValidateStart() error = %v, want nil", err)

@@ -295,7 +295,7 @@ func (s *Scheduler) heartbeatNativeMachineOutcome(ctx context.Context, source *N
 	var reports []providercapacity.Report
 	if s.providerReports != nil {
 		var err error
-		reports, err = s.providerReports()
+		reports, err = s.providerReports(ctx)
 		var partial *providercapacity.PartialCatalogError
 		if errors.As(err, &partial) && len(reports) > 0 {
 			if validateErr := providercapacity.Validate(reports); validateErr != nil {
@@ -303,12 +303,20 @@ func (s *Scheduler) heartbeatNativeMachineOutcome(ctx context.Context, source *N
 				reportErr = errors.Join(reportErr, orchestrator.ErrSchedulingUnavailable, validateErr)
 				problems = append(problems, providerCapacityProblem("provider_capacity", validateErr.Error(), s.now().UTC()))
 			} else {
+				hasTimeout := false
 				for _, failure := range partial.Failures {
+					if errors.Is(failure.Err, context.DeadlineExceeded) {
+						hasTimeout = true
+						continue
+					}
 					subject := "provider_capacity"
 					if failure.Backend != "" {
 						subject = "provider_capacity/" + failure.Backend
 					}
 					problems = append(problems, providerCapacityProblem(subject, fmt.Sprintf("%s: %s", providercapacity.ErrCatalogUnavailable.Error(), failure.Error()), s.now().UTC()))
+				}
+				if hasTimeout {
+					reportErr = errors.Join(reportErr, orchestrator.ErrSchedulingUnavailable, err)
 				}
 			}
 		} else {
@@ -318,7 +326,9 @@ func (s *Scheduler) heartbeatNativeMachineOutcome(ctx context.Context, source *N
 			if err != nil {
 				reports = nil
 				reportErr = errors.Join(reportErr, orchestrator.ErrSchedulingUnavailable, err)
-				problems = append(problems, providerCapacityProblem("provider_capacity", err.Error(), s.now().UTC()))
+				if !errors.Is(err, context.DeadlineExceeded) {
+					problems = append(problems, providerCapacityProblem("provider_capacity", err.Error(), s.now().UTC()))
+				}
 			}
 		}
 	}
@@ -406,13 +416,13 @@ func (s *Scheduler) heartbeatNativeMachineOutcome(ctx context.Context, source *N
 	heartbeatAccepted = true
 
 	machine.HostMetrics = nil
-	if reportErr == nil {
-		s.mu.Lock()
-		if s.providerReports != nil {
-			if declarations := s.client.ProviderCapacityDeclarations(); len(declarations) > 0 {
-				s.machine.ProviderReports = providercapacity.ApplyDeclarations(s.machine.ProviderReports, declarations)
-			}
+	s.mu.Lock()
+	if s.providerReports != nil && len(s.machine.ProviderReports) > 0 {
+		if declarations := s.client.ProviderCapacityDeclarations(); len(declarations) > 0 {
+			s.machine.ProviderReports = providercapacity.ApplyDeclarations(s.machine.ProviderReports, declarations)
 		}
+	}
+	if reportErr == nil {
 		delete(s.nativeHeartbeatErrors, project)
 		s.nativeHeartbeats[project] = s.now()
 		if projectConfig != nil {
@@ -422,8 +432,11 @@ func (s *Scheduler) heartbeatNativeMachineOutcome(ctx context.Context, source *N
 			s.configHeartbeats[project] = s.now()
 		}
 		s.mu.Unlock()
-	} else if !errors.Is(ctx.Err(), context.Canceled) {
-		s.recordNativeHeartbeatFailure(project, reportErr)
+	} else {
+		s.mu.Unlock()
+		if !errors.Is(ctx.Err(), context.Canceled) {
+			s.recordNativeHeartbeatFailure(project, reportErr)
+		}
 	}
 	heartbeat.Unlock()
 	locked = false

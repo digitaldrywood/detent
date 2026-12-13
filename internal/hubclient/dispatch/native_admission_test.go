@@ -145,7 +145,7 @@ func TestNativeAdmissionBatch(t *testing.T) {
 			var readyIDs []string
 			request := orchestrator.SchedulingRequest{ProjectID: "local", Policy: h.descriptor, WorkflowStates: []string{"Todo"}, AdmissionLimit: test.slots, CandidateLimit: test.budget}
 			if test.emptyPreview {
-				h.scheduler.providerReports = func() ([]providercapacity.Report, error) { return nil, nil }
+				h.scheduler.providerReports = func(context.Context) ([]providercapacity.Report, error) { return nil, nil }
 				request.ProviderRequirement = func(context.Context, connector.Issue, []providercapacity.Report) (providercapacity.Requirement, error) {
 					t.Error("empty preview resolved a provider requirement")
 					return providercapacity.Requirement{}, nil

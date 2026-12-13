@@ -39,7 +39,7 @@ func TestPlanAdmissionContention(t *testing.T) {
 			}
 			t.Run(name, func(t *testing.T) {
 				t.Parallel()
-				reports := func() ([]providercapacity.Report, error) {
+				reports := func(context.Context) ([]providercapacity.Report, error) {
 					now := time.Now().UTC()
 					return []providercapacity.Report{
 						{Provider: "openai", Backend: code.Backend, AccountAlias: "code", SharedAccountAlias: "code", Models: []string{"test"}, MaxConcurrent: 1, Availability: "available", ObservedAt: now},
@@ -188,7 +188,7 @@ func TestPhasedLiveReconnectChecksOccupiedDestination(t *testing.T) {
 		t.Run("permit "+initial.Role, func(t *testing.T) {
 			t.Parallel()
 			ctx := t.Context()
-			reports := func() ([]providercapacity.Report, error) {
+			reports := func(context.Context) ([]providercapacity.Report, error) {
 				now := time.Now().UTC()
 				return []providercapacity.Report{
 					{Provider: "openai", Backend: code.Backend, AccountAlias: "code", SharedAccountAlias: "code", Models: []string{"test"}, MaxConcurrent: 1, Availability: "available", ObservedAt: now},

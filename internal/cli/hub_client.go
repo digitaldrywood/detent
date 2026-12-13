@@ -131,7 +131,7 @@ func newHubScheduling(ctx context.Context, cfg globalconfig.Config, version stri
 	if projects.logger == nil {
 		projects.logger = slog.Default()
 	}
-	var providerReports func() ([]providercapacity.Report, error)
+	var providerReports func(context.Context) ([]providercapacity.Report, error)
 	account := firstNonBlankString(cfg.InstanceName, cfg.Global.Identity.Name, machineID)
 	if clientConfig.ProviderCapacityFile != "" || clientConfig.IdentityFile != "" {
 		probes := providerReportProbes{models: runnerProviderModels}

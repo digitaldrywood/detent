@@ -50,7 +50,7 @@ type SchedulerConfig struct {
 	GitHubIntake       func(context.Context, string) (tracker.GitHubIssueSnapshot, error)
 	Problems           func() []runnerauth.Problem
 	IsolationReport    func(context.Context) (isolationpolicy.Report, []runnerauth.Problem)
-	ProviderReports    func() ([]providercapacity.Report, error)
+	ProviderReports    func(context.Context) ([]providercapacity.Report, error)
 	OrganizationID     tracker.OrganizationID
 	NativeProjects     map[string]tracker.ProjectID
 	CheckoutRepository func(project string) string
@@ -99,7 +99,7 @@ type Scheduler struct {
 	isolationProbeReport   isolationpolicy.Report
 	isolationProbeProblems []runnerauth.Problem
 	isolationProbeErr      error
-	providerReports        func() ([]providercapacity.Report, error)
+	providerReports        func(context.Context) ([]providercapacity.Report, error)
 	claimPolicies          map[string]claimPolicy
 	nativeProjects         map[string]*NativeConnector
 	nativeClaims           map[string]nativeClaim

@@ -342,7 +342,7 @@ func TestRunnerProviderTimeoutsRecoverWithBackoff(t *testing.T) {
 	if !ok || !selected.Running() || len(runnerStartupProblems(manager.Registry())) != 0 {
 		t.Fatal("runner did not resume scheduling after repeated provider timeouts")
 	}
-	reports, err := source()
+	reports, err := source(t.Context())
 	if err != nil || len(reports) != 1 || !reports[0].Supports(providercapacity.Requirement{Backend: "codex", Model: "example-model"}) {
 		t.Fatalf("recovered runner did not advertise its provider: %+v %v", reports, err)
 	}

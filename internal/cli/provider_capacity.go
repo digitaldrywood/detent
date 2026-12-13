@@ -23,7 +23,7 @@ type providerReportProbes struct {
 	refreshCapacity func(context.Context, workflowconfig.AgentBackend, *runner.ProviderUsage, time.Time)
 }
 
-func runnerProviderReports(ctx context.Context, configuration func() globalconfig.Config, account string, now func() time.Time, models func(context.Context, workflowconfig.AgentBackend) ([]runner.AgentModel, error), billing func(context.Context, workflowconfig.AgentBackend) (string, error), usage ...*runner.ProviderUsage) func() ([]providercapacity.Report, error) {
+func runnerProviderReports(ctx context.Context, configuration func() globalconfig.Config, account string, now func() time.Time, models func(context.Context, workflowconfig.AgentBackend) ([]runner.AgentModel, error), billing func(context.Context, workflowconfig.AgentBackend) (string, error), usage ...*runner.ProviderUsage) func(context.Context) ([]providercapacity.Report, error) {
 	probes := providerReportProbes{models: models}
 	if billing != nil {
 		probes.account = func(ctx context.Context, cfg workflowconfig.AgentBackend) (runner.AgentAccountInfo, error) {
@@ -34,7 +34,7 @@ func runnerProviderReports(ctx context.Context, configuration func() globalconfi
 	return runnerProviderReportsWithProbes(ctx, configuration, account, now, probes, usage...)
 }
 
-func runnerProviderReportsWithProbes(ctx context.Context, configuration func() globalconfig.Config, account string, now func() time.Time, probes providerReportProbes, usage ...*runner.ProviderUsage) func() ([]providercapacity.Report, error) {
+func runnerProviderReportsWithProbes(setupCtx context.Context, configuration func() globalconfig.Config, account string, now func() time.Time, probes providerReportProbes, usage ...*runner.ProviderUsage) func(context.Context) ([]providercapacity.Report, error) {
 	account = strings.Map(func(r rune) rune {
 		if r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '_' || r == '.' || r == '-' {
 			return r
@@ -48,9 +48,36 @@ func runnerProviderReportsWithProbes(ctx context.Context, configuration func() g
 	if account == "" {
 		account = "runner"
 	}
-	return func() ([]providercapacity.Report, error) {
+	return func(callCtx context.Context) ([]providercapacity.Report, error) {
+		observeCtx := callCtx
+		if observeCtx == nil {
+			observeCtx = setupCtx
+		}
+		if observeCtx == nil {
+			observeCtx = context.Background()
+		}
+		if setupCtx != nil && observeCtx != setupCtx {
+			var cancel context.CancelCauseFunc
+			observeCtx, cancel = context.WithCancelCause(observeCtx)
+			if setupCtx.Err() != nil {
+				cancel(context.Cause(setupCtx))
+				defer cancel(nil)
+			} else {
+				stop := context.AfterFunc(setupCtx, func() {
+					cancel(context.Cause(setupCtx))
+				})
+				defer func() {
+					stop()
+					cancel(nil)
+				}()
+			}
+		}
+		refreshCtx := setupCtx
+		if refreshCtx == nil {
+			refreshCtx = observeCtx
+		}
 		cfg := configuration()
-		backends, routes := runnerProviderConfigs(ctx, cfg)
+		backends, routes := runnerProviderConfigs(observeCtx, cfg)
 		if cfg.Client.ProviderCapacityFile != "" {
 			reports, err := providercapacity.Load(cfg.Client.ProviderCapacityFile)
 			if err == nil {
@@ -69,8 +96,8 @@ func runnerProviderReportsWithProbes(ctx context.Context, configuration func() g
 						})
 					}
 				}
-				triggerProviderCapacityRefresh(ctx, reports, backends, probes.refreshCapacity, usage, now().UTC())
-				reports = withProviderAccount(ctx, reports, backends, probes.account, usage)
+				triggerProviderCapacityRefresh(refreshCtx, reports, backends, probes.refreshCapacity, usage, now().UTC())
+				reports = withProviderAccount(observeCtx, reports, backends, probes.account, usage)
 				reports = withProviderUsage(reports, usage)
 				return reports, providercapacity.Validate(reports)
 			}
@@ -81,7 +108,7 @@ func runnerProviderReportsWithProbes(ctx context.Context, configuration func() g
 		var reports []providercapacity.Report
 		var failures []providercapacity.BackendCatalogFailure
 		for _, backend := range backends {
-			catalog, err := probes.models(ctx, backend)
+			catalog, err := probes.models(observeCtx, backend)
 			if err != nil {
 				if idx := slices.IndexFunc(failures, func(existing providercapacity.BackendCatalogFailure) bool { return existing.Backend == backend.ID }); idx >= 0 {
 					failures[idx].Err = errors.Join(failures[idx].Err, err)
@@ -136,8 +163,8 @@ func runnerProviderReportsWithProbes(ctx context.Context, configuration func() g
 		if len(reports) == 0 && len(failures) > 0 {
 			return nil, &providercapacity.PartialCatalogError{Failures: failures}
 		}
-		triggerProviderCapacityRefresh(ctx, reports, backends, probes.refreshCapacity, usage, now().UTC())
-		reports = withProviderAccount(ctx, reports, backends, probes.account, usage)
+		triggerProviderCapacityRefresh(refreshCtx, reports, backends, probes.refreshCapacity, usage, now().UTC())
+		reports = withProviderAccount(observeCtx, reports, backends, probes.account, usage)
 		reports = withProviderUsage(reports, usage)
 		if err := providercapacity.Validate(reports); err != nil {
 			return nil, err

@@ -93,12 +93,12 @@ func (s *Scheduler) SetExecutionAvailability(lease tracker.NativeLease, deadline
 		s.nativeClaims[string(lease.WorkItemID)] = claim
 	}
 }
-func (s *Scheduler) ProviderObservations() func() ([]providercapacity.Report, error) {
+func (s *Scheduler) ProviderObservations() func(context.Context) ([]providercapacity.Report, error) {
 	if s.providerReports == nil {
 		return nil
 	}
-	return func() ([]providercapacity.Report, error) {
-		reports, err := s.providerReports()
+	return func(ctx context.Context) ([]providercapacity.Report, error) {
+		reports, err := s.providerReports(ctx)
 		if s.client != nil && len(reports) > 0 {
 			if declarations := s.client.ProviderCapacityDeclarations(); len(declarations) > 0 {
 				reports = providercapacity.ApplyDeclarations(reports, declarations)

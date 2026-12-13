@@ -14,8 +14,10 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/codex"
 	workflowconfig "github.com/digitaldrywood/detent/internal/config"
 	globalconfig "github.com/digitaldrywood/detent/internal/config/global"
 	"github.com/digitaldrywood/detent/internal/connector"
@@ -125,7 +127,7 @@ func TestRunnerProviderReports(t *testing.T) {
 			}
 			source := runnerProviderReportsWithProbes(t.Context(), func() globalconfig.Config { return cfg }, test.account, func() time.Time { return now }, probes, usage)
 			for range 6 {
-				reports, err := source()
+				reports, err := source(t.Context())
 				if test.malformed || test.fail {
 					if err == nil || test.fail && (!errors.Is(err, catalogFailure) || !errors.Is(err, providercapacity.ErrCatalogUnavailable)) {
 						t.Fatalf("source error=%v", err)
@@ -212,7 +214,7 @@ func TestRunnerProviderProjectReports(t *testing.T) {
 			}
 			check := func(designModel string, codeModels ...string) {
 				t.Helper()
-				reports, err := source()
+				reports, err := source(t.Context())
 				if err != nil || len(reports) != 2 {
 					t.Fatalf("project reports=%+v, err=%v", reports, err)
 				}
@@ -274,7 +276,7 @@ func TestRunnerProviderProjectReports(t *testing.T) {
 			check("opus")
 			for _, failed := range []string{"codex-code", "claude"} {
 				failedBackend = failed
-				reports, err := source()
+				reports, err := source(t.Context())
 				healthy := providercapacity.Requirement{Role: runner.RoleCode, Backend: "codex-code", Model: "sol"}
 				provider := "openai"
 				if failed == "codex-code" {
@@ -361,7 +363,7 @@ func TestRunnerProviderProjectReports(t *testing.T) {
 					if err := os.WriteFile(other.Workflow, []byte(strings.ReplaceAll(string(raw), conflict.from, conflict.to)), 0o600); err != nil {
 						t.Fatal(err)
 					}
-					reports, err := source()
+					reports, err := source(t.Context())
 					if err != nil || len(reports) != 2 || reports[0].Backend != "codex-code" || reports[1].Backend != "claude" {
 						t.Fatalf("unrelated report after distinct identity=%+v, err=%v", reports, err)
 					}
@@ -391,7 +393,7 @@ func TestRunnerProviderProjectReports(t *testing.T) {
 				})
 			}
 			cfg.Client.ProviderCapacityFile = writeProviderCapacityFixture(t, t.TempDir())
-			reports, err := source()
+			reports, err := source(t.Context())
 			if err != nil || len(reports) != 1 || reports[0].Backend != "codex" || !reflect.DeepEqual(reports[0].Models, []string{"provider_default"}) {
 				t.Fatalf("explicit report after reload=%+v, err=%v", reports, err)
 			}
@@ -483,7 +485,7 @@ func TestRunnerProviderMultiProjectAntigravity(t *testing.T) {
 		return nil, nil
 	}, nil)
 
-	reports, err := source()
+	reports, err := source(t.Context())
 	if err != nil {
 		t.Fatalf("source() error = %v", err)
 	}
@@ -567,7 +569,7 @@ func TestRunnerProviderReportsProactiveRefreshAndAccountLabel(t *testing.T) {
 				},
 			}, usage)
 
-			reports, err := source()
+			reports, err := source(t.Context())
 			if err != nil || len(reports) != 1 {
 				t.Fatalf("first source() = (%+v, %v)", reports, err)
 			}
@@ -575,7 +577,7 @@ func TestRunnerProviderReportsProactiveRefreshAndAccountLabel(t *testing.T) {
 				t.Fatalf("first report account/billing = (%q, %q), want (operator@example.com, subscription)", reports[0].AccountLabel, reports[0].Billing)
 			}
 			<-refreshed
-			reports, err = source()
+			reports, err = source(t.Context())
 			if err != nil || len(reports) != 1 {
 				t.Fatalf("second source() = (%+v, %v)", reports, err)
 			}
@@ -985,7 +987,7 @@ func TestReplacementRunnerWorkspacesProductionReporterAndProgressAdmission(t *te
 	if resB == nil || resB.Report.AccountAlias != "team-codex" || resB.Report.SharedAccountAlias != "shared-openai" || resB.Report.MaxConcurrent != 1 {
 		t.Fatalf("runnerB reservation = %+v, want Hub declaration", resB)
 	}
-	if err := provider.ValidateStart(resB, tracker.NativeExecutionIdentity{Role: runner.RoleCode, Backend: "claude", Model: "test-model"}, schedB.ProviderObservations(), func(err error) error { return err }); !errors.Is(err, provider.ErrIdentityMismatch) {
+	if err := provider.ValidateStart(t.Context(), resB, tracker.NativeExecutionIdentity{Role: runner.RoleCode, Backend: "claude", Model: "test-model"}, schedB.ProviderObservations(), func(err error) error { return err }); !errors.Is(err, provider.ErrIdentityMismatch) {
 		t.Fatalf("runnerB wrong backend start error = %v, want ErrIdentityMismatch", err)
 	}
 	if err := execB.Start(t.Context(), startIdentity); err != nil {
@@ -994,4 +996,141 @@ func TestReplacementRunnerWorkspacesProductionReporterAndProgressAdmission(t *te
 	if err := schedB.ReleaseClaim(t.Context(), claimedB[0].ID, "completed"); err != nil {
 		t.Fatalf("runnerB ReleaseClaim failed: %v", err)
 	}
+}
+
+type stalledInitializeCodexTransport struct {
+	mu      sync.Mutex
+	methods []string
+	closed  bool
+}
+
+func (s *stalledInitializeCodexTransport) NewTransport(context.Context) (codex.Transport, error) {
+	return s, nil
+}
+
+func (s *stalledInitializeCodexTransport) Send(ctx context.Context, msg codex.Message) error {
+	s.mu.Lock()
+	if msg.Method != "" {
+		s.methods = append(s.methods, msg.Method)
+	}
+	s.mu.Unlock()
+	return ctx.Err()
+}
+
+func (*stalledInitializeCodexTransport) Receive(ctx context.Context) (codex.Message, error) {
+	<-ctx.Done()
+	return codex.Message{}, ctx.Err()
+}
+
+func (s *stalledInitializeCodexTransport) Close(context.Context) error {
+	s.mu.Lock()
+	s.closed = true
+	s.mu.Unlock()
+	return nil
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func TestSchedulerProviderObservationHonorsActiveRequestContext(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		setupCtx, cancelSetup := context.WithCancel(t.Context())
+		defer cancelSetup()
+
+		transport := &stalledInitializeCodexTransport{}
+		cfg := globalconfig.Config{}
+		reporter := runnerProviderReportsWithProbes(setupCtx, func() globalconfig.Config { return cfg }, "example-runner", time.Now, providerReportProbes{
+			models: func(ctx context.Context, _ workflowconfig.AgentBackend) ([]runner.AgentModel, error) {
+				server, err := codex.NewAppServer(transport)
+				if err != nil {
+					return nil, err
+				}
+				agent, err := codex.NewAgentBackend(server, codex.Options{})
+				if err != nil {
+					return nil, err
+				}
+				return agent.ListModels(ctx, runner.AgentProcessRequest{})
+			},
+		})
+
+		handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/api/v2/capabilities":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"version":               "dev",
+					"protocol_majors":       []int{2},
+					"event_schema_versions": []int{1},
+					"features": []string{
+						"native_issues",
+						"scoped_collaboration",
+						"repository_policy",
+						tracker.NativeProviderCapacityCapability,
+					},
+				})
+			case r.Method == http.MethodGet && r.URL.Path == "/api/v2/organizations/org_test/projects/prj_test":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"organization_id": "org_test",
+					"project_id":      "prj_test",
+					"profile":         "native",
+				})
+			default:
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{}`))
+			}
+		})
+		httpClient := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if err := r.Context().Err(); err != nil {
+				return nil, err
+			}
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, r)
+			return rec.Result(), nil
+		})}
+		client, err := hubclient.New(hubclient.Config{
+			URL:         "https://hub.test",
+			TokenSource: func() string { return "fixture" },
+			HTTPClient:  httpClient,
+		})
+		if err != nil {
+			t.Fatalf("hubclient.New() error = %v", err)
+		}
+		scheduler, err := hubclient.NewScheduler(client, hubclient.SchedulerConfig{
+			OrganizationID:    "org_test",
+			NativeProjects:    map[string]tracker.ProjectID{"local": "prj_test"},
+			Machine:           hubclient.Machine{ID: "machine-test", Hostname: "host-1", DisplayName: "host-1", Capacity: 1, Version: "test"},
+			HeartbeatInterval: time.Minute,
+			LeaseTTL:          5 * time.Minute,
+			Now:               time.Now,
+			ProviderReports:   reporter,
+		})
+		if err != nil {
+			t.Fatalf("hubclient.NewScheduler() error = %v", err)
+		}
+
+		heartbeatCtx, cancelHeartbeat := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancelHeartbeat()
+
+		err = scheduler.Heartbeat(heartbeatCtx)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("Heartbeat() error = %v, want context.DeadlineExceeded", err)
+		}
+		if setupCtx.Err() != nil {
+			t.Fatalf("setupCtx.Err() = %v, want nil (setup context must stay live)", setupCtx.Err())
+		}
+		transport.mu.Lock()
+		methods := slices.Clone(transport.methods)
+		closed := transport.closed
+		transport.mu.Unlock()
+		if !slices.Contains(methods, "initialize") {
+			t.Fatalf("transport methods = %v, want initialize", methods)
+		}
+		if !closed {
+			t.Fatal("stalled codex transport was not closed after heartbeat context expired")
+		}
+	})
 }

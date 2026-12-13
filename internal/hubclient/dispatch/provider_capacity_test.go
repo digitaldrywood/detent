@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -114,7 +115,7 @@ func TestProviderPreviewAdmission(t *testing.T) {
 			scheduler := &Scheduler{
 				client: client, now: func() time.Time { return now }, sessionID: func() (string, error) { return "test-session", nil },
 				heartbeatInterval: time.Minute, nativeHeartbeats: map[tracker.ProjectID]time.Time{"prj_test": now},
-				providerReports: func() ([]providercapacity.Report, error) { return nil, nil },
+				providerReports: func(context.Context) ([]providercapacity.Report, error) { return nil, nil },
 			}
 			if mode == "stale draining receipt" || mode == "operator drain" {
 				scheduler.machine.Update = &runnerauth.UpdateObservation{Receipt: &runnerauth.UpdateReceipt{Status: "draining", DrainReason: "execution worker protocol is incompatible with the controller"}}
@@ -361,7 +362,7 @@ func testProviderSchedulerEndToEnd(t *testing.T, unavailable string) {
 		report.Availability = "exhausted"
 		report.ResetAt = report.ObservedAt.Add(time.Hour)
 	}
-	providerReports := func() ([]providercapacity.Report, error) {
+	providerReports := func(context.Context) ([]providercapacity.Report, error) {
 		if unavailable == "empty reports" {
 			return nil, nil
 		}
@@ -750,7 +751,7 @@ func testProviderSchedulerEndToEnd(t *testing.T, unavailable string) {
 		identity := tracker.NativeExecutionIdentity{Role: "code", Backend: "codex", Model: "sol"}
 		report.Availability = "exhausted"
 		report.ResetAt = report.ObservedAt.Add(7 * 24 * time.Hour)
-		if err := provider.ValidateStart(execution.(runner.ProviderCapacityExecution).ProviderCapacity(), identity, scheduler.providerReports, func(err error) error { return errors.Join(runner.ErrExecutionAuthorityUnavailable, err) }); err != nil {
+		if err := provider.ValidateStart(t.Context(), execution.(runner.ProviderCapacityExecution).ProviderCapacity(), identity, scheduler.providerReports, func(err error) error { return errors.Join(runner.ErrExecutionAuthorityUnavailable, err) }); err != nil {
 			t.Fatalf("subscription exhaustion refused the admitted provider: %v", err)
 		}
 		if err := scheduler.nativeClaims[issue.ID].source.NativeClient().Release(t.Context(), held, "released"); err != nil {
@@ -759,7 +760,7 @@ func testProviderSchedulerEndToEnd(t *testing.T, unavailable string) {
 		report.Availability = "available"
 		report.ResetAt = time.Time{}
 		report.ObservedAt = time.Now()
-		if err := provider.ValidateStart(execution.(runner.ProviderCapacityExecution).ProviderCapacity(), identity, scheduler.providerReports, func(err error) error { return errors.Join(runner.ErrExecutionAuthorityUnavailable, err) }); err != nil {
+		if err := provider.ValidateStart(t.Context(), execution.(runner.ProviderCapacityExecution).ProviderCapacity(), identity, scheduler.providerReports, func(err error) error { return errors.Join(runner.ErrExecutionAuthorityUnavailable, err) }); err != nil {
 			t.Fatalf("quota did not recover: %v", err)
 		}
 		if err := execution.Start(t.Context(), identity); !errors.Is(err, runner.ErrExecutionAuthorityUnavailable) {
@@ -1192,7 +1193,7 @@ func TestHeartbeatProviderObservationFailureAndHubDeclarations(t *testing.T) {
 		heartbeatInterval: time.Minute,
 		nativeHeartbeats:  map[tracker.ProjectID]time.Time{"prj_test": now.Add(-2 * time.Minute)},
 		machine:           Machine{BackendIsolation: isolation.Report{"codex": {isolation.Sandbox}}, ID: machineID, Hostname: "host-1", DisplayName: "host-1", Capacity: 2, Version: "test"},
-		providerReports: func() ([]providercapacity.Report, error) {
+		providerReports: func(context.Context) ([]providercapacity.Report, error) {
 			return nil, fmt.Errorf("%w: dial failed", providercapacity.ErrCatalogUnavailable)
 		},
 	}
@@ -1210,7 +1211,7 @@ func TestHeartbeatProviderObservationFailureAndHubDeclarations(t *testing.T) {
 		heartbeatInterval: time.Minute,
 		nativeHeartbeats:  map[tracker.ProjectID]time.Time{"prj_test": now.Add(-2 * time.Minute)},
 		machine:           Machine{BackendIsolation: isolation.Report{"codex": {isolation.Sandbox}}, ID: machineID, Hostname: "host-1", DisplayName: "host-1", Capacity: 2, Version: "test"},
-		providerReports: func() ([]providercapacity.Report, error) {
+		providerReports: func(context.Context) ([]providercapacity.Report, error) {
 			return []providercapacity.Report{{
 				Provider:     "openai",
 				Backend:      "codex",
@@ -1241,7 +1242,7 @@ func TestHeartbeatProviderObservationFailureAndHubDeclarations(t *testing.T) {
 		heartbeatInterval: time.Minute,
 		nativeHeartbeats:  map[tracker.ProjectID]time.Time{"prj_test": now.Add(-2 * time.Minute)},
 		machine:           Machine{BackendIsolation: isolation.Report{"codex": {isolation.Sandbox}}, ID: machineID, Hostname: "host-1", DisplayName: "host-1", Capacity: 2, Version: "test"},
-		providerReports: func() ([]providercapacity.Report, error) {
+		providerReports: func(context.Context) ([]providercapacity.Report, error) {
 			return []providercapacity.Report{{
 				Provider:     "openai",
 				Backend:      "codex",
@@ -1265,8 +1266,43 @@ func TestHeartbeatProviderObservationFailureAndHubDeclarations(t *testing.T) {
 		Requirement: providercapacity.Requirement{Role: runner.RoleCode, Backend: "codex", Model: "sol"},
 		Report:      providercapacity.Report{Provider: "openai", Backend: "codex", AccountAlias: "hub-codex", SharedAccountAlias: "shared-team", MaxConcurrent: 2},
 	}
-	if err := provider.ValidateStart(reservation, tracker.NativeExecutionIdentity{Role: runner.RoleCode, Backend: "codex", Model: "sol"}, partialScheduler.ProviderObservations(), func(err error) error { return err }); err != nil {
+	if err := provider.ValidateStart(t.Context(), reservation, tracker.NativeExecutionIdentity{Role: runner.RoleCode, Backend: "codex", Model: "sol"}, partialScheduler.ProviderObservations(), func(err error) error { return err }); err != nil {
 		t.Fatalf("ValidateStart on healthy backend during partial failure = %v, want nil", err)
+	}
+
+	// 4. Partial provider timeout preserves healthy report + Hub declarations and returns ErrSchedulingUnavailable for retry.
+	receivedReports = nil
+	receivedProblems = nil
+	timeoutPartialScheduler := &Scheduler{
+		client:            client,
+		now:               func() time.Time { return now },
+		heartbeatInterval: time.Minute,
+		nativeHeartbeats:  map[tracker.ProjectID]time.Time{"prj_test": now.Add(-2 * time.Minute)},
+		machine:           Machine{BackendIsolation: isolation.Report{"codex": {isolation.Sandbox}}, ID: machineID, Hostname: "host-1", DisplayName: "host-1", Capacity: 2, Version: "test"},
+		providerReports: func(context.Context) ([]providercapacity.Report, error) {
+			return []providercapacity.Report{{
+				Provider:     "openai",
+				Backend:      "codex",
+				AccountAlias: "local-runner",
+				Models:       []string{"sol", "provider_default"},
+				Availability: "unknown",
+				ObservedAt:   now,
+			}}, &providercapacity.PartialCatalogError{Failures: []providercapacity.BackendCatalogFailure{{Backend: "claude", Err: context.DeadlineExceeded}}}
+		},
+	}
+	timeoutErr := timeoutPartialScheduler.heartbeatNativeMachine(t.Context(), source, nil, false)
+	var partialErr *providercapacity.PartialCatalogError
+	if !errors.Is(timeoutErr, orchestrator.ErrSchedulingUnavailable) || !errors.Is(timeoutErr, context.DeadlineExceeded) || !errors.As(timeoutErr, &partialErr) {
+		t.Fatalf("partial timeout heartbeat err = %v, want ErrSchedulingUnavailable + PartialCatalogError + DeadlineExceeded", timeoutErr)
+	}
+	if len(receivedReports) != 1 || receivedReports[0].Backend != "codex" {
+		t.Fatalf("partial timeout heartbeat did not preserve healthy report: %+v", receivedReports)
+	}
+	if len(timeoutPartialScheduler.machine.ProviderReports) != 1 || timeoutPartialScheduler.machine.ProviderReports[0].AccountAlias != "hub-codex" || timeoutPartialScheduler.machine.ProviderReports[0].MaxConcurrent != 2 {
+		t.Fatalf("partial timeout scheduler did not apply Hub declarations to healthy report: %+v", timeoutPartialScheduler.machine.ProviderReports)
+	}
+	if len(receivedProblems) != 0 {
+		t.Fatalf("partial timeout heartbeat problems = %+v, want none for transient deadline expiry", receivedProblems)
 	}
 }
 
@@ -1588,7 +1624,7 @@ func TestPreviewRefusalSkipsToNextCandidate(t *testing.T) {
 				}
 			}
 			if providerMode {
-				scheduler.providerReports = func() ([]providercapacity.Report, error) { return nil, nil }
+				scheduler.providerReports = func(context.Context) ([]providercapacity.Report, error) { return nil, nil }
 				request.ProviderRequirement = func(context.Context, connector.Issue, []providercapacity.Report) (providercapacity.Requirement, error) {
 					return requirement, nil
 				}
@@ -1723,7 +1759,9 @@ func TestClaimPreviewFallsBackToProviderObservationsBeforeHeartbeat(t *testing.T
 		claims:            make(map[string]tracker.Lease),
 		nativeClaims:      make(map[string]nativeClaim),
 		claimPolicies:     make(map[string]claimPolicy),
-		providerReports:   func() ([]providercapacity.Report, error) { return []providercapacity.Report{observedReport}, nil },
+		providerReports: func(context.Context) ([]providercapacity.Report, error) {
+			return []providercapacity.Report{observedReport}, nil
+		},
 	}
 	var gotReports []providercapacity.Report
 	request := orchestrator.SchedulingRequest{
@@ -1750,6 +1788,123 @@ func TestClaimPreviewFallsBackToProviderObservationsBeforeHeartbeat(t *testing.T
 	if len(result.Candidates) != 1 || result.Candidates[0].Issue.ID != string(issue.WorkItemID) {
 		t.Fatalf("claimPreviewCandidates() candidates = %+v, want %s", result.Candidates, issue.WorkItemID)
 	}
+
+	t.Run("empty cache partial catalog timeout keeps healthy backend claimable and routes stalled backend to instance retry", func(t *testing.T) {
+		t.Parallel()
+		claudeReport := providercapacity.Report{
+			Provider:     "anthropic",
+			Backend:      "claude",
+			AccountAlias: "runner",
+			Models:       []string{"provider_default"},
+			Availability: "available",
+			ObservedAt:   now,
+		}
+		claudeReq := providercapacity.Requirement{Role: "code", Backend: "claude", Model: "provider_default"}
+		partialTimeoutErr := &providercapacity.PartialCatalogError{
+			Failures: []providercapacity.BackendCatalogFailure{{Backend: "codex", Err: context.DeadlineExceeded}},
+		}
+		partialSched := &Scheduler{
+			client:            client,
+			machine:           Machine{ID: "machine-test", Capacity: 1},
+			now:               func() time.Time { return now },
+			sessionID:         func() (string, error) { return "session-test-1", nil },
+			leaseTTL:          time.Minute,
+			heartbeatInterval: time.Minute,
+			nativeHeartbeats:  map[tracker.ProjectID]time.Time{"prj_test": now},
+			claims:            make(map[string]tracker.Lease),
+			nativeClaims:      make(map[string]nativeClaim),
+			claimPolicies:     make(map[string]claimPolicy),
+			providerReports: func(context.Context) ([]providercapacity.Report, error) {
+				return []providercapacity.Report{claudeReport}, partialTimeoutErr
+			},
+		}
+
+		// Healthy backend (claude) remains claimable when returned alongside PartialCatalogError.
+		var observedBackends []string
+		healthyReq := request
+		healthyReq.ProviderRequirement = func(_ context.Context, _ connector.Issue, reports []providercapacity.Report) (providercapacity.Requirement, error) {
+			for _, report := range reports {
+				observedBackends = append(observedBackends, report.Backend)
+				if report.Backend == "claude" {
+					return claudeReq, nil
+				}
+			}
+			return providercapacity.Requirement{}, providercapacity.ErrBackendAbsent
+		}
+		healthyResult, err := partialSched.claimPreviewCandidates(t.Context(), healthyReq, source, tracker.NativeClaim{MachineID: "machine-test", SessionID: "session-test-1"}, false)
+		if err != nil {
+			t.Fatalf("healthy backend claimPreviewCandidates() error = %v", err)
+		}
+		if len(healthyResult.Candidates) != 1 || healthyResult.Candidates[0].Issue.ID != string(issue.WorkItemID) {
+			t.Fatalf("healthy backend candidates = %+v, want %s", healthyResult.Candidates, issue.WorkItemID)
+		}
+		if !slices.Contains(observedBackends, "claude") {
+			t.Fatalf("ProviderRequirement observed backends = %v, want claude retained", observedBackends)
+		}
+		var degradedPartial *providercapacity.PartialCatalogError
+		if !errors.As(healthyResult.Degraded, &degradedPartial) || !errors.Is(healthyResult.Degraded, context.DeadlineExceeded) {
+			t.Fatalf("healthy backend Degraded = %v, want PartialCatalogError wrapping context.DeadlineExceeded", healthyResult.Degraded)
+		}
+
+		// Candidate requiring the stalled backend (codex) surfaces ErrSchedulingUnavailable + DeadlineExceeded
+		// instead of ErrNoClaimableWork, preserving the Hub claim hint for the instance retry owner.
+		stalledReq := request
+		stalledReq.ProviderRequirement = func(_ context.Context, _ connector.Issue, reports []providercapacity.Report) (providercapacity.Requirement, error) {
+			for _, report := range reports {
+				if report.Backend == "codex" {
+					return requirement, nil
+				}
+			}
+			return providercapacity.Requirement{}, providercapacity.ErrBackendAbsent
+		}
+		_, err = partialSched.claimPreviewCandidates(t.Context(), stalledReq, source, tracker.NativeClaim{MachineID: "machine-test", SessionID: "session-test-1"}, false)
+		var returnedPartial *providercapacity.PartialCatalogError
+		if !errors.Is(err, orchestrator.ErrSchedulingUnavailable) || !errors.Is(err, context.DeadlineExceeded) || !errors.As(err, &returnedPartial) {
+			t.Fatalf("stalled backend claimPreviewCandidates() error = %v, want ErrSchedulingUnavailable + PartialCatalogError + DeadlineExceeded", err)
+		}
+		if errors.Is(err, ErrNoClaimableWork) {
+			t.Fatalf("stalled backend error must not match ErrNoClaimableWork: %v", err)
+		}
+		if !source.NativeClient().ClaimHint() {
+			t.Fatal("Hub claim hint was cleared on partial catalog expiry")
+		}
+	})
+
+	t.Run("empty cache discovery context expiry during catalog observation reaches instance retry", func(t *testing.T) {
+		t.Parallel()
+		stalledSched := &Scheduler{
+			client:            client,
+			machine:           Machine{ID: "machine-test", Capacity: 1},
+			now:               func() time.Time { return now },
+			sessionID:         func() (string, error) { return "session-test-1", nil },
+			leaseTTL:          time.Minute,
+			heartbeatInterval: time.Minute,
+			nativeHeartbeats:  map[tracker.ProjectID]time.Time{"prj_test": now},
+			claims:            make(map[string]tracker.Lease),
+			nativeClaims:      make(map[string]nativeClaim),
+			claimPolicies:     make(map[string]claimPolicy),
+			providerReports: func(ctx context.Context) ([]providercapacity.Report, error) {
+				<-ctx.Done()
+				return nil, &providercapacity.PartialCatalogError{
+					Failures: []providercapacity.BackendCatalogFailure{{Backend: "codex", Err: ctx.Err()}},
+				}
+			},
+		}
+		expiredReq := request
+		expiredReq.BeginDiscovery = func(parent context.Context) (context.Context, context.CancelFunc) {
+			return context.WithDeadline(parent, time.Now().Add(-time.Second))
+		}
+		_, err := stalledSched.claimPreviewCandidates(t.Context(), expiredReq, source, tracker.NativeClaim{MachineID: "machine-test", SessionID: "session-test-1"}, false)
+		if !errors.Is(err, orchestrator.ErrSchedulingUnavailable) || !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expired discovery claimPreviewCandidates() error = %v, want ErrSchedulingUnavailable + context.DeadlineExceeded", err)
+		}
+		if errors.Is(err, ErrNoClaimableWork) {
+			t.Fatalf("expired discovery error must not match ErrNoClaimableWork: %v", err)
+		}
+		if !source.NativeClient().ClaimHint() {
+			t.Fatal("Hub claim hint was cleared on discovery catalog expiry")
+		}
+	})
 }
 
 type stalledInitializeTransport struct {

@@ -17,7 +17,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
-func OpenPlannerAdmission(t *testing.T, factories Constructors, reports func() ([]providercapacity.Report, error)) (policy.Descriptor, *Scheduler, *Scheduler, func(string) string, *NativeClient) {
+func OpenPlannerAdmission(t *testing.T, factories Constructors, reports func(context.Context) ([]providercapacity.Report, error)) (policy.Descriptor, *Scheduler, *Scheduler, func(string) string, *NativeClient) {
 	t.Helper()
 	h := NewPlannerHub(t, "Human Review", hubserverPlanStates(), factories)
 	previous := h.Descriptor.ID

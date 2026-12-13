@@ -2,6 +2,7 @@ package runnerfleet_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1058,13 +1059,13 @@ func TestReplacementRunnerHubProviderCapacity(t *testing.T) {
 	}
 	// Runner-side progress admission validates combined live observation + Hub declarations.
 	startIdentity := tracker.NativeExecutionIdentity{Role: leaseA.ProviderReservation.Role, Backend: "codex", Model: "test-model"}
-	if err := provider.ValidateStart(leaseA.ProviderReservation, startIdentity, func() ([]providercapacity.Report, error) {
+	if err := provider.ValidateStart(t.Context(), leaseA.ProviderReservation, startIdentity, func(context.Context) ([]providercapacity.Report, error) {
 		return providercapacity.ApplyDeclarations([]providercapacity.Report{liveA}, snapA.ProviderCapacityDeclarations), nil
 	}, func(err error) error { return err }); err != nil {
 		t.Fatalf("runnerA ValidateStart failed: %v", err)
 	}
 	// Retain existing admission fence: wrong backend is refused.
-	if err := provider.ValidateStart(leaseA.ProviderReservation, tracker.NativeExecutionIdentity{Role: leaseA.ProviderReservation.Role, Backend: "claude", Model: "test-model"}, func() ([]providercapacity.Report, error) {
+	if err := provider.ValidateStart(t.Context(), leaseA.ProviderReservation, tracker.NativeExecutionIdentity{Role: leaseA.ProviderReservation.Role, Backend: "claude", Model: "test-model"}, func(context.Context) ([]providercapacity.Report, error) {
 		return providercapacity.ApplyDeclarations([]providercapacity.Report{liveA}, snapA.ProviderCapacityDeclarations), nil
 	}, func(err error) error { return err }); !errors.Is(err, provider.ErrIdentityMismatch) {
 		t.Fatalf("wrong backend start error = %v, want ErrIdentityMismatch", err)
@@ -1126,7 +1127,7 @@ func TestReplacementRunnerHubProviderCapacity(t *testing.T) {
 	if leaseB.ProviderReservation == nil || leaseB.ProviderReservation.Report.AccountAlias != "team-codex" || leaseB.ProviderReservation.Report.SharedAccountAlias != "shared-openai" || leaseB.ProviderReservation.Report.MaxConcurrent != 1 {
 		t.Fatalf("runnerB reservation did not inherit Hub declaration: %+v", leaseB.ProviderReservation)
 	}
-	if err := provider.ValidateStart(leaseB.ProviderReservation, startIdentity, func() ([]providercapacity.Report, error) {
+	if err := provider.ValidateStart(t.Context(), leaseB.ProviderReservation, startIdentity, func(context.Context) ([]providercapacity.Report, error) {
 		return providercapacity.ApplyDeclarations([]providercapacity.Report{liveB}, snapB.ProviderCapacityDeclarations), nil
 	}, func(err error) error { return err }); err != nil {
 		t.Fatalf("runnerB ValidateStart failed: %v", err)
