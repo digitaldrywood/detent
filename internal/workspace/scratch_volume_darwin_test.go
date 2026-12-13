@@ -452,3 +452,46 @@ func TestCleanupScratchVolumesOmittedMounts(t *testing.T) {
 		})
 	}
 }
+
+func TestSweepScratchParentsDetachesScratchVolumes(t *testing.T) {
+	base, err := filepath.EvalSymlinks(privateTempDir(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	registerScratchVolumeCleanup(t, base)
+	parent := "001"
+	attemptDir := filepath.Join(base, parent, "attempt-11111111-1111-1111-1111-111111111111")
+	if err := os.MkdirAll(attemptDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	const budget = 64 << 20
+	if _, err := prepareIsolatedScratchVolume(t.Context(), base, attemptDir, budget); err != nil {
+		t.Fatalf("prepareIsolatedScratchVolume() = %v", err)
+	}
+	root, err := os.OpenRoot(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = root.Close() }()
+
+	ctx := WithProcessSource(t.Context(), func(context.Context, string) ([]int, error) { return nil, nil })
+	local := &LocalGit{
+		scanWorkspacePaths: func(context.Context, string) ([]int, error) { return nil, nil },
+	}
+	var total RemovalTotal
+	err = local.sweepScratchParents(ctx, root, base, []string{parent}, RetentionRequest{
+		ScratchState: func(context.Context, string) (bool, bool, error) {
+			return false, true, nil
+		},
+	}, &total)
+	if err != nil {
+		t.Fatalf("sweepScratchParents() = %v, want nil", err)
+	}
+	if total.Count != 1 {
+		t.Fatalf("total.Count = %d, want 1", total.Count)
+	}
+	if _, statErr := os.Lstat(attemptDir); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("attemptDir stat = %v, want ErrNotExist", statErr)
+	}
+	assertNoScratchVolumesUnder(t, base)
+}
