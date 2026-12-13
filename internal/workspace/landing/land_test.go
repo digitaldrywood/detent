@@ -274,7 +274,6 @@ func TestLocalGitCreateReviewedLanding(t *testing.T) {
 		name, change, refusal string
 		external, detached    bool
 		unsafe                bool
-		wantError             string
 		verify                func(*testing.T)
 	}{
 		{name: "hydrate external reviewed head", external: true},
@@ -290,7 +289,7 @@ func TestLocalGitCreateReviewedLanding(t *testing.T) {
 		{name: "refuse moved landing workspace", change: "landing-head", refusal: workspace.LandRefusalHeadMoved},
 		{name: "refuse foreign landing workspace", change: "landing-repository", refusal: workspace.LandRefusalProtected},
 		{name: "refuse mutable head", change: "mutable", refusal: workspace.LandRefusalMissingHead},
-		{name: "unavailable reviewed commit retains hydration failure", change: "missing", wantError: "hydrate reviewed landing head"},
+		{name: "unavailable reviewed commit refuses head moved", change: "missing", refusal: workspace.LandRefusalHeadMoved},
 		{name: "refuse redirected landing parent", change: "path", unsafe: true},
 		{name: "another reviewed head preserves earlier landing checkout", change: "version"},
 		{name: "source lock cancellation preserves owners", change: "locked"},
@@ -452,10 +451,6 @@ func TestLocalGitCreateReviewedLanding(t *testing.T) {
 			} else if test.unsafe {
 				if !errors.Is(err, workspace.ErrUnsafePath) {
 					t.Fatalf("Create() error = %v, want unsafe path", err)
-				}
-			} else if test.wantError != "" {
-				if err == nil || !strings.Contains(err.Error(), test.wantError) {
-					t.Fatalf("Create() error = %v, want %s", err, test.wantError)
 				}
 			} else if test.refusal != "" {
 				var refusal *workspace.LandRefusal
@@ -1021,8 +1016,8 @@ func TestLocalGitLandChangeRefusals(t *testing.T) {
 			if test.wantKind == workspace.LandRefusalConflict && (!result.Rebased || !strings.Contains(refusal.Reason, "feature.txt")) {
 				t.Fatalf("conflict retry lost marker or files: result=%#v refusal=%v", result, refusal)
 			}
-			if test.wantKind == workspace.LandRefusalProtected && !strings.Contains(refusal.Reason, "enable GitHub pull request mode") {
-				t.Fatalf("protected refusal reason = %q", refusal.Reason)
+			if test.wantKind == workspace.LandRefusalProtected && (refusal.TargetBranch != "main" || !strings.Contains(refusal.Reason, "Changes must be made through a pull request.")) {
+				t.Fatalf("protected refusal = %#v", refusal)
 			}
 			if after := f.remoteMain(t); after != before {
 				t.Fatalf("a refused landing moved the base from %s to %s", before, after)

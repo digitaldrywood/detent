@@ -792,7 +792,9 @@ func classifyLandingPush(err error, target string) error {
 		return refuse(LandRefusalProtected)
 	case strings.Contains(output, "fetch first"),
 		strings.Contains(output, "non-fast-forward"),
-		strings.Contains(output, "stale info"):
+		strings.Contains(output, "stale info"),
+		strings.Contains(output, "cannot lock ref"),
+		strings.Contains(output, "failed to update ref"):
 		return refuse(LandRefusalBaseMoved)
 	case strings.Contains(output, "permission denied"),
 		strings.Contains(output, "authentication failed"),
