@@ -731,6 +731,7 @@ type shellWord struct {
 
 type claudeCommandProfile struct {
 	configDir               string
+	homeDir                 string
 	disableDefaultConfigDir bool
 	ignoreAmbientConfigDir  bool
 }
@@ -878,7 +879,7 @@ func parseClaudeCommandProfile(command string, lookupEnv func(string) (string, b
 		return claudeCommandProfile{disableDefaultConfigDir: true}
 	}
 	executable := words[i].text
-	if isShellExecutable(executable) {
+	if !isDefaultClaudeExecutable(executable) {
 		return claudeCommandProfile{disableDefaultConfigDir: true}
 	}
 	resolveDir := func(raw string, expandTilde bool) (string, bool) {
@@ -911,9 +912,6 @@ func parseClaudeCommandProfile(command string, lookupEnv func(string) (string, b
 		}
 		clearedConfigDir = true
 	}
-	if !isDefaultClaudeExecutable(executable) {
-		return claudeCommandProfile{disableDefaultConfigDir: true}
-	}
 	if !clearedConfigDir {
 		if ambientDir, ok := lookupEnv("CLAUDE_CONFIG_DIR"); ok && strings.TrimSpace(ambientDir) != "" {
 			return claudeCommandProfile{}
@@ -924,7 +922,10 @@ func parseClaudeCommandProfile(command string, lookupEnv func(string) (string, b
 		if !ok {
 			return claudeCommandProfile{disableDefaultConfigDir: true}
 		}
-		return claudeCommandProfile{configDir: filepath.Join(homeDir, ".claude")}
+		return claudeCommandProfile{
+			homeDir:                homeDir,
+			ignoreAmbientConfigDir: clearedConfigDir,
+		}
 	}
 	if clearedHome {
 		return claudeCommandProfile{disableDefaultConfigDir: true}
@@ -943,15 +944,6 @@ func isEnvCommand(word string) bool {
 func isDefaultClaudeExecutable(word string) bool {
 	base := strings.ToLower(filepath.Base(word))
 	return base == "claude" || base == "claude.exe"
-}
-
-func isShellExecutable(word string) bool {
-	switch strings.ToLower(filepath.Base(word)) {
-	case "sh", "bash", "zsh", "dash", "ksh", "fish", "cmd", "cmd.exe", "powershell", "pwsh":
-		return true
-	default:
-		return false
-	}
 }
 
 func isShellEnvAssignment(word string) bool {
@@ -1140,6 +1132,9 @@ func buildClaudeAgentBackendWithOptions(command string, cfg workflowconfig.Claud
 	}
 	profile := parseClaudeCommandProfile(command, os.LookupEnv, os.UserHomeDir)
 	capacityAccount := profile.configDir
+	if capacityAccount == "" && profile.homeDir != "" {
+		capacityAccount = filepath.Join(profile.homeDir, ".claude")
+	}
 	if capacityAccount == "" {
 		capacityAccount = command
 	}
@@ -1158,6 +1153,7 @@ func buildClaudeAgentBackendWithOptions(command string, cfg workflowconfig.Claud
 		TurnTimeout:             durationFromMillis(cfg.TurnTimeoutMS),
 		StallTimeout:            durationFromMillis(cfg.StallTimeoutMS),
 		ConfigDir:               profile.configDir,
+		HomeDir:                 profile.homeDir,
 		DisableDefaultConfigDir: profile.disableDefaultConfigDir,
 		IgnoreAmbientConfigDir:  profile.ignoreAmbientConfigDir,
 		CapacityAccount:         capacityAccount,

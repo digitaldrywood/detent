@@ -52,6 +52,7 @@ type Options struct {
 	MaxScanTokenSize        int
 	StderrTailBytes         int
 	ConfigDir               string
+	HomeDir                 string
 	DisableDefaultConfigDir bool
 	IgnoreAmbientConfigDir  bool
 	CapacityAccount         string

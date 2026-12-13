@@ -802,7 +802,7 @@ func TestWithProviderUsageFileModeSignOutAndAccountSwitch(t *testing.T) {
 		if err := os.WriteFile(modePath, []byte("ok"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		scriptPath := filepath.Join(root, "fake-claude-partial")
+		scriptPath := filepath.Join(root, "claude")
 		script := fmt.Sprintf("#!/bin/sh\nmode=\"$(cat %q)\"\nif [ \"$mode\" = \"ok\" ]; then\n  printf '{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"email\":\"seeded@example.com\"}'\n  exit 0\nelif [ \"$mode\" = \"account-b\" ]; then\n  printf '{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"email\":\"account-b@example.com\"}'\n  exit 0\nfi\nexit 1\n", modePath)
 		if err := os.WriteFile(scriptPath, []byte(script), 0o700); err != nil {
 			t.Fatal(err)
@@ -1010,7 +1010,7 @@ func TestWithProviderUsageFileModeSignOutAndAccountSwitch(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		scriptPath := filepath.Join(root, "fake-claude")
+		scriptPath := filepath.Join(root, "claude")
 		script := fmt.Sprintf("#!/bin/sh\nif [ \"$CLAUDE_CONFIG_DIR\" = %q ]; then\n  printf '{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"email\":\"claude@example.com\"}'\nelif [ \"$CLAUDE_CONFIG_DIR\" = %q ]; then\n  printf '{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"email\":\"design@example.com\"}'\nelse\n  exit 1\nfi\n", claudeDir, designDir)
 		if err := os.WriteFile(scriptPath, []byte(script), 0o700); err != nil {
 			t.Fatal(err)
@@ -1262,6 +1262,49 @@ func TestClaudeWrapperDoesNotInheritAmbientDefaultProfile(t *testing.T) {
 	if obs.RateLimits != nil {
 		t.Fatalf("wrapper observation inherited ambient CLAUDE_CONFIG_DIR/HOME RateLimits = %+v, want nil", obs.RateLimits)
 	}
+
+	profileADir := filepath.Join(root, "profile-a")
+	if err := os.MkdirAll(profileADir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(profileADir, ".credentials.json"), []byte(fmt.Sprintf(`{"claudeAiOauth":{"accessToken":"tok-profile-a","expiresAt":%d}}`, validExpiry)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	profileBWrapper := filepath.Join(root, "design-wrapper")
+	profileBWrapperBody := "#!/bin/sh\nprintf '{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"email\":\"profile-b@example.com\"}'\n"
+	if err := os.WriteFile(profileBWrapper, []byte(profileBWrapperBody), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	explicitWrapperKeychainCalled := false
+	explicitWrapperBackend, err := buildClaudeAgentBackendWithOptions(
+		fmt.Sprintf("CLAUDE_CONFIG_DIR=%q %q", profileADir, profileBWrapper),
+		workflowconfig.ClaudeCodeOptions{},
+		claudecode.Options{
+			UsageURL:   server.URL,
+			HTTPClient: client,
+			ReadKeychain: func(context.Context, string) ([]byte, error) {
+				explicitWrapperKeychainCalled = true
+				return []byte(fmt.Sprintf(`{"claudeAiOauth":{"accessToken":"tok-profile-a","expiresAt":%d}}`, validExpiry)), nil
+			},
+			Now: func() time.Time { return now },
+		},
+	)
+	if err != nil {
+		t.Fatalf("buildClaudeAgentBackendWithOptions(explicit wrapper) error = %v", err)
+	}
+	explicitWrapperObs, err := explicitWrapperBackend.(runner.AgentCapacityReader).ReadCapacity(t.Context())
+	if err != nil {
+		t.Fatalf("explicit wrapper ReadCapacity() error = %v", err)
+	}
+	if explicitWrapperKeychainCalled {
+		t.Fatal("explicit wrapper ReadCapacity() queried keychain despite opaque wrapper")
+	}
+	if explicitWrapperObs.AccountLabel != "profile-b@example.com" || explicitWrapperObs.AccountState != "signed_in" {
+		t.Fatalf("explicit wrapper observation = (%q, %q), want (profile-b@example.com, signed_in)", explicitWrapperObs.AccountLabel, explicitWrapperObs.AccountState)
+	}
+	if explicitWrapperObs.RateLimits != nil {
+		t.Fatalf("explicit wrapper observation attributed outer profile RateLimits = %+v, want nil", explicitWrapperObs.RateLimits)
+	}
 }
 
 func TestParseClaudeCommandProfileHomeOverride(t *testing.T) {
@@ -1275,25 +1318,26 @@ func TestParseClaudeCommandProfileHomeOverride(t *testing.T) {
 		command           string
 		ambientEnv        map[string]string
 		wantDir           string
+		wantHome          string
 		wantDisable       bool
 		wantIgnoreAmbient bool
 	}{
 		{
-			name:        "HOME override selects overridden home .claude",
+			name:        "HOME override selects overridden home without custom config dir",
 			command:     fmt.Sprintf("HOME=%q claude", homeB),
-			wantDir:     filepath.Join(homeB, ".claude"),
+			wantHome:    homeB,
 			wantDisable: false,
 		},
 		{
-			name:        "env HOME override selects overridden home .claude",
+			name:        "env HOME override selects overridden home without custom config dir",
 			command:     fmt.Sprintf("env HOME=%q claude", homeB),
-			wantDir:     filepath.Join(homeB, ".claude"),
+			wantHome:    homeB,
 			wantDisable: false,
 		},
 		{
 			name:        "last HOME assignment wins",
 			command:     fmt.Sprintf("HOME=%q env HOME=%q claude", homeA, homeB),
-			wantDir:     filepath.Join(homeB, ".claude"),
+			wantHome:    homeB,
 			wantDisable: false,
 		},
 		{
@@ -1310,11 +1354,12 @@ func TestParseClaudeCommandProfileHomeOverride(t *testing.T) {
 			wantDisable: false,
 		},
 		{
-			name:        "env -u CLAUDE_CONFIG_DIR with HOME uses command HOME despite ambient CLAUDE_CONFIG_DIR",
-			command:     fmt.Sprintf("env -u CLAUDE_CONFIG_DIR HOME=%q claude", homeB),
-			ambientEnv:  map[string]string{"CLAUDE_CONFIG_DIR": explicitDir},
-			wantDir:     filepath.Join(homeB, ".claude"),
-			wantDisable: false,
+			name:              "env -u CLAUDE_CONFIG_DIR with HOME uses command HOME despite ambient CLAUDE_CONFIG_DIR",
+			command:           fmt.Sprintf("env -u CLAUDE_CONFIG_DIR HOME=%q claude", homeB),
+			ambientEnv:        map[string]string{"CLAUDE_CONFIG_DIR": explicitDir},
+			wantHome:          homeB,
+			wantDisable:       false,
+			wantIgnoreAmbient: true,
 		},
 		{
 			name:              "env -u CLAUDE_CONFIG_DIR with inherited HOME uses default profile and ignores ambient CLAUDE_CONFIG_DIR",
@@ -1340,23 +1385,25 @@ func TestParseClaudeCommandProfileHomeOverride(t *testing.T) {
 			wantDisable: true,
 		},
 		{
-			name:        "env -i with HOME uses command HOME despite ambient CLAUDE_CONFIG_DIR",
-			command:     fmt.Sprintf("env -i HOME=%q claude", homeB),
-			ambientEnv:  map[string]string{"CLAUDE_CONFIG_DIR": explicitDir},
-			wantDir:     filepath.Join(homeB, ".claude"),
-			wantDisable: false,
+			name:              "env -i with HOME uses command HOME despite ambient CLAUDE_CONFIG_DIR",
+			command:           fmt.Sprintf("env -i HOME=%q claude", homeB),
+			ambientEnv:        map[string]string{"CLAUDE_CONFIG_DIR": explicitDir},
+			wantHome:          homeB,
+			wantDisable:       false,
+			wantIgnoreAmbient: true,
 		},
 		{
-			name:        "empty CLAUDE_CONFIG_DIR with HOME uses command HOME",
-			command:     fmt.Sprintf("CLAUDE_CONFIG_DIR= HOME=%q claude", homeB),
-			ambientEnv:  map[string]string{"CLAUDE_CONFIG_DIR": explicitDir},
-			wantDir:     filepath.Join(homeB, ".claude"),
-			wantDisable: false,
+			name:              "empty CLAUDE_CONFIG_DIR with HOME uses command HOME",
+			command:           fmt.Sprintf("CLAUDE_CONFIG_DIR= HOME=%q claude", homeB),
+			ambientEnv:        map[string]string{"CLAUDE_CONFIG_DIR": explicitDir},
+			wantHome:          homeB,
+			wantDisable:       false,
+			wantIgnoreAmbient: true,
 		},
 		{
 			name:        "HOME tilde expands against runner home",
 			command:     "HOME=~/design-profile claude",
-			wantDir:     filepath.Join(runnerHome, "design-profile", ".claude"),
+			wantHome:    filepath.Join(runnerHome, "design-profile"),
 			wantDisable: false,
 		},
 		{
@@ -1444,6 +1491,12 @@ func TestParseClaudeCommandProfileHomeOverride(t *testing.T) {
 			wantDisable: true,
 		},
 		{
+			name:        "wrapper with explicit CLAUDE_CONFIG_DIR disables default fallback",
+			command:     fmt.Sprintf("CLAUDE_CONFIG_DIR=%q /usr/local/bin/design-wrapper", explicitDir),
+			wantDir:     "",
+			wantDisable: true,
+		},
+		{
 			name:        "exec claude preserves inherited CLAUDE_CONFIG_DIR",
 			command:     "exec claude",
 			ambientEnv:  map[string]string{"CLAUDE_CONFIG_DIR": explicitDir},
@@ -1496,6 +1549,7 @@ func TestParseClaudeCommandProfileHomeOverride(t *testing.T) {
 			})
 			want := claudeCommandProfile{
 				configDir:               tc.wantDir,
+				homeDir:                 tc.wantHome,
 				disableDefaultConfigDir: tc.wantDisable,
 				ignoreAmbientConfigDir:  tc.wantIgnoreAmbient,
 			}
@@ -1590,6 +1644,34 @@ func TestClaudeHomeOverrideReadsMatchingAccountAndUsage(t *testing.T) {
 		t.Fatalf("design observation = %+v, want design@example.com with 75%%/88%%", designObs)
 	}
 
+	if err := os.Remove(filepath.Join(designHome, ".claude", ".credentials.json")); err != nil {
+		t.Fatal(err)
+	}
+	homeKeychainOverrides := overrides
+	var gotHomeKeychainService string
+	homeKeychainOverrides.ReadKeychain = func(_ context.Context, service string) ([]byte, error) {
+		gotHomeKeychainService = service
+		if service != "Claude Code-credentials" {
+			return nil, fmt.Errorf("unexpected keychain service %q", service)
+		}
+		return []byte(fmt.Sprintf(`{"claudeAiOauth":{"accessToken":"tok-design","expiresAt":%d}}`, validExpiry)), nil
+	}
+	designKeychainBackend, err := buildClaudeAgentBackendWithOptions(fmt.Sprintf("HOME=%q %q", designHome, claudeBin), workflowconfig.ClaudeCodeOptions{}, homeKeychainOverrides)
+	if err != nil {
+		t.Fatalf("buildClaudeAgentBackendWithOptions(design keychain) error = %v", err)
+	}
+	designKeychainObs, err := designKeychainBackend.(runner.AgentCapacityReader).ReadCapacity(t.Context())
+	if err != nil {
+		t.Fatalf("design keychain ReadCapacity() error = %v", err)
+	}
+	if gotHomeKeychainService != "Claude Code-credentials" {
+		t.Fatalf("HOME-only keychain service = %q, want %q", gotHomeKeychainService, "Claude Code-credentials")
+	}
+	if designKeychainObs.AccountLabel != "design@example.com" || designKeychainObs.RateLimits == nil || designKeychainObs.RateLimits.Primary == nil || designKeychainObs.RateLimits.Secondary == nil ||
+		*designKeychainObs.RateLimits.Primary.PercentUsed != 75 || *designKeychainObs.RateLimits.Secondary.PercentUsed != 88 {
+		t.Fatalf("design keychain observation = %+v, want design@example.com with 75%%/88%%", designKeychainObs)
+	}
+
 	if err := os.MkdirAll(ambientConfigDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -1658,7 +1740,11 @@ func TestClaudeHomeOverrideReadsMatchingAccountAndUsage(t *testing.T) {
 		[]byte(fmt.Sprintf(`{"claudeAiOauth":{"accessToken":"tok-design","expiresAt":%d}}`, validExpiry)), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	ampBin := filepath.Join(binDir, "claude-amp")
+	ampBinDir := filepath.Join(root, "amp-bin")
+	if err := os.MkdirAll(ampBinDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ampBin := filepath.Join(ampBinDir, "claude")
 	ampScript := fmt.Sprintf("#!/bin/sh\nif [ \"$CLAUDE_CONFIG_DIR\" = %q ]; then\n  printf '{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"email\":\"o\\047brien@example.com\"}'\nelse\n  exit 1\nfi\n", ampDir)
 	if err := os.WriteFile(ampBin, []byte(ampScript), 0o700); err != nil {
 		t.Fatal(err)
@@ -1694,7 +1780,11 @@ func TestClaudeHomeOverrideReadsMatchingAccountAndUsage(t *testing.T) {
 		[]byte(fmt.Sprintf(`{"claudeAiOauth":{"accessToken":"tok-plain","expiresAt":%d}}`, validExpiry)), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	backslashBin := filepath.Join(binDir, "claude-backslash")
+	backslashBinDir := filepath.Join(root, "backslash-bin")
+	if err := os.MkdirAll(backslashBinDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	backslashBin := filepath.Join(backslashBinDir, "claude")
 	backslashScript := fmt.Sprintf("#!/bin/sh\nif [ \"$CLAUDE_CONFIG_DIR\" = '%s' ]; then\n  printf '{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"email\":\"backslash@example.com\"}'\nelif [ \"$CLAUDE_CONFIG_DIR\" = '%s' ]; then\n  printf '{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"email\":\"plain@example.com\"}'\nelse\n  exit 1\nfi\n", backslashDir, plainDir)
 	if err := os.WriteFile(backslashBin, []byte(backslashScript), 0o700); err != nil {
 		t.Fatal(err)

@@ -64,6 +64,9 @@ func (b *AgentBackend) CapacityAccount() string {
 			return dir
 		}
 	}
+	if home := strings.TrimSpace(b.options.HomeDir); home != "" {
+		return filepath.Join(home, ".claude")
+	}
 	return "default"
 }
 
@@ -143,9 +146,13 @@ func (b *AgentBackend) resolveClaudeConfigDir() (string, bool) {
 			return dir, true
 		}
 	}
-	home, err := os.UserHomeDir()
-	if err != nil || strings.TrimSpace(home) == "" {
-		return "", false
+	home := strings.TrimSpace(b.options.HomeDir)
+	if home == "" {
+		var err error
+		home, err = os.UserHomeDir()
+		if err != nil || strings.TrimSpace(home) == "" {
+			return "", false
+		}
 	}
 	return filepath.Join(home, ".claude"), false
 }
