@@ -487,13 +487,14 @@ func (s workflowGitRefSource) displayPath() string {
 func runWorkflowGit(ctx context.Context, dir string, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...) // #nosec G204 -- workflow refs and paths are operator config and are passed as git arguments, not shell.
 	cmd.WaitDelay = workflowGitWaitDelay
+	env := os.Environ()
 	var stdout bytes.Buffer
-	var stderr runnerSetupOutput
+	stderr := newRunnerSetupOutput(env)
 	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
+	cmd.Stderr = stderr
 	if err := cmd.Run(); err != nil {
 		stderrText := stderr.String()
-		var combined runnerSetupOutput
+		combined := newRunnerSetupOutput(env)
 		if stdout.Len() > 0 {
 			combined.append(stdout.Bytes())
 			if stderrText != "" && !bytes.HasSuffix(stdout.Bytes(), []byte{'\n'}) {
