@@ -58,4 +58,4 @@ admission; the authenticated claims and Go fixtures establish that behavior.
 
 This acceptance adds no capacity owner or product UI. It preserves INV-1, INV-3,
 INV-5, INV-15, INV-16, INV-17, INV-19 and INV-22. Host finalization owns the landing
-gate, independent review, security audit and Change publication.
+gate, independent review and Change publication.

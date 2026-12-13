@@ -126,6 +126,23 @@ func TestMustImplementAndTurnResume(t *testing.T) {
 			wantTurnResume:  true,
 			wantPhaseResume: true,
 		},
+		{
+			name: "historical security audit rejection does not force implementation",
+			mutate: func(r *tracker.NativeRecovery) {
+				r.ChangeDetail.Reviews = []tracker.ChangeReview{
+					{
+						VersionID:     "ver-1",
+						Decision:      "changes_requested",
+						SecurityAudit: &tracker.SecurityAuditReview{Verdict: "rework"},
+					},
+				}
+				r.Attempts[0].Steps[0].ReviewState = tracker.NativeStepReviewState(*r)
+				r.Attempts[0].Steps[0].ReviewEpoch = tracker.NativeStepReviewEpoch(*r)
+			},
+			wantMustImpl:    false,
+			wantTurnResume:  true,
+			wantPhaseResume: true,
+		},
 	}
 
 	for _, tt := range tests {
@@ -168,15 +185,15 @@ func TestMustImplementRepairResumeDoesNotSuppressUnrelatedRejection(t *testing.T
 					},
 				},
 				{
-					VersionID:     "ver-1",
-					Decision:      "changes_requested",
-					SecurityAudit: &tracker.SecurityAuditReview{Verdict: "rework"},
+					VersionID:            "ver-1",
+					Decision:             "changes_requested",
+					ImplementationReview: &gate.ValidatorResult{Verdict: gate.ValidatorVerdictRework},
 				},
 			},
 		},
 	}
 	if !MustImplement(recovery, baseTime, true, false, false) {
-		t.Fatal("MustImplement() = false, want true when unrelated security audit rejection remains open")
+		t.Fatal("MustImplement() = false, want true when unrelated implementation review rejection remains open")
 	}
 	summaryOnly := tracker.NativeRecovery{
 		Issue: tracker.NativeIssue{DependencyReady: true},

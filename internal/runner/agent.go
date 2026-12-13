@@ -1669,7 +1669,7 @@ func (r *Runner) bindExecutionSources(ctx context.Context, req *RunRequest, runW
 	if repository, ok := req.Execution.(RepositoryExecution); ok {
 		repository.SetRepository(workspace.RepositoryURL(ctx, info.Path))
 	}
-	needsReviewSource := gates.Validator.Enabled || gates.AutomatedReview == gate.AutomatedReviewRequired || gates.SecurityAudit.Enabled
+	needsReviewSource := gates.Validator.Enabled || gates.AutomatedReview == gate.AutomatedReviewRequired
 	if source, ok := req.Execution.(ChangeSourceExecution); ok && (!req.phaseReceipts || needsReviewSource) {
 		source.SetChangeSource(func(ctx context.Context, base, head string) (tracker.ChangeSourceCapture, error) {
 			return workspace.CaptureChangeSource(ctx, info.Path, base, head)

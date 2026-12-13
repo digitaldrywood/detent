@@ -58,7 +58,7 @@ func OutstandingRejections(recovery tracker.NativeRecovery, repairResume bool) [
 	if detail == nil || detail.Change.CurrentVersion == "" {
 		return nil
 	}
-	var implReview, validatorReview, securityReview *tracker.ChangeReview
+	var implReview, validatorReview *tracker.ChangeReview
 	genericByPrincipal := make(map[string]*tracker.ChangeReview)
 	var principalOrder []string
 	for i := range detail.Reviews {
@@ -72,7 +72,7 @@ func OutstandingRejections(recovery tracker.NativeRecovery, repairResume bool) [
 		case review.Validator != nil:
 			validatorReview = review
 		case review.SecurityAudit != nil:
-			securityReview = review
+			continue
 		default:
 			if review.Decision == "commented" {
 				continue
@@ -84,8 +84,8 @@ func OutstandingRejections(recovery tracker.NativeRecovery, repairResume bool) [
 			genericByPrincipal[key] = review
 		}
 	}
-	candidates := make([]*tracker.ChangeReview, 0, 3+len(principalOrder))
-	candidates = append(candidates, validatorReview, implReview, securityReview)
+	candidates := make([]*tracker.ChangeReview, 0, 2+len(principalOrder))
+	candidates = append(candidates, validatorReview, implReview)
 	for _, key := range principalOrder {
 		candidates = append(candidates, genericByPrincipal[key])
 	}
@@ -113,7 +113,7 @@ func reviewRejected(review *tracker.ChangeReview) bool {
 	case review.Validator != nil:
 		return review.Validator.Verdict == gate.ValidatorVerdictRework || review.Decision == "changes_requested"
 	case review.SecurityAudit != nil:
-		return review.SecurityAudit.Verdict != "pass" || review.Decision == "changes_requested"
+		return false
 	default:
 		return review.Decision == "changes_requested"
 	}
