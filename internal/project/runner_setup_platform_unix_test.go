@@ -806,6 +806,66 @@ func TestRunnerSetupSelectedCheckoutAndReuse(t *testing.T) {
 		}
 	})
 
+	t.Run("unavailable submodule commit", func(t *testing.T) {
+		subRepo := initWorkflowSourceRepo(t)
+		writeFile := func(dir, rel, content string) {
+			t.Helper()
+			full := filepath.Join(dir, rel)
+			if err := os.MkdirAll(filepath.Dir(full), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		writeFile(subRepo, "helper.sh", "#!/bin/sh\nprintf 'v1\\n'\n")
+		runWorkflowSourceGit(t, subRepo, "add", "helper.sh")
+		runWorkflowSourceGit(t, subRepo, "commit", "-m", "initial submodule helper")
+
+		repo := initWorkflowSourceRepo(t)
+		hookSentinel := filepath.Join(t.TempDir(), "hook-ran")
+		writeFile(repo, "WORKFLOW.md", "---\ntracker:\n  kind: hub_native\nhooks:\n  runner_setup: tools/scripts/runner-setup.sh\n  shell: sh\n---\nRun work.\n")
+		writeFile(repo, "tools/scripts/runner-setup.sh", "#!/bin/sh\nset -eu\nif [ -f sub/helper.sh ]; then sh sub/helper.sh; fi\nprintf 'hook-ran\\n' >> "+hookSentinel+"\n")
+		runWorkflowSourceGit(t, repo, "-c", "protocol.file.allow=always", "submodule", "add", subRepo, "sub")
+		runWorkflowSourceGit(t, repo, "add", "WORKFLOW.md", "tools/scripts/runner-setup.sh", ".gitmodules", "sub")
+		runWorkflowSourceGit(t, repo, "commit", "-m", "commit initial submodule")
+		baseHead := strings.TrimSpace(runWorkflowSourceGit(t, repo, "rev-parse", "HEAD"))
+
+		writeFile(subRepo, "helper.sh", "#!/bin/sh\nprintf 'v2\\n'\n")
+		runWorkflowSourceGit(t, subRepo, "add", "helper.sh")
+		runWorkflowSourceGit(t, subRepo, "commit", "-m", "advance submodule helper")
+		missingSubOID := strings.TrimSpace(runWorkflowSourceGit(t, subRepo, "rev-parse", "HEAD"))
+
+		runWorkflowSourceGit(t, repo, "checkout", "-b", "selected-missing-sub")
+		runWorkflowSourceGit(t, repo, "update-index", "--cacheinfo", "160000,"+missingSubOID+",sub")
+		runWorkflowSourceGit(t, repo, "commit", "-m", "advance submodule gitlink to unfetched commit")
+		runWorkflowSourceGit(t, repo, "checkout", baseHead)
+
+		cfg := globalconfig.Project{
+			ID:          "project-unavailable-submodule-commit",
+			Workdir:     repo,
+			Workflow:    "WORKFLOW.md",
+			WorkflowRef: "selected-missing-sub",
+		}
+		localStore := &memoryRunnerSetupStore{}
+		setup := NewRunnerSetup("runner-one", localStore, nil)
+
+		err := setup.Prepare(t.Context(), cfg)
+		if err == nil {
+			t.Fatal("Prepare() succeeded despite unavailable selected submodule commit")
+		}
+		if !strings.Contains(err.Error(), "sub") || !strings.Contains(err.Error(), missingSubOID) {
+			t.Fatalf("Prepare() error = %q, want submodule path and missing commit %s", err.Error(), missingSubOID)
+		}
+		if _, statErr := os.Stat(hookSentinel); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("hook executed despite unavailable submodule commit (stat err = %v)", statErr)
+		}
+		if recordedHash, hashErr := localStore.ProjectRunnerSetupHash(t.Context(), "runner-one", cfg.ID); hashErr != nil || recordedHash != "" {
+			t.Fatalf("setup hash recorded despite unavailable submodule commit: %q (err=%v)", recordedHash, hashErr)
+		}
+	})
+
 	t.Run("cleanup failure preserves unrelated worktree registration", func(t *testing.T) {
 		repo := initWorkflowSourceRepo(t)
 		if err := os.WriteFile(filepath.Join(repo, "base.txt"), []byte("base\n"), 0o600); err != nil {
@@ -1933,6 +1993,21 @@ func TestRunnerSetupRetainsBoundedRedactedDiagnostics(t *testing.T) {
 				name:      "MYSQL_PWD environment assignment",
 				payload:   "MYSQL_PWD=fixture\nError: MODULE_NOT_FOUND\n",
 				forbidden: []string{"fixture"},
+			},
+			{
+				name:      "shell xtrace printf short password",
+				script:    "set -x\nPASSWORD='short-trace-pw'\nprintf '%s\\n' \"$PASSWORD\" | cat >/dev/null\necho 'Error: MODULE_NOT_FOUND' >&2\nexit 1\n",
+				forbidden: []string{"short-trace-pw"},
+			},
+			{
+				name:      "shell xtrace printf multiline password",
+				script:    "set -x\nPASSWORD='trace-line-one\ntrace-line-two'\nprintf '%s\\n' \"$PASSWORD\" | cat >/dev/null\necho 'Error: MODULE_NOT_FOUND' >&2\nexit 1\n",
+				forbidden: []string{"trace-line-one", "trace-line-two"},
+			},
+			{
+				name:      "shell xtrace nested subshell printf short password",
+				script:    "set -x\nPASSWORD='nested-pw'\n(printf '%s\\n' \"$PASSWORD\" | cat >/dev/null)\necho 'Error: MODULE_NOT_FOUND' >&2\nexit 1\n",
+				forbidden: []string{"nested-pw"},
 			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {

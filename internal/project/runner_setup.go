@@ -67,6 +67,9 @@ type runnerSetupOutput struct {
 	data                   []byte
 	pending                []byte
 	inPEM                  bool
+	inShellTrace           bool
+	shellTraceQuote        byte
+	shellTraceEscaped      bool
 	secretQuote            byte
 	secretEscaped          bool
 	secretTail             bool
@@ -557,12 +560,74 @@ func leadingIndent(buf []byte) int {
 	return i
 }
 
+func isRunnerSetupShellTraceLine(line []byte) bool {
+	i := 0
+	for i < len(line) && line[i] == '+' {
+		i++
+	}
+	return i > 0 && i < len(line) && (line[i] == ' ' || line[i] == '\t')
+}
+
+func (b *runnerSetupOutput) atPlainLineStart() bool {
+	return !b.inPEM && b.secretQuote == 0 && !b.secretTail && b.secretContainerDepth == 0 && !b.secretValuePending && !b.secretPlainScalar && !b.secretBlockActive && !b.secretBlockSkipLine
+}
+
+func (b *runnerSetupOutput) consumeShellTrace(buf []byte) []byte {
+	for i, c := range buf {
+		if b.shellTraceQuote != 0 {
+			if b.shellTraceQuote == '"' {
+				if b.shellTraceEscaped {
+					b.shellTraceEscaped = false
+					continue
+				}
+				if c == '\\' {
+					b.shellTraceEscaped = true
+					continue
+				}
+			}
+			if c == b.shellTraceQuote {
+				b.shellTraceQuote = 0
+			}
+			continue
+		}
+		if b.shellTraceEscaped {
+			b.shellTraceEscaped = false
+			if c == '\n' {
+				b.inShellTrace = false
+				return buf[i+1:]
+			}
+			continue
+		}
+		switch c {
+		case '\\':
+			b.shellTraceEscaped = true
+		case '\'', '"':
+			b.shellTraceQuote = c
+		case '\n':
+			b.inShellTrace = false
+			return buf[i+1:]
+		}
+	}
+	return nil
+}
+
 func (b *runnerSetupOutput) processLine(line []byte) {
 	if !b.midLine {
 		b.lineIndent = leadingIndent(line)
+		if !b.inShellTrace && b.atPlainLineStart() && isRunnerSetupShellTraceLine(line) {
+			b.inShellTrace = true
+			b.shellTraceQuote = 0
+			b.shellTraceEscaped = false
+		}
 	}
-	rem := b.consumeSecrets(line)
-	if !b.inPEM && b.secretQuote == 0 && !b.secretTail && b.secretContainerDepth == 0 && !b.secretValuePending && !b.secretPlainScalar && !b.secretBlockActive && !b.secretBlockSkipLine && len(rem) > 0 {
+	rem := line
+	if b.inShellTrace {
+		rem = b.consumeShellTrace(rem)
+	}
+	if len(rem) > 0 {
+		rem = b.consumeSecrets(rem)
+	}
+	if b.atPlainLineStart() && !b.inShellTrace && len(rem) > 0 {
 		b.appendRing(rem)
 	}
 	if len(line) > 0 && line[len(line)-1] == '\n' {
@@ -574,15 +639,26 @@ func (b *runnerSetupOutput) processLine(line []byte) {
 func (b *runnerSetupOutput) flushOversizedPending() {
 	if !b.midLine {
 		b.lineIndent = leadingIndent(b.pending)
+		if !b.inShellTrace && b.atPlainLineStart() && isRunnerSetupShellTraceLine(b.pending) {
+			b.inShellTrace = true
+			b.shellTraceQuote = 0
+			b.shellTraceEscaped = false
+		}
 		b.midLine = true
 	}
-	rem := b.consumeSecrets(b.pending)
+	rem := b.pending
+	if b.inShellTrace {
+		rem = b.consumeShellTrace(rem)
+	}
+	if len(rem) > 0 {
+		rem = b.consumeSecrets(rem)
+	}
 	if len(rem) <= runnerSetupOutputLimit {
 		b.pending = append(b.pending[:0], rem...)
 		return
 	}
 	flush := len(rem) - runnerSetupPEMMarkerOverlap
-	if !b.inPEM && b.secretQuote == 0 && !b.secretTail && b.secretContainerDepth == 0 && !b.secretValuePending && !b.secretPlainScalar && !b.secretBlockActive && !b.secretBlockSkipLine {
+	if b.atPlainLineStart() && !b.inShellTrace {
 		b.appendRing(rem[:flush])
 	}
 	b.pending = append(b.pending[:0], rem[flush:]...)
@@ -629,6 +705,9 @@ func (b *runnerSetupOutput) String() string {
 		data:                   append([]byte(nil), b.data...),
 		pending:                append([]byte(nil), b.pending...),
 		inPEM:                  b.inPEM,
+		inShellTrace:           b.inShellTrace,
+		shellTraceQuote:        b.shellTraceQuote,
+		shellTraceEscaped:      b.shellTraceEscaped,
 		secretQuote:            b.secretQuote,
 		secretEscaped:          b.secretEscaped,
 		secretTail:             b.secretTail,
@@ -1330,7 +1409,7 @@ func materializeRunnerSetupSubmodules(ctx context.Context, parentSourceDir, pare
 		}
 		subGitDir := resolveRunnerSetupSubmoduleGitDir(ctx, parentSourceDir, parentGitDir, namesByPath[entry.relPath], entry.relPath, entry.oid)
 		if subGitDir == "" {
-			continue
+			return fmt.Errorf("submodule %q commit %s is unavailable in local repository", entry.relPath, entry.oid)
 		}
 		targetDir := filepath.Join(resolvedTargetRoot, relOS)
 		if info, lstatErr := os.Lstat(targetDir); lstatErr == nil {
