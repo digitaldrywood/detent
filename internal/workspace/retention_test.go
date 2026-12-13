@@ -1673,6 +1673,173 @@ func TestRetentionRetiresOwnedWorktreeAfterGitRemovalFailure(t *testing.T) {
 		}
 	})
 
+	t.Run("retires after restart with full page of clean tracked worker-tmp children", func(t *testing.T) {
+		t.Parallel()
+		backend := retentionBackend(t)
+		addPaths := make([]string, 0, maxScratchChildScans)
+		for i := range maxScratchChildScans {
+			rel := filepath.Join(".detent", "worker-tmp", fmt.Sprintf("tracked-%02d.txt", i))
+			full := filepath.Join(backend.sourceRoot, rel)
+			if err := os.MkdirAll(filepath.Dir(full), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(full, []byte(fmt.Sprintf("published child %02d\n", i)), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			addPaths = append(addPaths, filepath.ToSlash(rel))
+		}
+		runGit(t, backend.sourceRoot, append([]string{"add", "-f"}, addPaths...)...)
+		runGit(t, backend.sourceRoot, "commit", "-m", "add full page of published worker-tmp children")
+		attachBareOrigin(t, backend.sourceRoot)
+		t.Cleanup(func() { _ = os.RemoveAll(workerScratchGroup(backend.root)) })
+
+		issue := Issue{ID: "wi_full_page_tracked", Identifier: "repo#104"}
+		info, err := backend.Create(t.Context(), issue)
+		if err != nil {
+			t.Fatal(err)
+		}
+		record, err := backend.readOwnershipRecord(cleanupOwnershipRecordRelativePath(info.Path))
+		if err != nil {
+			t.Fatalf("readOwnershipRecord() error = %v", err)
+		}
+		scratchPath, err := PrepareWorkerScratch(t.Context(), info.Path)
+		if err != nil {
+			t.Fatalf("PrepareWorkerScratch() error = %v", err)
+		}
+		retentionFixture(t, filepath.Join(scratchPath, "job.tmp"), now.Add(-2*time.Hour))
+		breakWorktreeAdminHead(t, record.WorktreeGitDir)
+
+		workerTmpDir := filepath.Clean(filepath.Join(info.Path, ".detent", "worker-tmp"))
+		liveAttemptDir := filepath.Join(workerTmpDir, "attempt-live")
+		retentionFixture(t, filepath.Join(liveAttemptDir, "live.tmp"), now.Add(-2*time.Hour))
+
+		var logs bytes.Buffer
+		restarted, err := NewLocalGit(LocalGitOptions{
+			Root:       backend.root,
+			SourceRoot: backend.sourceRoot,
+			AutoBranch: true,
+			Logger:     slog.New(slog.NewTextHandler(&logs, nil)),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		restarted.scanWorkspacePaths = func(context.Context, string) ([]int, error) { return nil, nil }
+		var pages []int
+		restarted.onRetentionDirPage = func(dir string, count int) {
+			if filepath.Clean(dir) == workerTmpDir {
+				pages = append(pages, count)
+			}
+		}
+
+		var liveTerminal bool
+		makeReq := func(at time.Time) RetentionRequest {
+			return RetentionRequest{
+				Now: at,
+				Completed: func(context.Context, []Issue) (map[string]time.Time, error) {
+					return map[string]time.Time{issue.ID: now.Add(-2 * time.Hour)}, nil
+				},
+				ScratchState: func(_ context.Context, path string) (bool, bool, error) {
+					if filepath.Clean(path) == filepath.Clean(liveAttemptDir) {
+						return true, liveTerminal, nil
+					}
+					return true, true, nil
+				},
+			}
+		}
+
+		// While attempt-live is nonterminal, bounded passes must preserve the checkout across full pages.
+		for pass := 1; pass <= 2; pass++ {
+			totals, sweepErr := restarted.SweepRetention(t.Context(), makeReq(now))
+			if sweepErr != nil {
+				t.Fatalf("live pass %d error = %v", pass, sweepErr)
+			}
+			if totals.Workspaces.Count != 0 || totals.Ownership.Count != 0 {
+				t.Fatalf("live pass %d unexpectedly retired checkout: %+v", pass, totals)
+			}
+		}
+		if _, err := os.Stat(info.Path); err != nil {
+			t.Fatalf("checkout removed while attempt-live was nonterminal: %v", err)
+		}
+		if _, err := os.Stat(record.WorktreeGitDir); err != nil {
+			t.Fatalf("git registration removed while attempt-live was nonterminal: %v", err)
+		}
+
+		// Clear the nonterminal attempt and restart with exactly maxScratchChildScans clean tracked children.
+		if err := os.RemoveAll(liveAttemptDir); err != nil {
+			t.Fatal(err)
+		}
+		scratchPath, err = PrepareWorkerScratch(t.Context(), info.Path)
+		if err != nil {
+			t.Fatalf("PrepareWorkerScratch() error = %v", err)
+		}
+		retentionFixture(t, filepath.Join(scratchPath, "job.tmp"), now.Add(-2*time.Hour))
+		liveTerminal = true
+		logs.Reset()
+		pages = nil
+		restarted, err = NewLocalGit(LocalGitOptions{
+			Root:       backend.root,
+			SourceRoot: backend.sourceRoot,
+			AutoBranch: true,
+			Logger:     slog.New(slog.NewTextHandler(&logs, nil)),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		restarted.scanWorkspacePaths = func(context.Context, string) ([]int, error) { return nil, nil }
+		restarted.onRetentionDirPage = func(dir string, count int) {
+			if filepath.Clean(dir) == workerTmpDir {
+				pages = append(pages, count)
+			}
+		}
+
+		var totalWorkspaces, totalAttempts, totalOwnership int
+		var totalWorkspaceBytes, totalAttemptBytes int64
+		for pass := 1; pass <= 3; pass++ {
+			totals, sweepErr := restarted.SweepRetention(t.Context(), makeReq(now))
+			if sweepErr != nil {
+				t.Fatalf("clean pass %d error = %v", pass, sweepErr)
+			}
+			totalWorkspaces += totals.Workspaces.Count
+			totalWorkspaceBytes += totals.Workspaces.Bytes
+			totalAttempts += totals.Attempts.Count
+			totalAttemptBytes += totals.Attempts.Bytes
+			totalOwnership += totals.Ownership.Count
+			if pass == 1 {
+				if _, err := os.Stat(info.Path); err != nil {
+					t.Fatalf("pass 1 should stay bounded to one page before retiring checkout: %v", err)
+				}
+			}
+			if _, err := os.Stat(info.Path); errors.Is(err, fs.ErrNotExist) {
+				break
+			}
+		}
+		if len(pages) < 2 {
+			t.Fatalf("expected multiple bounded pages for full-page tracked worker-tmp, got %v", pages)
+		}
+		for idx, count := range pages {
+			if count > maxScratchChildScans {
+				t.Fatalf("page %d scanned %d children, exceeds bound %d (pages=%v)", idx+1, count, maxScratchChildScans, pages)
+			}
+		}
+		if _, err := os.Stat(info.Path); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("owned checkout with full page of tracked worker-tmp children still exists: %v", err)
+		}
+		if _, err := os.Stat(WorkerScratchRoot(info.Path)); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("job tmp still exists: %v", err)
+		}
+		if _, err := os.Stat(record.WorktreeGitDir); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("matching git registration still exists: %v", err)
+		}
+		if list := runGit(t, backend.sourceRoot, "worktree", "list", "--porcelain"); strings.Contains(list, filepath.Base(info.Path)) {
+			t.Fatalf("git worktree list still contains retired checkout: %s", list)
+		}
+		if totalWorkspaces != 1 || totalWorkspaceBytes == 0 || totalAttempts != 1 || totalAttemptBytes == 0 || totalOwnership != 1 {
+			t.Fatalf("unexpected local cleanup totals: workspaces=%d (%dB) attempts=%d (%dB) ownership=%d",
+				totalWorkspaces, totalWorkspaceBytes, totalAttempts, totalAttemptBytes, totalOwnership)
+		}
+		assertGitFailurePrecedesReclamation(t, logs.String())
+	})
+
 	t.Run("two-job fixture bounds work per pass, skips unremovable item, preserves foreign checkout, and progresses after condition clears", func(t *testing.T) {
 		t.Parallel()
 		var logs bytes.Buffer

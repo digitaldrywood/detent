@@ -28,8 +28,29 @@ const (
 )
 
 type retentionDirPager struct {
-	mu  sync.Mutex
-	dir *os.File
+	mu               sync.Mutex
+	dir              *os.File
+	scratchClean     bool
+	scratchProtected bool
+}
+
+func (p *retentionDirPager) scratchState() (bool, bool) {
+	if p == nil {
+		return false, false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.scratchClean, p.scratchProtected
+}
+
+func (p *retentionDirPager) setScratchState(clean, protected bool) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	p.scratchClean = clean
+	p.scratchProtected = protected
+	p.mu.Unlock()
 }
 
 func (p *retentionDirPager) nextPage(root *os.Root, relPath string, limit int, wrap bool) ([]fs.DirEntry, bool, bool, error) {
@@ -48,6 +69,8 @@ func (p *retentionDirPager) nextPage(root *os.Root, relPath string, limit int, w
 			return nil, false, false, err
 		}
 		p.dir = dir
+		p.scratchClean = false
+		p.scratchProtected = false
 	}
 	entries, err := p.dir.ReadDir(limit)
 	if err != nil && !errors.Is(err, io.EOF) {
@@ -72,6 +95,8 @@ func (p *retentionDirPager) nextPage(root *os.Root, relPath string, limit int, w
 			return nil, false, false, openErr
 		}
 		p.dir = dir
+		p.scratchClean = false
+		p.scratchProtected = false
 		reused = false
 		entries, err = p.dir.ReadDir(limit)
 		if err != nil && !errors.Is(err, io.EOF) {
@@ -1139,6 +1164,8 @@ func (p *retentionDirPager) close() error {
 	}
 	err := p.dir.Close()
 	p.dir = nil
+	p.scratchClean = false
+	p.scratchProtected = false
 	return err
 }
 
@@ -1340,12 +1367,15 @@ func (l *LocalGit) sweepScratchParents(ctx context.Context, root *os.Root, base,
 			limit = *scratchBudget
 		}
 		fullParent := filepath.Join(base, parent.relPath)
-		attempts, _, eof, err := l.scratchBasePager(fullParent).nextPage(root, filepath.ToSlash(parent.relPath), limit, false)
+		pager := l.scratchBasePager(fullParent)
+		attempts, _, eof, err := pager.nextPage(root, filepath.ToSlash(parent.relPath), limit, false)
 		if l.onRetentionDirPage != nil {
 			l.onRetentionDirPage(fullParent, len(attempts))
 		}
 		if eof || err != nil {
 			l.releaseScratchPager(fullParent)
+		} else {
+			pager.setScratchState(false, false)
 		}
 		if errors.Is(err, fs.ErrNotExist) {
 			continue

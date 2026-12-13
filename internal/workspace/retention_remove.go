@@ -1661,10 +1661,12 @@ func (l *LocalGit) removeOwnedWorkspaceScratchRootWithState(ctx context.Context,
 	if scratchBudget != nil && *scratchBudget < limit {
 		limit = *scratchBudget
 	}
-	entries, reused, eof, err := l.scratchBasePager(fullDir).nextPage(parentRoot, filepath.ToSlash(relDir), limit, false)
+	pager := l.scratchBasePager(fullDir)
+	entries, reused, eof, err := pager.nextPage(parentRoot, filepath.ToSlash(relDir), limit, false)
 	if l.onRetentionDirPage != nil {
 		l.onRetentionDirPage(fullDir, len(entries))
 	}
+	prevClean, prevProtected := pager.scratchState()
 	if eof || err != nil {
 		l.releaseScratchPager(fullDir)
 	}
@@ -1724,6 +1726,11 @@ func (l *LocalGit) removeOwnedWorkspaceScratchRootWithState(ctx context.Context,
 			failures = append(failures, removeErr)
 		}
 	}
+	cycleClean := !entryPending && (!reused || prevClean)
+	cycleProtected := preservedTracked || (reused && prevProtected)
+	if !eof {
+		pager.setScratchState(cycleClean, cycleProtected)
+	}
 	if entryPending {
 		return true, false, errors.Join(failures...)
 	}
@@ -1740,15 +1747,18 @@ func (l *LocalGit) removeOwnedWorkspaceScratchRootWithState(ctx context.Context,
 		}
 		l.releaseScratchPager(fullDir)
 	} else if reused {
-		if len(protectedChildren) > 0 {
-			return true, false, errors.Join(failures...)
-		}
-		empty, emptyErr := dirEmpty(parentRoot, relDir)
-		if emptyErr != nil {
-			return true, false, errors.Join(append(failures, emptyErr)...)
-		}
-		if !empty {
-			return true, false, errors.Join(failures...)
+		if cycleProtected {
+			if !cycleClean {
+				return true, false, errors.Join(failures...)
+			}
+		} else {
+			empty, emptyErr := dirEmpty(parentRoot, relDir)
+			if emptyErr != nil {
+				return true, false, errors.Join(append(failures, emptyErr)...)
+			}
+			if !empty {
+				return true, false, errors.Join(failures...)
+			}
 		}
 	}
 	pids, scanErr := scanOwnedWorkspaceProcessIDs(ctx, fullDir, l.scanWorkspacePaths)
@@ -1758,7 +1768,7 @@ func (l *LocalGit) removeOwnedWorkspaceScratchRootWithState(ctx context.Context,
 	if len(pids) > 0 {
 		return true, false, errors.Join(failures...)
 	}
-	if preservedTracked {
+	if cycleProtected {
 		return false, false, errors.Join(failures...)
 	}
 	if removeErr := parentRoot.Remove(relDir); removeErr != nil && !errors.Is(removeErr, fs.ErrNotExist) {
