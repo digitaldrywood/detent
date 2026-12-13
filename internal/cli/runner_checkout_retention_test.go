@@ -2210,8 +2210,12 @@ func TestRunnerProjectsProvisionDetachAndRestart(t *testing.T) {
 				return err
 			}
 			subAppliedMu.Lock()
-			defer subAppliedMu.Unlock()
-			if len(subApplied.Projects) != 1 || canonicalCheckoutPath(subApplied.Projects[0].Workdir) != canonicalCheckoutPath(sharedWorkdir) {
+			adopted := len(subApplied.Projects) == 1 && canonicalCheckoutPath(subApplied.Projects[0].Workdir) == canonicalCheckoutPath(sharedWorkdir)
+			subAppliedMu.Unlock()
+			subProjects.mu.Lock()
+			preparing := len(subProjects.preparing)
+			subProjects.mu.Unlock()
+			if !adopted || preparing > 0 {
 				return errors.New("waiting for prj_adopt_b to adopt sharedWorkdir")
 			}
 			return nil
