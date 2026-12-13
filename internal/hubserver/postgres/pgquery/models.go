@@ -4468,6 +4468,7 @@ type ProjectOnboardingPage struct {
 	PageRunnersItemLocalChecksValueBackendS605ef26c606d9b86   []string
 	PageRunnersItemLocalChecksValueBackendSignIn              []int64
 	PageRunnersItemRunnerCheckOnly                            []bool
+	PageRunnersItemRunnerAntigravityHome                      []string
 }
 
 type ProjectOnboardingPageAccess struct {
@@ -5248,6 +5249,7 @@ type RunnerIdentity struct {
 	CapacityRequestRevision    string
 	CapacityRequestLimit       int32
 	CapacityRequestBackend     string
+	AntigravityHome            string
 }
 
 type RunnerIdentityEvent struct {
