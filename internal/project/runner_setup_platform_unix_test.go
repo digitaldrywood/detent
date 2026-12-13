@@ -1218,6 +1218,72 @@ func TestRunnerSetupSelectedCheckoutAndReuse(t *testing.T) {
 		}
 	})
 
+	t.Run("workdir below checkout root with embedded submodule gitdir", func(t *testing.T) {
+		writeFile := func(dir, rel, content string) {
+			t.Helper()
+			full := filepath.Join(dir, rel)
+			if err := os.MkdirAll(filepath.Dir(full), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		subRepo := initWorkflowSourceRepo(t)
+		sentinel := filepath.Join(t.TempDir(), "embedded-submodule-helper-ran")
+		writeFile(subRepo, "helper.sh", "#!/bin/sh\nset -eu\ncat package.json >> "+sentinel+"\nprintf '\\n' >> "+sentinel+"\n")
+		runWorkflowSourceGit(t, subRepo, "add", "helper.sh")
+		runWorkflowSourceGit(t, subRepo, "commit", "-m", "commit embedded submodule helper")
+
+		repo := initWorkflowSourceRepo(t)
+		if err := os.MkdirAll(filepath.Join(repo, "vendor"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		runWorkflowSourceGit(t, repo, "clone", subRepo, filepath.Join(repo, "vendor", "helper"))
+		subGitInfo, statErr := os.Stat(filepath.Join(repo, "vendor", "helper", ".git"))
+		if statErr != nil || !subGitInfo.IsDir() {
+			t.Fatalf("expected embedded submodule .git directory, info=%v err=%v", subGitInfo, statErr)
+		}
+		if _, modErr := os.Stat(filepath.Join(repo, ".git", "modules")); !errors.Is(modErr, os.ErrNotExist) {
+			t.Fatalf("expected no .git/modules entry in superproject, stat err = %v", modErr)
+		}
+
+		writeFile(repo, "WORKFLOW.md", "---\ntracker:\n  kind: hub_native\nhooks:\n  runner_setup: tools/scripts/runner-setup.sh\n  shell: sh\n---\nRun work.\n")
+		writeFile(repo, "package.json", `{"name":"example","version":"4.0.0"}`)
+		writeFile(repo, "tools/scripts/runner-setup.sh", "#!/bin/sh\nset -eu\nsh vendor/helper/helper.sh\n")
+		runWorkflowSourceGit(t, repo, "add", "WORKFLOW.md", "package.json", "tools/scripts/runner-setup.sh", "vendor/helper")
+		runWorkflowSourceGit(t, repo, "commit", "-m", "commit hook using embedded submodule helper")
+
+		workspacesDir := filepath.Join(repo, "workspaces")
+		if err := os.MkdirAll(filepath.Join(workspacesDir, "active-issue"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+
+		cfg := globalconfig.Project{
+			ID:          "project-subdir-workdir-embedded-submodule",
+			Workdir:     workspacesDir,
+			Workflow:    "WORKFLOW.md",
+			WorkflowRef: "HEAD",
+		}
+		localStore := &memoryRunnerSetupStore{}
+		setup := NewRunnerSetup("runner-one", localStore, nil)
+
+		if err := setup.Prepare(t.Context(), cfg); err != nil {
+			t.Fatalf("Prepare() error = %v", err)
+		}
+		wantOutput := `{"name":"example","version":"4.0.0"}` + "\n"
+		if got, readErr := os.ReadFile(sentinel); readErr != nil || string(got) != wantOutput {
+			t.Fatalf("embedded submodule helper output = %q, err = %v; want %q", got, readErr, wantOutput)
+		}
+		if err := setup.Prepare(t.Context(), cfg); err != nil {
+			t.Fatalf("second Prepare() error = %v", err)
+		}
+		if got, readErr := os.ReadFile(sentinel); readErr != nil || string(got) != wantOutput {
+			t.Fatalf("hook ran again on unchanged reuse: output = %q, err = %v", got, readErr)
+		}
+	})
+
 	t.Run("deeply nested locally available submodules", func(t *testing.T) {
 		writeFile := func(dir, rel, content string) {
 			t.Helper()
@@ -2886,6 +2952,94 @@ func TestRunnerSetupRetainsBoundedRedactedDiagnostics(t *testing.T) {
 		}
 		if !strings.Contains(logText, "git rev-parse") || !strings.Contains(logText, `"attribution":"instance"`) {
 			t.Fatalf("log missing git operation or instance attribution: %s", logText)
+		}
+	})
+
+	t.Run("missing hook path diagnostic is bounded and secret-safe", func(t *testing.T) {
+		longMissing := "tools/" + strings.Repeat("segment/", 80) + "setup.sh"
+		secretMissing := "tools/bearer_" + githubToken + "_secretpath42/setup.sh"
+		cases := []struct {
+			name      string
+			script    string
+			wantLabel string
+			forbidden []string
+		}{
+			{
+				name:      "oversized missing hook path",
+				script:    longMissing,
+				wantLabel: "[redacted]",
+				forbidden: []string{strings.Repeat("segment/", 20), longMissing},
+			},
+			{
+				name:      "credential-bearing missing hook path",
+				script:    secretMissing,
+				wantLabel: "[redacted]",
+				forbidden: []string{githubToken, "secretpath42", secretMissing},
+			},
+			{
+				name:      "safe missing hook path",
+				script:    "tools/scripts/missing-setup.sh",
+				wantLabel: "tools/scripts/missing-setup.sh",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				repo := initWorkflowSourceRepo(t)
+				workflowBody := "---\ntracker:\n  kind: hub_native\nhooks:\n  runner_setup: " + tc.script + "\n  shell: sh\n---\nRun work.\n"
+				if err := os.WriteFile(filepath.Join(repo, "WORKFLOW.md"), []byte(workflowBody), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				runWorkflowSourceGit(t, repo, "add", "WORKFLOW.md")
+				runWorkflowSourceGit(t, repo, "commit", "-m", "configure missing runner_setup")
+				headRev := strings.TrimSpace(runWorkflowSourceGit(t, repo, "rev-parse", "HEAD"))
+
+				var logs bytes.Buffer
+				logger := slog.New(slog.NewJSONHandler(&logs, nil))
+				setup := NewRunnerSetup("runner-diag-missing-hook", nil, logger)
+				cfg := globalconfig.Project{
+					ID:          "project-diag-missing-hook",
+					Workdir:     repo,
+					Workflow:    "WORKFLOW.md",
+					WorkflowRef: "HEAD",
+				}
+
+				err := setup.Prepare(t.Context(), cfg)
+				if err == nil {
+					t.Fatal("expected missing runner_setup failure")
+				}
+				msg := err.Error()
+				logText := logs.String()
+				wantFragment := "runner project setup " + tc.wantLabel + " not found in revision " + headRev
+				if !strings.Contains(msg, wantFragment) {
+					t.Fatalf("error = %q, want %q", msg, wantFragment)
+				}
+				if !strings.Contains(logText, wantFragment) || !strings.Contains(logText, `"attribution":"instance"`) {
+					t.Fatalf("log = %s, want %q and instance attribution", logText, wantFragment)
+				}
+				if len(msg) > 512 {
+					t.Fatalf("error not bounded: len=%d msg=%q", len(msg), msg)
+				}
+				if len(logText) > 1024 {
+					t.Fatalf("log not bounded: len=%d log=%s", len(logText), logText)
+				}
+				problems := runnerauth.WorkflowLoadProblems(cfg.ID, err)
+				wantProblemFragment := "runner project setup " + tc.wantLabel + " not found in revision "
+				if len(problems) != 1 || !strings.Contains(problems[0].ErrorOutput, wantProblemFragment) {
+					t.Fatalf("reported problem missing diagnostic: %+v", problems)
+				}
+				for _, forbidden := range tc.forbidden {
+					if strings.Contains(msg, forbidden) {
+						t.Fatalf("error leaked %q: %q", forbidden, msg)
+					}
+					if strings.Contains(logText, forbidden) {
+						t.Fatalf("log leaked %q: %s", forbidden, logText)
+					}
+					if strings.Contains(problems[0].ErrorOutput, forbidden) {
+						t.Fatalf("reported problem leaked %q: %+v", forbidden, problems)
+					}
+				}
+			})
 		}
 	})
 }

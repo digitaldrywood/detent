@@ -1584,6 +1584,7 @@ func (s *RunnerSetup) Prepare(ctx context.Context, cfg globalconfig.Project) (er
 		marker             string
 		managedMarkerName  string
 		gitCommonDir       string
+		sourceCheckoutRoot string
 		managedWorktreeDir string
 		execDir            string
 		cleanup            func()
@@ -1595,7 +1596,8 @@ func (s *RunnerSetup) Prepare(ctx context.Context, cfg globalconfig.Project) (er
 		if err != nil {
 			return fmt.Errorf("resolve runner project repository: %w", err)
 		}
-		content, err = readRunnerSetupFromRevision(ctx, repoDir, gitCommonDir, workflow.Definition.Revision, hooks.RunnerSetup)
+		sourceCheckoutRoot = runnerSetupCheckoutRoot(ctx, repoDir)
+		content, err = readRunnerSetupFromRevision(ctx, sourceCheckoutRoot, gitCommonDir, workflow.Definition.Revision, hooks.RunnerSetup)
 		if err != nil {
 			return fmt.Errorf("read runner project setup from workflow ref: %w", err)
 		}
@@ -1616,12 +1618,14 @@ func (s *RunnerSetup) Prepare(ctx context.Context, cfg globalconfig.Project) (er
 				if headRev == "" {
 					return errors.New("resolve runner project revision: empty revision")
 				}
-				revContent, revErr := readRunnerSetupFromRevision(ctx, sourceDir, commonDir, headRev, hooks.RunnerSetup)
+				checkoutRoot := runnerSetupCheckoutRoot(ctx, sourceDir)
+				revContent, revErr := readRunnerSetupFromRevision(ctx, checkoutRoot, commonDir, headRev, hooks.RunnerSetup)
 				if revErr != nil {
 					return fmt.Errorf("read runner project setup from revision: %w", revErr)
 				}
 				useRevisionCheckout = true
 				repoDir = sourceDir
+				sourceCheckoutRoot = checkoutRoot
 				gitCommonDir = commonDir
 				hashRevision = headRev
 				content = revContent
@@ -1669,7 +1673,7 @@ func (s *RunnerSetup) Prepare(ctx context.Context, cfg globalconfig.Project) (er
 	}
 
 	if useRevisionCheckout {
-		execDir, cleanup, err = prepareRunnerSetupRevisionCheckout(ctx, repoDir, gitCommonDir, managedWorktreeDir, hashRevision, hooks.RunnerSetup, s.logger)
+		execDir, cleanup, err = prepareRunnerSetupRevisionCheckout(ctx, repoDir, sourceCheckoutRoot, gitCommonDir, managedWorktreeDir, hashRevision, hooks.RunnerSetup, s.logger)
 		if err != nil {
 			return err
 		}
@@ -1690,7 +1694,8 @@ func (s *RunnerSetup) Prepare(ctx context.Context, cfg globalconfig.Project) (er
 	output := newRunnerSetupOutput(cmd.Env)
 	cmd.Stdout = output
 	cmd.Stderr = output
-	s.logger.Info("running runner project setup", "runner_id", s.runnerID, "project_id", cfg.ID, "script", hooks.RunnerSetup, "content_hash", hash)
+	scriptLabel := runnerSetupSafePathLabel(hooks.RunnerSetup)
+	s.logger.Info("running runner project setup", "runner_id", s.runnerID, "project_id", cfg.ID, "script", scriptLabel, "content_hash", hash)
 	err = procgroup.Start(cmd)
 	if err == nil {
 		err = procgroup.Wait(cmd)
@@ -1700,9 +1705,9 @@ func (s *RunnerSetup) Prepare(ctx context.Context, cfg globalconfig.Project) (er
 			err = setupCtx.Err()
 		}
 		if detail := extractRunnerSetupHookDiagnostic(sanitizeRunnerSetupOutput(output.String())); detail != "" {
-			return fmt.Errorf("runner project setup %s: %w: %s", hooks.RunnerSetup, err, detail)
+			return fmt.Errorf("runner project setup %s: %w: %s", scriptLabel, err, detail)
 		}
-		return fmt.Errorf("runner project setup %s: %w", hooks.RunnerSetup, err)
+		return fmt.Errorf("runner project setup %s: %w", scriptLabel, err)
 	}
 	if useRevisionCheckout {
 		if managedMarkerName != "" {
@@ -1763,6 +1768,24 @@ func runnerSetupGitToplevel(ctx context.Context, dir string) (string, error) {
 	return strings.TrimSpace(string(output)), nil
 }
 
+func runnerSetupCheckoutRoot(ctx context.Context, dir string) string {
+	topLevel, err := runnerSetupGitToplevel(ctx, dir)
+	if err != nil || topLevel == "" {
+		return ""
+	}
+	return filepath.Clean(topLevel)
+}
+
+func runnerSetupSafePathLabel(raw string) string {
+	s := filepath.ToSlash(strings.TrimSpace(raw))
+	if safe := runnerSetupSafeRelPath(s); safe != "" {
+		if sanitizeRunnerSetupOutput(safe) == safe {
+			return safe
+		}
+	}
+	return "[redacted]"
+}
+
 type runnerSetupTreeEntry struct {
 	mode string
 	kind string
@@ -1814,7 +1837,7 @@ func lookupRunnerSetupTreeEntry(ctx context.Context, gitDir, revision, treePath 
 	}
 	fields := strings.Fields(string(meta))
 	if len(fields) != 3 {
-		return runnerSetupTreeEntry{}, false, fmt.Errorf("unexpected git tree entry for %s", treePath)
+		return runnerSetupTreeEntry{}, false, fmt.Errorf("unexpected git tree entry for %s", runnerSetupSafePathLabel(treePath))
 	}
 	return runnerSetupTreeEntry{mode: fields[0], kind: fields[1], oid: fields[2]}, true, nil
 }
@@ -1824,6 +1847,7 @@ func readRunnerSetupFromRevision(ctx context.Context, repoDir, gitDir, revision,
 }
 
 func readRunnerSetupFromGitDir(ctx context.Context, sourceDir, gitDir, revision, subPath, script string, hops int) ([]byte, error) {
+	safeScript := runnerSetupSafePathLabel(script)
 	relPath := path.Clean(filepath.ToSlash(subPath))
 	if relPath == "" || relPath == "." || strings.HasPrefix(relPath, "/") || relPath == ".." || strings.HasPrefix(relPath, "../") {
 		return nil, errors.New("runner project setup must remain inside the repository")
@@ -1858,13 +1882,13 @@ func readRunnerSetupFromGitDir(ctx context.Context, sourceDir, gitDir, revision,
 			return nil, err
 		}
 		if !ok {
-			return nil, fmt.Errorf("runner project setup %s not found in revision %s", script, revision)
+			return nil, fmt.Errorf("runner project setup %s not found in revision %s", safeScript, revision)
 		}
 
 		if entry.mode == "120000" {
 			hops++
 			if hops > runnerSetupMaxSymlinkHops {
-				return nil, fmt.Errorf("resolve runner project setup %s: too many symbolic links", script)
+				return nil, fmt.Errorf("resolve runner project setup %s: too many symbolic links", safeScript)
 			}
 			targetBytes, err := runRunnerSetupGitCommand(ctx, nil, "--git-dir="+gitDir, "cat-file", "blob", entry.oid)
 			if err != nil {
@@ -1875,7 +1899,7 @@ func readRunnerSetupFromGitDir(ctx context.Context, sourceDir, gitDir, revision,
 				return nil, errors.New("runner project setup must remain inside the repository")
 			}
 			if strings.HasSuffix(target, "/") && !hasRemainingPathComponents(remaining) {
-				return nil, fmt.Errorf("runner project setup %s must be a file", script)
+				return nil, fmt.Errorf("runner project setup %s must be a file", safeScript)
 			}
 			targetParts := strings.Split(target, "/")
 			next := make([]string, 0, len(targetParts)+len(remaining))
@@ -1887,7 +1911,7 @@ func readRunnerSetupFromGitDir(ctx context.Context, sourceDir, gitDir, revision,
 
 		if !hasRemainingPathComponents(remaining) {
 			if entry.kind != "blob" {
-				return nil, fmt.Errorf("runner project setup %s must be a file", script)
+				return nil, fmt.Errorf("runner project setup %s must be a file", safeScript)
 			}
 			return runRunnerSetupGitCommand(ctx, nil, "--git-dir="+gitDir, "cat-file", "blob", entry.oid)
 		}
@@ -1908,12 +1932,12 @@ func readRunnerSetupFromGitDir(ctx context.Context, sourceDir, gitDir, revision,
 		}
 
 		if entry.kind != "tree" {
-			return nil, fmt.Errorf("runner project setup %s has non-directory path component %s", script, candidate)
+			return nil, fmt.Errorf("runner project setup %s has non-directory path component %s", safeScript, runnerSetupSafePathLabel(candidate))
 		}
 		resolved = append(resolved, comp)
 	}
 
-	return nil, fmt.Errorf("runner project setup %s must be a file", script)
+	return nil, fmt.Errorf("runner project setup %s must be a file", safeScript)
 }
 
 func hasRemainingPathComponents(parts []string) bool {
@@ -1939,7 +1963,7 @@ func runnerSetupManagedWorktreeDir(gitCommonDir, runnerID, projectID string) str
 	return filepath.Join(gitCommonDir, "detent-runner-setup-"+runnerSetupOwnerKey(runnerID, projectID))
 }
 
-func prepareRunnerSetupRevisionCheckout(ctx context.Context, repoDir, gitCommonDir, worktreeDir, revision, script string, logger *slog.Logger) (string, func(), error) {
+func prepareRunnerSetupRevisionCheckout(ctx context.Context, repoDir, sourceCheckoutRoot, gitCommonDir, worktreeDir, revision, script string, logger *slog.Logger) (string, func(), error) {
 	unlock, err := runnerSetupSourceLock(ctx, gitCommonDir)
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
@@ -1984,7 +2008,7 @@ func prepareRunnerSetupRevisionCheckout(ctx context.Context, repoDir, gitCommonD
 	ancestors := map[runnerSetupSubmoduleVisitKey]struct{}{
 		{gitDir: runnerSetupCanonicalPath(gitCommonDir), oid: revision}: {},
 	}
-	if err := materializeRunnerSetupSubmodules(ctx, repoDir, gitCommonDir, worktreeDir, revision, ancestors); err != nil {
+	if err := materializeRunnerSetupSubmodules(ctx, sourceCheckoutRoot, gitCommonDir, worktreeDir, revision, ancestors); err != nil {
 		cleanup()
 		return "", nil, fmt.Errorf("materialize runner project setup submodules: %w", err)
 	}
@@ -2497,7 +2521,11 @@ func validateRunnerSetupPath(dir, script string) (string, error) {
 	}
 	path, err := filepath.EvalSymlinks(filepath.Join(root, script))
 	if err != nil {
-		return "", fmt.Errorf("resolve runner project setup: %w", err)
+		var pathErr *os.PathError
+		if errors.As(err, &pathErr) && pathErr.Err != nil {
+			return "", fmt.Errorf("resolve runner project setup %s: %w", runnerSetupSafePathLabel(script), pathErr.Err)
+		}
+		return "", fmt.Errorf("resolve runner project setup %s: %w", runnerSetupSafePathLabel(script), err)
 	}
 	relative, err := filepath.Rel(root, path)
 	if err != nil || !filepath.IsLocal(relative) {
@@ -2513,7 +2541,11 @@ func runnerSetupLocalContent(dir, script string) (string, []byte, error) {
 	}
 	content, err := os.ReadFile(filepath.Join(root, script))
 	if err != nil {
-		return "", nil, fmt.Errorf("read runner project setup: %w", err)
+		var pathErr *os.PathError
+		if errors.As(err, &pathErr) && pathErr.Err != nil {
+			return "", nil, fmt.Errorf("read runner project setup %s: %w", runnerSetupSafePathLabel(script), pathErr.Err)
+		}
+		return "", nil, fmt.Errorf("read runner project setup %s: %w", runnerSetupSafePathLabel(script), err)
 	}
 	return root, content, nil
 }
