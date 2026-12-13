@@ -34,29 +34,29 @@ const (
 )
 
 type CheckoutIdentity struct {
-	Schema             int               `json:"schema"`
-	ProjectID          string            `json:"project_id,omitempty"`
-	Workdir            string            `json:"workdir"`
-	StagingDir         string            `json:"staging_dir,omitempty"`
-	PayloadIdentity    string            `json:"payload_identity,omitempty"`
-	Repository         string            `json:"repository,omitempty"`
-	ProvisionedTags    map[string]string `json:"provisioned_tags,omitempty"`
-	ProvisionedHooks   map[string]string `json:"provisioned_hooks,omitempty"`
-	ProvisionedExclude string            `json:"provisioned_exclude,omitempty"`
-	CreatedAt          time.Time         `json:"created_at"`
+	Schema           int               `json:"schema"`
+	ProjectID        string            `json:"project_id,omitempty"`
+	Workdir          string            `json:"workdir"`
+	StagingDir       string            `json:"staging_dir,omitempty"`
+	PayloadIdentity  string            `json:"payload_identity,omitempty"`
+	Repository       string            `json:"repository,omitempty"`
+	ProvisionedTags  map[string]string `json:"provisioned_tags,omitempty"`
+	ProvisionedHooks map[string]string `json:"provisioned_hooks,omitempty"`
+	ProvisionedInfo  map[string]string `json:"provisioned_info,omitempty"`
+	CreatedAt        time.Time         `json:"created_at"`
 }
 
 type checkoutProvisionedMetadata struct {
-	tags    map[string]string
-	hooks   map[string]string
-	exclude string
+	tags  map[string]string
+	hooks map[string]string
+	info  map[string]string
 }
 
 func (id CheckoutIdentity) provisionedMetadata() checkoutProvisionedMetadata {
 	return checkoutProvisionedMetadata{
-		tags:    id.ProvisionedTags,
-		hooks:   id.ProvisionedHooks,
-		exclude: id.ProvisionedExclude,
+		tags:  id.ProvisionedTags,
+		hooks: id.ProvisionedHooks,
+		info:  id.ProvisionedInfo,
 	}
 }
 
@@ -67,7 +67,7 @@ func checkoutIdentitiesMatch(a, b CheckoutIdentity) bool {
 		a.CreatedAt.Equal(b.CreatedAt) &&
 		maps.Equal(a.ProvisionedTags, b.ProvisionedTags) &&
 		maps.Equal(a.ProvisionedHooks, b.ProvisionedHooks) &&
-		a.ProvisionedExclude == b.ProvisionedExclude
+		maps.Equal(a.ProvisionedInfo, b.ProvisionedInfo)
 }
 
 type ProjectCheckoutRetention struct {
@@ -138,9 +138,9 @@ func WriteCheckoutStagingIdentityForPayload(stagingDir, workdir, projectID, repo
 }
 
 var (
-	errCheckoutNotGitDir     = errors.New("checkout is not a git directory")
-	errCheckoutNoHooksDir    = errors.New("checkout has no hooks directory")
-	errCheckoutNoExcludeFile = errors.New("checkout has no exclude file")
+	errCheckoutNotGitDir  = errors.New("checkout is not a git directory")
+	errCheckoutNoHooksDir = errors.New("checkout has no hooks directory")
+	errCheckoutNoInfoDir  = errors.New("checkout has no info directory")
 )
 
 func WriteCheckoutIdentity(ctx context.Context, checkoutDir, workdir, projectID, repository string) error {
@@ -195,23 +195,23 @@ func WriteCheckoutIdentityForPayload(ctx context.Context, checkoutDir, workdir, 
 	if err != nil && !errors.Is(err, errCheckoutNoHooksDir) {
 		return err
 	}
-	provisionedExclude, err := readCheckoutProvisionedExclude(gitDir)
-	if err != nil && !errors.Is(err, errCheckoutNoExcludeFile) {
+	provisionedInfo, err := readCheckoutProvisionedInfo(gitDir)
+	if err != nil && !errors.Is(err, errCheckoutNoInfoDir) {
 		return err
 	}
 	if expectedPayloadID != "" && checkoutRootIdentity(checkoutRoot, ".") != expectedPayloadID {
 		return fmt.Errorf("checkout payload identity mismatch: %s", checkoutDir)
 	}
 	record := CheckoutIdentity{
-		Schema:             checkoutIdentitySchema,
-		ProjectID:          projectID,
-		Workdir:            canonicalCheckoutRetentionPath(workdir),
-		PayloadIdentity:    payloadIdentity,
-		Repository:         strings.ToLower(strings.TrimSpace(repository)),
-		ProvisionedTags:    provisionedTags,
-		ProvisionedHooks:   provisionedHooks,
-		ProvisionedExclude: provisionedExclude,
-		CreatedAt:          time.Now().UTC(),
+		Schema:           checkoutIdentitySchema,
+		ProjectID:        projectID,
+		Workdir:          canonicalCheckoutRetentionPath(workdir),
+		PayloadIdentity:  payloadIdentity,
+		Repository:       strings.ToLower(strings.TrimSpace(repository)),
+		ProvisionedTags:  provisionedTags,
+		ProvisionedHooks: provisionedHooks,
+		ProvisionedInfo:  provisionedInfo,
+		CreatedAt:        time.Now().UTC(),
 	}
 	return writeCheckoutIdentityInRoot(checkoutRoot, filepath.Join(".git", CheckoutIdentityFile), record)
 }
@@ -301,40 +301,45 @@ func readCheckoutProvisionedHooks(gitDir string) (hooks map[string]string, resul
 	return hooks, nil
 }
 
-func readCheckoutProvisionedExclude(gitDir string) (digest string, resultErr error) {
+func readCheckoutProvisionedInfo(gitDir string) (infoFiles map[string]string, resultErr error) {
 	infoDir := filepath.Join(gitDir, "info")
 	info, err := os.Lstat(infoDir)
 	if errors.Is(err, os.ErrNotExist) {
-		return "", errCheckoutNoExcludeFile
+		return nil, errCheckoutNoInfoDir
 	}
 	if err != nil {
-		return "", fmt.Errorf("inspect checkout info directory: %w", err)
+		return nil, fmt.Errorf("inspect checkout info directory: %w", err)
 	}
 	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
-		return "", errCheckoutNoExcludeFile
+		return nil, errCheckoutNoInfoDir
 	}
 	infoRoot, err := os.OpenRoot(infoDir)
 	if err != nil {
-		return "", fmt.Errorf("open checkout info directory: %w", err)
+		return nil, fmt.Errorf("open checkout info directory: %w", err)
 	}
 	defer func() {
 		resultErr = errors.Join(resultErr, infoRoot.Close())
 	}()
-	excludeInfo, err := infoRoot.Lstat("exclude")
-	if errors.Is(err, fs.ErrNotExist) {
-		return "", errCheckoutNoExcludeFile
-	}
+	entries, err := os.ReadDir(infoDir)
 	if err != nil {
-		return "", fmt.Errorf("inspect checkout exclude file: %w", err)
+		return nil, fmt.Errorf("read checkout info directory: %w", err)
 	}
-	if !excludeInfo.Mode().IsRegular() {
-		return "", errCheckoutNoExcludeFile
+	for _, entry := range entries {
+		name := entry.Name()
+		entryInfo, statErr := infoRoot.Lstat(name)
+		if statErr != nil || !entryInfo.Mode().IsRegular() {
+			continue
+		}
+		digest, hashErr := hashRegularFileInRoot(infoRoot, name)
+		if hashErr != nil {
+			return nil, fmt.Errorf("hash checkout info file %s: %w", name, hashErr)
+		}
+		if infoFiles == nil {
+			infoFiles = make(map[string]string)
+		}
+		infoFiles[name] = digest
 	}
-	digest, err = hashRegularFileInRoot(infoRoot, "exclude")
-	if err != nil {
-		return "", fmt.Errorf("hash checkout exclude file: %w", err)
-	}
-	return digest, nil
+	return infoFiles, nil
 }
 
 func hashRegularFileInRoot(dirRoot *os.Root, name string) (string, error) {
@@ -1522,22 +1527,22 @@ func hasInProgressGitState(gitDir string) bool {
 
 func gitDirMetadataSafeToRetire(ctx context.Context, ceiling, gitDir string, provisioned checkoutProvisionedMetadata, allowDefaultTemplate bool) bool {
 	var (
-		templateLoaded  bool
-		templateHooks   map[string]string
-		templateExclude string
-		templateErr     error
+		templateLoaded bool
+		templateHooks  map[string]string
+		templateInfo   map[string]string
+		templateErr    error
 	)
-	loadTemplate := func() (map[string]string, string, error) {
+	loadTemplate := func() (map[string]string, map[string]string, error) {
 		if !templateLoaded {
-			templateHooks, templateExclude, templateErr = defaultGitTemplateMetadata(ctx)
+			templateHooks, templateInfo, templateErr = defaultGitTemplateMetadata(ctx)
 			templateLoaded = true
 		}
-		return templateHooks, templateExclude, templateErr
+		return templateHooks, templateInfo, templateErr
 	}
 	if !gitDirHooksSafeToRetire(gitDir, provisioned.hooks, allowDefaultTemplate, loadTemplate) {
 		return false
 	}
-	if !gitDirExcludeSafeToRetire(gitDir, provisioned.exclude, allowDefaultTemplate, loadTemplate) {
+	if !gitDirInfoSafeToRetire(gitDir, provisioned.info, allowDefaultTemplate, loadTemplate) {
 		return false
 	}
 	return gitDirLocalConfigSafeToRetire(ctx, ceiling, gitDir)
@@ -1547,7 +1552,7 @@ func gitDirHooksSafeToRetire(
 	gitDir string,
 	provisionedHooks map[string]string,
 	allowDefaultTemplate bool,
-	loadTemplate func() (map[string]string, string, error),
+	loadTemplate func() (map[string]string, map[string]string, error),
 ) bool {
 	hooksDir := filepath.Join(gitDir, "hooks")
 	info, err := os.Lstat(hooksDir)
@@ -1601,11 +1606,11 @@ func gitDirHooksSafeToRetire(
 	return hooksRoot.Close() == nil && hooksMatch
 }
 
-func gitDirExcludeSafeToRetire(
+func gitDirInfoSafeToRetire(
 	gitDir string,
-	provisionedExclude string,
+	provisionedInfo map[string]string,
 	allowDefaultTemplate bool,
-	loadTemplate func() (map[string]string, string, error),
+	loadTemplate func() (map[string]string, map[string]string, error),
 ) bool {
 	infoDir := filepath.Join(gitDir, "info")
 	info, err := os.Lstat(infoDir)
@@ -1615,34 +1620,44 @@ func gitDirExcludeSafeToRetire(
 	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
 		return false
 	}
+	entries, err := os.ReadDir(infoDir)
+	if err != nil {
+		return false
+	}
+	if len(entries) == 0 {
+		return true
+	}
+	expectedInfo := provisionedInfo
+	if expectedInfo == nil && allowDefaultTemplate {
+		_, templateInfo, tmplErr := loadTemplate()
+		if tmplErr != nil {
+			return false
+		}
+		expectedInfo = templateInfo
+	}
 	infoRoot, openErr := os.OpenRoot(infoDir)
 	if openErr != nil {
 		return false
 	}
-	excludeInfo, statErr := infoRoot.Lstat("exclude")
-	if errors.Is(statErr, fs.ErrNotExist) {
-		return infoRoot.Close() == nil
-	}
-	var actualHash string
-	var hashErr error
-	if statErr == nil && excludeInfo.Mode().IsRegular() {
-		actualHash, hashErr = hashRegularFileInRoot(infoRoot, "exclude")
-	}
-	if closeErr := infoRoot.Close(); closeErr != nil || statErr != nil || !excludeInfo.Mode().IsRegular() || hashErr != nil {
-		return false
-	}
-	expectedExclude := provisionedExclude
-	if expectedExclude == "" && allowDefaultTemplate {
-		_, templateExclude, tmplErr := loadTemplate()
-		if tmplErr != nil {
-			return false
+	infoMatch := true
+	for _, entry := range entries {
+		if entry.Type()&os.ModeSymlink != 0 || !entry.Type().IsRegular() {
+			infoMatch = false
+			break
 		}
-		expectedExclude = templateExclude
+		name := entry.Name()
+		expectedHash, ok := expectedInfo[name]
+		if !ok || expectedHash == "" {
+			infoMatch = false
+			break
+		}
+		actualHash, hashErr := hashRegularFileInRoot(infoRoot, name)
+		if hashErr != nil || actualHash != expectedHash {
+			infoMatch = false
+			break
+		}
 	}
-	if expectedExclude == "" {
-		return false
-	}
-	return actualHash == expectedExclude
+	return infoRoot.Close() == nil && infoMatch
 }
 
 func gitDirLocalConfigSafeToRetire(ctx context.Context, ceiling, gitDir string) bool {
@@ -1663,17 +1678,17 @@ func gitDirLocalConfigSafeToRetire(ctx context.Context, ceiling, gitDir string) 
 			continue
 		}
 		key, _, _ := strings.Cut(entry, "\n")
-		if strings.EqualFold(key, "core.hookspath") || strings.EqualFold(key, "core.excludesfile") {
+		if strings.EqualFold(key, "core.hookspath") || strings.EqualFold(key, "core.excludesfile") || strings.EqualFold(key, "core.attributesfile") {
 			return false
 		}
 	}
 	return true
 }
 
-func defaultGitTemplateMetadata(ctx context.Context) (hooks map[string]string, excludeHash string, resultErr error) {
+func defaultGitTemplateMetadata(ctx context.Context) (hooks map[string]string, infoFiles map[string]string, resultErr error) {
 	templateDir, err := os.MkdirTemp("", "detent-git-template-*")
 	if err != nil {
-		return nil, "", err
+		return nil, nil, err
 	}
 	defer func() {
 		resultErr = errors.Join(resultErr, os.RemoveAll(templateDir))
@@ -1681,21 +1696,21 @@ func defaultGitTemplateMetadata(ctx context.Context) (hooks map[string]string, e
 	initCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	if _, err := runCheckoutRetentionGit(initCtx, filepath.Dir(templateDir), templateDir, "init", "--bare", "-q", templateDir); err != nil {
-		return nil, "", err
+		return nil, nil, err
 	}
 	hooks, err = readCheckoutProvisionedHooks(templateDir)
 	if errors.Is(err, errCheckoutNoHooksDir) {
 		hooks = map[string]string{}
 	} else if err != nil {
-		return nil, "", err
+		return nil, nil, err
 	}
-	excludeHash, err = readCheckoutProvisionedExclude(templateDir)
-	if errors.Is(err, errCheckoutNoExcludeFile) {
-		excludeHash = ""
+	infoFiles, err = readCheckoutProvisionedInfo(templateDir)
+	if errors.Is(err, errCheckoutNoInfoDir) {
+		infoFiles = map[string]string{}
 	} else if err != nil {
-		return nil, "", err
+		return nil, nil, err
 	}
-	return hooks, excludeHash, nil
+	return hooks, infoFiles, nil
 }
 
 func readOriginRemoteTags(ctx context.Context, ceiling, gitDir string) (map[string]string, error) {

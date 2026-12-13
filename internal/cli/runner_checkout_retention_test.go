@@ -1127,6 +1127,66 @@ func TestRunnerCheckoutRetentionPreservationGuards(t *testing.T) {
 			},
 		},
 		{
+			name: "added .git/info/attributes rules",
+			setup: func(t *testing.T, _, _, _, clonePath string) (map[string]struct{}, workspace.ProcessSource, func()) {
+				attributesPath := filepath.Join(clonePath, ".git", "info", "attributes")
+				if err := os.MkdirAll(filepath.Dir(attributesPath), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(attributesPath, []byte("*.unused-binary diff=operator-custom merge=ours\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if status := strings.TrimSpace(runDoctorWorkflowSourceGit(t, clonePath, "status", "--porcelain", "--untracked-files=all", "--ignored")); status != "" {
+					t.Fatalf("expected clean status with .git/info/attributes, got %q", status)
+				}
+				return nil, nil, nil
+			},
+			verifySurvived: func(t *testing.T, _, clonePath string) {
+				raw, err := os.ReadFile(filepath.Join(clonePath, ".git", "info", "attributes"))
+				if err != nil || string(raw) != "*.unused-binary diff=operator-custom merge=ours\n" {
+					t.Fatalf(".git/info/attributes did not survive: %q, %v", raw, err)
+				}
+			},
+		},
+		{
+			name: "interrupted staging with added .git/info/attributes rules",
+			setup: func(t *testing.T, _, origin, workspaceRoot, clonePath string) (map[string]struct{}, workspace.ProcessSource, func()) {
+				staging := createInterruptedStagingWithIdentityFixture(t, workspaceRoot, "added-info-attributes", clonePath, "prj_target", repo, origin, cloneURL)
+				attributesPath := filepath.Join(staging, "checkout", ".git", "info", "attributes")
+				if err := os.MkdirAll(filepath.Dir(attributesPath), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(attributesPath, []byte("*.unused-staging diff=staging-custom\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				return map[string]struct{}{"prj_target": {}}, nil, nil
+			},
+			verifySurvived: func(t *testing.T, base, _ string) {
+				attributesPath := filepath.Join(base, "workspaces", workspace.CheckoutStagingPrefix+"added-info-attributes", "checkout", ".git", "info", "attributes")
+				raw, err := os.ReadFile(attributesPath)
+				if err != nil || string(raw) != "*.unused-staging diff=staging-custom\n" {
+					t.Fatalf("interrupted staging .git/info/attributes did not survive: %q, %v", raw, err)
+				}
+			},
+		},
+		{
+			name: "local core.attributesFile configuration",
+			setup: func(t *testing.T, base, _, _, clonePath string) (map[string]struct{}, workspace.ProcessSource, func()) {
+				customAttrs := filepath.Join(base, "custom-attributes")
+				if err := os.WriteFile(customAttrs, []byte("*.unused-ext merge=ours\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				runDoctorWorkflowSourceGit(t, clonePath, "config", "--local", "core.attributesFile", customAttrs)
+				return nil, nil, nil
+			},
+			verifySurvived: func(t *testing.T, _, clonePath string) {
+				got := strings.TrimSpace(runDoctorWorkflowSourceGit(t, clonePath, "config", "--local", "--get", "core.attributesFile"))
+				if got == "" {
+					t.Fatalf("expected core.attributesFile config to survive")
+				}
+			},
+		},
+		{
 			name:        "clean detached runner clone retires",
 			wantRetired: true,
 		},
