@@ -151,6 +151,12 @@ func TestHandleWorkAttemptRecoveryQueuesResumeRetryWhenEligible(t *testing.T) {
 	if _, ok := state.BudgetRefusals[issue.ID]; ok {
 		t.Fatalf("state.BudgetRefusals still contains %q after explicit operator retry", issue.ID)
 	}
+	if _, ok := state.Claimed[issue.ID]; ok {
+		t.Fatalf("state.Claimed contains %q without an active run after explicit operator retry", issue.ID)
+	}
+	if got := state.UnsettledWork(); got != 0 {
+		t.Fatalf("UnsettledWork() = %d, want 0 after explicit operator retry", got)
+	}
 	event := recoveryTimelineEvent(t, ctx, runtimeStore, issue.ID, WorkAttemptRecoveryRetryResume)
 	if event.Status != "queued" || !strings.Contains(event.MetadataJSON, `"resume_eligible":true`) {
 		t.Fatalf("audit event = %#v, want succeeded resume audit", event)
