@@ -163,11 +163,36 @@ func SelectReadOnlyBackend[B any](set BackendSet[B], issue connector.Issue, ctx 
 	if err != nil || BackendSupportsReadOnly(backendConfig) {
 		return role, selection, backend, backendConfig, err
 	}
+	if HasExplicitStageSelection(set.ModelSelection, role) {
+		if !isReadOnlyRole(role) && HasExplicitStageSelection(set.ModelSelection, roleRoutine) {
+			routineSel, routineBackend, routineCfg, routineErr := SelectBackendForRole(set, issue, ctx, roleRoutine)
+			if routineErr != nil {
+				var zero B
+				return roleRoutine, RouteSelection{}, zero, config.AgentBackend{}, routineErr
+			}
+			if BackendSupportsReadOnly(routineCfg) {
+				return roleRoutine, routineSel, routineBackend, routineCfg, nil
+			}
+			var zero B
+			return roleRoutine, RouteSelection{}, zero, config.AgentBackend{}, fmt.Errorf("%w: stage %q backend %q (%s) does not support read-only execution", ErrMissingAgentBackend, roleRoutine, routineSel.BackendID, routineCfg.Kind)
+		}
+		var zero B
+		return role, RouteSelection{}, zero, config.AgentBackend{}, fmt.Errorf("%w: stage %q backend %q (%s) does not support read-only execution", ErrMissingAgentBackend, normalizeRole(role), selection.BackendID, backendConfig.Kind)
+	}
 	if routeSel, candidate, cfg, ok := selectReadOnlyRoute(set, issue, ctx, role); ok {
 		return role, routeSel, candidate, cfg, nil
 	}
-	if routineSel, routineBackend, routineCfg, routineErr := SelectBackendForRole(set, issue, ctx, roleRoutine); routineErr == nil && BackendSupportsReadOnly(routineCfg) {
-		return roleRoutine, routineSel, routineBackend, routineCfg, nil
+	if routineSel, routineBackend, routineCfg, routineErr := SelectBackendForRole(set, issue, ctx, roleRoutine); routineErr == nil {
+		if BackendSupportsReadOnly(routineCfg) {
+			return roleRoutine, routineSel, routineBackend, routineCfg, nil
+		}
+		if HasExplicitStageSelection(set.ModelSelection, roleRoutine) {
+			var zero B
+			return roleRoutine, RouteSelection{}, zero, config.AgentBackend{}, fmt.Errorf("%w: stage %q backend %q (%s) does not support read-only execution", ErrMissingAgentBackend, roleRoutine, routineSel.BackendID, routineCfg.Kind)
+		}
+	} else if HasExplicitStageSelection(set.ModelSelection, roleRoutine) {
+		var zero B
+		return roleRoutine, RouteSelection{}, zero, config.AgentBackend{}, routineErr
 	}
 	selection, backend, backendConfig = selectReadOnlyFallback(set, issue, ctx, role, selection, backend, backendConfig)
 	return role, selection, backend, backendConfig, nil
@@ -498,9 +523,17 @@ func VerifyStageExecutionIdentity(role, expectedBackendID, expectedBackendKind, 
 		if observed.ResolvedModel.Value != "" && observed.ResolvedModel.Value != expectedModel {
 			return fmt.Errorf("stage %q executed on model %q instead of configured model %q", role, observed.ResolvedModel.Value, expectedModel)
 		}
+		if requireObserved && observed.ResolvedModel.Provenance != agentidentity.ProvenanceRuntime {
+			return fmt.Errorf("stage %q did not report a runtime-observed resolved model for configured model %q (provenance %q)", role, expectedModel, observed.ResolvedModel.Provenance)
+		}
 	}
-	if requireObserved && observed.RequestedModel.Value != "" && observed.ResolvedModel.Value == "" {
-		return fmt.Errorf("stage %q did not report a resolved model for requested model %q", role, observed.RequestedModel.Value)
+	if requireObserved && observed.RequestedModel.Value != "" {
+		if observed.ResolvedModel.Value == "" {
+			return fmt.Errorf("stage %q did not report a resolved model for requested model %q", role, observed.RequestedModel.Value)
+		}
+		if observed.ResolvedModel.Provenance != agentidentity.ProvenanceRuntime {
+			return fmt.Errorf("stage %q did not report a runtime-observed resolved model for requested model %q (provenance %q)", role, observed.RequestedModel.Value, observed.ResolvedModel.Provenance)
+		}
 	}
 	if observed.RequestedDiffers() {
 		return fmt.Errorf("stage %q executed on model %q instead of requested model %q", role, observed.ResolvedModel.Value, observed.RequestedModel.Value)

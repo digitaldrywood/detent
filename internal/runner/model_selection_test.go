@@ -418,6 +418,7 @@ func TestStageModelSelectionFailClosedAndExecution(t *testing.T) {
 		modelOnlyAllowedCodex bool
 		codexCatalog          []AgentModel
 		reportedModel         string
+		resolvedProvenance    agentidentity.Provenance
 		omitResolvedModel     bool
 		landingReservation    *providercapacity.Reservation
 		wantErr               bool
@@ -481,6 +482,17 @@ func TestStageModelSelectionFailClosedAndExecution(t *testing.T) {
 			wantCodexCalls:    1,
 		},
 		{
+			name:               "validator fails closed when codex only echoes configured provenance model",
+			stage:              RoleValidator,
+			declareCodex:       true,
+			codexCatalog:       codexCatalog,
+			resolvedProvenance: agentidentity.ProvenanceConfigured,
+			wantErr:            true,
+			wantErrIs:          ErrValidatorInfrastructure,
+			wantErrContain:     `did not report a runtime-observed resolved model for configured model "gpt-6.2-astra"`,
+			wantCodexCalls:     1,
+		},
+		{
 			name:           "review fails closed when codex omitted from detent.yaml",
 			stage:          RoleReview,
 			declareCodex:   false,
@@ -520,6 +532,17 @@ func TestStageModelSelectionFailClosedAndExecution(t *testing.T) {
 			wantCodexCalls:    1,
 		},
 		{
+			name:               "review fails closed when codex only echoes configured provenance model",
+			stage:              RoleReview,
+			declareCodex:       true,
+			codexCatalog:       codexCatalog,
+			resolvedProvenance: agentidentity.ProvenanceConfigured,
+			wantErr:            true,
+			wantErrIs:          ErrValidatorInfrastructure,
+			wantErrContain:     `did not report a runtime-observed resolved model for configured model "gpt-6.2-astra"`,
+			wantCodexCalls:     1,
+		},
+		{
 			name:           "security_audit fails closed when codex omitted from detent.yaml",
 			stage:          RoleSecurityAudit,
 			declareCodex:   false,
@@ -555,6 +578,28 @@ func TestStageModelSelectionFailClosedAndExecution(t *testing.T) {
 			wantErr:           true,
 			wantErrContain:    `did not report a resolved model for configured model "gpt-6.2-astra"`,
 			wantCodexCalls:    1,
+		},
+		{
+			name:               "security_audit fails closed when codex only echoes configured provenance model",
+			stage:              RoleSecurityAudit,
+			declareCodex:       true,
+			codexCatalog:       codexCatalog,
+			resolvedProvenance: agentidentity.ProvenanceConfigured,
+			wantErr:            true,
+			wantErrContain:     `did not report a runtime-observed resolved model for configured model "gpt-6.2-astra"`,
+			wantCodexCalls:     1,
+		},
+		{
+			name:               "native security_audit does not approve when codex only echoes configured provenance model",
+			stage:              RoleSecurityAudit,
+			nativeAudit:        true,
+			declareCodex:       true,
+			codexCatalog:       codexCatalog,
+			resolvedProvenance: agentidentity.ProvenanceConfigured,
+			wantErr:            true,
+			wantErrIs:          ErrValidatorInfrastructure,
+			wantErrContain:     `did not report a runtime-observed resolved model for configured model "gpt-6.2-astra"`,
+			wantCodexCalls:     1,
 		},
 		{
 			name:           "native security_audit does not approve when runtime reports mismatched resolved model",
@@ -649,10 +694,14 @@ func TestStageModelSelectionFailClosedAndExecution(t *testing.T) {
 				{Type: AgentUpdateTurnStarted, ThreadID: "thread-1", TurnID: "turn-1"},
 			}
 			if !tt.omitResolvedModel {
+				provenance := tt.resolvedProvenance
+				if provenance == "" {
+					provenance = agentidentity.ProvenanceRuntime
+				}
 				codexUpdates = append(codexUpdates, AgentUpdate{Type: AgentUpdateRuntimeIdentity, RuntimeIdentity: agentidentity.Identity{
 					BackendID:     "codex",
 					BackendKind:   config.AgentBackendCodex,
-					ResolvedModel: agentidentity.NewValue(resolvedModel, agentidentity.ProvenanceRuntime),
+					ResolvedModel: agentidentity.NewValue(resolvedModel, provenance),
 				}})
 			}
 			codexUpdates = append(codexUpdates,
@@ -1028,6 +1077,75 @@ func TestStageModelSelectionFailClosedAndExecution(t *testing.T) {
 		}
 		if completeCalls != 0 {
 			t.Fatalf("complete calls = %d, want 0", completeCalls)
+		}
+	})
+
+	t.Run("triage fails closed when explicit stage backend cannot run read-only", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name           string
+			stages         map[string]config.ModelSelectionStage
+			wantErrContain string
+		}{
+			{
+				name: "code stage on antigravity without routine stage fails closed instead of substituting claude",
+				stages: map[string]config.ModelSelectionStage{
+					RoleCode: {Backend: new(config.AgentBackendAntigravity), Model: new("gemini-4-neon-medium"), Effort: new("medium")},
+				},
+				wantErrContain: "does not support read-only execution",
+			},
+			{
+				name: "code stage on antigravity with routine stage codex omitted from detent.yaml fails closed",
+				stages: map[string]config.ModelSelectionStage{
+					RoleCode:    {Backend: new(config.AgentBackendAntigravity), Model: new("gemini-4-neon-medium"), Effort: new("medium")},
+					RoleRoutine: {Backend: new(config.AgentBackendCodex), Model: new(targetModel), Effort: new("medium")},
+				},
+				wantErrContain: "not configured in detent.yaml",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				cfg := config.Default()
+				cfg.Agents.Backends = []config.AgentBackend{
+					{ID: "antigravity", Kind: config.AgentBackendAntigravity, Protocol: "stream-json", Command: "agy"},
+					{ID: "claude", Kind: config.AgentBackendClaudeCode, Protocol: "headless", Command: "claude"},
+				}
+				cfg.Agents.Routes = []config.AgentRoute{
+					{Name: "default", Role: RoleCode, Backend: "antigravity", Model: "gemini-4-neon-medium", Default: true},
+				}
+				cfg.Agents.ModelSelection = config.ModelSelection{
+					Enabled: new(true),
+					Stages:  tc.stages,
+				}
+				agyBackend := &fakeCodexClient{}
+				claudeBackend := &fakeCodexClient{}
+				sessions := &fakeSessionStore{sessionID: 93}
+				r, err := NewRunner(Dependencies{
+					ProcessSource:     emptyProcessSource,
+					Workflow:          config.Workflow{Config: cfg, Prompt: "Complete the issue."},
+					Workspace:         &fakeWorkspaceBackend{info: workspace.Info{Path: t.TempDir(), Key: "triage-fail-closed"}},
+					AgentBackends:     map[string]AgentBackend{"antigravity": agyBackend, "claude": claudeBackend},
+					Store:             sessions,
+					SecurityAuditRoot: t.TempDir(),
+				})
+				if err != nil {
+					t.Fatalf("NewRunner() error = %v", err)
+				}
+				_, err = r.Run(t.Context(), RunRequest{
+					Issue:         connector.Issue{ID: "wi_example", Identifier: "owner/repository#1", State: "Todo"},
+					Mode:          RunModeTriage,
+					TriageContext: "stalled evidence",
+				})
+				if !errors.Is(err, ErrMissingAgentBackend) || !strings.Contains(err.Error(), tc.wantErrContain) {
+					t.Fatalf("Run(triage) error = %v, want ErrMissingAgentBackend containing %q", err, tc.wantErrContain)
+				}
+				if agyBackend.calls != 0 || claudeBackend.calls != 0 {
+					t.Fatalf("backend calls on fail-closed triage = agy:%d claude:%d, want 0/0", agyBackend.calls, claudeBackend.calls)
+				}
+				if sessions.startCalls != 0 {
+					t.Fatalf("sessions started on fail-closed triage = %d, want 0", sessions.startCalls)
+				}
+			})
 		}
 	})
 }

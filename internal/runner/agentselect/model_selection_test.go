@@ -846,9 +846,6 @@ func TestSelectReadOnlyFallbackRoutePrecedence(t *testing.T) {
 				roleCode: {BackendID: "antigravity", Model: "gemini-4", RouteName: "code"},
 				rolePlan: {BackendID: "codex", Model: "gpt-5-plan", RouteName: "plan"},
 			},
-			stages: map[string]config.ModelSelectionStage{
-				rolePlan: {Backend: new("antigravity")},
-			},
 			wantBackend: "codex",
 			wantModel:   "gpt-5-plan",
 		},
@@ -1408,7 +1405,111 @@ func TestStageBackendSelectionFailsClosedWhenMissingOrUnavailable(t *testing.T) 
 		}
 	})
 
-	t.Run("VerifyStageExecutionIdentity rejects absent resolved model or backend when required", func(t *testing.T) {
+	t.Run("SelectReadOnlyBackend fails closed when explicit stage backend cannot run read-only", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name           string
+			role           string
+			stages         map[string]config.ModelSelectionStage
+			backendConfigs map[string]config.AgentBackend
+			backends       map[string]string
+			wantRole       string
+			wantBackend    string
+			wantModel      string
+			wantErrText    string
+		}{
+			{
+				name: "explicit plan stage on antigravity fails closed instead of substituting route or claude",
+				role: rolePlan,
+				stages: map[string]config.ModelSelectionStage{
+					rolePlan: {Backend: new(config.AgentBackendAntigravity), Model: new("gemini-4-neon-medium")},
+				},
+				backendConfigs: map[string]config.AgentBackend{"antigravity": antigravityCfg, "claude": claudeCfg, "codex": codexCfg},
+				backends:       map[string]string{"antigravity": "agy-backend", "claude": "claude-backend", "codex": "codex-backend"},
+				wantErrText:    "does not support read-only execution",
+			},
+			{
+				name: "explicit code stage on antigravity without routine stage fails closed instead of substituting claude",
+				role: roleCode,
+				stages: map[string]config.ModelSelectionStage{
+					roleCode: {Backend: new(config.AgentBackendAntigravity), Model: new("gemini-4-neon-medium")},
+				},
+				backendConfigs: map[string]config.AgentBackend{"antigravity": antigravityCfg, "claude": claudeCfg},
+				backends:       map[string]string{"antigravity": "agy-backend", "claude": "claude-backend"},
+				wantErrText:    "does not support read-only execution",
+			},
+			{
+				name: "explicit code stage on antigravity with routine stage missing from detent.yaml fails closed",
+				role: roleCode,
+				stages: map[string]config.ModelSelectionStage{
+					roleCode:    {Backend: new(config.AgentBackendAntigravity), Model: new("gemini-4-neon-medium")},
+					roleRoutine: {Backend: new(config.AgentBackendCodex), Model: new("gpt-6.2-astra")},
+				},
+				backendConfigs: map[string]config.AgentBackend{"antigravity": antigravityCfg, "claude": claudeCfg},
+				backends:       map[string]string{"antigravity": "agy-backend", "claude": "claude-backend"},
+				wantErrText:    "not configured in detent.yaml",
+			},
+			{
+				name: "explicit code stage on antigravity with routine stage on antigravity fails closed",
+				role: roleCode,
+				stages: map[string]config.ModelSelectionStage{
+					roleCode:    {Backend: new(config.AgentBackendAntigravity), Model: new("gemini-4-neon-medium")},
+					roleRoutine: {Backend: new(config.AgentBackendAntigravity), Model: new("gemini-4-neon-medium")},
+				},
+				backendConfigs: map[string]config.AgentBackend{"antigravity": antigravityCfg, "claude": claudeCfg},
+				backends:       map[string]string{"antigravity": "agy-backend", "claude": "claude-backend"},
+				wantErrText:    "does not support read-only execution",
+			},
+			{
+				name: "explicit code stage on antigravity uses explicitly configured read-only routine stage",
+				role: roleCode,
+				stages: map[string]config.ModelSelectionStage{
+					roleCode:    {Backend: new(config.AgentBackendAntigravity), Model: new("gemini-4-neon-medium")},
+					roleRoutine: {Backend: new(config.AgentBackendCodex), Model: new("gpt-6.2-astra")},
+				},
+				backendConfigs: map[string]config.AgentBackend{"antigravity": antigravityCfg, "claude": claudeCfg, "codex": codexCfg},
+				backends:       map[string]string{"antigravity": "agy-backend", "claude": "claude-backend", "codex": "codex-backend"},
+				wantRole:       roleRoutine,
+				wantBackend:    "codex",
+				wantModel:      "gpt-6.2-astra",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				set := BackendSet[string]{
+					Backends:       tc.backends,
+					BackendConfigs: tc.backendConfigs,
+					BackendOrder:   []string{"antigravity", "claude", "codex"},
+					Router: roleMapRouter{routes: map[string]RouteSelection{
+						roleCode: {BackendID: "antigravity", Model: "gemini-4-neon-medium", RouteName: "default"},
+						rolePlan: {BackendID: "codex", Model: "gpt-5-plan", RouteName: "plan"},
+					}},
+					ModelSelection: config.ModelSelection{
+						Enabled: new(true),
+						Stages:  tc.stages,
+					},
+				}
+				gotRole, sel, backend, cfg, err := SelectReadOnlyBackend(set, connector.Issue{}, selector.Context{}, tc.role)
+				if tc.wantErrText != "" {
+					if !errors.Is(err, ErrMissingAgentBackend) || !strings.Contains(err.Error(), tc.wantErrText) {
+						t.Fatalf("SelectReadOnlyBackend(%s) err = %v, want ErrMissingAgentBackend containing %q", tc.role, err, tc.wantErrText)
+					}
+					if sel.BackendID != "" || backend != "" || cfg.ID != "" {
+						t.Fatalf("SelectReadOnlyBackend(%s) returned fallback selection=%+v backend=%q cfg=%+v on error", tc.role, sel, backend, cfg)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatalf("SelectReadOnlyBackend(%s) error = %v", tc.role, err)
+				}
+				if gotRole != tc.wantRole || sel.BackendID != tc.wantBackend || sel.Model != tc.wantModel || cfg.ID != tc.wantBackend {
+					t.Fatalf("SelectReadOnlyBackend(%s) = role=%q sel=%+v cfg=%+v, want role=%q backend=%q model=%q", tc.role, gotRole, sel, cfg, tc.wantRole, tc.wantBackend, tc.wantModel)
+				}
+			})
+		}
+	})
+
+	t.Run("VerifyStageExecutionIdentity rejects absent or non-runtime resolved model or backend when required", func(t *testing.T) {
 		t.Parallel()
 		for _, tc := range []struct {
 			name            string
@@ -1423,13 +1524,34 @@ func TestStageBackendSelectionFailsClosedWhenMissingOrUnavailable(t *testing.T) 
 				wantErr:         "did not report a resolved model",
 			},
 			{
+				name: "configured provenance resolved model fails when required",
+				observed: agentidentity.Configured("codex", config.AgentBackendCodex, "model_selection.validator", roleValidator, "gpt-6.2-astra", "", "", "", time.Now()).
+					Merge(agentidentity.Identity{ResolvedModel: agentidentity.NewValue("gpt-6.2-astra", agentidentity.ProvenanceConfigured)}),
+				requireObserved: true,
+				wantErr:         "did not report a runtime-observed resolved model",
+			},
+			{
+				name: "catalog default provenance resolved model fails when required",
+				observed: agentidentity.Configured("codex", config.AgentBackendCodex, "model_selection.validator", roleValidator, "gpt-6.2-astra", "", "", "", time.Now()).
+					Merge(agentidentity.Identity{ResolvedModel: agentidentity.NewValue("gpt-6.2-astra", agentidentity.ProvenanceCatalogDefault)}),
+				requireObserved: true,
+				wantErr:         "did not report a runtime-observed resolved model",
+			},
+			{
+				name: "unknown provenance resolved model fails when required",
+				observed: agentidentity.Configured("codex", config.AgentBackendCodex, "model_selection.validator", roleValidator, "gpt-6.2-astra", "", "", "", time.Now()).
+					Merge(agentidentity.Identity{ResolvedModel: agentidentity.NewValue("gpt-6.2-astra", agentidentity.ProvenanceUnknown)}),
+				requireObserved: true,
+				wantErr:         "did not report a runtime-observed resolved model",
+			},
+			{
 				name:            "empty observed identity fails when required",
 				observed:        agentidentity.Identity{},
 				requireObserved: true,
 				wantErr:         "did not report an execution backend",
 			},
 			{
-				name: "matching resolved model passes",
+				name: "matching runtime-observed resolved model passes",
 				observed: agentidentity.Configured("codex", config.AgentBackendCodex, "model_selection.validator", roleValidator, "gpt-6.2-astra", "", "", "", time.Now()).
 					Merge(agentidentity.RuntimeUpdate("gpt-6.2-astra", "openai", "medium", "", time.Now())),
 				requireObserved: true,
