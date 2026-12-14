@@ -29,24 +29,37 @@ const (
 	CheckoutStagingPrefix          = ".runner-checkout-"
 	checkoutRetirePrefix           = ".runner-checkout-retire-"
 	CheckoutIdentityFile           = "detent-runner-checkout.json"
+	checkoutIdentityTempFile       = ".detent-runner-checkout.json.tmp"
 	checkoutIdentitySchema         = 1
 	defaultCheckoutRetentionBudget = 8
 )
 
+type CheckoutRemovalEntry struct {
+	Kind       string `json:"kind"`
+	Size       int64  `json:"size,omitempty"`
+	SHA256     string `json:"sha256,omitempty"`
+	LinkTarget string `json:"link_target,omitempty"`
+}
+
+type CheckoutRemovalManifest struct {
+	Entries map[string]CheckoutRemovalEntry `json:"entries"`
+}
+
 type CheckoutIdentity struct {
-	Schema                 int                 `json:"schema"`
-	ProjectID              string              `json:"project_id,omitempty"`
-	Workdir                string              `json:"workdir"`
-	StagingDir             string              `json:"staging_dir,omitempty"`
-	PayloadIdentity        string              `json:"payload_identity,omitempty"`
-	Repository             string              `json:"repository,omitempty"`
-	RemovalCommitted       bool                `json:"removal_committed,omitempty"`
-	ProvisionedTags        map[string]string   `json:"provisioned_tags,omitempty"`
-	ProvisionedHooks       map[string]string   `json:"provisioned_hooks,omitempty"`
-	ProvisionedInfo        map[string]string   `json:"provisioned_info,omitempty"`
-	ProvisionedDescription string              `json:"provisioned_description,omitempty"`
-	ProvisionedConfig      map[string][]string `json:"provisioned_config,omitempty"`
-	CreatedAt              time.Time           `json:"created_at"`
+	Schema                 int                      `json:"schema"`
+	ProjectID              string                   `json:"project_id,omitempty"`
+	Workdir                string                   `json:"workdir"`
+	StagingDir             string                   `json:"staging_dir,omitempty"`
+	PayloadIdentity        string                   `json:"payload_identity,omitempty"`
+	Repository             string                   `json:"repository,omitempty"`
+	RemovalCommitted       bool                     `json:"removal_committed,omitempty"`
+	RemovalManifest        *CheckoutRemovalManifest `json:"removal_manifest,omitempty"`
+	ProvisionedTags        map[string]string        `json:"provisioned_tags,omitempty"`
+	ProvisionedHooks       map[string]string        `json:"provisioned_hooks,omitempty"`
+	ProvisionedInfo        map[string]string        `json:"provisioned_info,omitempty"`
+	ProvisionedDescription string                   `json:"provisioned_description,omitempty"`
+	ProvisionedConfig      map[string][]string      `json:"provisioned_config,omitempty"`
+	CreatedAt              time.Time                `json:"created_at"`
 }
 
 type checkoutProvisionedMetadata struct {
@@ -260,8 +273,11 @@ func CleanupCheckoutStaging(stagingDir, expectedPayloadID string) error {
 		return errors.Join(statErr, stagingRoot.Close())
 	}
 	var removeMarkerErr error
+	if err := removeTempIdentityInRoot(stagingRoot); err != nil {
+		removeMarkerErr = errors.Join(removeMarkerErr, err)
+	}
 	if err := stagingRoot.Remove(CheckoutIdentityFile); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		removeMarkerErr = err
+		removeMarkerErr = errors.Join(removeMarkerErr, err)
 	}
 	closeErr := stagingRoot.Close()
 	if err := errors.Join(removeMarkerErr, closeErr); err != nil {
@@ -425,32 +441,45 @@ func parseGitConfigNullList(raw string) map[string][]string {
 }
 
 func hashRegularFileInRoot(dirRoot *os.Root, name string) (string, error) {
+	_, digest, err := hashAndSizeRegularFileInRoot(dirRoot, name)
+	return digest, err
+}
+
+func hashAndSizeRegularFileInRoot(dirRoot *os.Root, name string) (int64, string, error) {
 	info, err := dirRoot.Lstat(name)
 	if err != nil {
-		return "", err
+		return 0, "", err
 	}
 	if !info.Mode().IsRegular() {
-		return "", fmt.Errorf("not a regular file: %s", name)
+		return 0, "", fmt.Errorf("not a regular file: %s", name)
 	}
 	f, err := dirRoot.Open(name)
 	if err != nil {
-		return "", err
+		return 0, "", err
 	}
 	h := sha256.New()
-	_, copyErr := io.Copy(h, f)
+	n, copyErr := io.Copy(h, f)
 	closeErr := f.Close()
 	if err := errors.Join(copyErr, closeErr); err != nil {
-		return "", err
+		return 0, "", err
 	}
-	return hex.EncodeToString(h.Sum(nil)), nil
+	return n, hex.EncodeToString(h.Sum(nil)), nil
 }
 
 func writeCheckoutIdentityInRoot(dirRoot *os.Root, relPath string, record CheckoutIdentity) error {
+	return writeCheckoutIdentityAtomicInRoot(dirRoot, relPath, record, nil)
+}
+
+func writeCheckoutIdentityAtomicInRoot(dirRoot *os.Root, relPath string, record CheckoutIdentity, beforeRename func(string) error) error {
 	payload, err := json.Marshal(record)
 	if err != nil {
 		return fmt.Errorf("encode checkout identity: %w", err)
 	}
-	file, err := dirRoot.OpenFile(relPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	tmpRel := checkoutIdentityTempFile
+	if dir := filepath.Dir(relPath); dir != "." && dir != "" {
+		tmpRel = filepath.Join(dir, checkoutIdentityTempFile)
+	}
+	file, err := dirRoot.OpenFile(tmpRel, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
 	if err != nil {
 		return fmt.Errorf("write checkout identity: %w", err)
 	}
@@ -458,7 +487,21 @@ func writeCheckoutIdentityInRoot(dirRoot *os.Root, relPath string, record Checko
 	syncErr := file.Sync()
 	closeErr := file.Close()
 	if err := errors.Join(writeErr, syncErr, closeErr); err != nil {
+		if rmErr := dirRoot.Remove(tmpRel); rmErr != nil && !errors.Is(rmErr, fs.ErrNotExist) {
+			err = errors.Join(err, rmErr)
+		}
 		return fmt.Errorf("persist checkout identity: %w", err)
+	}
+	if beforeRename != nil {
+		if err := beforeRename(tmpRel); err != nil {
+			return err
+		}
+	}
+	if err := dirRoot.Rename(tmpRel, relPath); err != nil {
+		if rmErr := dirRoot.Remove(tmpRel); rmErr != nil && !errors.Is(rmErr, fs.ErrNotExist) {
+			err = errors.Join(err, rmErr)
+		}
+		return fmt.Errorf("publish checkout identity: %w", err)
 	}
 	return nil
 }
@@ -490,30 +533,203 @@ func readCheckoutProvisionedTags(ctx context.Context, ceiling, gitDir string) (m
 }
 
 func writeCheckoutIdentityFile(path string, record CheckoutIdentity) error {
-	payload, err := json.Marshal(record)
+	dirRoot, err := os.OpenRoot(filepath.Dir(path))
 	if err != nil {
-		return fmt.Errorf("encode checkout identity: %w", err)
+		return fmt.Errorf("open checkout identity directory: %w", err)
 	}
-	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
-	if err != nil {
-		return fmt.Errorf("write checkout identity: %w", err)
-	}
-	_, writeErr := file.Write(payload)
-	syncErr := file.Sync()
-	closeErr := file.Close()
-	if err := errors.Join(writeErr, syncErr, closeErr); err != nil {
-		return fmt.Errorf("persist checkout identity: %w", err)
-	}
-	return nil
+	writeErr := writeCheckoutIdentityInRoot(dirRoot, filepath.Base(path), record)
+	return errors.Join(writeErr, dirRoot.Close())
 }
 
 type retireAfterRenameHookKey struct{}
 
 type retireDuringRemovalHookKey struct{}
 
-func commitRetireStagingRemoval(stagingRoot *os.Root, identity CheckoutIdentity) error {
+type commitIdentityBeforeRenameHookKey struct{}
+
+func commitStagingRemoval(
+	ctx context.Context,
+	stagingRoot *os.Root,
+	identity CheckoutIdentity,
+	payloadIdentity string,
+	manifest *CheckoutRemovalManifest,
+) error {
+	if identity.PayloadIdentity == "" {
+		identity.PayloadIdentity = payloadIdentity
+	}
 	identity.RemovalCommitted = true
-	return writeCheckoutIdentityInRoot(stagingRoot, CheckoutIdentityFile, identity)
+	identity.RemovalManifest = manifest
+	var beforeRename func(string) error
+	if hook, ok := ctx.Value(commitIdentityBeforeRenameHookKey{}).(func(string) error); ok {
+		beforeRename = hook
+	}
+	return writeCheckoutIdentityAtomicInRoot(stagingRoot, CheckoutIdentityFile, identity, beforeRename)
+}
+
+func removalManifestsEqual(a, b *CheckoutRemovalManifest) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return maps.Equal(a.Entries, b.Entries)
+}
+
+func captureCheckoutRemovalManifest(checkoutRoot *os.Root) (*CheckoutRemovalManifest, error) {
+	entries := make(map[string]CheckoutRemovalEntry)
+	if err := walkCheckoutRemovalEntries(checkoutRoot, ".", entries); err != nil {
+		return nil, err
+	}
+	return &CheckoutRemovalManifest{Entries: entries}, nil
+}
+
+func walkCheckoutRemovalEntries(dirRoot *os.Root, relDir string, entries map[string]CheckoutRemovalEntry) error {
+	f, err := dirRoot.Open(relDir)
+	if err != nil {
+		return err
+	}
+	names, readErr := f.Readdirnames(-1)
+	closeErr := f.Close()
+	if err := errors.Join(readErr, closeErr); err != nil {
+		return err
+	}
+	for _, name := range names {
+		childRel := name
+		if relDir != "." {
+			childRel = filepath.Join(relDir, name)
+		}
+		key := filepath.ToSlash(childRel)
+		info, statErr := dirRoot.Lstat(childRel)
+		if statErr != nil {
+			return statErr
+		}
+		mode := info.Mode()
+		switch {
+		case mode&os.ModeSymlink != 0:
+			target, linkErr := dirRoot.Readlink(childRel)
+			if linkErr != nil {
+				return linkErr
+			}
+			entries[key] = CheckoutRemovalEntry{Kind: "symlink", LinkTarget: target}
+		case info.IsDir():
+			entries[key] = CheckoutRemovalEntry{Kind: "dir"}
+			if walkErr := walkCheckoutRemovalEntries(dirRoot, childRel, entries); walkErr != nil {
+				return walkErr
+			}
+		case mode.IsRegular():
+			size, digest, hashErr := hashAndSizeRegularFileInRoot(dirRoot, childRel)
+			if hashErr != nil {
+				return hashErr
+			}
+			entries[key] = CheckoutRemovalEntry{Kind: "file", Size: size, SHA256: digest}
+		default:
+			return fmt.Errorf("unsupported checkout entry mode %s: %s", mode, key)
+		}
+	}
+	return nil
+}
+
+func verifyRemovalManifestInRoot(checkoutRoot *os.Root, manifest *CheckoutRemovalManifest) bool {
+	if manifest == nil {
+		return false
+	}
+	return verifyRemovalManifestEntries(checkoutRoot, ".", manifest.Entries)
+}
+
+func verifyRemovalManifestEntries(dirRoot *os.Root, relDir string, expected map[string]CheckoutRemovalEntry) bool {
+	f, err := dirRoot.Open(relDir)
+	if err != nil {
+		return false
+	}
+	names, readErr := f.Readdirnames(-1)
+	closeErr := f.Close()
+	if readErr != nil || closeErr != nil {
+		return false
+	}
+	for _, name := range names {
+		childRel := name
+		if relDir != "." {
+			childRel = filepath.Join(relDir, name)
+		}
+		key := filepath.ToSlash(childRel)
+		entry, ok := expected[key]
+		if !ok {
+			return false
+		}
+		info, statErr := dirRoot.Lstat(childRel)
+		if statErr != nil {
+			return false
+		}
+		mode := info.Mode()
+		switch {
+		case mode&os.ModeSymlink != 0:
+			if entry.Kind != "symlink" {
+				return false
+			}
+			target, linkErr := dirRoot.Readlink(childRel)
+			if linkErr != nil || target != entry.LinkTarget {
+				return false
+			}
+		case info.IsDir():
+			if entry.Kind != "dir" {
+				return false
+			}
+			if !verifyRemovalManifestEntries(dirRoot, childRel, expected) {
+				return false
+			}
+		case mode.IsRegular():
+			if entry.Kind != "file" || info.Size() != entry.Size {
+				return false
+			}
+			size, digest, hashErr := hashAndSizeRegularFileInRoot(dirRoot, childRel)
+			if hashErr != nil || size != entry.Size || digest != entry.SHA256 {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func stagingWrapperHasOnlyExpectedEntries(stagingRoot *os.Root) bool {
+	f, err := stagingRoot.Open(".")
+	if err != nil {
+		return false
+	}
+	entries, readErr := f.Readdirnames(-1)
+	closeErr := f.Close()
+	if readErr != nil || closeErr != nil {
+		return false
+	}
+	for _, entry := range entries {
+		switch entry {
+		case CheckoutIdentityFile, "checkout":
+		case checkoutIdentityTempFile:
+			info, statErr := stagingRoot.Lstat(entry)
+			if statErr != nil || !info.Mode().IsRegular() {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func removeTempIdentityInRoot(dirRoot *os.Root) error {
+	info, err := dirRoot.Lstat(checkoutIdentityTempFile)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return nil
+	}
+	if err := dirRoot.Remove(checkoutIdentityTempFile); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return nil
 }
 
 type checkoutRetentionRootState struct {
@@ -771,12 +987,12 @@ func reconcileInterruptedStaging(
 	if !ok {
 		return nil
 	}
-	if !dirRootHasOnlyExpectedEntries(stagingRoot, CheckoutIdentityFile, "checkout") {
+	if !stagingWrapperHasOnlyExpectedEntries(stagingRoot) {
 		return nil
 	}
 
 	isRetire := strings.HasPrefix(name, checkoutRetirePrefix)
-	resumedCommittedRemoval := isRetire && stagingIdentity.RemovalCommitted && stagingIdentity.PayloadIdentity != ""
+	resumedCommittedRemoval := stagingIdentity.RemovalCommitted && stagingIdentity.PayloadIdentity != "" && stagingIdentity.RemovalManifest != nil
 	recordedWorkdir := canonicalCheckoutRetentionPath(stagingIdentity.Workdir)
 	retirementTargetActive := func() bool {
 		if !isRetire {
@@ -925,10 +1141,12 @@ func reconcileInterruptedStaging(
 		if !ok {
 			return false
 		}
-		if resumedCommittedRemoval && (!afterStagingIdentity.RemovalCommitted || afterStagingIdentity.PayloadIdentity != stagingIdentity.PayloadIdentity) {
+		if resumedCommittedRemoval && (!afterStagingIdentity.RemovalCommitted ||
+			afterStagingIdentity.PayloadIdentity != stagingIdentity.PayloadIdentity ||
+			!removalManifestsEqual(afterStagingIdentity.RemovalManifest, stagingIdentity.RemovalManifest)) {
 			return false
 		}
-		if !dirRootHasOnlyExpectedEntries(stagingRoot, CheckoutIdentityFile, "checkout") {
+		if !stagingWrapperHasOnlyExpectedEntries(stagingRoot) {
 			return false
 		}
 		if checkoutRoot != nil {
@@ -981,17 +1199,26 @@ func reconcileInterruptedStaging(
 	if !verifyStagingHandles() {
 		return nil
 	}
-	if checkoutRoot != nil && checkoutHasGit && !emptyUninitializedGit && !resumedCommittedRemoval {
-		expectedRepo := stagingIdentity.Repository
-		if isRetire {
-			expectedRepo = movedIdentity.Repository
-		}
-		allowUnrecordedStaging := !isRetire && movedIdentity.Schema == 0
-		if !stagingPayloadSafeToRemove(ctx, canonicalRoot, checkoutSubdir, checkoutRoot, expectedRepo, movedIdentity.provisionedMetadata(), isRetire, allowUnrecordedStaging, scanWorkspacePaths) {
-			return nil
-		}
-		if !verifyStagingHandles() {
-			return nil
+	if checkoutRoot != nil {
+		if resumedCommittedRemoval {
+			if !verifyRemovalManifestInRoot(checkoutRoot, stagingIdentity.RemovalManifest) {
+				return nil
+			}
+			if !verifyStagingHandles() {
+				return nil
+			}
+		} else if checkoutHasGit && !emptyUninitializedGit {
+			expectedRepo := stagingIdentity.Repository
+			if isRetire {
+				expectedRepo = movedIdentity.Repository
+			}
+			allowUnrecordedStaging := !isRetire && movedIdentity.Schema == 0
+			if !stagingPayloadSafeToRemove(ctx, canonicalRoot, checkoutSubdir, checkoutRoot, expectedRepo, movedIdentity.provisionedMetadata(), isRetire, allowUnrecordedStaging, scanWorkspacePaths) {
+				return nil
+			}
+			if !verifyStagingHandles() {
+				return nil
+			}
 		}
 	}
 	if checkoutRoot != nil && hasWorktreeEntriesInRoot(checkoutRoot, filepath.Join(".git", "worktrees")) {
@@ -1008,16 +1235,24 @@ func reconcileInterruptedStaging(
 	if err != nil {
 		return fmt.Errorf("measure interrupted staging %s: %w", name, err)
 	}
-	if isRetire && !stagingIdentity.RemovalCommitted && stagingIdentity.PayloadIdentity != "" {
-		if err := commitRetireStagingRemoval(stagingRoot, stagingIdentity); err != nil {
-			return fmt.Errorf("commit interrupted retirement %s: %w", name, err)
+	if checkoutRoot != nil && !resumedCommittedRemoval {
+		payloadID := stagingIdentity.PayloadIdentity
+		if payloadID == "" {
+			payloadID = checkoutRootIdentity(checkoutRoot, ".")
+		}
+		if payloadID != "" {
+			manifest, manifestErr := captureCheckoutRemovalManifest(checkoutRoot)
+			if manifestErr != nil {
+				return fmt.Errorf("capture interrupted staging manifest %s: %w", name, manifestErr)
+			}
+			if err := commitStagingRemoval(ctx, stagingRoot, stagingIdentity, payloadID, manifest); err != nil {
+				return fmt.Errorf("commit interrupted staging removal %s: %w", name, err)
+			}
 		}
 	}
-	if isRetire {
-		if hook, ok := ctx.Value(retireDuringRemovalHookKey{}).(func(string) error); ok && hook != nil {
-			if err := hook(fullPath); err != nil {
-				return err
-			}
+	if hook, ok := ctx.Value(retireDuringRemovalHookKey{}).(func(string) error); ok && hook != nil {
+		if err := hook(fullPath); err != nil {
+			return err
 		}
 	}
 	if checkoutRoot != nil {
@@ -1041,6 +1276,9 @@ func reconcileInterruptedStaging(
 				return fmt.Errorf("remove interrupted staging payload %s: %w", name, err)
 			}
 		}
+	}
+	if err := removeTempIdentityInRoot(stagingRoot); err != nil {
+		return fmt.Errorf("remove interrupted staging temp identity %s: %w", name, err)
 	}
 	if err := stagingRoot.Remove(CheckoutIdentityFile); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return fmt.Errorf("remove interrupted staging identity %s: %w", name, err)
@@ -1219,7 +1457,11 @@ func retireDetachedClone(
 	} else if statErr != nil && !errors.Is(statErr, fs.ErrNotExist) {
 		return fmt.Errorf("measure retired checkout identity %s: %w", name, statErr)
 	}
-	if err := commitRetireStagingRemoval(retireRoot, retireStagingIdentity); err != nil {
+	manifest, err := captureCheckoutRemovalManifest(retireCheckoutRoot)
+	if err != nil {
+		return fmt.Errorf("capture retired checkout manifest %s: %w", name, err)
+	}
+	if err := commitStagingRemoval(ctx, retireRoot, retireStagingIdentity, lockedIdentity.PayloadIdentity, manifest); err != nil {
 		return fmt.Errorf("commit retired checkout %s: %w", name, err)
 	}
 	if hook, ok := ctx.Value(retireDuringRemovalHookKey{}).(func(string) error); ok && hook != nil {
@@ -2408,13 +2650,15 @@ func restoreMovedCheckout(root *os.Root, name, retireName, retireCheckoutRel str
 }
 
 func removeRetireWrapperIfEmpty(root *os.Root, retireName string) error {
-	retireMarkerRel := filepath.Join(retireName, CheckoutIdentityFile)
-	if markerInfo, err := root.Lstat(retireMarkerRel); err == nil && markerInfo.Mode().IsRegular() {
-		if err := root.Remove(retireMarkerRel); err != nil && !errors.Is(err, fs.ErrNotExist) {
+	for _, markerName := range []string{checkoutIdentityTempFile, CheckoutIdentityFile} {
+		retireMarkerRel := filepath.Join(retireName, markerName)
+		if markerInfo, err := root.Lstat(retireMarkerRel); err == nil && markerInfo.Mode().IsRegular() {
+			if err := root.Remove(retireMarkerRel); err != nil && !errors.Is(err, fs.ErrNotExist) {
+				return err
+			}
+		} else if err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return err
 		}
-	} else if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return err
 	}
 	if err := root.Remove(retireName); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		if dirIsNonEmpty(root, retireName) {

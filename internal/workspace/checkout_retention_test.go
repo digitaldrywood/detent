@@ -2,6 +2,7 @@ package workspace
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"os/exec"
@@ -184,6 +185,7 @@ func TestRunnerCheckoutRetentionReclaimsInterruptedRetirementAfterRestart(t *tes
 			Now: time.Now().UTC(),
 			ProjectCheckouts: &ProjectCheckoutRetention{
 				WorkspaceRoot: subWorkspaceRoot,
+				Budget:        20,
 			},
 		}, nil)
 		if err != nil {
@@ -857,6 +859,7 @@ func TestRunnerCheckoutRetentionReclaimsInterruptedRetirementAfterRestart(t *tes
 			Now: time.Now().UTC(),
 			ProjectCheckouts: &ProjectCheckoutRetention{
 				WorkspaceRoot: subWorkspaceRoot,
+				Budget:        20,
 			},
 		}, nil)
 		if err != nil {
@@ -971,8 +974,10 @@ func TestRunnerCheckoutRetentionReclaimsInterruptedRetirementAfterRestart(t *tes
 			crashCtx := WithProcessSource(t.Context(), noProcs)
 			crashCtx = context.WithValue(crashCtx, retireDuringRemovalHookKey{}, func(path string) error {
 				retiredPath = path
-				if err := os.RemoveAll(filepath.Join(path, "checkout", removeRel)); err != nil {
-					return err
+				if removeRel != "" {
+					if err := os.RemoveAll(filepath.Join(path, "checkout", removeRel)); err != nil {
+						return err
+					}
 				}
 				return context.Canceled
 			})
@@ -1003,6 +1008,17 @@ func TestRunnerCheckoutRetentionReclaimsInterruptedRetirementAfterRestart(t *tes
 			"prj_mid_removal_marker": {},
 			"prj_mid_removal_git":    {},
 		})
+		sentinelAddedRetire := interruptDuringRemoval("prj_mid_removal_sentinel", "", map[string]struct{}{
+			"prj_mid_removal_marker":   {},
+			"prj_mid_removal_git":      {},
+			"prj_mid_removal_replaced": {},
+		})
+		editedAfterStopRetire := interruptDuringRemoval("prj_mid_removal_edited", "", map[string]struct{}{
+			"prj_mid_removal_marker":   {},
+			"prj_mid_removal_git":      {},
+			"prj_mid_removal_replaced": {},
+			"prj_mid_removal_sentinel": {},
+		})
 
 		replacementDir := filepath.Join(subBase, "replacement-payload")
 		if err := os.MkdirAll(replacementDir, 0o700); err != nil {
@@ -1018,10 +1034,20 @@ func TestRunnerCheckoutRetentionReclaimsInterruptedRetirementAfterRestart(t *tes
 			t.Fatal(err)
 		}
 
+		postStopSentinel := filepath.Join(sentinelAddedRetire, "checkout", "post-stop-sentinel.txt")
+		if err := os.WriteFile(postStopSentinel, []byte("keep-after-committed-stop\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		editedReadme := filepath.Join(editedAfterStopRetire, "checkout", "README.md")
+		if err := os.WriteFile(editedReadme, []byte("edited-after-committed-stop\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
 		report, err := SweepProjectCheckouts(WithProcessSource(t.Context(), noProcs), RetentionRequest{
 			Now: time.Now().UTC(),
 			ProjectCheckouts: &ProjectCheckoutRetention{
 				WorkspaceRoot: subWorkspaceRoot,
+				Budget:        20,
 			},
 		}, nil)
 		if err != nil {
@@ -1038,6 +1064,247 @@ func TestRunnerCheckoutRetentionReclaimsInterruptedRetirementAfterRestart(t *tes
 		}
 		if raw, err := os.ReadFile(filepath.Join(replacedRetire, "checkout", "replacement-keep.txt")); err != nil || string(raw) != "do-not-delete\n" {
 			t.Fatalf("replacement payload inside interrupted retire wrapper did not survive: %q, %v", raw, err)
+		}
+		if raw, err := os.ReadFile(postStopSentinel); err != nil || string(raw) != "keep-after-committed-stop\n" {
+			t.Fatalf("sentinel added after committed stop did not survive: %q, %v", raw, err)
+		}
+		if raw, err := os.ReadFile(editedReadme); err != nil || string(raw) != "edited-after-committed-stop\n" {
+			t.Fatalf("tracked file edited after committed stop did not survive: %q, %v", raw, err)
+		}
+	})
+
+	t.Run("publishes removal commit marker atomically and recovers with either marker version", func(t *testing.T) {
+		t.Parallel()
+		subBase, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		subOrigin := filepath.Join(subBase, "origin")
+		if err := os.MkdirAll(subOrigin, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		runGit(subOrigin, "init", "-q")
+		if err := os.WriteFile(filepath.Join(subOrigin, "README.md"), []byte("hello\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		runGit(subOrigin, "add", "README.md")
+		runGit(subOrigin, "-c", "user.name=Detent Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "initial")
+
+		subWorkspaceRoot := filepath.Join(subBase, "workspaces")
+		if err := os.MkdirAll(subWorkspaceRoot, 0o700); err != nil {
+			t.Fatal(err)
+		}
+
+		provisionClone := func(projectID string) string {
+			t.Helper()
+			dir := filepath.Join(subWorkspaceRoot, projectID)
+			runGit(subBase, "clone", "-q", subOrigin, dir)
+			runGit(dir, "remote", "set-url", "origin", cloneURL)
+			if err := WriteCheckoutIdentity(t.Context(), dir, dir, projectID, repo); err != nil {
+				t.Fatalf("WriteCheckoutIdentity(%s) error = %v", projectID, err)
+			}
+			return dir
+		}
+
+		provisionClone("prj_atomic_before_rename")
+		var beforeRenameRetire string
+		beforeRenameCtx := WithProcessSource(t.Context(), noProcs)
+		beforeRenameCtx = context.WithValue(beforeRenameCtx, retireAfterRenameHookKey{}, func(path string) error {
+			beforeRenameRetire = path
+			return nil
+		})
+		beforeRenameCtx = context.WithValue(beforeRenameCtx, commitIdentityBeforeRenameHookKey{}, func(tmpRel string) error {
+			if err := os.WriteFile(filepath.Join(beforeRenameRetire, tmpRel), []byte("{\"truncated\":"), 0o600); err != nil {
+				return err
+			}
+			return context.Canceled
+		})
+		_, sweepErr := SweepProjectCheckouts(beforeRenameCtx, RetentionRequest{
+			Now: time.Now().UTC(),
+			ProjectCheckouts: &ProjectCheckoutRetention{
+				WorkspaceRoot: subWorkspaceRoot,
+			},
+		}, nil)
+		if !errors.Is(sweepErr, context.Canceled) {
+			t.Fatalf("before-rename interrupted sweep error = %v, want context.Canceled", sweepErr)
+		}
+		if beforeRenameRetire == "" {
+			t.Fatal("expected retireAfterRenameHook to capture before-rename path")
+		}
+		rawOldMarker, err := os.ReadFile(filepath.Join(beforeRenameRetire, CheckoutIdentityFile))
+		if err != nil {
+			t.Fatalf("read pre-commit marker after interrupted atomic write: %v", err)
+		}
+		var oldMarker CheckoutIdentity
+		if err := json.Unmarshal(rawOldMarker, &oldMarker); err != nil {
+			t.Fatalf("pre-commit marker corrupted during atomic write: %v", err)
+		}
+		if oldMarker.RemovalCommitted {
+			t.Fatalf("pre-commit marker unexpectedly has RemovalCommitted=true")
+		}
+
+		provisionClone("prj_atomic_after_rename")
+		var afterRenameRetire string
+		afterRenameCtx := WithProcessSource(t.Context(), noProcs)
+		afterRenameCtx = context.WithValue(afterRenameCtx, retireDuringRemovalHookKey{}, func(path string) error {
+			afterRenameRetire = path
+			if err := os.RemoveAll(filepath.Join(path, "checkout", ".git")); err != nil {
+				return err
+			}
+			return context.Canceled
+		})
+		_, sweepErr = SweepProjectCheckouts(afterRenameCtx, RetentionRequest{
+			Now: time.Now().UTC(),
+			ProjectCheckouts: &ProjectCheckoutRetention{
+				WorkspaceRoot:    subWorkspaceRoot,
+				ActiveProjectIDs: map[string]struct{}{"prj_atomic_before_rename": {}},
+			},
+		}, nil)
+		if !errors.Is(sweepErr, context.Canceled) {
+			t.Fatalf("after-rename interrupted sweep error = %v, want context.Canceled", sweepErr)
+		}
+		if afterRenameRetire == "" {
+			t.Fatal("expected retireDuringRemovalHook to capture after-rename path")
+		}
+		rawNewMarker, err := os.ReadFile(filepath.Join(afterRenameRetire, CheckoutIdentityFile))
+		if err != nil {
+			t.Fatalf("read committed marker after atomic rename: %v", err)
+		}
+		var newMarker CheckoutIdentity
+		if err := json.Unmarshal(rawNewMarker, &newMarker); err != nil {
+			t.Fatalf("committed marker corrupted after atomic rename: %v", err)
+		}
+		if !newMarker.RemovalCommitted || newMarker.RemovalManifest == nil {
+			t.Fatalf("committed marker missing RemovalCommitted/RemovalManifest: %+v", newMarker)
+		}
+
+		report, err := SweepProjectCheckouts(WithProcessSource(t.Context(), noProcs), RetentionRequest{
+			Now: time.Now().UTC(),
+			ProjectCheckouts: &ProjectCheckoutRetention{
+				WorkspaceRoot: subWorkspaceRoot,
+				Budget:        20,
+			},
+		}, nil)
+		if err != nil {
+			t.Fatalf("restart sweep error = %v", err)
+		}
+		if report.Clones.Count != 2 || report.Clones.Bytes <= 0 {
+			t.Fatalf("restart sweep clones = %+v, want count=2 and bytes>0", report.Clones)
+		}
+		if _, err := os.Lstat(beforeRenameRetire); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("before-rename retire wrapper still exists after restart: %v", err)
+		}
+		if _, err := os.Lstat(afterRenameRetire); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("after-rename retire wrapper still exists after restart: %v", err)
+		}
+	})
+
+	t.Run("resumes ordinary clone staging interrupted during recursive removal while preserving unexpected contents", func(t *testing.T) {
+		t.Parallel()
+		subBase, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		subOrigin := filepath.Join(subBase, "origin")
+		if err := os.MkdirAll(subOrigin, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		runGit(subOrigin, "init", "-q")
+		if err := os.WriteFile(filepath.Join(subOrigin, "README.md"), []byte("hello\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		runGit(subOrigin, "add", "README.md")
+		runGit(subOrigin, "-c", "user.name=Detent Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "initial")
+
+		subWorkspaceRoot := filepath.Join(subBase, "workspaces")
+		if err := os.MkdirAll(subWorkspaceRoot, 0o700); err != nil {
+			t.Fatal(err)
+		}
+
+		interruptOrdinaryStaging := func(suffix, projectID string, holdActiveWorkdirs map[string]struct{}) string {
+			t.Helper()
+			stagingDir := filepath.Join(subWorkspaceRoot, CheckoutStagingPrefix+suffix)
+			stagedCheckout := filepath.Join(stagingDir, "checkout")
+			if err := os.MkdirAll(stagedCheckout, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			targetWorkdir := filepath.Join(subWorkspaceRoot, projectID)
+			if err := WriteCheckoutStagingIdentity(stagingDir, targetWorkdir, projectID, repo); err != nil {
+				t.Fatalf("WriteCheckoutStagingIdentity(%s) error = %v", suffix, err)
+			}
+			runGit(subBase, "clone", "-q", subOrigin, stagedCheckout)
+			runGit(stagedCheckout, "remote", "set-url", "origin", cloneURL)
+
+			var capturedPath string
+			crashCtx := WithProcessSource(t.Context(), noProcs)
+			crashCtx = context.WithValue(crashCtx, retireDuringRemovalHookKey{}, func(path string) error {
+				capturedPath = path
+				if err := os.RemoveAll(filepath.Join(path, "checkout", ".git")); err != nil {
+					return err
+				}
+				return context.Canceled
+			})
+			_, sweepErr := SweepProjectCheckouts(crashCtx, RetentionRequest{
+				Now: time.Now().UTC(),
+				ProjectCheckouts: &ProjectCheckoutRetention{
+					WorkspaceRoot:  subWorkspaceRoot,
+					ActiveWorkdirs: holdActiveWorkdirs,
+				},
+			}, nil)
+			if !errors.Is(sweepErr, context.Canceled) {
+				t.Fatalf("interrupted ordinary staging sweep(%s) error = %v, want context.Canceled", suffix, sweepErr)
+			}
+			if capturedPath == "" {
+				t.Fatalf("expected removal hook to capture ordinary staging path for %s", suffix)
+			}
+			if _, err := os.Stat(filepath.Join(capturedPath, "checkout", ".git")); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("expected .git removed during interrupted ordinary staging %s: %v", suffix, err)
+			}
+			if _, err := os.Stat(filepath.Join(capturedPath, "checkout", "README.md")); err != nil {
+				t.Fatalf("expected tracked README.md to remain in %s after interrupt: %v", suffix, err)
+			}
+			return capturedPath
+		}
+
+		accountedStaging := interruptOrdinaryStaging("ordinary-accounted", "prj_ordinary_accounted", nil)
+		unexpectedFileStaging := interruptOrdinaryStaging("ordinary-unexpected", "prj_ordinary_unexpected", map[string]struct{}{
+			accountedStaging: {},
+		})
+		modifiedRemnantStaging := interruptOrdinaryStaging("ordinary-modified", "prj_ordinary_modified", map[string]struct{}{
+			accountedStaging:      {},
+			unexpectedFileStaging: {},
+		})
+
+		unexpectedPath := filepath.Join(unexpectedFileStaging, "checkout", "unexpected-after-stop.txt")
+		if err := os.WriteFile(unexpectedPath, []byte("keep-unexpected-staging\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		modifiedReadmePath := filepath.Join(modifiedRemnantStaging, "checkout", "README.md")
+		if err := os.WriteFile(modifiedReadmePath, []byte("edited-staging-remnant\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		report, err := SweepProjectCheckouts(WithProcessSource(t.Context(), noProcs), RetentionRequest{
+			Now: time.Now().UTC(),
+			ProjectCheckouts: &ProjectCheckoutRetention{
+				WorkspaceRoot: subWorkspaceRoot,
+				Budget:        20,
+			},
+		}, nil)
+		if err != nil {
+			t.Fatalf("restart sweep for ordinary staging error = %v", err)
+		}
+		if report.Staging.Count != 1 || report.Staging.Bytes <= 0 {
+			t.Fatalf("restart sweep staging = %+v, want count=1 and bytes>0", report.Staging)
+		}
+		if _, err := os.Lstat(accountedStaging); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("ordinary staging with accounted-for remnants still exists after restart: %v", err)
+		}
+		if raw, err := os.ReadFile(unexpectedPath); err != nil || string(raw) != "keep-unexpected-staging\n" {
+			t.Fatalf("unexpected file in ordinary staging did not survive restart: %q, %v", raw, err)
+		}
+		if raw, err := os.ReadFile(modifiedReadmePath); err != nil || string(raw) != "edited-staging-remnant\n" {
+			t.Fatalf("modified remnant in ordinary staging did not survive restart: %q, %v", raw, err)
 		}
 	})
 }
