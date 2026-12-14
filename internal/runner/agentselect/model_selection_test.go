@@ -1156,6 +1156,35 @@ func TestStageBackendSelectionFailsClosedWhenMissingOrUnavailable(t *testing.T) 
 			wantErrText:    "unavailable on this runner",
 		},
 		{
+			name:    "validator fails closed when backend id codex belongs to another provider kind",
+			role:    roleValidator,
+			enabled: true,
+			stages: map[string]config.ModelSelectionStage{
+				roleValidator: {Backend: new(config.AgentBackendCodex), Model: new("gpt-6.2-astra")},
+			},
+			backendConfigs: map[string]config.AgentBackend{
+				"antigravity": antigravityCfg,
+				"codex":       {ID: "codex", Kind: config.AgentBackendClaudeCode},
+			},
+			backends:    map[string]string{"antigravity": "agy-backend", "codex": "claude-backend"},
+			wantErrText: "not configured in detent.yaml",
+		},
+		{
+			name:    "validator skips mismatched id and selects matching provider kind",
+			role:    roleValidator,
+			enabled: true,
+			stages: map[string]config.ModelSelectionStage{
+				roleValidator: {Backend: new(config.AgentBackendCodex), Model: new("gpt-6.2-astra")},
+			},
+			backendConfigs: map[string]config.AgentBackend{
+				"codex":      {ID: "codex", Kind: config.AgentBackendClaudeCode},
+				"codex-real": {ID: "codex-real", Kind: config.AgentBackendCodex},
+			},
+			backends:    map[string]string{"codex": "claude-backend", "codex-real": "codex-backend"},
+			wantBackend: "codex-real",
+			wantModel:   "gpt-6.2-astra",
+		},
+		{
 			name:    "validator resolves codex and model when codex is declared and available",
 			role:    roleValidator,
 			enabled: true,

@@ -94,6 +94,18 @@ func hasExplicitStageBackend(modelSelection config.ModelSelection, role string) 
 	return ok && stage.Backend != nil && strings.TrimSpace(*stage.Backend) != ""
 }
 
+func HasExplicitStageSelection(modelSelection config.ModelSelection, role string) bool {
+	if !modelSelection.Active() {
+		return false
+	}
+	stage, ok := modelSelection.Stages[normalizeRole(role)]
+	if !ok {
+		return false
+	}
+	return (stage.Backend != nil && strings.TrimSpace(*stage.Backend) != "") ||
+		(stage.Model != nil && strings.TrimSpace(*stage.Model) != "")
+}
+
 func selectReadOnlyRoute[B any](set BackendSet[B], issue connector.Issue, ctx selector.Context, role string) (RouteSelection, B, config.AgentBackend, bool) {
 	var zero B
 	if set.Router == nil {
@@ -248,11 +260,14 @@ func stageBackendSelection[B any](set BackendSet[B], requestedRole, backendRole 
 	if target == "" {
 		return RouteSelection{}, zero, config.AgentBackend{}, false, nil
 	}
-	if cfg, ok := set.BackendConfigs[target]; ok {
+	targetIsKind := config.ValidModelSelectionBackend(target)
+	if cfg, ok := set.BackendConfigs[target]; ok && (!targetIsKind || strings.EqualFold(strings.TrimSpace(cfg.Kind), target)) {
 		if backend, ok := set.Backends[target]; ok {
 			return RouteSelection{BackendID: target, Model: stageModelFor(set.ModelSelection, requestedRole, cfg), RouteName: "model_selection." + normalizedBackendRole}, backend, cfg, true, nil
 		}
-		return RouteSelection{}, zero, config.AgentBackend{}, false, fmt.Errorf("%w: stage %q requires backend %q which is unavailable on this runner", ErrMissingAgentBackend, normalizeRole(requestedRole), target)
+		if !targetIsKind {
+			return RouteSelection{}, zero, config.AgentBackend{}, false, fmt.Errorf("%w: stage %q requires backend %q which is unavailable on this runner", ErrMissingAgentBackend, normalizeRole(requestedRole), target)
+		}
 	}
 	ids := make([]string, 0, len(set.BackendConfigs))
 	for id := range set.BackendConfigs {

@@ -123,7 +123,7 @@ func (r *Runner) auditSession(ctx context.Context, req SecurityAuditRequest, ver
 		return execution, err
 	}
 	reservation := landingProviderReservation(req.usageExecution)
-	if !req.landing {
+	if !req.landing || agentselect.HasExplicitStageSelection(workflow.Config.EffectiveModelSelection(), RoleSecurityAudit) {
 		reservation = nil
 	}
 	var selection agentselect.RouteSelection

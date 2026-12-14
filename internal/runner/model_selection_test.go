@@ -409,14 +409,15 @@ func TestStageModelSelectionFailClosedAndExecution(t *testing.T) {
 	}
 
 	for _, tt := range []struct {
-		name           string
-		stage          string
-		declareCodex   bool
-		codexCatalog   []AgentModel
-		wantErr        bool
-		wantErrIs      error
-		wantErrContain string
-		wantModel      string
+		name               string
+		stage              string
+		declareCodex       bool
+		codexCatalog       []AgentModel
+		landingReservation *providercapacity.Reservation
+		wantErr            bool
+		wantErrIs          error
+		wantErrContain     string
+		wantModel          string
 	}{
 		{
 			name:           "validator fails closed when codex omitted from detent.yaml",
@@ -457,6 +458,29 @@ func TestStageModelSelectionFailClosedAndExecution(t *testing.T) {
 			wantErrIs:      ErrMissingAgentBackend,
 			wantErrContain: "not configured in detent.yaml",
 		},
+		{
+			name:         "landing security_audit fails closed when codex omitted even with merge reservation",
+			stage:        RoleSecurityAudit,
+			declareCodex: false,
+			landingReservation: &providercapacity.Reservation{
+				Requirement: providercapacity.Requirement{Role: RoleMerge, Backend: "antigravity", Model: "gemini-4-neon-medium"},
+				Report:      providercapacity.Report{Backend: "antigravity", Models: []string{"gemini-4-neon-medium", "provider_default"}},
+			},
+			wantErr:        true,
+			wantErrIs:      ErrMissingAgentBackend,
+			wantErrContain: "not configured in detent.yaml",
+		},
+		{
+			name:         "landing security_audit uses configured codex model instead of merge reservation",
+			stage:        RoleSecurityAudit,
+			declareCodex: true,
+			codexCatalog: codexCatalog,
+			landingReservation: &providercapacity.Reservation{
+				Requirement: providercapacity.Requirement{Role: RoleMerge, Backend: "antigravity", Model: "gemini-4-neon-medium"},
+				Report:      providercapacity.Report{Backend: "antigravity", Models: []string{"gemini-4-neon-medium", "provider_default"}},
+			},
+			wantModel: targetModel,
+		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
@@ -486,6 +510,10 @@ func TestStageModelSelectionFailClosedAndExecution(t *testing.T) {
 
 			agyBackend := &fakeCodexClient{}
 			claudeBackend := &fakeCodexClient{}
+			codexDelta := `{"verdict":"pass","score":1,"summary":"verified"}`
+			if tt.stage == RoleSecurityAudit {
+				codexDelta = `{"verdict":"pass","summary":"No findings","findings":[]}`
+			}
 			codexBackend := &catalogValidatorBackend{
 				models: tt.codexCatalog,
 				fakeCodexClient: fakeCodexClient{
@@ -496,7 +524,7 @@ func TestStageModelSelectionFailClosedAndExecution(t *testing.T) {
 							BackendKind:   config.AgentBackendCodex,
 							ResolvedModel: agentidentity.NewValue(targetModel, agentidentity.ProvenanceRuntime),
 						}},
-						{Type: AgentUpdateMessageDelta, ThreadID: "thread-1", Delta: `{"verdict":"pass","score":1,"summary":"verified"}`},
+						{Type: AgentUpdateMessageDelta, ThreadID: "thread-1", Delta: codexDelta},
 						{Type: AgentUpdateTurnCompleted, ThreadID: "thread-1", TurnID: "turn-1"},
 					},
 					result: AgentTurnResult{ThreadID: "thread-1", TurnID: "turn-1"},
@@ -542,13 +570,22 @@ func TestStageModelSelectionFailClosedAndExecution(t *testing.T) {
 				req.NativeVersion.Policy.Gates.AutomatedReview = gate.AutomatedReviewRequired
 				valResult, runErr = r.Validate(t.Context(), req)
 			case RoleSecurityAudit:
-				_, runErr = r.Audit(t.Context(), SecurityAuditRequest{
+				auditReq := SecurityAuditRequest{
 					Issue: issue,
 					Snapshot: securityaudit.Snapshot{
 						ProjectID: "prj_example", IssueID: issue.ID, Repository: "owner/repository",
 						BaseSHA: "base", HeadSHA: "head", Diff: "+change",
 					},
-				})
+				}
+				if tt.landingReservation != nil {
+					auditReq.landing = true
+					auditReq.usageExecution = &capacityTestExecution{reservation: tt.landingReservation}
+				}
+				var auditExec SecurityAuditExecution
+				auditExec, runErr = r.Audit(t.Context(), auditReq)
+				if runErr == nil && auditExec.Result.Verdict != securityaudit.VerdictPass {
+					t.Fatalf("security_audit verdict = %q, want pass", auditExec.Result.Verdict)
+				}
 			}
 
 			if tt.wantErr {
@@ -573,7 +610,7 @@ func TestStageModelSelectionFailClosedAndExecution(t *testing.T) {
 			if runErr != nil {
 				t.Fatalf("%s error = %v", tt.stage, runErr)
 			}
-			if valResult.Verdict != gate.ValidatorVerdictPass {
+			if tt.stage != RoleSecurityAudit && valResult.Verdict != gate.ValidatorVerdictPass {
 				t.Fatalf("validator verdict = %q, want pass", valResult.Verdict)
 			}
 			if codexBackend.calls != 1 || agyBackend.calls != 0 || claudeBackend.calls != 0 {
