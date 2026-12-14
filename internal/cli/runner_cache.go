@@ -32,6 +32,7 @@ type runnerBuildCache struct {
 	startup           *cacheStartupVerifier
 	activate          func(context.Context) (*toolcache.Managed, string, error)
 	resolveNative     func(context.Context) (toolcache.Paths, error)
+	activating        atomic.Bool
 	mu                sync.Mutex
 	report            atomic.Pointer[toolcache.Report]
 }
@@ -56,16 +57,46 @@ func (c *runnerBuildCache) trackAttempt(attemptID string) func() {
 	return c.startup.trackAttempt(attemptID)
 }
 
+const cacheStartupTickBudget = 32
+
+var errCacheStartupBudgetExhausted = errors.New("cache rollout startup verification tick budget exhausted")
+
+type cacheStartupProgress struct {
+	projects    []tracker.ProjectID
+	projectIdx  int
+	after       string
+	verifiedIDs map[string]struct{}
+}
+
+func (p *cacheStartupProgress) syncProjects(projects []tracker.ProjectID) {
+	if slices.Equal(p.projects, projects) {
+		return
+	}
+	p.projects = projects
+	p.projectIdx = 0
+	p.after = ""
+	clear(p.verifiedIDs)
+}
+
+func (p *cacheStartupProgress) reset() {
+	p.projects = nil
+	p.projectIdx = 0
+	p.after = ""
+	p.verifiedIDs = nil
+}
+
 type cacheStartupOwnership struct {
 	leases   map[tracker.LeaseID]struct{}
 	attempts map[string]struct{}
 }
 
 type cacheStartupVerifier struct {
-	verify    func(context.Context, cacheStartupOwnership) error
+	verify    func(context.Context, cacheStartupOwnership, *cacheStartupProgress, int) error
 	leases    func() map[tracker.LeaseID]struct{}
 	logger    *slog.Logger
-	verifyMu  sync.Mutex
+	budget    int
+	inFlight  atomic.Bool
+	progress  cacheStartupProgress
 	attemptMu sync.Mutex
 	attempts  map[string]int
 	verified  atomic.Bool
@@ -73,11 +104,12 @@ type cacheStartupVerifier struct {
 
 func newCacheStartupVerifier(client *api.Client, leases func() map[tracker.LeaseID]struct{}, logger *slog.Logger) *cacheStartupVerifier {
 	return &cacheStartupVerifier{
-		verify: func(ctx context.Context, ownership cacheStartupOwnership) error {
-			return verifyCacheStartupWithOwnership(ctx, client, ownership)
+		verify: func(ctx context.Context, ownership cacheStartupOwnership, progress *cacheStartupProgress, budget int) error {
+			return verifyCacheStartupBounded(ctx, client, ownership, progress, budget)
 		},
 		leases: leases,
 		logger: logger,
+		budget: cacheStartupTickBudget,
 	}
 }
 
@@ -125,21 +157,24 @@ func (v *cacheStartupVerifier) tryVerify(ctx context.Context, initial bool) bool
 	if v == nil || v.verified.Load() {
 		return true
 	}
-	if initial {
-		v.verifyMu.Lock()
-	} else if !v.verifyMu.TryLock() {
+	if !v.inFlight.CompareAndSwap(false, true) {
 		return false
 	}
-	defer v.verifyMu.Unlock()
+	defer v.inFlight.Store(false)
 	if v.verified.Load() {
 		return true
 	}
-	if err := v.verify(ctx, v.ownership()); err != nil {
+	budget := v.budget
+	if budget <= 0 {
+		budget = cacheStartupTickBudget
+	}
+	if err := v.verify(ctx, v.ownership(), &v.progress, budget); err != nil {
 		if initial && v.logger != nil {
 			v.logger.Warn("using native cache while prior execution ownership is unverified", "error", err)
 		}
 		return false
 	}
+	v.progress.reset()
 	v.verified.Store(true)
 	if !initial && v.logger != nil {
 		v.logger.Info("activated managed Go build cache after verifying prior execution ownership")
@@ -154,10 +189,11 @@ func managedBuildCacheRequested(cfg BootConfig) bool {
 }
 
 func verifyCacheStartup(ctx context.Context, client *api.Client) error {
-	return verifyCacheStartupWithOwnership(ctx, client, cacheStartupOwnership{})
+	var progress cacheStartupProgress
+	return verifyCacheStartupBounded(ctx, client, cacheStartupOwnership{}, &progress, 0)
 }
 
-func verifyCacheStartupWithOwnership(ctx context.Context, client *api.Client, ownership cacheStartupOwnership) error {
+func verifyCacheStartupBounded(ctx context.Context, client *api.Client, ownership cacheStartupOwnership, progress *cacheStartupProgress, budget int) error {
 	file, err := runnerauth.Load(client.IdentityFile())
 	if err != nil {
 		return err
@@ -168,6 +204,13 @@ func verifyCacheStartupWithOwnership(ctx context.Context, client *api.Client, ow
 	org, err := api.RunnerOrganizationPath(identity.OrganizationID)
 	if err != nil {
 		return err
+	}
+	remaining := budget
+	if budget > 0 {
+		if remaining <= 0 {
+			return errCacheStartupBudgetExhausted
+		}
+		remaining--
 	}
 	var owner runnerauth.Runner
 	if err := client.Request(ctx, http.MethodGet, org+"/runners/"+identity.RunnerID+"/routing", nil, &owner); err != nil {
@@ -183,14 +226,30 @@ func verifyCacheStartupWithOwnership(ctx context.Context, client *api.Client, ow
 	}
 	projects := append(slices.Clone(identity.ProjectIDs), owner.ProjectIDs...)
 	slices.Sort(projects)
-	for _, project := range slices.Compact(projects) {
+	projects = slices.Compact(projects)
+	if progress == nil {
+		progress = &cacheStartupProgress{}
+	}
+	progress.syncProjects(projects)
+	for progress.projectIdx < len(progress.projects) {
+		if budget > 0 && remaining <= 0 {
+			return errCacheStartupBudgetExhausted
+		}
+		project := progress.projects[progress.projectIdx]
 		native, err := client.Native(identity.OrganizationID, project)
 		if err != nil {
 			return err
 		}
-		if err := verifyCacheWorkersWithOwned(ctx, native.AttemptWorkers, native.ReleasedProvidersStopped, runner.VerifyRecoveredAttemptWorkerExited, ownership.attempts); err != nil {
+		var budgetPtr *int
+		if budget > 0 {
+			budgetPtr = &remaining
+		}
+		if err := verifyCacheWorkersBounded(ctx, native.AttemptWorkers, native.ReleasedProvidersStopped, runner.VerifyRecoveredAttemptWorkerExited, ownership.attempts, progress, budgetPtr); err != nil {
 			return err
 		}
+		progress.projectIdx++
+		progress.after = ""
+		clear(progress.verifiedIDs)
 	}
 	return nil
 }
@@ -200,20 +259,53 @@ func verifyCacheWorkers(ctx context.Context, inventory func(context.Context, str
 }
 
 func verifyCacheWorkersWithOwned(ctx context.Context, inventory func(context.Context, string) (runnerauth.AttemptWorkerPage, error), providersStopped func(context.Context, string) (bool, error), verifyExited func(tracker.NativeAttemptWorker) error, ownedAttempts map[string]struct{}) error {
+	var progress cacheStartupProgress
+	return verifyCacheWorkersBounded(ctx, inventory, providersStopped, verifyExited, ownedAttempts, &progress, nil)
+}
+
+func verifyCacheWorkersBounded(ctx context.Context, inventory func(context.Context, string) (runnerauth.AttemptWorkerPage, error), providersStopped func(context.Context, string) (bool, error), verifyExited func(tracker.NativeAttemptWorker) error, ownedAttempts map[string]struct{}, progress *cacheStartupProgress, remaining *int) error {
+	if progress == nil {
+		progress = &cacheStartupProgress{}
+	}
+	consume := func() error {
+		if remaining == nil {
+			return nil
+		}
+		if *remaining <= 0 {
+			return errCacheStartupBudgetExhausted
+		}
+		*remaining--
+		return nil
+	}
+	markVerified := func(attempt string) {
+		if progress.verifiedIDs == nil {
+			progress.verifiedIDs = make(map[string]struct{})
+		}
+		progress.verifiedIDs[attempt] = struct{}{}
+	}
 	checkProviders := func(attempt string) error {
+		if err := consume(); err != nil {
+			return err
+		}
 		stopped, err := providersStopped(ctx, attempt)
 		if err == nil && !stopped {
 			err = errors.New("prior cache rollout providers are still active or unverified")
 		}
 		return err
 	}
-	for after := ""; ; {
-		page, err := inventory(ctx, after)
+	for {
+		if err := consume(); err != nil {
+			return err
+		}
+		page, err := inventory(ctx, progress.after)
 		if err != nil {
 			return err
 		}
 		for _, record := range page.Workers {
 			if _, owned := ownedAttempts[record.AttemptID]; owned {
+				continue
+			}
+			if _, done := progress.verifiedIDs[record.AttemptID]; done {
 				continue
 			}
 			if err := verifyExited(record.Worker); err != nil {
@@ -222,19 +314,27 @@ func verifyCacheWorkersWithOwned(ctx context.Context, inventory func(context.Con
 			if err := checkProviders(record.AttemptID); err != nil {
 				return err
 			}
+			markVerified(record.AttemptID)
 		}
 		for _, record := range page.PendingTerminations {
+			if _, done := progress.verifiedIDs[record.AttemptID]; done {
+				continue
+			}
 			if err := checkProviders(record.AttemptID); err != nil {
 				return err
 			}
+			markVerified(record.AttemptID)
 		}
 		if page.Next == "" {
+			progress.after = ""
+			clear(progress.verifiedIDs)
 			return nil
 		}
-		if page.Next <= after {
+		if page.Next <= progress.after {
 			return errors.New("cache rollout inventory did not advance")
 		}
-		after = page.Next
+		progress.after = page.Next
+		clear(progress.verifiedIDs)
 	}
 }
 
@@ -487,21 +587,30 @@ func (c *runnerBuildCache) observe() *toolcache.Report {
 }
 
 func (c *runnerBuildCache) trimForVolume(ctx context.Context, policy toolcache.Policy, now time.Time, volume func(string) (uint64, uint64, error)) error {
-	if c == nil || !c.mu.TryLock() {
+	if c == nil {
+		return nil
+	}
+	if c.cache.Load() == nil && c.activate != nil && c.activating.CompareAndSwap(false, true) {
+		func() {
+			defer c.activating.Store(false)
+			activated, root, err := c.activate(ctx)
+			if err == nil && activated != nil {
+				c.mu.Lock()
+				if c.cache.Load() == nil {
+					c.root = root
+					c.cache.Store(activated)
+				}
+				c.mu.Unlock()
+			} else if err != nil && !errors.Is(err, errNativeBuildCache) {
+				slog.Warn("activate managed Go build cache", "error", err)
+			}
+		}()
+	}
+	if !c.mu.TryLock() {
 		return nil
 	}
 	defer c.mu.Unlock()
 	managed := c.cache.Load()
-	if managed == nil && c.activate != nil {
-		activated, root, err := c.activate(ctx)
-		if err == nil && activated != nil {
-			c.root = root
-			c.cache.Store(activated)
-			managed = activated
-		} else if err != nil && !errors.Is(err, errNativeBuildCache) {
-			slog.Warn("activate managed Go build cache", "error", err)
-		}
-	}
 	if managed == nil {
 		return c.trimNativeForVolume(ctx, policy, now, volume)
 	}

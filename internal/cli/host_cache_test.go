@@ -903,7 +903,7 @@ func TestRunnerBuildCacheRecoversAfterStartupRefusal(t *testing.T) {
 			verifyCalls := 0
 			var seenOwnership cacheStartupOwnership
 			verifier := &cacheStartupVerifier{
-				verify: func(_ context.Context, ownership cacheStartupOwnership) error {
+				verify: func(_ context.Context, ownership cacheStartupOwnership, _ *cacheStartupProgress, _ int) error {
 					verifyCalls++
 					seenOwnership = ownership
 					if !priorStopped {
@@ -1024,5 +1024,161 @@ func TestRunnerBuildCacheRecoversAfterStartupRefusal(t *testing.T) {
 				t.Fatalf("verify called %d times after latch, want %d", verifyCalls, callsAfterFirstRecovery)
 			}
 		})
+	}
+}
+
+func TestCacheStartupVerificationResumesAcrossBoundedTicks(t *testing.T) {
+	t.Parallel()
+	pages := map[string]runnerauth.AttemptWorkerPage{
+		"": {
+			Workers: []runnerauth.AttemptWorker{
+				{AttemptID: "attempt_1"},
+				{AttemptID: "attempt_2"},
+				{AttemptID: "attempt_3"},
+			},
+			PendingTerminations: []runnerauth.AttemptTermination{
+				{AttemptID: "attempt_4"},
+			},
+			Next: "page_2",
+		},
+		"page_2": {
+			Workers: []runnerauth.AttemptWorker{
+				{AttemptID: "attempt_5"},
+				{AttemptID: "attempt_6"},
+			},
+		},
+	}
+
+	var providerChecks []string
+	var maxCallsPerTick int
+	verifier := &cacheStartupVerifier{
+		budget: 3,
+		verify: func(ctx context.Context, ownership cacheStartupOwnership, progress *cacheStartupProgress, budget int) error {
+			remaining := budget
+			callsThisTick := 0
+			inventory := func(_ context.Context, after string) (runnerauth.AttemptWorkerPage, error) {
+				callsThisTick++
+				return pages[after], nil
+			}
+			providersStopped := func(_ context.Context, attempt string) (bool, error) {
+				callsThisTick++
+				providerChecks = append(providerChecks, attempt)
+				return true, nil
+			}
+			err := verifyCacheWorkersBounded(ctx, inventory, providersStopped, func(tracker.NativeAttemptWorker) error { return nil }, ownership.attempts, progress, &remaining)
+			if callsThisTick > maxCallsPerTick {
+				maxCallsPerTick = callsThisTick
+			}
+			return err
+		},
+	}
+
+	ticks := 0
+	for !verifier.tryVerify(t.Context(), ticks == 0) {
+		ticks++
+		if ticks > 10 {
+			t.Fatalf("bounded startup verification did not converge after %d ticks", ticks)
+		}
+	}
+	ticks++
+
+	if ticks < 3 {
+		t.Fatalf("expected multi-tick bounded progress, completed in %d ticks", ticks)
+	}
+	if maxCallsPerTick > 3 {
+		t.Fatalf("tick exceeded RPC budget: max=%d want<=3", maxCallsPerTick)
+	}
+	wantChecks := []string{"attempt_1", "attempt_2", "attempt_3", "attempt_4", "attempt_5", "attempt_6"}
+	if len(providerChecks) != len(wantChecks) {
+		t.Fatalf("provider checks = %v, want %v", providerChecks, wantChecks)
+	}
+	for i, want := range wantChecks {
+		if providerChecks[i] != want {
+			t.Fatalf("provider check[%d] = %q, want %q (all=%v)", i, providerChecks[i], want, providerChecks)
+		}
+	}
+	if !verifier.verified.Load() {
+		t.Fatal("verifier did not latch verified after completing bounded ticks")
+	}
+	if len(verifier.progress.verifiedIDs) != 0 || verifier.progress.after != "" {
+		t.Fatalf("progress not reset after completion: %+v", verifier.progress)
+	}
+}
+
+func TestRunnerBuildCacheActivationDoesNotHoldLocksDuringNetwork(t *testing.T) {
+	if !managedProjectCacheSupported {
+		t.Skip("managed project caches require Unix ownership checks")
+	}
+	base := t.TempDir()
+	nativeRoot := filepath.Join(base, "native-go-build")
+	if err := os.MkdirAll(nativeRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(nativeRoot, "README"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	managedRoot := filepath.Join(base, "project-go-cache", strings.Repeat("4", 64))
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	t.Cleanup(func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	})
+
+	verifier := &cacheStartupVerifier{
+		verify: func(_ context.Context, _ cacheStartupOwnership, _ *cacheStartupProgress, _ int) error {
+			close(entered)
+			<-release
+			return nil
+		},
+	}
+
+	cache := &runnerBuildCache{
+		startup:       verifier,
+		resolveNative: func(context.Context) (toolcache.Paths, error) { return toolcache.Paths{Build: nativeRoot}, nil },
+		activate: func(ctx context.Context) (*toolcache.Managed, string, error) {
+			if !verifier.tryVerify(ctx, false) {
+				return nil, "", errNativeBuildCache
+			}
+			managed, err := toolcache.NewManaged(ctx, managedRoot, filepath.Join(base, "identity"))
+			if err != nil {
+				return nil, "", err
+			}
+			return managed, managedRoot, nil
+		},
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		done <- cache.trimForVolume(t.Context(), toolcache.Policy{MaxBytes: 4000}, time.Now(), func(string) (uint64, uint64, error) { return 5000, 10000, nil })
+	}()
+
+	<-entered
+
+	if verifier.tryVerify(t.Context(), false) {
+		t.Fatal("concurrent tryVerify succeeded while another verification was in flight")
+	}
+	if !cache.mu.TryLock() {
+		t.Fatal("cache.mu was held while activation network verification was in flight")
+	}
+	cache.mu.Unlock()
+
+	if err := cache.trimForVolume(t.Context(), toolcache.Policy{MaxBytes: 4000}, time.Now(), func(string) (uint64, uint64, error) { return 5000, 10000, nil }); err != nil {
+		t.Fatalf("concurrent native maintenance blocked or failed while activation was in flight: %v", err)
+	}
+	if cache.observe() == nil {
+		t.Fatal("concurrent native maintenance did not run while activation was in flight")
+	}
+
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatalf("activation trim failed: %v", err)
+	}
+	if cache.current() == nil {
+		t.Fatal("managed cache did not activate after verification unblocked")
 	}
 }
