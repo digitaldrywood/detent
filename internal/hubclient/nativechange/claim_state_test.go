@@ -872,6 +872,7 @@ func TestClaimStatePostImplementationFinalizationActivityAndStaleDetection(t *te
 	for _, tc := range []struct {
 		name            string
 		phase           string
+		cacheWaitPhase  string
 		openHandoff     bool
 		preparedOutcome string
 		hostOperation   bool
@@ -883,6 +884,9 @@ func TestClaimStatePostImplementationFinalizationActivityAndStaleDetection(t *te
 		{name: "security_audit", phase: "security_audit", preparedOutcome: "succeeded"},
 		{name: "security_audit_landing", phase: "security_audit"},
 		{name: "security_audit_landing_contended", phase: "security_audit", holdLock: true},
+		{name: "security_audit_landing_cache_wait", phase: "security_audit", cacheWaitPhase: "waiting_cache_consumers"},
+		{name: "security_audit_landing_cache_wait_contended", phase: "security_audit", cacheWaitPhase: "waiting_cache_consumers", holdLock: true},
+		{name: "security_audit_landing_cache_admission", phase: "security_audit", cacheWaitPhase: "waiting_cache_admission"},
 		{name: "review", phase: "review", preparedOutcome: "succeeded"},
 		{name: "review_standalone", phase: "review"},
 		{name: "review_open_handoff", phase: "review", openHandoff: true},
@@ -937,8 +941,18 @@ func TestClaimStatePostImplementationFinalizationActivityAndStaleDetection(t *te
 			}); err != nil {
 				t.Fatalf("ObserveRuntime(%q) error = %v", phase, err)
 			}
-			if e.data.Runtime.Phase != phase || !e.data.Runtime.HeartbeatAt.Equal(now) {
-				t.Fatalf("runtime = %+v, want phase=%q heartbeat=%v", e.data.Runtime, phase, now)
+			wantPhase := phase
+			if tc.cacheWaitPhase != "" {
+				if err := e.ObserveRuntime(t.Context(), tracker.NativeRuntimeObservation{
+					Phase:       tc.cacheWaitPhase,
+					HeartbeatAt: now,
+				}); err != nil {
+					t.Fatalf("ObserveRuntime(%q) error = %v", tc.cacheWaitPhase, err)
+				}
+				wantPhase = tc.cacheWaitPhase
+			}
+			if e.data.Runtime.Phase != wantPhase || !e.data.Runtime.HeartbeatAt.Equal(now) {
+				t.Fatalf("runtime = %+v, want phase=%q heartbeat=%v", e.data.Runtime, wantPhase, now)
 			}
 			if tc.hostOperation {
 				e.HostOperation("workspace.finalize_native_work", now, nil, true)

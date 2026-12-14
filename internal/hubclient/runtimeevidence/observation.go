@@ -64,9 +64,12 @@ func Merge(previous *tracker.NativeRuntimeObservation, observation tracker.Nativ
 		}
 	}
 	if (previous == nil || len(observation.Phases) == 0 || observation.Phase != previous.Phase) && observation.Phase != "" && !observation.HeartbeatAt.IsZero() {
+		next := tracker.NativePhase{Name: observation.Phase, StartedAt: observation.HeartbeatAt}
 		if len(observation.Phases) < 128 {
-			observation.Phases = append(observation.Phases, tracker.NativePhase{Name: observation.Phase, StartedAt: observation.HeartbeatAt})
+			observation.Phases = append(observation.Phases, next)
 		} else {
+			copy(observation.Phases, observation.Phases[1:])
+			observation.Phases[len(observation.Phases)-1] = next
 			observation.PhasesDropped++
 		}
 	}

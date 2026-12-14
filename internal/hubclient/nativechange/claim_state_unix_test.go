@@ -184,4 +184,128 @@ func TestClaimStateCacheWaitPreservesPhaseAcrossHeartbeatTick(t *testing.T) {
 		cancel(errors.New("done"))
 		<-runDone
 	})
+
+	t.Run("silent_landing_audit_without_handoff", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			t0 := time.Now().UTC()
+			const leaseTTL = 10 * time.Minute
+
+			ctx, cancel := context.WithCancelCause(t.Context())
+			defer cancel(nil)
+
+			cacheRoot := filepath.Join(t.TempDir(), "build-cache")
+			ownerDir := t.TempDir()
+			managedCache, err := toolcache.NewManaged(t.Context(), cacheRoot, ownerDir)
+			if err != nil {
+				t.Fatalf("NewManaged() error = %v", err)
+			}
+			lockPath := filepath.Join(cacheRoot+".maintenance", ".detent-consumers.lock")
+			lockFile, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+			if err != nil {
+				t.Fatalf("open consumers lock: %v", err)
+			}
+			defer func() { _ = lockFile.Close() }()
+			if err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+				t.Fatalf("acquire exclusive consumers lock: %v", err)
+			}
+			locked := true
+			releaseLock := func() {
+				if locked {
+					locked = false
+					_ = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN)
+					_ = lockFile.Close()
+				}
+			}
+			defer releaseLock()
+
+			supported := true
+			worker := tracker.NativeAttemptWorker{
+				PID:       4243,
+				PGID:      4243,
+				StartedAt: t0,
+				StartKey:  "start-4243",
+			}
+			e := &nativeExecution{
+				scheduler: &executionAuthority{
+					leaseTTL: leaseTTL,
+					now:      func() time.Time { return time.Now().UTC() },
+				},
+				worker:             &worker,
+				cancel:             cancel,
+				supervisorCause:    func() error { return context.Cause(ctx) },
+				runtimeSupported:   &supported,
+				runtimePublishedAt: t0,
+				data: tracker.NativeRunData{
+					Runtime: &tracker.NativeRuntimeObservation{
+						Phase:       "merging",
+						HeartbeatAt: t0,
+						Phases:      []tracker.NativePhase{{Name: "merging", StartedAt: t0}},
+					},
+				},
+			}
+			if err := e.ObserveRuntime(t.Context(), tracker.NativeRuntimeObservation{
+				Phase:       "security_audit",
+				HeartbeatAt: t0,
+			}); err != nil {
+				t.Fatalf("ObserveRuntime(security_audit) error = %v", err)
+			}
+
+			waitCtx := managedCache.WithContext(ctx)
+			waitCtx = toolcache.WithWaitObserver(waitCtx, func(lock string, waiting bool) {
+				phase := "security_audit"
+				if waiting {
+					phase = "waiting_cache_" + lock
+				}
+				_ = e.ObserveRuntime(t.Context(), tracker.NativeRuntimeObservation{
+					Phase:       phase,
+					HeartbeatAt: time.Now().UTC(),
+				})
+			})
+			waitDone := make(chan error, 1)
+			go func() {
+				_, release, err := toolcache.UseFromContext(waitCtx)
+				if release != nil {
+					_ = release()
+				}
+				waitDone <- err
+			}()
+			t.Cleanup(func() {
+				releaseLock()
+				cancel(errors.New("test cleanup"))
+			})
+
+			synctest.Wait()
+			e.mu.Lock()
+			gotPhase := e.data.Runtime.Phase
+			e.mu.Unlock()
+			if gotPhase != "waiting_cache_consumers" {
+				t.Fatalf("phase while holding cache lock = %q, want %q", gotPhase, "waiting_cache_consumers")
+			}
+
+			time.Sleep(leaseTTL - time.Minute)
+			synctest.Wait()
+			state, err := e.ClaimState(t.Context())
+			if err != nil {
+				t.Fatalf("ClaimState() before expiry error = %v", err)
+			}
+			if state.Override != 1 || ctx.Err() != nil {
+				t.Fatalf("before expiry override=%d cause=%v, want override=1 active", state.Override, context.Cause(ctx))
+			}
+
+			time.Sleep(time.Minute)
+			synctest.Wait()
+			state, err = e.ClaimState(t.Context())
+			if err != nil {
+				t.Fatalf("ClaimState() at expiry error = %v", err)
+			}
+			if state.Override != -1 {
+				t.Fatalf("silent landing audit in cache wait override = %d, want -1", state.Override)
+			}
+			if !errors.Is(context.Cause(ctx), runner.ErrWorkerProcessReap) {
+				t.Fatalf("silent landing audit cancel cause = %v, want ErrWorkerProcessReap", context.Cause(ctx))
+			}
+			releaseLock()
+			<-waitDone
+		})
+	})
 }

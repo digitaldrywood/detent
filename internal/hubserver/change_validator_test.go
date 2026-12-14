@@ -27,6 +27,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/hubclient"
 	hubapi "github.com/digitaldrywood/detent/internal/hubclient/api"
+	"github.com/digitaldrywood/detent/internal/hubclient/runtimeevidence"
 	"github.com/digitaldrywood/detent/internal/hubmaintenance"
 	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/attachmentstore"
@@ -213,6 +214,7 @@ func TestChangeValidatorSessionAuthority(t *testing.T) {
 		{"security audit landing pass", landingAudit, http.StatusOK, "reviewed", nil},
 		{"security audit landing after audit and finalizing phases", landingAudit, http.StatusOK, "reviewed", nil},
 		{"security audit landing on retained code lease after merge phase", landingAudit, http.StatusOK, "reviewed", nil},
+		{"security audit landing on retained code lease after full phase history", landingAudit, http.StatusOK, "reviewed", nil},
 		{"security audit landing rejects code finalizing without merge phase", landingAudit, http.StatusUnprocessableEntity, "reviewed", nil},
 		{"security audit landing incorporated unverified proof", func(r *tracker.ReviewChange) {
 			r.SecurityAudit.Landing = true
@@ -555,23 +557,40 @@ func TestChangeValidatorSessionAuthority(t *testing.T) {
 					source.IdempotencyKey = "source-audit"
 					requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path+"/versions/"+version.ID+"/reviews", worker, source), http.StatusOK)
 				}
-				if test.name == "security audit landing on retained code lease after merge phase" || test.name == "security audit landing rejects code finalizing without merge phase" {
+				if test.name == "security audit landing on retained code lease after merge phase" || test.name == "security audit landing on retained code lease after full phase history" || test.name == "security audit landing rejects code finalizing without merge phase" {
 					now := f.service.config.Clock().UTC()
 					seq := event.Data.Sequence + 1
-					phases := []tracker.NativePhase{{Name: "implementation", StartedAt: now.Add(-3 * time.Minute), FinishedAt: now.Add(-2 * time.Minute)}}
-					if test.name == "security audit landing on retained code lease after merge phase" {
-						phases = append(phases, tracker.NativePhase{Name: "merging", StartedAt: now.Add(-2 * time.Minute), FinishedAt: now.Add(-time.Minute)})
+					var runtime *tracker.NativeRuntimeObservation
+					if test.name == "security audit landing on retained code lease after full phase history" {
+						start := now.Add(-4 * time.Minute)
+						for i := range 128 {
+							phase := "implementation"
+							if i%2 == 1 {
+								phase = "waiting_cache_consumers"
+							}
+							merged := runtimeevidence.Merge(runtime, tracker.NativeRuntimeObservation{Phase: phase, HeartbeatAt: start})
+							runtime = &merged
+							start = start.Add(time.Second)
+						}
+						merged := runtimeevidence.Merge(runtime, tracker.NativeRuntimeObservation{Phase: "merging", HeartbeatAt: now.Add(-time.Minute)})
+						runtime = &merged
+					} else {
+						phases := []tracker.NativePhase{{Name: "implementation", StartedAt: now.Add(-3 * time.Minute), FinishedAt: now.Add(-2 * time.Minute)}}
+						if test.name == "security audit landing on retained code lease after merge phase" {
+							phases = append(phases, tracker.NativePhase{Name: "merging", StartedAt: now.Add(-2 * time.Minute), FinishedAt: now.Add(-time.Minute)})
+						}
+						runtime = &tracker.NativeRuntimeObservation{Phase: phases[len(phases)-1].Name, HeartbeatAt: now.Add(-time.Minute), Phases: phases}
 					}
 					for _, phase := range []string{"security_audit", "finalizing"} {
-						if len(phases) > 0 && phases[len(phases)-1].FinishedAt.IsZero() {
-							phases[len(phases)-1].FinishedAt = now
-						}
-						phases = append(phases, tracker.NativePhase{Name: phase, StartedAt: now})
+						merged := runtimeevidence.Merge(runtime, tracker.NativeRuntimeObservation{Phase: phase, HeartbeatAt: now})
+						runtime = &merged
 						obs := event
 						obs.Type = "run.observed"
 						obs.IdempotencyKey = "retained-landing-" + phase
 						obs.Data.Sequence = seq
-						obs.Data.Runtime = &tracker.NativeRuntimeObservation{Phase: phase, HeartbeatAt: now, Phases: append([]tracker.NativePhase(nil), phases...)}
+						obsCopy := *runtime
+						obsCopy.Phases = append([]tracker.NativePhase(nil), runtime.Phases...)
+						obs.Data.Runtime = &obsCopy
 						requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/work-items/"+string(issue.WorkItemID)+"/events", worker, obs), http.StatusOK)
 						event = obs
 						seq++

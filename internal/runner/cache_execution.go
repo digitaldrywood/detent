@@ -93,11 +93,7 @@ func (r *Runner) Audit(ctx context.Context, req SecurityAuditRequest) (result Se
 	ctx = bindSessionExecution(ctx, r.store, req.usageExecution)
 	ctx = gobudget.WithContext(ctx, r.currentGoBudget())
 	ctx = r.buildCache.WithContext(ctx)
-	phase := "security_audit"
-	if req.landing {
-		phase = "merging"
-	}
-	runtimeReq := RunRequest{Issue: req.Issue, Execution: req.usageExecution, WorkAttemptID: req.workAttemptID, Generation: req.generation, runtimePhase: phase}
+	runtimeReq := RunRequest{Issue: req.Issue, Execution: req.usageExecution, WorkAttemptID: req.workAttemptID, Generation: req.generation, runtimePhase: "security_audit"}
 	ctx = r.withCacheWaitObserver(ctx, runtimeReq)
 	ctx = r.withCommandOutputActivity(ctx, runtimeReq, nil)
 	ctx = r.withValidationProcessOwner(ctx, req.Issue, 0)

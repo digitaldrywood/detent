@@ -75,3 +75,38 @@ func TestMergeKeepsNativeSessionCorrelation(t *testing.T) {
 		})
 	}
 }
+
+func TestMergeRetainsRecentPhasesWhenHistoryIsFull(t *testing.T) {
+	at := time.Date(2026, time.November, 3, 12, 0, 0, 0, time.UTC)
+	var current *tracker.NativeRuntimeObservation
+	for i := range 128 {
+		phase := "implementation"
+		if i%2 == 1 {
+			phase = "waiting_cache_consumers"
+		}
+		merged := runtimeevidence.Merge(current, tracker.NativeRuntimeObservation{
+			Phase:       phase,
+			HeartbeatAt: at,
+		})
+		current = &merged
+		at = at.Add(time.Second)
+	}
+	if len(current.Phases) != 128 || current.PhasesDropped != 0 {
+		t.Fatalf("before overflow: len=%d dropped=%d, want 128/0", len(current.Phases), current.PhasesDropped)
+	}
+	for _, phase := range []string{"merging", "security_audit", "finalizing"} {
+		merged := runtimeevidence.Merge(current, tracker.NativeRuntimeObservation{
+			Phase:       phase,
+			HeartbeatAt: at,
+		})
+		current = &merged
+		at = at.Add(time.Second)
+	}
+	if len(current.Phases) != 128 || current.PhasesDropped != 3 {
+		t.Fatalf("after overflow: len=%d dropped=%d, want 128/3", len(current.Phases), current.PhasesDropped)
+	}
+	tail := current.Phases[len(current.Phases)-3:]
+	if tail[0].Name != "merging" || tail[0].FinishedAt.IsZero() || tail[1].Name != "security_audit" || tail[1].FinishedAt.IsZero() || tail[2].Name != "finalizing" || !tail[2].FinishedAt.IsZero() {
+		t.Fatalf("tail phases = %+v, want closed merging, closed security_audit, open finalizing", tail)
+	}
+}
