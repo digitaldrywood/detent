@@ -91,7 +91,6 @@ func TestMaintainSourceRepoRefusesSymlinkedPackDir(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			backend := retentionBackend(t)
-			backend.gitMaintenance.runGC = func(context.Context, string) error { return nil }
 
 			commonDir, err := gitCommonDir(t.Context(), backend.sourceRoot)
 			if err != nil {
@@ -114,6 +113,9 @@ func TestMaintainSourceRepoRefusesSymlinkedPackDir(t *testing.T) {
 			_, err = backend.SweepRetention(t.Context(), RetentionRequest{Now: now})
 			if err == nil {
 				t.Fatalf("expected SweepRetention() to refuse %s, got nil", tc.name)
+			}
+			if !backend.gitMaintenance.nextGC.IsZero() {
+				t.Fatalf("expected git gc not to run when %s is symlinked, nextGC = %v", tc.name, backend.gitMaintenance.nextGC)
 			}
 			if _, statErr := os.Lstat(outsideFile); statErr != nil {
 				t.Fatalf("outside file should be preserved, stat err = %v", statErr)

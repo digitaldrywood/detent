@@ -44,21 +44,20 @@ func (l *LocalGit) maintainSourceRepo(ctx context.Context, now time.Time) error 
 		return fmt.Errorf("source git common dir: %w", err)
 	}
 
-	var failures []error
 	if err := l.removeStaleTmpPacksLocked(ctx, commonDir, now); err != nil {
-		failures = append(failures, err)
+		return err
 	}
 	if ctx.Err() != nil {
-		return errors.Join(failures...)
+		return ctx.Err()
 	}
 	if runGC, ok := l.beginGitGC(now); ok {
 		gcErr := runGC(ctx, l.sourceRoot)
 		l.finishGitGC(now, gcErr)
 		if gcErr != nil {
-			failures = append(failures, gcErr)
+			return gcErr
 		}
 	}
-	return errors.Join(failures...)
+	return nil
 }
 
 func (l *LocalGit) removeStaleTmpPacksLocked(ctx context.Context, commonDir string, now time.Time) error {
