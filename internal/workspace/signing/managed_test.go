@@ -1327,3 +1327,177 @@ func TestSetupManagedSigningReconcilesUncertainPreCreateReservation(t *testing.T
 		t.Fatalf("expected active ownership after retry, got %+v", res.Ownership)
 	}
 }
+
+type uncertainCreateFailedListAuthority struct {
+	mu          sync.Mutex
+	host        string
+	user        GitHubUser
+	keys        map[int64]GitHubSigningKey
+	nextID      int64
+	failList    bool
+	deleteCalls []int64
+}
+
+func (a *uncertainCreateFailedListAuthority) Host() string { return a.host }
+
+func (a *uncertainCreateFailedListAuthority) AuthenticatedUser(context.Context) (GitHubUser, error) {
+	return a.user, nil
+}
+
+func (a *uncertainCreateFailedListAuthority) ListSigningKeys(context.Context) ([]GitHubSigningKey, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.failList {
+		return nil, ErrSigningKeyAuthorityUnavailable
+	}
+	out := make([]GitHubSigningKey, 0, len(a.keys))
+	for _, k := range a.keys {
+		out = append(out, k)
+	}
+	return out, nil
+}
+
+func (a *uncertainCreateFailedListAuthority) CreateSigningKey(_ context.Context, title, publicKey string) (GitHubSigningKey, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.nextID++
+	if a.keys == nil {
+		a.keys = make(map[int64]GitHubSigningKey)
+	}
+	a.keys[a.nextID] = GitHubSigningKey{ID: a.nextID, Title: title, Key: publicKey}
+	a.failList = true
+	return GitHubSigningKey{}, ErrSigningKeyWriteUncertain
+}
+
+func (a *uncertainCreateFailedListAuthority) DeleteSigningKey(_ context.Context, keyID int64) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.deleteCalls = append(a.deleteCalls, keyID)
+	if _, ok := a.keys[keyID]; !ok {
+		return ErrSigningKeyNotFound
+	}
+	delete(a.keys, keyID)
+	return nil
+}
+
+func TestSetupManagedSigningUncertainCreateFailedListPersistsRecoverableUncertainty(t *testing.T) {
+	t.Parallel()
+
+	home := t.TempDir()
+	auth := &uncertainCreateFailedListAuthority{
+		host:   "github.com",
+		user:   GitHubUser{ID: 801, Login: "uncertain-owner", Name: "Uncertain Owner", Email: "uncertain@example.invalid"},
+		nextID: 5000,
+		keys: map[int64]GitHubSigningKey{
+			9999: {ID: 9999, Title: "Detent sprite-uncertain signing", Key: "ssh-ed25519 AAAAunrelated"},
+		},
+	}
+	var (
+		mu          sync.Mutex
+		transitions []ManagedKeyOwnership
+		persisted   ManagedKeyOwnership
+	)
+	_, err := SetupManagedSigning(t.Context(), SetupManagedOptions{
+		MemberName: "sprite-uncertain",
+		HomeDir:    home,
+		Authority:  auth,
+		RecordOwnership: func(_ context.Context, owned ManagedKeyOwnership) error {
+			mu.Lock()
+			defer mu.Unlock()
+			transitions = append(transitions, owned)
+			persisted = owned
+			return nil
+		},
+	})
+	if !errors.Is(err, ErrSigningKeyWriteUncertain) {
+		t.Fatalf("SetupManagedSigning error = %v, want ErrSigningKeyWriteUncertain", err)
+	}
+	mu.Lock()
+	gotTransitions := append([]ManagedKeyOwnership(nil), transitions...)
+	gotPersisted := persisted
+	mu.Unlock()
+	if len(gotTransitions) != 2 || gotTransitions[0].State != "creating" || gotTransitions[1].State != "cleanup_uncertain" {
+		t.Fatalf("expected creating -> cleanup_uncertain transitions, got %+v", gotTransitions)
+	}
+	if gotPersisted.GitHubKeyID != 0 || gotPersisted.Fingerprint == "" || gotPersisted.State != "cleanup_uncertain" {
+		t.Fatalf("persisted ownership = %+v, want keyID=0 non-empty fingerprint state=cleanup_uncertain", gotPersisted)
+	}
+
+	// Once GitHub recovers, cleanup finds and deletes the exact committed key by fingerprint.
+	auth.mu.Lock()
+	auth.failList = false
+	auth.mu.Unlock()
+
+	cleanupRes, err := CleanupManagedSigning(t.Context(), CleanupManagedOptions{
+		HomeDir:   home,
+		Ownership: gotPersisted,
+		Authority: auth,
+	})
+	if err != nil {
+		t.Fatalf("CleanupManagedSigning after recovery error = %v", err)
+	}
+	if cleanupRes.Outcome != CleanupOutcomeCleaned {
+		t.Fatalf("cleanup outcome = %q, want %q", cleanupRes.Outcome, CleanupOutcomeCleaned)
+	}
+	auth.mu.Lock()
+	gotDeletes := append([]int64(nil), auth.deleteCalls...)
+	_, unrelatedKept := auth.keys[9999]
+	remaining := len(auth.keys)
+	auth.mu.Unlock()
+	if len(gotDeletes) != 1 || gotDeletes[0] != 5001 || !unrelatedKept || remaining != 1 {
+		t.Fatalf("expected exact committed key 5001 deleted and unrelated 9999 kept, deletes=%v unrelatedKept=%t remaining=%d", gotDeletes, unrelatedKept, remaining)
+	}
+}
+
+func TestSetupManagedSigningRejectsPreconfiguredDifferentEmail(t *testing.T) {
+	t.Parallel()
+
+	home := t.TempDir()
+	gitConfig := filepath.Join(home, ".gitconfig")
+	for _, pair := range [][2]string{
+		{"user.name", "Other User"},
+		{"user.email", "other@example.invalid"},
+	} {
+		if _, err := runGitConfig(t.Context(), gitConfig, pair[0], pair[1]); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	acc := &fakeGitHubAccount{
+		user:   GitHubUser{ID: 802, Login: "alice-example", Name: "Alice Example", Email: "alice@example.invalid"},
+		scopes: "read:ssh_signing_key, write:ssh_signing_key",
+		token:  "gho_alice_conflict",
+	}
+	fake := newFakeGitHubSigningServer(t, acc)
+
+	_, err := SetupManagedSigning(t.Context(), SetupManagedOptions{
+		MemberName:    "sprite-email-conflict",
+		HomeDir:       home,
+		GitConfigPath: gitConfig,
+		Authority:     fake.authority(acc.token),
+	})
+	if !errors.Is(err, ErrSigningKeyAccountMismatch) {
+		t.Fatalf("SetupManagedSigning with conflicting git user.email error = %v, want ErrSigningKeyAccountMismatch", err)
+	}
+
+	fake.mu.Lock()
+	createdKeys := len(acc.keys)
+	fake.mu.Unlock()
+	if createdKeys != 0 {
+		t.Fatalf("expected 0 GitHub keys created on email conflict, got %d", createdKeys)
+	}
+	if fileExistsAt(DefaultManagedKeyPath(home)) || fileExistsAt(DefaultManagedKeyPath(home)+".pub") {
+		t.Fatal("managed key files must not be generated on email conflict")
+	}
+	gotEmail, err := runGitConfig(t.Context(), gitConfig, "--get", "user.email")
+	if err != nil || strings.TrimSpace(gotEmail) != "other@example.invalid" {
+		t.Fatalf("existing git user.email was modified: got %q (err=%v)", gotEmail, err)
+	}
+	gotName, err := runGitConfig(t.Context(), gitConfig, "--get", "user.name")
+	if err != nil || strings.TrimSpace(gotName) != "Other User" {
+		t.Fatalf("existing git user.name was modified: got %q (err=%v)", gotName, err)
+	}
+	if _, err := runGitConfig(t.Context(), gitConfig, "--get", "commit.gpgsign"); err == nil {
+		t.Fatal("commit.gpgsign must remain unset on email conflict")
+	}
+}

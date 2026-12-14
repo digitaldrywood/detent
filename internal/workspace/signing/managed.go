@@ -116,6 +116,11 @@ func SetupManagedSigning(ctx context.Context, opts SetupManagedOptions) (SetupMa
 	if err != nil {
 		return SetupManagedResult{}, err
 	}
+	if existingEmail, emailErr := runGitConfig(ctx, gitConfig, "--get", "user.email"); emailErr == nil {
+		if trimmedExisting := strings.TrimSpace(existingEmail); trimmedExisting != "" && strings.TrimSpace(user.Email) != "" && !strings.EqualFold(trimmedExisting, strings.TrimSpace(user.Email)) {
+			return SetupManagedResult{}, fmt.Errorf("%w: existing git user.email conflicts with authenticated GitHub account", ErrSigningKeyAccountMismatch)
+		}
+	}
 	if opts.ExistingOwnership != nil && opts.ExistingOwnership.State != "" && opts.ExistingOwnership.State != "cleaned" {
 		existingHost := strings.TrimSpace(opts.ExistingOwnership.GitHubHost)
 		if existingHost == "" {
@@ -250,6 +255,18 @@ func SetupManagedSigning(ctx context.Context, opts SetupManagedOptions) (SetupMa
 			if errors.Is(err, ErrSigningKeyWriteUncertain) || errors.Is(err, ErrSigningKeyAlreadyRegistered) {
 				refreshed, listErr := authority.ListSigningKeys(ctx)
 				if listErr != nil {
+					if recordedPending {
+						recordRollbackOwnership(ManagedKeyOwnership{
+							GitHubHost:    authority.Host(),
+							GitHubAccount: user.Login,
+							GitHubKeyID:   0,
+							Fingerprint:   fingerprint,
+							KeyPath:       pubPath,
+							Title:         title,
+							State:         "cleanup_uncertain",
+							CleanupError:  "GitHub signing-key creation outcome uncertain",
+						}, "record uncertain signing key creation ownership")
+					}
 					return SetupManagedResult{}, fmt.Errorf("reconcile GitHub signing key creation: %w", errors.Join(ErrSigningKeyWriteUncertain, err, listErr))
 				}
 				found, ok := findSigningKeyByPublicKey(refreshed, normalizedPub)
@@ -318,6 +335,18 @@ func SetupManagedSigning(ctx context.Context, opts SetupManagedOptions) (SetupMa
 
 	rollbackCreatedKey := func(cause error) error {
 		if !created || matched.ID <= 0 {
+			if recordedPending {
+				recordRollbackOwnership(ManagedKeyOwnership{
+					GitHubHost:    ownership.GitHubHost,
+					GitHubAccount: ownership.GitHubAccount,
+					GitHubKeyID:   ownership.GitHubKeyID,
+					Fingerprint:   ownership.Fingerprint,
+					KeyPath:       ownership.KeyPath,
+					Title:         ownership.Title,
+					State:         "cleanup_uncertain",
+					CleanupError:  "managed signing key setup failed after key registration",
+				}, "record uncertain signing key setup ownership")
+			}
 			return cause
 		}
 		rollbackCtx, cancelRollback := context.WithTimeout(context.WithoutCancel(ctx), rollbackTimeout)
@@ -792,6 +821,10 @@ func verifyManagedSSHCommitSigning(ctx context.Context, homeDir, gitConfig strin
 	if policy.Report.Signing != "ssh" {
 		return Report{}, errors.New("configured SSH commit signing did not verify as ssh")
 	}
+	expectedEmail := strings.TrimSpace(user.Email)
+	if expectedEmail != "" && !strings.EqualFold(strings.TrimSpace(policy.Report.Identity.Email), expectedEmail) {
+		return Report{}, fmt.Errorf("%w: configured git user.email does not match authenticated GitHub account", ErrSigningKeyAccountMismatch)
+	}
 	env := []string{
 		"HOME=" + homeDir,
 		"GIT_CONFIG_GLOBAL=" + gitConfig,
@@ -800,8 +833,12 @@ func verifyManagedSSHCommitSigning(ctx context.Context, homeDir, gitConfig strin
 	if _, err := policy.Run(ctx, scratch, env, "commit", "--allow-empty", "-m", "Detent signing verification"); err != nil {
 		return Report{}, fmt.Errorf("create verified signed commit: %w", err)
 	}
+	signerEmail := expectedEmail
+	if signerEmail == "" {
+		signerEmail = strings.TrimSpace(policy.Report.Identity.Email)
+	}
 	allowedSigners := filepath.Join(scratch, "allowed_signers")
-	line := fmt.Sprintf("%s %s\n", policy.Report.Identity.Email, strings.TrimSpace(rawPub))
+	line := fmt.Sprintf("%s %s\n", signerEmail, strings.TrimSpace(rawPub))
 	if err := os.WriteFile(allowedSigners, []byte(line), 0o600); err != nil {
 		return Report{}, fmt.Errorf("write allowed_signers: %w", err)
 	}

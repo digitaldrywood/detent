@@ -19,10 +19,14 @@ import (
 )
 
 func (s *Authenticator) AuthenticateAccessHash(ctx context.Context, hash, renewalRunner, renewalOrganization string) (Credential, int, error) {
+	return s.authenticateAccessHash(ctx, hash, renewalRunner, renewalOrganization, "", "")
+}
+
+func (s *Authenticator) authenticateAccessHash(ctx context.Context, hash, renewalRunner, renewalOrganization, signingCleanupRunner, signingCleanupOrganization string) (Credential, int, error) {
 	_, authorityAvailable := s.deps.AccessRepository.(tenantauth.Reader)
 	_, runnerAuthorityAvailable := s.deps.AccessRepository.(runnerAuthorityReader)
 	if authorityAvailable || runnerAuthorityAvailable {
-		credential, status, err := s.AuthenticateRepositoryAPIHash(ctx, s.deps.AccessRepository, s.deps.Organization, hash, renewalRunner, renewalOrganization)
+		credential, status, err := s.authenticateRepositoryAPIHash(ctx, s.deps.AccessRepository, s.deps.Organization, hash, renewalRunner, renewalOrganization, signingCleanupRunner, signingCleanupOrganization)
 		if err == nil && status == http.StatusOK && s.deps.Hosted == nil && (credential.Hosted != nil || credential.HostedMembership != "") {
 			return Credential{}, http.StatusUnauthorized, auth.ErrHostedIdentity
 		}
@@ -44,12 +48,23 @@ func (s *Authenticator) AuthenticateAccessHash(ctx context.Context, hash, renewa
 		}
 		record, identityErr := r.RunnerIdentityByCredential(ctx, token.ID)
 		if identityErr == nil {
-			if record.OrganizationID != s.deps.Organization || record.RemovedAt != nil || token.Scope != string(Worker) || token.Kind != "service" {
+			signingCleanup := false
+			if signingCleanupRunner != "" && signingCleanupRunner == record.RunnerID && signingCleanupOrganization == string(record.OrganizationID) {
+				signingCleanup, err = runnerSigningCleanupPending(ctx, r, record)
+				if err != nil {
+					return err
+				}
+			}
+			if record.OrganizationID != s.deps.Organization || (record.RemovedAt != nil && !signingCleanup) || token.Scope != string(Worker) || token.Kind != "service" {
 				return accessstore.ErrDenied
 			}
 			now := s.deps.Now()
 			RunnerRenewal = renewalRunner == record.RunnerID && renewalOrganization == string(record.OrganizationID)
-			if !ValidRunnerCredentialForRenewal(token, hash, now, RunnerRenewal) || !record.ExpiresAt.After(now) && !RunnerRenewal {
+			if signingCleanup {
+				if !validRunnerCredentialForSigningCleanup(token, hash, now) {
+					return accessstore.ErrDenied
+				}
+			} else if !ValidRunnerCredentialForRenewal(token, hash, now, RunnerRenewal) || !record.ExpiresAt.After(now) && !RunnerRenewal {
 				return accessstore.ErrDenied
 			}
 			runner, err = RunnerIdentityRecord(ctx, r, record)
@@ -97,6 +112,10 @@ func (s *Authenticator) AuthenticateAccessHash(ctx context.Context, hash, renewa
 }
 
 func (s *Authenticator) AuthenticateRepositoryAPIHash(ctx context.Context, repository tenantstore.Repository, organization tracker.OrganizationID, hash, renewalRunner, renewalOrganization string) (Credential, int, error) {
+	return s.authenticateRepositoryAPIHash(ctx, repository, organization, hash, renewalRunner, renewalOrganization, "", "")
+}
+
+func (s *Authenticator) authenticateRepositoryAPIHash(ctx context.Context, repository tenantstore.Repository, organization tracker.OrganizationID, hash, renewalRunner, renewalOrganization, signingCleanupRunner, signingCleanupOrganization string) (Credential, int, error) {
 	if repository == nil || organization == "" {
 		return Credential{}, http.StatusServiceUnavailable, hubapi.RunEventStorageUnavailable()
 	}
@@ -111,7 +130,15 @@ func (s *Authenticator) AuthenticateRepositoryAPIHash(ctx context.Context, repos
 	var RequestCapacity *int
 	if authorityAvailable || runnerAuthorityAvailable {
 		var scope tenantauth.Scope
-		input := tenantauth.RequestIdentity{Local: s.deps.Hosted == nil, Organization: organization, CredentialHash: hash, RenewalRunner: renewalRunner, RenewalOrganization: tracker.OrganizationID(renewalOrganization)}
+		input := tenantauth.RequestIdentity{
+			Local:                      s.deps.Hosted == nil,
+			Organization:               organization,
+			CredentialHash:             hash,
+			RenewalRunner:              renewalRunner,
+			RenewalOrganization:        tracker.OrganizationID(renewalOrganization),
+			SigningCleanupRunner:       signingCleanupRunner,
+			SigningCleanupOrganization: tracker.OrganizationID(signingCleanupOrganization),
+		}
 		if authorityAvailable {
 			scope, err = authority.ReadTenantAuthority(ctx, input)
 		} else {
@@ -138,12 +165,23 @@ func (s *Authenticator) AuthenticateRepositoryAPIHash(ctx context.Context, repos
 			}
 			record, err := reader.RunnerIdentityByCredential(ctx, token.ID)
 			if err == nil {
-				if record.OrganizationID != organization || record.RemovedAt != nil || token.Scope != string(Worker) || token.Kind != "service" {
+				signingCleanup := false
+				if signingCleanupRunner != "" && signingCleanupRunner == record.RunnerID && signingCleanupOrganization == string(record.OrganizationID) {
+					signingCleanup, err = runnerSigningCleanupPending(ctx, reader, record)
+					if err != nil {
+						return err
+					}
+				}
+				if record.OrganizationID != organization || (record.RemovedAt != nil && !signingCleanup) || token.Scope != string(Worker) || token.Kind != "service" {
 					return accessstore.ErrDenied
 				}
 				now := s.deps.Now()
 				RunnerRenewal = renewalRunner != "" && renewalRunner == record.RunnerID && renewalOrganization == string(record.OrganizationID)
-				if !ValidRunnerCredentialForRenewal(token, hash, now, RunnerRenewal) || !record.ExpiresAt.After(now) && !RunnerRenewal {
+				if signingCleanup {
+					if !validRunnerCredentialForSigningCleanup(token, hash, now) {
+						return accessstore.ErrDenied
+					}
+				} else if !ValidRunnerCredentialForRenewal(token, hash, now, RunnerRenewal) || !record.ExpiresAt.After(now) && !RunnerRenewal {
 					return accessstore.ErrDenied
 				}
 				runner, err = RunnerIdentityRecord(ctx, reader, record)
@@ -256,6 +294,29 @@ func ValidRunnerCredentialForRenewal(token accessstore.Credential, hash string, 
 		return false
 	}
 	copy := token
+	copy.ExpiresAt = nil
+	return copy.Valid(hash, now)
+}
+
+func runnerSigningCleanupPending(ctx context.Context, reader tenantstore.Reader, record runnerstore.Identity) (bool, error) {
+	if record.EnrollmentID == "" {
+		return false, nil
+	}
+	member, err := reader.RunnerSpriteMembershipByEnrollment(ctx, record.EnrollmentID)
+	if err != nil {
+		if errors.Is(err, corestore.ErrNotFound) {
+			return false, nil
+		}
+		return false, err
+	}
+	return (member.State == "deleting" || member.State == "deleted") &&
+		(member.SigningKeyState == "cleanup_pending" || member.SigningKeyState == "cleanup_uncertain") &&
+		(member.SigningKeyGitHubID > 0 || member.SigningKeyFingerprint != ""), nil
+}
+
+func validRunnerCredentialForSigningCleanup(token accessstore.Credential, hash string, now time.Time) bool {
+	copy := token
+	copy.RevokedAt = nil
 	copy.ExpiresAt = nil
 	return copy.Valid(hash, now)
 }

@@ -21,11 +21,17 @@ func (d IdentityDeps) ReadRunnerIdentityTenant(ctx context.Context, organization
 		if err != nil {
 			return err
 		}
-		if record.OrganizationID != organization || record.RemovedAt != nil {
+		if record.OrganizationID != organization {
 			return corestore.ErrNotFound
 		}
 		identity, err = hubauth.RunnerIdentityRecord(ctx, reader, record)
-		return err
+		if err != nil {
+			return err
+		}
+		if record.RemovedAt != nil && (identity.SigningKey == nil || (identity.SigningKey.State != "cleanup_pending" && identity.SigningKey.State != "cleanup_uncertain")) {
+			return corestore.ErrNotFound
+		}
+		return nil
 	})
 	return identity, err
 }

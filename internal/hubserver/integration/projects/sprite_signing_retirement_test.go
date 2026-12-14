@@ -1458,4 +1458,224 @@ func TestProjectSpriteRetirementTruthfulCleanupFailures(t *testing.T) {
 			t.Fatalf("expected member state=deleted and signing_key_state=cleaned, got %+v", finalView.Members)
 		}
 	})
+
+	t.Run("uncertain create followed by failed list persists cleanup_uncertain so retirement reconciles while identity exists", func(t *testing.T) {
+		t.Parallel()
+		f, scope, provider, baseOps := newSpritePoolFixture(t, "")
+		setSpriteAllocationFixture(t, f, 1, 0)
+		if err := baseOps.ScaleSpritePool(t.Context(), scope, false); err != nil {
+			t.Fatal(err)
+		}
+		runner := provider.runners[0]
+		view, err := baseOps.SpritePoolResponse(t.Context(), scope)
+		if err != nil {
+			t.Fatal(err)
+		}
+		memberName := view.Members[0].Name
+		signingKeyPath := "/api/v2/organizations/" + string(scope.Organization) + "/runners/" + runner.RunnerID + "/signing-key"
+
+		fakeAuth := &fakeUncertainCreateFailedListAuthority{
+			host:    "github.com",
+			account: "uncertain-owner",
+			nextID:  6100,
+			keys: map[int64]signing.GitHubSigningKey{
+				9999: {ID: 9999, Title: "Detent " + memberName + " signing", Key: "ssh-ed25519 AAAAunrelated"},
+			},
+		}
+		home := t.TempDir()
+		_, setupErr := signing.SetupManagedSigning(t.Context(), signing.SetupManagedOptions{
+			MemberName: memberName,
+			HomeDir:    home,
+			Authority:  fakeAuth,
+			RecordOwnership: func(_ context.Context, owned signing.ManagedKeyOwnership) error {
+				resp := hubfixture.Request(t, f.Hub.Handler(), http.MethodPut, signingKeyPath, runner.Credential, runnerauth.SigningKeyOwnership{
+					GitHubHost:    owned.GitHubHost,
+					GitHubAccount: owned.GitHubAccount,
+					GitHubKeyID:   owned.GitHubKeyID,
+					Fingerprint:   owned.Fingerprint,
+					State:         owned.State,
+					CleanupError:  owned.CleanupError,
+				})
+				if resp.Code != http.StatusOK {
+					return errors.New(resp.Body.String())
+				}
+				return nil
+			},
+		})
+		if !errors.Is(setupErr, signing.ErrSigningKeyWriteUncertain) {
+			t.Fatalf("SetupManagedSigning err = %v, want ErrSigningKeyWriteUncertain", setupErr)
+		}
+
+		afterSetup, err := baseOps.SpritePoolResponse(t.Context(), scope)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if afterSetup.Members[0].SigningKeyState != "cleanup_uncertain" {
+			t.Fatalf("expected Hub signing_key_state=cleanup_uncertain after uncertain create + failed list, got %+v", afterSetup.Members[0])
+		}
+
+		// GitHub recovers and exposes the committed key; retirement while runner identity still exists
+		// must reconcile by recorded fingerprint instead of returning ErrSpriteMemberDraining.
+		fakeAuth.mu.Lock()
+		fakeAuth.failList = false
+		fakeAuth.mu.Unlock()
+
+		ops := baseOps.WithSigningKeyAuthority(func(context.Context, string, string) signing.SigningKeyAuthority {
+			return fakeAuth
+		})
+		if err := ops.RetirePoolSpriteMember(t.Context(), scope, memberName); err != nil {
+			t.Fatalf("RetirePoolSpriteMember after GitHub recovery err = %v", err)
+		}
+		fakeAuth.mu.Lock()
+		gotDeletes := append([]int64(nil), fakeAuth.deleteCalls...)
+		_, unrelatedKept := fakeAuth.keys[9999]
+		remaining := len(fakeAuth.keys)
+		fakeAuth.mu.Unlock()
+		if len(gotDeletes) != 1 || gotDeletes[0] != 6101 || !unrelatedKept || remaining != 1 {
+			t.Fatalf("expected exact committed key 6101 deleted and unrelated 9999 kept, deletes=%v unrelatedKept=%t remaining=%d", gotDeletes, unrelatedKept, remaining)
+		}
+		finalView, err := ops.SpritePoolResponse(t.Context(), scope)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if finalView.Members[0].State != "deleted" || finalView.Members[0].SigningKeyState != "cleaned" {
+			t.Fatalf("expected deleted+cleaned after retirement reconciliation, got %+v", finalView.Members[0])
+		}
+	})
+
+	t.Run("operator runner removal preserves retirement-authorized identity lookup until cleanup completes", func(t *testing.T) {
+		t.Parallel()
+		f, scope, provider, baseOps := newSpritePoolFixture(t, "")
+		setSpriteAllocationFixture(t, f, 1, 0)
+		if err := baseOps.ScaleSpritePool(t.Context(), scope, false); err != nil {
+			t.Fatal(err)
+		}
+		runner := provider.runners[0]
+		view, err := baseOps.SpritePoolResponse(t.Context(), scope)
+		if err != nil {
+			t.Fatal(err)
+		}
+		memberName := view.Members[0].Name
+
+		signingKeyPath := "/api/v2/organizations/" + string(scope.Organization) + "/runners/" + runner.RunnerID + "/signing-key"
+		putResp := hubfixture.Request(t, f.Hub.Handler(), http.MethodPut, signingKeyPath, runner.Credential, runnerauth.SigningKeyOwnership{
+			GitHubHost:    "github.com",
+			GitHubAccount: "alice-example",
+			GitHubKeyID:   1290086,
+			Fingerprint:   "SHA256:exampleoperatorremove",
+			State:         "active",
+		})
+		hubfixture.RequireStatus(t, putResp, http.StatusOK)
+
+		runnerIdentityPath := "/api/v2/organizations/" + string(scope.Organization) + "/runners/" + runner.RunnerID
+		revokeResp := hubfixture.Request(t, f.Hub.Handler(), http.MethodDelete, runnerIdentityPath, f.Hub.AdminToken(), nil)
+		hubfixture.RequireStatus(t, revokeResp, http.StatusNoContent)
+
+		// Revoked credential must remain rejected on non-cleanup endpoints (mutations and heartbeats).
+		mutResp := hubfixture.Request(t, f.Hub.Handler(), http.MethodPut, signingKeyPath, runner.Credential, runnerauth.SigningKeyOwnership{
+			GitHubHost:    "github.com",
+			GitHubAccount: "alice-example",
+			GitHubKeyID:   1290086,
+			Fingerprint:   "SHA256:exampleoperatorremove",
+			State:         "active",
+		})
+		if mutResp.Code != http.StatusUnauthorized {
+			t.Fatalf("revoked runner PUT signing-key status = %d, want 401", mutResp.Code)
+		}
+		hbResp := hubfixture.Request(t, f.Hub.Handler(), http.MethodPost, f.Base+"/machines/"+string(runner.MachineID)+"/heartbeat", runner.Credential, map[string]any{
+			"display_name": runner.DisplayName,
+			"capacity":     runner.Capacity,
+			"version":      runner.Version,
+		})
+		if hbResp.Code != http.StatusUnauthorized {
+			t.Fatalf("revoked runner heartbeat status = %d, want 401", hbResp.Code)
+		}
+
+		// Read-only runner identity lookup for cleanup-signing must succeed with CleanupAuthorized=true.
+		idResp := hubfixture.Request(t, f.Hub.Handler(), http.MethodGet, runnerIdentityPath, runner.Credential, nil)
+		hubfixture.RequireStatus(t, idResp, http.StatusOK)
+		var id runnerauth.Identity
+		hubfixture.Decode(t, idResp, &id)
+		if id.SigningKey == nil || !id.SigningKey.CleanupAuthorized || id.SigningKey.GitHubKeyID != 1290086 || id.SigningKey.State != "cleanup_pending" {
+			t.Fatalf("expected CleanupAuthorized=true with exact key ID 1290086 after operator removal, got %+v", id.SigningKey)
+		}
+
+		// Complete retirement cleanup via RetirePoolSpriteMember, then verify even GET /runners/:runner is denied.
+		fakeAuth := &fakeRetirementSigningAuthority{
+			host:    "github.com",
+			account: "alice-example",
+			keys: map[int64]signing.GitHubSigningKey{
+				1290086: {ID: 1290086, Title: "Detent " + memberName + " signing", Key: "ssh-ed25519 AAAAowned"},
+				9999999: {ID: 9999999, Title: "Detent " + memberName + " signing", Key: "ssh-ed25519 AAAAunrelated"},
+			},
+		}
+		ops := baseOps.WithSigningKeyAuthority(func(context.Context, string, string) signing.SigningKeyAuthority {
+			return fakeAuth
+		})
+		if err := ops.RetirePoolSpriteMember(t.Context(), scope, memberName); err != nil {
+			t.Fatalf("RetirePoolSpriteMember after operator removal: %v", err)
+		}
+		if len(fakeAuth.deleteCalls) != 1 || fakeAuth.deleteCalls[0] != 1290086 {
+			t.Fatalf("expected exact owned key ID 1290086 deleted, got %v", fakeAuth.deleteCalls)
+		}
+		if _, stillExists := fakeAuth.keys[9999999]; !stillExists {
+			t.Fatal("unrelated key 9999999 must not be deleted")
+		}
+		afterCleanResp := hubfixture.Request(t, f.Hub.Handler(), http.MethodGet, runnerIdentityPath, runner.Credential, nil)
+		if afterCleanResp.Code != http.StatusUnauthorized {
+			t.Fatalf("GET runner identity after signing key cleaned status = %d, want 401", afterCleanResp.Code)
+		}
+	})
+}
+
+type fakeUncertainCreateFailedListAuthority struct {
+	mu          sync.Mutex
+	host        string
+	account     string
+	keys        map[int64]signing.GitHubSigningKey
+	nextID      int64
+	failList    bool
+	deleteCalls []int64
+}
+
+func (f *fakeUncertainCreateFailedListAuthority) Host() string { return f.host }
+
+func (f *fakeUncertainCreateFailedListAuthority) AuthenticatedUser(context.Context) (signing.GitHubUser, error) {
+	return signing.GitHubUser{ID: 1, Login: f.account, Name: "Uncertain Owner", Email: "uncertain@example.invalid"}, nil
+}
+
+func (f *fakeUncertainCreateFailedListAuthority) ListSigningKeys(context.Context) ([]signing.GitHubSigningKey, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.failList {
+		return nil, signing.ErrSigningKeyAuthorityUnavailable
+	}
+	out := make([]signing.GitHubSigningKey, 0, len(f.keys))
+	for _, k := range f.keys {
+		out = append(out, k)
+	}
+	return out, nil
+}
+
+func (f *fakeUncertainCreateFailedListAuthority) CreateSigningKey(_ context.Context, title, publicKey string) (signing.GitHubSigningKey, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.nextID++
+	if f.keys == nil {
+		f.keys = make(map[int64]signing.GitHubSigningKey)
+	}
+	f.keys[f.nextID] = signing.GitHubSigningKey{ID: f.nextID, Title: title, Key: publicKey}
+	f.failList = true
+	return signing.GitHubSigningKey{}, signing.ErrSigningKeyWriteUncertain
+}
+
+func (f *fakeUncertainCreateFailedListAuthority) DeleteSigningKey(_ context.Context, keyID int64) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.deleteCalls = append(f.deleteCalls, keyID)
+	if _, ok := f.keys[keyID]; !ok {
+		return signing.ErrSigningKeyNotFound
+	}
+	delete(f.keys, keyID)
+	return nil
 }

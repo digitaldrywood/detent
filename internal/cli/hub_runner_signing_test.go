@@ -16,6 +16,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/integration/hubfixture"
+	"github.com/digitaldrywood/detent/internal/hubserver/runnerstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workspace/signing"
@@ -701,4 +705,102 @@ func TestHubRunnerSigningCommands(t *testing.T) {
 			t.Fatalf("expected local managed private key removed after confirmed deletion, stat err = %v", statErr)
 		}
 	})
+}
+
+func TestHubRunnerCleanupSigningAfterOperatorRemoval(t *testing.T) {
+	t.Parallel()
+
+	h := hubfixture.Open(t, hubfixture.Config{})
+	f := hubfixture.NewNative(t, h, h.Primary, "Operator removal CLI cleanup")
+	srv := httptest.NewServer(h.Handler())
+	t.Cleanup(srv.Close)
+
+	r := hubfixture.PrepareRunner(t, f, runnerauth.Read, runnerauth.Claim, runnerauth.Heartbeat, runnerauth.Events)
+	r.Enroll(t)
+
+	now := h.Now()
+	err := h.Repository.WriteTenant(t.Context(), f.Project.OrganizationID, corestore.Serving, func(w tenantstore.Writer) error {
+		return w.CreateRunnerSpriteMembership(t.Context(), runnerstore.SpriteMembership{
+			OrganizationID:       f.Project.OrganizationID,
+			Name:                 "sprite-cli-removal",
+			ProviderOrganization: "example-org",
+			EnrollmentID:         r.Enrollment.ID,
+			State:                "enrolled",
+			IdleSince:            now,
+			CreatedAt:            now,
+		})
+	})
+	if err != nil {
+		t.Fatalf("CreateRunnerSpriteMembership: %v", err)
+	}
+
+	home := t.TempDir()
+	identityPath := filepath.Join(home, ".config", "detent-runner", "identity.json")
+	if err := os.MkdirAll(filepath.Dir(identityPath), 0o700); err != nil {
+		t.Fatalf("MkdirAll identity dir: %v", err)
+	}
+	rawIdentity, err := json.Marshal(runnerauth.File{
+		Schema:     1,
+		HubURL:     srv.URL,
+		Credential: r.Redemption.Credential,
+		Identity:   r.Identity,
+	})
+	if err != nil {
+		t.Fatalf("marshal identity: %v", err)
+	}
+	if err := os.WriteFile(identityPath, rawIdentity, 0o600); err != nil {
+		t.Fatalf("write identity: %v", err)
+	}
+
+	auth := &cliFakeSigningAuthority{
+		host:      "github.com",
+		user:      signing.GitHubUser{ID: 99, Login: "example-user", Name: "Example User", Email: "example@example.invalid"},
+		hasScopes: true,
+		nextID:    1200,
+		keys: []signing.GitHubSigningKey{
+			{ID: 9999, Title: "Detent sprite-cli-removal signing", Key: "ssh-ed25519 AAAAunrelated"},
+		},
+	}
+	deps := runnerSigningDeps{
+		homeDir:         func() (string, error) { return home, nil },
+		hostname:        func() (string, error) { return "sprite-cli-removal", nil },
+		authorityFor:    func(string) signing.SigningKeyAuthority { return auth },
+		lookupOwnership: lookupRunnerSigningOwnershipFromHub,
+		reportToHub:     reportRunnerSigningToHub,
+	}
+
+	// 1. Complete setup-signing through the real CLI and Hub PUT /signing-key endpoint.
+	setupCmd := newHubRunnerSetupSigningCommand("test", func() (string, error) { return identityPath, nil }, deps)
+	setupCmd.SetOut(io.Discard)
+	setupCmd.SetArgs([]string{"--name", "sprite-cli-removal", "--non-interactive"})
+	if err := setupCmd.ExecuteContext(t.Context()); err != nil {
+		t.Fatalf("setup-signing failed: %v", err)
+	}
+
+	// 2. Operator removes the runner via DELETE /api/v2/organizations/:org/runners/:runner.
+	revokeResp := h.Request(t, http.MethodDelete, r.IdentityPath(), h.AdminToken(), nil)
+	hubfixture.RequireStatus(t, revokeResp, http.StatusNoContent)
+
+	// 3. Production cleanup-signing CLI runs using the real lookupRunnerSigningOwnershipFromHub
+	//    against the real Hub server with the runner's identity.json.
+	cleanupCmd := newHubRunnerCleanupSigningCommand(func() (string, error) { return identityPath, nil }, deps)
+	cleanupCmd.SetOut(io.Discard)
+	cleanupCmd.SetArgs([]string{"--account", "example-user", "--key-id", "1201", "--state", "cleanup_pending"})
+	if err := cleanupCmd.ExecuteContext(t.Context()); err != nil {
+		t.Fatalf("cleanup-signing after operator removal failed: %v", err)
+	}
+
+	auth.mu.Lock()
+	deletedIDs := append([]int64(nil), auth.deletedIDs...)
+	remainingKeys := append([]signing.GitHubSigningKey(nil), auth.keys...)
+	auth.mu.Unlock()
+	if len(deletedIDs) != 1 || deletedIDs[0] != 1201 {
+		t.Fatalf("expected only recorded key ID 1201 deleted, got %v", deletedIDs)
+	}
+	if len(remainingKeys) != 1 || remainingKeys[0].ID != 9999 {
+		t.Fatalf("expected unrelated key 9999 preserved, remaining=%+v", remainingKeys)
+	}
+	if _, statErr := os.Stat(signing.DefaultManagedKeyPath(home)); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("expected local managed private key removed, stat err = %v", statErr)
+	}
 }
