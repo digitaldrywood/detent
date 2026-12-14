@@ -1208,6 +1208,100 @@ func TestAttemptWorkspaceRetention(t *testing.T) {
 			t.Fatalf("stale worktree was not pruned by SweepRetention: %s", after)
 		}
 	})
+	t.Run("attempt-scoped landing worktrees and orphan dirs", func(t *testing.T) {
+		t.Parallel()
+		for _, test := range []struct {
+			name        string
+			kind        string
+			age         time.Duration
+			activeIssue bool
+			activePath  bool
+			liveProcess bool
+			otherOrg    bool
+			unscoped    bool
+			wantRemoved bool
+		}{
+			{name: "abandoned staging landing worktree removed", kind: "staging", age: 2 * time.Hour, wantRemoved: true},
+			{name: "abandoned audit landing worktree removed", kind: "audit", age: 2 * time.Hour, wantRemoved: true},
+			{name: "abandoned detached landing worktree removed", kind: "detached", age: 2 * time.Hour, wantRemoved: true},
+			{name: "abandoned orphan staging landing dir removed", kind: "orphan", age: 2 * time.Hour, wantRemoved: true},
+			{name: "recent staging landing worktree preserved", kind: "staging", age: 30 * time.Minute},
+			{name: "active attempt issue preserves staging landing worktree", kind: "staging", age: 2 * time.Hour, activeIssue: true},
+			{name: "active attempt path preserves audit landing worktree", kind: "audit", age: 2 * time.Hour, activePath: true},
+			{name: "live process preserves staging landing worktree", kind: "staging", age: 2 * time.Hour, liveProcess: true},
+			{name: "other organization staging landing worktree preserved", kind: "staging", age: 2 * time.Hour, otherOrg: true},
+			{name: "unscoped request preserves staging landing worktree", kind: "staging", age: 2 * time.Hour, unscoped: true},
+		} {
+			t.Run(test.name, func(t *testing.T) {
+				t.Parallel()
+				backend := retentionBackend(t)
+				org := "org_first"
+				if test.otherOrg {
+					org = "org_second"
+				}
+				attempt := AttemptWorkspace{Organization: org, Project: "prj_example", Attempt: "attempt_55555555555555555555555555555555"}
+				issue := Issue{ProjectID: "prj_example", ID: "wi_land", Identifier: "prj_example#55", AttemptWorkspace: attempt}
+				key := workspaceIssueKey(issue)
+				var path string
+				switch test.kind {
+				case "staging":
+					path = filepath.Join(backend.root, "landing-"+key)
+				case "audit":
+					path = filepath.Join(backend.root, "landing-audit-"+key)
+				case "detached":
+					head := strings.TrimSpace(runGit(t, backend.sourceRoot, "rev-parse", "HEAD"))
+					path = filepath.Join(backend.root, ".detent", "landing", head, key)
+					if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+						t.Fatal(err)
+					}
+				case "orphan":
+					path = filepath.Join(backend.root, "landing-"+key)
+				default:
+					t.Fatalf("unknown kind %q", test.kind)
+				}
+				if test.kind == "orphan" {
+					retentionFixture(t, filepath.Join(path, "residual.txt"), now.Add(-test.age))
+				} else {
+					runGit(t, backend.sourceRoot, "worktree", "add", "--detach", path, "HEAD")
+				}
+				if err := os.Chtimes(path, now.Add(-test.age), now.Add(-test.age)); err != nil {
+					t.Fatal(err)
+				}
+				backend.scanWorkspacePaths = func(_ context.Context, scanned string) ([]int, error) {
+					if test.liveProcess && scanned == path {
+						return []int{4242}, nil
+					}
+					return nil, nil
+				}
+				request := RetentionRequest{Now: now}
+				if !test.unscoped {
+					request.Organization = "org_first"
+					request.Project = "prj_example"
+				}
+				if test.activeIssue {
+					request.Active = []Issue{issue}
+				}
+				if test.activePath {
+					request.ActivePaths = []string{path}
+				}
+				totals, err := backend.SweepRetention(t.Context(), request)
+				if err != nil {
+					t.Fatalf("SweepRetention() error = %v", err)
+				}
+				_, statErr := os.Stat(path)
+				if errors.Is(statErr, fs.ErrNotExist) != test.wantRemoved {
+					t.Fatalf("removed=%v statErr=%v wantRemoved=%v totals=%+v", errors.Is(statErr, fs.ErrNotExist), statErr, test.wantRemoved, totals)
+				}
+				wantCount := 0
+				if test.wantRemoved {
+					wantCount = 1
+				}
+				if totals.Landing.Count != wantCount {
+					t.Fatalf("totals.Landing.Count = %d, want %d", totals.Landing.Count, wantCount)
+				}
+			})
+		}
+	})
 }
 func TestExecutionScratchSharesBoundaryAcrossProjects(t *testing.T) {
 	if os.Geteuid() < 0 {
