@@ -418,8 +418,34 @@ func SelectRequestBackend[B any](set BackendSet[B], req SelectionRequest, ctx se
 		return SelectBackendForRole(set, req.Issue, ctx, role)
 	}
 	identity := req.ResumeState.RuntimeIdentity
+	normalizedRole := normalizeRole(role)
+	if hasExplicitStageBackend(set.ModelSelection, role) {
+		effectiveRole := effectiveRunRole(set.Router, set.ModelSelection, role)
+		if _, _, _, _, stageErr := stageBackendSelection(set, role, effectiveRole); stageErr != nil {
+			var zero B
+			return RouteSelection{}, zero, config.AgentBackend{}, stageErr
+		}
+		target := strings.TrimSpace(*set.ModelSelection.Stages[normalizeRole(effectiveRole)].Backend)
+		targetIsKind := config.ValidModelSelectionBackend(target)
+		matches := identity.BackendID == target
+		if targetIsKind {
+			matches = strings.EqualFold(strings.TrimSpace(identity.BackendKind), target)
+		}
+		if !matches {
+			var zero B
+			return RouteSelection{}, zero, config.AgentBackend{}, fmt.Errorf("%w: resumed session backend %q (%s) does not match stage %q required backend %q; start a fresh attempt", ErrMissingAgentBackend, identity.BackendID, identity.BackendKind, normalizedRole, target)
+		}
+	}
 	backend, ok := set.Backends[identity.BackendID]
 	backendConfig := set.BackendConfigs[identity.BackendID]
+	if hasExplicitStageModelWithAllowedBackends(set.ModelSelection, role) && !set.ModelSelection.AppliesToStageBackendKind(normalizedRole, identity.BackendKind) {
+		if _, _, _, _, stageErr := stageAllowedBackendSelection(set, role, config.AgentBackend{Kind: identity.BackendKind}); stageErr != nil {
+			var zero B
+			return RouteSelection{}, zero, config.AgentBackend{}, stageErr
+		}
+		var zero B
+		return RouteSelection{}, zero, config.AgentBackend{}, fmt.Errorf("%w: resumed session backend %q (%s) is not allowed for stage %q (requires %q); start a fresh attempt", ErrMissingAgentBackend, identity.BackendID, identity.BackendKind, normalizedRole, set.ModelSelection.StageAllowedBackends(normalizedRole))
+	}
 	if !ok || backendConfig.Kind != identity.BackendKind {
 		var zero B
 		return RouteSelection{}, zero, config.AgentBackend{}, errors.New("resumed agent backend is no longer configured; restore the established backend or start a fresh attempt")
@@ -444,19 +470,37 @@ func ConfiguredRuntimeIdentity(selection RouteSelection, backend config.AgentBac
 	)
 }
 
-func VerifyStageExecutionIdentity(role, expectedBackendID, expectedBackendKind, expectedModel string, observed agentidentity.Identity) error {
+func VerifyStageExecutionIdentity(role, expectedBackendID, expectedBackendKind, expectedModel string, observed agentidentity.Identity, requireObserved bool) error {
 	observed = observed.Normalize()
 	expectedBackendID = strings.TrimSpace(expectedBackendID)
 	expectedBackendKind = strings.TrimSpace(expectedBackendKind)
 	expectedModel = strings.TrimSpace(expectedModel)
-	if expectedBackendID != "" && observed.BackendID != "" && observed.BackendID != expectedBackendID {
-		return fmt.Errorf("stage %q executed on backend %q instead of configured backend %q", role, observed.BackendID, expectedBackendID)
+	if expectedBackendID != "" {
+		if requireObserved && observed.BackendID == "" {
+			return fmt.Errorf("stage %q did not report an execution backend for configured backend %q", role, expectedBackendID)
+		}
+		if observed.BackendID != "" && observed.BackendID != expectedBackendID {
+			return fmt.Errorf("stage %q executed on backend %q instead of configured backend %q", role, observed.BackendID, expectedBackendID)
+		}
 	}
-	if expectedBackendKind != "" && observed.BackendKind != "" && !strings.EqualFold(observed.BackendKind, expectedBackendKind) {
-		return fmt.Errorf("stage %q executed on backend kind %q instead of configured backend kind %q", role, observed.BackendKind, expectedBackendKind)
+	if expectedBackendKind != "" {
+		if requireObserved && observed.BackendKind == "" {
+			return fmt.Errorf("stage %q did not report an execution backend kind for configured backend kind %q", role, expectedBackendKind)
+		}
+		if observed.BackendKind != "" && !strings.EqualFold(observed.BackendKind, expectedBackendKind) {
+			return fmt.Errorf("stage %q executed on backend kind %q instead of configured backend kind %q", role, observed.BackendKind, expectedBackendKind)
+		}
 	}
-	if expectedModel != "" && observed.ResolvedModel.Value != "" && observed.ResolvedModel.Value != expectedModel {
-		return fmt.Errorf("stage %q executed on model %q instead of configured model %q", role, observed.ResolvedModel.Value, expectedModel)
+	if expectedModel != "" {
+		if requireObserved && observed.ResolvedModel.Value == "" {
+			return fmt.Errorf("stage %q did not report a resolved model for configured model %q", role, expectedModel)
+		}
+		if observed.ResolvedModel.Value != "" && observed.ResolvedModel.Value != expectedModel {
+			return fmt.Errorf("stage %q executed on model %q instead of configured model %q", role, observed.ResolvedModel.Value, expectedModel)
+		}
+	}
+	if requireObserved && observed.RequestedModel.Value != "" && observed.ResolvedModel.Value == "" {
+		return fmt.Errorf("stage %q did not report a resolved model for requested model %q", role, observed.RequestedModel.Value)
 	}
 	if observed.RequestedDiffers() {
 		return fmt.Errorf("stage %q executed on model %q instead of requested model %q", role, observed.ResolvedModel.Value, observed.RequestedModel.Value)

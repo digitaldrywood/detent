@@ -5233,6 +5233,7 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 		turnReadOnly = false
 		worker.cleanupRoot = snapshotDir
 	}
+	var turnIdentityErr error
 	turnResult, cleanupScratch, turnErr := runAgentBackendTurnWithToolsUsingLimitPreservingScratch(turnCtx, backend, AgentTurnRequest{
 		acknowledgeProcess:  r.acknowledgeProviderProcess(sessionCtx, worker, ""),
 		ReadOnly:            turnReadOnly,
@@ -5283,6 +5284,9 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 		}
 		previousIdentity := runResult.RuntimeIdentity
 		applyAgentUpdate(&runResult, update)
+		if turnIdentityErr == nil && (runResult.RuntimeIdentity.ResolvedModel.Value != "" || runResult.RuntimeIdentity.BackendID != selection.BackendID || !strings.EqualFold(runResult.RuntimeIdentity.BackendKind, backendConfig.Kind)) {
+			turnIdentityErr = agentselect.VerifyStageExecutionIdentity(role, selection.BackendID, backendConfig.Kind, sessionModel, runResult.RuntimeIdentity, false)
+		}
 		if !update.AuxiliaryTurn && (update.Type == AgentUpdateTurnStarted || strings.TrimSpace(update.TurnID) != "") {
 			runResult.TurnStarted = true
 		}
@@ -5418,7 +5422,12 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 		return gate.ValidatorResult{}, errors.Join(treeErr,
 			r.finishSession(ctx, sessionID, sessionStarted, runReq.WorkAttemptID, req.Issue, startedAt, finishedAt, runResult, sessionModel, backendConfig.Kind, 1, turnResult, 0))
 	}
-	if identityErr := agentselect.VerifyStageExecutionIdentity(role, selection.BackendID, backendConfig.Kind, sessionModel, runResult.RuntimeIdentity); identityErr != nil {
+	requireObserved := agentselect.HasExplicitStageSelection(workflow.Config.EffectiveModelSelection(), role)
+	identityErr := turnIdentityErr
+	if identityErr == nil {
+		identityErr = agentselect.VerifyStageExecutionIdentity(role, selection.BackendID, backendConfig.Kind, sessionModel, runResult.RuntimeIdentity, requireObserved)
+	}
+	if identityErr != nil {
 		runResult.FinalState = FinalStateFailed
 		return gate.ValidatorResult{}, errors.Join(
 			fmt.Errorf("%w: %w", ErrValidatorInfrastructure, identityErr),

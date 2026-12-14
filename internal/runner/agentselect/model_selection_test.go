@@ -1304,4 +1304,150 @@ func TestStageBackendSelectionFailsClosedWhenMissingOrUnavailable(t *testing.T) 
 			}
 		})
 	}
+
+	t.Run("resume fails closed when required stage backend is missing or mismatched", func(t *testing.T) {
+		t.Parallel()
+		fallbackResume := SelectionRequest{
+			Resume: true,
+			ResumeState: store.AgentResumeState{
+				ProviderThreadID: "thread-fallback",
+				RuntimeIdentity:  agentidentity.Configured("antigravity", config.AgentBackendAntigravity, "default", roleCode, "gemini-4-neon-medium", "", "", "", time.Now()),
+			},
+		}
+		codexResume := SelectionRequest{
+			Resume: true,
+			ResumeState: store.AgentResumeState{
+				ProviderThreadID: "thread-codex",
+				RuntimeIdentity:  agentidentity.Configured("codex", config.AgentBackendCodex, "model_selection.code", roleCode, "gpt-6.2-sol", "", "", "", time.Now()),
+			},
+		}
+		for _, tc := range []struct {
+			name           string
+			req            SelectionRequest
+			stages         map[string]config.ModelSelectionStage
+			sources        map[string]string
+			backendConfigs map[string]config.AgentBackend
+			backends       map[string]string
+			wantBackend    string
+			wantModel      string
+			wantErrText    string
+		}{
+			{
+				name: "retained fallback session fails closed when required codex omitted from detent.yaml",
+				req:  fallbackResume,
+				stages: map[string]config.ModelSelectionStage{
+					roleCode: {Backend: new(config.AgentBackendCodex), Model: new("gpt-6.2-sol")},
+				},
+				backendConfigs: map[string]config.AgentBackend{"antigravity": antigravityCfg},
+				backends:       map[string]string{"antigravity": "agy-backend"},
+				wantErrText:    "not configured in detent.yaml",
+			},
+			{
+				name: "retained fallback session fails closed when required codex is configured",
+				req:  fallbackResume,
+				stages: map[string]config.ModelSelectionStage{
+					roleCode: {Backend: new(config.AgentBackendCodex), Model: new("gpt-6.2-sol")},
+				},
+				backendConfigs: map[string]config.AgentBackend{"antigravity": antigravityCfg, "codex": codexCfg},
+				backends:       map[string]string{"antigravity": "agy-backend", "codex": "codex-backend"},
+				wantErrText:    "does not match stage",
+			},
+			{
+				name: "retained fallback session fails closed for model-only stage with allowed codex omitted",
+				req:  fallbackResume,
+				stages: map[string]config.ModelSelectionStage{
+					roleCode: {Model: new("gpt-6.2-sol")},
+				},
+				sources:        map[string]string{"allowed_backends": config.AgentBackendCodex},
+				backendConfigs: map[string]config.AgentBackend{"antigravity": antigravityCfg},
+				backends:       map[string]string{"antigravity": "agy-backend"},
+				wantErrText:    "not configured in detent.yaml",
+			},
+			{
+				name: "retained codex session continues when required codex is configured and available",
+				req:  codexResume,
+				stages: map[string]config.ModelSelectionStage{
+					roleCode: {Backend: new(config.AgentBackendCodex), Model: new("gpt-6.2-sol")},
+				},
+				backendConfigs: map[string]config.AgentBackend{"antigravity": antigravityCfg, "codex": codexCfg},
+				backends:       map[string]string{"antigravity": "agy-backend", "codex": "codex-backend"},
+				wantBackend:    "codex",
+				wantModel:      "gpt-6.2-sol",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				set := BackendSet[string]{
+					Backends:       tc.backends,
+					BackendConfigs: tc.backendConfigs,
+					BackendOrder:   []string{"antigravity", "codex"},
+					Router:         testRouter{defaultSel: RouteSelection{BackendID: "antigravity", Model: "gemini-4-neon-medium", RouteName: "default"}},
+					ModelSelection: config.ModelSelection{
+						Enabled: new(true),
+						Stages:  tc.stages,
+						Sources: tc.sources,
+					},
+				}
+				sel, backend, cfg, err := SelectRequestBackend(set, tc.req, selector.Context{}, roleCode)
+				if tc.wantErrText != "" {
+					if !errors.Is(err, ErrMissingAgentBackend) || !strings.Contains(err.Error(), tc.wantErrText) {
+						t.Fatalf("SelectRequestBackend() err = %v, want ErrMissingAgentBackend containing %q", err, tc.wantErrText)
+					}
+					if sel.BackendID != "" || backend != "" || cfg.ID != "" {
+						t.Fatalf("SelectRequestBackend() returned fallback selection=%+v backend=%q cfg=%+v on error", sel, backend, cfg)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatalf("SelectRequestBackend() error = %v", err)
+				}
+				if sel.BackendID != tc.wantBackend || sel.Model != tc.wantModel || cfg.ID != tc.wantBackend {
+					t.Fatalf("SelectRequestBackend() = sel=%+v cfg=%+v, want backend=%q model=%q", sel, cfg, tc.wantBackend, tc.wantModel)
+				}
+			})
+		}
+	})
+
+	t.Run("VerifyStageExecutionIdentity rejects absent resolved model or backend when required", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name            string
+			observed        agentidentity.Identity
+			requireObserved bool
+			wantErr         string
+		}{
+			{
+				name:            "missing resolved model fails when required",
+				observed:        agentidentity.Configured("codex", config.AgentBackendCodex, "model_selection.validator", roleValidator, "gpt-6.2-astra", "", "", "", time.Now()),
+				requireObserved: true,
+				wantErr:         "did not report a resolved model",
+			},
+			{
+				name:            "empty observed identity fails when required",
+				observed:        agentidentity.Identity{},
+				requireObserved: true,
+				wantErr:         "did not report an execution backend",
+			},
+			{
+				name: "matching resolved model passes",
+				observed: agentidentity.Configured("codex", config.AgentBackendCodex, "model_selection.validator", roleValidator, "gpt-6.2-astra", "", "", "", time.Now()).
+					Merge(agentidentity.RuntimeUpdate("gpt-6.2-astra", "openai", "medium", "", time.Now())),
+				requireObserved: true,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				err := VerifyStageExecutionIdentity(roleValidator, "codex", config.AgentBackendCodex, "gpt-6.2-astra", tc.observed, tc.requireObserved)
+				if tc.wantErr != "" {
+					if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+						t.Fatalf("VerifyStageExecutionIdentity() err = %v, want substring %q", err, tc.wantErr)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatalf("VerifyStageExecutionIdentity() error = %v", err)
+				}
+			})
+		}
+	})
 }
