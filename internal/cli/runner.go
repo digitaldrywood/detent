@@ -246,6 +246,10 @@ func withRunnerFactoryWithProjectTokens(
 				}
 				report, err := toolcache.TrimWithReport(ctx, paths.Build, policy, now)
 				hostCache.Store(&report)
+				if lintRoot := toolcache.ResolveLintCache(); lintRoot != "" && lintRoot != paths.Build {
+					_, lintErr := toolcache.TrimLintCache(ctx, lintRoot, policy, now)
+					err = errors.Join(err, lintErr)
+				}
 				return err
 			}
 		}

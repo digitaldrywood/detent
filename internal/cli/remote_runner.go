@@ -219,20 +219,7 @@ func startRemoteRunner(ctx context.Context, cfg BootConfig, newScheduling func(c
 				}
 				return cache.current(), cache.root, nil
 			}
-			if cacheStartup == nil || cacheStartup.verified.Load() {
-				managed, root, err := activate(ctx)
-				if err != nil {
-					return nil, err
-				}
-				cache := newRunnerBuildCache(managed, root, &inactiveCaches)
-				cache.startup = cacheStartup
-				return cache, nil
-			}
-			return &runnerBuildCache{
-				inactive: &inactiveCaches,
-				startup:  cacheStartup,
-				activate: activate,
-			}, nil
+			return newRemoteProjectBuildCache(ctx, cacheStartup, &inactiveCaches, activate)
 		}, update.WorkerArtifacts(), usage)
 	manager, err = project.NewManager(project.ManagerConfigFromGlobal(cfg.Global), project.ManagerDependencies{
 		ProjectFactory: factory, Events: projectEvents, Logger: logger,
@@ -337,6 +324,29 @@ func startRemoteRunner(ctx context.Context, cfg BootConfig, newScheduling func(c
 		<-runCtx.Done()
 		return context.Cause(runCtx)
 	})
+}
+
+func newRemoteProjectBuildCache(
+	ctx context.Context,
+	startup *cacheStartupVerifier,
+	inactive *inactiveBuildCaches,
+	activate func(context.Context) (*toolcache.Managed, string, error),
+) (*runnerBuildCache, error) {
+	if startup == nil || startup.verified.Load() {
+		managed, root, err := activate(ctx)
+		if err != nil {
+			return nil, err
+		}
+		cache := newRunnerBuildCache(managed, root, inactive)
+		cache.startup = startup
+		cache.lintRoot = toolcache.ResolveLintCache
+		return cache, nil
+	}
+	cache := newRunnerBuildCache(nil, "", inactive)
+	cache.startup = startup
+	cache.activate = activate
+	cache.lintRoot = toolcache.ResolveLintCache
+	return cache, nil
 }
 
 type releasedScratchReclaimers struct {

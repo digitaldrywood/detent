@@ -998,12 +998,13 @@ func sweepHookLogs(root *os.Root, now time.Time, total *RemovalTotal) error {
 }
 
 func (l *LocalGit) sweepAttempts(ctx context.Context, root *os.Root, request RetentionRequest, total *RemovalTotal) error {
+	orphanErr := l.pruneOrphanedExecutionScratch(ctx, request, total)
 	if request.ScratchState == nil {
-		return nil
+		return orphanErr
 	}
 	entries, err := fs.ReadDir(root.FS(), ".")
 	if err != nil {
-		return err
+		return errors.Join(orphanErr, err)
 	}
 	var parents []string
 	for _, entry := range entries {
@@ -1011,7 +1012,7 @@ func (l *LocalGit) sweepAttempts(ctx context.Context, root *os.Root, request Ret
 			parents = append(parents, filepath.Join(entry.Name(), workerScratchRelativePath))
 		}
 	}
-	failures := []error{l.sweepScratchParents(ctx, root, l.root, parents, request, total)}
+	failures := []error{orphanErr, l.sweepScratchParents(ctx, root, l.root, parents, request, total)}
 	failures = append(failures, l.sweepExternalScratch(ctx, request, total))
 	return errors.Join(failures...)
 }

@@ -32,7 +32,9 @@ type runnerBuildCache struct {
 	startup           *cacheStartupVerifier
 	activate          func(context.Context) (*toolcache.Managed, string, error)
 	resolveNative     func(context.Context) (toolcache.Paths, error)
+	lintRoot          func() string
 	activating        atomic.Bool
+	lintTrimming      atomic.Bool
 	mu                sync.Mutex
 	report            atomic.Pointer[toolcache.Report]
 }
@@ -370,7 +372,9 @@ func resolveRunnerBuildCache(ctx context.Context, cfg BootConfig, native *api.Na
 	if err != nil {
 		return nil, err
 	}
-	return newRunnerBuildCache(cache, root, nil), nil
+	buildCache := newRunnerBuildCache(cache, root, nil)
+	buildCache.lintRoot = toolcache.ResolveLintCache
+	return buildCache, nil
 }
 
 func projectBuildCachePath(namespace, hub, scope string) string {
@@ -609,50 +613,64 @@ func (c *runnerBuildCache) trimForVolume(ctx context.Context, policy toolcache.P
 	if !c.mu.TryLock() {
 		return nil
 	}
-	defer c.mu.Unlock()
-	managed := c.cache.Load()
-	if managed == nil {
-		return c.trimNativeForVolume(ctx, policy, now, volume)
-	}
-	ctx = toolcache.WithWaitObserver(ctx, func(lock string, waiting bool) {
-		slog.Info("managed Go build cache maintenance wait", "path", c.root, "cache_lock", lock, "waiting", waiting)
-	})
-	freeBefore, capacity, freeBeforeErr := volume(c.root)
-	var pressureReclaim int64
-	reserve := toolcache.Policy{}.NormalizedForCapacity(capacity).MaxBytes
-	if freeBeforeErr == nil {
-		if freeBefore < uint64(reserve) {
-			headroom := min(policy.NormalizedForCapacity(capacity).MaxBytes, reserve)
-			pressureReclaim = reserve - int64(freeBefore) + headroom
-			policy = policy.WithReclaimBytes(pressureReclaim)
+	var buildRoot string
+	var err error
+	func() {
+		defer c.mu.Unlock()
+		managed := c.cache.Load()
+		if managed == nil {
+			buildRoot, err = c.trimNativeForVolume(ctx, policy, now, volume)
+			return
+		}
+		buildRoot = c.root
+		waitCtx := toolcache.WithWaitObserver(ctx, func(lock string, waiting bool) {
+			slog.Info("managed Go build cache maintenance wait", "path", c.root, "cache_lock", lock, "waiting", waiting)
+		})
+		freeBefore, capacity, freeBeforeErr := volume(c.root)
+		var pressureReclaim int64
+		reserve := toolcache.Policy{}.NormalizedForCapacity(capacity).MaxBytes
+		if freeBeforeErr == nil {
+			if freeBefore < uint64(reserve) {
+				headroom := min(policy.NormalizedForCapacity(capacity).MaxBytes, reserve)
+				pressureReclaim = reserve - int64(freeBefore) + headroom
+				policy = policy.WithReclaimBytes(pressureReclaim)
+			}
+		}
+		var report toolcache.Report
+		report, err = managed.Maintain(waitCtx, policy, now)
+		c.report.Store(&report)
+		freeAfter, _, freeAfterErr := volume(c.root)
+		if pressureReclaim > 0 && freeAfterErr == nil && freeAfter < uint64(reserve) && c.inactive != nil {
+			err = errors.Join(err, c.inactive.reclaim(waitCtx, c.root, reserve-int64(freeAfter)))
+			freeAfter, _, freeAfterErr = volume(c.root)
+		}
+		status := "complete"
+		if report.Deferred {
+			status = "busy"
+		}
+		if err != nil {
+			status = "failed"
+		}
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			status = "cancelled"
+		}
+		slog.Info("managed Go build cache maintenance", "path", c.root, "status", status,
+			"retained_bytes", report.RetainedBytes, "age_expired_bytes", report.AgeExpiredBytes,
+			"size_evicted_bytes", report.SizeEvictedBytes,
+			"pressure_reclaim_bytes", pressureReclaim, "free_bytes_before", freeBefore,
+			"free_bytes_after", freeAfter, "disk_observation_error", errors.Join(freeBeforeErr, freeAfterErr))
+	}()
+	if c.lintRoot != nil && c.lintTrimming.CompareAndSwap(false, true) {
+		defer c.lintTrimming.Store(false)
+		if lintRoot := c.lintRoot(); lintRoot != "" && lintRoot != buildRoot {
+			_, lintErr := toolcache.TrimLintCache(ctx, lintRoot, policy, now)
+			err = errors.Join(err, lintErr)
 		}
 	}
-	report, err := managed.Maintain(ctx, policy, now)
-	c.report.Store(&report)
-	freeAfter, _, freeAfterErr := volume(c.root)
-	if pressureReclaim > 0 && freeAfterErr == nil && freeAfter < uint64(reserve) && c.inactive != nil {
-		err = errors.Join(err, c.inactive.reclaim(ctx, c.root, reserve-int64(freeAfter)))
-		freeAfter, _, freeAfterErr = volume(c.root)
-	}
-	status := "complete"
-	if report.Deferred {
-		status = "busy"
-	}
-	if err != nil {
-		status = "failed"
-	}
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		status = "cancelled"
-	}
-	slog.Info("managed Go build cache maintenance", "path", c.root, "status", status,
-		"retained_bytes", report.RetainedBytes, "age_expired_bytes", report.AgeExpiredBytes,
-		"size_evicted_bytes", report.SizeEvictedBytes,
-		"pressure_reclaim_bytes", pressureReclaim, "free_bytes_before", freeBefore,
-		"free_bytes_after", freeAfter, "disk_observation_error", errors.Join(freeBeforeErr, freeAfterErr))
 	return err
 }
 
-func (c *runnerBuildCache) trimNativeForVolume(ctx context.Context, policy toolcache.Policy, now time.Time, volume func(string) (uint64, uint64, error)) error {
+func (c *runnerBuildCache) trimNativeForVolume(ctx context.Context, policy toolcache.Policy, now time.Time, volume func(string) (uint64, uint64, error)) (string, error) {
 	resolve := c.resolveNative
 	if resolve == nil {
 		resolve = toolcache.Resolve
@@ -660,7 +678,7 @@ func (c *runnerBuildCache) trimNativeForVolume(ctx context.Context, policy toolc
 	paths, err := resolve(ctx)
 	if err != nil {
 		c.report.Store(&toolcache.Report{Error: err.Error()})
-		return err
+		return "", err
 	}
 	freeBefore, capacity, freeBeforeErr := volume(paths.Build)
 	var pressureReclaim int64
@@ -695,5 +713,5 @@ func (c *runnerBuildCache) trimNativeForVolume(ctx context.Context, policy toolc
 		"size_evicted_bytes", report.SizeEvictedBytes,
 		"pressure_reclaim_bytes", pressureReclaim, "free_bytes_before", freeBefore,
 		"free_bytes_after", freeAfter, "disk_observation_error", errors.Join(freeBeforeErr, freeAfterErr))
-	return err
+	return paths.Build, err
 }
