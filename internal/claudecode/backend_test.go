@@ -623,6 +623,20 @@ func TestAgentBackendReadOnlyExtraArgsAndTurnBudgets(t *testing.T) {
 			},
 		},
 		{
+			name:      "non-native validator disables ambient MCP servers without read-only mode",
+			extraArgs: []string{"--custom", "value"},
+			req:       runner.AgentTurnRequest{DisableMCP: true, MaxTurns: 20},
+			want: []string{
+				"-p", "--output-format", "stream-json", "--verbose",
+				"--max-turns", "20",
+				"--permission-mode", "bypassPermissions",
+				"--allowedTools", "Bash", "Edit", "Write",
+				"--disallowedTools", "Read",
+				"--custom", "value",
+				"--strict-mcp-config", "--mcp-config", `{"mcpServers":{}}`,
+			},
+		},
+		{
 			name:      "writable merge or implement turn deduplicates extra max-turns",
 			extraArgs: []string{"--max-turns", "40", "--custom", "value"},
 			req:       runner.AgentTurnRequest{MaxTurns: 20},

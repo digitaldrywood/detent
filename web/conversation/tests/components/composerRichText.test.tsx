@@ -231,9 +231,10 @@ describe("rich text composer", () => {
       <ComposerPromptEditor value={"```sh title=Example\necho hello\n```"} onChange={onChange}
         onSubmit={vi.fn()} ariaLabel="Message" placeholder="Write a message" />,
     );
-    fireEvent.click(await screen.findByRole("button", { name: "Copy" }));
+    const copy = await screen.findByRole("button", { name: "Copy code" });
+    fireEvent.click(copy);
     await waitFor(() => expect(writeText).toHaveBeenCalledWith("echo hello"));
-    await screen.findByRole("button", { name: "Copied" });
+    await waitFor(() => expect(copy.textContent).toBe("Copied"));
 
     fireEvent.click(screen.getByRole("combobox", { name: "Code language: Bash" }));
     fireEvent.change(await screen.findByRole("combobox", { name: "Search languages" }), {

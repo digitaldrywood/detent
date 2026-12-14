@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"maps"
 	"net/http"
@@ -145,6 +146,30 @@ func TestDefaultConnectIsolationTier(t *testing.T) {
 
 func TestConnectCommandEndToEnd(t *testing.T) {
 	t.Parallel()
+	for _, tt := range []struct {
+		name, explicit, callback, token, existing, want, wantErr string
+	}{
+		{"hostname fallback", "", "", "", "", "build-box", ""},
+		{"explicit fallback", "Build host", "", "", "", "Build host", ""},
+		{"edited hostname", "", "Build host", "Build host", "", "Build host", ""},
+		{"token only", "", "", "Build host", "", "Build host", ""},
+		{"edited explicit name", "Build host", "Test host", "Test host", "", "Test host", ""},
+		{"callback name is ignored with older Cloud", "Build host", "Other host", "", "", "Build host", ""},
+		{"callback must agree with token", "", "Other host", "Build host", "", "", "did not match"},
+		{"same hostname keeps the saved name", "", "build-box", "build-box", "Build host", "Build host", ""},
+		{"older cloud keeps the saved name", "", "", "", "Build host", "Build host", ""},
+		{"older cloud keeps the saved name with an explicit prefill", "Test host", "", "", "Build host", "Build host", ""},
+		{"edited browser name updates a kept runner", "", "Test host", "Test host", "Build host", "Test host", ""},
+		{"explicit name updates a kept runner", "Test host", "Test host", "Test host", "Build host", "Test host", ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			testConnectCommandEndToEnd(t, tt.explicit, tt.callback, tt.token, tt.existing, tt.want, tt.wantErr)
+		})
+	}
+}
+
+func testConnectCommandEndToEnd(t *testing.T, explicit, callback, token, existing, wantName, wantErr string) {
+	t.Helper()
 	var (
 		mu              sync.Mutex
 		registeredName  string
@@ -152,10 +177,38 @@ func TestConnectCommandEndToEnd(t *testing.T) {
 		boundRepository string
 		registeredInput connectRegisterInput
 		enrollment      runnerauth.EnrollmentRequest
+		updated         map[string]any
 	)
+	dir := filepath.Join(t.TempDir(), "runner")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	paths := runnerPaths{identity: filepath.Join(dir, "identity"), config: filepath.Join(dir, "detent.yaml"), workspaces: filepath.Join(dir, "workspaces")}
+	binding := runnerauth.NewBinding()
+	identity := runnerauth.Identity{Binding: binding, Scope: "projects", OrganizationID: "org_example", ProjectIDs: []tracker.ProjectID{"prj_approved"}, Operations: []string{runnerauth.Read}, ExpiresAt: time.Now().Add(time.Hour)}
+	routing := runnerauth.Routing{DisplayName: existing, State: "draining", Scope: identity.Scope, ProjectIDs: identity.ProjectIDs, CapacityLimit: 3, IsolationTier: "sandbox"}
 	var server *httptest.Server
 	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/organizations/org_example/api/v2/organizations/org_example/runners/"+binding.RunnerID:
+			_ = json.NewEncoder(w).Encode(identity)
+		case r.URL.Path == "/organizations/org_example/api/v2/organizations/org_example/runners/"+binding.RunnerID+"/routing":
+			if r.Header.Get("Authorization") != "Bearer oauth_access_test" {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			switch r.Method {
+			case http.MethodGet:
+				_ = json.NewEncoder(w).Encode(runnerauth.Runner{Binding: binding, OrganizationID: identity.OrganizationID, Revision: 7, Routing: routing})
+			case http.MethodPut:
+				mu.Lock()
+				defer mu.Unlock()
+				if err := json.NewDecoder(r.Body).Decode(&updated); err != nil {
+					http.Error(w, "invalid routing", http.StatusBadRequest)
+					return
+				}
+				_ = json.NewEncoder(w).Encode(struct{}{})
+			}
 		case r.Method == http.MethodPost && r.URL.Path == "/oauth/register":
 			var req oauth.Client
 			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -191,6 +244,7 @@ func TestConnectCommandEndToEnd(t *testing.T) {
 				OrganizationURL:  server.URL + "/organizations/org_example",
 				RunnerScope:      "projects",
 				RunnerProjectIDs: []string{"prj_approved"},
+				RunnerName:       token,
 			})
 		case r.Method == http.MethodPost && r.URL.Path == "/organizations/org_example/api/v2/organizations/org_example/runner-enrollments":
 			if r.Header.Get("Authorization") != "Bearer oauth_access_test" {
@@ -234,14 +288,33 @@ func TestConnectCommandEndToEnd(t *testing.T) {
 	}))
 	defer server.Close()
 
+	var resolvePaths func(string, string) (runnerPaths, error)
+	if existing != "" {
+		hubURL := server.URL + "/organizations/org_example"
+		file, err := runnerauth.Initialize(paths.identity, hubURL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		binding = file.Identity.Binding
+		identity.Binding = binding
+		file.Identity = identity
+		if err := runnerauth.Save(paths.identity, file); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(paths.config, []byte(""), 0600); err != nil {
+			t.Fatal(err)
+		}
+		resolvePaths = func(string, string) (runnerPaths, error) { return paths, nil }
+	}
 	httpClient := server.Client()
 	var stdout, stderr bytes.Buffer
 	var format string
 	cmd := newConnectCommandWithDeps(connectDeps{
-		version:    "v1.0.0",
-		goos:       "darwin",
-		lookupEnv:  func(string) string { return "" },
-		httpClient: httpClient,
+		version:      "v1.0.0",
+		goos:         "darwin",
+		lookupEnv:    func(string) string { return "" },
+		httpClient:   httpClient,
+		resolvePaths: resolvePaths,
 		openBrowser: func(ctx context.Context, rawURL string) error {
 			parsed, err := url.Parse(rawURL)
 			if err != nil {
@@ -249,6 +322,9 @@ func TestConnectCommandEndToEnd(t *testing.T) {
 			}
 			if parsed.Query().Get("runner_scope") != "choose" {
 				return errors.New("sign-in did not ask the browser for a project choice")
+			}
+			if parsed.Query().Get("runner_name_edit") != "true" {
+				t.Error("loopback authorization did not advertise name editing")
 			}
 			redirect := parsed.Query().Get("redirect_uri")
 			state := parsed.Query().Get("state")
@@ -260,6 +336,9 @@ func TestConnectCommandEndToEnd(t *testing.T) {
 			q.Set("code", "auth_code_123")
 			q.Set("state", state)
 			q.Set("runner_scope", "projects")
+			if callback != "" {
+				q.Set("runner_name", callback)
+			}
 			cbURL.RawQuery = q.Encode()
 			req, err := http.NewRequestWithContext(ctx, http.MethodGet, cbURL.String(), nil)
 			if err != nil {
@@ -293,9 +372,20 @@ func TestConnectCommandEndToEnd(t *testing.T) {
 	cmd.SetOut(&stdout)
 	cmd.SetErr(&stderr)
 	cmd.SetIn(strings.NewReader(""))
-	cmd.SetArgs([]string{"--url", server.URL, "--yes", "--format", "json"})
+	args := []string{"--url", server.URL, "--yes", "--format", "json"}
+	if explicit != "" {
+		args = append(args, "--name", explicit)
+	}
+	cmd.SetArgs(args)
 
-	if err := cmd.ExecuteContext(t.Context()); err != nil {
+	err := cmd.ExecuteContext(t.Context())
+	if wantErr != "" {
+		if err == nil || !strings.Contains(err.Error(), wantErr) {
+			t.Fatalf("connect error = %v, want %q", err, wantErr)
+		}
+		return
+	}
+	if err != nil {
 		t.Fatalf("connect execute error = %v\nstderr: %s", err, stderr.String())
 	}
 
@@ -311,11 +401,29 @@ func TestConnectCommandEndToEnd(t *testing.T) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if !strings.Contains(registeredName, "build-box") {
-		t.Fatalf("registered client name = %q, want hostname", registeredName)
+	if wantPrefill := "Detent CLI (" + firstNonBlankString(explicit, "build-box") + ")"; registeredName != wantPrefill {
+		t.Fatalf("registered client name = %q, want %q", registeredName, wantPrefill)
 	}
 	if registeredScope != oauth.ScopeCLI {
 		t.Fatalf("registered scope = %q, want %q", registeredScope, oauth.ScopeCLI)
+	}
+	if existing != "" {
+		if got.Registration.RunnerID != binding.RunnerID || registeredInput.name != "" || enrollment.Scope != "" {
+			t.Errorf("connect did not retain the existing registration: %s", got.Registration.RunnerID)
+		}
+		if !strings.Contains(stderr.String(), fmt.Sprintf("Runner name: %q", wantName)) {
+			t.Errorf("kept runner name was not reported as %q", wantName)
+		}
+		if existing == wantName && updated != nil {
+			t.Errorf("unchanged name triggered an update: %+v", updated)
+		}
+		if existing != wantName && (len(updated) != 2 || updated["display_name"] != wantName || updated["expected_revision"] != float64(7)) {
+			t.Errorf("routing request = %+v, want only the name %q and expected revision 7", updated, wantName)
+		}
+		return
+	}
+	if registeredInput.name != wantName || !strings.Contains(stderr.String(), fmt.Sprintf("Runner name: %q", wantName)) {
+		t.Errorf("registered name = %q, want %q and a terminal notice", registeredInput.name, wantName)
 	}
 	if enrollment.Scope != "projects" || !slices.Equal(enrollment.ProjectIDs, []tracker.ProjectID{"prj_approved"}) {
 		t.Fatalf("enrollment scope = %q projects = %v, want the approved project only", enrollment.Scope, enrollment.ProjectIDs)

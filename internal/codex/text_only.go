@@ -72,6 +72,9 @@ func (s *AppServer) disableTextOnlyMCP(ctx context.Context, transport Transport,
 		disabled[name] = map[string]any{"enabled": false}
 	}
 	if len(disabled) > 0 {
+		if req.Config == nil {
+			req.Config = make(map[string]any, 1)
+		}
 		req.Config["mcp_servers"] = disabled
 	}
 	return nil

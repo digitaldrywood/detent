@@ -6,10 +6,12 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/connector"
+	"github.com/digitaldrywood/detent/internal/sessiontimeout"
 	"github.com/digitaldrywood/detent/internal/store"
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workspace"
@@ -486,4 +488,222 @@ func TestCorrectionResumeUnavailableRecordsBoundedReasonBeforeFreshTurn(t *testi
 		}
 		assertBoundedResumeTargetNotFound(t, execution.runtime.Recovery)
 	})
+}
+
+type roundDeadlineVerifyBackend struct {
+	verifyErr  error
+	firstErr   error
+	turnCalls  int
+	beforeTurn func(AgentTurnRequest)
+}
+
+func (b *roundDeadlineVerifyBackend) RunTurn(_ context.Context, req AgentTurnRequest, onUpdate AgentUpdateHandler) (AgentTurnResult, error) {
+	if b.beforeTurn != nil {
+		b.beforeTurn(req)
+	}
+	b.turnCalls++
+	if !agentResumeEmpty(req.Resume) && errors.Is(b.verifyErr, ErrAgentResumeUnsupported) {
+		return AgentTurnResult{}, ErrAgentResumeUnsupported
+	}
+	resume := AgentResume{
+		ThreadID:  "11111111-1111-4111-8111-111111111111",
+		SessionID: "11111111-1111-4111-8111-111111111111",
+	}
+	if b.turnCalls == 1 {
+		if onUpdate != nil {
+			_ = onUpdate(AgentUpdate{
+				Type:     AgentUpdateTurnStarted,
+				ThreadID: resume.ThreadID,
+				TurnID:   "round-1",
+			})
+		}
+		return AgentTurnResult{ThreadID: resume.ThreadID, SessionID: resume.SessionID}, b.firstErr
+	}
+	if onUpdate != nil {
+		_ = onUpdate(AgentUpdate{
+			Type:     AgentUpdateTurnCompleted,
+			ThreadID: resume.ThreadID,
+			TurnID:   "round-2",
+			Status:   FinalStateCompleted,
+		})
+	}
+	return AgentTurnResult{ThreadID: resume.ThreadID, SessionID: resume.SessionID}, nil
+}
+
+func (b *roundDeadlineVerifyBackend) VerifyResume(context.Context, AgentProcessRequest, AgentResume) error {
+	return b.verifyErr
+}
+
+type roundDeadlineObserveExecution struct {
+	deadlineRoundExecution
+	observeErr error
+}
+
+func (e *roundDeadlineObserveExecution) ObserveRuntime(ctx context.Context, observation tracker.NativeRuntimeObservation) error {
+	if e.observeErr != nil && observation.Recovery != nil && strings.HasPrefix(observation.Recovery.Reason, "resume_unavailable") {
+		return e.observeErr
+	}
+	return e.deadlineRoundExecution.ObserveRuntime(ctx, observation)
+}
+
+func TestRoundDeadlineContinuationVerifiesResume(t *testing.T) {
+	t.Parallel()
+
+	const deadline = time.Minute
+	ownershipErr := wrapProviderLaunchOwnershipError(errors.New("hub worker finish failed"))
+	observeErr := errors.New("hub observe runtime failed")
+	longUnavailableErr := fmt.Errorf("%w: resume_target_not_found: %s", ErrAgentResumeUnavailable, strings.Repeat("x", maxResumeUnavailableReasonBytes))
+
+	tests := []struct {
+		name               string
+		firstErr           error
+		verifyErr          error
+		observeErr         error
+		wantErr            error
+		wantTurns          int
+		wantFreshFallback  bool
+		wantReasonContains string
+		wantTruncated      bool
+	}{
+		{
+			name:               "unsupported backend on turn deadline falls back to fresh turn",
+			firstErr:           &sessiontimeout.Error{Kind: sessiontimeout.TurnDeadline, Limit: deadline},
+			verifyErr:          ErrAgentResumeUnsupported,
+			wantTurns:          2,
+			wantFreshFallback:  true,
+			wantReasonContains: "agent backend does not support resume verification",
+		},
+		{
+			name:               "unsupported backend on turn duration exceeded falls back to fresh turn",
+			firstErr:           ErrTurnDurationExceeded,
+			verifyErr:          ErrAgentResumeUnsupported,
+			wantTurns:          2,
+			wantFreshFallback:  true,
+			wantReasonContains: "agent backend does not support resume verification",
+		},
+		{
+			name:               "unavailable session on turn deadline records bounded reason before fresh turn",
+			firstErr:           &sessiontimeout.Error{Kind: sessiontimeout.TurnDeadline, Limit: deadline},
+			verifyErr:          longUnavailableErr,
+			wantTurns:          2,
+			wantFreshFallback:  true,
+			wantReasonContains: "resume_target_not_found",
+			wantTruncated:      true,
+		},
+		{
+			name:      "fatal reap error aborts without starting another turn",
+			firstErr:  &sessiontimeout.Error{Kind: sessiontimeout.TurnDeadline, Limit: deadline},
+			verifyErr: ErrWorkerProcessReap,
+			wantErr:   ErrWorkerProcessReap,
+			wantTurns: 1,
+		},
+		{
+			name:      "fatal authority error aborts without starting another turn",
+			firstErr:  &sessiontimeout.Error{Kind: sessiontimeout.TurnDeadline, Limit: deadline},
+			verifyErr: ErrExecutionAuthorityUnavailable,
+			wantErr:   ErrExecutionAuthorityUnavailable,
+			wantTurns: 1,
+		},
+		{
+			name:      "fatal ownership error aborts without starting another turn",
+			firstErr:  &sessiontimeout.Error{Kind: sessiontimeout.TurnDeadline, Limit: deadline},
+			verifyErr: ownershipErr,
+			wantErr:   ownershipErr,
+			wantTurns: 1,
+		},
+		{
+			name:       "observe fallback error aborts without starting another turn",
+			firstErr:   &sessiontimeout.Error{Kind: sessiontimeout.TurnDeadline, Limit: deadline},
+			verifyErr:  ErrAgentResumeUnsupported,
+			observeErr: observeErr,
+			wantErr:    observeErr,
+			wantTurns:  1,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				info := workspace.Info{Path: t.TempDir(), Branch: "example-phase"}
+				source := &deadlineRoundWorkspace{
+					completedExecutionWorkspace: completedExecutionWorkspace{
+						retainedExecutionWorkspace: retainedExecutionWorkspace{
+							fakeWorkspaceBackend: &fakeWorkspaceBackend{
+								info:           info,
+								recoveryStates: []workspace.RecoveryState{{HeadSHA: strings.Repeat("c", 40), WorkspaceFingerprint: "completed-digest"}},
+							},
+						},
+					},
+				}
+				execution := &roundDeadlineObserveExecution{observeErr: test.observeErr}
+				var observedBeforeFresh *tracker.NativeRecoveryDecision
+				var secondTurnReq AgentTurnRequest
+				backend := &roundDeadlineVerifyBackend{
+					verifyErr: test.verifyErr,
+					firstErr:  test.firstErr,
+				}
+				backend.beforeTurn = func(req AgentTurnRequest) {
+					if backend.turnCalls == 1 {
+						secondTurnReq = req
+						if execution.runtime.Recovery != nil {
+							copyDecision := *execution.runtime.Recovery
+							observedBeforeFresh = &copyDecision
+						}
+					}
+				}
+				cfg := config.Config{
+					Agent: config.Agent{MaxTurns: 1, MaxTurnDurationMS: int(deadline / time.Millisecond)},
+				}
+				r, err := NewRunner(Dependencies{
+					ProcessSource: emptyProcessSource,
+					Store:         &fakeSessionStore{sessionID: 42},
+					Workspace:     source,
+					AgentBackend:  backend,
+					Workflow:      config.Workflow{Config: cfg, Prompt: "Complete the native issue"},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				r.sleepInhibitor = nil
+
+				_, err = r.Run(t.Context(), RunRequest{
+					Execution: execution,
+					Mode:      RunModeImplement,
+					Issue:     connector.Issue{ID: "native", Identifier: "example-org/example-project#2329", State: "Rework"},
+				})
+				if test.wantErr != nil {
+					if !errors.Is(err, test.wantErr) {
+						t.Fatalf("Run() error = %v, want %v", err, test.wantErr)
+					}
+					if errors.Is(test.wantErr, ErrWorkerProcessReap) && execution.finish != "" {
+						t.Fatalf("fatal reap error finalized execution with outcome %q, want unretired stop", execution.finish)
+					}
+				} else if err != nil {
+					t.Fatalf("Run() unexpected error = %v", err)
+				}
+				if backend.turnCalls != test.wantTurns {
+					t.Fatalf("turnCalls = %d, want %d", backend.turnCalls, test.wantTurns)
+				}
+				if !test.wantFreshFallback {
+					return
+				}
+				if !agentResumeEmpty(secondTurnReq.Resume) {
+					t.Fatalf("fresh deadline continuation turn kept resume = %+v", secondTurnReq.Resume)
+				}
+				if !strings.Contains(secondTurnReq.Prompt, "Complete the native issue") {
+					t.Fatalf("fresh deadline continuation prompt lost issue context: %q", secondTurnReq.Prompt)
+				}
+				if observedBeforeFresh == nil || observedBeforeFresh.Action != "fresh_checkout" {
+					t.Fatalf("recovery decision before fresh turn = %+v, want action=%q", observedBeforeFresh, "fresh_checkout")
+				}
+				if !strings.HasPrefix(observedBeforeFresh.Reason, "resume_unavailable: ") || !strings.Contains(observedBeforeFresh.Reason, test.wantReasonContains) {
+					t.Fatalf("recovery decision reason = %q, want prefix %q containing %q", observedBeforeFresh.Reason, "resume_unavailable: ", test.wantReasonContains)
+				}
+				if test.wantTruncated && (len(observedBeforeFresh.Reason) > maxResumeUnavailableReasonBytes || !strings.HasSuffix(observedBeforeFresh.Reason, "...")) {
+					t.Fatalf("recovery decision reason = %q (len=%d), want truncated to <= %d bytes with ellipsis", observedBeforeFresh.Reason, len(observedBeforeFresh.Reason), maxResumeUnavailableReasonBytes)
+				}
+			})
+		})
+	}
 }

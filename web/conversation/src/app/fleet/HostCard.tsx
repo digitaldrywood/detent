@@ -4,21 +4,26 @@ import React from "react";
 import { Badge } from "../../components/ui/badge.tsx";
 import { Button } from "../../components/ui/button.tsx";
 import { Menu, MenuTrigger, MenuPopup, MenuItem } from "../../components/ui/menu.tsx";
-import type { FleetRunner } from "../../contracts/account.ts";
+import type { FleetRunner, RunnerRouting } from "../../contracts/account.ts";
 import { RunnerStatusDot } from "../../components/RunnerStatusDot.tsx";
 import type { RunnerProject } from "./RunnerDetailPage.tsx";
 import { RUNNER_LIST_ROW_GRID_CLASSNAME, runnerReason, runnerUpdateFailed, spriteBadgeDotTone, spriteMemberNeedsAttention, spriteStatusBadge, type SpritePoolMember } from "./runnerPresentation.ts";
 import { RunnerCapacity } from "./RunnerCapacity.tsx";
+import { RunnerRename } from "./RunnerRename.tsx";
 import { formatRelativeTime } from "./format.ts";
 
-export function HostCard({ runner, now, projects = [], spriteMember, onOpen, onRemove }: {
+export function HostCard({ runner, now, projects = [], spriteMember, onOpen, onSaveRouting, onReloadRunner, onRemove }: {
   readonly runner: FleetRunner;
   readonly now?: number;
   readonly projects?: readonly RunnerProject[];
   readonly spriteMember?: SpritePoolMember;
   readonly onOpen: () => void;
+  readonly onSaveRouting?: (runner: FleetRunner, routing: Pick<RunnerRouting, "display_name">) => Promise<void>;
+  readonly onReloadRunner?: () => Promise<void>;
   readonly onRemove?: () => void;
 }): React.ReactElement {
+  const [renaming, setRenaming] = React.useState(false);
+  const rename = runner.routing !== undefined ? onSaveRouting : undefined;
   const reason = runnerReason(runner);
   const version = runner.has_heartbeat === false ? undefined : runner.version?.trim();
   const isSprite = Boolean(runner.sprite || spriteMember);
@@ -80,10 +85,14 @@ export function HostCard({ runner, now, projects = [], spriteMember, onOpen, onR
     </div>
     <div className="col-start-2 row-start-1 flex items-center justify-end gap-1 @[48rem]/runner-list:col-auto @[48rem]/runner-list:row-auto">
       <Button size="xs" variant="outline" aria-label={`Manage ${runner.display_name}`} onClick={onOpen}>Manage</Button>
-      {onRemove ? <Menu>
+      {rename || onRemove ? <Menu>
         <MenuTrigger render={<Button size="icon-xs" variant="ghost" aria-label={`More actions for ${runner.display_name}`}><MoreHorizontalIcon aria-hidden="true" /></Button>} />
-        <MenuPopup align="end"><MenuItem variant="destructive" onClick={onRemove}>Remove runner</MenuItem></MenuPopup>
+        <MenuPopup align="end">
+          {rename ? <MenuItem onClick={() => setRenaming(true)}>Rename</MenuItem> : null}
+          {onRemove ? <MenuItem variant="destructive" onClick={onRemove}>Remove runner</MenuItem> : null}
+        </MenuPopup>
       </Menu> : null}
+      {renaming && rename ? <RunnerRename runner={runner} onSave={rename} onReload={onReloadRunner} onClose={() => setRenaming(false)} /> : null}
     </div>
   </article>;
 }

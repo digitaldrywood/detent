@@ -420,7 +420,7 @@ A short static status or count with semantic colour, paired with text so colour 
 
 ### Toast
 
-Transient feedback about an action's outcome, scoped to a thread where relevant; anchored copy toasts confirm a copy next to its button.
+Transient feedback about an action's outcome, scoped to a thread where relevant. Anchored copy feedback appears next to its button and above the toast stack.
 
 - Kind: Primitive; status: available; id: `toast`.
 - Import: `import { ToastProvider, toastManager, AnchoredToastProvider, anchoredToastManager, stackedThreadToast, hiddenToastActionProps, showAnchoredCopySuccessToast, showAnchoredCopyErrorToast, ThreadToastData, ToastPosition } from "~/components/ui/toast";`
@@ -1245,17 +1245,17 @@ A turn's changed files in the transcript or diff surface: a folder tree with per
 - Avoid: Browsing the whole workspace (use File browser panel) or showing the diff itself (use Diff surface).
 - Related: [Diff stat label](#diff-stat-label), [File entry icon](#file-entry-icon), [Messages timeline](#messages-timeline), [Diff surface](#diff-surface).
 
-### Message copy button
+### Copy button
 
-Copying a message or snippet with the anchored copy toast and a check confirmation.
+Copy text with an icon button or set buttonText for an inline label. Pass an accessible action name that describes the value without including it. The visible result clears when the value changes.
 
-- Kind: Composition; status: available; id: `message-copy-button`.
-- Import: `import { MessageCopyButton } from "~/components/chat/MessageCopyButton";`
-- Source: [src/components/chat/MessageCopyButton.tsx](../../web/conversation/src/components/chat/MessageCopyButton.tsx).
-- Variants: `size`: `xs`, `icon-xs`; `variant`: `outline`, `ghost`.
-- States: hover, focus-visible, copied.
-- Keyboard: A button; Enter or Space copies, then it is disabled while the check shows.
-- Avoid: Copy actions that need a label or menu; use a Button with showAnchoredCopySuccessToast.
+- Kind: Composition; status: available; id: `copy-button`.
+- Import: `import { CopyButton } from "~/components/CopyButton";`
+- Source: [src/components/CopyButton.tsx](../../web/conversation/src/components/CopyButton.tsx).
+- Variants: none.
+- States: hover, pressed, focus-visible, disabled, copied, copy failed.
+- Keyboard: Enter or Space copies. The button keeps its accessible name and focus while a polite live region announces the result.
+- Avoid: Use a menu item with the copy hook when the action belongs in a menu.
 - Related: [Button](#button), [Toast](#toast), [Messages timeline](#messages-timeline).
 
 ### Skill inline text

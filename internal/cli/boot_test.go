@@ -339,6 +339,7 @@ func TestStartRunningPublishesEnrolledUpdateSupport(t *testing.T) {
 					ticks <- time.Now()
 					return ticks, func() {}
 				}
+				cfg.remoteOrchestratorFactory = projectfixture.StubHostPressure(nil)
 				cfg.Global, err = globalconfig.Default()
 				if err != nil {
 					t.Fatal(err)
