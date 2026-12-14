@@ -118,7 +118,7 @@ func (d HTTPDeps) RegisterNativeMachine(c echo.Context) error {
 	if err := hubapi.DecodeAPIJSON(c, &request); err != nil {
 		return d.InvalidRequest(c, err)
 	}
-	if strings.TrimSpace(string(request.ID)) == "" || len(request.ID) > 128 || strings.TrimSpace(request.Hostname) == "" || len(request.Hostname) > 200 || len(request.DisplayName) > 200 || strings.TrimSpace(request.Version) == "" || len(request.Version) > 100 || request.Capacity < 0 || !runnerfleet.ValidRunnerPlatform(request.OS, request.Architecture) {
+	if strings.TrimSpace(string(request.ID)) == "" || len(request.ID) > 128 || strings.TrimSpace(request.Hostname) == "" || len(request.Hostname) > 200 || strings.TrimSpace(request.Version) == "" || len(request.Version) > 100 || request.Capacity < 0 || !runnerfleet.ValidRunnerPlatform(request.OS, request.Architecture) {
 		return d.HTTPError(c, hubapi.NativePublicInvalid("Machine identity, hostname, version, and nonnegative capacity are required"))
 	}
 	scope := hubscope.NativeRequestScope(c)
@@ -132,6 +132,11 @@ func (d HTTPDeps) RegisterNativeMachine(c echo.Context) error {
 		return d.HTTPError(c, hubapi.NativeRunEventStorageUnavailable())
 	}
 	if scope.Credential.Runner.RunnerID == "" {
+		name, valid := runnerauth.NormalizeDisplayNameForHost(request.DisplayName, request.Hostname)
+		if !valid {
+			return d.HTTPError(c, hubapi.NativePublicInvalid(runnerauth.InvalidDisplayName))
+		}
+		request.DisplayName = name
 		if request.WorkspaceCapabilities != nil {
 			return d.HTTPError(c, hubapi.NativePublicInvalid("Workspace capabilities require an enrolled runner"))
 		}

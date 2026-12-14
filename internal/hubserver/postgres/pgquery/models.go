@@ -3717,6 +3717,7 @@ type PlatformOauthDeviceRequest struct {
 	OrganizationID      *string
 	GrantID             *string
 	ConsumedAt          *time.Time
+	RunnerNameEdit      bool
 }
 
 type PlatformOauthGrant struct {
@@ -3734,6 +3735,7 @@ type PlatformOauthGrant struct {
 	AccessExpiresAt  *time.Time
 	RunnerScope      string
 	RunnerProjectIds []string
+	RunnerName       *string
 }
 
 type PlatformOauthRefreshToken struct {

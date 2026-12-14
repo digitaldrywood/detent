@@ -65,10 +65,10 @@ func (s *Service) issueOAuthToken(ctx context.Context, client, grant, hash, reso
 	if _, err := s.keyClaims(ctx, key, organization, "POST", "/internal/v1/keys/catalog", nil); err != nil {
 		return oauth.TokenResponse{}, oauthCredentialError(err)
 	}
-	var runnerScope string
+	var runnerScope, runnerName string
 	var runnerProjects []string
 	if resource == s.config.PublicURL+"/cli" {
-		if err := s.auth.store.reader.QueryRowContext(ctx, `SELECT runner_scope,runner_project_ids FROM platform.oauth_grants WHERE organization_id=$1 AND id=$2`, organization.ID, grant).Scan(&runnerScope, &runnerProjects); err != nil {
+		if err := s.auth.store.reader.QueryRowContext(ctx, `SELECT runner_scope,runner_project_ids,COALESCE(runner_name,'') FROM platform.oauth_grants WHERE organization_id=$1 AND id=$2`, organization.ID, grant).Scan(&runnerScope, &runnerProjects, &runnerName); err != nil {
 			return oauth.TokenResponse{}, err
 		}
 	}
@@ -107,6 +107,7 @@ func (s *Service) issueOAuthToken(ctx context.Context, client, grant, hash, reso
 		OrganizationName: organization.Name,
 		OrganizationURL:  s.config.PublicURL + "/organizations/" + organization.ID,
 		RunnerScope:      runnerScope,
+		RunnerName:       runnerName,
 		RunnerProjectIDs: runnerProjects,
 	}, nil
 }

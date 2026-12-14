@@ -12,6 +12,29 @@ import (
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
+func TestRunnerDisplayNameValidation(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		name, value string
+		valid       bool
+	}{
+		{"trimmed", " Build host ", true},
+		{"empty", "  ", false},
+		{"multibyte limit", strings.Repeat("é", 100), true},
+		{"over byte limit", strings.Repeat("é", 101), false},
+		{"tab", "Build\thost", false},
+		{"newline", "Build\nhost", false},
+		{"null", "Build\x00host", false},
+		{"unicode control", "Build\u0081host", false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if _, valid := NormalizeDisplayName(tt.value); valid != tt.valid {
+				t.Errorf("display name validity = %t, want %t", valid, tt.valid)
+			}
+		})
+	}
+}
+
 func TestRoutingNormalizationAndValidation(t *testing.T) {
 	t.Parallel()
 	for _, test := range []struct {
@@ -26,7 +49,7 @@ func TestRoutingNormalizationAndValidation(t *testing.T) {
 		{"unknown scope", Routing{Scope: "all", DisplayName: "Builder", State: "active"}, false},
 		{"organization with list", Routing{Scope: "organization", DisplayName: "Builder", State: "active", ProjectIDs: []tracker.ProjectID{"prj_a"}}, false},
 		{"negative rank", Routing{DisplayName: "Builder", State: "active", ProjectRanks: map[tracker.ProjectID]int{"prj_a": -1}}, false},
-		{"empty name", Routing{State: "active"}, false},
+		{"legacy empty name", Routing{State: "active"}, true},
 		{"invalid tag", Routing{DisplayName: "Builder", Tags: []string{"has space"}, State: "active"}, false},
 		{"invalid state", Routing{DisplayName: "Builder", State: "paused"}, false},
 		{"negative capacity", Routing{DisplayName: "Builder", State: "active", CapacityLimit: -1}, false},
@@ -42,7 +65,7 @@ func TestRoutingNormalizationAndValidation(t *testing.T) {
 				t.Fatalf("normalization changed machine use from %q to %q", test.routing.MachineUse, normalized.MachineUse)
 			}
 			if test.name == "normalized" {
-				if normalized.DisplayName != "Builder" || !reflect.DeepEqual(normalized.Tags, []string{"build", "linux"}) {
+				if normalized.DisplayName != test.routing.DisplayName || !reflect.DeepEqual(normalized.Tags, []string{"build", "linux"}) {
 					t.Fatalf("normalized = %#v", normalized)
 				}
 				if test.routing.Tags[0] != " Linux " {
