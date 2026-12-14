@@ -47,6 +47,7 @@ type HTTPDeps struct {
 	JSONError            func(echo.Context, int, string) error
 	InternalError        func(echo.Context, string, string, error) error
 	PlatformOrganization func() tracker.OrganizationID
+	Session              echo.MiddlewareFunc
 }
 
 type HTTPService struct{ deps HTTPDeps }
@@ -55,10 +56,14 @@ func NewHTTP(deps HTTPDeps) *HTTPService { return &HTTPService{deps: deps} }
 
 func RegisterWriteRoutes(e *echo.Group, deps HTTPDeps) {
 	s := NewHTTP(deps)
+	var session []echo.MiddlewareFunc
+	if deps.Session != nil {
+		session = append(session, deps.Session)
+	}
 	e.POST("/organization/billing/credits/checkout", s.hostedCreditCheckout)
 	e.POST("/organization/billing/credits/auto-fund", s.hostedCreditAutoFund)
-	e.POST("/api/v2/organizations/:organization/billing/credits/checkout", s.hostedCreditCheckout)
-	e.PUT("/api/v2/organizations/:organization/billing/credits/auto-fund", s.hostedCreditAutoFund)
+	e.POST("/api/v2/organizations/:organization/billing/credits/checkout", s.hostedCreditCheckout, session...)
+	e.PUT("/api/v2/organizations/:organization/billing/credits/auto-fund", s.hostedCreditAutoFund, session...)
 }
 func RegisterReadRoutes(e *echo.Group, deps HTTPDeps) {
 	s := NewHTTP(deps)

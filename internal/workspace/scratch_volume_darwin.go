@@ -35,3 +35,7 @@ func detachScratchVolumes(ctx context.Context, root string) error {
 func hasScratchVolume(root string) (bool, error) {
 	return scratchvol.HasVolume(root)
 }
+
+func hasMountedScratchVolume(root string) (bool, error) {
+	return scratchvol.HasMountedVolume(root)
+}

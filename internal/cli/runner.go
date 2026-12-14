@@ -188,14 +188,14 @@ func withRunnerFactoryWithProjectTokens(
 		projectDeps := deps
 		run := projectDeps.Runner
 		if run == nil {
-			var buildCache *toolcache.Managed
+			var buildCache *runnerBuildCache
 			if resolveBuildCache != nil {
 				cache, err := resolveBuildCache(ctx, native)
 				if err != nil && !errors.Is(err, errNativeBuildCache) {
 					return nil, fmt.Errorf("configure project Go build cache: %w", err)
 				}
 				if cache != nil {
-					buildCache = cache.cache
+					buildCache = cache
 					projectDeps.HostCacheReport = cache.observe
 					projectDeps.TrimHostCache = cache.maintain
 				}
@@ -208,7 +208,7 @@ func withRunnerFactoryWithProjectTokens(
 			}); ok {
 				identity = reporter.CommitIdentity()
 			}
-			run, err = buildRunnerWithIdentity(ctx, workflow, cfg.ID, cfg.Workdir, cfg.EffectiveMemory(), hostGoBudget(cfg.GlobalCPU.GoBuildBudget, cfg.GlobalJobSlots), projectSessionStore, deps.Logger, projectServiceConnection, identity, buildCache, providerUsage, gotestreceipt.Config{}, projectRemoteCheckClient(deps.Scheduling, cfg.ID, isolationPolicy), isolationPolicy)
+			run, err = buildRunnerWithIdentity(ctx, workflow, cfg.ID, cfg.Workdir, cfg.EffectiveMemory(), cfg.GlobalHooks, hostGoBudget(cfg.GlobalCPU.GoBuildBudget, cfg.GlobalJobSlots), projectSessionStore, deps.Logger, projectServiceConnection, identity, buildCache, providerUsage, gotestreceipt.Config{}, projectRemoteCheckClient(deps.Scheduling, cfg.ID, isolationPolicy), isolationPolicy)
 			if local, ok := run.(*sshRunner); ok {
 				local.artifacts = artifacts
 			}
@@ -246,6 +246,10 @@ func withRunnerFactoryWithProjectTokens(
 				}
 				report, err := toolcache.TrimWithReport(ctx, paths.Build, policy, now)
 				hostCache.Store(&report)
+				if lintRoot := toolcache.ResolveLintCache(); lintRoot != "" && lintRoot != paths.Build {
+					_, lintErr := toolcache.TrimLintCache(ctx, lintRoot, policy, now)
+					err = errors.Join(err, lintErr)
+				}
 				return err
 			}
 		}
@@ -286,7 +290,7 @@ func buildRunner(
 	serviceConnection serviceapi.Connection,
 	isolationPolicies ...func() (isolation.Policy, error),
 ) (orchestrator.Runner, error) {
-	return buildRunnerWithIdentity(context.Background(), workflow, projectID, projectWorkdir, memory, goBudget, sessionStore, logger, serviceConnection, workspace.CommitIdentity{}, nil, nil, gotestreceipt.Config{}, nil, isolationPolicies...)
+	return buildRunnerWithIdentity(context.Background(), workflow, projectID, projectWorkdir, memory, globalconfig.Hooks{}, goBudget, sessionStore, logger, serviceConnection, workspace.CommitIdentity{}, nil, nil, gotestreceipt.Config{}, nil, isolationPolicies...)
 }
 
 func buildRunnerWithIdentity(
@@ -295,23 +299,27 @@ func buildRunnerWithIdentity(
 	projectID string,
 	projectWorkdir string,
 	memory globalconfig.Memory,
+	hostHooks globalconfig.Hooks,
 	goBudget gobudget.Budget,
 	sessionStore runnerpkg.SessionStore,
 	logger *slog.Logger,
 	serviceConnection serviceapi.Connection,
 	commitIdentity workspace.CommitIdentity,
-	buildCache *toolcache.Managed,
+	buildCache *runnerBuildCache,
 	providerUsage *runnerpkg.ProviderUsage,
 	goTestReceipts gotestreceipt.Config,
 	remoteCheckClient remotecheck.Client,
 	isolationPolicies ...func() (isolation.Policy, error),
 ) (orchestrator.Runner, error) {
-	deps, err := buildRunnerDependenciesWithIdentity(ctx, workflow, projectID, projectWorkdir, memory, sessionStore, logger, serviceConnection, commitIdentity, isolationPolicies...)
+	deps, err := buildRunnerDependenciesWithIdentity(ctx, workflow, projectID, projectWorkdir, memory, hostHooks, sessionStore, logger, serviceConnection, commitIdentity, isolationPolicies...)
 	if err != nil {
 		return nil, err
 	}
 	deps.GoBudget = goBudget
-	deps.BuildCache = buildCache
+	if buildCache != nil {
+		deps.BuildCache = buildCache.current()
+		deps.BuildCacheSource = buildCache.current
+	}
 	deps.ProviderUsage = providerUsage
 	deps.GoTestReceipts = goTestReceipts
 	deps.RemoteCheckClient = remoteCheckClient
@@ -319,7 +327,7 @@ func buildRunnerWithIdentity(
 	if err != nil {
 		return nil, fmt.Errorf("create runner: %w", err)
 	}
-	built := &sshRunner{Runner: run, commitIdentity: commitIdentity, buildCache: buildCache, workdir: projectWorkdir, projectID: projectID, memory: memory, goBuildSlots: goBudget.Slots, connection: serviceConnection, logger: logger, command: sshCommand}
+	built := &sshRunner{Runner: run, commitIdentity: commitIdentity, hostHooks: hostHooks, buildCache: buildCache.current(), managedCache: buildCache, workdir: projectWorkdir, projectID: projectID, memory: memory, goBuildSlots: goBudget.Slots, connection: serviceConnection, logger: logger, command: sshCommand}
 	built.goJobSlots.Store(int64(goBudget.Jobs))
 	return built, nil
 }
@@ -496,7 +504,7 @@ func buildRunnerDependencies(
 	serviceConnection serviceapi.Connection,
 	isolationPolicies ...func() (isolation.Policy, error),
 ) (runnerpkg.Dependencies, error) {
-	return buildRunnerDependenciesWithIdentity(context.Background(), workflow, projectID, projectWorkdir, memory, sessionStore, logger, serviceConnection, workspace.CommitIdentity{}, isolationPolicies...)
+	return buildRunnerDependenciesWithIdentity(context.Background(), workflow, projectID, projectWorkdir, memory, globalconfig.Hooks{}, sessionStore, logger, serviceConnection, workspace.CommitIdentity{}, isolationPolicies...)
 }
 
 func buildRunnerDependenciesWithIdentity(
@@ -505,6 +513,7 @@ func buildRunnerDependenciesWithIdentity(
 	projectID string,
 	projectWorkdir string,
 	memory globalconfig.Memory,
+	hostHooks globalconfig.Hooks,
 	sessionStore runnerpkg.SessionStore,
 	logger *slog.Logger,
 	serviceConnection serviceapi.Connection,
@@ -513,7 +522,7 @@ func buildRunnerDependenciesWithIdentity(
 ) (runnerpkg.Dependencies, error) {
 	cfg := workflow.Config
 
-	backend, err := buildWorkspaceBackendContext(ctx, cfg, projectWorkdir, logger, commitIdentity)
+	backend, err := buildWorkspaceBackendWithCurrentContext(ctx, cfg, projectWorkdir, logger, nil, commitIdentity, hostHooks)
 	if err != nil {
 		return runnerpkg.Dependencies{}, err
 	}
@@ -531,7 +540,7 @@ func buildRunnerDependenciesWithIdentity(
 		Workflow:  workflow,
 		Workspace: backend,
 		WorkspaceFactory: func(cfg workflowconfig.Config, current workspace.Backend) (workspace.Backend, error) {
-			return buildWorkspaceBackendWithCurrentContext(ctx, cfg, projectWorkdir, logger, current, commitIdentity)
+			return buildWorkspaceBackendWithCurrentContext(ctx, cfg, projectWorkdir, logger, current, commitIdentity, hostHooks)
 		},
 		AgentBackendFactory: runnerpkg.AgentBackendFactoryFunc(func(backend workflowconfig.AgentBackend) (runnerpkg.AgentBackend, error) {
 			return buildAgentBackendWithIsolation(backend, isolationPolicies...)
@@ -602,7 +611,7 @@ func buildWorkspaceBackend(cfg workflowconfig.Config, sourceRootFallback string,
 	if len(previous) != 0 {
 		current = previous[0]
 	}
-	return buildWorkspaceBackendWithCurrentContext(context.Background(), cfg, sourceRootFallback, logger, current, workspace.CommitIdentity{})
+	return buildWorkspaceBackendWithCurrentContext(context.Background(), cfg, sourceRootFallback, logger, current, workspace.CommitIdentity{}, globalconfig.Hooks{})
 }
 
 func buildWorkspaceBackendContext(ctx context.Context, cfg workflowconfig.Config, sourceRootFallback string, logger *slog.Logger, identities ...workspace.CommitIdentity) (workspace.Backend, error) {
@@ -610,10 +619,10 @@ func buildWorkspaceBackendContext(ctx context.Context, cfg workflowconfig.Config
 	if len(identities) > 0 {
 		identity = identities[0]
 	}
-	return buildWorkspaceBackendWithCurrentContext(ctx, cfg, sourceRootFallback, logger, nil, identity)
+	return buildWorkspaceBackendWithCurrentContext(ctx, cfg, sourceRootFallback, logger, nil, identity, globalconfig.Hooks{})
 }
 
-func buildWorkspaceBackendWithCurrentContext(ctx context.Context, cfg workflowconfig.Config, sourceRootFallback string, logger *slog.Logger, current workspace.Backend, identity workspace.CommitIdentity) (workspace.Backend, error) {
+func buildWorkspaceBackendWithCurrentContext(ctx context.Context, cfg workflowconfig.Config, sourceRootFallback string, logger *slog.Logger, current workspace.Backend, identity workspace.CommitIdentity, hostHooks globalconfig.Hooks) (workspace.Backend, error) {
 	root := strings.TrimSpace(cfg.Workspace.Root)
 	sourceRoot := strings.TrimSpace(cfg.Workspace.SourceRoot)
 	if sourceRoot == "" {
@@ -641,6 +650,7 @@ func buildWorkspaceBackendWithCurrentContext(ctx context.Context, cfg workflowco
 			AfterCreate:       cfg.Hooks.AfterCreate,
 			BeforeRun:         cfg.Hooks.BeforeRun,
 			AfterRun:          cfg.Hooks.AfterRun,
+			HostAfterRun:      hostHooks.AfterRun,
 			BeforeRemove:      cfg.Hooks.BeforeRemove,
 			Timeout:           durationFromMillis(cfg.Hooks.TimeoutMS),
 			StripGitHubTokens: cfg.Tracker.Kind == workflowconfig.TrackerHubNative,

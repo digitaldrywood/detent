@@ -84,12 +84,19 @@ Land the exact reviewed candidate through the project’s configured delivery pa
 
 ## Review
 
-Every change gets independent review and a per-change security audit bound to its exact base and head before landing; P1/P2 findings send it to Rework. A project turns the audit off with `gate.security_audit.enabled: false`. There is no human review step.
+Every change gets independent review and a per-change security audit bound to its exact base and head before landing; P1 findings send it to Rework (`gate.security_audit.block_on: [p1]`). A project turns the audit off with `gate.security_audit.enabled: false`. There is no human review step.
 
 - A failure and a pass on the same head and tree are a flaky test, a High defect under INV-19. Report it as a finding starting "INV-19 High flaky test" with both receipt IDs and the failing test. When the flaky test exercises source this change adds or modifies it is p1 and blocks; otherwise it is a pre-existing defect reported at p2 without blocking an otherwise passing candidate.
 - Do not demand documentation-text tests or a visual attachment for a documentary criterion.
 - Enforce INV-24: never demand out-of-scope OS sandboxes, security boundaries, monitors, watchdogs, or hypothetical threat-model restrictions on an issue that did not ask for them, and never force sandboxing or environment stripping onto `native-trusted` execution. File a Backlog issue for a human instead.
 - Rework cannot recover evidence that was never retained. Do not report in_progress or blocked only because a review asks to diagnose a historical failure whose output is truncated or gone: when worker-owned checks pass, report complete, name the receipt and the missing evidence, and let the next independent review assess it.
+
+## Security review & skills
+
+- Per-change security reviews run on **Antigravity (`agy`)**, not Codex.
+- For per-change / branch-diff security reviews, invoke the **`gemini-security-analyze`** skill using its **diff/branch workflow (`analyze.toml`)** scoped strictly to the change's diff (never full-repo `analyze-full.toml` or `deep-security-scan` on ordinary issues).
+- When fixing a confirmed security finding or vulnerability, invoke **`security-patcher`** first.
+- Reserve full-repository scans (`analyze-full.toml`, `security-scan`, `deep-security-scan`, `threat-model`) for release preparation or explicit security audits.
 
 ## Progress Review
 

@@ -7,13 +7,19 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/google/uuid"
+
+	"github.com/digitaldrywood/detent/internal/agentidentity"
 	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/policy"
 	"github.com/digitaldrywood/detent/internal/securityaudit"
+	"github.com/digitaldrywood/detent/internal/store"
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workspace"
 )
+
+const autoPassSecurityAuditSummary = "No security-relevant source files changed"
 
 func (execution SecurityAuditExecution) auditRun(snapshot securityaudit.Snapshot) securityaudit.Run {
 	run := securityaudit.Run{
@@ -87,9 +93,26 @@ func (r *Runner) auditNativeChange(ctx context.Context, req RunRequest) (approve
 		err := execution.RecordSecurityAudit(ctx, *previous.SecurityAudit)
 		return previous.SecurityAudit.Verdict == "pass", failedStep("security_audit_publication", err)
 	}
-	snapshot, err := connector.SecurityAuditSnapshot(string(req.Execution.Recovery().Issue.ProjectID), noChangeReviewIssue(req.Issue, input.NoChange), *input.Diff)
+	filteredPatch := securityaudit.FilterAuditableDiff(input.Diff.Patch)
+	filteredDiff := *input.Diff
+	filteredDiff.Patch = filteredPatch
+	snapshot, err := connector.SecurityAuditSnapshot(string(req.Execution.Recovery().Issue.ProjectID), noChangeReviewIssue(req.Issue, input.NoChange), filteredDiff)
 	if err != nil {
 		return false, err
+	}
+	if input.Diff.Patch != "" && filteredPatch == "" {
+		review, err := r.autoPassSecurityAudit(ctx, req, snapshot, input.Version.ID, input.Diff.Digest, false)
+		if err != nil {
+			return false, err
+		}
+		binding.CompletedAt, binding.SecurityAudit = review.Run.CompletedAt, &review
+		if err := recordStep(ctx, req.Execution, binding); err != nil {
+			return false, err
+		}
+		if err := execution.RecordSecurityAudit(ctx, review); err != nil {
+			return false, failedStep("security_audit_publication", err)
+		}
+		return true, nil
 	}
 
 	commands := make([]gate.CommandResult, 0, len(input.Commands)+1)
@@ -170,7 +193,9 @@ func (r *Runner) auditNativeLanding(ctx context.Context, req RunRequest, target 
 		diff.Files = append(diff.Files, file.Path)
 		patch.WriteString(file.Patch)
 	}
-	diff.Patch = patch.String()
+	originalPatch := patch.String()
+	filteredPatch := securityaudit.FilterAuditableDiff(originalPatch)
+	diff.Patch = filteredPatch
 	issue := req.Issue
 	issue.PullRequest = nil
 	snapshot, err := connector.SecurityAuditSnapshot(string(req.Execution.Recovery().Issue.ProjectID), issue, diff)
@@ -178,6 +203,16 @@ func (r *Runner) auditNativeLanding(ctx context.Context, req RunRequest, target 
 		return nil, err
 	}
 	snapshot.DiffTruncated = snapshot.DiffTruncated || files.Truncated
+	if !files.Truncated && originalPatch != "" && filteredPatch == "" {
+		result, err := r.autoPassSecurityAudit(ctx, req, snapshot, target.VersionID, diff.Digest, true)
+		if err != nil {
+			return nil, err
+		}
+		if err := execution.RecordSecurityAudit(ctx, result); err != nil {
+			return nil, err
+		}
+		return &result, nil
+	}
 
 	var publisher ValidationEvidenceExecution
 	if evidence, ok := req.Execution.(ValidationEvidenceExecution); ok {
@@ -205,6 +240,62 @@ func (r *Runner) auditNativeLanding(ctx context.Context, req RunRequest, target 
 			return nil
 		}})
 	return review, err
+}
+
+func (r *Runner) autoPassSecurityAudit(ctx context.Context, req RunRequest, snapshot securityaudit.Snapshot, versionID, diffDigest string, landing bool) (tracker.SecurityAuditReview, error) {
+	now := r.now().UTC()
+	identity := agentidentity.Identity{Role: RoleSecurityAudit}
+	sessionID, sessionStarted, err := r.startSession(ctx, RunRequest{Issue: req.Issue, WorkAttemptID: req.WorkAttemptID, StartedAt: now, SelectorContext: req.SelectorContext}, now, identity, store.AgentResumeState{}, "", "")
+	if err != nil {
+		return tracker.SecurityAuditReview{}, err
+	}
+	runResult := RunResult{FinalState: FinalStateCompleted, RuntimeIdentity: identity}
+	if err := r.finishSession(context.WithoutCancel(ctx), sessionID, sessionStarted, 0, req.Issue, now, now, runResult, "", "", 0, AgentTurnResult{}, 0); err != nil {
+		return tracker.SecurityAuditReview{}, err
+	}
+	output, err := json.Marshal(securityaudit.Result{
+		Verdict:  securityaudit.VerdictPass,
+		Summary:  autoPassSecurityAuditSummary,
+		Findings: []securityaudit.Finding{},
+	})
+	if err != nil {
+		return tracker.SecurityAuditReview{}, err
+	}
+	run := securityaudit.Run{
+		ID:                 sessionID,
+		InvocationID:       uuid.NewString(),
+		ProjectID:          snapshot.ProjectID,
+		IssueID:            snapshot.IssueID,
+		Identifier:         snapshot.Identifier,
+		IssueURL:           snapshot.IssueURL,
+		Repository:         snapshot.Repository,
+		PRNumber:           snapshot.PRNumber,
+		BaseSHA:            snapshot.BaseSHA,
+		HeadSHA:            snapshot.HeadSHA,
+		ReviewerVersion:    securityaudit.ReviewerVersion,
+		ReviewerDigest:     securityaudit.ReviewerDigest(),
+		AuthenticationMode: securityaudit.AuthenticationNotRun,
+		ExitStatus:         securityaudit.ExitStatusSuccess,
+		OutputDigest:       securityaudit.OutputDigest(string(output)),
+		OutputBytes:        len(output),
+		Verdict:            securityaudit.VerdictPass,
+		Summary:            autoPassSecurityAuditSummary,
+		Findings:           nil,
+		Attempt:            1,
+		StartedAt:          now,
+		CompletedAt:        now,
+		RecordedAt:         now,
+	}
+	securityaudit.NormalizeAttribution(&run)
+	return tracker.SecurityAuditReview{
+		VersionID:  versionID,
+		Landing:    landing,
+		Identity:   identity,
+		SessionID:  sessionID,
+		DiffDigest: diffDigest,
+		Run:        run,
+		Verdict:    "pass",
+	}, nil
 }
 
 func (r *Runner) nativeAuditDispositions(ctx context.Context, id int64) ([]securityaudit.Disposition, error) {

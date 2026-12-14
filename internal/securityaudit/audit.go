@@ -254,12 +254,6 @@ func successfulRunFailure(run Run) string {
 	switch {
 	case strings.TrimSpace(run.InvocationID) == "":
 		return "run.invocation_id is missing"
-	case run.WorkerPID <= 0:
-		return "run.worker_pid is missing or invalid"
-	case run.WorkerPGID <= 0:
-		return "run.worker_pgid is missing or invalid"
-	case run.WorkerStartedAt.IsZero():
-		return "run.worker_started_at is missing"
 	case run.StartedAt.IsZero():
 		return "run.started_at is missing"
 	case run.CompletedAt.IsZero():
@@ -270,6 +264,16 @@ func successfulRunFailure(run Run) string {
 		return "run.output_digest is invalid"
 	case strings.TrimSpace(run.Summary) == "":
 		return "run.summary is missing"
+	}
+	if run.AuthenticationMode != AuthenticationNotRun || run.Verdict != VerdictPass {
+		switch {
+		case run.WorkerPID <= 0:
+			return "run.worker_pid is missing or invalid"
+		case run.WorkerPGID <= 0:
+			return "run.worker_pgid is missing or invalid"
+		case run.WorkerStartedAt.IsZero():
+			return "run.worker_started_at is missing"
+		}
 	}
 	if _, err := hex.DecodeString(strings.TrimSpace(run.OutputDigest)); err != nil {
 		return "run.output_digest is invalid"

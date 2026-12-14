@@ -16,6 +16,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/labstack/echo/v4"
 
+	"github.com/digitaldrywood/detent/internal/apikey"
 	"github.com/digitaldrywood/detent/internal/artifact"
 	"github.com/digitaldrywood/detent/internal/attachment"
 	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
@@ -109,14 +110,19 @@ func (w *HTTP) OpenWorkspaceRelay(c echo.Context) error {
 	connection := &Connection{
 		ID: hubapi.NewID("relayconn"), WorkspaceID: record.ID, Socket: socket, Scope: w.AuthInput(scope),
 		PrincipalID: principal.PrincipalID, SessionID: principal.SessionID,
-		Out: make(chan Outbound, WriteQueue), Done: make(chan struct{}),
+		CredentialID:   principal.Credential.ID,
+		CredentialHash: principal.Credential.Hash,
+		TokenScope:     principal.Credential.Scope,
+		Hosted:         principal.Credential.Hosted != nil,
+		HostedKeyScope: principal.Credential.HostedKeyScope,
+		SessionHash:    principal.Credential.SessionHash,
+		SupportReason:  principal.SupportReason,
+		HostedRole:     principal.Credential.HostedRole,
+		Out:            make(chan Outbound, WriteQueue), Done: make(chan struct{}),
 	}
 	if principal.Credential.Hosted != nil {
 		connection.Subject = principal.Credential.Hosted.Subject
 	}
-	connection.SessionHash = principal.Credential.SessionHash
-	connection.SupportReason = principal.SupportReason
-	connection.HostedRole = principal.Credential.HostedRole
 	// The actor is resolved once here rather than per frame. It changes only
 	// when the principal does, and a principal change closes the connection
 	// (revalidatePerson), so a per-frame lookup would be a database read per
@@ -361,15 +367,33 @@ func (w *HTTP) RevalidatePersonLocally(ctx context.Context, record workspacehub.
 				return errors.New("the workspace lease is no longer current")
 			}
 		}
-		if connection.SessionHash == "" {
+		hosted := connection.isHosted() || w.isHosted()
+		if connection.SessionHash != "" {
+			session, err := r.AccessSession(ctx, connection.SessionHash)
+			if err != nil && !errors.Is(err, corestore.ErrNotFound) {
+				return fmt.Errorf("read hosted session: %w", err)
+			}
+			if errors.Is(err, corestore.ErrNotFound) || session.RevokedAt != nil || !session.ExpiresAt.After(w.now()) {
+				return errors.New("the hosted session or membership is no longer active")
+			}
+		} else {
+			if connection.CredentialID != "" {
+				cred, err := r.AccessCredential(ctx, connection.CredentialID)
+				if err != nil && !errors.Is(err, corestore.ErrNotFound) {
+					return fmt.Errorf("read credential: %w", err)
+				}
+				if errors.Is(err, corestore.ErrNotFound) || !credentialActive(cred, connection.CredentialHash, w.now()) {
+					return errors.New("the credential is no longer active")
+				}
+			} else if hosted && connection.Subject == "" {
+				return errors.New("the hosted credential is no longer active")
+			}
+			if !hosted {
+				return nil
+			}
+		}
+		if connection.Subject == "" {
 			return nil
-		}
-		session, err := r.AccessSession(ctx, connection.SessionHash)
-		if err != nil && !errors.Is(err, corestore.ErrNotFound) {
-			return fmt.Errorf("read hosted session: %w", err)
-		}
-		if errors.Is(err, corestore.ErrNotFound) || session.RevokedAt != nil || !session.ExpiresAt.After(w.now()) {
-			return errors.New("the hosted session or membership is no longer active")
 		}
 		member, err := r.AccessMember(ctx, connection.Subject)
 		if err != nil && !errors.Is(err, corestore.ErrNotFound) {
@@ -378,7 +402,11 @@ func (w *HTTP) RevalidatePersonLocally(ctx context.Context, record workspacehub.
 		if errors.Is(err, corestore.ErrNotFound) || !member.Active {
 			return errors.New("the hosted session or membership is no longer active")
 		}
-		if _, err := r.AccessProjectGrant(ctx, connection.Subject, live.ProjectID, connection.HostedRole); err != nil {
+		role := accessstore.LesserRole(member.Role, connection.HostedRole)
+		if connection.HostedRole == "" {
+			role = member.Role
+		}
+		if _, err := r.AccessProjectGrant(ctx, connection.Subject, live.ProjectID, role); err != nil {
 			if errors.Is(err, corestore.ErrNotFound) {
 				return errors.New("the project grant has been withdrawn")
 			}
@@ -444,34 +472,20 @@ func (w *HTTP) RefuseTerminal(ctx context.Context, record workspacehub.Record, c
 		return workspacesession.CodeReadOnly
 	}
 	if connection.SessionHash == "" {
-		// A token principal has no hosted session, no membership role and no
-		// project grant row, so none of the checks below can be asked of it.
-		// Its authority is the token, which the middleware already proved on
-		// the upgrade against the same scope this frame needs --- the same
-		// reasoning refuseRelayWrite applies to a commit, which is the other
-		// frame on this relay that changes a worktree.
-		//
-		// The terminal contract's "a terminal requires a hosted session" is enforced
-		// where it can actually be enforced: authorizeRequires refuses a token
-		// that asks for `requires: ["terminal"]`, so no token can open a
-		// workspace with a terminal on it. What is left here is a token acting
-		// on a workspace a person opened, on a project the token holds write
-		// on, which is an organization-level secret acting within its scope.
+		if connection.Hosted || w.isHosted() {
+			return workspacesession.CodeForbidden
+		}
+		if connection.HostedKeyScope != "" && !hubscope.HostedKeyAllows(connection.HostedKeyScope, apikey.ScopeWrite) {
+			return workspacesession.CodeForbidden
+		}
 		return ""
 	}
-	if w.TerminalConfig().Isolation == workspacesession.IsolationUser &&
+	isolation := w.TerminalConfig().Isolation
+	if isolation == workspacesession.IsolationUser &&
 		connection.HostedRole != "owner" && connection.HostedRole != "admin" {
-		// `user` isolation runs the shell as the runner's own account, with its
-		// credential store and its other checkouts in reach. The terminal contract
-		// allows it "only when the organization has set
-		// workspaces.terminal.isolation: user explicitly and the person is an
-		// owner or admin with the runners grant".
 		return workspacesession.CodeForbidden
 	}
-	if connection.SupportReason != "" && w.TerminalConfig().Isolation != workspacesession.IsolationContainer {
-		// A support actor gets a terminal "only with a support reason recorded
-		// and only at container". The reason is recorded on the
-		// audit row and on the recording already; this is the other half.
+	if connection.SupportReason != "" && isolation != workspacesession.IsolationContainer {
 		return workspacesession.CodeForbidden
 	}
 	var permitted bool
@@ -483,10 +497,14 @@ func (w *HTTP) RefuseTerminal(ctx context.Context, record workspacehub.Record, c
 		if err != nil {
 			return err
 		}
-		if role := accessstore.LesserRole(member.Role, connection.HostedRole); !member.Active || role == "" || role == "viewer" {
+		role := accessstore.LesserRole(member.Role, connection.HostedRole)
+		if !member.Active || !accessstore.RoleAllows(role, apikey.ScopeWrite) {
 			return nil
 		}
-		grant, err := r.AccessProjectGrant(ctx, connection.Subject, record.ProjectID, connection.HostedRole)
+		if isolation == workspacesession.IsolationUser && role != "owner" && role != "admin" {
+			return nil
+		}
+		grant, err := r.AccessProjectGrant(ctx, connection.Subject, record.ProjectID, role)
 		if errors.Is(err, corestore.ErrNotFound) {
 			return nil
 		}
@@ -561,16 +579,42 @@ func (w *HTTP) RefuseRelayWrite(ctx context.Context, record workspacehub.Record,
 		// request that was never allowed.
 		return workspacesession.CodeReadOnly
 	}
-	if connection.SessionHash == "" {
-		// A token principal has no hosted session and no project grant row;
-		// its authority is the token, which the middleware already proved on
-		// the upgrade against the same `write` scope this frame needs. There
-		// is nothing here that could answer the question better, so the frame
-		// is forwarded and the runner's own lease check is the next gate.
-		return ""
+	if !connection.isHosted() && !w.isHosted() {
+		return w.refuseLocalTokenWrite(ctx, record, connection)
+	}
+	if connection.SessionHash == "" && !hubscope.HostedKeyAllows(connection.HostedKeyScope, apikey.ScopeWrite) {
+		return workspacesession.CodeForbidden
+	}
+	isolation := ""
+	if w.TerminalConfig != nil {
+		isolation = w.TerminalConfig().Isolation
+	}
+	if execRun {
+		if isolation == workspacesession.IsolationUser &&
+			connection.HostedRole != "owner" && connection.HostedRole != "admin" {
+			return workspacesession.CodeForbidden
+		}
+		if connection.SupportReason != "" && isolation != workspacesession.IsolationContainer {
+			return workspacesession.CodeForbidden
+		}
 	}
 	var permitted bool
 	err := w.AccessRead(ctx, record.OrganizationID, func(r tenantstore.Reader) error {
+		if connection.SessionHash == "" && connection.CredentialID != "" {
+			cred, err := r.AccessCredential(ctx, connection.CredentialID)
+			if errors.Is(err, corestore.ErrNotFound) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			if !credentialActive(cred, connection.CredentialHash, w.now()) {
+				return nil
+			}
+			if cred.KeyScope != "" && !hubscope.HostedKeyAllows(apikey.Scope(cred.KeyScope), apikey.ScopeWrite) {
+				return nil
+			}
+		}
 		member, err := r.AccessMember(ctx, connection.Subject)
 		if errors.Is(err, corestore.ErrNotFound) {
 			return nil
@@ -578,33 +622,90 @@ func (w *HTTP) RefuseRelayWrite(ctx context.Context, record workspacehub.Record,
 		if err != nil {
 			return err
 		}
-		if role := accessstore.LesserRole(member.Role, connection.HostedRole); !member.Active || role == "" || role == "viewer" {
+		role := accessstore.LesserRole(member.Role, connection.HostedRole)
+		if !member.Active || !accessstore.RoleAllows(role, apikey.ScopeWrite) {
 			return nil
 		}
-		grant, err := r.AccessProjectGrant(ctx, connection.Subject, record.ProjectID, connection.HostedRole)
+		if execRun && isolation == workspacesession.IsolationUser && role != "owner" && role != "admin" {
+			return nil
+		}
+		grant, err := r.AccessProjectGrant(ctx, connection.Subject, record.ProjectID, role)
 		if errors.Is(err, corestore.ErrNotFound) {
 			return nil
 		}
 		if err != nil {
 			return err
 		}
+		if execRun {
+			permitted = grant.CanWrite && grant.ManageRunner
+			return nil
+		}
 		permitted = grant.CanWrite
 		return nil
 	})
 	if err != nil {
-		// The grant cannot be read, so `write` cannot be proved. Forwarding
-		// the frame would be writing to a repository on an authority nobody
-		// established, so the refusal stands and the failure is logged rather
-		// than resolved in the person's favour.
 		w.Logger.Warn("workspace.relay_write_grant_unreadable", "workspace_id", record.ID,
 			"connection_id", connection.ID, "error", err)
 		return workspacesession.CodeForbidden
 	}
 	if !permitted {
-		// The grant is read-only, or the role is viewer. The viewer half
-		// mirrors requireHostedProject, which refuses a write to a viewer
-		// however generous the grant row is: a role demotion must not be
-		// survivable by holding an old can_write row.
+		return workspacesession.CodeForbidden
+	}
+	return ""
+}
+
+func (c *Connection) isHosted() bool {
+	return c.Hosted || c.SessionHash != ""
+}
+
+func credentialActive(cred accessstore.Credential, hash string, now time.Time) bool {
+	if hash != "" {
+		return cred.Valid(hash, now)
+	}
+	return cred.RevokedAt == nil && (cred.ExpiresAt == nil || now.Before(*cred.ExpiresAt))
+}
+
+func tokenScopeAllowsWrite(scope hubapi.APIScope) bool {
+	return scope == "" || scope == hubapi.APIScopeAdmin || scope == hubapi.APIScopeOperator
+}
+
+func (w *HTTP) refuseLocalTokenWrite(ctx context.Context, record workspacehub.Record, connection *Connection) string {
+	if !tokenScopeAllowsWrite(connection.TokenScope) {
+		return workspacesession.CodeForbidden
+	}
+	if connection.HostedKeyScope != "" && !hubscope.HostedKeyAllows(connection.HostedKeyScope, apikey.ScopeWrite) {
+		return workspacesession.CodeForbidden
+	}
+	if connection.CredentialID == "" || w.AccessRead == nil {
+		return ""
+	}
+	var permitted bool
+	err := w.AccessRead(ctx, record.OrganizationID, func(r tenantstore.Reader) error {
+		cred, err := r.AccessCredential(ctx, connection.CredentialID)
+		if errors.Is(err, corestore.ErrNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if !credentialActive(cred, connection.CredentialHash, w.now()) {
+			return nil
+		}
+		if !tokenScopeAllowsWrite(hubapi.APIScope(cred.Scope)) {
+			return nil
+		}
+		if cred.KeyScope != "" && !hubscope.HostedKeyAllows(apikey.Scope(cred.KeyScope), apikey.ScopeWrite) {
+			return nil
+		}
+		permitted = true
+		return nil
+	})
+	if err != nil {
+		w.Logger.Warn("workspace.relay_write_grant_unreadable", "workspace_id", record.ID,
+			"connection_id", connection.ID, "error", err)
+		return workspacesession.CodeForbidden
+	}
+	if !permitted {
 		return workspacesession.CodeForbidden
 	}
 	return ""

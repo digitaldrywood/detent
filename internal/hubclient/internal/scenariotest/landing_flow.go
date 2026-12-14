@@ -148,6 +148,7 @@ func testNativeExecutionLandsAuditedVersion(t *testing.T, scenario string, facto
 		t.Fatal(err)
 	}
 	provider := NewReviewAgent()
+	provider.FilePath = "change.go"
 	if scenario == "clean" {
 		provider.FailStage = "security"
 	}
@@ -271,19 +272,19 @@ func testNativeExecutionLandsAuditedVersion(t *testing.T, scenario string, facto
 			commits = 200
 		}
 		for i := range commits {
-			if err := os.WriteFile(filepath.Join(source, "INDEPENDENT.md"), fmt.Appendf(nil, "Later target change %d\n", i), 0o600); err != nil {
+			if err := os.WriteFile(filepath.Join(source, "independent.go"), fmt.Appendf(nil, "Later target change %d\n", i), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			NativeChangeGit(t, source, "add", "INDEPENDENT.md")
+			NativeChangeGit(t, source, "add", "independent.go")
 			NativeChangeGit(t, source, "commit", "-m", fmt.Sprintf("Advance target independently %d", i))
 		}
 		NativeChangeGit(t, source, "push", "origin", "main")
 	}
 	if scenario == "target" {
-		if err := os.WriteFile(filepath.Join(source, "INDEPENDENT.md"), []byte("Independent target change\n"), 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(source, "independent.go"), []byte("Independent target change\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		NativeChangeGit(t, source, "add", "INDEPENDENT.md")
+		NativeChangeGit(t, source, "add", "independent.go")
 		NativeChangeGit(t, source, "commit", "-m", "Advance target before landing")
 		NativeChangeGit(t, source, "push", "origin", "main")
 	}
@@ -408,7 +409,7 @@ func testNativeExecutionLandsAuditedVersion(t *testing.T, scenario string, facto
 	if incorporated {
 		auditHead = change.HeadSHA
 	}
-	if prompt := provider.SecurityPrompt(); incorporated && (prompt == nil || !strings.Contains(*prompt, "CHANGE.md") || strings.Contains(*prompt, "INDEPENDENT.md")) {
+	if prompt := provider.SecurityPrompt(); incorporated && (prompt == nil || !strings.Contains(*prompt, "change.go") || strings.Contains(*prompt, "independent.go")) {
 		t.Fatal("incorporated landing audit must contain only the reviewed delta files")
 	}
 	wantAuditCalls := int32(2)

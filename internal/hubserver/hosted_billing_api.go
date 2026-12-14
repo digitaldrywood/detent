@@ -117,6 +117,7 @@ func (s *Service) hostedBillingHTTPDeps() hostedbilling.HTTPDeps {
 		},
 		HostedError: s.hostedError,
 		LogFailure:  s.logStripeFailure,
+		Session:     s.hostedSessionOnly,
 	}
 }
 

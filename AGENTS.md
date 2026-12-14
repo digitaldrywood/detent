@@ -27,7 +27,6 @@ Nothing else is normative. Other reference pages under `docs/` describe the prod
 
 ## Working in this repository
 
-- Interactive agents do not implement requested product or code changes directly by default. File focused work through the selected project's issue authority (see [Issue authoring](#issue-authoring)) and let Detent do the work. Make direct changes only when a human asks for manual implementation, asks to finish an already-started fix, or asks for local review or diagnostics that require edits.
 - Runner workers implement their assigned issue and follow [WORKFLOW.md](WORKFLOW.md).
 - Work in a Detent-created worktree branch, never on a checkout of `develop` or `main`. Branch from `develop`; `main` is production. Landing follows [WORKFLOW.md](WORKFLOW.md#branching-and-landing).
 - Before implementation, confirm the issue's dependencies are merged into `origin/develop`. Keep changes scoped to the active issue.
