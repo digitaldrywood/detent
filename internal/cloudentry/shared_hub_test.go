@@ -801,7 +801,7 @@ func TestSharedHubAttachmentSweepBoundedWithCursor(t *testing.T) {
 	if got := takeVisited(); len(got) > 2 || len(got) == 0 {
 		t.Fatalf("work-budgeted pass visited = %v, want 1..2 organizations", got)
 	}
-	if service.attachmentSweepCursor == "" && service.attachmentSweepContinuations.len() == 0 && !service.attachmentSweepRoundIncomplete {
+	if service.attachmentSweepCursor == "" && service.attachmentSweepContinuations.len() == 0 && !service.attachmentSweepRoundReachedEnd {
 		t.Fatal("expected continuation cursor or state after work-budgeted pass")
 	}
 
@@ -818,6 +818,9 @@ func TestSharedHubAttachmentSweepBoundedWithCursor(t *testing.T) {
 	var deletedMu sync.Mutex
 	var deletedInTick []string
 	var lookupCallsInTick int
+	var checkedIDsInTick int
+	orgsTouchedInTick := map[string]struct{}{}
+	referencedIDs := map[string]bool{}
 	service.attachments = storage
 	service.config.Transport = func(organization Organization) (http.RoundTripper, error) {
 		return handlerTransport{http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -826,6 +829,9 @@ func TestSharedHubAttachmentSweepBoundedWithCursor(t *testing.T) {
 				mu.Lock()
 				visited = append(visited, organization.ID)
 				mu.Unlock()
+				deletedMu.Lock()
+				orgsTouchedInTick[organization.ID] = struct{}{}
+				deletedMu.Unlock()
 				w.Header().Set("Content-Type", "application/json")
 				_, _ = w.Write([]byte(`[]`))
 			case "/internal/v1/diff-bodies/prune":
@@ -839,23 +845,35 @@ func TestSharedHubAttachmentSweepBoundedWithCursor(t *testing.T) {
 				}
 				deletedMu.Lock()
 				lookupCallsInTick++
-				deletedMu.Unlock()
-				w.Header().Set("Content-Type", "application/json")
+				checkedIDsInTick += len(input.IDs)
+				orgsTouchedInTick[organization.ID] = struct{}{}
 				if len(input.IDs) > 0 {
 					out := make([]bool, len(input.IDs))
+					for i, id := range input.IDs {
+						out[i] = referencedIDs[id]
+					}
+					deletedMu.Unlock()
+					w.Header().Set("Content-Type", "application/json")
 					_ = json.NewEncoder(w).Encode(out)
 					return
 				}
 				if len(input.Keys) > 0 {
 					out := make([]bool, len(input.Keys))
+					deletedMu.Unlock()
+					w.Header().Set("Content-Type", "application/json")
 					_ = json.NewEncoder(w).Encode(out)
 					return
 				}
-				deletedMu.Lock()
-				if input.ID != "" {
+				exists := referencedIDs[input.ID]
+				if !exists && input.ID != "" {
 					deletedInTick = append(deletedInTick, organization.ID+":"+input.ID)
 				}
 				deletedMu.Unlock()
+				w.Header().Set("Content-Type", "application/json")
+				if exists {
+					_, _ = w.Write([]byte(`{"exists":true}`))
+					return
+				}
 				_, _ = w.Write([]byte(`{"exists":false}`))
 			case "/internal/v1/diff-bodies/exists":
 				w.Header().Set("Content-Type", "application/json")
@@ -891,7 +909,7 @@ func TestSharedHubAttachmentSweepBoundedWithCursor(t *testing.T) {
 
 	service.attachmentSweepCursor = ""
 	service.attachmentSweepContinuations.clear()
-	service.attachmentSweepRoundIncomplete = false
+	service.attachmentSweepRoundReachedEnd = false
 	service.diffSweepCursor = ""
 	service.config.attachmentSweepMaxOrgs = 5
 	service.config.attachmentSweepWorkBudget = 4
@@ -943,7 +961,7 @@ func TestSharedHubAttachmentSweepBoundedWithCursor(t *testing.T) {
 	// Continue ticking until the sweep finishes all organizations and resets its cursors.
 	totalDeleted := len(tick1Deleted) + len(tick2Deleted)
 	for tick := 3; tick <= 40; tick++ {
-		if service.attachmentSweepCursor == "" && service.attachmentSweepContinuations.len() == 0 && !service.attachmentSweepRoundIncomplete {
+		if service.attachmentSweepCursor == "" && service.attachmentSweepContinuations.len() == 0 && !service.attachmentSweepRoundReachedEnd {
 			break
 		}
 		service.sweepAttachments(t.Context())
@@ -956,8 +974,8 @@ func TestSharedHubAttachmentSweepBoundedWithCursor(t *testing.T) {
 		}
 		totalDeleted += n
 	}
-	if service.attachmentSweepCursor != "" || service.attachmentSweepContinuations.len() != 0 || service.attachmentSweepRoundIncomplete {
-		t.Fatalf("sweep did not complete within bounded ticks: cursor=%q continuations=%d incomplete=%v", service.attachmentSweepCursor, service.attachmentSweepContinuations.len(), service.attachmentSweepRoundIncomplete)
+	if service.attachmentSweepCursor != "" || service.attachmentSweepContinuations.len() != 0 || service.attachmentSweepRoundReachedEnd {
+		t.Fatalf("sweep did not complete within bounded ticks: cursor=%q continuations=%d incomplete=%v", service.attachmentSweepCursor, service.attachmentSweepContinuations.len(), service.attachmentSweepRoundReachedEnd)
 	}
 	if totalDeleted != 10 {
 		t.Fatalf("total deleted orphans = %d, want 10", totalDeleted)
@@ -987,7 +1005,7 @@ func TestSharedHubAttachmentSweepBoundedWithCursor(t *testing.T) {
 	objects.Mu.Unlock()
 	service.attachmentSweepCursor = ""
 	service.attachmentSweepContinuations.clear()
-	service.attachmentSweepRoundIncomplete = false
+	service.attachmentSweepRoundReachedEnd = false
 	service.diffSweepCursor = ""
 	service.config.attachmentSweepMaxOrgs = 5
 	service.config.attachmentSweepWorkBudget = 6
@@ -1004,18 +1022,133 @@ func TestSharedHubAttachmentSweepBoundedWithCursor(t *testing.T) {
 		t.Fatal(err)
 	}
 	takeVisited()
-	// Tick 2 observes an empty terminal page and wraps the cursor to start the next round.
+	// Tick 2 observes an empty terminal page and marks the round ready to drain remaining continuations.
 	service.sweepAttachments(t.Context())
-	if service.attachmentSweepCursor != "" {
-		t.Fatalf("after empty terminal page: cursor=%q, want empty", service.attachmentSweepCursor)
+	if !service.attachmentSweepRoundReachedEnd {
+		t.Fatalf("after empty terminal page: reached_end=%v, want true", service.attachmentSweepRoundReachedEnd)
 	}
-	// Tick 3 completes the clean round over org_sweep_01 and clears the obsolete org_sweep_02 continuation.
+	// Tick 3 drains the obsolete org_sweep_02 continuation, sees it is no longer ready, and completes the round.
 	service.sweepAttachments(t.Context())
-	if service.attachmentSweepCursor != "" || service.attachmentSweepContinuations.len() != 0 || service.attachmentSweepRoundIncomplete {
-		t.Fatalf("after clean round: cursor=%q continuations=%d incomplete=%v, want all cleared", service.attachmentSweepCursor, service.attachmentSweepContinuations.len(), service.attachmentSweepRoundIncomplete)
+	if service.attachmentSweepCursor != "" || service.attachmentSweepContinuations.len() != 0 || service.attachmentSweepRoundReachedEnd {
+		t.Fatalf("after draining obsolete continuation: cursor=%q continuations=%d reached_end=%v, want all cleared", service.attachmentSweepCursor, service.attachmentSweepContinuations.len(), service.attachmentSweepRoundReachedEnd)
 	}
+	// Next hourly round visits org_sweep_01 cleanly.
+	advance(2 * time.Hour)
+	service.sweepAttachments(t.Context())
 	if got := takeVisited(); !slices.Equal(got, []string{"org_sweep_01"}) {
-		t.Fatalf("clean round visited = %v, want [org_sweep_01]", got)
+		t.Fatalf("next round visited = %v, want [org_sweep_01]", got)
+	}
+
+	// Verify 65 organizations (> attachmentSweepContinuationLimit) each with a full first page
+	// of referenced objects and an orphan on the second page preserve progress within fixed work
+	// and memory budgets and delete all 65 page-2 orphans.
+	if _, err := service.registry.store.db.ExecContext(t.Context(), `UPDATE platform.organizations SET state='failed' WHERE id='org_sweep_01'`); err != nil {
+		t.Fatal(err)
+	}
+	const rotationOrgCount = attachmentSweepContinuationLimit + 1
+	refIDs := []string{
+		fmt.Sprintf("att_%032x", 1),
+		fmt.Sprintf("att_%032x", 2),
+		fmt.Sprintf("att_%032x", 3),
+	}
+	orphanID := fmt.Sprintf("att_%032x", 0xffff)
+	deletedMu.Lock()
+	for _, id := range refIDs {
+		referencedIDs[id] = true
+	}
+	deletedInTick = nil
+	checkedIDsInTick = 0
+	clear(orgsTouchedInTick)
+	deletedMu.Unlock()
+
+	objects.Mu.Lock()
+	clear(objects.Objects)
+	for i := range rotationOrgCount {
+		orgID := fmt.Sprintf("org_rot_%03d", i+1)
+		if _, err := service.Registry().Register(t.Context(), Organization{
+			ID: orgID, Slug: orgID, ProviderID: "p" + orgID, Name: orgID, State: "ready", Endpoint: testSocketEndpoint(orgID + ".sock"), Generation: 1,
+		}); err != nil {
+			objects.Mu.Unlock()
+			t.Fatalf("register %s: %v", orgID, err)
+		}
+		for _, id := range refIDs {
+			key, err := attachment.Key(orgID, id)
+			if err != nil {
+				objects.Mu.Unlock()
+				t.Fatalf("Key: %v", err)
+			}
+			objects.Objects[key] = harness.SpacesObject{Content: []byte("referenced"), Created: expiredAt}
+		}
+		orphanKey, err := attachment.Key(orgID, orphanID)
+		if err != nil {
+			objects.Mu.Unlock()
+			t.Fatalf("Key: %v", err)
+		}
+		objects.Objects[orphanKey] = harness.SpacesObject{Content: []byte("orphan"), Created: expiredAt}
+	}
+	objects.Mu.Unlock()
+
+	service.attachmentSweepCursor = ""
+	service.attachmentSweepContinuations.clear()
+	service.attachmentSweepRoundReachedEnd = false
+	service.diffSweepCursor = ""
+	service.config.attachmentSweepMaxOrgs = 5
+	service.config.attachmentSweepWorkBudget = 4
+	advance(2 * time.Hour)
+	takeVisited()
+
+	rotationDeleted := make(map[string]bool, rotationOrgCount)
+	completedRotation := false
+	for tick := 1; tick <= 400; tick++ {
+		service.sweepAttachments(t.Context())
+		deletedMu.Lock()
+		tickDeleted := append([]string(nil), deletedInTick...)
+		tickChecked := checkedIDsInTick
+		tickOrgsTouched := len(orgsTouchedInTick)
+		deletedInTick = nil
+		checkedIDsInTick = 0
+		clear(orgsTouchedInTick)
+		deletedMu.Unlock()
+		tickExpiredScans := len(takeVisited())
+		if len(tickDeleted) > service.config.attachmentSweepWorkBudget {
+			t.Fatalf("rotation tick %d deleted %d orphans, exceeds work budget %d", tick, len(tickDeleted), service.config.attachmentSweepWorkBudget)
+		}
+		if tickExpiredScans+tickChecked > service.config.attachmentSweepWorkBudget {
+			t.Fatalf("rotation tick %d performed %d work units (expired=%d checked=%d), exceeds work budget %d", tick, tickExpiredScans+tickChecked, tickExpiredScans, tickChecked, service.config.attachmentSweepWorkBudget)
+		}
+		if got := service.attachmentSweepContinuations.len(); got > attachmentSweepContinuationLimit {
+			t.Fatalf("rotation tick %d continuations = %d, exceeds limit %d", tick, got, attachmentSweepContinuationLimit)
+		}
+		if tickOrgsTouched > service.config.attachmentSweepMaxOrgs {
+			t.Fatalf("rotation tick %d touched %d orgs, exceeds maxOrgs %d", tick, tickOrgsTouched, service.config.attachmentSweepMaxOrgs)
+		}
+		for _, item := range tickDeleted {
+			rotationDeleted[item] = true
+		}
+		if service.attachmentSweepCursor == "" && service.attachmentSweepContinuations.len() == 0 && !service.attachmentSweepRoundReachedEnd {
+			completedRotation = true
+			break
+		}
+	}
+	if !completedRotation {
+		t.Fatalf("65-org rotation sweep did not complete within 400 ticks: deleted=%d/%d cursor=%q continuations=%d", len(rotationDeleted), rotationOrgCount, service.attachmentSweepCursor, service.attachmentSweepContinuations.len())
+	}
+	if len(rotationDeleted) != rotationOrgCount {
+		t.Fatalf("65-org rotation deleted %d orphans, want %d", len(rotationDeleted), rotationOrgCount)
+	}
+	objects.Mu.Lock()
+	remainingAfterRotation := len(objects.Objects)
+	for i := range rotationOrgCount {
+		orgID := fmt.Sprintf("org_rot_%03d", i+1)
+		orphanKey, _ := attachment.Key(orgID, orphanID)
+		if _, exists := objects.Objects[orphanKey]; exists {
+			objects.Mu.Unlock()
+			t.Fatalf("orphan %s was not deleted", orphanKey)
+		}
+	}
+	objects.Mu.Unlock()
+	if remainingAfterRotation != rotationOrgCount*len(refIDs) {
+		t.Fatalf("remaining objects after 65-org rotation = %d, want %d referenced objects", remainingAfterRotation, rotationOrgCount*len(refIDs))
 	}
 }
 

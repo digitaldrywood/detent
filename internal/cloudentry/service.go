@@ -159,7 +159,7 @@ type Service struct {
 	attachmentSweepAt              time.Time
 	attachmentSweepCursor          string
 	attachmentSweepContinuations   attachmentSweepContinuations
-	attachmentSweepRoundIncomplete bool
+	attachmentSweepRoundReachedEnd bool
 	diffSweepCursor                string
 	githubWebhooks                 *webhooks.Service
 	deviceCodeLimiter              *httpratelimit.Limiter
