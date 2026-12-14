@@ -12,6 +12,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/auth"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/mutation"
+	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
 type HTTPDeps struct {
@@ -113,8 +114,23 @@ func (h *HTTPService) handleCommandError(c echo.Context, api bool, err error) er
 	}
 }
 
+func (h *HTTPService) requestScope(c echo.Context) (Scope, error) {
+	var scope Scope
+	if h.deps.Scope != nil {
+		scope = h.deps.Scope(c)
+	}
+	if orgParam := c.Param("organization"); orgParam != "" && tracker.OrganizationID(orgParam) != scope.Organization {
+		return Scope{}, hubapi.NativeNotFound()
+	}
+	return scope, nil
+}
+
 func (h *HTTPService) Checkout(c echo.Context) error {
 	api := IsAPIRequest(c)
+	scope, err := h.requestScope(c)
+	if err != nil {
+		return h.deps.NativeError(c, err)
+	}
 	var request struct {
 		IdempotencyKey string `json:"idempotency_key"`
 		Price          string `json:"price"`
@@ -134,7 +150,7 @@ func (h *HTTPService) Checkout(c echo.Context) error {
 	authorize := func(ctx context.Context) (hubapi.APICredential, error) {
 		return AuthorizeOwner(ctx, c, h.deps.HostedCredential)
 	}
-	result, err := h.deps.Service().Checkout(c.Request().Context(), h.deps.Scope(c), authorize, request.Price, request.IdempotencyKey)
+	result, err := h.deps.Service().Checkout(c.Request().Context(), scope, authorize, request.Price, request.IdempotencyKey)
 	if err != nil {
 		return h.handleCommandError(c, api, err)
 	}
@@ -146,6 +162,10 @@ func (h *HTTPService) Checkout(c echo.Context) error {
 
 func (h *HTTPService) Portal(c echo.Context) error {
 	api := IsAPIRequest(c)
+	scope, err := h.requestScope(c)
+	if err != nil {
+		return h.deps.NativeError(c, err)
+	}
 	var request struct {
 		IdempotencyKey string `json:"idempotency_key"`
 	}
@@ -162,7 +182,7 @@ func (h *HTTPService) Portal(c echo.Context) error {
 	authorize := func(ctx context.Context) (hubapi.APICredential, error) {
 		return AuthorizeOwner(ctx, c, h.deps.HostedCredential)
 	}
-	result, err := h.deps.Service().Portal(c.Request().Context(), h.deps.Scope(c), authorize, request.IdempotencyKey)
+	result, err := h.deps.Service().Portal(c.Request().Context(), scope, authorize, request.IdempotencyKey)
 	if err != nil {
 		return h.handleCommandError(c, api, err)
 	}

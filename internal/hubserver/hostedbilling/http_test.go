@@ -175,9 +175,15 @@ func TestRegisterRoutesHandlesAPIAndFormRequests(t *testing.T) {
 			return nil
 		},
 		InvalidRequest: func(c echo.Context, err error) error { return c.String(http.StatusBadRequest, err.Error()) },
-		NativeError:    func(c echo.Context, err error) error { return c.String(http.StatusBadRequest, err.Error()) },
-		RefusedError:   func(c echo.Context, status int, _, _ string, body any) error { return c.JSON(status, body) },
-		HostedError:    func(c echo.Context, status int, message string) error { return c.String(status, message) },
+		NativeError: func(c echo.Context, err error) error {
+			var failure *hubapi.NativeError
+			if errors.As(err, &failure) && failure.Status != 0 {
+				return c.String(failure.Status, failure.Message)
+			}
+			return c.String(http.StatusBadRequest, err.Error())
+		},
+		RefusedError: func(c echo.Context, status int, _, _ string, body any) error { return c.JSON(status, body) },
+		HostedError:  func(c echo.Context, status int, message string) error { return c.String(status, message) },
 	})
 
 	for _, tc := range []struct {
@@ -189,7 +195,9 @@ func TestRegisterRoutesHandlesAPIAndFormRequests(t *testing.T) {
 		{path: "/organization/billing/portal", wantStatus: http.StatusForbidden},
 		{path: "/api/v2/organizations/org_example/billing/checkout", body: `{"idempotency_key":"k1","price":"price_pro"}`, wantStatus: http.StatusForbidden},
 		{path: "/api/v2/organizations/org_example/billing/portal", body: `{"idempotency_key":"k2"}`, wantStatus: http.StatusForbidden},
-		{path: "/api/v2/organizations/org_example/billing/checkout", body: `{"price":"price_pro"}`, wantStatus: http.StatusBadRequest},
+		{path: "/api/v2/organizations/org_example/billing/checkout", body: `{"price":"price_pro"}`, wantStatus: http.StatusUnprocessableEntity},
+		{path: "/api/v2/organizations/org_other/billing/checkout", body: `{"idempotency_key":"k3","price":"price_pro"}`, wantStatus: http.StatusNotFound},
+		{path: "/api/v2/organizations/org_other/billing/portal", body: `{"idempotency_key":"k4"}`, wantStatus: http.StatusNotFound},
 	} {
 		req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.body))
 		if tc.body != "" {
@@ -199,6 +207,42 @@ func TestRegisterRoutesHandlesAPIAndFormRequests(t *testing.T) {
 		e.ServeHTTP(rec, req)
 		if rec.Code != tc.wantStatus {
 			t.Errorf("POST %s status = %d, want %d (body: %s)", tc.path, rec.Code, tc.wantStatus, rec.Body.String())
+		}
+	}
+
+	eMismatch := echo.New()
+	RegisterRoutes(eMismatch.Group(""), HTTPDeps{
+		Service: func() *Service { return New(Deps{}) },
+		Scope:   func(echo.Context) Scope { return Scope{Organization: "org_example"} },
+		HostedCredential: func(context.Context, echo.Context) (hubapi.APICredential, int, error) {
+			return hubapi.APICredential{
+				HostedRole: "owner",
+				Hosted:     &auth.HostedIdentity{Subject: "owner_other", OrganizationID: "org_other"},
+			}, http.StatusOK, nil
+		},
+		ValidateKey:    func(string) error { return nil },
+		InvalidRequest: func(c echo.Context, err error) error { return c.String(http.StatusBadRequest, err.Error()) },
+		NativeError:    func(c echo.Context, err error) error { return c.String(http.StatusInternalServerError, err.Error()) },
+		RefusedError:   func(c echo.Context, status int, _, _ string, body any) error { return c.JSON(status, body) },
+		HostedError:    func(c echo.Context, status int, message string) error { return c.String(status, message) },
+	})
+	for _, tc := range []struct {
+		path string
+		body string
+	}{
+		{path: "/organization/billing/checkout"},
+		{path: "/organization/billing/portal"},
+		{path: "/api/v2/organizations/org_example/billing/checkout", body: `{"idempotency_key":"k5","price":"price_pro"}`},
+		{path: "/api/v2/organizations/org_example/billing/portal", body: `{"idempotency_key":"k6"}`},
+	} {
+		req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.body))
+		if tc.body != "" {
+			req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+		}
+		rec := httptest.NewRecorder()
+		eMismatch.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Errorf("mismatched credential POST %s status = %d, want %d (body: %s)", tc.path, rec.Code, http.StatusForbidden, rec.Body.String())
 		}
 	}
 }

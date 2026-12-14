@@ -54,7 +54,7 @@ func TestBillingCommandReadDeadlines(t *testing.T) {
 				}
 				s.billing = &hostedBillingWorker{service: s}
 				authorize := func(context.Context) (hubapi.APICredential, error) {
-					return hubapi.APICredential{Hosted: &auth.HostedIdentity{Subject: "owner"}}, nil
+					return hubapi.APICredential{HostedRole: "owner", Hosted: &auth.HostedIdentity{Subject: "owner", OrganizationID: "org_example"}}, nil
 				}
 				if tc.portal {
 					result, err := s.portalBilling(ctx, authorize, "")

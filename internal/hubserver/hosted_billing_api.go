@@ -38,13 +38,16 @@ func (s *Service) registerHostedBillingRoutes(e *echo.Echo) {
 }
 
 func (s *Service) hostedBillingScope() hostedbilling.Scope {
+	var scope hostedbilling.Scope
 	if s.database != nil && s.database.hostedOrganization != "" {
-		return hostedbilling.Scope{Organization: s.database.hostedOrganization}
+		scope.Organization = s.database.hostedOrganization
+	} else if s.config.Hosted != nil && s.config.Hosted.OrganizationID != "" {
+		scope.Organization = tracker.OrganizationID(s.config.Hosted.OrganizationID)
 	}
-	if s.config.Hosted != nil && s.config.Hosted.OrganizationID != "" {
-		return hostedbilling.Scope{Organization: tracker.OrganizationID(s.config.Hosted.OrganizationID)}
+	if s.config.Hosted != nil {
+		scope.ProviderOrganization = s.config.Hosted.WorkOSOrganizationID
 	}
-	return hostedbilling.Scope{}
+	return scope
 }
 
 func (s *Service) hostedBillingService() *hostedbilling.Service {

@@ -195,6 +195,35 @@ func TestServiceMultiTenantPostgresIsolation(t *testing.T) {
 		t.Fatalf("orgB portal = %+v, want bps_org_beta", portalB)
 	}
 
+	checkoutsBefore := len(provider.checkouts)
+	portalsBefore := len(provider.portals)
+	if _, err := svc.Checkout(t.Context(), Scope{Organization: orgA}, authorize(orgB, "owner_b"), "price_pro", ""); !errors.Is(err, auth.ErrHostedIdentity) {
+		t.Fatalf("cross-tenant Checkout error = %v, want ErrHostedIdentity", err)
+	}
+	if _, err := svc.Portal(t.Context(), Scope{Organization: orgA}, authorize(orgB, "owner_b"), ""); !errors.Is(err, auth.ErrHostedIdentity) {
+		t.Fatalf("cross-tenant Portal error = %v, want ErrHostedIdentity", err)
+	}
+	if _, err := svc.Checkout(t.Context(), Scope{Organization: orgA, ProviderOrganization: "provider_org_alpha"}, authorize(orgA, "owner_a"), "price_pro", ""); !errors.Is(err, auth.ErrHostedIdentity) {
+		t.Fatalf("provider-org mismatch Checkout error = %v, want ErrHostedIdentity", err)
+	}
+	if _, err := svc.Portal(t.Context(), Scope{Organization: orgA, ProviderOrganization: "provider_org_alpha"}, authorize(orgA, "owner_a"), ""); !errors.Is(err, auth.ErrHostedIdentity) {
+		t.Fatalf("provider-org mismatch Portal error = %v, want ErrHostedIdentity", err)
+	}
+	if len(provider.checkouts) != checkoutsBefore || len(provider.portals) != portalsBefore {
+		t.Fatalf("mismatched scope reached provider: checkouts=%d->%d portals=%d->%d", checkoutsBefore, len(provider.checkouts), portalsBefore, len(provider.portals))
+	}
+
+	providerPortalA, err := svc.Portal(t.Context(), Scope{Organization: orgA, ProviderOrganization: "provider_org_alpha"}, func(context.Context) (hubapi.APICredential, error) {
+		return hubapi.APICredential{
+			ID:         "cred_owner_a_provider",
+			HostedRole: "owner",
+			Hosted:     &auth.HostedIdentity{Subject: "owner_a", OrganizationID: "provider_org_alpha"},
+		}, nil
+	}, "")
+	if err != nil || providerPortalA.ID != "bps_org_alpha" {
+		t.Fatalf("matching provider-org Portal = %+v, %v", providerPortalA, err)
+	}
+
 	for _, tc := range []struct {
 		org      tracker.OrganizationID
 		customer string
@@ -249,13 +278,94 @@ func TestServiceFailsClosedWithoutScope(t *testing.T) {
 	if _, err := svc.EnsureCustomer(t.Context(), Scope{}, "owner"); err == nil {
 		t.Error("EnsureCustomer accepted empty scope")
 	}
-	if _, err := svc.PrepareCheckout(t.Context(), Scope{}, "owner", "price_pro"); err == nil {
-		t.Error("PrepareCheckout accepted empty scope")
+	if _, err := svc.prepareCheckout(t.Context(), Scope{}, "owner", "price_pro"); err == nil {
+		t.Error("prepareCheckout accepted empty scope")
 	}
 	if err := svc.SaveCheckout(t.Context(), Scope{}, "owner", Checkout{}, "checkout_requested"); err == nil {
 		t.Error("SaveCheckout accepted empty scope")
 	}
-	if err := svc.RecordAction(t.Context(), Scope{}, "owner", "portal_requested"); err == nil {
-		t.Error("RecordAction accepted empty scope")
+	if err := svc.recordAction(t.Context(), Scope{}, "owner", "portal_requested"); err == nil {
+		t.Error("recordAction accepted empty scope")
+	}
+}
+
+func TestServiceRejectsScopeAndCredentialMismatch(t *testing.T) {
+	t.Parallel()
+	provider := &stubProvider{}
+	cfg := &hostedplans.HostedBillingConfig{
+		Mode:                  billing.ModeTest,
+		AccountID:             "acct_example",
+		PortalConfigurationID: "bpc_example",
+		Provider:              provider,
+		Prices:                []hostedplans.HostedBillingPrice{{PriceID: "price_pro", Label: "Pro"}},
+	}
+	svc := New(Deps{
+		Details:    hubtest.NewDetails(),
+		Config:     func() *hostedplans.HostedBillingConfig { return cfg },
+		Reconciler: &stubReconciler{},
+	})
+
+	for _, tc := range []struct {
+		name      string
+		scope     Scope
+		authorize Authorization
+	}{
+		{
+			name:      "nil authorizer",
+			scope:     Scope{Organization: "org_alpha"},
+			authorize: nil,
+		},
+		{
+			name:  "nil hosted identity",
+			scope: Scope{Organization: "org_alpha"},
+			authorize: func(context.Context) (hubapi.APICredential, error) {
+				return hubapi.APICredential{HostedRole: "owner"}, nil
+			},
+		},
+		{
+			name:  "empty credential organization",
+			scope: Scope{Organization: "org_alpha"},
+			authorize: func(context.Context) (hubapi.APICredential, error) {
+				return hubapi.APICredential{HostedRole: "owner", Hosted: &auth.HostedIdentity{Subject: "owner_a"}}, nil
+			},
+		},
+		{
+			name:  "different organization",
+			scope: Scope{Organization: "org_alpha"},
+			authorize: func(context.Context) (hubapi.APICredential, error) {
+				return hubapi.APICredential{HostedRole: "owner", Hosted: &auth.HostedIdentity{Subject: "owner_b", OrganizationID: "org_beta"}}, nil
+			},
+		},
+		{
+			name:  "different provider organization",
+			scope: Scope{Organization: "org_alpha", ProviderOrganization: "provider_alpha"},
+			authorize: func(context.Context) (hubapi.APICredential, error) {
+				return hubapi.APICredential{HostedRole: "owner", Hosted: &auth.HostedIdentity{Subject: "owner_b", OrganizationID: "provider_beta"}}, nil
+			},
+		},
+		{
+			name:  "non-owner role",
+			scope: Scope{Organization: "org_alpha"},
+			authorize: func(context.Context) (hubapi.APICredential, error) {
+				return hubapi.APICredential{HostedRole: "admin", Hosted: &auth.HostedIdentity{Subject: "admin_a", OrganizationID: "org_alpha"}}, nil
+			},
+		},
+		{
+			name:  "support impersonation",
+			scope: Scope{Organization: "org_alpha"},
+			authorize: func(context.Context) (hubapi.APICredential, error) {
+				return hubapi.APICredential{HostedRole: "owner", Hosted: &auth.HostedIdentity{Subject: "owner_a", OrganizationID: "org_alpha", SupportActor: "staff"}}, nil
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if _, err := svc.Checkout(t.Context(), tc.scope, tc.authorize, "price_pro", ""); !errors.Is(err, auth.ErrHostedIdentity) {
+				t.Errorf("Checkout error = %v, want ErrHostedIdentity", err)
+			}
+			if _, err := svc.Portal(t.Context(), tc.scope, tc.authorize, ""); !errors.Is(err, auth.ErrHostedIdentity) {
+				t.Errorf("Portal error = %v, want ErrHostedIdentity", err)
+			}
+		})
 	}
 }

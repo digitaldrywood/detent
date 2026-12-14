@@ -22,7 +22,15 @@ import (
 )
 
 type Scope struct {
-	Organization tracker.OrganizationID
+	Organization         tracker.OrganizationID
+	ProviderOrganization string
+}
+
+func (s Scope) expectedIdentityOrganization() string {
+	if s.ProviderOrganization != "" {
+		return s.ProviderOrganization
+	}
+	return string(s.Organization)
 }
 
 type Checkout struct {
@@ -132,6 +140,31 @@ func (s *Service) validateScope(scope Scope) error {
 	return nil
 }
 
+func credentialMatchesScope(credential hubapi.APICredential, scope Scope) bool {
+	if credential.Hosted == nil || credential.HostedRole != "owner" || credential.Hosted.SupportActor != "" {
+		return false
+	}
+	expected := scope.expectedIdentityOrganization()
+	return expected != "" && credential.Hosted.OrganizationID == expected
+}
+
+func (s *Service) authorizeScope(ctx context.Context, scope Scope, authorize Authorization) (hubapi.APICredential, error) {
+	if err := s.validateScope(scope); err != nil {
+		return hubapi.APICredential{}, err
+	}
+	if authorize == nil {
+		return hubapi.APICredential{}, auth.ErrHostedIdentity
+	}
+	credential, err := authorize(ctx)
+	if err != nil {
+		return hubapi.APICredential{}, err
+	}
+	if !credentialMatchesScope(credential, scope) {
+		return hubapi.APICredential{}, auth.ErrHostedIdentity
+	}
+	return credential, nil
+}
+
 func (s *Service) readTenant(ctx context.Context, scope Scope, run func(tenantstore.Reader) error) error {
 	if err := s.validateScope(scope); err != nil {
 		return err
@@ -196,7 +229,7 @@ func (s *Service) readBillingState(ctx context.Context, scope Scope) (hostedplan
 }
 
 func (s *Service) Checkout(ctx context.Context, scope Scope, authorize Authorization, price, key string) (Destination, error) {
-	if _, err := authorize(ctx); err != nil {
+	if _, err := s.authorizeScope(ctx, scope, authorize); err != nil {
 		return Destination{}, err
 	}
 	cfg := s.billingConfig()
@@ -205,11 +238,8 @@ func (s *Service) Checkout(ctx context.Context, scope Scope, authorize Authoriza
 	}
 	s.reconciler.Lock()
 	defer s.reconciler.Unlock()
-	credential, err := authorize(ctx)
+	credential, err := s.authorizeScope(ctx, scope, authorize)
 	if err != nil {
-		return Destination{}, err
-	}
-	if err := s.validateScope(scope); err != nil {
 		return Destination{}, err
 	}
 	if cfg.CheckoutDisabled {
@@ -257,7 +287,7 @@ func (s *Service) Checkout(ctx context.Context, scope Scope, authorize Authoriza
 	if state.Snapshot.SubscriptionID != "" || state.Status == "multiple_subscriptions" {
 		return Destination{}, Failure(http.StatusConflict, "Manage the existing subscription through the billing portal")
 	}
-	checkout, err := s.PrepareCheckout(ctx, scope, credential.Hosted.Subject, price)
+	checkout, err := s.prepareCheckout(ctx, scope, credential.Hosted.Subject, price)
 	if err != nil {
 		return Destination{}, Failure(http.StatusConflict, "A different checkout is pending")
 	}
@@ -293,18 +323,15 @@ func (s *Service) Checkout(ctx context.Context, scope Scope, authorize Authoriza
 }
 
 func (s *Service) Portal(ctx context.Context, scope Scope, authorize Authorization, key string) (Destination, error) {
-	if _, err := authorize(ctx); err != nil {
+	if _, err := s.authorizeScope(ctx, scope, authorize); err != nil {
 		return Destination{}, err
 	}
 	cfg := s.billingConfig()
 	if cfg == nil {
 		return Destination{}, Failure(http.StatusServiceUnavailable, "Billing portal is unavailable")
 	}
-	credential, err := authorize(ctx)
+	credential, err := s.authorizeScope(ctx, scope, authorize)
 	if err != nil {
-		return Destination{}, err
-	}
-	if err := s.validateScope(scope); err != nil {
 		return Destination{}, err
 	}
 	binding, err := s.binding(ctx, scope, cfg)
@@ -340,7 +367,7 @@ func (s *Service) Portal(ctx context.Context, scope Scope, authorize Authorizati
 			return Destination{}, err
 		}
 	}
-	if err := s.RecordAction(ctx, scope, credential.Hosted.Subject, "portal_requested"); err != nil {
+	if err := s.recordAction(ctx, scope, credential.Hosted.Subject, "portal_requested"); err != nil {
 		return Destination{}, err
 	}
 	providerCtx, cancel := context.WithTimeout(ctx, billing.ProviderCallTimeout)
@@ -358,7 +385,7 @@ func (s *Service) Portal(ctx context.Context, scope Scope, authorize Authorizati
 	return result, nil
 }
 
-func (s *Service) PrepareCheckout(ctx context.Context, scope Scope, actor, price string) (Checkout, error) {
+func (s *Service) prepareCheckout(ctx context.Context, scope Scope, actor, price string) (Checkout, error) {
 	var checkout Checkout
 	err := s.readTenant(ctx, scope, func(reader tenantstore.Reader) error {
 		account, err := reader.BillingAccount(ctx)
@@ -436,7 +463,7 @@ func (s *Service) SaveCheckout(ctx context.Context, scope Scope, actor string, c
 	})
 }
 
-func (s *Service) RecordAction(ctx context.Context, scope Scope, actor, action string) error {
+func (s *Service) recordAction(ctx context.Context, scope Scope, actor, action string) error {
 	if err := s.validateScope(scope); err != nil {
 		return err
 	}
