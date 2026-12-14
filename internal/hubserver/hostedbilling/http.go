@@ -25,6 +25,7 @@ type HTTPDeps struct {
 	RefusedError     func(c echo.Context, status int, code, message string, body any) error
 	HostedError      func(c echo.Context, status int, message string) error
 	LogFailure       func(ctx context.Context, err error)
+	Session          echo.MiddlewareFunc
 }
 
 type HTTPService struct {
@@ -37,10 +38,14 @@ func NewHTTP(deps HTTPDeps) *HTTPService {
 
 func RegisterRoutes(group *echo.Group, deps HTTPDeps) {
 	h := NewHTTP(deps)
+	var session []echo.MiddlewareFunc
+	if deps.Session != nil {
+		session = append(session, deps.Session)
+	}
 	group.POST("/organization/billing/checkout", h.Checkout)
 	group.POST("/organization/billing/portal", h.Portal)
-	group.POST("/api/v2/organizations/:organization/billing/checkout", h.Checkout)
-	group.POST("/api/v2/organizations/:organization/billing/portal", h.Portal)
+	group.POST("/api/v2/organizations/:organization/billing/checkout", h.Checkout, session...)
+	group.POST("/api/v2/organizations/:organization/billing/portal", h.Portal, session...)
 }
 
 func AuthorizeOwner(ctx context.Context, c echo.Context, resolve func(context.Context, echo.Context) (hubapi.APICredential, int, error)) (hubapi.APICredential, error) {

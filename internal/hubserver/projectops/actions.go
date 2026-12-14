@@ -89,6 +89,7 @@ type ActionDeps struct {
 	RelayArchiveReference        func(ctx context.Context, org tracker.OrganizationID, ref attachment.ArchiveReference) (attachment.ArchiveReference, error)
 	RetainRelayArchive           func(ctx context.Context, w tenantstore.Writer, org tracker.OrganizationID, project tracker.ProjectID, ownerID, kind string, ref attachment.ArchiveReference, now time.Time) error
 	RequireWorkspaces            func() error
+	TerminalIsolation            func() string
 	ReadRelayWorkspaceForActor   func(ctx context.Context, r tenantstore.Reader, scope hubscope.NativeScope, workspaceID string) (workspacehub.Record, error)
 	CommandCreateAction          func(ctx context.Context, scope hubscope.NativeScope, request ProjectActionRequest) (json.RawMessage, error)
 	CommandPatchAction           func(ctx context.Context, scope hubscope.NativeScope, id string, request ProjectActionPatch) (json.RawMessage, error)
@@ -122,6 +123,69 @@ func actionRunCapabilityMissing() error {
 		Status:        http.StatusConflict,
 		PublicMessage: true,
 	}
+}
+
+func actionRunnerForbidden(message string) error {
+	return &hubapi.NativeError{
+		Code:          "forbidden",
+		Message:       message,
+		Status:        http.StatusForbidden,
+		PublicMessage: true,
+	}
+}
+
+func (a *ActionService) terminalIsolation() string {
+	if a.deps.TerminalIsolation == nil {
+		return ""
+	}
+	return a.deps.TerminalIsolation()
+}
+
+func (a *ActionService) authorizeActionRunnerRead(ctx context.Context, scope hubscope.NativeScope) error {
+	if scope.Credential.Hosted == nil {
+		return nil
+	}
+	read := a.deps.AccessRead
+	if read == nil {
+		read = func(ctx context.Context, organization tracker.OrganizationID, fn func(tenantstore.Reader) error) error {
+			return a.deps.Repository.ReadTenant(ctx, organization, corestore.Serving, fn)
+		}
+	}
+	return hubapi.ProjectRecordError(read(ctx, scope.Organization, func(r tenantstore.Reader) error {
+		return a.authorizeActionRunner(ctx, r, scope)
+	}))
+}
+
+func (a *ActionService) authorizeActionRunner(ctx context.Context, r accessstore.Reader, scope hubscope.NativeScope) error {
+	if scope.Credential.Hosted == nil {
+		return nil
+	}
+	role := scope.Credential.HostedRole
+	if scope.Credential.EntryKey == nil || scope.Credential.EntryKey.Kind != "service" {
+		member, err := r.AccessMember(ctx, scope.Credential.Hosted.Subject)
+		if errors.Is(err, corestore.ErrNotFound) || (err == nil && !member.Active) {
+			return actionRunnerForbidden("Project actions require the project's runner grant")
+		}
+		if err != nil {
+			return err
+		}
+		role = accessstore.LesserRole(member.Role, scope.Credential.HostedRole)
+	}
+	grant, err := r.AccessProjectGrant(ctx, scope.Credential.Hosted.Subject, scope.Project, role)
+	if errors.Is(err, corestore.ErrNotFound) || (err == nil && !grant.ManageRunner) {
+		return actionRunnerForbidden("Project actions require the project's runner grant")
+	}
+	if err != nil {
+		return err
+	}
+	isolation := a.terminalIsolation()
+	if isolation == workspacesession.IsolationUser && role != "owner" && role != "admin" {
+		return actionRunnerForbidden("This organization runs workspace commands as the runner's own user, which only an owner or admin may use")
+	}
+	if (scope.Credential.Hosted.SupportReason != "" || scope.Credential.Hosted.SupportActor != "") && isolation != workspacesession.IsolationContainer {
+		return actionRunnerForbidden("A support session may use project actions only at container isolation")
+	}
+	return nil
 }
 
 func (a *ActionService) ListProjectActions(c echo.Context) error {
@@ -357,6 +421,9 @@ func (a *ActionService) QueueActionRunRecord(ctx context.Context, scope hubscope
 	if err := a.deps.RecheckProjectRecordMutation(ctx, scope); err != nil {
 		return nil, err
 	}
+	if err := a.authorizeActionRunnerRead(ctx, scope); err != nil {
+		return nil, err
+	}
 	operation := a.deps.NativeOperation(scope, "POST", "/actions/"+url.PathEscape(actionID)+"/runs")
 	hash, err := hubapi.CommandHash(request)
 	if err != nil {
@@ -385,6 +452,9 @@ func (a *ActionService) QueueActionRunRecord(ctx context.Context, scope hubscope
 	var replay *eventstore.Receipt
 	err = a.deps.AccessWrite(ctx, scope.Organization, func(writer tenantstore.Writer) error {
 		if err := a.deps.AuthorizeAccessScope(ctx, writer, scope, true); err != nil {
+			return err
+		}
+		if err := a.authorizeActionRunner(ctx, writer, scope); err != nil {
 			return err
 		}
 		if err := writer.LockWorkItemProject(ctx, scope.Project); err != nil {

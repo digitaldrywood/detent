@@ -9,6 +9,8 @@ import (
 
 	"github.com/coder/websocket"
 
+	"github.com/digitaldrywood/detent/internal/apikey"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubauth"
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workspacesession"
@@ -130,12 +132,17 @@ type Connection struct {
 	Socket        *websocket.Conn
 	Runner        bool
 	Actor         workspacesession.Actor
-	PrincipalID   string
-	SessionID     string
-	SupportReason string
-	HostedRole    string
-	SessionHash   string
-	Subject       string
+	PrincipalID    string
+	SessionID      string
+	CredentialID   string
+	CredentialHash string
+	TokenScope     hubapi.APIScope
+	Hosted         bool
+	HostedKeyScope apikey.Scope
+	SupportReason  string
+	HostedRole     string
+	SessionHash    string
+	Subject        string
 	Out           chan Outbound
 	Done          chan struct{}
 	closeOnce     sync.Once

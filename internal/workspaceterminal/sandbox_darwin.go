@@ -80,6 +80,17 @@ func sandboxCommand(cmd *exec.Cmd, root string, aliases []string, tty string) er
 	return nil
 }
 
+func sandboxExecCommand(cmd *exec.Cmd, root string, aliases []string) error {
+	if err := validateSandboxRoot(root); err != nil {
+		return err
+	}
+	args := []string{"/usr/bin/sandbox-exec", "-p", sandboxProfile(root, aliases, ""), cmd.Path}
+	cmd.Args = append(args, cmd.Args[1:]...)
+	cmd.Path = "/usr/bin/sandbox-exec"
+	cmd.Dir = root
+	return nil
+}
+
 func sandboxProfile(root string, aliases []string, tty string) string {
 	var profile strings.Builder
 	profile.WriteString(`(version 1)
@@ -110,9 +121,13 @@ func sandboxProfile(root string, aliases []string, tty string) string {
 		profile.WriteString(" (literal " + strconv.Quote(alias) + ")")
 	}
 	profile.WriteString(")\n(allow file-read* file-write* file-map-executable (subpath " + strconv.Quote(root) + "))\n")
+	profile.WriteString("(deny file-write* (subpath " + strconv.Quote(filepath.Join(root, ".git")) + "))\n")
 	profile.WriteString(`(allow file-read* file-write-data
  (literal "/dev/null") (literal "/dev/zero"))
 (allow file-read* (literal "/dev/random") (literal "/dev/urandom"))
-(allow file-read* file-write-data file-ioctl (literal "/dev/tty") (literal ` + strconv.Quote(tty) + "))\n")
+`)
+	if tty != "" {
+		profile.WriteString(`(allow file-read* file-write-data file-ioctl (literal "/dev/tty") (literal ` + strconv.Quote(tty) + "))\n")
+	}
 	return profile.String()
 }

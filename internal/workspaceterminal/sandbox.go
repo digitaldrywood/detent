@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"log/slog"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -28,6 +29,27 @@ var measuredIsolation = sync.OnceValue(func() string {
 })
 
 func AvailableIsolation() string { return measuredIsolation() }
+
+func SandboxCommandWrapper(worktree string) (func(*exec.Cmd) error, error) {
+	if AvailableIsolation() != workspacesession.IsolationSandbox {
+		return nil, ErrSandboxIsolation
+	}
+	canonical, err := filepath.EvalSymlinks(worktree)
+	if err != nil {
+		return nil, fmt.Errorf("resolve worktree %q: %w", worktree, err)
+	}
+	aliases := symlinkAliases(worktree)
+	canonical, err = filepath.Abs(canonical)
+	if err != nil {
+		return nil, fmt.Errorf("absolute worktree: %w", err)
+	}
+	if err := validateSandboxRoot(canonical); err != nil {
+		return nil, err
+	}
+	return func(cmd *exec.Cmd) error {
+		return sandboxExecCommand(cmd, canonical, aliases)
+	}, nil
+}
 
 func ProbeSandbox(ctx context.Context) (result error) {
 	if !sandboxSupported {
