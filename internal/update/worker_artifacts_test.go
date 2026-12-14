@@ -840,3 +840,127 @@ func TestWorkerArtifactsPinnedRelease(t *testing.T) {
 		})
 	}
 }
+
+func TestWorkerArtifactsPrunesAbandonedStaging(t *testing.T) {
+	t.Parallel()
+	type seededEntry struct {
+		name      string
+		dir       bool
+		wantExist bool
+	}
+	entries := []seededEntry{
+		{name: ".install-abandoned", dir: true, wantExist: false},
+		{name: ".archive-abandoned", dir: false, wantExist: false},
+		{name: ".install-file", dir: false, wantExist: true},
+		{name: ".archive-dir", dir: true, wantExist: true},
+		{name: ".unrelated", dir: false, wantExist: true},
+		{name: "unrelated.txt", dir: false, wantExist: true},
+		{name: "unrelated-dir", dir: true, wantExist: true},
+	}
+	seed := func(t *testing.T, root string) {
+		t.Helper()
+		for _, entry := range entries {
+			path := filepath.Join(root, entry.name)
+			if entry.dir {
+				if err := os.MkdirAll(path, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(path, "detent"), []byte("payload"), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				continue
+			}
+			if err := os.WriteFile(path, []byte("payload"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	assertSeeded := func(t *testing.T, root string) {
+		t.Helper()
+		for _, entry := range entries {
+			_, err := os.Stat(filepath.Join(root, entry.name))
+			if entry.wantExist && err != nil {
+				t.Fatalf("entry %s removed unexpectedly: %v", entry.name, err)
+			}
+			if !entry.wantExist && !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("abandoned staging entry %s remained: %v", entry.name, err)
+			}
+		}
+	}
+	for _, test := range []struct {
+		name string
+		run  func(t *testing.T, a *WorkerArtifacts, publish func(string) Release) []*WorkerArtifact
+	}{
+		{
+			name: "prepare prunes abandoned staging before any release",
+			run: func(t *testing.T, a *WorkerArtifacts, _ func(string) Release) []*WorkerArtifact {
+				seed(t, a.root)
+				active, err := a.Acquire(t.Context(), nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return []*WorkerArtifact{active}
+			},
+		},
+		{
+			name: "release prunes abandoned staging while keeping live and latest artifacts",
+			run: func(t *testing.T, a *WorkerArtifacts, publish func(string) Release) []*WorkerArtifact {
+				liveOld, err := a.Acquire(t.Context(), nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				publish("1.0.1")
+				latest, err := a.Acquire(t.Context(), nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				seed(t, a.root)
+				if err := latest.Release(); err != nil {
+					t.Fatal(err)
+				}
+				return []*WorkerArtifact{liveOld, latest}
+			},
+		},
+		{
+			name: "release during active prepare preserves in-flight staging",
+			run: func(t *testing.T, a *WorkerArtifacts, publish func(string) Release) []*WorkerArtifact {
+				liveOld, err := a.Acquire(t.Context(), nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				publish("1.0.1")
+				seed(t, a.root)
+				latest, err := a.Acquire(t.Context(), func(context.Context, string) error {
+					return liveOld.Release()
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return []*WorkerArtifact{latest}
+			},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			a, _, publish := workerArtifactFixture(t)
+			publish("1.0.0")
+			kept := test.run(t, a, publish)
+			t.Cleanup(func() {
+				for _, artifact := range kept {
+					if err := artifact.Release(); err != nil {
+						t.Error(err)
+					}
+				}
+			})
+			assertSeeded(t, a.root)
+			for _, artifact := range kept {
+				if _, err := os.Stat(artifact.Status.Binary); err != nil {
+					t.Fatalf("active worker artifact removed: %v", err)
+				}
+			}
+			if _, err := os.Stat(a.latestArchive); err != nil {
+				t.Fatalf("active worker archive removed: %v", err)
+			}
+		})
+	}
+}
