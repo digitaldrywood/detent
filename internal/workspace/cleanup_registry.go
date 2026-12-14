@@ -36,6 +36,7 @@ type cleanupOwnershipRecord struct {
 	SourceCommonDir  string `json:"source_common_dir"`
 	WorktreeGitDir   string `json:"worktree_git_dir,omitempty"`
 	WorktreeIdentity string `json:"worktree_identity,omitempty"`
+	CheckoutIdentity string `json:"checkout_identity,omitempty"`
 	CleanupStarted   bool   `json:"cleanup_started,omitempty"`
 	// WorkspaceSession records that the worktree belongs to a workspace
 	// session, so a later pass does not have to infer it from a branch name.
@@ -197,7 +198,7 @@ func (l *LocalGit) recordCleanupOwnershipWithIdentity(ctx context.Context, info 
 		return fmt.Errorf("read previous cleanup ownership: %w", err)
 	}
 	previousValid := err == nil && l.validOwnershipRecordWithSource(cleanupOwnershipRecordRelativePath(path), previous, sourceCommonDir)
-	var worktreeGitDir, worktreeIdentity string
+	var worktreeGitDir, worktreeIdentity, checkoutIdentity string
 	if isDir && mintIdentity {
 		if gitDir, ok, gitDirErr := readLinkedWorktreeGitDir(path); gitDirErr == nil && ok {
 			if resolved, ok := resolveOwnedWorktreeGitDir(sourceCommonDir, path, gitDir); ok {
@@ -207,6 +208,11 @@ func (l *LocalGit) recordCleanupOwnershipWithIdentity(ctx context.Context, info 
 					return fmt.Errorf("record worktree identity: %w", idErr)
 				}
 				worktreeIdentity = identity
+				dirIdentity, dirErr := checkoutDirIdentity(path)
+				if dirErr != nil {
+					return fmt.Errorf("record checkout directory identity: %w", dirErr)
+				}
+				checkoutIdentity = dirIdentity
 			}
 		}
 	}
@@ -221,6 +227,7 @@ func (l *LocalGit) recordCleanupOwnershipWithIdentity(ctx context.Context, info 
 		SourceCommonDir:  sourceCommonDir,
 		WorktreeGitDir:   worktreeGitDir,
 		WorktreeIdentity: worktreeIdentity,
+		CheckoutIdentity: checkoutIdentity,
 		WorkspaceSession: sessionOwned(info, issue),
 	}
 	if record.Key == "" {
@@ -235,6 +242,7 @@ func (l *LocalGit) recordCleanupOwnershipWithIdentity(ctx context.Context, info 
 	if record.WorktreeGitDir == "" && previousValid {
 		record.WorktreeGitDir = previous.WorktreeGitDir
 		record.WorktreeIdentity = previous.WorktreeIdentity
+		record.CheckoutIdentity = previous.CheckoutIdentity
 	}
 	if issue.ReviewVersionID != "" && issue.Source != nil && issue.Source.Version.ID == issue.ReviewVersionID && issue.Source.Version.Source != nil {
 		record.ReviewHeadSHA = issue.Source.Version.HeadSHA

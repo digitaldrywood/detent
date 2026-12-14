@@ -306,7 +306,7 @@ func (l *LocalGit) SweepRetention(ctx context.Context, request RetentionRequest)
 			recordError(err)
 			continue
 		}
-		if l.isLandingOrStagingPath(record.Path) {
+		if l.isLandingOrStagingPath(record.Path) && record.IssueID == "" {
 			if _, err := root.Lstat(relativePath); errors.Is(err, fs.ErrNotExist) && !hasPendingCleanupArtifacts(record) {
 				recordError(removeRetentionPath(root, relative, &totals.Ownership))
 			}
@@ -1066,7 +1066,7 @@ func openVerifiedRetentionDir(root *os.Root, relativePath string, expectedInfo f
 	return dirRoot, dirInfo, nil
 }
 
-func removeVerifiedRetentionDir(root *os.Root, relativePath string, dirRoot *os.Root, dirInfo fs.FileInfo, closeDir func() error, total *RemovalTotal) error {
+func (l *LocalGit) removeVerifiedRetentionDir(root *os.Root, relativePath string, dirRoot *os.Root, dirInfo fs.FileInfo, closeDir func() error, total *RemovalTotal) error {
 	currentInfo, err := root.Lstat(relativePath)
 	if errors.Is(err, fs.ErrNotExist) {
 		return fmt.Errorf("%w: checkout directory disappeared before removal", ErrWorkspacePreserved)
@@ -1081,7 +1081,8 @@ func removeVerifiedRetentionDir(root *os.Root, relativePath string, dirRoot *os.
 	if err != nil {
 		return err
 	}
-	if err := removeRetentionDirContents(dirRoot); err != nil {
+	fullPath := filepath.Clean(filepath.Join(l.root, relativePath))
+	if err := l.removeRetentionDirContents(fullPath, dirRoot); err != nil {
 		return err
 	}
 	if err := closeDir(); err != nil {
@@ -1131,7 +1132,7 @@ func removeVerifiedRetentionDir(root *os.Root, relativePath string, dirRoot *os.
 	return nil
 }
 
-func removeVerifiedRetentionDirPath(root *os.Root, relativePath string, expectedInfo fs.FileInfo, total *RemovalTotal) (removed bool, returnErr error) {
+func (l *LocalGit) removeVerifiedRetentionDirPath(root *os.Root, relativePath string, expectedInfo fs.FileInfo, total *RemovalTotal) (removed bool, returnErr error) {
 	dirRoot, dirInfo, err := openVerifiedRetentionDir(root, relativePath, expectedInfo)
 	if errors.Is(err, fs.ErrNotExist) {
 		return false, nil
@@ -1150,13 +1151,13 @@ func removeVerifiedRetentionDirPath(root *os.Root, relativePath string, expected
 	defer func() {
 		returnErr = errors.Join(returnErr, closeDir())
 	}()
-	if err := removeVerifiedRetentionDir(root, relativePath, dirRoot, dirInfo, closeDir, total); err != nil {
+	if err := l.removeVerifiedRetentionDir(root, relativePath, dirRoot, dirInfo, closeDir, total); err != nil {
 		return false, err
 	}
 	return true, nil
 }
 
-func removeRetentionDirContents(dirRoot *os.Root) error {
+func (l *LocalGit) removeRetentionDirContents(fullPath string, dirRoot *os.Root) error {
 	entries, err := fs.ReadDir(dirRoot.FS(), ".")
 	if errors.Is(err, fs.ErrPermission) {
 		if chmodErr := makeRetentionDirSelfWritable(dirRoot); chmodErr != nil {
@@ -1167,18 +1168,40 @@ func removeRetentionDirContents(dirRoot *os.Root) error {
 	if err != nil {
 		return err
 	}
+	hasGitEntry := false
 	for _, entry := range entries {
 		name := entry.Name()
-		if err := dirRoot.RemoveAll(name); err != nil {
-			if !errors.Is(err, fs.ErrPermission) {
-				return err
-			}
-			if chmodErr := errors.Join(makeRetentionDirSelfWritable(dirRoot), makeRetentionTreeWritable(dirRoot, name)); chmodErr != nil {
-				return errors.Join(err, chmodErr)
-			}
-			if retryErr := dirRoot.RemoveAll(name); retryErr != nil {
-				return retryErr
-			}
+		if name == ".git" {
+			hasGitEntry = true
+			continue
+		}
+		if err := l.removeRetentionDirEntry(fullPath, dirRoot, name); err != nil {
+			return err
+		}
+	}
+	if hasGitEntry {
+		if err := l.removeRetentionDirEntry(fullPath, dirRoot, ".git"); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (l *LocalGit) removeRetentionDirEntry(fullPath string, dirRoot *os.Root, name string) error {
+	if l.beforeRetentionRemoveEntry != nil {
+		if hookErr := l.beforeRetentionRemoveEntry(fullPath, name); hookErr != nil {
+			return hookErr
+		}
+	}
+	if err := dirRoot.RemoveAll(name); err != nil {
+		if !errors.Is(err, fs.ErrPermission) {
+			return err
+		}
+		if chmodErr := errors.Join(makeRetentionDirSelfWritable(dirRoot), makeRetentionTreeWritable(dirRoot, name)); chmodErr != nil {
+			return errors.Join(err, chmodErr)
+		}
+		if retryErr := dirRoot.RemoveAll(name); retryErr != nil {
+			return retryErr
 		}
 	}
 	return nil

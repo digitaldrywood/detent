@@ -749,8 +749,14 @@ func (h *Host) detachCleanStagingWorktree(ctx context.Context, staging, base, ex
 	if err != nil || strings.TrimSpace(status) != "" {
 		return
 	}
-	if _, err := runGitAt(ctx, staging, "checkout", "--no-overwrite-ignore", "--detach", base); err != nil && h.Logger != nil {
-		h.Logger.Warn("landing worktree detach reset failed", "path", staging, "error", err)
+	if _, err := runGitAt(ctx, staging, "checkout", "--no-overwrite-ignore", "--detach", base); err != nil {
+		if h.Logger != nil {
+			h.Logger.Warn("landing worktree detach reset failed", "path", staging, "error", err)
+		}
+		return
+	}
+	if _, err := runGitAt(ctx, staging, "clean", "-fdX"); err != nil && h.Logger != nil {
+		h.Logger.Warn("landing worktree ignored file cleanup failed", "path", staging, "error", err)
 	}
 }
 

@@ -2747,6 +2747,272 @@ func TestRetentionRetiresOwnedWorktreeAfterGitRemovalFailure(t *testing.T) {
 				t.Fatalf("unexpected restart recovery totals: %+v", totals2)
 			}
 		})
+
+		t.Run("after fallback deletion is interrupted mid-checkout and on replacement at the same path", func(t *testing.T) {
+			t.Parallel()
+			backend := retentionBackend(t)
+			attachBareOrigin(t, backend.sourceRoot)
+			if err := os.WriteFile(filepath.Join(backend.sourceRoot, "a-first.txt"), []byte("first tracked file\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(backend.sourceRoot, "z-second.txt"), []byte("second tracked file\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			runGit(t, backend.sourceRoot, "add", "a-first.txt", "z-second.txt")
+			runGit(t, backend.sourceRoot, "commit", "-m", "add ordered tracked files")
+			runGit(t, backend.sourceRoot, "push", "origin", "HEAD")
+			t.Cleanup(func() { _ = os.RemoveAll(workerScratchGroup(backend.root)) })
+
+			// 1) Interrupt fallback deletion before a later tracked entry.
+			midIssue := Issue{ID: "wi_partial_mid_checkout", Identifier: "repo#1006"}
+			midInfo, err := backend.Create(t.Context(), midIssue)
+			if err != nil {
+				t.Fatal(err)
+			}
+			midRecord, err := backend.readOwnershipRecord(cleanupOwnershipRecordRelativePath(midInfo.Path))
+			if err != nil {
+				t.Fatal(err)
+			}
+			midScratch, err := PrepareWorkerScratch(t.Context(), midInfo.Path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			retentionFixture(t, filepath.Join(midScratch, "mid.tmp"), now.Add(-2*time.Hour))
+			breakWorktreeAdminHead(t, midRecord.WorktreeGitDir)
+
+			var removedOrder []string
+			interruptedMid := false
+			backend.beforeRetentionRemoveEntry = func(path, name string) error {
+				if filepath.Clean(path) != filepath.Clean(midInfo.Path) {
+					return nil
+				}
+				removedOrder = append(removedOrder, name)
+				if name == "z-second.txt" {
+					interruptedMid = true
+					return errors.New("simulated stop before z-second.txt")
+				}
+				return nil
+			}
+			midReq := RetentionRequest{
+				Now: now,
+				Completed: func(context.Context, []Issue) (map[string]time.Time, error) {
+					return map[string]time.Time{midIssue.ID: now.Add(-2 * time.Hour)}, nil
+				},
+			}
+			midTotals1, midErr1 := backend.SweepRetention(t.Context(), midReq)
+			if midErr1 == nil || !interruptedMid {
+				t.Fatalf("expected interrupted fallback deletion, got err=%v interrupted=%v totals=%+v", midErr1, interruptedMid, midTotals1)
+			}
+			for _, name := range removedOrder {
+				if name == ".git" {
+					t.Fatalf("expected .git removal to be deferred until after other entries, got order %v", removedOrder)
+				}
+			}
+			if _, err := os.Stat(filepath.Join(midInfo.Path, ".git")); err != nil {
+				t.Fatalf("expected .git to remain intact when interrupted before z-second.txt: %v", err)
+			}
+			if midTotals1.Workspaces.Count != 0 || midTotals1.Ownership.Count != 0 {
+				t.Fatalf("interrupted deletion must not report reclamation: %+v", midTotals1)
+			}
+			if _, err := os.Stat(midInfo.Path); err != nil {
+				t.Fatalf("checkout dir missing after interrupted deletion: %v", err)
+			}
+			if _, err := os.Stat(midRecord.WorktreeGitDir); err != nil {
+				t.Fatalf("registration missing after interrupted deletion: %v", err)
+			}
+
+			var midLogs bytes.Buffer
+			restartedMid, err := NewLocalGit(LocalGitOptions{
+				Root:       backend.root,
+				SourceRoot: backend.sourceRoot,
+				AutoBranch: true,
+				Logger:     slog.New(slog.NewTextHandler(&midLogs, nil)),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			restartedMid.scanWorkspacePaths = func(context.Context, string) ([]int, error) { return nil, nil }
+			midReq.ScratchState = func(context.Context, string) (bool, bool, error) { return true, true, nil }
+			midTotals2, midErr2 := restartedMid.SweepRetention(t.Context(), midReq)
+			if midErr2 != nil {
+				t.Fatalf("restarted SweepRetention() after mid-checkout interrupt error = %v (removedOrder=%v)", midErr2, removedOrder)
+			}
+			if midTotals2.Workspaces.Count != 1 || midTotals2.Attempts.Count != 1 || midTotals2.Ownership.Count != 1 {
+				t.Fatalf("unexpected restart reclamation totals: %+v", midTotals2)
+			}
+			if _, err := os.Stat(midInfo.Path); !errors.Is(err, fs.ErrNotExist) {
+				t.Fatalf("checkout dir still exists after restart: %v", err)
+			}
+			if _, err := os.Stat(midRecord.WorktreeGitDir); !errors.Is(err, fs.ErrNotExist) {
+				t.Fatalf("registration still exists after restart: %v", err)
+			}
+			if _, err := os.Stat(WorkerScratchRoot(midInfo.Path)); !errors.Is(err, fs.ErrNotExist) {
+				t.Fatalf("job tmp still exists after restart: %v", err)
+			}
+			if !strings.Contains(midLogs.String(), "retired owned worktree after git removal failure") {
+				t.Fatalf("expected reclamation log after restart, got:\n%s", midLogs.String())
+			}
+
+			// 2) Interrupt after .git was already removed (e.g., partial git removal before exit 128),
+			// then verify restart reclaims the original directory.
+			noGitIssue := Issue{ID: "wi_partial_missing_git", Identifier: "repo#1007"}
+			noGitInfo, err := backend.Create(t.Context(), noGitIssue)
+			if err != nil {
+				t.Fatal(err)
+			}
+			noGitRecord, err := backend.readOwnershipRecord(cleanupOwnershipRecordRelativePath(noGitInfo.Path))
+			if err != nil {
+				t.Fatal(err)
+			}
+			noGitScratch, err := PrepareWorkerScratch(t.Context(), noGitInfo.Path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			retentionFixture(t, filepath.Join(noGitScratch, "nogit.tmp"), now.Add(-2*time.Hour))
+			breakWorktreeAdminHead(t, noGitRecord.WorktreeGitDir)
+
+			backend.afterRetentionGitRemoveFailure = func(path string) {
+				if filepath.Clean(path) == filepath.Clean(noGitInfo.Path) {
+					_ = os.Remove(filepath.Join(noGitInfo.Path, ".git"))
+				}
+			}
+			backend.beforeRetentionRemoveEntry = func(path, name string) error {
+				if filepath.Clean(path) == filepath.Clean(noGitInfo.Path) && name == "z-second.txt" {
+					return errors.New("simulated stop after .git removed")
+				}
+				return nil
+			}
+			noGitReq := RetentionRequest{
+				Now: now,
+				Completed: func(context.Context, []Issue) (map[string]time.Time, error) {
+					return map[string]time.Time{noGitIssue.ID: now.Add(-2 * time.Hour)}, nil
+				},
+			}
+			if _, err := backend.SweepRetention(t.Context(), noGitReq); err == nil {
+				t.Fatalf("expected error on interrupted deletion after .git removal")
+			}
+			if _, err := os.Stat(filepath.Join(noGitInfo.Path, ".git")); !errors.Is(err, fs.ErrNotExist) {
+				t.Fatalf("expected .git to be missing before restart, got %v", err)
+			}
+
+			var noGitLogs bytes.Buffer
+			restartedNoGit, err := NewLocalGit(LocalGitOptions{
+				Root:       backend.root,
+				SourceRoot: backend.sourceRoot,
+				AutoBranch: true,
+				Logger:     slog.New(slog.NewTextHandler(&noGitLogs, nil)),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			restartedNoGit.scanWorkspacePaths = func(context.Context, string) ([]int, error) { return nil, nil }
+			noGitReq.ScratchState = func(context.Context, string) (bool, bool, error) { return true, true, nil }
+			noGitTotals, noGitErr := restartedNoGit.SweepRetention(t.Context(), noGitReq)
+			if noGitErr != nil {
+				t.Fatalf("restarted SweepRetention() with missing .git error = %v", noGitErr)
+			}
+			if noGitTotals.Workspaces.Count != 1 || noGitTotals.Attempts.Count != 1 || noGitTotals.Ownership.Count != 1 {
+				t.Fatalf("unexpected restart reclamation totals after .git removal: %+v", noGitTotals)
+			}
+			if _, err := os.Stat(noGitInfo.Path); !errors.Is(err, fs.ErrNotExist) {
+				t.Fatalf("original checkout dir still exists after restart: %v", err)
+			}
+			if _, err := os.Stat(noGitRecord.WorktreeGitDir); !errors.Is(err, fs.ErrNotExist) {
+				t.Fatalf("original registration still exists after restart: %v", err)
+			}
+			if !strings.Contains(noGitLogs.String(), "retired owned worktree after git removal failure") {
+				t.Fatalf("expected reclamation log after restart with missing .git, got:\n%s", noGitLogs.String())
+			}
+
+			// 3) Same interrupted boundary, but a replacement directory is placed at the same path:
+			// restart must fail closed and preserve the replacement directory.
+			repIssue := Issue{ID: "wi_partial_missing_git_replaced", Identifier: "repo#1008"}
+			repInfo, err := backend.Create(t.Context(), repIssue)
+			if err != nil {
+				t.Fatal(err)
+			}
+			repRecord, err := backend.readOwnershipRecord(cleanupOwnershipRecordRelativePath(repInfo.Path))
+			if err != nil {
+				t.Fatal(err)
+			}
+			breakWorktreeAdminHead(t, repRecord.WorktreeGitDir)
+			backend.afterRetentionGitRemoveFailure = func(path string) {
+				if filepath.Clean(path) == filepath.Clean(repInfo.Path) {
+					_ = os.Remove(filepath.Join(repInfo.Path, ".git"))
+				}
+			}
+			backend.beforeRetentionRemoveEntry = func(path, name string) error {
+				if filepath.Clean(path) == filepath.Clean(repInfo.Path) && name == "z-second.txt" {
+					return errors.New("simulated stop before replacement")
+				}
+				return nil
+			}
+			repReq := RetentionRequest{
+				Now: now,
+				Completed: func(context.Context, []Issue) (map[string]time.Time, error) {
+					return map[string]time.Time{repIssue.ID: now.Add(-2 * time.Hour)}, nil
+				},
+			}
+			if _, err := backend.SweepRetention(t.Context(), repReq); err == nil {
+				t.Fatalf("expected error on interrupted deletion before replacement")
+			}
+
+			movedAside := filepath.Join(t.TempDir(), "moved-aside")
+			if err := os.Rename(repInfo.Path, movedAside); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Mkdir(repInfo.Path, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			// First verify an empty replacement directory at the same path is preserved
+			// by creator-bound directory identity alone (no unpublished files to trigger content preservation).
+			restartedRepEmpty, err := NewLocalGit(LocalGitOptions{
+				Root:       backend.root,
+				SourceRoot: backend.sourceRoot,
+				AutoBranch: true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			restartedRepEmpty.scanWorkspacePaths = func(context.Context, string) ([]int, error) { return nil, nil }
+			emptyTotals, emptyErr := restartedRepEmpty.SweepRetention(t.Context(), repReq)
+			if !errors.Is(emptyErr, ErrWorkspacePreserved) {
+				t.Fatalf("expected ErrWorkspacePreserved for empty replacement dir at same path, got %v (totals=%+v)", emptyErr, emptyTotals)
+			}
+			if emptyTotals.Workspaces.Count != 0 {
+				t.Fatalf("empty replacement directory must not be counted as reclaimed: %+v", emptyTotals)
+			}
+			if _, err := os.Stat(repInfo.Path); err != nil {
+				t.Fatalf("empty replacement directory disappeared: %v", err)
+			}
+
+			const replacementNote = "operator replacement directory\n"
+			replacementFile := filepath.Join(repInfo.Path, "operator-note.txt")
+			if err := os.WriteFile(replacementFile, []byte(replacementNote), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			restartedRep, err := NewLocalGit(LocalGitOptions{
+				Root:       backend.root,
+				SourceRoot: backend.sourceRoot,
+				AutoBranch: true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			restartedRep.scanWorkspacePaths = func(context.Context, string) ([]int, error) { return nil, nil }
+			repTotals, repErr := restartedRep.SweepRetention(t.Context(), repReq)
+			if !errors.Is(repErr, ErrWorkspacePreserved) {
+				t.Fatalf("expected ErrWorkspacePreserved for replacement dir at same path, got %v (totals=%+v)", repErr, repTotals)
+			}
+			if repTotals.Workspaces.Count != 0 {
+				t.Fatalf("replacement directory must not be counted as reclaimed: %+v", repTotals)
+			}
+			gotNote, err := os.ReadFile(replacementFile)
+			if err != nil || string(gotNote) != replacementNote {
+				t.Fatalf("replacement directory content lost: content=%q err=%v", string(gotNote), err)
+			}
+		})
 	})
 
 	t.Run("bounds ownership registry discovery and validation per pass and reaches remaining records on later passes", func(t *testing.T) {
