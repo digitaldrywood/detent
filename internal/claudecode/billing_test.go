@@ -2,6 +2,7 @@ package claudecode
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/config"
+	"github.com/digitaldrywood/detent/internal/providercapacity"
 	"github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/telemetry"
 )
@@ -37,18 +39,22 @@ func TestInitBillingObservation(t *testing.T) {
 
 func TestNativeClaudeBilling(t *testing.T) {
 	t.Parallel()
+	const syntheticSecret = "sk-ant-oat01-synthetic-credential-marker"
 	for _, test := range []struct {
-		name, raw, want, wantLabel string
-		fails, wantAuth            bool
+		name, raw, want, wantLabel, wantState string
+		wantKnown, wantAuth, fails            bool
 	}{
-		{"subscription", `{"loggedIn":true,"authMethod":"claude.ai","apiKeySource":"none","email":"private@example.com"}`, "subscription", "private@example.com", false, true},
-		{"oauth token", `{"loggedIn":true,"authMethod":"oauth_token"}`, "subscription", "", false, true},
-		{"key overrides login", `{"loggedIn":true,"authMethod":"claude.ai","apiKeySource":"ANTHROPIC_API_KEY","email":"operator@example.com"}`, "api_key", "operator@example.com", false, true},
-		{"third party", `{"loggedIn":true,"authMethod":"third_party"}`, "api_key", "", false, true},
-		{"logged in without email or billing", `{"loggedIn":true,"authMethod":"","apiKeySource":"none"}`, "unknown", "", false, true},
-		{"not signed in", `{"loggedIn":false,"authMethod":"none","email":"private@example.com"}`, "unknown", "", false, false},
-		{"old client", `{}`, "unknown", "", true, false},
-		{"invalid", `private@example.com`, "unknown", "", true, false},
+		{"subscription", `{"loggedIn":true,"authMethod":"claude.ai","apiKeySource":"none","email":"private@example.com"}`, "subscription", "private@example.com", "signed_in", true, true, false},
+		{"oauth token", `{"loggedIn":true,"authMethod":"oauth_token"}`, "subscription", "", "signed_in", true, true, false},
+		{"key overrides login", `{"loggedIn":true,"authMethod":"claude.ai","apiKeySource":"ANTHROPIC_API_KEY","email":"operator@example.com"}`, "api_key", "operator@example.com", "signed_in", true, true, false},
+		{"third party", `{"loggedIn":true,"authMethod":"third_party"}`, "api_key", "", "signed_in", true, true, false},
+		{"logged in without email or billing", `{"loggedIn":true,"authMethod":"","apiKeySource":"none"}`, "unknown", "", "signed_in", true, true, false},
+		{"token shaped email rejected", `{"loggedIn":true,"authMethod":"claude.ai","email":"` + syntheticSecret + `"}`, "subscription", "", "signed_in", true, true, false},
+		{"bearer token email rejected", `{"loggedIn":true,"authMethod":"claude.ai","email":"Bearer ` + syntheticSecret + `"}`, "subscription", "", "signed_in", true, true, false},
+		{"display name email rejected", `{"loggedIn":true,"authMethod":"claude.ai","email":"Operator <operator@example.com>"}`, "subscription", "", "signed_in", true, true, false},
+		{"not signed in", `{"loggedIn":false,"authMethod":"none","email":"private@example.com"}`, "unknown", "", "signed_out", true, false, false},
+		{"old client", `{}`, "unknown", "", "unknown", false, false, false},
+		{"invalid", `private@example.com`, "unknown", "", "unknown", false, false, true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "status.json")
@@ -68,11 +74,32 @@ func TestNativeClaudeBilling(t *testing.T) {
 				t.Fatalf("billing = %q, err = %v, want %q", got, err, test.want)
 			}
 			info, err := backend.AccountInfo(t.Context(), runner.AgentProcessRequest{})
-			if info.Billing != test.want || info.AccountLabel != test.wantLabel || info.Authenticated != test.wantAuth || (err != nil) != test.fails {
-				t.Fatalf("account info = %+v, err = %v, want (billing=%q, label=%q, auth=%t)", info, err, test.want, test.wantLabel, test.wantAuth)
+			if info.Billing != test.want || info.AccountLabel != test.wantLabel || info.AccountState != test.wantState || info.AccountKnown != test.wantKnown || info.Authenticated != test.wantAuth || (err != nil) != test.fails {
+				t.Fatalf("account info = %+v, err = %v, want (billing=%q label=%q state=%q known=%v auth=%v)", info, err, test.want, test.wantLabel, test.wantState, test.wantKnown, test.wantAuth)
 			}
 			if err != nil && strings.Contains(err.Error(), "private@example.com") {
 				t.Fatal("native content leaked into error")
+			}
+			report := providercapacity.Report{
+				Provider:     "anthropic",
+				Backend:      "claude",
+				AccountAlias: "runner",
+				AccountLabel: info.AccountLabel,
+				AccountState: info.AccountState,
+				Billing:      info.Billing,
+				Models:       []string{"sonnet"},
+				Availability: "unknown",
+				ObservedAt:   time.Date(2026, 12, 10, 18, 0, 0, 0, time.UTC),
+			}
+			if err := providercapacity.Validate([]providercapacity.Report{report}); err != nil {
+				t.Fatalf("Validate(report) = %v", err)
+			}
+			payload, err := json.Marshal(report)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(string(payload), syntheticSecret) {
+				t.Fatalf("serialized report leaked credential marker: %s", payload)
 			}
 			usage := &runner.ProviderUsage{}
 			obsAt := time.Date(2026, time.December, 7, 19, 0, 0, 0, time.UTC)

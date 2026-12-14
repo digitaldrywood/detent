@@ -10,7 +10,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/workspace/gitexec"
 )
 
-const blobRecoveryTimeout = 15 * time.Second
+const blobRecoveryTimeout = 90 * time.Second
 
 func withBlobRecovery(git checkpointGitRunner, dir string, env []string, prepare func(context.Context) (func(), error)) checkpointGitRunner {
 	return withBlobRecoveryUsing(git, prepare, func(ctx context.Context, oid string) error {

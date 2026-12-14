@@ -199,10 +199,14 @@ func (a *sourceRepairAgent) RunTurnWithTools(ctx context.Context, request runner
 			(!strings.Contains(request.Prompt, "Checked") && !strings.Contains(request.Prompt, "Exercise the missing acceptance case.") && (!a.gateRepair || !strings.Contains(request.Prompt, "repair required"))) {
 			return runner.AgentTurnResult{}, errors.New("repair lost implementation resume or review findings")
 		}
-		if err := os.WriteFile(filepath.Join(request.Workspace, "REPAIR.md"), []byte("repaired\n"), 0o600); err != nil {
+		repairFile := "REPAIR.md"
+		if a.FilePath != "" {
+			repairFile = "repair.go"
+		}
+		if err := os.WriteFile(filepath.Join(request.Workspace, repairFile), []byte("repaired\n"), 0o600); err != nil {
 			return runner.AgentTurnResult{}, err
 		}
-		if output, err := exec.CommandContext(ctx, "git", "-C", request.Workspace, "add", "REPAIR.md").CombinedOutput(); err != nil {
+		if output, err := exec.CommandContext(ctx, "git", "-C", request.Workspace, "add", repairFile).CombinedOutput(); err != nil {
 			return runner.AgentTurnResult{}, errors.Join(err, errors.New(string(output)))
 		}
 		if err := update(runner.AgentUpdate{Type: runner.AgentUpdateTurnCompleted, ThreadID: "thread-native", TurnID: "repair-checkpoint", Status: "completed"}); err != nil {
@@ -281,7 +285,11 @@ func runNativeSourceReviewLoop(t *testing.T, factories scenariotest.Constructors
 			}
 			loopWorkspace := &sourceLoopWorkspace{LocalGit: backend.(*workspace.LocalGit)}
 			sessions := api.NewRunnerSessions(h.Native)
-			provider := &sourceRepairAgent{deadlineRound: test.deadlineRound, deadlineRounds: test.deadlineRounds, gateRepair: test.gateRepair, workspaceHooks: loopWorkspace, auditRework: test.auditRework, CommittingAgent: scenariotest.CommittingAgent{Staged: true, Complete: true, Validator: test.verdict}}
+			committing := scenariotest.CommittingAgent{Staged: true, Complete: true, Validator: test.verdict}
+			if test.audit {
+				committing.FilePath = "change.go"
+			}
+			provider := &sourceRepairAgent{deadlineRound: test.deadlineRound, deadlineRounds: test.deadlineRounds, gateRepair: test.gateRepair, workspaceHooks: loopWorkspace, auditRework: test.auditRework, CommittingAgent: committing}
 			t.Cleanup(func() {
 				if provider.oldWait != nil {
 					if err := provider.oldInput.Close(); err != nil && !errors.Is(err, os.ErrClosed) {

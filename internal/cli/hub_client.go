@@ -141,6 +141,10 @@ func newHubScheduling(ctx context.Context, cfg globalconfig.Config, version stri
 	var scheduler *hubclient.Scheduler
 	var providerReports func() ([]providercapacity.Report, error)
 	account := firstNonBlankString(cfg.InstanceName, cfg.Global.Identity.Name, machineID)
+	reportNow := setupOptions.now
+	if reportNow == nil {
+		reportNow = time.Now
+	}
 	if runnerPublishesProviderReports(cfg) {
 		probes := providerReportProbes{
 			models:     runnerProviderModels,
@@ -155,7 +159,7 @@ func newHubScheduling(ctx context.Context, cfg globalconfig.Config, version stri
 		} else if clientConfig.ProviderCapacityFile != "" || clientConfig.IdentityFile != "" {
 			probes.account = runnerProviderAccountInfo
 		}
-		providerReports = runnerProviderReportsWithProbes(ctx, projects.providerConfiguration, account, time.Now, probes, usage)
+		providerReports = runnerProviderReportsWithProbes(ctx, projects.providerConfiguration, account, reportNow, probes, usage)
 	}
 	prepareProject := projects.prepare
 	setupResults := make(map[string]string, len(checkouts))

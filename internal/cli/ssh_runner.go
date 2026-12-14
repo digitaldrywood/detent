@@ -63,7 +63,9 @@ type sshRunner struct {
 	*runnerpkg.Runner
 	artifacts      *detentupdate.WorkerArtifacts
 	commitIdentity workspace.CommitIdentity
+	hostHooks      globalconfig.Hooks
 	buildCache     *toolcache.Managed
+	managedCache   *runnerBuildCache
 	workdir        string
 	projectID      string
 	memory         globalconfig.Memory
@@ -76,6 +78,13 @@ type sshRunner struct {
 	health         map[string]sshHostHealth
 }
 
+func (r *sshRunner) currentBuildCache() *toolcache.Managed {
+	if r.managedCache != nil {
+		return r.managedCache.current()
+	}
+	return r.buildCache
+}
+
 type sshHostHealth struct {
 	available bool
 	observed  time.Time
@@ -84,6 +93,7 @@ type sshHostHealth struct {
 type sshBootstrap struct {
 	Local           bool
 	CommitIdentity  workspace.CommitIdentity
+	HostHooks       globalconfig.Hooks
 	Issues          []connector.Issue
 	Version         int
 	Workflow        config.Workflow
@@ -223,7 +233,7 @@ func (r *sshRunner) callSSH(ctx context.Context, request runnerpkg.RunRequest, m
 	if source == "" {
 		source = r.workdir
 	}
-	bootstrap := sshBootstrap{Issues: issues, Version: runnerpkg.SSHProtocolVersion, Workflow: workflow, Policy: workflow.Config.Policy, ProjectID: r.projectID, Workdir: r.workdir, Home: home, Repository: workspace.RepositoryURL(ctx, source), Memory: r.memory, GoBuildSlots: r.goBuildSlots, GoJobSlots: int(r.goJobSlots.Load()), Connection: r.connection, BudgetChecker: checker, BudgetEstimator: estimator, GoTestReceipts: r.GoTestReceiptsEnabled(), RemoteChecks: r.RemoteChecksEnabled(), Run: runnerpkg.NewSSHRunRequest(request)}
+	bootstrap := sshBootstrap{Issues: issues, Version: runnerpkg.SSHProtocolVersion, Workflow: workflow, Policy: workflow.Config.Policy, ProjectID: r.projectID, Workdir: r.workdir, Home: home, Repository: workspace.RepositoryURL(ctx, source), Memory: r.memory, HostHooks: r.hostHooks, GoBuildSlots: r.goBuildSlots, GoJobSlots: int(r.goJobSlots.Load()), Connection: r.connection, BudgetChecker: checker, BudgetEstimator: estimator, GoTestReceipts: r.GoTestReceiptsEnabled(), RemoteChecks: r.RemoteChecksEnabled(), Run: runnerpkg.NewSSHRunRequest(request)}
 	command := "detent " + SSHWorkerArgument
 	cmd := r.command(ctx, request.WorkerHost, command)
 	cmd.WaitDelay = time.Second
@@ -433,7 +443,7 @@ func runSSHBootstrap(ctx context.Context, peer *runnerpkg.SSHPeer, boot sshBoots
 			return *claimPolicy, nil
 		})
 	}
-	deps, err := buildRunnerDependenciesWithIdentity(ctx, boot.Workflow, boot.ProjectID, boot.Workdir, boot.Memory, sessions, logger, connection, boot.CommitIdentity, isolationPolicies...)
+	deps, err := buildRunnerDependenciesWithIdentity(ctx, boot.Workflow, boot.ProjectID, boot.Workdir, boot.Memory, boot.HostHooks, sessions, logger, connection, boot.CommitIdentity, isolationPolicies...)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", runnerpkg.ErrWorkspacePreparation, err)
 	}

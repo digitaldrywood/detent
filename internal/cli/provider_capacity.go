@@ -441,7 +441,8 @@ func withProviderUsageAt(reports []providercapacity.Report, usage []*runner.Prov
 			if !accountDiffers || !fileTimestampNewer {
 				reports[i].Billing = snap.Billing
 				if snap.AccountObserved {
-					if snap.AccountLabel == "" {
+					reports[i].AccountState = snap.AccountState
+					if snap.AccountState == "signed_out" || snap.AccountLabel == "" {
 						reports[i].AccountLabel = ""
 						reports[i].UsageWindows = nil
 						reports[i].Availability = "unknown"
@@ -455,7 +456,11 @@ func withProviderUsageAt(reports []providercapacity.Report, usage []*runner.Prov
 						reports[i].AccountLabel = snap.AccountLabel
 					}
 				} else if snap.AccountLabel != "" {
+					if reports[i].AccountLabel != snap.AccountLabel {
+						reports[i].UsageWindows = nil
+					}
 					reports[i].AccountLabel = snap.AccountLabel
+					reports[i].AccountState = "signed_in"
 				}
 				if len(snap.Windows) > 0 {
 					reports[i].UsageWindows = mergeUsageWindows(reports[i].UsageWindows, snap.Windows)
@@ -490,6 +495,7 @@ func withProviderUsageAt(reports []providercapacity.Report, usage []*runner.Prov
 			}
 		}
 		reports[i].Billing = reports[i].BillingBasis()
+		reports[i].AccountState = reports[i].AccountStateValue()
 		if reports[i].Billing == "api_key" {
 			reports[i].UsageWindows = nil
 		}
@@ -551,15 +557,31 @@ func withProviderAccount(ctx context.Context, reports []providercapacity.Report,
 				if providercapacity.ValidBilling(observed.Billing) && observed.Billing != "" {
 					reports[i].Billing = observed.Billing
 				}
-				if observed.AccountKnown || observed.AccountLabel != "" {
+				if observed.AccountKnown || observed.AccountLabel != "" || (observed.AccountState != "" && observed.AccountState != "unknown") {
+					priorLabel := reports[i].AccountLabel
 					label := strings.TrimSpace(observed.AccountLabel)
 					if label != "" && providercapacity.ValidAccountLabel(label) {
 						reports[i].AccountLabel = label
 					} else {
 						reports[i].AccountLabel = ""
 					}
+					state := strings.TrimSpace(observed.AccountState)
+					if !providercapacity.ValidAccountState(state) || state == "" {
+						if reports[i].AccountLabel != "" {
+							state = "signed_in"
+						} else {
+							state = "signed_out"
+						}
+					}
+					if state == "signed_out" {
+						reports[i].AccountLabel = ""
+					}
+					if state == "signed_out" || reports[i].AccountLabel == "" || priorLabel != reports[i].AccountLabel {
+						reports[i].UsageWindows = nil
+					}
+					reports[i].AccountState = state
 					if len(usage) > 0 && usage[0] != nil {
-						usage[0].ObserveAccountForIdentity(reports[i].Backend, identity, "", reports[i].AccountLabel)
+						usage[0].ObserveAccountStateForIdentity(reports[i].Backend, identity, "", reports[i].AccountLabel, reports[i].AccountState)
 					}
 				}
 			}

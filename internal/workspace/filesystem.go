@@ -226,14 +226,27 @@ func (f *Filesystem) BeforeRun(ctx context.Context, info Info, issue Issue) erro
 }
 
 func (f *Filesystem) AfterRun(ctx context.Context, info Info, issue Issue) {
+	if err := f.AfterRunReport(ctx, info, issue); err != nil {
+		return
+	}
+}
+
+func (f *Filesystem) AfterRunReport(ctx context.Context, info Info, issue Issue) error {
 	normalized, err := f.normalizeInfo(info, issue)
 	if err != nil {
 		f.logger.Warn("filesystem workspace after_run path validation failed", slog.String("path", info.Path), slog.Any("error", err))
-		return
+		return fmt.Errorf("after_run path validation: %w", err)
 	}
+	var errs []error
 	if err := f.runHook(ctx, "after_run", f.hooks.AfterRun, normalized, issue); err != nil {
 		f.logger.Warn("filesystem workspace after_run hook failed", slog.String("path", normalized.Path), slog.Any("error", err))
+		errs = append(errs, err)
 	}
+	if err := f.runHook(ctx, "host_after_run", f.hooks.HostAfterRun, normalized, issue); err != nil {
+		f.logger.Warn("filesystem workspace host_after_run hook failed", slog.String("path", normalized.Path), slog.Any("error", err))
+		errs = append(errs, err)
+	}
+	return errors.Join(errs...)
 }
 
 func (f *Filesystem) DiffStat(ctx context.Context, info Info, issue Issue) (DiffStat, error) {

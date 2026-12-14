@@ -2127,11 +2127,11 @@ func TestClaudeProfileConfigDirAndCapacityAccount(t *testing.T) {
 			Kind:    workflowconfig.AgentBackendClaudeCode,
 			Command: fmt.Sprintf("CLAUDE_CONFIG_DIR=%q claude", profileBDir),
 		}
-		builtA, err := buildClaudeAgentBackend(backendACfg)
+		builtA, err := buildClaudeAgentBackend(t.Context(), backendACfg.Command, backendACfg.ClaudeCodeOptions())
 		if err != nil {
 			t.Fatalf("buildClaudeAgentBackend(A): %v", err)
 		}
-		builtB, err := buildClaudeAgentBackend(backendBCfg)
+		builtB, err := buildClaudeAgentBackend(t.Context(), backendBCfg.Command, backendBCfg.ClaudeCodeOptions())
 		if err != nil {
 			t.Fatalf("buildClaudeAgentBackend(B): %v", err)
 		}
@@ -2151,19 +2151,11 @@ func TestClaudeProfileConfigDirAndCapacityAccount(t *testing.T) {
 		}
 
 		// Wrapper commands without CLAUDE_CONFIG_DIR= also get distinct cache keys.
-		wrapA, err := buildClaudeAgentBackend(workflowconfig.AgentBackend{
-			ID:      "claude-wrap-a",
-			Kind:    workflowconfig.AgentBackendClaudeCode,
-			Command: "/usr/local/bin/claude-profile-a",
-		})
+		wrapA, err := buildClaudeAgentBackend(t.Context(), "/usr/local/bin/claude-profile-a", workflowconfig.ClaudeCodeOptions{})
 		if err != nil {
 			t.Fatalf("buildClaudeAgentBackend(wrapA): %v", err)
 		}
-		wrapB, err := buildClaudeAgentBackend(workflowconfig.AgentBackend{
-			ID:      "claude-wrap-b",
-			Kind:    workflowconfig.AgentBackendClaudeCode,
-			Command: "/usr/local/bin/claude-profile-b",
-		})
+		wrapB, err := buildClaudeAgentBackend(t.Context(), "/usr/local/bin/claude-profile-b", workflowconfig.ClaudeCodeOptions{})
 		if err != nil {
 			t.Fatalf("buildClaudeAgentBackend(wrapB): %v", err)
 		}

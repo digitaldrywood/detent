@@ -489,3 +489,42 @@ func TestHostedBillingBootstrapBoundProviderOrganization(t *testing.T) {
 		t.Fatalf("portal with internal org ID instead of bound provider ID = %v, want ErrHostedIdentity", err)
 	}
 }
+
+func TestHostedBillingAndCreditMutationsRejectAuthorizationCSRFBypass(t *testing.T) {
+	t.Parallel()
+	f, baseProvider := newHostedBillingFixture(t)
+	provider := configureTestCredits(t, f, baseProvider, billingstore.CreditAccount{PaymentMethod: "pm_example"})
+	provider.savedMethod = "pm_example"
+	if _, err := f.service.ensureHostedCustomer(t.Context(), "user_browser_owner"); err != nil {
+		t.Fatal(err)
+	}
+
+	routes := []struct {
+		name   string
+		method string
+		path   string
+		body   string
+	}{
+		{"billing checkout", http.MethodPost, "/billing/checkout", `{"price":"price_fixture","idempotency_key":"csrf-bypass-checkout"}`},
+		{"billing portal", http.MethodPost, "/billing/portal", `{"idempotency_key":"csrf-bypass-portal"}`},
+		{"credit checkout", http.MethodPost, "/billing/credits/checkout", `{"price":"price_credit","idempotency_key":"csrf-bypass-credit-checkout"}`},
+		{"credit auto-fund", http.MethodPut, "/billing/credits/auto-fund", `{"enabled":true,"threshold_cents":100,"price":"price_credit"}`},
+	}
+
+	for _, tc := range routes {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(tc.method, f.server.URL+"/api/v2/organizations/org_browser_preview"+tc.path, strings.NewReader(tc.body))
+			req.AddCookie(f.cookies["owner"])
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Authorization", "x")
+			rec := httptest.NewRecorder()
+			f.service.Handler().ServeHTTP(rec, req)
+			if rec.Code != http.StatusForbidden {
+				t.Fatalf("%s %s with session cookie and dummy Authorization header = %d %s, want %d", tc.method, tc.path, rec.Code, rec.Body.String(), http.StatusForbidden)
+			}
+		})
+	}
+	if len(baseProvider.checkouts) != 0 || len(baseProvider.portals) != 0 || len(provider.creditCheckouts) != 0 {
+		t.Fatalf("rejected requests reached provider: checkouts=%d portals=%d creditCheckouts=%d", len(baseProvider.checkouts), len(baseProvider.portals), len(provider.creditCheckouts))
+	}
+}

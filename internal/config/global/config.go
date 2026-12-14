@@ -91,6 +91,7 @@ type Config struct {
 	DashboardAccess       DashboardAccess  `yaml:"-"`
 	Client                HubClient        `yaml:"client,omitempty"`
 	Ops                   Ops              `yaml:"ops,omitempty"`
+	Hooks                 Hooks            `yaml:"hooks,omitempty"`
 	Port                  *int             `yaml:"port,omitempty"`
 	InstanceName          string           `yaml:"instance_name,omitempty"`
 	ServiceName           string           `yaml:"service_name,omitempty"`
@@ -114,6 +115,14 @@ type Ops struct {
 
 func (o Ops) IsZero() bool {
 	return o.TmuxWindowStatus == nil
+}
+
+type Hooks struct {
+	AfterRun string `yaml:"after_run,omitempty"`
+}
+
+func (h Hooks) IsZero() bool {
+	return strings.TrimSpace(h.AfterRun) == ""
 }
 
 func (a DashboardAccess) IsZero() bool {
@@ -237,6 +246,7 @@ type Project struct {
 	GlobalAgents             workflowconfig.Agents              `yaml:"-"`
 	GlobalBudget             workflowconfig.AgentBudgetDefaults `yaml:"-"`
 	GlobalCache              toolcache.Policy                   `yaml:"-"`
+	GlobalHooks              Hooks                              `yaml:"-"`
 	ID                       string                             `yaml:"id"`
 	Pool                     string                             `yaml:"pool,omitempty"`
 	Workflow                 string                             `yaml:"workflow"`
@@ -1202,6 +1212,7 @@ func validateRaw(attrs map[string]any, opts options) []string {
 	problems = append(problems, dashboardAccessRawErrors(attrs["dashboard_access"])...)
 	problems = append(problems, hubClientRawErrors(attrs["client"])...)
 	problems = append(problems, opsRawErrors(attrs["ops"])...)
+	problems = append(problems, hooksRawErrors(attrs["hooks"])...)
 	problems = append(problems, optionalStringTypeError(attrs, "instance_name")...)
 	problems = append(problems, optionalSingleLineStringError(attrs, "instance_name")...)
 	problems = append(problems, optionalStringTypeError(attrs, "service_name")...)
@@ -2122,6 +2133,10 @@ func build(attrs map[string]any, path string, opts options) (Config, error) {
 	if err != nil {
 		return Config{}, buildValidationError(path, err)
 	}
+	hooks, err := buildHooks(attrs["hooks"])
+	if err != nil {
+		return Config{}, buildValidationError(path, err)
+	}
 	instanceName, err := optionalString(attrs["instance_name"], "instance_name")
 	if err != nil {
 		return Config{}, buildValidationError(path, err)
@@ -2177,6 +2192,7 @@ func build(attrs map[string]any, path string, opts options) (Config, error) {
 		builtProjects[index].GlobalBudget = settings.Budget
 		builtProjects[index].GlobalWorker = settings.Worker
 		builtProjects[index].GlobalCache = settings.Cache.Normalized()
+		builtProjects[index].GlobalHooks = hooks
 	}
 	return Config{
 		Path:                  path,
@@ -2192,6 +2208,7 @@ func build(attrs map[string]any, path string, opts options) (Config, error) {
 		DashboardAccess:       dashboardAccess,
 		Client:                client,
 		Ops:                   ops,
+		Hooks:                 hooks,
 		Port:                  port,
 		InstanceName:          instanceName,
 		ServiceName:           serviceName,
@@ -2234,6 +2251,35 @@ func buildOps(value any) (Ops, error) {
 		return Ops{}, err
 	}
 	return Ops{TmuxWindowStatus: &enabled}, nil
+}
+
+func hooksRawErrors(value any) []string {
+	if value == nil {
+		return nil
+	}
+	attrs, ok := value.(map[string]any)
+	if !ok {
+		return []string{"hooks: must be a mapping"}
+	}
+	if _, err := optionalString(attrs["after_run"], "hooks.after_run"); err != nil {
+		return []string{err.Error()}
+	}
+	return nil
+}
+
+func buildHooks(value any) (Hooks, error) {
+	if value == nil {
+		return Hooks{}, nil
+	}
+	attrs, err := mapValue(value, "hooks")
+	if err != nil {
+		return Hooks{}, err
+	}
+	afterRun, err := optionalString(attrs["after_run"], "hooks.after_run")
+	if err != nil {
+		return Hooks{}, err
+	}
+	return Hooks{AfterRun: strings.TrimSpace(afterRun)}, nil
 }
 
 func dashboardAccessRawErrors(value any) []string {

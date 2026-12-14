@@ -15,7 +15,10 @@ import (
 	"github.com/digitaldrywood/detent/internal/telemetry"
 )
 
-const BackendKind = "antigravity"
+const (
+	BackendKind      = "antigravity"
+	readOnlySettings = `{"permissions":{"deny":["command(*)","write_file(*)"]}}`
+)
 
 type Options struct {
 	BackendID       string
@@ -126,9 +129,6 @@ func (b *AgentBackend) argv(ctx context.Context, req runner.AgentTurnRequest) ([
 	if req.Resume.SessionID != "" || req.Resume.ThreadID != "" {
 		return nil, runner.ErrAgentResumeUnsupported
 	}
-	if req.ReadOnly || req.TextOnly {
-		return nil, fmt.Errorf("antigravity %w", runner.ErrReadOnlyUnsupported)
-	}
 	policy, pinned := isolation.FromContext(ctx)
 	if !pinned && b.options.IsolationPolicy != nil {
 		var err error
@@ -148,6 +148,9 @@ func (b *AgentBackend) argv(ctx context.Context, req runner.AgentTurnRequest) ([
 		return nil, &infrastructureError{err: errors.New("antigravity dynamic tools require RunTurnWithTools")}
 	}
 	args := []string{"--input-format", "stream-json", "--output-format", "stream-json", "--dangerously-skip-permissions", "--disable-slash-commands"}
+	if req.ReadOnly || req.TextOnly {
+		args = append(args, "--settings", readOnlySettings)
+	}
 	if req.Model != "" {
 		args = append(args, "--model", req.Model)
 	}

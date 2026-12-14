@@ -53,17 +53,24 @@ func (b *AgentBackend) CapacityAccount() string {
 	if b == nil {
 		return ""
 	}
-	if dir := strings.TrimSpace(b.options.ConfigDir); dir != "" {
-		return dir
+	if b.options.ConfigDir != "" {
+		return b.options.ConfigDir
 	}
 	if account := strings.TrimSpace(b.options.CapacityAccount); account != "" {
-		if dir := strings.TrimSpace(os.Getenv("CLAUDE_CONFIG_DIR")); dir != "" {
-			return dir + "\x00" + account
+		if !b.options.IgnoreAmbientConfigDir {
+			if dir := strings.TrimSpace(os.Getenv("CLAUDE_CONFIG_DIR")); dir != "" {
+				return dir + "\x00" + account
+			}
 		}
 		return account
 	}
-	if dir := strings.TrimSpace(os.Getenv("CLAUDE_CONFIG_DIR")); dir != "" {
-		return dir
+	if !b.options.IgnoreAmbientConfigDir {
+		if dir := strings.TrimSpace(os.Getenv("CLAUDE_CONFIG_DIR")); dir != "" {
+			return dir
+		}
+	}
+	if b.options.HomeDir != "" {
+		return filepath.Join(b.options.HomeDir, ".claude")
 	}
 	return "default"
 }
@@ -79,17 +86,23 @@ func (b *AgentBackend) ReadCapacity(ctx context.Context) (runner.CapacityObserva
 	}
 
 	info, infoErr := b.AccountInfo(ctx, runner.AgentProcessRequest{})
-	if infoErr != nil {
+	if infoErr != nil && (errors.Is(infoErr, exec.ErrNotFound) || errors.Is(infoErr, os.ErrNotExist) || errors.Is(infoErr, os.ErrPermission) || errors.Is(infoErr, context.Canceled) || errors.Is(infoErr, context.DeadlineExceeded)) {
 		return runner.CapacityObservation{}, infoErr
 	}
 	obs := runner.CapacityObservation{
 		Billing:       info.Billing,
 		AccountLabel:  info.AccountLabel,
+		AccountState:  info.AccountState,
 		AccountKnown:  info.AccountKnown,
 		Authenticated: info.Authenticated,
 		Status:        runner.CapacityStatus{Available: true, Detail: "Provider usage is diagnostic only"},
 	}
-	if info.Billing == "api_key" || (info.AccountKnown && !info.Authenticated) {
+	if infoErr != nil {
+		obs.AccountLabel = ""
+		obs.AccountState = "unknown"
+		obs.AccountKnown = false
+		obs.Authenticated = false
+	} else if info.Billing == "api_key" || info.AccountState == "signed_out" || (info.AccountKnown && !info.Authenticated) || (info.AccountState == "unknown" && !info.Authenticated) {
 		return obs, nil
 	}
 
@@ -97,7 +110,15 @@ func (b *AgentBackend) ReadCapacity(ctx context.Context) (runner.CapacityObserva
 		return obs, runner.ErrCapacityReadUnsupported
 	}
 
-	token, tokenErr := b.readOAuthAccessToken(ctx, now)
+	configDir, customDir, disabled := b.resolveClaudeConfigDirState(ctx)
+	if disabled {
+		if infoErr == nil {
+			return obs, nil
+		}
+		return runner.CapacityObservation{}, errors.New("claude oauth credentials unavailable")
+	}
+
+	token, tokenErr := b.readOAuthAccessTokenFromDir(ctx, configDir, customDir, now)
 	if tokenErr != nil {
 		return runner.CapacityObservation{}, tokenErr
 	}
@@ -107,6 +128,9 @@ func (b *AgentBackend) ReadCapacity(ctx context.Context) (runner.CapacityObserva
 
 	usage, usageErr := b.fetchOAuthUsage(ctx, token)
 	if usageErr != nil {
+		if infoErr == nil {
+			return obs, usageErr
+		}
 		return runner.CapacityObservation{}, usageErr
 	}
 
@@ -129,18 +153,38 @@ func (b *AgentBackend) ReadCapacity(ctx context.Context) (runner.CapacityObserva
 	return obs, nil
 }
 
-func (b *AgentBackend) resolveClaudeConfigDir() (string, bool) {
-	if dir := strings.TrimSpace(b.options.ConfigDir); dir != "" {
-		return dir, true
+func (b *AgentBackend) resolveClaudeConfigDirState(ctx context.Context) (string, bool, bool) {
+	configDir := b.options.ConfigDir
+	homeDir := b.options.HomeDir
+	disableDefault := b.options.DisableDefaultConfigDir
+	ignoreAmbient := b.options.IgnoreAmbientConfigDir
+	if b.options.ResolveProfile != nil {
+		profile := b.options.ResolveProfile(ctx)
+		configDir = profile.ConfigDir
+		homeDir = profile.HomeDir
+		disableDefault = profile.DisableDefaultConfigDir
+		ignoreAmbient = profile.IgnoreAmbientConfigDir
 	}
-	if dir := strings.TrimSpace(os.Getenv("CLAUDE_CONFIG_DIR")); dir != "" {
-		return dir, true
+	if configDir != "" {
+		return configDir, true, false
 	}
-	home, err := os.UserHomeDir()
-	if err != nil || strings.TrimSpace(home) == "" {
-		return "", false
+	if disableDefault {
+		return "", false, true
 	}
-	return filepath.Join(home, ".claude"), false
+	if !ignoreAmbient {
+		if dir := os.Getenv("CLAUDE_CONFIG_DIR"); dir != "" {
+			return dir, true, false
+		}
+	}
+	home := homeDir
+	if home == "" {
+		var err error
+		home, err = os.UserHomeDir()
+		if err != nil || home == "" {
+			return "", false, false
+		}
+	}
+	return filepath.Join(home, ".claude"), false, false
 }
 
 func claudeKeychainServiceName(configDir string, customDir bool) string {
@@ -167,21 +211,21 @@ func readRegularCredentialsFile(path string) ([]byte, error) {
 	return raw, nil
 }
 
-func (b *AgentBackend) readOAuthAccessToken(ctx context.Context, now time.Time) (string, error) {
+func (b *AgentBackend) readOAuthAccessTokenFromDir(ctx context.Context, configDir string, customDir bool, now time.Time) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
 	var fileErr error
-	configDir, customDir := b.resolveClaudeConfigDir()
-	if configDir != "" {
-		raw, err := readRegularCredentialsFile(filepath.Join(configDir, ".credentials.json"))
-		if err == nil {
-			if token, ok := parseClaudeOAuthToken(raw, now); ok {
-				return token, nil
-			}
-		} else if !errors.Is(err, os.ErrNotExist) {
-			fileErr = err
+	if configDir == "" {
+		return "", errors.New("claude oauth credentials unavailable")
+	}
+	raw, err := readRegularCredentialsFile(filepath.Join(configDir, ".credentials.json"))
+	if err == nil {
+		if token, ok := parseClaudeOAuthToken(raw, now); ok {
+			return token, nil
 		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		fileErr = err
 	}
 
 	readKeychain := b.options.ReadKeychain

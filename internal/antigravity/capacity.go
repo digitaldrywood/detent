@@ -59,9 +59,14 @@ func (b *AgentBackend) AccountInfo(ctx context.Context, process runner.AgentProc
 	if err != nil {
 		return runner.AgentAccountInfo{Billing: "unknown"}, err
 	}
+	state := "unknown"
+	if accountLabel != "" {
+		state = "signed_in"
+	}
 	return runner.AgentAccountInfo{
 		Billing:      "subscription",
 		AccountLabel: accountLabel,
+		AccountState: state,
 		AccountKnown: accountLabel != "",
 	}, nil
 }
@@ -75,11 +80,16 @@ func (b *AgentBackend) ReadCapacity(ctx context.Context) (runner.CapacityObserva
 	if b.options.Now != nil {
 		now = b.options.Now().UTC()
 	}
+	state := "unknown"
+	if accountLabel != "" {
+		state = "signed_in"
+	}
 	group, ok := selectGeminiUsageGroup(parsed.Command.Data.Groups)
 	if !ok {
 		return runner.CapacityObservation{
 			Billing:      "subscription",
 			AccountLabel: accountLabel,
+			AccountState: state,
 			AccountKnown: accountLabel != "",
 			Status:       runner.CapacityStatus{Available: true, Detail: "Provider usage is diagnostic only"},
 		}, nil
@@ -133,6 +143,7 @@ func (b *AgentBackend) ReadCapacity(ctx context.Context) (runner.CapacityObserva
 	return runner.CapacityObservation{
 		Billing:      "subscription",
 		AccountLabel: accountLabel,
+		AccountState: state,
 		AccountKnown: accountLabel != "",
 		Status:       status,
 		RateLimits:   limits,
@@ -225,7 +236,7 @@ func parseAntigravityAccountEmail(raw []byte) string {
 			value = value[:cut]
 		}
 		candidate := strings.TrimSpace(value)
-		if candidate != "" && providercapacity.ValidAccountLabel(candidate) {
+		if providercapacity.ValidAccountEmail(candidate) {
 			email = candidate
 		}
 	}
