@@ -67,7 +67,9 @@ func (s *Service) healthMaintainer() *healthsignals.Maintainer {
 			for i, event := range issue.Events {
 				events[i] = analyticsResidenceEvent{At: event.At, Kind: event.Kind, Data: event.Data}
 			}
-			return healthResidenceTimeline(buildAnalyticsResidenceTimeline(analyticsResidenceIssue{Id: issue.ID, Created: issue.Created, Initial: issue.Initial, Partial: issue.Partial, Events: events}, states, now))
+			timeline := healthResidenceTimeline(buildAnalyticsResidenceTimeline(analyticsResidenceIssue{Id: issue.ID, Created: issue.Created, Initial: issue.Initial, Partial: issue.Partial, Events: events}, states, now))
+			timeline.Issue.HumanAssigned = issue.HumanAssigned
+			return timeline
 		},
 		HydrateWorkItemRecord:   s.HydrateWorkItemRecord,
 		ReadNativeClaimPlanRows: s.readNativeClaimPlanRows,

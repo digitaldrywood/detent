@@ -6,6 +6,8 @@ import (
 	"io"
 	"strings"
 
+	"github.com/digitaldrywood/detent/internal/markdownfence"
+
 	"gopkg.in/yaml.v3"
 )
 
@@ -34,6 +36,23 @@ type HumanPrerequisiteWriter interface {
 	EnsureHumanPrerequisite(context.Context, string, HumanPrerequisiteRequest) (HumanPrerequisiteResult, error)
 }
 
+func DispatchOptOut(body string) bool {
+	var fence markdownfence.Fence
+	for line := range strings.SplitSeq(body, "\n") {
+		if fence.Consume(line) || fence != "" || strings.HasPrefix(line, "    ") || strings.HasPrefix(line, "\t") {
+			continue
+		}
+		line = strings.TrimSpace(line)
+		if content, ok := strings.CutPrefix(line, "<!--"); ok && strings.HasSuffix(content, "-->") {
+			line = strings.TrimSpace(strings.TrimSuffix(content, "-->"))
+		}
+		if strings.EqualFold(line, "detent:no-dispatch") {
+			return true
+		}
+	}
+	return false
+}
+
 func ParseHumanTask(body string) (HumanTask, bool, error) {
 	var content strings.Builder
 	fence := ""
@@ -47,7 +66,7 @@ func ParseHumanTask(body string) (HumanTask, bool, error) {
 			}
 			continue
 		}
-		if strings.HasPrefix(trimmed, "```detent-human") || strings.HasPrefix(trimmed, "~~~detent-human") {
+		if kind, _, _ := strings.Cut(strings.ReplaceAll(trimmed, "\t", " "), " "); kind == "```detent-human" || kind == "~~~detent-human" {
 			if found {
 				return HumanTask{}, true, errors.New("multiple detent-human blocks")
 			}
@@ -113,11 +132,15 @@ func HumanPrerequisiteReady(issue Issue) bool {
 	return issue.Closed && found && err == nil && strings.TrimSpace(task.CompletionEvidence) != ""
 }
 
+func TrackingEpic(issue Issue) bool {
+	return issueHasLabel(issue, "epic") || len(issue.ChildIssues) > 0 && strings.HasPrefix(strings.ToLower(strings.TrimSpace(issue.Title)), "epic:")
+}
+
 func NonExecutableReason(issue Issue) string {
 	if HumanOwned(issue) {
 		return "human_owned"
 	}
-	if issueHasLabel(issue, "epic") || strings.HasPrefix(strings.ToLower(strings.TrimSpace(issue.Title)), "epic:") {
+	if TrackingEpic(issue) {
 		return "tracking_epic"
 	}
 	return ""

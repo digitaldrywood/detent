@@ -3,6 +3,7 @@ package runnerenroll
 import (
 	"errors"
 	"net/http"
+	"strings"
 	"sync"
 	"testing"
 
@@ -13,6 +14,47 @@ import (
 	"github.com/digitaldrywood/detent/internal/runnerauth"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
+
+func TestRunnerEnrollmentDisplayName(t *testing.T) {
+	t.Parallel()
+	for _, f := range enrollmentFixtures(t) {
+		for _, test := range []struct {
+			name, input, want string
+			status            int
+		}{
+			{"hostname fallback", "", "example-host", http.StatusCreated},
+			{"trimmed", "  Build host  ", "Build host", http.StatusCreated},
+			{"control character", "Build\thost", "", http.StatusUnprocessableEntity},
+			{"over byte limit", strings.Repeat("é", 101), "", http.StatusUnprocessableEntity},
+		} {
+			t.Run(test.name, func(t *testing.T) {
+				r := prepareRunner(t, f, runnerauth.Read, runnerauth.Heartbeat)
+				r.redemption.DisplayName = test.input
+				_, err := f.service.Redeem(t.Context(), f.project.OrganizationID, r.enrollment.Token, r.redemption)
+				requireStatus(t, err, http.StatusCreated, test.status)
+				if test.status != http.StatusCreated {
+					return
+				}
+				if err := f.repository.ReadTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(reader tenantstore.Reader) error {
+					identity, err := reader.RunnerIdentity(t.Context(), r.binding.RunnerID)
+					if err != nil {
+						return err
+					}
+					machine, err := reader.Machine(t.Context(), string(r.binding.MachineID))
+					if err != nil {
+						return err
+					}
+					if identity.DisplayName != test.want || machine.DisplayName != test.want {
+						t.Errorf("stored runner name = %q, machine name = %q, want %q", identity.DisplayName, machine.DisplayName, test.want)
+					}
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+			})
+		}
+	}
+}
 
 func TestRunnerEnrollmentSingleRedemption(t *testing.T) {
 	t.Parallel()
@@ -255,5 +297,28 @@ func TestRunnerEnrollmentIsolationSelection(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestEnrollmentWithinGrant(t *testing.T) {
+	t.Parallel()
+	limited := &apikey.KeyAuthority{RunnerProjects: []string{"prj_first", "prj_second"}}
+	for _, test := range []struct {
+		name    string
+		key     *apikey.KeyAuthority
+		request runnerauth.EnrollmentRequest
+		want    bool
+	}{
+		{"no entry key", nil, runnerauth.EnrollmentRequest{Scope: "organization"}, true},
+		{"grant for every project", &apikey.KeyAuthority{}, runnerauth.EnrollmentRequest{Scope: "organization"}, true},
+		{"limited grant within its projects", limited, runnerauth.EnrollmentRequest{Scope: "projects", ProjectIDs: []tracker.ProjectID{"prj_second"}}, true},
+		{"limited grant with default scope", limited, runnerauth.EnrollmentRequest{ProjectIDs: []tracker.ProjectID{"prj_first"}}, true},
+		{"limited grant for the organization", limited, runnerauth.EnrollmentRequest{Scope: "organization"}, false},
+		{"limited grant with no projects", limited, runnerauth.EnrollmentRequest{Scope: "projects"}, false},
+		{"limited grant outside its projects", limited, runnerauth.EnrollmentRequest{Scope: "projects", ProjectIDs: []tracker.ProjectID{"prj_first", "prj_other"}}, false},
+	} {
+		if got := enrollmentWithinGrant(test.key, test.request); got != test.want {
+			t.Errorf("%s: enrollmentWithinGrant = %t, want %t", test.name, got, test.want)
+		}
 	}
 }

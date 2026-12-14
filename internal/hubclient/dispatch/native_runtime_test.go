@@ -193,3 +193,90 @@ func TestNativeRuntimeHeartbeatDuringQuietCommand(t *testing.T) {
 		})
 	}
 }
+
+func TestNativeClaimRenewableBoundsStaleObservations(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, time.December, 10, 22, 0, 0, 0, time.UTC)
+	ttl := 2 * time.Minute
+	scheduler := &Scheduler{leaseTTL: ttl, now: func() time.Time { return now }}
+	lease := tracker.NativeLease{ID: "lease_1", FencingToken: 7}
+	tests := []struct {
+		name  string
+		claim nativeClaim
+		want  bool
+	}{
+		{
+			name:  "nil observation within lease deadline remains renewable",
+			claim: nativeClaim{lease: lease, deadline: now.Add(time.Minute)},
+			want:  true,
+		},
+		{
+			name:  "nil observation past lease deadline stops renewing",
+			claim: nativeClaim{lease: lease, deadline: now.Add(-time.Second)},
+			want:  false,
+		},
+		{
+			name: "reconnecting zero local attempt with stale heartbeat stops renewing",
+			claim: nativeClaim{
+				lease:    lease,
+				deadline: now.Add(time.Minute),
+				recovery: tracker.NativeRecovery{
+					Attempts: []tracker.NativeAttempt{{
+						NativeRunData: tracker.NativeRunData{
+							LeaseID:      lease.ID,
+							FencingToken: lease.FencingToken,
+							Runtime:      &tracker.NativeRuntimeObservation{HeartbeatAt: now.Add(-ttl - time.Second)},
+						},
+					}},
+				},
+			},
+			want: false,
+		},
+		{
+			name: "reconnecting zero local attempt with fresh heartbeat remains renewable",
+			claim: nativeClaim{
+				lease:    lease,
+				deadline: now.Add(time.Minute),
+				recovery: tracker.NativeRecovery{
+					Attempts: []tracker.NativeAttempt{{
+						NativeRunData: tracker.NativeRunData{
+							LeaseID:      lease.ID,
+							FencingToken: lease.FencingToken,
+							Runtime:      &tracker.NativeRuntimeObservation{HeartbeatAt: now.Add(-30 * time.Second)},
+						},
+					}},
+				},
+			},
+			want: true,
+		},
+		{
+			name: "reconnecting zero local attempt in completed phase stops renewing",
+			claim: nativeClaim{
+				lease:    lease,
+				deadline: now.Add(time.Minute),
+				recovery: tracker.NativeRecovery{
+					Attempts: []tracker.NativeAttempt{{
+						NativeRunData: tracker.NativeRunData{
+							LeaseID:      lease.ID,
+							FencingToken: lease.FencingToken,
+							Runtime:      &tracker.NativeRuntimeObservation{Phase: "completed", HeartbeatAt: now.Add(-5 * time.Second)},
+						},
+					}},
+				},
+			},
+			want: false,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got, err := scheduler.nativeClaimRenewable(t.Context(), tc.claim)
+			if err != nil {
+				t.Fatalf("nativeClaimRenewable error = %v", err)
+			}
+			if got != tc.want {
+				t.Fatalf("nativeClaimRenewable = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}

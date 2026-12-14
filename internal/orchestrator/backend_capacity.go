@@ -75,10 +75,12 @@ func (o *Orchestrator) handleBackendCapacityError(
 		nil,
 	)
 	if workspaceIssueTerminal(running.Issue, o.cfg.TerminalStates) {
+		o.releaseTerminalAttemptClaim(ctx, state, running.Issue, event.CompletedAt)
 		o.releaseClaim(state, running.Issue.ID)
 		return
 	}
 	running.Issue, _ = o.demoteTerminalAttemptRetry(ctx, state, running.Issue, running.WorkProductPushed, event.CompletedAt)
+	o.releaseTerminalAttemptClaim(ctx, state, running.Issue, event.CompletedAt)
 	o.scheduleBackendCapacityRetry(state, running, outage)
 	recordStateEvent(state, telemetry.ActivityEvent{
 		At:      event.CompletedAt,
@@ -193,12 +195,9 @@ func (o *Orchestrator) refreshBackendCapacity(ctx context.Context, state *State,
 			}
 		}
 		if clearedQuota {
-			if _, active := activeProviderCapacityOutage(state.BackendOutages); !active {
-				key, outage, held := githubLookupBackoff(state.BackendOutages)
-				if held && outage.Trigger == githubLookupTriggerProvider {
-					delete(state.BackendOutages, key)
-					delete(state.DispatchRecoveries, dispatchRecoveryGitHubLookup)
-				}
+			if key, outage, held := githubLookupBackoff(state.BackendOutages); held && outage.Trigger == githubLookupTriggerProvider {
+				delete(state.BackendOutages, key)
+				delete(state.DispatchRecoveries, dispatchRecoveryGitHubLookup)
 			}
 		}
 		return
@@ -622,7 +621,7 @@ func (o *Orchestrator) completeBackendCapacityRecovery(
 		state.BackendRecoveries = map[string]BackendRecovery{}
 	}
 	state.BackendRecoveries[key] = BackendRecovery{Outage: outage, RecoveredAt: recoveredAt}
-	o.activateBackendDispatchRecovery(state, outage, recoveredAt)
+	delete(state.DispatchRecoveries, dispatchRecoveryBackendCapacity+":"+outage.Scope.Key())
 	releaseBackendCapacityRetries(state, outage.Scope, recoveredAt)
 	recordStateEvent(state, telemetry.ActivityEvent{
 		At:      recoveredAt,

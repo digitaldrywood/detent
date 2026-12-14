@@ -15,6 +15,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
+	"github.com/digitaldrywood/detent/internal/policy"
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workpad"
 )
@@ -60,6 +61,68 @@ func implementationEvidenceIDs(scope hubscope.NativeScope, request tracker.Publi
 	}
 	for _, ref := range refs {
 		ids = append(ids, ref.ID)
+	}
+	slices.Sort(ids)
+	ids = slices.Compact(ids)
+	if len(explicit)+1 > changerequest.MaxArtifacts {
+		return implementationEvidenceRequest{}, hubapi.NativePublicInvalid("At most 64 artifact references are permitted")
+	}
+	for _, id := range ids {
+		if _, valid := attachment.URIReference("attachment:"+id, "", ""); !valid {
+			return implementationEvidenceRequest{}, hubapi.NativePublicInvalid("Invalid implementation evidence attachment identity")
+		}
+	}
+	return implementationEvidenceRequest{ids: ids, explicit: explicit}, nil
+}
+
+func publishingImplementationRun(run *PreparedVersionRun) bool {
+	if run == nil || run.diff == nil || run.authority.Event.Data.Identity == nil {
+		return false
+	}
+	role := run.authority.Event.Data.Identity.Role
+	return role == "code" || role == "rework"
+}
+
+func attemptEvidenceIDs(records []attachmentstore.Record) []string {
+	if len(records) == 0 {
+		return nil
+	}
+	ids := make([]string, 0, len(records))
+	for _, record := range records {
+		if record.Metadata.ID != "" {
+			ids = append(ids, record.Metadata.ID)
+		}
+	}
+	slices.Sort(ids)
+	return slices.Compact(ids)
+}
+
+func sameHeadVersionReusable(current *tracker.ChangeVersion, request tracker.PublishChangeVersion, desc policy.Descriptor, reviewPolicy tracker.ChangeReviewPolicy, captures []tracker.ChangeEvidenceCapture) bool {
+	if current == nil || current.AttemptID == "" || len(request.ReviewDispositions) != 0 {
+		return false
+	}
+	if current.HeadSHA != request.HeadSHA || current.BaseSHA != request.BaseSHA || current.Outcome != request.Outcome || current.Policy.ID != request.PolicyID || current.Policy.ID != desc.ID || current.ReviewPolicy.ID != reviewPolicy.ID {
+		return false
+	}
+	return slices.Equal(current.EvidenceCaptures, captures)
+}
+
+func mergeAttemptEvidenceIDs(req implementationEvidenceRequest, records []attachmentstore.Record) (implementationEvidenceRequest, error) {
+	if len(records) == 0 {
+		return req, nil
+	}
+	explicit := make(map[string]bool, len(req.explicit)+len(records))
+	for id := range req.explicit {
+		explicit[id] = true
+	}
+	ids := slices.Clone(req.ids)
+	for _, record := range records {
+		id := record.Metadata.ID
+		if id == "" {
+			continue
+		}
+		explicit[id] = true
+		ids = append(ids, id)
 	}
 	slices.Sort(ids)
 	ids = slices.Compact(ids)

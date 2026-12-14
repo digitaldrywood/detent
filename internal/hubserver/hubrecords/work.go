@@ -316,6 +316,7 @@ func WriteClaimFactsAndQueue(ctx context.Context, w tenantstore.Writer, plan Wor
 	}
 	entry.OrganizationID, entry.ProjectID, entry.WorkItemID = issue.OrganizationID, issue.ProjectID, issue.WorkItemID
 	entry.Scope, entry.State = scope, issue.State
+	entry.DispatchWaitSince = dispatchWaitSince
 	entry.Touch(issue.UpdatedAt)
 	if issue.Profile != "github_compatible" {
 		entry.Priority = nil

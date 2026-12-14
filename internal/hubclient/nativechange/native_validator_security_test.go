@@ -161,7 +161,7 @@ func TestNativeValidatorReceivesAcceptedSecurityAudit(t *testing.T) {
 				change, retained := execution.change, execution.lastDiff
 				for _, stage := range []string{"review", "security_audit", "validator"} {
 					input, err := execution.validationVersion(t.Context(), stage)
-					if !errors.Is(err, ErrUnavailable) || input.Version != nil || execution.change != change || execution.lastDiff != retained || execution.change.Error != "source publication unavailable" {
+					if !errors.Is(err, ErrUnavailable) || !errors.Is(err, runner.ErrNativeRecoveryRequired) || !strings.Contains(err.Error(), "source publication unavailable") || strings.Contains(err.Error(), "\n") || input.Version != nil || execution.change != change || execution.lastDiff != retained || execution.change.Error != "source publication unavailable" {
 						t.Fatalf("%s publication failure: input=%+v error=%v", stage, input, err)
 					}
 				}

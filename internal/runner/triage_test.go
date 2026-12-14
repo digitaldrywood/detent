@@ -170,14 +170,13 @@ func TestRunnerTriageNativeAdmission(t *testing.T) {
 func TestRunnerTriageBudget(t *testing.T) {
 	t.Parallel()
 	for _, tt := range []struct {
-		name                string
-		refusal             budget.ReasonCode
-		sessions            int64
-		wantProjectionError bool
+		name     string
+		refusal  budget.ReasonCode
+		sessions int64
 	}{
 		{name: "issue cap refuses dispatch", refusal: budget.ReasonPerIssueMaxUSD},
 		{name: "daily cap refuses dispatch", refusal: budget.ReasonPerDayMaxUSD},
-		{name: "historical projection stops turn", sessions: 5, wantProjectionError: true},
+		{name: "historical projection remains advisory", sessions: 5},
 		{name: "default projection stays advisory"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -194,7 +193,7 @@ func TestRunnerTriageBudget(t *testing.T) {
 				usageUpdates++
 				return nil
 			}})
-			if errors.Is(err, ErrSessionBudgetProjectionExceeded) != tt.wantProjectionError || err != nil && !tt.wantProjectionError {
+			if err != nil {
 				t.Fatalf("Run error = %v", err)
 			}
 			if checker.calls != 1 {

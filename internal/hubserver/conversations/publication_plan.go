@@ -170,6 +170,9 @@ func (p *ConversationPublicationPlan) stagePreparedObject(ctx context.Context, e
 		if err != nil {
 			return err
 		}
+		if err := p.Service.Server.chargeConversationArchiveObject(ctx, w, object.ID, p.workload(), at); err != nil {
+			return err
+		}
 		stage.ArchiveID = object.ID
 		return w.AddArchiveOwner(ctx, stage)
 	}); err != nil {

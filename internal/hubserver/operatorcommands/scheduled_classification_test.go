@@ -110,17 +110,17 @@ func (r *classificationDeadlineRepository) ProjectMetadata(ctx context.Context, 
 	return projectstore.Metadata{Settings: projectstore.Settings{CheckoutRepository: r.input.Repository}}, nil
 }
 
-func (r *classificationDeadlineRepository) ReadScheduledDecision(ctx context.Context, project tracker.ProjectID, input progresscheck.CIFailure) (progresscheck.CIDecision, error) {
+func (r *classificationDeadlineRepository) ReadScheduledDecision(ctx context.Context, project tracker.ProjectID, input progresscheck.CIFailure, _ string, _ time.Time) (progresscheck.CIDecision, bool, error) {
 	if project != r.scope.Project || input.Repository != r.input.Repository || input.JobID != r.input.JobID {
-		return progresscheck.CIDecision{}, errors.New("decision read used an unexpected identity")
+		return progresscheck.CIDecision{}, false, errors.New("decision read used an unexpected identity")
 	}
 	r.check(ctx)
 	timer := time.NewTimer(r.duration)
 	defer timer.Stop()
 	select {
 	case <-ctx.Done():
-		return progresscheck.CIDecision{}, ctx.Err()
+		return progresscheck.CIDecision{}, false, ctx.Err()
 	case <-timer.C:
-		return r.decision, nil
+		return r.decision, false, nil
 	}
 }

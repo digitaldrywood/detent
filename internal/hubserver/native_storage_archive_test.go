@@ -80,10 +80,13 @@ func newPostgresStorageArchiveFixture(t *testing.T) *postgresStorageArchiveFixtu
 	}
 	f.scope = hubscope.NativeScope{Organization: f.project.OrganizationID, Project: f.project.ID, Credential: credential}
 	f.bodies = &conversationContentFixture{onIO: func() error { f.checkIO(t); return nil }}
-	store := newConversationStore(nil)
-	store.Contents = f.bodies
-	service.conversations = &conversationService{Server: service.conversationServer(), Store: store, Broker: newNotificationBroker().Broker}
-	t.Cleanup(func() { service.conversations = nil })
+	chat := newConversationService(service, ConversationConfig{}.Normalized())
+	chat.Store.Contents = f.bodies
+	service.conversations = chat
+	t.Cleanup(func() {
+		chat.Stop()
+		service.conversations = nil
+	})
 	service.tokenUseWork.Wait()
 	return f
 }
@@ -417,6 +420,13 @@ func TestNativeStorageArchivePublication(t *testing.T) {
 			}
 			if pending != 0 {
 				t.Fatalf("pending payload sections=%d", pending)
+			}
+			var registered int
+			if err := admin.QueryRowContext(t.Context(), `SELECT count(*) FROM conversation_messages m JOIN archive_objects a ON a.organization_id=m.organization_id AND a.id=m.content_attachment_id WHERE m.organization_id=$1 AND m.conversation_id=$2 AND a.collaboration_bytes > 0`, f.project.OrganizationID, record.ID).Scan(&registered); err != nil {
+				t.Fatal(err)
+			}
+			if registered != 600 {
+				t.Fatalf("registered converted conversation payloads=%d want 600", registered)
 			}
 			if !strings.HasPrefix(phase, "reopened") && len(f.archiveObjects(t)) != 4 {
 				t.Fatalf("interruption duplicated bounded archive pages: objects=%d want=4", len(f.archiveObjects(t)))

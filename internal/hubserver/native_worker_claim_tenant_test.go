@@ -495,10 +495,13 @@ func TestNativeClaimTenantPersistsProviderReservationAtomicallyAndReplaysIt(t *t
 		t.Fatalf("claim hydration read missing historical version payload: %v", err)
 	}
 	if err := withMissingDetail(plan.ChangeVersion.PayloadObjectKey, func() error {
-		_, err := service.hydrateNativeClaimPlan(t.Context(), scope, request, now, mergePlan, &descriptor)
+		hydrated, err := service.hydrateNativeClaimPlan(t.Context(), scope, request, now, mergePlan, &descriptor)
+		if hydrated.ChangeReady || hydrated.LandingRequired || hydrated.Recovery != nil && hydrated.Recovery.State == "Merging" {
+			t.Fatal("missing current version payload permitted landing")
+		}
 		return err
-	}); err == nil {
-		t.Fatal("claim hydration accepted a missing current version payload")
+	}); err != nil {
+		t.Fatalf("missing current version prevented reevaluation: %v", err)
 	}
 	for _, item := range items {
 		if err := service.refreshBoardRecord(t.Context(), organization.ID, viewstore.BoardCandidate{ProjectID: project.ID, WorkItemID: item.WorkItemID}, now); err != nil {
@@ -590,6 +593,22 @@ func TestNativeClaimTenantPersistsProviderReservationAtomicallyAndReplaysIt(t *t
 	decodeHubResponse(t, sharedPreviewResponse, &sharedPreview)
 	if len(sharedPreview.Items) != 2 || !slices.Contains([]tracker.NativeWorkItemID{items[0].WorkItemID, items[1].WorkItemID}, sharedPreview.Items[0].WorkItemID) || !slices.Contains([]tracker.NativeWorkItemID{items[0].WorkItemID, items[1].WorkItemID}, sharedPreview.Items[1].WorkItemID) || sharedPreview.Items[0].WorkItemID == sharedPreview.Items[1].WorkItemID {
 		t.Fatalf("two-candidate preview order = %+v", sharedPreview.Items)
+	}
+	if err := withMissingDetail(plan.Version.PayloadObjectKey, func() error {
+		response := performHubAPIRequest(t, service, http.MethodPost, claimPath+"/preview", secret, tracker.NativeCapacityPreview{NativeClaim: previewClaim, Limit: 2})
+		if response.Code != http.StatusOK {
+			return fmt.Errorf("missing item body failed the page: %d", response.Code)
+		}
+		var page tracker.NativeCapacityPage
+		if err := json.Unmarshal(response.Body.Bytes(), &page); err != nil {
+			return err
+		}
+		if len(page.Items) != 1 || page.Items[0].WorkItemID != items[1].WorkItemID || page.Next == 0 {
+			return fmt.Errorf("missing item body lost healthy neighbor or cursor: %+v", page)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
 	}
 	sharedPreviewResponse = performHubAPIRequest(t, service, http.MethodPost, claimPath+"/preview", secret, tracker.NativeCapacityPreview{NativeClaim: previewClaim, Limit: 1})
 	requireNativeStatus(t, sharedPreviewResponse, http.StatusOK)
@@ -975,21 +994,6 @@ func TestNativeClaimTenantPersistsProviderReservationAtomicallyAndReplaysIt(t *t
 		t.Fatal(err)
 	}
 	unqualifiedRequest := tracker.NativeClaim{PolicyID: descriptor.ID, MachineID: binding.MachineID, SessionID: "session_unqualified", TTLSeconds: 300, ProtocolMajor: tracker.NativeProtocolMajor, Capabilities: []string{"native_issues", "scoped_collaboration", tracker.NativeExecutionCapability}}
-	_, err = service.claimNativeIssueTenant(t.Context(), scope, unqualifiedRequest, 5*time.Minute)
-	if !errors.Is(err, ErrNoClaimableWork) {
-		t.Fatalf("first bounded claim scan error=%v, want no claimable work after advancing cursor", err)
-	}
-	var cursor claimstore.SelectionCursor
-	if err := repository.ReadTenant(t.Context(), organization.ID, corestore.Serving, func(r tenantstore.Reader) error {
-		var err error
-		cursor, err = r.SelectionCursor(t.Context(), binding.RunnerID, project.ID)
-		return err
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if cursor.Position.WorkItemID == "" {
-		t.Fatal("first bounded claim scan did not persist its position")
-	}
 	unqualified, err := service.claimNativeIssueTenant(t.Context(), scope, unqualifiedRequest, 5*time.Minute)
 	if err != nil {
 		t.Fatalf("unqualified claim did not advance past the first 100 ineligible candidates: %v", err)
@@ -1011,35 +1015,32 @@ func TestNativeClaimTenantPersistsProviderReservationAtomicallyAndReplaysIt(t *t
 	wrapRequest := unqualifiedRequest
 	wrapRequest.SessionID = "session_wrap"
 	if _, err := service.claimNativeIssueTenant(t.Context(), scope, wrapRequest, 5*time.Minute); !errors.Is(err, ErrNoClaimableWork) {
-		t.Fatalf("claim after cursor end error=%v, want no claimable work", err)
+		t.Fatalf("claim after exhausting eligible candidates error=%v, want no claimable work", err)
 	}
 	if err := repository.ReadTenant(t.Context(), organization.ID, corestore.Serving, func(r tenantstore.Reader) error {
-		var err error
-		cursor, err = r.SelectionCursor(t.Context(), binding.RunnerID, project.ID)
-		return err
+		if _, err := r.SelectionCursor(t.Context(), binding.RunnerID, project.ID); !errors.Is(err, corestore.ErrNotFound) {
+			return fmt.Errorf("claim scan persisted selection cursor unexpectedly: %v", err)
+		}
+		return nil
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if cursor.Position.WorkItemID != "" {
-		t.Fatalf("exhausted claim cursor did not wrap: %+v", cursor.Position)
+	cursor := claimstore.SelectionCursor{
+		OrganizationID: organization.ID,
+		RunnerID:       binding.RunnerID,
+		ProjectID:      project.ID,
+		SourceRevision: strings.Repeat("a", 64),
+		Position:       claimstore.CandidateCursor{WorkItemID: items[1].WorkItemID, SourceRevision: 1, Created: now},
 	}
-	originalSourceRevision := cursor.SourceRevision
-	changedSourceRequest := unqualifiedRequest
-	changedSourceRequest.SessionID = "session_changed_query"
-	changedSourceRequest.WorkflowStates = []string{"Todo"}
-	_, err = service.claimNativeIssueTenant(t.Context(), scope, changedSourceRequest, 5*time.Minute)
-	if !errors.Is(err, ErrNoClaimableWork) {
-		t.Fatalf("claim after query source change error=%v, want no claimable work", err)
-	}
-	if err := repository.ReadTenant(t.Context(), organization.ID, corestore.Serving, func(r tenantstore.Reader) error {
-		var err error
-		cursor, err = r.SelectionCursor(t.Context(), binding.RunnerID, project.ID)
+	if err := repository.WriteTenant(t.Context(), organization.ID, corestore.Serving, func(w tenantstore.Writer) error {
+		written, err := w.PutSelectionCursor(t.Context(), cursor, 0)
+		if err != nil || !written {
+			return fmt.Errorf("seed selection cursor written=%v err=%v", written, err)
+		}
+		cursor, err = w.SelectionCursor(t.Context(), binding.RunnerID, project.ID)
 		return err
 	}); err != nil {
 		t.Fatal(err)
-	}
-	if cursor.SourceRevision == originalSourceRevision || cursor.Position.WorkItemID == "" {
-		t.Fatalf("claim cursor did not reset and advance for changed query: %+v", cursor)
 	}
 	results := make(chan bool, 2)
 	errorsFound := make(chan error, 2)
@@ -1359,6 +1360,7 @@ func TestNativeClaimContractRefusalDoesNotFailCandidateScan(t *testing.T) {
 		var issue tracker.NativeIssue
 		decodeHubResponse(t, response, &issue)
 		request := providerClaim(runner, issue, "compatible-source")
+		request.Assignees = []string{"worker-a"}
 		preview := tracker.NativeCapacityPreview{NativeClaim: request, Limit: 10}
 		preview.SessionID = ""
 		response = performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/claims/preview", runner.redemption.Credential, preview)

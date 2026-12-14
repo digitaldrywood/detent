@@ -452,7 +452,7 @@ func (l *LocalGit) sweepLanding(ctx context.Context, root *os.Root, request Rete
 		return err
 	}
 	defer release()
-	output, err := l.runGit(ctx, "worktree", "list", "--porcelain", "-z")
+	output, err := readGitAt(ctx, l.sourceRoot, "worktree", "list", "--porcelain", "-z")
 	if err != nil {
 		return err
 	}
@@ -873,6 +873,10 @@ func (l *LocalGit) sweepScratchParents(ctx context.Context, root *os.Root, base 
 				continue
 			}
 			if len(pids) > 0 {
+				continue
+			}
+			if err := cleanupRetentionScratchVolumes(ctx, root, path, filepath.Join(base, path)); err != nil {
+				failures = append(failures, fmt.Errorf("detach scratch volumes %s: %w", path, err))
 				continue
 			}
 			if err := removeRetentionPath(root, path, total); err != nil {

@@ -127,6 +127,56 @@ func TestAttemptPrivateCheckoutRecoversLegacyCheckpoint(t *testing.T) {
 	})
 }
 
+func TestMissingCheckpointRefOnlyBlocksExactSource(t *testing.T) {
+	t.Parallel()
+	for _, required := range []bool{false, true} {
+		name := "optional checkpoint"
+		if required {
+			name = "required checkpoint"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			source, remote := initSourceRepo(t), initBareRemote(t)
+			runGit(t, source, "remote", "add", "origin", remote)
+			runGit(t, source, "push", "-u", "origin", "main")
+			backend, err := NewLocalGit(LocalGitOptions{Root: filepath.Join(t.TempDir(), "workspaces"), SourceRoot: source, AutoBranch: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			issue := Issue{ID: "wi_example", Identifier: "example#1", AttemptWorkspace: AttemptWorkspace{Organization: "org_example", Project: "prj_example", Attempt: "attempt_" + strings.Repeat("1", 32)}}
+			old, err := backend.Create(t.Context(), issue)
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeCheckpointFile(t, old.Path, "pending.txt", "previous attempt's dirty files")
+			ref := CheckpointRefName(issue)
+			issue.RecoveryAttemptWorkspace = issue.AttemptWorkspace
+			issue.AttemptWorkspace.Attempt = "attempt_" + strings.Repeat("2", 32)
+			issue.Checkpoint = &CheckpointRef{Ref: ref, CommitSHA: strings.Repeat("a", 40), TreeSHA: strings.Repeat("b", 40)}
+			issue.RequireCheckpoint = required
+			current, err := backend.Create(t.Context(), issue)
+			if required {
+				if err == nil {
+					t.Fatal("required checkpoint was replaced with base")
+				}
+			} else {
+				if err != nil {
+					t.Fatalf("optional checkpoint blocked a fresh checkout: %v", err)
+				}
+				if current.Branch == old.Branch || current.Path == old.Path || strings.TrimSpace(runGit(t, current.Path, "rev-parse", "HEAD")) != strings.TrimSpace(runGit(t, source, "rev-parse", "main")) {
+					t.Fatalf("fresh checkout did not start independently from base: %+v", current)
+				}
+				if _, err := os.Stat(filepath.Join(current.Path, "pending.txt")); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("fresh checkout inherited dirty local work: %v", err)
+				}
+			}
+			if data, err := os.ReadFile(filepath.Join(old.Path, "pending.txt")); err != nil || string(data) != "previous attempt's dirty files" {
+				t.Fatalf("previous dirty checkout changed: %q %v", data, err)
+			}
+		})
+	}
+}
+
 func TestReview1973PrivateCheckoutKeepsPublicationBranch(t *testing.T) {
 	for _, restore := range []bool{false, true} {
 		name := "independent checkout"

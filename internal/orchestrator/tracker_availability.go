@@ -267,7 +267,6 @@ func (o *Orchestrator) completeTrackerAvailabilityRecovery(state *State, recover
 	state.TrackerUnavailable = nil
 	clear(state.trackerEvidence)
 	releaseTrackerUnavailableRetries(state, recoveredAt)
-	o.activateDispatchRecovery(state, dispatchRecoveryTrackerUnavailable, trackerUnavailableStatusMessage(condition), recoveredAt, "")
 	recordStateEvent(state, telemetry.ActivityEvent{
 		At:      recoveredAt.UTC(),
 		Event:   "tracker_availability_recovered",
@@ -300,9 +299,7 @@ func (o *Orchestrator) handleTrackerUnavailableCompletion(ctx context.Context, s
 	if !ok || availabilityErr == nil {
 		return false
 	}
-	if !o.nativeWorkflow() {
-		o.releaseTerminalAttemptClaim(ctx, state, running.Issue, event.CompletedAt)
-	}
+	o.releaseTerminalAttemptClaim(ctx, state, running.Issue, event.CompletedAt)
 	o.observeTrackerReadFailure(state, "", event.Err, event.CompletedAt)
 	message := strings.TrimSpace(event.Err.Error())
 	o.completeDurableWorkAttempt(
@@ -378,7 +375,6 @@ func (o *Orchestrator) clearTrackerAvailability(state *State, clearedAt time.Tim
 	state.TrackerUnavailable = nil
 	clear(state.trackerEvidence)
 	releaseTrackerUnavailableRetries(state, clearedAt)
-	o.activateDispatchRecovery(state, dispatchRecoveryTrackerUnavailable, trackerUnavailableStatusMessage(condition), clearedAt, "")
 	recordStateEvent(state, telemetry.ActivityEvent{
 		At:      clearedAt.UTC(),
 		Event:   "tracker_availability_operator_cleared",

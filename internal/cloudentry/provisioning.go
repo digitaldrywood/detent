@@ -94,20 +94,19 @@ func nextStep(completed string) string {
 
 func (s *Service) startAllocator(parent context.Context) {
 	allocation := s.config.Allocation
-	if allocation == nil && s.attachments == nil {
-		return
-	}
 	ctx, cancel := context.WithCancel(context.WithoutCancel(parent))
 	ctx = entryBackground(ctx)
 	s.stopAllocator = cancel
 	s.allocatorDone = make(chan struct{})
 	s.wake = make(chan struct{}, 1)
-	organizations, err := s.registry.List(ctx)
-	if err == nil {
-		for _, organization := range organizations {
-			if allocation != nil && organization.Managed && organization.State == "ready" {
-				if err := allocation.Launcher.Start(ctx, s.tenantSpec(organization)); err != nil {
-					s.config.Logger.Warn("tenant Hub could not start", "organization", organization.ID)
+	if allocation != nil {
+		organizations, err := s.registry.List(ctx)
+		if err == nil {
+			for _, organization := range organizations {
+				if organization.Managed && organization.State == "ready" {
+					if err := allocation.Launcher.Start(ctx, s.tenantSpec(organization)); err != nil {
+						s.config.Logger.Warn("tenant Hub could not start", "organization", organization.ID)
+					}
 				}
 			}
 		}
@@ -121,11 +120,14 @@ func (s *Service) startAllocator(parent context.Context) {
 				s.resumeDeletions(ctx)
 				s.provisionDue(ctx)
 			}
-			s.sweepAttachments(ctx)
+			if allocation != nil || s.attachments != nil {
+				s.sweepAttachments(ctx)
+			}
 			select {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
+				s.cleanupExpiredOAuthDevices(ctx)
 			case <-s.wake:
 			}
 		}

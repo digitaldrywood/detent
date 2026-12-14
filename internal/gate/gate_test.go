@@ -362,10 +362,16 @@ func TestEvaluate(t *testing.T) {
 			want: Decision{Action: ActionRework, Reason: ReasonP1Findings},
 		},
 		{
-			name:  "command gate waits for quiet window",
+			name:  "settled review honors configured quiet duration with activity",
 			input: Summary{PullRequestURL: "https://github.test/pull/42", CIStatus: "green", ReviewState: "P2", LastActivityAt: &recentActivity},
 			opts:  EvaluationOptions{QuietDuration: 10 * time.Minute},
 			want:  Decision{Action: ActionWait, Reason: ReasonAutomatedReviewNotQuiet, QuietRemaining: 570 * time.Second},
+		},
+		{
+			name:  "missing activity timestamp creates no artificial quiet window",
+			input: Summary{PullRequestURL: "https://github.test/pull/42", CIStatus: "green", ReviewState: "P2"},
+			opts:  EvaluationOptions{QuietDuration: 10 * time.Minute},
+			want:  Decision{Action: ActionPass, Reason: ReasonReady},
 		},
 		{
 			name:  "command gate passes when ci and automated review pass",
@@ -411,7 +417,7 @@ func TestEvaluate(t *testing.T) {
 			want: Decision{Action: ActionWait, Reason: ReasonValidatorMissing},
 		},
 		{
-			name: "validator gate reworks production errors",
+			name: "validator gate retries production errors",
 			cfg: Config{
 				Kind:      KindCommand,
 				Validator: ValidatorConfig{Enabled: true},
@@ -426,9 +432,8 @@ func TestEvaluate(t *testing.T) {
 				},
 			},
 			want: Decision{
-				Action:   ActionRework,
-				Reason:   ReasonValidatorError,
-				Findings: []Finding{{Attribution: "unknown", Severity: "p1", Body: "validator review production failed"}},
+				Action: ActionWait,
+				Reason: ReasonValidatorError,
 			},
 		},
 		{
@@ -452,7 +457,7 @@ func TestEvaluate(t *testing.T) {
 			want: Decision{Action: ActionPass, Reason: ReasonReady},
 		},
 		{
-			name: "validator gate reworks below score threshold",
+			name: "score below required threshold without findings needs review evidence",
 			cfg: Config{
 				Kind:      KindCommand,
 				Validator: ValidatorConfig{Enabled: true, MinScore: 0.8, BlockOn: []string{"p1"}},
@@ -468,7 +473,7 @@ func TestEvaluate(t *testing.T) {
 					Score:     0.72,
 				},
 			},
-			want: Decision{Action: ActionRework, Reason: ReasonValidatorScoreBelowThreshold},
+			want: Decision{Action: ActionWait, Reason: ReasonValidatorScoreBelowThreshold},
 		},
 		{
 			name: "validator gate reworks blocked severity regardless of score",
@@ -742,9 +747,9 @@ func TestEvaluateAutomatedReviewModes(t *testing.T) {
 		want       Decision
 	}{
 		{name: "required absent", mode: AutomatedReviewRequired, want: Decision{Action: ActionWait, Reason: ReasonAutomatedReviewMissing}},
-		{name: "required absent after deadline", mode: AutomatedReviewRequired, expired: true, want: Decision{Action: ActionPass, Reason: ReasonReady}},
+		{name: "required absent after deadline", mode: AutomatedReviewRequired, expired: true, want: Decision{Action: ActionWait, Reason: ReasonAutomatedReviewMissing}},
 		{name: "required pending", mode: AutomatedReviewRequired, pending: true, want: Decision{Action: ActionWait, Reason: ReasonAutomatedReviewMissing}},
-		{name: "required pending after deadline", mode: AutomatedReviewRequired, pending: true, expired: true, want: Decision{Action: ActionPass, Reason: ReasonReady}},
+		{name: "required pending after deadline", mode: AutomatedReviewRequired, pending: true, expired: true, want: Decision{Action: ActionWait, Reason: ReasonAutomatedReviewMissing}},
 		{name: "required present", mode: AutomatedReviewRequired, review: "COMMENTED", want: Decision{Action: ActionPass, Reason: ReasonReady}},
 		{name: "required late review", mode: AutomatedReviewRequired, review: "COMMENTED", expired: true, want: Decision{Action: ActionPass, Reason: ReasonReady}},
 		{name: "optional absent", mode: AutomatedReviewOptional, want: Decision{Action: ActionWait, Reason: ReasonAutomatedReviewMissing}},

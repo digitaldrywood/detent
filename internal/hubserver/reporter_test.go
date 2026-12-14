@@ -1015,12 +1015,8 @@ func TestReporterWorkflowTemplates(t *testing.T) {
 			}
 			member := f.hostedSecurityFixture.user(t, "member", "member", "member@example.test", "write", "")
 			response = f.request(t, member, http.MethodPost, f.base+"/work-items/"+string(issue.WorkItemID)+"/workflow", tracker.Transition{Mutation: tracker.Mutation{IdempotencyKey: "promote"}, ExpectedRevision: issue.Revision, State: "Todo", Reason: "user_requested"})
-			if test.name != "engineering overlap" {
-				requireNativeStatus(t, response, http.StatusUnprocessableEntity)
-			} else {
-				requireNativeStatus(t, response, http.StatusOK)
-				decodeHubResponse(t, response, &issue)
-			}
+			requireNativeStatus(t, response, http.StatusOK)
+			decodeHubResponse(t, response, &issue)
 			contract, err := config.ResolvePolicyIssueContract(descriptor)
 			if err != nil {
 				t.Fatal(err)
@@ -1033,23 +1029,19 @@ func TestReporterWorkflowTemplates(t *testing.T) {
 				bodyBuilder.WriteString("\n## " + heading + "\nVerified project requirement.\n")
 			}
 			engineeredBody := bodyBuilder.String()
+			contractResult := contract.Evaluate(hubrecords.NativeContractIssue(issue))
 			if test.name == "engineering overlap" {
 				engineeredBody = test.body
-				contractResult := contract.Evaluate(hubrecords.NativeContractIssue(issue))
 				if err != nil || !claimable || reason != "" || contractResult.Satisfied() || !contractResult.NeedsConfirmation {
 					t.Fatalf("promoted contract=%t, %s, %v, eval=%+v", claimable, reason, err, contractResult)
 				}
-			} else if err != nil {
-				t.Fatalf("promoted contract=%t, %s, %v", claimable, reason, err)
+			} else if err != nil || contractResult.Satisfied() || len(contractResult.Missing) == 0 {
+				t.Fatalf("promoted contract=%t, %s, %v, eval=%+v", claimable, reason, err, contractResult)
 			}
 			response = f.request(t, member, http.MethodPatch, f.base+"/work-items/"+string(issue.WorkItemID), tracker.UpdateIssue{Mutation: tracker.Mutation{IdempotencyKey: "engineer"}, ExpectedRevision: issue.Revision, Body: new(engineeredBody)})
 			requireNativeStatus(t, response, http.StatusOK)
 			decodeHubResponse(t, response, &issue)
-			if issue.State == "Triage" {
-				response = f.request(t, member, http.MethodPost, f.base+"/work-items/"+string(issue.WorkItemID)+"/workflow", tracker.Transition{Mutation: tracker.Mutation{IdempotencyKey: "promote-confirmed"}, ExpectedRevision: issue.Revision, State: "Todo", Reason: "user_requested"})
-				requireNativeStatus(t, response, http.StatusOK)
-			}
-			contractResult := contract.Evaluate(hubrecords.NativeContractIssue(issue))
+			contractResult = contract.Evaluate(hubrecords.NativeContractIssue(issue))
 			evaluation, err = nativeIssueContractEvaluationForTest(t.Context(), f.service, scope, issue.WorkItemID)
 			claimable, reason = evaluation.Allowed, evaluation.Reason
 			if err != nil || !claimable || reason != "" || !contractResult.Satisfied() || contractResult.NeedsConfirmation {

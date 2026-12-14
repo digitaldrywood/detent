@@ -30,7 +30,17 @@ type PoolConfig struct {
 	SearchBudget          time.Duration
 }
 
-const defaultBoardSearchBudget = 750 * time.Millisecond
+const (
+	defaultBoardSearchBudget = 750 * time.Millisecond
+	maxBoardSearchOrgSlots   = 4
+)
+
+func boardSearchOrgSlots(serving int) int {
+	if serving <= 2 {
+		return 1
+	}
+	return min(serving-1, max(2, min(serving/2, maxBoardSearchOrgSlots)))
+}
 
 type Repository struct {
 	leaseClock     func() time.Time
@@ -193,7 +203,7 @@ func (r *Repository) begin(ctx context.Context, organization tracker.Organizatio
 	}()
 	finishCallback := transactionSpan(ctx, "pg_callback")
 	db := timedQueries{DBTX: tx}
-	owner := &session{projectReads: projectreads.New(ctx, r.pool, readOnly), organization: organization, queries: pgquery.New(db), db: db, readOnly: readOnly, leaseClock: r.leaseClock, searchBudget: r.searchBudget, flushesBoardDeltas: !readOnly}
+	owner := &session{projectReads: projectreads.New(ctx, r.pool, readOnly), organization: organization, queries: pgquery.New(db), db: db, readOnly: readOnly, leaseClock: r.leaseClock, searchBudget: r.searchBudget, searchOrgSlots: boardSearchOrgSlots(cap(r.serving)), flushesBoardDeltas: !readOnly}
 	err = func() error {
 		defer finishCallback()
 		return run(owner)
@@ -262,6 +272,7 @@ type session struct {
 
 	leaseClock         func() time.Time
 	searchBudget       time.Duration
+	searchOrgSlots     int
 	searchDeadline     time.Time
 	searchBudgetLimits bool
 	searchAdmitted     bool

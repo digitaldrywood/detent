@@ -1,6 +1,7 @@
 package runnerauth
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -10,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/digitaldrywood/detent/internal/activehours"
 	"github.com/digitaldrywood/detent/internal/hostmetrics"
@@ -19,6 +22,34 @@ import (
 )
 
 const HeartbeatTimeout = 2 * time.Minute
+
+const MaxDisplayNameBytes = 200
+
+const InvalidDisplayName = "Runner display name must contain 1 to 200 bytes without control characters"
+
+func NormalizeDisplayName(raw string) (string, bool) {
+	return NormalizeDisplayNameForHost(raw, "")
+}
+
+func NormalizeDisplayNameForHost(raw, hostname string) (string, bool) {
+	if !validDisplayNameCharacters(raw) {
+		return "", false
+	}
+	name := strings.TrimSpace(raw)
+	if name == "" {
+		if !validDisplayNameCharacters(hostname) {
+			return "", false
+		}
+		name = strings.TrimSpace(hostname)
+	}
+	return name, name != "" && len(name) <= MaxDisplayNameBytes
+}
+
+func validDisplayNameCharacters(name string) bool {
+	return utf8.ValidString(name) && !strings.ContainsFunc(name, unicode.IsControl)
+}
+
+const MaxHostServicesEncodedBytes = 16 << 10
 
 type Routing struct {
 	ProjectRankOverrides        map[tracker.ProjectID]int    `json:"-"`
@@ -142,6 +173,11 @@ type RoutingChange struct {
 	ExpectedRevision int64 `json:"expected_revision"`
 }
 
+type RunnerNameChange struct {
+	ExpectedRevision int64  `json:"expected_revision"`
+	DisplayName      string `json:"display_name"`
+}
+
 type HostChange struct {
 	ExpectedRevision int64  `json:"expected_revision"`
 	DisplayName      string `json:"display_name"`
@@ -149,12 +185,15 @@ type HostChange struct {
 }
 
 type Runner struct {
-	BackendIsolation map[string][]string       `json:"backend_isolation,omitempty"`
-	Update           *UpdateObservation        `json:"update,omitempty"`
-	CapacityConfig   *CapacityConfig           `json:"capacity_configuration,omitempty"`
-	ProjectUsed      map[tracker.ProjectID]int `json:"project_used,omitempty"`
-	Problems         []Problem                 `json:"problems"`
-	ProviderCapacity []providercapacity.View   `json:"provider_capacity,omitempty"`
+	UpdateTargetVersion string                    `json:"-"`
+	UpdateTargetHeld    bool                      `json:"-"`
+	Lifecycle           *Lifecycle                `json:"lifecycle,omitempty"`
+	BackendIsolation    map[string][]string       `json:"backend_isolation,omitempty"`
+	Update              *UpdateObservation        `json:"update,omitempty"`
+	CapacityConfig      *CapacityConfig           `json:"capacity_configuration,omitempty"`
+	ProjectUsed         map[tracker.ProjectID]int `json:"project_used,omitempty"`
+	Problems            []Problem                 `json:"problems"`
+	ProviderCapacity    []providercapacity.View   `json:"provider_capacity,omitempty"`
 	Binding
 	Routing
 	OrganizationID   tracker.OrganizationID `json:"organization_id"`
@@ -168,6 +207,7 @@ type Runner struct {
 	Used             int                    `json:"used"`
 	OS               string                 `json:"os"`
 	Architecture     string                 `json:"architecture"`
+	AntigravityHome  string                 `json:"antigravity_home,omitempty"`
 	Health           string                 `json:"health"`
 	ConnectionHealth string                 `json:"connection_health"`
 	LastHeartbeatAt  time.Time              `json:"last_heartbeat_at"`
@@ -186,6 +226,11 @@ type RunnerLease struct {
 	Policy              policy.Descriptor             `json:"policy"`
 	ExpiresAt           time.Time                     `json:"expires_at"`
 	Exclusions          []Exclusion                   `json:"exclusions"`
+}
+
+type LeaseValidation struct {
+	Runner
+	Lease tracker.NativeLease `json:"lease"`
 }
 
 type Exclusion struct {
@@ -236,7 +281,6 @@ func (r Routing) Normalized() Routing {
 	if r.Scope == "" {
 		r.Scope = "projects"
 	}
-	r.DisplayName = strings.TrimSpace(r.DisplayName)
 	r.Tags = (policy.Requirements{RequiredTags: r.Tags}).Normalized().RequiredTags
 	if r.Tags == nil {
 		r.Tags = []string{}
@@ -279,9 +323,6 @@ func (r Routing) Validate() error {
 			return err
 		}
 	}
-	if r.DisplayName == "" || len(r.DisplayName) > 200 || strings.ContainsAny(r.DisplayName, "\r\n\x00") {
-		return errors.New("runner display name must contain 1 to 200 characters on one line")
-	}
 	if err := (policy.Requirements{RequiredTags: r.Tags}).Validate(); err != nil {
 		return err
 	}
@@ -323,6 +364,9 @@ func (r Routing) Validate() error {
 			return err
 		}
 	}
+	if err := ValidateHostServicesBudget(r.HostServices); err != nil {
+		return err
+	}
 	if len(r.Availability.Windows) > 64 {
 		return errors.New("runner availability is limited to 64 windows")
 	}
@@ -362,6 +406,30 @@ func validateHostService(service string) error {
 		if strings.Contains(name, privileged) {
 			return fmt.Errorf("host service %q grants host administration", service)
 		}
+	}
+	return nil
+}
+
+func ValidateHostServicesBudget(services []string) error {
+	if len(services) == 0 {
+		return nil
+	}
+	minBytes := len(`,"host_services":[]`) + len(services) - 1
+	if minBytes > MaxHostServicesEncodedBytes {
+		return errors.New("runner host services exceed the encoded lease response budget")
+	}
+	for _, service := range services {
+		if len(service) > MaxHostServicesEncodedBytes-minBytes-2 {
+			return errors.New("runner host services exceed the encoded lease response budget")
+		}
+		minBytes += len(service) + 2
+	}
+	encoded, err := json.Marshal(services)
+	if err != nil {
+		return err
+	}
+	if len(`,"host_services":`)+len(encoded) > MaxHostServicesEncodedBytes {
+		return errors.New("runner host services exceed the encoded lease response budget")
 	}
 	return nil
 }

@@ -16,15 +16,18 @@ type Source struct {
 	Path string
 }
 
+type ResolvedSource struct {
+	Name    string
+	Path    string
+	Content string
+}
+
 type Options struct {
 	MaxBytes int
 }
 
 func BuildBlock(sources []Source, opts Options) (string, error) {
-	maxBytes := maxBytes(opts.MaxBytes)
-	var b strings.Builder
-	wroteDocument := false
-
+	resolved := make([]ResolvedSource, 0, len(sources))
 	for _, source := range sources {
 		source = normalizeSource(source)
 		if source.Path == "" {
@@ -38,7 +41,26 @@ func BuildBlock(sources []Source, opts Options) (string, error) {
 		if err != nil {
 			return "", fmt.Errorf("read shared knowledge %s: %w", source.Path, err)
 		}
-		content = normalizeContent(content)
+		resolved = append(resolved, ResolvedSource{
+			Name:    source.Name,
+			Path:    source.Path,
+			Content: content,
+		})
+	}
+	return BuildBlockFromResolved(resolved, opts), nil
+}
+
+func BuildBlockFromResolved(sources []ResolvedSource, opts Options) string {
+	maxBytes := maxBytes(opts.MaxBytes)
+	var b strings.Builder
+	wroteDocument := false
+
+	for _, source := range sources {
+		normalized := normalizeSource(Source{Name: source.Name, Path: source.Path})
+		if normalized.Path == "" {
+			continue
+		}
+		content := normalizeContent(source.Content)
 		if content == "" {
 			continue
 		}
@@ -49,7 +71,7 @@ func BuildBlock(sources []Source, opts Options) (string, error) {
 			wroteDocument = true
 		}
 
-		sectionPrefix := "\n### " + sourceTitle(source) + "\n\n_Source: `" + source.Path + "`_\n\n"
+		sectionPrefix := "\n### " + sourceTitle(normalized) + "\n\n_Source: `" + normalized.Path + "`_\n\n"
 		remaining := maxBytes - b.Len() - len(sectionPrefix) - 1
 		if remaining <= 0 {
 			break
@@ -68,9 +90,9 @@ func BuildBlock(sources []Source, opts Options) (string, error) {
 	}
 
 	if !wroteDocument {
-		return "", nil
+		return ""
 	}
-	return strings.TrimRight(b.String(), " \t\r\n"), nil
+	return strings.TrimRight(b.String(), " \t\r\n")
 }
 
 func readSource(path string) (string, error) {

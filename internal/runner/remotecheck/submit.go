@@ -51,22 +51,26 @@ func SubmitAndWait(ctx context.Context, client Client, req tracker.RemoteCheckJo
 		sleepFn = sleepWithContext
 	}
 
-	submittedAt := nowFn()
+	queuedAt := nowFn()
 	var runStartedAt time.Time
+	activeAttempt := job.Attempt
 	if job.Status == tracker.RemoteCheckJobStatusRunning {
-		runStartedAt = submittedAt
+		runStartedAt = queuedAt
 	}
-	activeDeadline := func() (time.Time, bool) {
+	activeDeadline := func() (time.Time, string, time.Duration, bool) {
 		if !runStartedAt.IsZero() {
 			if opts.ExecutionTimeout > 0 {
-				return runStartedAt.Add(opts.ExecutionTimeout), true
+				return runStartedAt.Add(opts.ExecutionTimeout), "execution", opts.ExecutionTimeout, true
 			}
-			return time.Time{}, false
+			return time.Time{}, "", 0, false
 		}
 		if opts.QueueTimeout > 0 {
-			return submittedAt.Add(opts.QueueTimeout), true
+			return queuedAt.Add(opts.QueueTimeout), "queue wait", opts.QueueTimeout, true
 		}
-		return time.Time{}, false
+		return time.Time{}, "", 0, false
+	}
+	deadlineErr := func(phase string, limit time.Duration) error {
+		return fmt.Errorf("remote check %s exceeded %s: %w", phase, limit, context.DeadlineExceeded)
 	}
 
 	cancelRemote := func() {
@@ -80,27 +84,30 @@ func SubmitAndWait(ctx context.Context, client Client, req tracker.RemoteCheckJo
 	consecutiveErrors := 0
 	for {
 		jittered := pollDelay + cryptoJitter(pollDelay/4+1)
-		if deadline, ok := activeDeadline(); ok {
+		if deadline, phase, limit, ok := activeDeadline(); ok {
 			remaining := deadline.Sub(nowFn())
 			if remaining <= 0 {
 				cancelRemote()
-				return tracker.RemoteCheckJob{}, context.DeadlineExceeded
+				return tracker.RemoteCheckJob{}, deadlineErr(phase, limit)
 			}
 			jittered = min(jittered, remaining)
 		}
 		if err := sleepFn(ctx, jittered); err != nil {
 			cancelRemote()
+			if cause := context.Cause(ctx); cause != nil {
+				return tracker.RemoteCheckJob{}, cause
+			}
 			return tracker.RemoteCheckJob{}, err
 		}
 		current, err := client.GetRemoteCheckJob(ctx, job.JobID)
 		if err != nil {
 			if ctx.Err() != nil {
 				cancelRemote()
-				return tracker.RemoteCheckJob{}, ctx.Err()
+				return tracker.RemoteCheckJob{}, context.Cause(ctx)
 			}
-			if deadline, ok := activeDeadline(); ok && !nowFn().Before(deadline) {
+			if deadline, phase, limit, ok := activeDeadline(); ok && !nowFn().Before(deadline) {
 				cancelRemote()
-				return tracker.RemoteCheckJob{}, context.DeadlineExceeded
+				return tracker.RemoteCheckJob{}, deadlineErr(phase, limit)
 			}
 			consecutiveErrors++
 			if consecutiveErrors >= maxConsecutivePollErrors {
@@ -114,12 +121,22 @@ func SubmitAndWait(ctx context.Context, client Client, req tracker.RemoteCheckJo
 		if isTerminalStatus(current.Status) {
 			return current, nil
 		}
-		if runStartedAt.IsZero() && current.Status == tracker.RemoteCheckJobStatusRunning {
-			runStartedAt = nowFn()
+		switch current.Status {
+		case tracker.RemoteCheckJobStatusQueued:
+			if !runStartedAt.IsZero() || current.Attempt > activeAttempt {
+				runStartedAt = time.Time{}
+				queuedAt = nowFn()
+				activeAttempt = current.Attempt
+			}
+		case tracker.RemoteCheckJobStatusRunning:
+			if runStartedAt.IsZero() || current.Attempt > activeAttempt {
+				runStartedAt = nowFn()
+				activeAttempt = current.Attempt
+			}
 		}
-		if deadline, ok := activeDeadline(); ok && !nowFn().Before(deadline) {
+		if deadline, phase, limit, ok := activeDeadline(); ok && !nowFn().Before(deadline) {
 			cancelRemote()
-			return tracker.RemoteCheckJob{}, context.DeadlineExceeded
+			return tracker.RemoteCheckJob{}, deadlineErr(phase, limit)
 		}
 		if opts.OnPoll != nil {
 			opts.OnPoll(ctx, current)
@@ -139,7 +156,7 @@ func sleepWithContext(ctx context.Context, d time.Duration) error {
 	defer timer.Stop()
 	select {
 	case <-ctx.Done():
-		return ctx.Err()
+		return context.Cause(ctx)
 	case <-timer.C:
 		return nil
 	}

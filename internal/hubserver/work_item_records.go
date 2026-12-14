@@ -16,6 +16,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/attachment"
 	"github.com/digitaldrywood/detent/internal/auth"
 	"github.com/digitaldrywood/detent/internal/config"
+	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
@@ -224,6 +225,9 @@ func validateWorkItemRecordCreateInput(ctx context.Context, scope hubscope.Nativ
 	if _, machine := issueorigin.Parse(request.Body); machine && scope.Credential.HostedRole != "reporter" && request.ChallengeToken != "" {
 		return hubapi.NativePublicInvalid("Machine reports do not accept duplicate challenges")
 	}
+	if scope.Credential.HostedRole == "reporter" && len(request.Assignees) > 0 {
+		return operatortool.ErrAccessDenied
+	}
 	if err := hubrecords.ValidateNativeIssueType(request.Type, scope.Credential.HostedRole == "reporter"); err != nil {
 		return err
 	}
@@ -391,7 +395,6 @@ func (s *Service) planWorkItemRecord(ctx context.Context, scope hubscope.NativeS
 		if request.Body != nil && (plan.Issue.Body != *request.Body || plan.LinkedSource != nil && !plan.LinkedSource.BodyOwned || humanConfirmation) {
 			bodyChanged := plan.Issue.Body != *request.Body
 			plan.Issue.Body = *request.Body
-			contractChanged := false
 			plan.Fields = append(plan.Fields, "body")
 			if scope.Actor().Kind == "human" && scope.Credential.HostedRole != "reporter" {
 				if plan.Issue.IssueContract == nil {
@@ -402,10 +405,10 @@ func (s *Service) planWorkItemRecord(ctx context.Context, scope hubscope.NativeS
 					plan.Issue.IssueContract.ConfirmedSections = confirmed
 					plan.Issue.IssueContract.RecordedAt = now
 					plan.Issue.IssueContract.ReleaseDelivery = nil
-					contractChanged = true
 				}
 			}
-			if (bodyChanged || contractChanged) && plan.Issue.IssueContract != nil && plan.Issue.IssueContract.ReturnState != "" {
+
+			if (bodyChanged || humanConfirmation) && plan.Issue.IssueContract != nil && plan.Issue.IssueContract.ReturnState != "" && plan.Issue.IssueContract.HumanAction != "" {
 				approval, err := s.ReadTenantProjectPolicy(ctx, scope.Organization, scope.Project)
 				if err != nil {
 					return plan, err
@@ -414,11 +417,8 @@ func (s *Service) planWorkItemRecord(ctx context.Context, scope hubscope.NativeS
 				if err != nil {
 					return plan, err
 				}
-				evaluation := contract.Evaluate(hubrecords.NativeContractIssue(plan.Issue))
-				if evaluation.Satisfied() {
+				if contract.Evaluate(hubrecords.NativeContractIssue(plan.Issue)).Satisfied() {
 					plan.Issue.IssueContract.HumanAction = ""
-				} else {
-					plan.Issue.IssueContract.HumanAction = contract.HumanAction(hubrecords.NativeContractIssue(plan.Issue), evaluation)
 				}
 			}
 		}
@@ -768,6 +768,9 @@ func (s *Service) runWorkItemRecordMutation(ctx context.Context, scope hubscope.
 		if request, ok := plannedInput.(tracker.CreateIssue); ok && !plan.Existing && request.GitHubIssueURL == "" && scope.Credential.HostedRole != "reporter" {
 			if origin, machine := issueorigin.Parse(request.Body); machine {
 				machineSearch, err = s.prepareWorkItemDuplicates(ctx, scope, request, true)
+				if errors.Is(err, corestore.ErrRevisionConflict) {
+					continue
+				}
 				if err != nil {
 					return nil, err
 				}
@@ -780,7 +783,7 @@ func (s *Service) runWorkItemRecordMutation(ctx context.Context, scope hubscope.
 					if matched.Issue.Revision != candidate.Revision || matched.Issue.Archived {
 						return nil, hubapi.NativeConflict(matched.Issue.Revision)
 					}
-					terminalRepair := matched.Issue.Terminal && origin.Kind == "doctor" && origin.Instance == "github-actions" && scope.Credential.Scope != hubapi.APIScopeWorker && matched.Issue.State != "Cancelled" && !strings.Contains(strings.ToLower(matched.Issue.Body), "detent:no-dispatch")
+					terminalRepair := matched.Issue.Terminal && origin.Kind == "doctor" && origin.Instance == "github-actions" && scope.Credential.Scope != hubapi.APIScopeWorker && matched.Issue.State != "Cancelled" && !connector.DispatchOptOut(matched.Issue.Body)
 					if !terminalRepair {
 						plan = matched
 						if plan.Issue.Terminal {
@@ -806,6 +809,9 @@ func (s *Service) runWorkItemRecordMutation(ctx context.Context, scope hubscope.
 		var scheduledOccurrence bool
 		if request, ok := plannedInput.(tracker.CreateIssue); ok && !plan.Existing && request.GitHubIssueURL != "" {
 			plan, machineSearch, scheduledOccurrence, err = s.prepareLinkedScheduledDuplicate(ctx, scope, plan, request)
+			if errors.Is(err, corestore.ErrRevisionConflict) {
+				continue
+			}
 			if err != nil {
 				return nil, err
 			}
@@ -837,6 +843,9 @@ func (s *Service) runWorkItemRecordMutation(ctx context.Context, scope hubscope.
 				}
 			} else if machineSearch == nil && request.GitHubIssueURL == "" && request.Provenance == nil && scope.Credential.Scope != hubapi.APIScopeWorker && plan.Project.Settings.DuplicateChallenge {
 				duplicateSearch, err = s.prepareWorkItemDuplicates(ctx, scope, request, false)
+				if errors.Is(err, corestore.ErrRevisionConflict) {
+					continue
+				}
 				if err != nil {
 					return nil, err
 				}

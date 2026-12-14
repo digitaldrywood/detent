@@ -92,11 +92,15 @@ func (e *nativeExecution) ObserveRuntime(ctx context.Context, observation tracke
 		return err
 	}
 	previous := e.data.Runtime
-	if observation.Validation != nil && observation.Phase == "" && (previous == nil || previous.Phase == "") {
-		observation.Phase = "validation"
-		observation.HeartbeatAt = observation.Validation.FinishedAt
+	if observation.Validation != nil {
+		if observation.Phase == "" && (previous == nil || previous.Phase == "") {
+			observation.Phase = "validation"
+		}
 		if observation.HeartbeatAt.IsZero() {
-			observation.HeartbeatAt = e.scheduler.now().UTC()
+			observation.HeartbeatAt = observation.Validation.FinishedAt
+			if observation.HeartbeatAt.IsZero() {
+				observation.HeartbeatAt = e.scheduler.now().UTC()
+			}
 		}
 	}
 	observation = runtimeevidence.Merge(previous, observation)
@@ -111,10 +115,12 @@ func (e *nativeExecution) ObserveRuntime(ctx context.Context, observation tracke
 	if !changed {
 		if previous != nil && observation.HeartbeatAt.After(previous.HeartbeatAt) {
 			e.data.Runtime = &observation
+			e.syncDeadlineSnapshotLocked()
 		}
 		return nil
 	}
 	e.data.Runtime = &observation
+	e.syncDeadlineSnapshotLocked()
 	e.runtimeDirty = true
 	if e.data.Identity == nil || e.workerBootstrapping || !publish {
 		return nil

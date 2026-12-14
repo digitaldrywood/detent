@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"net/url"
 	"reflect"
 
 	"github.com/digitaldrywood/detent/internal/attachment"
@@ -198,21 +197,7 @@ func (s *Service) DashboardBoardRecordPage(ctx context.Context, sub *StreamSubsc
 			frame.Gap, frame.Sequence = true, head
 		}
 	}
-	params := make(url.Values, len(sub.Params)+2)
-	for key, values := range sub.Params {
-		params[key] = append([]string{}, values...)
-	}
-	params.Set("include", "board")
-	params.Set("limit", "1")
-	params.Del("cursor")
-	summary, err := s.ReadBoardProjection(ctx, scope, params, false, false, false)
-	if err != nil {
-		return false, err
-	}
 	frame.CountsIndependent = true
-	if summary.ChangeSequence < head || summary.GrantVersion != frame.GrantVersion {
-		frame.Gap, frame.Sequence, frame.GrantVersion, frame.Deltas = true, summary.ChangeSequence, summary.GrantVersion, []tracker.NativeBoardDelta{}
-	}
 	raw, err := json.Marshal(frame)
 	if err != nil {
 		return false, err
@@ -221,7 +206,7 @@ func (s *Service) DashboardBoardRecordPage(ctx context.Context, sub *StreamSubsc
 		return false, nil
 	}
 	sub.Sequence, sub.Initial, sub.GrantVersion = frame.Sequence, false, frame.GrantVersion
-	return !frame.Gap && frame.Sequence < max(head, summary.ChangeSequence), nil
+	return !frame.Gap && frame.Sequence < head, nil
 }
 
 func (s *Service) boardDeltaUnchangedForViewer(ctx context.Context, scope hubscope.NativeScope, delta tracker.NativeBoardDelta, stored [2]tracker.NativeIssue) (bool, error) {

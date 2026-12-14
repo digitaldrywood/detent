@@ -7,7 +7,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/digitaldrywood/detent/internal/connector"
 	runpkg "github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/store"
 )
@@ -73,15 +72,6 @@ func (o *Orchestrator) parkMergeWorkerDurationExceeded(
 	progressMarker string,
 ) {
 	o.retryMachineCompletion(ctx, state, event, running, nextAttempt(running.Attempt), mergeWorkerDurationExceededReason)
-}
-
-func (o *Orchestrator) reconcileMergeDurationHolds(
-	ctx context.Context,
-	state *State,
-	issues []connector.Issue,
-	now time.Time,
-) map[string]struct{} {
-	return nil
 }
 
 func mergeWorkerProgressMarker(running Running) string {

@@ -589,6 +589,9 @@ func (c *NativeClient) heartbeatMachine(ctx context.Context, machine Machine, ca
 	}
 	c.ApplyHeartbeatChanges(snapshot.Changes)
 	c.client.runner.ApplyRouting(snapshot)
+	if err := c.client.observeRunnerRouting(ctx, snapshot.Routing.State); err != nil {
+		return err
+	}
 	if err := runnerauth.SaveRoutingCache(c.client.runner.path, snapshot); err != nil {
 		slog.Default().Warn("runner routing cache not updated", "error", err)
 	}
@@ -795,6 +798,7 @@ type MachineHeartbeatReport struct {
 	Version              string                              `json:"version"`
 	OS                   string                              `json:"os"`
 	Architecture         string                              `json:"architecture"`
+	AntigravityHome      *string                             `json:"antigravity_home,omitempty"`
 	// The workspace claim gate matches these against a workspace's
 	// requires set and checks the heartbeat that carried them is fresh.
 	WorkspaceCapabilities *workspacesession.Capabilities `json:"workspace_capabilities,omitempty"`
@@ -806,7 +810,7 @@ type MachineHeartbeatReport struct {
 
 func HeartbeatPayload(machine Machine, problems []runnerauth.Problem, rejected bool) MachineHeartbeatReport {
 	capabilities, isolation := machine.workspaceReport()
-	return MachineHeartbeatReport{machine.HostMetrics, machine.Admission, runnerSpriteName(machine.Hostname), machine.Update, machine.CapacityConfig, machine.ProjectConfiguration, machine.LocalChecks, problems, 2, rejected, machine.BackendIsolation, machine.ProviderReports, machine.DisplayName, machine.Capacity, machine.Version, runtime.GOOS, runtime.GOARCH, capabilities, isolation, machine.Skills, machine.CheckoutRepository, nil}
+	return MachineHeartbeatReport{machine.HostMetrics, machine.Admission, runnerSpriteName(machine.Hostname), machine.Update, machine.CapacityConfig, machine.ProjectConfiguration, machine.LocalChecks, problems, 2, rejected, machine.BackendIsolation, machine.ProviderReports, machine.DisplayName, machine.Capacity, machine.Version, runtime.GOOS, runtime.GOARCH, machine.antigravityHome(), capabilities, isolation, machine.Skills, machine.CheckoutRepository, nil}
 }
 
 func (c *NativeClient) hostMetricsSupported() bool {
@@ -831,4 +835,32 @@ func (c *Client) CurrentProjectConfiguration(project tracker.ProjectID) *runnera
 		return nil
 	}
 	return &result
+}
+
+func (c *Client) ReportRunnerLifecycle(ctx context.Context, report runnerauth.LifecycleCommand) error {
+	file, err := runnerauth.Load(c.IdentityFile())
+	if err != nil {
+		return err
+	}
+	base, err := RunnerOrganizationPath(file.Identity.OrganizationID)
+	if err != nil {
+		return err
+	}
+	return c.Request(ctx, http.MethodPost, base+"/runners/"+url.PathEscape(file.Identity.RunnerID)+"/lifecycle", report, nil)
+}
+
+func (c *Client) SetRunnerRoutingObserver(observe func(context.Context, string) error) {
+	c.runnerRoutingMu.Lock()
+	defer c.runnerRoutingMu.Unlock()
+	c.runnerRoutingObserver = observe
+}
+
+func (c *Client) observeRunnerRouting(ctx context.Context, state string) error {
+	c.runnerRoutingMu.RLock()
+	observe := c.runnerRoutingObserver
+	c.runnerRoutingMu.RUnlock()
+	if observe == nil {
+		return nil
+	}
+	return observe(ctx, state)
 }

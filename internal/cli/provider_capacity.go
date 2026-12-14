@@ -18,10 +18,11 @@ import (
 )
 
 type providerReportProbes struct {
-	configs  func() *providerConfigurationSnapshot
-	models   func(context.Context, workflowconfig.AgentBackend) ([]runner.AgentModel, error)
-	account  func(context.Context, workflowconfig.AgentBackend) (runner.AgentAccountInfo, error)
-	workflow func(context.Context, globalconfig.Project) (workflowconfig.Workflow, error)
+	configs    func() *providerConfigurationSnapshot
+	models     func(context.Context, workflowconfig.AgentBackend) ([]runner.AgentModel, error)
+	account    func(context.Context, workflowconfig.AgentBackend) (runner.AgentAccountInfo, error)
+	workflow   func(context.Context, globalconfig.Project) (workflowconfig.Workflow, error)
+	onBackends func([]workflowconfig.AgentBackend)
 }
 
 func runnerProviderReports(ctx context.Context, configuration func() globalconfig.Config, account string, now func() time.Time, models func(context.Context, workflowconfig.AgentBackend) ([]runner.AgentModel, error), billing func(context.Context, workflowconfig.AgentBackend) (string, error), usage ...*runner.ProviderUsage) func() ([]providercapacity.Report, error) {
@@ -58,6 +59,9 @@ func runnerProviderReportsWithProbes(ctx context.Context, configuration func() g
 			backends, routes = runnerProviderConfigs(ctx, cfg, probes.workflow)
 		} else if snapshot = probes.configs(); snapshot != nil {
 			backends, routes = snapshot.backends, snapshot.routes
+		}
+		if probes.onBackends != nil {
+			probes.onBackends(backends)
 		}
 		if cfg.Client.ProviderCapacityFile != "" {
 			var reports []providercapacity.Report

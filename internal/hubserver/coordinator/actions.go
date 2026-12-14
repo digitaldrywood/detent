@@ -36,6 +36,7 @@ type coordinatorActionArguments struct {
 	Title             *string   `json:"title"`
 	Body              *string   `json:"body"`
 	Labels            *[]string `json:"labels"`
+	Assignees         *[]string `json:"assignees"`
 	Priority          *int      `json:"priority"`
 	RepositoryEnabled *bool     `json:"repository_enabled"`
 	Intake            *string   `json:"intake"`
@@ -88,7 +89,7 @@ func (d ProjectActionDeps) Preview(ctx context.Context, record conversations.Con
 	case operatortool.MoveItem:
 		allowed = []string{"work_item_id", "state", "reason_detail"}
 	case operatortool.EditItem:
-		allowed = []string{"work_item_id", "title", "body", "labels", "priority"}
+		allowed = []string{"work_item_id", "title", "body", "labels", "assignees", "priority"}
 	case operatortool.AddComment:
 		allowed = []string{"work_item_id", "body"}
 	default:
@@ -181,7 +182,7 @@ func (d ProjectActionDeps) Preview(ctx context.Context, record conversations.Con
 			return nil, hubapi.NativePublicInvalid("Chat changes require a native issue")
 		}
 		action.IssueID, action.Identifier, action.CurrentState, action.Revision = args.WorkItemID, args.WorkItemID, current.State, int64(current.Revision)
-		request := coordinatorWorkArguments{WorkArguments: operatortool.WorkArguments{ProjectID: action.ProjectID, Identifier: args.WorkItemID, ExpectedRevision: int64(current.Revision), Title: args.Title, Body: args.Body, Labels: args.Labels, Priority: args.Priority}}
+		request := coordinatorWorkArguments{WorkArguments: operatortool.WorkArguments{ProjectID: action.ProjectID, Identifier: args.WorkItemID, ExpectedRevision: int64(current.Revision), Title: args.Title, Body: args.Body, Labels: args.Labels, Assignees: args.Assignees, Priority: args.Priority}}
 		if call.Name == operatortool.MoveItem {
 			if strings.TrimSpace(args.State) == "" || len(args.State) > 256 {
 				return nil, operatortool.ErrInvalidArguments
@@ -327,7 +328,7 @@ func (s ActionDispatchDeps) Execute(ctx context.Context, action chat.Action) (ch
 		if request.Priority != nil {
 			priority = new(*request.Priority - 1)
 		}
-		result, err := s.CreateIssue(ctx, scope, tracker.CreateIssue{Mutation: tracker.MutationForContext(ctx, action.RequestID), Title: request.Title, Body: request.Description, State: request.State, Labels: request.Labels, Priority: priority})
+		result, err := s.CreateIssue(ctx, scope, tracker.CreateIssue{Mutation: tracker.MutationForContext(ctx, action.RequestID), Title: request.Title, Body: request.Description, State: request.State, Labels: request.Labels, Assignees: request.Assignees, Priority: priority})
 		if err != nil {
 			return chat.ActionExecution{}, ActionError(err)
 		}

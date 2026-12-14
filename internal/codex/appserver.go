@@ -193,8 +193,9 @@ type ClientInfo struct {
 
 type RunTurnRequest struct {
 	FinalPrompt           func() string
-	TextOnly              bool
-	IsolatedTools         bool
+	TextOnly      bool
+	IsolatedTools bool
+	DisableMCP    bool
 	Permissions           string
 	RuntimeWorkspaceRoots []string
 	Config                map[string]any
@@ -239,6 +240,7 @@ type DynamicTool struct {
 	Name        string          `json:"name"`
 	Description string          `json:"description"`
 	InputSchema json.RawMessage `json:"inputSchema"`
+	Concurrent  bool            `json:"-"`
 }
 
 type DynamicToolCall struct {
@@ -539,7 +541,7 @@ func (s *AppServer) RunTurn(ctx context.Context, req RunTurnRequest, onUpdate Up
 	if err := s.initialize(ctx, transport, onUpdate); err != nil {
 		return RunTurnResult{}, err
 	}
-	if req.TextOnly || req.IsolatedTools {
+	if req.TextOnly || req.IsolatedTools || req.DisableMCP {
 		if err := s.disableTextOnlyMCP(ctx, transport, &req); err != nil {
 			return RunTurnResult{}, err
 		}
@@ -598,7 +600,7 @@ func (s *AppServer) RunTurn(ctx context.Context, req RunTurnRequest, onUpdate Up
 	turnTransport := transport
 	var tools *toolTransport
 	if req.ToolHandler != nil {
-		tools = newToolTransport(ctx, transport, req.ToolHandler, s.logger, lifetime)
+		tools = newToolTransport(ctx, transport, req.ToolHandler, s.logger, lifetime, concurrentDynamicTools(req.DynamicTools))
 		defer func() { err = tools.finish(turnError(err)) }()
 		turnTransport = tools
 	}
@@ -1404,7 +1406,7 @@ func (s *AppServer) streamTurn(
 					if err := emitUpdate(update, onUpdate); err != nil {
 						return false, err
 					}
-					return true, finishProviderTurn(update)
+					return update.Status != "interrupted" || ctx.Err() == nil, finishProviderTurn(update)
 				}
 			}
 			return false, fmt.Errorf("stream turn: %w", err)
@@ -1420,7 +1422,7 @@ func (s *AppServer) streamTurn(
 			if err := emitUpdate(legacy.update, onUpdate); err != nil {
 				return false, err
 			}
-			return true, finishProviderTurn(legacy.update)
+			return legacy.update.Status != "interrupted" || ctx.Err() == nil, finishProviderTurn(legacy.update)
 		}
 
 		if !snapshotRequested && finalAnswerForTurn(msg, threadID, turnID) {
@@ -1434,7 +1436,7 @@ func (s *AppServer) streamTurn(
 				if err := emitUpdate(update, onUpdate); err != nil {
 					return false, err
 				}
-				return true, finishProviderTurn(update)
+				return update.Status != "interrupted" || ctx.Err() == nil, finishProviderTurn(update)
 			}
 		}
 
@@ -1485,7 +1487,7 @@ func (s *AppServer) streamTurn(
 		if update.Type != UpdateTurnCompleted || update.AuxiliaryTurn {
 			continue
 		}
-		return true, finishProviderTurn(update)
+		return update.Status != "interrupted" || ctx.Err() == nil, finishProviderTurn(update)
 	}
 }
 
@@ -1546,6 +1548,9 @@ func handleServerRequest(
 		}
 	}
 
+	if ctx.Err() != nil {
+		return true, fmt.Errorf("respond to codex server request %s: %w", msg.Method, ctx.Err())
+	}
 	if err := transport.Send(ctx, response); err != nil {
 		return true, fmt.Errorf("respond to codex server request %s: %w", msg.Method, err)
 	}

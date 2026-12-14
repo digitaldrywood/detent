@@ -1,6 +1,7 @@
 package dispatch
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -8,6 +9,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -17,6 +20,8 @@ import (
 	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/hubclient/internal/testsupport"
 	"github.com/digitaldrywood/detent/internal/hubserver"
+	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/orchestrator"
 	"github.com/digitaldrywood/detent/internal/providercapacity"
 	"github.com/digitaldrywood/detent/internal/runner"
@@ -521,6 +526,132 @@ func TestNativeAdmissionCompetingRunners(t *testing.T) {
 	}
 	if len(seen) != 8 {
 		t.Fatalf("competing batches admitted %d distinct issues, want 8", len(seen))
+	}
+}
+
+func TestNativePreviewOversizedSchedulingInputs(t *testing.T) {
+	t.Parallel()
+	h := newNativeChangeHubTransport(t, "In Review", []tracker.NativeState{{Name: "Todo", Dispatchable: true}}, true)
+	fixtureCapacity(t, h, 4)
+
+	large := createIndependentNativeIssue(t, h.admin, tracker.CreateIssue{
+		Mutation: nativeMutationKey(),
+		Title:    "Oversized scheduling input",
+		Body:     issueContractTestSections,
+		State:    "Todo",
+	})
+	large.Body = issueContractTestSections + "\n\n" + strings.Repeat("\x01", 200<<10) + "\n\n```detent-agent\nschema: 1\nmodel: example-oversized-model\n```\n"
+	large.Revision++
+	rawLarge, err := json.Marshal(large)
+	if err != nil {
+		t.Fatal(err)
+	}
+	version, err := h.content.PrepareCollaborationVersion(t.Context(), eventstore.CollaborationVersion{
+		OrganizationID: h.organization,
+		ProjectID:      h.project,
+		WorkItemID:     large.WorkItemID,
+		RecordID:       string(large.WorkItemID),
+		Revision:       int64(large.Revision),
+	}, rawLarge)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.seed(func(w tenantstore.Writer) error {
+		row, err := w.WorkItem(t.Context(), h.project, large.WorkItemID)
+		if err != nil {
+			return err
+		}
+		if _, err := w.UpdateWorkItem(t.Context(), row); err != nil {
+			return err
+		}
+		_, err = w.CreateCollaborationVersion(t.Context(), version)
+		return err
+	})
+	successor := createIndependentNativeIssue(t, h.admin, tracker.CreateIssue{
+		Mutation: nativeMutationKey(),
+		Title:    "Successor scheduling input",
+		Body:     issueContractTestSections + "\n\n```detent-agent\nschema: 1\nmodel: example-next-model\n```\n",
+		State:    "Todo",
+	})
+
+	var fragmentReads atomic.Int32
+	transport := h.failChanges.next
+	h.failChanges.next = executionRoundTrip(func(r *http.Request) (*http.Response, error) {
+		response, err := transport.RoundTrip(r)
+		if err != nil {
+			return response, err
+		}
+		raw, readErr := io.ReadAll(response.Body)
+		_ = response.Body.Close()
+		if readErr != nil {
+			return nil, readErr
+		}
+		if len(raw) > 1<<20 {
+			t.Errorf("%s %s returned %d bytes, exceeds 1 MiB limit", r.Method, r.URL.RequestURI(), len(raw))
+		}
+		if r.Method == http.MethodGet && r.URL.Query().Get("view") == "recovery" && r.URL.Query().Get("cursor") != "" {
+			fragmentReads.Add(1)
+		}
+		response.Body = io.NopCloser(bytes.NewReader(raw))
+		return response, nil
+	})
+
+	var observed []connector.Issue
+	allowLarge := false
+	request := orchestrator.SchedulingRequest{
+		ProjectID:      "local",
+		Policy:         h.descriptor,
+		WorkflowStates: []string{"Todo"},
+		AdmissionLimit: 2,
+		CandidateLimit: 4,
+		CandidateReady: func(_ context.Context, issue connector.Issue) bool {
+			observed = append(observed, issue)
+			return allowLarge || issue.ID != string(large.WorkItemID)
+		},
+	}
+
+	admittedSuccessor, err := h.scheduler.FetchCandidateIssues(t.Context(), request)
+	if err != nil {
+		t.Fatalf("FetchCandidateIssues (successor): %v", err)
+	}
+	if fragmentReads.Load() == 0 {
+		t.Fatal("oversized preview candidate did not read body fragments")
+	}
+	if len(observed) != 2 {
+		t.Fatalf("observed %d candidates, want 2", len(observed))
+	}
+	if observed[0].ID != string(large.WorkItemID) || observed[1].ID != string(successor.WorkItemID) {
+		t.Fatalf("observed order = [%s, %s], want [%s, %s]", observed[0].ID, observed[1].ID, large.WorkItemID, successor.WorkItemID)
+	}
+	if observed[0].Description != large.Body {
+		t.Fatal("oversized candidate did not restore exact body before CandidateReady")
+	}
+	if !reflect.DeepEqual(observed[0].IssueContract, large.IssueContract) {
+		t.Fatalf("oversized candidate lost confirmed sections: got=%+v want=%+v", observed[0].IssueContract, large.IssueContract)
+	}
+	if observed[0].AuthorID != large.Actor.PrincipalID || observed[0].Metadata["hub_revision"] != strconv.FormatInt(int64(large.Revision), 10) {
+		t.Fatalf("oversized candidate lost author or revision: author=%q rev=%q", observed[0].AuthorID, observed[0].Metadata["hub_revision"])
+	}
+	if !strings.Contains(observed[0].Description, "model: example-oversized-model") {
+		t.Fatal("oversized candidate lost model selection block")
+	}
+	if len(admittedSuccessor) != 1 || admittedSuccessor[0].ID != string(successor.WorkItemID) {
+		t.Fatalf("admitted successor = %+v, want [%s]", admittedSuccessor, successor.WorkItemID)
+	}
+	if h.scheduler.nativeClaims[admittedSuccessor[0].ID].lease.FencingToken == 0 {
+		t.Fatalf("admitted successor %s missing fenced lease", admittedSuccessor[0].ID)
+	}
+
+	allowLarge = true
+	admittedLarge, err := h.scheduler.FetchCandidateIssues(t.Context(), request)
+	if err != nil {
+		t.Fatalf("FetchCandidateIssues (large): %v", err)
+	}
+	if len(admittedLarge) != 1 || admittedLarge[0].ID != string(large.WorkItemID) || admittedLarge[0].Description != large.Body {
+		t.Fatalf("admitted large = %+v, want %s with exact body", admittedLarge, large.WorkItemID)
+	}
+	if h.scheduler.nativeClaims[admittedLarge[0].ID].lease.FencingToken == 0 {
+		t.Fatalf("admitted large candidate %s missing fenced lease", admittedLarge[0].ID)
 	}
 }
 

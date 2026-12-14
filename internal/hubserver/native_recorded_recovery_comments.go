@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 
 	"github.com/digitaldrywood/detent/internal/artifact"
-	"github.com/digitaldrywood/detent/internal/hubserver/claimapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
@@ -13,27 +12,85 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/leasestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/tracker"
+	"github.com/digitaldrywood/detent/internal/workpad"
 )
 
 const recoveryCommentProgress = "recovery.comments_examined"
 const recoveryCommentPagesPerRequest = 2
 
+func (s *Service) recordedCurrentWorkpadQuestion(ctx context.Context, scope hubscope.NativeScope, row corestore.WorkItem, lane eventstore.Event, attempt leasestore.Attempt, advance bool) (bool, error) {
+	if row.EventSequence <= lane.Sequence {
+		return false, nil
+	}
+	var current []recoveryCommentVersion
+	var olderCurrentComments bool
+	err := s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
+		comments, err := r.SelectComments(ctx, scope.Project, row.NativeID, row.EventSequence+1, true, corestore.MaxPageSize)
+		if err != nil {
+			return err
+		}
+		olderCurrentComments = len(comments) == corestore.MaxPageSize && comments[len(comments)-1].Sequence > lane.Sequence
+		for _, comment := range comments {
+			if comment.Sequence <= lane.Sequence {
+				break
+			}
+			if comment.Deleted || comment.ActorKind != "runner" || comment.ActorPrincipalID != lane.ActorPrincipalID || comment.ProvenanceProvider != nil {
+				continue
+			}
+			version, err := r.CollaborationVersion(ctx, comment.ID, comment.Revision)
+			if err != nil {
+				return err
+			}
+			current = append(current, recoveryCommentVersion{row: comment, version: version})
+		}
+		return nil
+	})
+	if err != nil {
+		return false, err
+	}
+	for _, record := range current {
+		comment, err := s.hydrateCommentRecord(ctx, record.row, record.version)
+		if err != nil {
+			return false, err
+		}
+		signal, reported := workpad.SignalFromComment(comment.Body, "", "")
+		if !reported || signal == nil || signal.Invalid != nil || signal.Source != workpad.SourceStructured {
+			continue
+		}
+		if signal.Status == workpad.StatusBlocked && signal.HumanAction != "" {
+			return true, nil
+		}
+		if hubapi.StringValue(record.row.EditedByKind) == "human" && signal.Status == workpad.StatusInProgress && signal.HumanAction == "" && len(signal.Blockers) == 0 {
+			return false, nil
+		}
+	}
+	if olderCurrentComments {
+		return s.recordedWorkpadQuestion(ctx, scope, row, attempt, advance, recordedAuditQuestion{
+			runner: lane.ActorPrincipalID, proof: lane.ID, after: lane.Sequence,
+		})
+	}
+	return false, nil
+}
+
 func (s *Service) recordedWorkpadQuestion(ctx context.Context, scope hubscope.NativeScope, row corestore.WorkItem, attempt leasestore.Attempt, advance bool, clearedAudit recordedAuditQuestion) (bool, error) {
 	var after, lastEdit int64
 	var progress eventstore.Event
 	err := s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
-		events, ok := r.(eventstore.AttemptEventPageReader)
-		if !ok {
-			return hubapi.NativeRunEventStorageUnavailable()
+		after = clearedAudit.after
+		if after == 0 {
+			events, ok := r.(eventstore.AttemptEventPageReader)
+			if !ok {
+				return hubapi.NativeRunEventStorageUnavailable()
+			}
+			start, err := events.AttemptEvents(ctx, scope.Project, row.NativeID, attempt.ID, 0, 1)
+			if err != nil {
+				return err
+			}
+			if len(start) == 0 {
+				return nil
+			}
+			after = start[0].Sequence
 		}
-		start, err := events.AttemptEvents(ctx, scope.Project, row.NativeID, attempt.ID, 0, 1)
-		if err != nil {
-			return err
-		}
-		if len(start) == 0 {
-			return nil
-		}
-		after = start[0].Sequence
 		reader, ok := r.(eventstore.WorkflowTransitionReader)
 		if !ok {
 			return hubapi.NativeRunEventStorageUnavailable()
@@ -145,11 +202,14 @@ func (s *Service) recoveryPageQuestion(ctx context.Context, scope hubscope.Nativ
 		}
 	}
 	for _, record := range page.comments {
+		if clearedAudit.after != 0 && (record.row.Sequence <= clearedAudit.after || record.row.ActorKind != "runner" || record.row.ActorPrincipalID != clearedAudit.runner || record.row.ProvenanceProvider != nil) {
+			continue
+		}
 		comment, err := s.hydrateCommentRecord(ctx, record.row, record.version)
 		if err != nil {
 			return false, err
 		}
-		question := claimapi.RecordedWorkpadQuestion(comment.Body) || clearedAudit.action != "" && typedWorkerHumanAction(comment.Body)
+		question := workerHumanAction(comment.Body) != ""
 		if question && !clearedAudit.matchesComment(record.row, comment.Body) {
 			return true, nil
 		}

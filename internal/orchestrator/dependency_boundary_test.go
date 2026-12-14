@@ -132,8 +132,8 @@ func TestDependencyRetryPreservesParks(t *testing.T) {
 	if !state.Retry[issue.ID].DueAt.Equal(now) {
 		t.Fatal("negative delay not bounded")
 	}
-	state.Blocked[issue.ID] = Blocked{Issue: issue, Reason: "repeated_failure_circuit_breaker"}
-	p.parkBudgetHardHold(&state, issue.ID)
+	state.Blocked[issue.ID] = Blocked{Issue: issue, Source: BlockedSourceOperatorStop}
+	p.rescheduleRetry(&state, state.Retry[issue.ID], now, dispatchSkipBudgetHardHold, false)
 	if _, ok := state.Blocked[issue.ID]; !ok {
 		t.Fatal("budget hold discarded independent park")
 	}
@@ -257,7 +257,6 @@ func TestDependencyCompletionDoesNotBypassDispatchRefusals(t *testing.T) {
 		}},
 		{name: "draining", lane: "Todo", want: dispatchIssueFailureDraining, prepare: func(_ *Orchestrator, s *State) { s.Draining = true }},
 		{name: "tracker unavailable", lane: "Todo", want: dispatchIssueFailureTrackerUnavailable, prepare: func(_ *Orchestrator, s *State) { s.TrackerUnavailable = &TrackerCondition{} }},
-		{name: "CI unavailable", lane: "Merging", want: dispatchIssueFailureCIUnavailable, prepare: func(_ *Orchestrator, s *State) { s.CIUnavailable = &CICondition{} }},
 		{name: "host full", lane: "In Progress", want: dispatchIssueFailureWorkerHostUnavailable, prepare: func(o *Orchestrator, s *State) {
 			o.cfg.WorkerHosts = []string{"one"}
 			o.cfg.MaxConcurrentAgentsPerHost = 1

@@ -17,7 +17,7 @@ import (
 
 type Pools struct{ reader, writer *pgxpool.Pool }
 
-const statementCacheCapacity = 512
+const statementCacheCapacity = 128
 
 func Configure(config *pgxpool.Config) {
 	config.ConnConfig.DefaultQueryExecMode = pgx.QueryExecModeCacheStatement

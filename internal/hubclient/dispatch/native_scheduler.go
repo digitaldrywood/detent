@@ -90,21 +90,18 @@ func (s *Scheduler) Heartbeat(ctx context.Context) error {
 		s.mu.Unlock()
 	}
 	for _, source := range s.nativeProjectSnapshot() {
-		if err := s.heartbeatNativeMachine(ctx, source, projectOwner, false); err != nil {
+		if err := s.heartbeatNativeMachine(ctx, source, projectOwner, false, true); err != nil {
 			result = errors.Join(result, err)
-			continue
 		}
-		_, err := s.reconnectNativeClaims(ctx, nil, source, 0)
-		result = errors.Join(result, err)
 	}
 	return result
 }
 
 func (s *Scheduler) ensureNativeMachine(ctx context.Context, source *NativeConnector) error {
-	return s.heartbeatNativeMachine(ctx, source, nil, true)
+	return s.heartbeatNativeMachine(ctx, source, nil, true, false)
 }
 
-func (s *Scheduler) heartbeatNativeMachine(ctx context.Context, source *NativeConnector, projectOwner func(context.Context, string, *runnerauth.ProjectConfigurationRequest) runnerauth.ProjectConfiguration, requireProviderReports bool) error {
+func (s *Scheduler) heartbeatNativeMachine(ctx context.Context, source *NativeConnector, projectOwner func(context.Context, string, *runnerauth.ProjectConfigurationRequest) runnerauth.ProjectConfiguration, requireProviderReports bool, runtimeHeartbeat bool) error {
 	if s.controlPaused.Load() {
 		return nil
 	}
@@ -143,8 +140,16 @@ func (s *Scheduler) heartbeatNativeMachine(ctx context.Context, source *NativeCo
 	last := s.nativeHeartbeats[project]
 	lastReportErr := s.providerReportErr[project]
 	owner := s.updateOwner
+	runtimeHeartbeatOnly := s.updateOnHeartbeat
 	s.mu.Unlock()
 	if ownerView == nil && !last.IsZero() && now.Before(last.Add(s.heartbeatInterval)) && (!requireProviderReports || lastReportErr == nil) {
+		heartbeat.Unlock()
+		locked = false
+		if runtimeHeartbeat && runtimeHeartbeatOnly && owner != nil {
+			if request := s.client.UpdateRequest(); request != nil {
+				owner(ctx, request)
+			}
+		}
 		return nil
 	}
 	var update *runnerauth.UpdateObservation
@@ -371,7 +376,7 @@ func (s *Scheduler) heartbeatNativeMachine(ctx context.Context, source *NativeCo
 	if reportErr != nil {
 		return reportErr
 	}
-	if updateSupported {
+	if updateSupported && (!runtimeHeartbeatOnly || runtimeHeartbeat) {
 		if request := s.client.UpdateRequest(); request != nil {
 			if applied := owner(ctx, request); applied != nil && (machine.Update == nil || applied.Revision != machine.Update.Revision || !reflect.DeepEqual(applied.Receipt, machine.Update.Receipt)) {
 				s.mu.Lock()
@@ -535,16 +540,7 @@ func (s *Scheduler) claimNative(ctx context.Context, source *NativeConnector, re
 }
 
 func (s *Scheduler) fetchNativeCandidate(ctx context.Context, request orchestrator.SchedulingRequest, source *NativeConnector) ([]connector.Issue, error) {
-	s.mu.Lock()
-	s.nativeFetches++
-	s.mu.Unlock()
-	s.syncLeaseHold(ctx)
-	defer func() {
-		s.mu.Lock()
-		s.nativeFetches--
-		s.mu.Unlock()
-		s.syncLeaseHold(ctx)
-	}()
+	defer s.holdNativeFetch(ctx)()
 	if err := s.PrepareProject(ctx, request.ProjectID); err != nil {
 		return nil, errors.Join(orchestrator.ErrSchedulingUnavailable, err)
 	}
@@ -552,8 +548,12 @@ func (s *Scheduler) fetchNativeCandidate(ctx context.Context, request orchestrat
 		return nil, schedulingError(err)
 	}
 	if len(request.DispatchPriorityByState) != 0 || len(request.DispatchPriorityByLabel) != 0 || request.PrioritizeUnblockers {
-		if err := source.NativeClient().Negotiate(ctx, tracker.NativeDispatchPriorityCapability); err != nil {
+		supported, err := source.NativeClient().HubFeature(ctx, tracker.NativeDispatchPriorityCapability)
+		if err != nil {
 			return nil, schedulingError(err)
+		}
+		if !supported {
+			request.DispatchPriorityByState, request.DispatchPriorityByLabel, request.PrioritizeUnblockers = nil, nil, false
 		}
 	}
 	if request.LandingCapacity > 0 {
@@ -613,17 +613,19 @@ func (s *Scheduler) fetchNativeCandidate(ctx context.Context, request orchestrat
 	if request.CandidateLimit > 0 {
 		limit = min(limit, request.CandidateLimit)
 	}
-	leases, err := s.reconnectNativeClaims(ctx, &request, source, limit)
+	leases, err := s.reconnectNativeClaims(ctx, request, source, limit)
 	if err != nil {
 		return nil, schedulingError(err)
 	}
+	var hydrated claim.Result
+	preview := false
 	reconnecting := len(leases) > 0
 	if reconnecting {
 		err = nil
-	} else if !source.NativeClient().ClaimHint() {
+	} else if len(request.Filter.Assignees) == 0 && !source.NativeClient().ClaimHint() {
 		return nil, nil
 	} else {
-		preview := s.providerReports != nil || request.CandidateReady != nil
+		preview = s.providerReports != nil || request.CandidateReady != nil
 		combinedPreview := false
 		if s.client.Enrolled() && preview {
 			combinedPreview, err = source.NativeClient().HubFeature(ctx, tracker.NativeClaimPreviewCapacityCapability)
@@ -647,7 +649,7 @@ func (s *Scheduler) fetchNativeCandidate(ctx context.Context, request orchestrat
 			}
 		}
 		if preview {
-			leases, err = s.claimPreviewCandidates(ctx, request, source, claimRequest, limit, combinedPreview)
+			hydrated, err = s.claimPreviewCandidates(ctx, request, source, claimRequest, combinedPreview)
 		} else {
 			for len(leases) < limit {
 				if len(leases) > 0 {
@@ -673,9 +675,15 @@ func (s *Scheduler) fetchNativeCandidate(ctx context.Context, request orchestrat
 	if nativeAdmissionCapacityFull(err) || nativeAdmissionProviderWait(err) {
 		err = nil
 	}
-	hydrated, err := claim.Hydrate(ctx, nativeAdmissionSource{scheduler: s, source: source}, leases, reconnecting, err)
-	if err != nil {
-		return nil, err
+	if preview {
+		if err != nil {
+			return nil, schedulingError(err)
+		}
+	} else {
+		hydrated, err = claim.Hydrate(ctx, nativeAdmissionSource{scheduler: s, source: source}, leases, reconnecting, err)
+		if err != nil {
+			return nil, err
+		}
 	}
 	issues := make([]connector.Issue, 0, len(hydrated.Candidates))
 	claims := make([]nativeClaim, 0, len(hydrated.Candidates))
@@ -693,7 +701,7 @@ func (s *Scheduler) fetchNativeCandidate(ctx context.Context, request orchestrat
 		previous := s.nativeClaims[issueID]
 		previous.signalLeaseChange()
 		s.nativeClaims[issueID] = claim
-		s.claimPolicies[issueID] = claimPolicy{project: request.ProjectID, repository: request.Repository, descriptor: request.Policy}
+		s.claimPolicies[issueID] = claimPolicy{project: request.ProjectID, descriptor: request.Policy}
 		claim.source.NativeClient().Transport().RememberLease(claim.source.NativeClient().Scope(), tracker.NativeWorkItemID(issueID), claim.lease)
 	}
 	s.mu.Unlock()
@@ -784,8 +792,8 @@ func (s *Scheduler) reconcileReleasedExecution(ctx context.Context, source *Nati
 	return nil
 }
 
-func (s *Scheduler) reconnectNativeClaims(ctx context.Context, request *orchestrator.SchedulingRequest, source *NativeConnector, limit int) ([]tracker.NativeLease, error) {
-	if s.client.Enrollment() == nil {
+func (s *Scheduler) reconnectNativeClaims(ctx context.Context, request orchestrator.SchedulingRequest, source *NativeConnector, limit int) ([]tracker.NativeLease, error) {
+	if limit <= 0 || s.client.Enrollment() == nil {
 		return nil, nil
 	}
 	slots := s.client.ClaimSlots()
@@ -812,34 +820,14 @@ func (s *Scheduler) reconnectNativeClaims(ctx context.Context, request *orchestr
 	if !pending {
 		return nil, nil
 	}
-	s.mu.Lock()
-	s.nativeFetches++
-	s.mu.Unlock()
-	s.syncLeaseHold(ctx)
-	defer func() {
-		s.mu.Lock()
-		s.nativeFetches--
-		s.mu.Unlock()
-		s.syncLeaseHold(ctx)
-	}()
 	var owner runnerauth.Runner
 	path := "/api/v2/organizations/" + string(file.Identity.OrganizationID) + "/runners/" + file.Identity.RunnerID + "/routing"
 	if err := s.client.Request(ctx, http.MethodGet, path, nil, &owner); err != nil {
 		return nil, err
 	}
-	var policyID string
-	if request != nil {
-		policyID = request.Policy.ID
-	} else {
-		approval, err := source.NativeClient().ProjectPolicy(ctx)
-		if err != nil {
-			return nil, err
-		}
-		policyID = approval.Policy.ID
-	}
 	var leases []tracker.NativeLease
 	for _, held := range owner.Leases {
-		if held.ProjectID != source.NativeClient().ProjectID() || held.Policy.ID != policyID || len(held.Exclusions) != 0 {
+		if held.ProjectID != source.NativeClient().ProjectID() || held.Policy.ID != request.Policy.ID || len(held.Exclusions) != 0 {
 			continue
 		}
 		s.mu.Lock()
@@ -863,20 +851,22 @@ func (s *Scheduler) reconnectNativeClaims(ctx context.Context, request *orchestr
 			interrupted = interrupted || attempt.Status == "interrupted"
 			adopted = adopted || attempt.Status != "running" && attempt.Status != "interrupted"
 		}
-		if adopted || request == nil && !interrupted {
+		if adopted {
+			continue
+		}
+		candidate := issueFromNative(recovery.Issue)
+		if request.CandidateKnownWait != nil && request.CandidateKnownWait(candidate) ||
+			request.CandidateReady != nil && !request.CandidateReady(ctx, candidate) {
 			continue
 		}
 		renewable := *recovery.ContinuationEligible
 		if renewable && !interrupted {
-			renewable, err = s.nativeClaimRenewable(ctx, nativeClaim{source: source, lease: tracker.NativeLease{ID: held.ID, WorkItemID: held.WorkItemID, FencingToken: held.FencingToken}, recovery: recovery})
+			renewable, err = s.nativeClaimRenewable(ctx, nativeClaim{source: source, lease: tracker.NativeLease{ID: held.ID, WorkItemID: held.WorkItemID, FencingToken: held.FencingToken}, recovery: recovery, deadline: held.ExpiresAt})
 			if err != nil {
 				return nil, err
 			}
 		}
 		if !renewable {
-			if request == nil {
-				continue
-			}
 			if err := source.NativeClient().ReleaseAttempt(ctx, tracker.NativeLease{ID: held.ID, FencingToken: held.FencingToken}, "cancelled", true); err != nil && !nativeLeaseLost(err) {
 				return nil, err
 			}
@@ -889,9 +879,6 @@ func (s *Scheduler) reconnectNativeClaims(ctx context.Context, request *orchestr
 		if err != nil {
 			return nil, err
 		}
-		if request == nil || request.CandidateKnownWait != nil && request.CandidateKnownWait(issueFromNative(recovery.Issue)) {
-			continue
-		}
 		leases = append(leases, lease)
 		if len(leases) == limit {
 			break
@@ -901,14 +888,11 @@ func (s *Scheduler) reconnectNativeClaims(ctx context.Context, request *orchestr
 }
 
 func (s *Scheduler) renewNativeClaim(ctx context.Context, issueID string, claim nativeClaim, landingCapacity int) (orchestrator.Claimed, error) {
-	if claim.lost {
+	s.mu.Lock()
+	pinned := s.claimPolicies[issueID]
+	s.mu.Unlock()
+	if claim.lost || pinned.descriptor.ID != claim.lease.PolicyID || s.nativeProject(pinned.project) != claim.source {
 		return orchestrator.Claimed{}, s.nativeClaimError(ctx, issueID, claim.lease.FencingToken, orchestrator.ErrSchedulingClaimLost)
-	}
-	if err := s.checkClaimPolicyApproval(ctx, issueID, claim.lease.PolicyID); err != nil {
-		return orchestrator.Claimed{}, s.nativeClaimError(ctx, issueID, claim.lease.FencingToken, err)
-	}
-	if err := s.ensureNativeMachine(ctx, claim.source); err != nil {
-		return orchestrator.Claimed{}, s.nativeClaimError(ctx, issueID, claim.lease.FencingToken, err)
 	}
 	renewable, err := s.nativeClaimRenewable(ctx, claim)
 	if err != nil {
@@ -925,9 +909,6 @@ func (s *Scheduler) renewNativeClaim(ctx context.Context, issueID string, claim 
 	renewed, ok := s.applyNativeLeaseRenewal(issueID, renewStarted, claim.lease, lease, false)
 	if !ok {
 		return orchestrator.Claimed{}, orchestrator.ErrSchedulingClaimLost
-	}
-	if err := s.checkClaimRunner(ctx, issueID, claim.lease.PolicyID); err != nil {
-		return orchestrator.Claimed{}, s.nativeClaimError(ctx, issueID, claim.lease.FencingToken, err)
 	}
 	return renewed, nil
 }
@@ -982,6 +963,9 @@ func (s *Scheduler) nativeClaimRenewable(ctx context.Context, claim nativeClaim)
 	localWorker := false
 	if execution := claim.execution; execution != nil {
 		state, err := execution.ClaimState(ctx)
+		if errors.Is(err, orchestrator.ErrSchedulingClaimAwaitingDelivery) && !s.now().Before(claim.deadline) {
+			return false, nil
+		}
 		if state.Override < 0 && errors.Is(err, runner.ErrExecutionAuthorityUnavailable) {
 			return false, errors.Join(orchestrator.ErrSchedulingClaimLost, err)
 		}
@@ -1003,8 +987,8 @@ func (s *Scheduler) nativeClaimRenewable(ctx context.Context, claim nativeClaim)
 			}
 		}
 	}
-	if observation == nil || observation.LocalAttemptID == 0 || observation.Generation == 0 {
-		return true, nil
+	if observation == nil {
+		return claim.deadline.IsZero() || s.now().Before(claim.deadline), nil
 	}
 	if observation.Phase == "completed" {
 		return false, nil
@@ -1012,7 +996,13 @@ func (s *Scheduler) nativeClaimRenewable(ctx context.Context, claim nativeClaim)
 	if localWorker && observation.WorkerLaunch != nil {
 		return false, nil
 	}
-	return !observation.HeartbeatAt.IsZero() && s.now().Sub(observation.HeartbeatAt) < s.leaseTTL, nil
+	if !observation.HeartbeatAt.IsZero() {
+		return s.now().Sub(observation.HeartbeatAt) < s.leaseTTL, nil
+	}
+	if observation.LocalAttemptID == 0 || observation.Generation == 0 {
+		return claim.deadline.IsZero() || s.now().Before(claim.deadline), nil
+	}
+	return false, nil
 }
 
 func (s *Scheduler) nativeClaimError(ctx context.Context, issueID string, token tracker.FencingToken, err error) error {

@@ -48,7 +48,6 @@ var (
 	hubOperatorResult         = runnerops.OperatorResult
 	scopeHostUsage            = runnerops.ScopeHostUsage
 	scopeProviderUsage        = runnerops.ScopeProviderUsage
-	runnerFromFleetRecord     = runnerops.RunnerFromFleetRecord
 	tenantFleetProviderViews  = runnerops.TenantFleetProviderViews
 )
 
@@ -80,6 +79,10 @@ type releasedExecutionCursorKey struct {
 	organization tracker.OrganizationID
 	project      tracker.ProjectID
 	runner       string
+}
+
+func (s *Service) runnerFromFleetRecord(record runnerstore.FleetRecord, now time.Time, urgent runnerstore.UrgentUpdate) runnerauth.Runner {
+	return runnerfleet.FromRecord(record, now, urgent, s.config.Version)
 }
 
 func (s *Service) runnerOps() *runnerops.Service {
@@ -185,6 +188,7 @@ func (s *Service) runnerOps() *runnerops.Service {
 			return s.reserveNativeLandingRenewal(ctx, w, scope, &nativeLandingRenewal{lease: p.Lease, prepared: p.Prepared}, lease, capacity)
 		},
 		CheckLegacyLeaseSelector: s.checkLegacyLeaseSelector,
+		ReadAttemptRun:           s.readNativeAttemptRunTenant,
 		ReadNativeRunCommand:     s.readNativeRunCommand,
 		WriteNativeRunCommand:    s.writeNativeRunCommand,
 		ValidateHumanLease: func(ctx context.Context, r tenantstore.Reader, authority *NativeLeaseAuthority) error {

@@ -369,16 +369,19 @@ func testPlacementOps(h *hubfixture.Hub) *projectops.PlacementService {
 			return decision, err
 		},
 		ProjectRecordModel: func(_ context.Context, settings projectstore.Settings, _ ...policystore.OrganizationModels) (projectsettings.ModelSelection, error) {
-			defaults := workflowconfig.SolFirstModelSelection()
-			defaults.Preset = nil
-			defaults.NormalModel = new("gpt-6.1-sol")
-			defaults.Levels = map[string]workflowconfig.ModelSelectionDefaults{
-				"normal":       {Model: new("normal"), Effort: new("high")},
-				"complex":      {Model: new("normal"), Effort: new("high")},
-				"very_complex": {Model: new("complex"), Effort: new("medium")},
+			defaults := workflowconfig.ModelSelection{
+				Enabled: new(true),
+				Stages: map[string]workflowconfig.ModelSelectionStage{
+					"plan":           {Model: new("gpt-6-astra"), Effort: new("low")},
+					"code":           {Model: new("gpt-6.1-sol"), Effort: new("high")},
+					"rework":         {Model: new("gpt-6.1-sol"), Effort: new("high")},
+					"merge":          {Model: new("gpt-6.1-sol"), Effort: new("high")},
+					"review":         {Effort: new("high")},
+					"validator":      {Model: new("gpt-6-astra"), Effort: new("medium")},
+					"routine":        {Model: new("gpt-6.1-sol"), Effort: new("high")},
+					"security_audit": {Model: new("gpt-6.1-sol"), Effort: new("high")},
+				},
 			}
-			defaults.Stages["plan"] = workflowconfig.ModelSelectionStage{IssueComplexity: new(false), Model: new("complex"), Effort: new("low")}
-			defaults.Stages["validator"] = workflowconfig.ModelSelectionStage{IssueComplexity: new(false), Model: new("complex"), Effort: new("medium")}
 			return projectsettings.ModelSelection{
 				Revision:  tracker.Revision(settings.ModelRevision),
 				Effective: workflowconfig.ResolveCloudModelSelection(defaults, workflowconfig.ModelSelection{}),

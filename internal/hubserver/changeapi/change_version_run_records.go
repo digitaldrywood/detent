@@ -18,14 +18,15 @@ import (
 var errNoChangeVersionRun = errors.New("change version has no source run")
 
 type PreparedVersionRun struct {
-	authority VersionRunAuthority
-	attempt   leasestore.Attempt
-	event     eventstore.Event
-	lease     leasestore.Lease
-	workItem  corestore.WorkItem
-	diff      *leasestore.AttemptDiff
-	sessionID int64
-	machineID string
+	authority      VersionRunAuthority
+	attempt        leasestore.Attempt
+	event          eventstore.Event
+	lease          leasestore.Lease
+	workItem       corestore.WorkItem
+	diff           *leasestore.AttemptDiff
+	currentVersion *tracker.ChangeVersion
+	sessionID      int64
+	machineID      string
 }
 
 func (s *VersionPublication) PrepareChangeVersionRun(ctx context.Context, scope hubscope.NativeScope, change tracker.ChangeRequest, request tracker.PublishChangeVersion) (*PreparedVersionRun, error) {
@@ -41,6 +42,7 @@ func (s *VersionPublication) PrepareChangeVersionRun(ctx context.Context, scope 
 	prepared := &PreparedVersionRun{sessionID: -1}
 	var event eventstore.Event
 	var currentVersionRow *eventstore.Version
+	var sameHeadEmpty bool
 	err := s.deps.Repository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
 		var err error
 		prepared.workItem, err = r.WorkItem(ctx, scope.Project, change.WorkItemID)
@@ -80,11 +82,11 @@ func (s *VersionPublication) PrepareChangeVersionRun(ctx context.Context, scope 
 			if err != nil {
 				return err
 			}
-			sameHeadEmpty := diff.BaseSHA == diff.HeadSHA && diff.HeadSHA == request.HeadSHA && diff.FileCount == 0 && !diff.Truncated && change.CurrentVersion != "" && request.ExpectedVersionID == change.CurrentVersion
+			sameHeadEmpty = diff.BaseSHA == diff.HeadSHA && diff.HeadSHA == request.HeadSHA && diff.FileCount == 0 && !diff.Truncated && change.CurrentVersion != "" && request.ExpectedVersionID == change.CurrentVersion
 			if diff.OrganizationID != scope.Organization || diff.AttemptID != request.AttemptID || diff.WorkItemID != change.WorkItemID || diff.IssueID != prepared.workItem.ID || (diff.BaseSHA != request.BaseSHA && !sameHeadEmpty) || diff.HeadSHA != request.HeadSHA || diff.Producer.ID != request.AttemptID || diff.Producer.RunnerID != scope.Credential.Runner.RunnerID || diff.Producer.LeaseID != request.LeaseID || diff.Producer.FencingToken != request.FencingToken {
 				return s.deps.ExecutionConflict("Version source must match the publishing attempt's persisted final diff")
 			}
-			if sameHeadEmpty {
+			if change.CurrentVersion != "" && request.ExpectedVersionID == change.CurrentVersion {
 				row, err := r.Version(ctx, change.ID, change.CurrentVersion)
 				if err != nil {
 					return err
@@ -104,9 +106,10 @@ func (s *VersionPublication) PrepareChangeVersionRun(ctx context.Context, scope 
 		if err != nil {
 			return nil, err
 		}
-		if currentVersion.ID != change.CurrentVersion || currentVersion.HeadSHA != request.HeadSHA || currentVersion.BaseSHA != request.BaseSHA || currentVersion.BaseSHA == currentVersion.HeadSHA {
+		if sameHeadEmpty && (currentVersion.ID != change.CurrentVersion || currentVersion.HeadSHA != request.HeadSHA || currentVersion.BaseSHA != request.BaseSHA || currentVersion.BaseSHA == currentVersion.HeadSHA) {
 			return nil, s.deps.ExecutionConflict("Version source must match the publishing attempt's persisted final diff")
 		}
+		prepared.currentVersion = &currentVersion
 	}
 	payload, err := content.Event(ctx, event)
 	if err != nil {

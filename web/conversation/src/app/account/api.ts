@@ -567,11 +567,6 @@ export function makeAccountApi(options: AccountApiOptions) {
       }
     },
     runnerRouting: (runner: string) => send(Schema.Record(Schema.String, Schema.Unknown), "GET", `${base}/runners/${encodeURIComponent(runner)}/routing`),
-    /**
-     * Routing is a read-modify-write: only the tags come from the form, and
-     * the revision is re-read immediately before the write because a hosted
-     * conflict cannot be recovered from its own response.
-     */
     setRunnerRouting: (input: {
       scope?: "projects" | "organization";
       projectRanks?: Readonly<Record<string, number>>;
@@ -579,11 +574,11 @@ export function makeAccountApi(options: AccountApiOptions) {
       idempotencyKey?: string;
       runner: string;
       revision: number;
-      displayName: string;
-      tags: readonly string[];
-      state: string;
-      capacityLimit: number;
-      projectIds: readonly string[];
+      displayName?: string;
+      tags?: readonly string[];
+      state?: string;
+      capacityLimit?: number;
+      projectIds?: readonly string[];
       isolationTier?: string;
       hostServices?: readonly string[];
       availability?: RunnerRouting["availability"];
@@ -597,7 +592,8 @@ export function makeAccountApi(options: AccountApiOptions) {
         project_ids: input.projectIds,
         ...(input.scope !== undefined ? { scope: input.scope } : {}),
         ...(input.projectRanks !== undefined ? { project_ranks: input.projectRanks } : {}),
-        ...(input.projectCapacityLimits != null ? { project_capacity_limits: input.projectCapacityLimits, idempotency_key: input.idempotencyKey ?? crypto.randomUUID() } : {}),
+        ...(input.projectCapacityLimits != null ? { project_capacity_limits: input.projectCapacityLimits } : {}),
+        ...(input.idempotencyKey !== undefined ? { idempotency_key: input.idempotencyKey } : input.projectCapacityLimits != null ? { idempotency_key: crypto.randomUUID() } : {}),
         ...(input.isolationTier !== undefined ? { isolation_tier: input.isolationTier } : {}),
         ...(input.hostServices !== undefined ? { host_services: input.hostServices } : {}),
         ...(input.availability !== undefined ? { availability: input.availability } : {}),

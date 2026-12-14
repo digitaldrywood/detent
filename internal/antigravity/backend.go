@@ -31,8 +31,10 @@ type Options struct {
 }
 
 type AgentBackend struct {
-	options       Options
-	toolDirectory string
+	options                     Options
+	toolDirectory               string
+	emptyConversationIDAttempts int
+	retryWait                   func(context.Context, time.Duration) error
 }
 
 var _ runner.AgentBackend = (*AgentBackend)(nil)
@@ -57,9 +59,10 @@ func (*AgentBackend) VerifyResume(context.Context, runner.AgentProcessRequest, r
 }
 
 type infrastructureError struct {
-	err      error
-	startup  bool
-	provider bool
+	err                 error
+	startup             bool
+	provider            bool
+	emptyConversationID bool
 }
 
 func (e *infrastructureError) Error() string { return e.err.Error() }

@@ -46,6 +46,8 @@ import { allProjectsLabel } from "../lib/projectScope.ts";
 import { useUiStateStore } from "../../uiStateStore.ts";
 import { sidebarProjectScopeKey } from "../adapters/shell.ts";
 import { prefetchIssue } from "./lib/issueQuery.ts";
+import { useQuery } from "../lib/queryCache.ts";
+import { actorToMemberOption, memberToMemberOption, mergeMemberOptions, type MemberOption } from "./lib/issuePickers.ts";
 
 const HOVER_INTENT_MS = 150;
 
@@ -283,6 +285,22 @@ export function WorkBoard({ projectId, savedView }: { projectId: string | null; 
       : (board.project?.name ?? projects.get(projectId) ?? projectId);
   const laneNames = board.lanes.map((lane) => lane.name);
   const visible = board.lanes.filter((lane) => laneVisible(view, lane));
+  const viewerMember = React.useMemo(
+    () => actorToMemberOption(accountBootstrap?.actor),
+    [accountBootstrap?.actor],
+  );
+  const membersQuery = useQuery<readonly MemberOption[]>(
+    accountBootstrap?.organization.id ? ["work-members", accountBootstrap.organization.id] : null,
+    async () =>
+      (await accountApi.members()).members
+        .filter((member) => member.status === "active" && member.email.trim().length > 0)
+        .map(memberToMemberOption),
+    { staleTime: 60_000 },
+  );
+  const members = React.useMemo(
+    () => mergeMemberOptions(viewerMember, membersQuery.data ?? []),
+    [viewerMember, membersQuery.data],
+  );
   const noProjects = client.bootstrap.projects.length === 0;
   // A project board creates into its own project only; the all-projects board
   // into any project the reader can write to.
@@ -487,6 +505,7 @@ export function WorkBoard({ projectId, savedView }: { projectId: string | null; 
             loading={board.loading}
             onLoadMore={board.loadMore}
             showProject={projectId === null}
+            members={members}
             onOpen={open}
             onIntent={intent}
             onIntentEnd={intentEnd}
@@ -509,6 +528,7 @@ export function WorkBoard({ projectId, savedView }: { projectId: string | null; 
                   items={items.filter((item) => item.state === lane.name)}
                   total={lane.name.toLowerCase() === "backlog" ? board.backlogTotal : board.totals?.lanes[lane.name] ?? (board.totals === null ? undefined : 0)}
                   showProject={projectId === null}
+                  members={members}
                   onOpen={open}
                   onIntent={intent}
                   onIntentEnd={intentEnd}

@@ -157,6 +157,14 @@ func (s State) UnsettledWork() int {
 	return len(ids)
 }
 
+func (s State) DeferredCompletionsCount() int {
+	return len(s.deferredCompletions)
+}
+
+func (s State) PendingClaimReleasesCount() int {
+	return len(s.pendingClaimReleases)
+}
+
 type Running struct {
 	Compute                     *compute.Usage
 	TokenUSD                    float64
@@ -208,7 +216,6 @@ type Running struct {
 	ForgeProbeHost              string
 	ForgeWriteCompleted         bool
 	ModelPermitExempt           bool
-	CIStopRequested             bool
 	CompletionOwnershipReleased bool
 	CompletionLane              string
 	CompletionWorkpadURL        string

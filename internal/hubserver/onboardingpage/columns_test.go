@@ -19,38 +19,42 @@ func TestLayoutProjectLegacyEmptyRunnerCheckOnly(t *testing.T) {
 
 	encoded := layout.Values(want)
 
-	checkOnlyIdx := -1
-	for i, col := range layout.Columns {
-		if col.Name == "page_runners_item_runner_check_only" {
-			checkOnlyIdx = i
-			break
-		}
-	}
-	if checkOnlyIdx < 0 {
-		t.Fatal("page_runners_item_runner_check_only column not found in layout")
-	}
+	for _, columnName := range []string{"page_runners_item_runner_check_only", "page_runners_item_runner_antigravity_home"} {
+		t.Run(columnName, func(t *testing.T) {
+			legacyIdx := -1
+			for i, col := range layout.Columns {
+				if col.Name == columnName {
+					legacyIdx = i
+					break
+				}
+			}
+			if legacyIdx < 0 {
+				t.Fatalf("%s column not found in layout", columnName)
+			}
 
-	scanPtrs := make([]any, len(encoded))
-	for i, v := range encoded {
-		ptr := reflect.New(reflect.TypeOf(v))
-		if i == checkOnlyIdx {
-			ptr.Elem().Set(reflect.MakeSlice(reflect.TypeOf(v), 0, 0))
-		} else {
-			ptr.Elem().Set(reflect.ValueOf(v))
-		}
-		scanPtrs[i] = ptr.Interface()
-	}
+			scanPtrs := make([]any, len(encoded))
+			for i, v := range encoded {
+				ptr := reflect.New(reflect.TypeOf(v))
+				if i == legacyIdx {
+					ptr.Elem().Set(reflect.MakeSlice(reflect.TypeOf(v), 0, 0))
+				} else {
+					ptr.Elem().Set(reflect.ValueOf(v))
+				}
+				scanPtrs[i] = ptr.Interface()
+			}
 
-	got, err := layout.Project(scanPtrs)
-	if err != nil {
-		t.Fatalf("Project() with legacy empty check_only column error = %v", err)
-	}
-	if len(got.Runners) != 2 {
-		t.Fatalf("len(got.Runners) = %d, want 2", len(got.Runners))
-	}
-	for i, entry := range got.Runners {
-		if entry.Runner.DisplayName != want.Runners[i].Runner.DisplayName || entry.Runner.CheckOnly {
-			t.Fatalf("runner[%d] = {DisplayName:%q CheckOnly:%v}, want {DisplayName:%q CheckOnly:false}", i, entry.Runner.DisplayName, entry.Runner.CheckOnly, want.Runners[i].Runner.DisplayName)
-		}
+			got, err := layout.Project(scanPtrs)
+			if err != nil {
+				t.Fatalf("Project() with legacy empty %s column error = %v", columnName, err)
+			}
+			if len(got.Runners) != 2 {
+				t.Fatalf("len(got.Runners) = %d, want 2", len(got.Runners))
+			}
+			for i, entry := range got.Runners {
+				if entry.Runner.DisplayName != want.Runners[i].Runner.DisplayName || entry.Runner.CheckOnly || entry.Runner.AntigravityHome != "" {
+					t.Fatalf("runner[%d] = {DisplayName:%q CheckOnly:%v AntigravityHome:%q}, want {DisplayName:%q CheckOnly:false AntigravityHome:\"\"}", i, entry.Runner.DisplayName, entry.Runner.CheckOnly, entry.Runner.AntigravityHome, want.Runners[i].Runner.DisplayName)
+				}
+			}
+		})
 	}
 }

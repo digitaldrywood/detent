@@ -56,6 +56,8 @@ import { formatCount, formatUsd } from "../usage/usageFormat.ts";
 import { SETTINGS_HEADER_LINK_CLASSNAME, SettingsPageContainer, SettingsRow, SettingsSection } from "./settingsLayout.tsx";
 import { ProjectsSettings } from "./ProjectsSettings.tsx";
 export { ProjectsSettings } from "./ProjectsSettings.tsx";
+import { PrioritySettings } from "./PrioritySettings.tsx";
+export { PrioritySettings } from "./PrioritySettings.tsx";
 import { SpritesCard } from "../account/SpritesCard.tsx";
 import { SlackSettings } from "./SlackSettings.tsx";
 import { WhatsNewSettings } from "./WhatsNewSettings.tsx";
@@ -1097,6 +1099,8 @@ function SettingsBody({
       return <ProjectsSettings onNavigate={onNavigate} />;
     case "runners":
       return <RunnersSettings runnerId={runnerId} onNavigate={onNavigate} onRunnerName={onRunnerName} />;
+    case "priority":
+      return <PrioritySettings onNavigate={onNavigate} />;
     case "integrations":
       return <IntegrationsSettings />;
     case "mcp":

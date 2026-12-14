@@ -19,6 +19,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -350,7 +351,7 @@ func TestAntigravityProcess(t *testing.T) {
 			fmt.Fprintf(os.Stderr, "fixture second image mismatch: %q %v\n", string(second), err)
 			os.Exit(9)
 		}
-	} else if (mode == "tools" || mode == "tools_image" || mode == "tools_image_invalid") != (toolDirectory != "") {
+	} else if (mode == "tools" || mode == "tools_image" || mode == "tools_image_invalid" || mode == "empty_conversation_id_with_mcp") != (toolDirectory != "") {
 		fmt.Fprintln(os.Stderr, "fixture tool directory does not match the mode")
 		os.Exit(9)
 	}
@@ -365,6 +366,24 @@ func TestAntigravityProcess(t *testing.T) {
 	case "error_result":
 		send(map[string]any{"event": "result", "result": map[string]any{"conversation_id": "", "status": "ERROR", "error": "invalid model selection"}})
 		os.Exit(1)
+	case "empty_conversation_id":
+		fmt.Fprintln(os.Stderr, "error: failed to start conversation: backend returned an empty conversation id")
+		send(map[string]any{"event": "result", "result": map[string]any{"conversation_id": "", "status": "ERROR", "error": "failed to start conversation: backend returned an empty conversation id"}})
+		os.Exit(1)
+	case "empty_conversation_id_with_mcp":
+		if _, err := initializeWorkerToolSession(toolDirectory); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(10)
+		}
+		send(map[string]any{"event": "result", "result": map[string]any{"conversation_id": "", "status": "ERROR", "error": "failed to start conversation: backend returned an empty conversation id"}})
+		os.Exit(1)
+	case "empty_init_conversation_id":
+		send(map[string]any{"event": "init", "conversation_id": "   "})
+		os.Exit(0)
+	case "empty_conversation_id_after_init":
+		send(map[string]any{"event": "init", "conversation_id": "fixture-conversation", "init": map[string]any{"permission_mode": "always-proceed"}})
+		send(map[string]any{"event": "result", "result": map[string]any{"conversation_id": "fixture-conversation", "status": "ERROR", "error": "failed to start conversation: backend returned an empty conversation id"}})
+		os.Exit(1)
 	case "quota_result":
 		fmt.Fprintln(os.Stderr, "error: Individual quota reached. Please upgrade your subscription to increase your limits.")
 		send(map[string]any{"event": "result", "result": map[string]any{"conversation_id": "", "status": "ERROR", "error": "Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 59h23m22s."}})
@@ -377,6 +396,26 @@ func TestAntigravityProcess(t *testing.T) {
 		os.Exit(0)
 	case "truncated":
 		fmt.Fprint(os.Stdout, `{"event":"init","conversation_id":"fixture-conversation"}`)
+		os.Exit(0)
+	case "workspace_write":
+		if err := os.WriteFile("agent-turn-result.txt", []byte("agent-turn-1-completed"), 0o600); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(11)
+		}
+		send(map[string]any{"event": "init", "conversation_id": "fixture-conversation-turn-1", "init": map[string]any{"permission_mode": "always-proceed"}})
+		step(map[string]any{"conversation_id": "fixture-conversation-turn-1", "step_index": 0, "state": "DONE", "step_type": "agent_response", "text_delta": "wrote:agent-turn-1-completed\n"})
+		send(map[string]any{"event": "result", "result": map[string]any{"conversation_id": "fixture-conversation-turn-1", "status": "SUCCESS", "response": "wrote:agent-turn-1-completed\n"}})
+		os.Exit(0)
+	case "workspace_followup":
+		prior, err := os.ReadFile("agent-turn-result.txt")
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(11)
+		}
+		reply := "followup-observed:" + string(prior) + "\n"
+		send(map[string]any{"event": "init", "conversation_id": "fixture-conversation-turn-2", "init": map[string]any{"permission_mode": "always-proceed"}})
+		step(map[string]any{"conversation_id": "fixture-conversation-turn-2", "step_index": 0, "state": "DONE", "step_type": "agent_response", "text_delta": reply})
+		send(map[string]any{"event": "result", "result": map[string]any{"conversation_id": "fixture-conversation-turn-2", "status": "SUCCESS", "response": reply}})
 		os.Exit(0)
 	}
 	send(map[string]any{"event": "init", "conversation_id": "fixture-conversation", "init": map[string]any{"permission_mode": "always-proceed"}})
@@ -524,6 +563,64 @@ func callWorkerTool(directory, mode string) (string, error) {
 		return "", fmt.Errorf("fixture tool reply = %s", reply)
 	}
 	return "evidence-ok", nil
+}
+
+func initializeWorkerToolSession(directory string) (string, error) {
+	data, err := os.ReadFile(filepath.Join(directory, ".agents", "mcp_config.json"))
+	if err != nil {
+		return "", err
+	}
+	var config struct {
+		Servers map[string]struct {
+			URL     string            `json:"serverUrl"`
+			Headers map[string]string `json:"headers"`
+		} `json:"mcpServers"`
+	}
+	if err := json.Unmarshal(data, &config); err != nil {
+		return "", err
+	}
+	server, ok := config.Servers["detent"]
+	if !ok || server.URL == "" {
+		return "", errors.New("fixture tool config has no detent server")
+	}
+	session := ""
+	post := func(body string) error {
+		request, err := http.NewRequest(http.MethodPost, server.URL, strings.NewReader(body))
+		if err != nil {
+			return err
+		}
+		for key, value := range server.Headers {
+			request.Header.Set(key, value)
+		}
+		request.Header.Set("Content-Type", "application/json")
+		request.Header.Set("Accept", "application/json, text/event-stream")
+		if session != "" {
+			request.Header.Set("Mcp-Session-Id", session)
+		}
+		response, err := (&http.Client{Transport: &http.Transport{}}).Do(request)
+		if err != nil {
+			return err
+		}
+		defer response.Body.Close()
+		reply, err := io.ReadAll(response.Body)
+		if err != nil {
+			return err
+		}
+		if response.StatusCode >= 300 {
+			return fmt.Errorf("fixture MCP status %d: %s", response.StatusCode, reply)
+		}
+		if id := response.Header.Get("Mcp-Session-Id"); id != "" {
+			session = id
+		}
+		return nil
+	}
+	if err := post(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"fixture","version":"1"}}}`); err != nil {
+		return "", err
+	}
+	if err := post(`{"jsonrpc":"2.0","method":"notifications/initialized"}`); err != nil {
+		return "", err
+	}
+	return session, nil
 }
 
 func newRestrictedBackend(t *testing.T) *AgentBackend {
@@ -675,6 +772,496 @@ func TestBuildArgsEffortFlag(t *testing.T) {
 			}
 			if got := backend.effort(req); got != tc.wantReported {
 				t.Fatalf("effort(%q, %q) = %q, want %q", tc.model, tc.effort, got, tc.wantReported)
+			}
+		})
+	}
+}
+
+func TestRunTurnEmptyConversationIDRetry(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		modes          []string
+		withTools      bool
+		cancelOnWait   bool
+		wantAttempts   int
+		wantWaits      int
+		wantError      string
+		wantCapacity   bool
+		wantKind       string
+		wantFinalState string
+	}{
+		{
+			name:           "transient empty conversation id result recovers on retry",
+			modes:          []string{"empty_conversation_id", "success"},
+			wantAttempts:   2,
+			wantWaits:      1,
+			wantFinalState: runner.FinalStateCompleted,
+		},
+		{
+			name:           "transient empty conversation id with MCP session recovers on retry",
+			modes:          []string{"empty_conversation_id_with_mcp", "empty_conversation_id_with_mcp", "tools"},
+			withTools:      true,
+			wantAttempts:   3,
+			wantWaits:      2,
+			wantFinalState: runner.FinalStateCompleted,
+		},
+		{
+			name:           "transient empty init conversation id recovers on retry",
+			modes:          []string{"empty_init_conversation_id", "success"},
+			wantAttempts:   2,
+			wantWaits:      1,
+			wantFinalState: runner.FinalStateCompleted,
+		},
+		{
+			name:           "persistent empty conversation id exhausts retries and preserves startup classification",
+			modes:          []string{"empty_conversation_id", "empty_conversation_id", "empty_conversation_id", "empty_conversation_id"},
+			wantAttempts:   4,
+			wantWaits:      3,
+			wantError:      "antigravity turn ERROR: failed to start conversation: backend returned an empty conversation id",
+			wantCapacity:   true,
+			wantKind:       backendcapacity.StartupFailureKind,
+			wantFinalState: runner.FinalStateFailed,
+		},
+		{
+			name:           "non-empty-id startup error is not retried",
+			modes:          []string{"error_result", "success"},
+			wantAttempts:   1,
+			wantError:      "antigravity turn ERROR: invalid model selection",
+			wantCapacity:   true,
+			wantKind:       backendcapacity.StartupFailureKind,
+			wantFinalState: runner.FinalStateFailed,
+		},
+		{
+			name:           "empty conversation id after init is not retried",
+			modes:          []string{"empty_conversation_id_after_init", "success"},
+			wantAttempts:   1,
+			wantError:      "antigravity turn ERROR: failed to start conversation: backend returned an empty conversation id",
+			wantCapacity:   true,
+			wantFinalState: runner.FinalStateFailed,
+		},
+		{
+			name:           "context canceled during retry backoff stops immediately",
+			modes:          []string{"empty_conversation_id", "success"},
+			cancelOnWait:   true,
+			wantAttempts:   1,
+			wantWaits:      1,
+			wantError:      "context canceled",
+			wantCapacity:   false,
+			wantFinalState: "cancelled",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			home := t.TempDir()
+			attempts := 0
+			backend, err := NewAgentBackend(Options{Home: home, Provider: "google", Effort: "high", CommandFactory: func(ctx context.Context, args []string) *exec.Cmd {
+				mode := tc.modes[min(attempts, len(tc.modes)-1)]
+				attempts++
+				command := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestAntigravityProcess$", "--")
+				command.Args = append(command.Args, args...)
+				command.Env = append(os.Environ(), "DETENT_ANTIGRAVITY_FIXTURE="+mode, "DETENT_ANTIGRAVITY_EXPECTED_HOME="+home, "GOCOVERDIR="+t.TempDir())
+				return command
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+			defer cancel()
+			var waits []time.Duration
+			backend.retryWait = func(waitCtx context.Context, delay time.Duration) error {
+				waits = append(waits, delay)
+				if tc.cancelOnWait {
+					cancel()
+					return waitCtx.Err()
+				}
+				return nil
+			}
+			req := runner.AgentTurnRequest{
+				Workspace:        dir,
+				TempDir:          dir,
+				Model:            "fixture-model",
+				Prompt:           "hello\u2028world",
+				ToolInstructions: "use tools",
+				MaxTurns:         3,
+				Environment:      procgroup.Environment{Variables: map[string]string{"DETENT_ANTIGRAVITY_MARKER": "propagated"}},
+			}
+			var tools []runner.AgentTool
+			var toolCalls []runner.AgentToolCall
+			var handle runner.AgentToolHandler
+			if tc.withTools {
+				tools = []runner.AgentTool{{Name: "attach_evidence", Description: "Attach evidence", InputSchema: json.RawMessage(`{"type":"object","properties":{"note":{"type":"string"}}}`)}}
+				handle = func(_ context.Context, call runner.AgentToolCall) (runner.AgentToolResult, error) {
+					toolCalls = append(toolCalls, call)
+					return runner.AgentToolResult{Success: true, Content: `{"status":"evidence-ok"}`}, nil
+				}
+			}
+			var updates []runner.AgentUpdate
+			result, err := backend.RunTurnWithTools(ctx, req, tools, handle, func(update runner.AgentUpdate) error {
+				updates = append(updates, update)
+				return nil
+			})
+			if attempts != tc.wantAttempts {
+				t.Fatalf("attempts = %d, want %d (err=%v)", attempts, tc.wantAttempts, err)
+			}
+			if len(waits) != tc.wantWaits {
+				t.Fatalf("waits = %v, want %d waits", waits, tc.wantWaits)
+			}
+			for i, delay := range waits {
+				maxDelay := min(defaultEmptyConversationIDBaseWait<<i, defaultEmptyConversationIDMaxWait)
+				if delay < maxDelay/2 || delay > maxDelay {
+					t.Fatalf("wait[%d] = %s, want within [%s, %s]", i, delay, maxDelay/2, maxDelay)
+				}
+			}
+			completedUpdates := 0
+			lastCompletedStatus := ""
+			for _, u := range updates {
+				if u.Type == runner.AgentUpdateTurnCompleted {
+					completedUpdates++
+					lastCompletedStatus = u.Status
+				}
+			}
+			if completedUpdates != 1 || lastCompletedStatus != tc.wantFinalState {
+				t.Fatalf("TurnCompleted count=%d status=%q, want count=1 status=%q", completedUpdates, lastCompletedStatus, tc.wantFinalState)
+			}
+			if tc.wantError != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantError) {
+					t.Fatalf("error = %v, want %q", err, tc.wantError)
+				}
+				if got := backendcapacity.IsTransientOverload(err); got != tc.wantCapacity {
+					t.Fatalf("IsTransientOverload = %v, want %v: %v", got, tc.wantCapacity, err)
+				}
+				if tc.wantCapacity {
+					capacityErr, ok := backendcapacity.As(err)
+					if !ok || capacityErr.Details.Kind != tc.wantKind {
+						t.Fatalf("capacity error = %#v, %v; want kind %q", capacityErr, ok, tc.wantKind)
+					}
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("RunTurnWithTools() unexpected error: %v", err)
+			}
+			if result.SessionID != "fixture-conversation" {
+				t.Fatalf("SessionID = %q, want fixture-conversation", result.SessionID)
+			}
+			if tc.withTools && len(toolCalls) != 1 {
+				t.Fatalf("toolCalls = %d, want 1", len(toolCalls))
+			}
+		})
+	}
+}
+
+type sharedHomeSlotKey struct{}
+
+type sharedHomeTurnSpec struct {
+	modes          []string
+	barrierOnFirst bool
+	wantAttempts   int
+	wantWaits      int
+	wantSessionID  string
+	wantOutput     string
+}
+
+type sharedHomeWorkerSpec struct {
+	id         string
+	initial    *sharedHomeTurnSpec
+	overlapped sharedHomeTurnSpec
+}
+
+type sharedHomeTurnRecord struct {
+	attempts int
+	waits    []time.Duration
+	updates  []runner.AgentUpdate
+	result   runner.AgentTurnResult
+	err      error
+}
+
+func TestRunTurnSharedHomeEmptyConversationID(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		workers           []sharedHomeWorkerSpec
+		wantWorkspaceFile string
+		wantWorkspaceBody string
+	}{
+		{
+			name: "concurrent cold starts sharing one login recover from pre-init empty conversation id",
+			workers: []sharedHomeWorkerSpec{
+				{
+					id: "slot-0",
+					overlapped: sharedHomeTurnSpec{
+						modes:          []string{"success"},
+						barrierOnFirst: true,
+						wantAttempts:   1,
+						wantWaits:      0,
+						wantSessionID:  "fixture-conversation",
+						wantOutput:     "hello\u2028world\n",
+					},
+				},
+				{
+					id: "slot-1",
+					overlapped: sharedHomeTurnSpec{
+						modes:          []string{"empty_conversation_id", "success"},
+						barrierOnFirst: true,
+						wantAttempts:   2,
+						wantWaits:      1,
+						wantSessionID:  "fixture-conversation",
+						wantOutput:     "hello\u2028world\n",
+					},
+				},
+				{
+					id: "slot-2",
+					overlapped: sharedHomeTurnSpec{
+						modes:          []string{"empty_conversation_id", "success"},
+						barrierOnFirst: true,
+						wantAttempts:   2,
+						wantWaits:      1,
+						wantSessionID:  "fixture-conversation",
+						wantOutput:     "hello\u2028world\n",
+					},
+				},
+			},
+		},
+		{
+			name: "follow-up turn preserves completed first-turn workspace work across shared-login empty conversation id retry",
+			workers: []sharedHomeWorkerSpec{
+				{
+					id: "primary",
+					initial: &sharedHomeTurnSpec{
+						modes:         []string{"workspace_write"},
+						wantAttempts:  1,
+						wantWaits:     0,
+						wantSessionID: "fixture-conversation-turn-1",
+						wantOutput:    "wrote:agent-turn-1-completed\n",
+					},
+					overlapped: sharedHomeTurnSpec{
+						modes:          []string{"empty_conversation_id", "workspace_followup"},
+						barrierOnFirst: true,
+						wantAttempts:   2,
+						wantWaits:      1,
+						wantSessionID:  "fixture-conversation-turn-2",
+						wantOutput:     "followup-observed:agent-turn-1-completed\n",
+					},
+				},
+				{
+					id: "sibling",
+					overlapped: sharedHomeTurnSpec{
+						modes:          []string{"success"},
+						barrierOnFirst: true,
+						wantAttempts:   1,
+						wantWaits:      0,
+						wantSessionID:  "fixture-conversation",
+						wantOutput:     "hello\u2028world\n",
+					},
+				},
+			},
+			wantWorkspaceFile: "agent-turn-result.txt",
+			wantWorkspaceBody: "agent-turn-1-completed",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sharedHome := t.TempDir()
+			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+			defer cancel()
+
+			type turnKey struct {
+				worker string
+				phase  string
+			}
+
+			var mu sync.Mutex
+			specs := make(map[turnKey]sharedHomeTurnSpec)
+			records := make(map[turnKey]*sharedHomeTurnRecord)
+			workspaces := make(map[string]string, len(tc.workers))
+			barrierParticipants := 0
+			for _, w := range tc.workers {
+				workspaces[w.id] = t.TempDir()
+				if w.initial != nil {
+					key := turnKey{worker: w.id, phase: "initial"}
+					specs[key] = *w.initial
+					records[key] = &sharedHomeTurnRecord{}
+				}
+				key := turnKey{worker: w.id, phase: "overlapped"}
+				specs[key] = w.overlapped
+				records[key] = &sharedHomeTurnRecord{}
+				if w.overlapped.barrierOnFirst {
+					barrierParticipants++
+				}
+			}
+
+			barrierArrived := 0
+			barrierReleased := make(chan struct{})
+			t.Cleanup(func() {
+				cancel()
+			})
+
+			backend, err := NewAgentBackend(Options{
+				Home:     sharedHome,
+				Provider: "google",
+				Effort:   "high",
+				CommandFactory: func(cmdCtx context.Context, args []string) *exec.Cmd {
+					key, ok := cmdCtx.Value(sharedHomeSlotKey{}).(turnKey)
+					if !ok {
+						t.Errorf("missing sharedHomeSlotKey in CommandFactory context")
+						return nil
+					}
+					mu.Lock()
+					spec := specs[key]
+					rec := records[key]
+					attemptIndex := rec.attempts
+					rec.attempts++
+					waitBarrier := spec.barrierOnFirst && attemptIndex == 0
+					if waitBarrier {
+						barrierArrived++
+						if barrierArrived == barrierParticipants {
+							close(barrierReleased)
+						}
+					}
+					mu.Unlock()
+
+					if waitBarrier {
+						select {
+						case <-barrierReleased:
+						case <-cmdCtx.Done():
+						}
+					}
+
+					mode := spec.modes[min(attemptIndex, len(spec.modes)-1)]
+					command := exec.CommandContext(cmdCtx, os.Args[0], "-test.run=^TestAntigravityProcess$", "--")
+					command.Args = append(command.Args, args...)
+					command.Env = append(
+						os.Environ(),
+						"DETENT_ANTIGRAVITY_FIXTURE="+mode,
+						"DETENT_ANTIGRAVITY_EXPECTED_HOME="+sharedHome,
+						"GOCOVERDIR="+t.TempDir(),
+					)
+					return command
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			backend.retryWait = func(waitCtx context.Context, delay time.Duration) error {
+				key, ok := waitCtx.Value(sharedHomeSlotKey{}).(turnKey)
+				if !ok {
+					return errors.New("missing sharedHomeSlotKey in retryWait context")
+				}
+				mu.Lock()
+				records[key].waits = append(records[key].waits, delay)
+				mu.Unlock()
+				return waitCtx.Err()
+			}
+
+			runPhase := func(workerID, phase string) {
+				key := turnKey{worker: workerID, phase: phase}
+				phaseCtx := context.WithValue(ctx, sharedHomeSlotKey{}, key)
+				dir := workspaces[workerID]
+				req := runner.AgentTurnRequest{
+					Workspace:        dir,
+					TempDir:          dir,
+					Model:            "fixture-model",
+					Prompt:           "hello\u2028world",
+					ToolInstructions: "use tools",
+					MaxTurns:         3,
+					Environment:      procgroup.Environment{Variables: map[string]string{"DETENT_ANTIGRAVITY_MARKER": "propagated"}},
+				}
+				var updates []runner.AgentUpdate
+				res, turnErr := backend.RunTurn(phaseCtx, req, func(update runner.AgentUpdate) error {
+					updates = append(updates, update)
+					return nil
+				})
+				mu.Lock()
+				records[key].updates = updates
+				records[key].result = res
+				records[key].err = turnErr
+				mu.Unlock()
+			}
+
+			for _, w := range tc.workers {
+				if w.initial != nil {
+					runPhase(w.id, "initial")
+				}
+			}
+
+			var wg sync.WaitGroup
+			for _, w := range tc.workers {
+				wg.Add(1)
+				go func(workerID string) {
+					defer wg.Done()
+					runPhase(workerID, "overlapped")
+				}(w.id)
+			}
+			wg.Wait()
+
+			assertTurn := func(workerID, phase string, spec sharedHomeTurnSpec) {
+				t.Helper()
+				key := turnKey{worker: workerID, phase: phase}
+				rec := records[key]
+				if rec.err != nil {
+					t.Fatalf("%s/%s RunTurn() error = %v, want nil", workerID, phase, rec.err)
+				}
+				if rec.attempts != spec.wantAttempts {
+					t.Fatalf("%s/%s attempts = %d, want %d", workerID, phase, rec.attempts, spec.wantAttempts)
+				}
+				if len(rec.waits) != spec.wantWaits {
+					t.Fatalf("%s/%s waits = %v, want %d", workerID, phase, rec.waits, spec.wantWaits)
+				}
+				if rec.result.SessionID != spec.wantSessionID {
+					t.Fatalf("%s/%s SessionID = %q, want %q", workerID, phase, rec.result.SessionID, spec.wantSessionID)
+				}
+				processStarts := 0
+				turnStartsBeforeFinalLaunch := 0
+				runtimeIdentitiesBeforeFinalLaunch := 0
+				completedCount := 0
+				lastCompletedStatus := ""
+				var output strings.Builder
+				for _, u := range rec.updates {
+					switch u.Type {
+					case runner.AgentUpdateProcessStarted:
+						processStarts++
+					case runner.AgentUpdateRuntimeIdentity:
+						if processStarts < spec.wantAttempts {
+							runtimeIdentitiesBeforeFinalLaunch++
+						}
+					case runner.AgentUpdateTurnStarted:
+						if processStarts < spec.wantAttempts {
+							turnStartsBeforeFinalLaunch++
+						}
+					case runner.AgentUpdateMessageDelta:
+						output.WriteString(u.Delta)
+					case runner.AgentUpdateTurnCompleted:
+						completedCount++
+						lastCompletedStatus = u.Status
+					}
+				}
+				if processStarts != spec.wantAttempts {
+					t.Fatalf("%s/%s ProcessStarted count = %d, want %d", workerID, phase, processStarts, spec.wantAttempts)
+				}
+				if turnStartsBeforeFinalLaunch != 0 || runtimeIdentitiesBeforeFinalLaunch != 0 {
+					t.Fatalf("%s/%s observed init updates before retry (turnStarts=%d, runtimeIdentities=%d), want 0", workerID, phase, turnStartsBeforeFinalLaunch, runtimeIdentitiesBeforeFinalLaunch)
+				}
+				if completedCount != 1 || lastCompletedStatus != runner.FinalStateCompleted {
+					t.Fatalf("%s/%s TurnCompleted count=%d status=%q, want count=1 status=%q", workerID, phase, completedCount, lastCompletedStatus, runner.FinalStateCompleted)
+				}
+				if output.String() != spec.wantOutput {
+					t.Fatalf("%s/%s output = %q, want %q", workerID, phase, output.String(), spec.wantOutput)
+				}
+			}
+
+			for _, w := range tc.workers {
+				if w.initial != nil {
+					assertTurn(w.id, "initial", *w.initial)
+				}
+				assertTurn(w.id, "overlapped", w.overlapped)
+			}
+
+			if tc.wantWorkspaceFile != "" {
+				body, err := os.ReadFile(filepath.Join(workspaces["primary"], tc.wantWorkspaceFile))
+				if err != nil {
+					t.Fatalf("read retained workspace artifact: %v", err)
+				}
+				if string(body) != tc.wantWorkspaceBody {
+					t.Fatalf("retained workspace artifact = %q, want %q", string(body), tc.wantWorkspaceBody)
+				}
 			}
 		})
 	}
