@@ -313,6 +313,7 @@ type LocalGit struct {
 	onRetentionDirPage             func(string, int)
 	onRetentionGit                 func(...string)
 	beforeLandingContentVerify     func(string)
+	beforeRetentionGitRemove       func(string)
 	afterRetentionGitRemoveFailure func(string)
 	afterRetentionGitRemoveSuccess func(string)
 	ownershipRegistryPager         *retentionDirPager

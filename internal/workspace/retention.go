@@ -561,7 +561,7 @@ func (l *LocalGit) SweepRetention(ctx context.Context, request RetentionRequest)
 			nextRetentionCursor(execStopped, execCursorAfter, execCursorBefore),
 		)
 	}
-	recordError(l.sweepLanding(ctx, root, sourceCommonDir, request, &totals.Landing))
+	recordError(l.sweepLanding(ctx, root, sourceCommonDir, request, &scratchChildBudget, &totals.Landing, &totals.Attempts))
 	l.logger.Info("workspace retention sweep", "workdir", l.root, "totals", totals, "errors", len(failures))
 	return totals, errors.Join(failures...)
 }
@@ -796,7 +796,7 @@ func (l *LocalGit) sweepAttemptExecutionDirs(ctx context.Context, root *os.Root,
 	return stopped, lastScope, errors.Join(failures...)
 }
 
-func (l *LocalGit) sweepLanding(ctx context.Context, root *os.Root, sourceCommonDir string, request RetentionRequest, total *RemovalTotal) error {
+func (l *LocalGit) sweepLanding(ctx context.Context, root *os.Root, sourceCommonDir string, request RetentionRequest, scratchBudget *int, total, attempts *RemovalTotal) error {
 	if cleanupBatchExhausted(ctx) {
 		return nil
 	}
@@ -948,10 +948,15 @@ func (l *LocalGit) sweepLanding(ctx context.Context, root *os.Root, sourceCommon
 				continue
 			}
 		}
-		removeErr := l.removeOwnedLandingWorktree(ctx, root, relative, sourceCommonDir, record, checkoutExists)
-		if removeErr != nil {
+		pending, budgetExhausted, removeErr := l.removeOwnedLandingWorktree(ctx, root, relative, sourceCommonDir, record, checkoutExists, request, scratchBudget, attempts)
+		if removeErr != nil || (pending && !budgetExhausted) {
 			l.recordRetentionFailure(path, sweepNow)
+		}
+		if removeErr != nil {
 			failures = append(failures, removeErr)
+			continue
+		}
+		if pending {
 			continue
 		}
 		l.clearRetentionFailure(path)

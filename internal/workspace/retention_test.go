@@ -4049,6 +4049,75 @@ func TestRetentionRetiresOwnedWorktreeAfterGitRemovalFailure(t *testing.T) {
 		if dirInfo.Mode().Perm() != 0o500 {
 			t.Fatalf("replacement protected dir permissions mutated to %o, want 500", dirInfo.Mode().Perm())
 		}
+
+		// Operator worktree moved into place after content verification and before git worktree remove
+		// must be rejected under the source-operation lock, preserving its unpublished file and registration.
+		preReplaceIssue := Issue{ID: "wi_pre_remove_operator_replaced", Identifier: "repo#1045"}
+		preReplaceInfo, err := backend.Create(t.Context(), preReplaceIssue)
+		if err != nil {
+			t.Fatal(err)
+		}
+		operatorWorktree := filepath.Join(t.TempDir(), "operator-worktree")
+		runGit(t, backend.sourceRoot, "worktree", "add", "-b", "operator-replacement", operatorWorktree, "HEAD")
+		operatorAdminDir := strings.TrimSpace(runGit(t, operatorWorktree, "rev-parse", "--absolute-git-dir"))
+		const operatorUnpublishedContent = "operator unpublished work in moved checkout\n"
+		if err := os.WriteFile(filepath.Join(operatorWorktree, "operator-unpublished.txt"), []byte(operatorUnpublishedContent), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		preMovedAside := filepath.Join(t.TempDir(), "pre-moved-aside")
+		t.Cleanup(func() {
+			restoreWritableTree(t, preMovedAside)
+			restoreWritableTree(t, preReplaceInfo.Path)
+		})
+
+		restartedPreReplaced, err := NewLocalGit(LocalGitOptions{
+			Root:       backend.root,
+			SourceRoot: backend.sourceRoot,
+			AutoBranch: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		restartedPreReplaced.scanWorkspacePaths = func(context.Context, string) ([]int, error) { return nil, nil }
+		preReplaced := false
+		restartedPreReplaced.beforeRetentionGitRemove = func(path string) {
+			if filepath.Clean(path) != filepath.Clean(preReplaceInfo.Path) {
+				return
+			}
+			if err := os.Rename(preReplaceInfo.Path, preMovedAside); err != nil {
+				t.Errorf("move owned checkout aside before git remove: %v", err)
+				return
+			}
+			runGit(t, backend.sourceRoot, "worktree", "move", "-f", operatorWorktree, preReplaceInfo.Path)
+			preReplaced = true
+		}
+
+		preTotals, preErr := restartedPreReplaced.SweepRetention(t.Context(), RetentionRequest{
+			Now: now,
+			Completed: func(context.Context, []Issue) (map[string]time.Time, error) {
+				return map[string]time.Time{preReplaceIssue.ID: now.Add(-2 * time.Hour)}, nil
+			},
+		})
+		if !preReplaced {
+			t.Fatalf("expected beforeRetentionGitRemove hook to fire")
+		}
+		if !errors.Is(preErr, ErrWorkspacePreserved) {
+			t.Fatalf("expected ErrWorkspacePreserved for pre-removal operator replacement, got %v (totals=%+v)", preErr, preTotals)
+		}
+		if preTotals.Workspaces.Count != 0 {
+			t.Fatalf("expected zero workspace removals for pre-removal operator replacement, got %+v", preTotals)
+		}
+		operatorReplacementFile := filepath.Join(preReplaceInfo.Path, "operator-unpublished.txt")
+		gotOpBytes, err := os.ReadFile(operatorReplacementFile)
+		if err != nil || string(gotOpBytes) != operatorUnpublishedContent {
+			t.Fatalf("operator unpublished file lost or changed: content=%q err=%v", string(gotOpBytes), err)
+		}
+		if _, err := os.Stat(operatorAdminDir); err != nil {
+			t.Fatalf("operator worktree registration admin dir missing: %v", err)
+		}
+		if list := runGit(t, backend.sourceRoot, "worktree", "list", "--porcelain"); !strings.Contains(list, filepath.ToSlash(preReplaceInfo.Path)) || !strings.Contains(list, "branch refs/heads/operator-replacement") {
+			t.Fatalf("operator worktree registration lost from git worktree list:\n%s", list)
+		}
 	})
 
 	t.Run("retires clean checkout with uninitialized submodule while preserving initialized submodule with unverified work", func(t *testing.T) {
@@ -4425,7 +4494,29 @@ func TestRetentionRetiresOwnedWorktreeAfterGitRemovalFailure(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		cleanLanding := filepath.Join(backend.root, "landing-03-clean")
+		activeScratchLanding := filepath.Join(backend.root, "landing-03-active-scratch")
+		runGit(t, backend.sourceRoot, "worktree", "add", "--detach", activeScratchLanding, head)
+		if err := backend.recordLandingOwnership(t.Context(), activeScratchLanding); err != nil {
+			t.Fatalf("recordLandingOwnership(activeScratchLanding) error = %v", err)
+		}
+		activeScratchAdminDir := strings.TrimSpace(runGit(t, activeScratchLanding, "rev-parse", "--absolute-git-dir"))
+		activeScratchAttemptDir := filepath.Join(activeScratchLanding, ".detent", "worker-tmp", "attempt-landing-nonterminal")
+		activeScratchFile := filepath.Join(activeScratchAttemptDir, "scratch.txt")
+		const activeScratchContent = "registered nonterminal landing scratch\n"
+		if err := os.MkdirAll(activeScratchAttemptDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(activeScratchFile, []byte(activeScratchContent), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(activeScratchAttemptDir, expiredAt, expiredAt); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(activeScratchLanding, expiredAt, expiredAt); err != nil {
+			t.Fatal(err)
+		}
+
+		cleanLanding := filepath.Join(backend.root, "landing-04-clean")
 		runGit(t, backend.sourceRoot, "worktree", "add", "--detach", cleanLanding, head)
 		if err := backend.recordLandingOwnership(t.Context(), cleanLanding); err != nil {
 			t.Fatalf("recordLandingOwnership(cleanLanding) error = %v", err)
@@ -4433,6 +4524,13 @@ func TestRetentionRetiresOwnedWorktreeAfterGitRemovalFailure(t *testing.T) {
 		cleanAdminDir := strings.TrimSpace(runGit(t, cleanLanding, "rev-parse", "--absolute-git-dir"))
 		if err := os.Chtimes(cleanLanding, expiredAt, expiredAt); err != nil {
 			t.Fatal(err)
+		}
+
+		scratchState := func(_ context.Context, path string) (bool, bool, error) {
+			if filepath.Clean(path) == filepath.Clean(activeScratchAttemptDir) {
+				return true, false, nil
+			}
+			return false, false, nil
 		}
 
 		// Pass 1: intact-HEAD dirty landing checkout fails closed with ErrWorkspacePreserved and enters cooldown,
@@ -4447,7 +4545,7 @@ func TestRetentionRetiresOwnedWorktreeAfterGitRemovalFailure(t *testing.T) {
 				releaseSource()
 			}
 		})
-		totals1, err1 := backend.SweepRetention(WithCleanupBatch(t.Context(), 1), RetentionRequest{Now: now})
+		totals1, err1 := backend.SweepRetention(WithCleanupBatch(t.Context(), 1), RetentionRequest{Now: now, ScratchState: scratchState})
 		releaseSource()
 		releasedSource = true
 		if !errors.Is(err1, ErrWorkspacePreserved) {
@@ -4458,7 +4556,7 @@ func TestRetentionRetiresOwnedWorktreeAfterGitRemovalFailure(t *testing.T) {
 		}
 
 		// Pass 2: broken-HEAD dirty landing checkout fails closed with ErrWorkspacePreserved and enters cooldown.
-		totals2, err2 := backend.SweepRetention(WithCleanupBatch(t.Context(), 1), RetentionRequest{Now: now.Add(time.Minute)})
+		totals2, err2 := backend.SweepRetention(WithCleanupBatch(t.Context(), 1), RetentionRequest{Now: now.Add(time.Minute), ScratchState: scratchState})
 		if !errors.Is(err2, ErrWorkspacePreserved) {
 			t.Fatalf("pass 2 expected ErrWorkspacePreserved for dirty broken-HEAD landing, got %v (totals=%+v)", err2, totals2)
 		}
@@ -4466,13 +4564,28 @@ func TestRetentionRetiresOwnedWorktreeAfterGitRemovalFailure(t *testing.T) {
 			t.Fatalf("pass 2 unexpected landing removals: %+v", totals2.Landing)
 		}
 
-		// Pass 3: both dirty checkouts are skipped in cooldown and the independent clean landing checkout retires.
-		totals3, err3 := backend.SweepRetention(WithCleanupBatch(t.Context(), 1), RetentionRequest{Now: now.Add(2 * time.Minute)})
+		// Pass 3: landing checkout with registered nonterminal scratch (and no live PID) is preserved and enters cooldown.
+		totals3, err3 := backend.SweepRetention(WithCleanupBatch(t.Context(), 1), RetentionRequest{Now: now.Add(2 * time.Minute), ScratchState: scratchState})
 		if err3 != nil {
-			t.Fatalf("pass 3 expected nil error while dirty checkouts are in cooldown, got %v", err3)
+			t.Fatalf("pass 3 expected nil error when preserving nonterminal landing scratch, got %v (totals=%+v)", err3, totals3)
 		}
-		if totals3.Landing.Count != 1 || totals3.Landing.Bytes == 0 {
-			t.Fatalf("pass 3 unexpected landing totals: %+v", totals3.Landing)
+		if totals3.Landing.Count != 0 {
+			t.Fatalf("pass 3 unexpected landing removals while scratch is nonterminal: %+v", totals3.Landing)
+		}
+		if got, readErr := os.ReadFile(activeScratchFile); readErr != nil || string(got) != activeScratchContent {
+			t.Fatalf("pass 3 nonterminal landing scratch lost or changed: content=%q err=%v", string(got), readErr)
+		}
+		if _, statErr := os.Stat(activeScratchAdminDir); statErr != nil {
+			t.Fatalf("pass 3 nonterminal landing registration was lost: %v", statErr)
+		}
+
+		// Pass 4: all three preserved checkouts are skipped in cooldown and the independent clean landing checkout retires.
+		totals4, err4 := backend.SweepRetention(WithCleanupBatch(t.Context(), 1), RetentionRequest{Now: now.Add(3 * time.Minute), ScratchState: scratchState})
+		if err4 != nil {
+			t.Fatalf("pass 4 expected nil error while preserved checkouts are in cooldown, got %v", err4)
+		}
+		if totals4.Landing.Count != 1 || totals4.Landing.Bytes == 0 {
+			t.Fatalf("pass 4 unexpected landing totals: %+v", totals4.Landing)
 		}
 		if _, statErr := os.Stat(cleanLanding); !errors.Is(statErr, fs.ErrNotExist) {
 			t.Fatalf("clean landing checkout still exists: %v", statErr)
@@ -4492,6 +4605,15 @@ func TestRetentionRetiresOwnedWorktreeAfterGitRemovalFailure(t *testing.T) {
 		}
 		if _, statErr := os.Stat(dirtyBrokenAdminDir); statErr != nil {
 			t.Fatalf("dirty broken-HEAD registration was lost: %v", statErr)
+		}
+		if got, readErr := os.ReadFile(activeScratchFile); readErr != nil || string(got) != activeScratchContent {
+			t.Fatalf("nonterminal landing scratch lost or changed after pass 4: content=%q err=%v", string(got), readErr)
+		}
+		if _, statErr := os.Stat(activeScratchAdminDir); statErr != nil {
+			t.Fatalf("nonterminal landing registration was lost after pass 4: %v", statErr)
+		}
+		if list := runGit(t, backend.sourceRoot, "worktree", "list", "--porcelain"); !strings.Contains(list, filepath.ToSlash(activeScratchLanding)) {
+			t.Fatalf("nonterminal landing worktree missing from git worktree list:\n%s", list)
 		}
 	})
 
