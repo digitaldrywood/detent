@@ -64,6 +64,7 @@ type sshRunner struct {
 	artifacts      *detentupdate.WorkerArtifacts
 	commitIdentity workspace.CommitIdentity
 	buildCache     *toolcache.Managed
+	managedCache   *runnerBuildCache
 	workdir        string
 	projectID      string
 	memory         globalconfig.Memory
@@ -74,6 +75,13 @@ type sshRunner struct {
 	command        func(context.Context, string, string) *exec.Cmd
 	mu             sync.Mutex
 	health         map[string]sshHostHealth
+}
+
+func (r *sshRunner) currentBuildCache() *toolcache.Managed {
+	if r.managedCache != nil {
+		return r.managedCache.current()
+	}
+	return r.buildCache
 }
 
 type sshHostHealth struct {

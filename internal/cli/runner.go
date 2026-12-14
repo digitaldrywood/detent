@@ -188,14 +188,14 @@ func withRunnerFactoryWithProjectTokens(
 		projectDeps := deps
 		run := projectDeps.Runner
 		if run == nil {
-			var buildCache *toolcache.Managed
+			var buildCache *runnerBuildCache
 			if resolveBuildCache != nil {
 				cache, err := resolveBuildCache(ctx, native)
 				if err != nil && !errors.Is(err, errNativeBuildCache) {
 					return nil, fmt.Errorf("configure project Go build cache: %w", err)
 				}
 				if cache != nil {
-					buildCache = cache.cache
+					buildCache = cache
 					projectDeps.HostCacheReport = cache.observe
 					projectDeps.TrimHostCache = cache.maintain
 				}
@@ -300,7 +300,7 @@ func buildRunnerWithIdentity(
 	logger *slog.Logger,
 	serviceConnection serviceapi.Connection,
 	commitIdentity workspace.CommitIdentity,
-	buildCache *toolcache.Managed,
+	buildCache *runnerBuildCache,
 	providerUsage *runnerpkg.ProviderUsage,
 	goTestReceipts gotestreceipt.Config,
 	remoteCheckClient remotecheck.Client,
@@ -311,7 +311,10 @@ func buildRunnerWithIdentity(
 		return nil, err
 	}
 	deps.GoBudget = goBudget
-	deps.BuildCache = buildCache
+	if buildCache != nil {
+		deps.BuildCache = buildCache.current()
+		deps.BuildCacheSource = buildCache.current
+	}
 	deps.ProviderUsage = providerUsage
 	deps.GoTestReceipts = goTestReceipts
 	deps.RemoteCheckClient = remoteCheckClient
@@ -319,7 +322,7 @@ func buildRunnerWithIdentity(
 	if err != nil {
 		return nil, fmt.Errorf("create runner: %w", err)
 	}
-	built := &sshRunner{Runner: run, commitIdentity: commitIdentity, buildCache: buildCache, workdir: projectWorkdir, projectID: projectID, memory: memory, goBuildSlots: goBudget.Slots, connection: serviceConnection, logger: logger, command: sshCommand}
+	built := &sshRunner{Runner: run, commitIdentity: commitIdentity, buildCache: buildCache.current(), managedCache: buildCache, workdir: projectWorkdir, projectID: projectID, memory: memory, goBuildSlots: goBudget.Slots, connection: serviceConnection, logger: logger, command: sshCommand}
 	built.goJobSlots.Store(int64(goBudget.Jobs))
 	return built, nil
 }
