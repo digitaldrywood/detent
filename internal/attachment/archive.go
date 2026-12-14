@@ -123,6 +123,23 @@ func ValidArchiveBlobKey(organization, key, digest string) bool {
 	return validArchiveBlobKey(organization, key, digest)
 }
 
+func CanonicalArchiveBlobKey(organization, key string) string {
+	prefix := "orgs/" + organization + "/blobs/sha256/"
+	remainder, ok := strings.CutPrefix(key, prefix)
+	if !ok {
+		return key
+	}
+	parts := strings.Split(remainder, "/")
+	if len(parts) != 3 {
+		return key
+	}
+	shard, binding, digest := parts[0], parts[1], parts[2]
+	if !artifact.ValidHash(digest, 64) || shard != digest[:2] || !artifact.ValidHash(binding, 64) {
+		return key
+	}
+	return prefix + shard + "/" + digest
+}
+
 func validArchiveBlobKey(organization, key, digest string) bool {
 	plain, err := ArchiveKey(organization, digest)
 	if err != nil {

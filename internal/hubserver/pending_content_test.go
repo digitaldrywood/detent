@@ -175,14 +175,14 @@ func TestNativeEventPendingPublicationS3(t *testing.T) {
 			}
 			requireNativeStatus(t, response, http.StatusOK)
 			after := readPendingRunSnapshot(t, f)
-			if after.sequence != 2 || after.charged <= before.charged || after.objects != before.objects+2 {
-				t.Fatalf("publication missing new run/history and shared receipt: before=%+v after=%+v", before, after)
+			if after.sequence != 2 || after.charged <= before.charged || after.objects != before.objects+3 {
+				t.Fatalf("publication missing new scoped run/history/receipt objects: before=%+v after=%+v", before, after)
 			}
 			mu.Lock()
 			gotUploads := uploads
 			mu.Unlock()
-			if gotUploads != beforeUploads+2 {
-				t.Fatalf("uploads=%d want=%d", gotUploads, beforeUploads+2)
+			if gotUploads != beforeUploads+3 {
+				t.Fatalf("uploads=%d want=%d", gotUploads, beforeUploads+3)
 			}
 			requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, pendingEventPath(f), f.worker, event), http.StatusOK)
 			if replay := readPendingRunSnapshot(t, f); replay != after {
@@ -1662,6 +1662,114 @@ func TestNativeRetentionReconcilesUncertainRunEventContentAtFixedClock(t *testin
 			if ref.Key == delayedRef.Key {
 				t.Fatalf("expected reclaimed key %q to be deleted from durable uncertain table", delayedRef.Key)
 			}
+		}
+	})
+
+	t.Run("two_timed_out_puts_for_same_payload_both_reclaimed_across_restart", func(t *testing.T) {
+		t.Parallel()
+		fixedNow := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+		service := newClockedPostgresNativeService(t, Config{Clock: func() time.Time { return fixedNow }})
+		f := newChangeFixture(t, service)
+		org := f.project.OrganizationID
+		objects := service.config.TenantRepository.(*postgres.Repository).DetailStore(func() time.Time { return fixedNow })
+		delayed := &delayedAmbiguousDetailStore{DetailStore: objects, publisher: objects, deleter: objects}
+		service.config.RunDetails = delayed
+
+		attemptPayload := []byte(`{"example":"two-timed-out-attempt-puts"}`)
+		detailPayload := []byte(`{"example":"two-timed-out-detail-puts"}`)
+		attemptNonce := "attempt:att_example:1:payload"
+
+		stageAndTimeoutAttempt := func() attachment.ArchiveReference {
+			p := newRunEventArchiveProtector(delayed, delayed, service.config.TenantRepository, org, func() time.Time { return fixedNow }, nil)
+			p.inFlight = &service.runEventInFlight
+			p.stageExternal = true
+			ref, err := p.StoreAttemptDetail(t.Context(), string(org), attemptNonce, attemptPayload)
+			if err != nil {
+				t.Fatalf("StoreAttemptDetail: %v", err)
+			}
+			if err := p.FlushExternalUploads(t.Context()); err == nil {
+				t.Fatal("expected FlushExternalUploads to fail with ambiguous timeout")
+			}
+			p.Release(t.Context())
+			return ref
+		}
+		stageAndTimeoutDetail := func() attachment.ArchiveReference {
+			p := newRunEventArchiveProtector(delayed, delayed, service.config.TenantRepository, org, func() time.Time { return fixedNow }, nil)
+			p.inFlight = &service.runEventInFlight
+			p.stageExternal = true
+			ref, err := p.StoreDetail(t.Context(), string(org), detailPayload)
+			if err != nil {
+				t.Fatalf("StoreDetail: %v", err)
+			}
+			if err := p.FlushExternalUploads(t.Context()); err == nil {
+				t.Fatal("expected FlushExternalUploads to fail with ambiguous timeout")
+			}
+			p.Release(t.Context())
+			return ref
+		}
+
+		firstAttemptRef := stageAndTimeoutAttempt()
+		secondAttemptRef := stageAndTimeoutAttempt()
+		firstDetailRef := stageAndTimeoutDetail()
+		secondDetailRef := stageAndTimeoutDetail()
+
+		if firstAttemptRef.Key == secondAttemptRef.Key {
+			t.Fatalf("expected distinct per-upload attempt keys, got duplicate %q", firstAttemptRef.Key)
+		}
+		if firstDetailRef.Key == secondDetailRef.Key {
+			t.Fatalf("expected distinct per-upload detail keys, got duplicate %q", firstDetailRef.Key)
+		}
+
+		if err := objects.PublishContentReference(t.Context(), string(org), firstAttemptRef, attemptPayload); err != nil {
+			t.Fatalf("complete first delayed attempt PUT: %v", err)
+		}
+		if err := objects.PublishContentReference(t.Context(), string(org), firstDetailRef, detailPayload); err != nil {
+			t.Fatalf("complete first delayed detail PUT: %v", err)
+		}
+		if err := service.expireNativeRecords(t.Context(), fixedNow); err != nil {
+			t.Fatalf("expireNativeRecords after first PUT lands: %v", err)
+		}
+		if _, err := objects.ReadDetail(t.Context(), string(org), firstAttemptRef); !errors.Is(err, artifact.ErrMissing) {
+			t.Fatalf("expected first attempt blob reclaimed, got err=%v", err)
+		}
+		if _, err := objects.ReadDetail(t.Context(), string(org), firstDetailRef); !errors.Is(err, artifact.ErrMissing) {
+			t.Fatalf("expected first detail blob reclaimed, got err=%v", err)
+		}
+
+		if err := objects.PublishContentReference(t.Context(), string(org), secondAttemptRef, attemptPayload); err != nil {
+			t.Fatalf("complete second delayed attempt PUT: %v", err)
+		}
+		if err := objects.PublishContentReference(t.Context(), string(org), secondDetailRef, detailPayload); err != nil {
+			t.Fatalf("complete second delayed detail PUT: %v", err)
+		}
+
+		restarted := &Service{
+			config: Config{
+				TenantRepository: service.config.TenantRepository,
+				RunDetails:       delayed,
+				Clock:            func() time.Time { return fixedNow },
+			},
+			localOrganization: string(org),
+		}
+		if err := restarted.expireNativeRecords(t.Context(), fixedNow); err != nil {
+			t.Fatalf("expireNativeRecords after restart: %v", err)
+		}
+		if _, err := objects.ReadDetail(t.Context(), string(org), secondAttemptRef); !errors.Is(err, artifact.ErrMissing) {
+			t.Fatalf("expected second delayed attempt blob reclaimed after restart, got err=%v", err)
+		}
+		if _, err := objects.ReadDetail(t.Context(), string(org), secondDetailRef); !errors.Is(err, artifact.ErrMissing) {
+			t.Fatalf("expected second delayed detail blob reclaimed after restart, got err=%v", err)
+		}
+		var durableRemaining []attachment.ArchiveReference
+		if err := service.config.TenantRepository.ReadTenant(t.Context(), org, corestore.Background, func(r tenantstore.Reader) error {
+			var err error
+			durableRemaining, err = r.(uncertainContentReader).ListUncertainContentObjects(t.Context(), "", attachment.ReferenceBatchSize)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if len(durableRemaining) != 0 {
+			t.Fatalf("expected zero remaining uncertain rows after both delayed PUTs reclaimed, got %v", durableRemaining)
 		}
 	})
 }

@@ -2,6 +2,9 @@ package leasestore
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -298,6 +301,31 @@ type AttemptEvent struct {
 	CheckpointObjectKey       *string
 	ArtifactsObjectKey        *string
 	UsageCorrection           bool
+}
+
+func AttemptEventReceiptDigests(org tracker.OrganizationID, event AttemptEvent) (string, string, error) {
+	exactEncoded, err := json.Marshal(event)
+	if err != nil {
+		return "", "", err
+	}
+	exactSum := sha256.Sum256(exactEncoded)
+	exact := hex.EncodeToString(exactSum[:])
+	normalized := event
+	normalized.PayloadObjectKey = attachment.CanonicalArchiveBlobKey(string(org), event.PayloadObjectKey)
+	if event.CheckpointObjectKey != nil {
+		key := attachment.CanonicalArchiveBlobKey(string(org), *event.CheckpointObjectKey)
+		normalized.CheckpointObjectKey = &key
+	}
+	if event.ArtifactsObjectKey != nil {
+		key := attachment.CanonicalArchiveBlobKey(string(org), *event.ArtifactsObjectKey)
+		normalized.ArtifactsObjectKey = &key
+	}
+	canonicalEncoded, err := json.Marshal(normalized)
+	if err != nil {
+		return "", "", err
+	}
+	canonicalSum := sha256.Sum256(canonicalEncoded)
+	return hex.EncodeToString(canonicalSum[:]), exact, nil
 }
 
 type AttemptWorkerCleanup struct {

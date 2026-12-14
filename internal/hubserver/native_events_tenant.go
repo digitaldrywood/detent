@@ -1033,15 +1033,6 @@ func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope
 					return err
 				}
 			}
-			if ref := event.artifactList; ref.Key != "" {
-				archiveID := "archive_" + ref.SHA256
-				if ref.ExecutionScoped(string(scope.Organization)) {
-					archiveID = contentArchiveID(string(scope.Organization), ref)
-				}
-				if _, err := w.RegisterArchiveObject(ctx, artifactstore.ArchiveObject{OrganizationID: scope.Organization, ID: archiveID, Reference: ref, CreatedAt: s.config.Clock().UTC()}); err != nil {
-					return err
-				}
-			}
 			attemptEvent := event.attempt
 			if l := nativeLandingClaim(authority.Event); !authority.Termination && !attemptEvent.UsageCorrection && authority.Landing != nil && l != nil && l.Landed && l.WorkspaceRetired && authority.Event.Type == "run.finished" && attemptEvent.Status == "succeeded" {
 				attemptEvent.WorkspaceRetired = true
@@ -1060,7 +1051,25 @@ func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope
 					return corestore.ErrSerializationFailure
 				}
 				unpublished[event.history.PayloadObjectKey] = struct{}{}
+				if event.attempt.PayloadObjectKey != "" && event.attempt.PayloadObjectKey != attempt.PayloadObjectKey {
+					unpublished[event.attempt.PayloadObjectKey] = struct{}{}
+				}
+				if event.attempt.CheckpointObjectKey != nil && (attempt.CheckpointObjectKey == nil || *event.attempt.CheckpointObjectKey != *attempt.CheckpointObjectKey) {
+					unpublished[*event.attempt.CheckpointObjectKey] = struct{}{}
+				}
+				if event.attempt.ArtifactsObjectKey != nil && (attempt.ArtifactsObjectKey == nil || *event.attempt.ArtifactsObjectKey != *attempt.ArtifactsObjectKey) {
+					unpublished[*event.attempt.ArtifactsObjectKey] = struct{}{}
+				}
 				continue
+			}
+			if ref := event.artifactList; ref.Key != "" {
+				archiveID := "archive_" + ref.SHA256
+				if ref.ExecutionScoped(string(scope.Organization)) {
+					archiveID = contentArchiveID(string(scope.Organization), ref)
+				}
+				if _, err := w.RegisterArchiveObject(ctx, artifactstore.ArchiveObject{OrganizationID: scope.Organization, ID: archiveID, Reference: ref, CreatedAt: s.config.Clock().UTC()}); err != nil {
+					return err
+				}
 			}
 			if err := w.SetAttemptClaimFacts(ctx, attemptClaimFacts(attempt, event.claimDisposition, false)); err != nil {
 				return err
@@ -1368,7 +1377,7 @@ func (s *Service) reconcileNativeRunEventReplay(ctx context.Context, scope hubsc
 	rawStore := s.RunDetailStore()
 	store := hubrecords.RunEventDetailStore{DetailStore: rawStore}
 	publisher := resolveDetailReferencePublisher(rawStore)
-	refs := make([]attachment.ArchiveReference, len(rows))
+	refs := make([]attachment.ArchiveReference, 0, len(rows))
 	for i, row := range rows {
 		value, err := eventstore.NewContent(store).Event(ctx, row)
 		if err != nil {
@@ -1378,12 +1387,15 @@ func (s *Service) reconcileNativeRunEventReplay(ctx context.Context, scope hubsc
 		if run == nil || run.AttemptID != expected.AttemptID || run.RunID != expected.RunID || run.LeaseID != expected.LeaseID || run.FencingToken != expected.FencingToken || run.Sequence != expected.Sequence {
 			return artifact.ErrIntegrity
 		}
+		if attempts[i].Sequence != run.Sequence {
+			continue
+		}
 		raw, err := json.Marshal(run)
 		if err != nil {
 			return err
 		}
 		var ref attachment.ArchiveReference
-		if attempts[i].Sequence == run.Sequence && attempts[i].PayloadObjectKey != "" {
+		if attempts[i].PayloadObjectKey != "" {
 			prepared, _, err := attachment.PrepareArchive(string(scope.Organization), 1, bytes.NewReader(raw))
 			if err != nil {
 				return err
@@ -1434,10 +1446,10 @@ func (s *Service) reconcileNativeRunEventReplay(ctx context.Context, scope hubsc
 		if err := validateNativeDetailReference(ctx, store, scope.Organization, ref, raw); err != nil {
 			return err
 		}
-		if attempts[i].Sequence == run.Sequence && attempts[i].PayloadObjectKey != ref.Key {
+		if attempts[i].PayloadObjectKey != ref.Key {
 			return artifact.ErrIntegrity
 		}
-		refs[i] = ref
+		refs = append(refs, ref)
 	}
 	return s.writeNativeRunCommand(ctx, scope, command, func(ctx context.Context, w tenantstore.Writer) error {
 		if err := s.AuthorizeAccessScope(ctx, w, scope, true); err != nil {
@@ -2144,10 +2156,11 @@ func (p *runEventArchiveProtector) publishScoped(ctx context.Context, organizati
 	if err != nil {
 		return attachment.ArchiveReference{}, err
 	}
-	if nonce == "" {
-		nonce = hubapi.NewID("blob")
+	uniqueNonce := hubapi.NewID("blob")
+	if nonce != "" {
+		uniqueNonce = nonce + ":" + uniqueNonce
 	}
-	scoped, err := attachment.ScopedArchiveReference(organization, expected, nonce)
+	scoped, err := attachment.ScopedArchiveReference(organization, expected, uniqueNonce)
 	if err != nil {
 		return attachment.ArchiveReference{}, err
 	}
@@ -2211,10 +2224,23 @@ func (p *runEventArchiveProtector) StoreDetail(ctx context.Context, organization
 		if err != nil {
 			return attachment.ArchiveReference{}, err
 		}
+		if p.publisher != nil {
+			scoped, scopeErr := attachment.ScopedArchiveReference(organization, expected, hubapi.NewID("blob"))
+			if scopeErr != nil {
+				return attachment.ArchiveReference{}, scopeErr
+			}
+			if err := p.stageExternalUpload(organization, scoped, data, compressed, true, true); err != nil {
+				return attachment.ArchiveReference{}, err
+			}
+			return scoped, nil
+		}
 		if err := p.stageExternalUpload(organization, expected, data, compressed, false, false); err != nil {
 			return attachment.ArchiveReference{}, err
 		}
 		return expected, nil
+	}
+	if p.publisher != nil && err == nil {
+		return p.publishScoped(ctx, organization, "", data)
 	}
 	if err == nil {
 		if trackErr := p.trackUpload(ctx, expected); trackErr != nil {

@@ -2,9 +2,6 @@ package runnerevents
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"strings"
 	"time"
@@ -71,21 +68,19 @@ func (f *Session) RecordAttemptEvent(ctx context.Context, e leasestore.AttemptEv
 	if l.LeaseID != e.Fence.LeaseID || l.FencingToken != e.Fence.FencingToken {
 		return leasestore.Attempt{}, false, &leasestore.FenceError{Check: "attempt_locked_identity"}
 	}
-	encoded, err := json.Marshal(e)
+	digest, exactDigest, err := leasestore.AttemptEventReceiptDigests(org, e)
 	if err != nil {
 		return leasestore.Attempt{}, false, err
 	}
-	hash := sha256.Sum256(encoded)
-	digest := hex.EncodeToString(hash[:])
 	previous, receiptFound := f.attemptReceipts[e.Sequence]
-	if receiptFound && previous == digest {
+	if receiptFound && (previous == digest || previous == exactDigest) {
 		if e.LocalAttemptID != 0 && f.attempt.value.LocalAttemptID.Valid && f.attempt.value.LocalAttemptID.Int64 != e.LocalAttemptID {
 			return leasestore.Attempt{}, false, leasestore.ErrAttemptConflict
 		}
 		if (e.CheckpointObjectKey == nil) != (e.CheckpointPreservesSource == nil) {
 			return leasestore.Attempt{}, false, leasestore.ErrAttemptConflict
 		}
-		if e.PayloadReference != (attachment.ArchiveReference{}) {
+		if e.PayloadReference != (attachment.ArchiveReference{}) && f.attempt.value.PayloadObjectKey == e.PayloadObjectKey {
 			if _, err := f.RegisterArchiveObject(ctx, artifactstore.ArchiveObject{OrganizationID: org, ID: attemptArchiveObjectID(org, e.PayloadReference), Reference: e.PayloadReference, CreatedAt: f.now}); err != nil {
 				return leasestore.Attempt{}, false, err
 			}
