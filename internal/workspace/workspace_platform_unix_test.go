@@ -17,6 +17,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -1301,6 +1302,161 @@ func TestLocalGitBeforeAndAfterRunHooks(t *testing.T) {
 	want := "before:" + info.Path + ":DD-RUN\nafter:" + info.Path + ":DD-RUN\n"
 	if got := readFile(t, tracePath); got != want {
 		t.Fatalf("hook trace = %q, want %q", got, want)
+	}
+}
+
+func TestLocalGitAfterRunReportProjectAndHostHooks(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name           string
+		projectCommand string
+		hostCommand    string
+		wantTrace      string
+		wantHook       string
+		wantErr        bool
+	}{
+		{
+			name:           "both succeed in order",
+			projectCommand: "printf 'project\\n' >> %s",
+			hostCommand:    "printf 'host\\n' >> %s",
+			wantTrace:      "project\nhost\n",
+		},
+		{
+			name:           "host still runs after project failure",
+			projectCommand: "printf 'project-fail\\n' >> %s; exit 9",
+			hostCommand:    "printf 'host-ran\\n' >> %s",
+			wantTrace:      "project-fail\nhost-ran\n",
+			wantHook:       "after_run",
+			wantErr:        true,
+		},
+		{
+			name:           "host failure reported",
+			projectCommand: "printf 'project-ok\\n' >> %s",
+			hostCommand:    "printf 'host-fail\\n' >> %s; exit 7",
+			wantTrace:      "project-ok\nhost-fail\n",
+			wantHook:       "host_after_run",
+			wantErr:        true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			source := initSourceRepo(t)
+			root := filepath.Join(t.TempDir(), "workspaces")
+			tracePath := filepath.Join(t.TempDir(), "after-run.trace")
+			quoted := shellQuote(tracePath)
+
+			backend, err := NewLocalGit(LocalGitOptions{
+				Root:       root,
+				SourceRoot: source,
+				AutoBranch: true,
+				Hooks: Hooks{
+					AfterRun:     fmt.Sprintf(tc.projectCommand, quoted),
+					HostAfterRun: fmt.Sprintf(tc.hostCommand, quoted),
+					Timeout:      hookCompletionTimeout(),
+				},
+			})
+			if err != nil {
+				t.Fatalf("NewLocalGit() error = %v", err)
+			}
+
+			info, err := backend.Create(t.Context(), Issue{Identifier: "DD-HOST"})
+			if err != nil {
+				t.Fatalf("Create() error = %v", err)
+			}
+
+			err = backend.AfterRunReport(t.Context(), info, Issue{Identifier: "DD-HOST"})
+			if got := readFile(t, tracePath); got != tc.wantTrace {
+				t.Fatalf("hook trace = %q, want %q", got, tc.wantTrace)
+			}
+			if !tc.wantErr {
+				if err != nil {
+					t.Fatalf("AfterRunReport() unexpected error = %v", err)
+				}
+				return
+			}
+			var hookErr *HookError
+			if !errors.As(err, &hookErr) {
+				t.Fatalf("AfterRunReport() error = %v, want *HookError", err)
+			}
+			if hookErr.Hook != tc.wantHook {
+				t.Fatalf("HookError.Hook = %q, want %q", hookErr.Hook, tc.wantHook)
+			}
+		})
+	}
+}
+
+func TestLocalGitHostAfterRunDoesNotHoldGitCommonDirLock(t *testing.T) {
+	t.Parallel()
+
+	source := initSourceRepo(t)
+	root := filepath.Join(t.TempDir(), "workspaces")
+	syncDir := t.TempDir()
+	readyPath := filepath.Join(syncDir, "ready")
+	releaseFIFO := filepath.Join(syncDir, "release.fifo")
+	if err := syscall.Mkfifo(releaseFIFO, 0o600); err != nil {
+		t.Fatalf("Mkfifo() error = %v", err)
+	}
+
+	var releaseOnce sync.Once
+	releaseHook := func() {
+		releaseOnce.Do(func() {
+			f, err := os.OpenFile(releaseFIFO, os.O_WRONLY, 0)
+			if err == nil {
+				_ = f.Close()
+			}
+		})
+	}
+
+	backend, err := NewLocalGit(LocalGitOptions{
+		Root:       root,
+		SourceRoot: source,
+		AutoBranch: true,
+		Hooks: Hooks{
+			HostAfterRun: fmt.Sprintf("touch %s && cat %s >/dev/null", shellQuote(readyPath), shellQuote(releaseFIFO)),
+			Timeout:      hookCompletionTimeout(),
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewLocalGit() error = %v", err)
+	}
+
+	info, err := backend.Create(t.Context(), Issue{Identifier: "DD-LOCK"})
+	if err != nil {
+		t.Fatalf("Create() error = %v", err)
+	}
+
+	done := make(chan struct{})
+	var hookErr error
+	t.Cleanup(func() {
+		releaseHook()
+		<-done
+	})
+	go func() {
+		defer close(done)
+		hookErr = backend.AfterRunReport(t.Context(), info, Issue{Identifier: "DD-LOCK"})
+	}()
+
+	testenv.WaitUntil(t, t.Context(), func() error {
+		_, statErr := os.Stat(readyPath)
+		return statErr
+	})
+
+	lockCtx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	unlock, err := AcquireGitCommonDirLock(lockCtx, source)
+	if err != nil {
+		t.Fatalf("AcquireGitCommonDirLock() while host_after_run is running failed: %v", err)
+	}
+	unlock()
+
+	releaseHook()
+	<-done
+	if hookErr != nil {
+		t.Fatalf("AfterRunReport() error = %v", hookErr)
 	}
 }
 

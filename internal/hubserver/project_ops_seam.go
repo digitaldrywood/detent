@@ -212,6 +212,15 @@ func (s *Service) projectActionOps() *projectops.ActionService {
 			_, err := s.requireWorkspaces()
 			return err
 		},
+		TerminalIsolation: func() string {
+			if s.workspaces != nil {
+				return s.workspaces.config.Terminal.Isolation
+			}
+			if s.config.Workspace != nil {
+				return s.config.Workspace.Terminal.Isolation
+			}
+			return ""
+		},
 		ReadRelayWorkspaceForActor: func(ctx context.Context, r tenantstore.Reader, scope hubscope.NativeScope, workspaceID string) (workspacehub.Record, error) {
 			service, err := s.requireWorkspaces()
 			if err != nil {

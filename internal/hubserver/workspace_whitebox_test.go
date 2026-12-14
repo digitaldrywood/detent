@@ -880,21 +880,23 @@ func TestWorkspaceRelayGitWriteAuthority(t *testing.T) {
 	second := newNativeFixture(t, service, first.project.OrganizationID+"_second", "Second write grant project")
 	relay := &workspaceService{server: service, logger: service.config.Logger}
 	for _, test := range []struct {
-		name      string
-		role      string
-		grant     string
-		token     bool
-		readOnly  bool
-		inactive  bool
-		exec      bool
-		frameType string
-		want      string
+		name         string
+		role         string
+		grant        string
+		manageRunner bool
+		token        bool
+		readOnly     bool
+		inactive     bool
+		exec         bool
+		frameType    string
+		want         string
 	}{
 		{name: "member with write", role: "member", grant: "write", frameType: workspacesession.TypeGitCommit},
 		{name: "inactive member with write", role: "member", grant: "write", inactive: true, frameType: workspacesession.TypeGitCommit, want: workspacesession.CodeForbidden},
-		{name: "exec run with write", role: "member", grant: "write", exec: true},
+		{name: "exec run with write and runner grant", role: "member", grant: "write", manageRunner: true, exec: true},
+		{name: "exec run with write without runner grant", role: "member", grant: "write", exec: true, want: workspacesession.CodeForbidden},
 		{name: "exec run with read only", role: "member", grant: "read", exec: true, want: workspacesession.CodeForbidden},
-		{name: "exec run by a viewer", role: "viewer", grant: "write", exec: true, want: workspacesession.CodeForbidden},
+		{name: "exec run by a viewer", role: "viewer", grant: "write", manageRunner: true, exec: true, want: workspacesession.CodeForbidden},
 		{name: "push with write", role: "member", grant: "write", frameType: workspacesession.TypeGitPush},
 		{
 			// Read on the project is enough for any stream, so the status the
@@ -944,7 +946,7 @@ func TestWorkspaceRelayGitWriteAuthority(t *testing.T) {
 							return err
 						}
 						if test.grant != "" {
-							return w.SetAccessProjectGrant(t.Context(), accessstore.ProjectGrant{OrganizationID: record.OrganizationID, UserID: subject, ProjectID: record.ProjectID, CanWrite: test.grant == "write"})
+							return w.SetAccessProjectGrant(t.Context(), accessstore.ProjectGrant{OrganizationID: record.OrganizationID, UserID: subject, ProjectID: record.ProjectID, CanWrite: test.grant == "write", ManageRunner: test.manageRunner})
 						}
 						return nil
 					}); err != nil {

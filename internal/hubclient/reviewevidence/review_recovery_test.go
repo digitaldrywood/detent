@@ -127,7 +127,7 @@ func runReviewRecovery(t *testing.T, factories scenariotest.Constructors) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			provider, completions := &scenariotest.ReviewAgent{CommittingAgent: scenariotest.CommittingAgent{Staged: true, Complete: true, Validator: "pass"}, FailStage: test.stage, Malformed: test.malformed, RetryReleased: make(chan struct{})}, scenariohooks.NewGatedScheduler(t, h.Scheduler)
+			provider, completions := &scenariotest.ReviewAgent{CommittingAgent: scenariotest.CommittingAgent{Staged: true, Complete: true, Validator: "pass", FilePath: "change.go"}, FailStage: test.stage, Malformed: test.malformed, RetryReleased: make(chan struct{})}, scenariohooks.NewGatedScheduler(t, h.Scheduler)
 			const injectedGateRefusals = 2
 			var gateReceiptPosts, acceptedGateReceiptPosts atomic.Int32
 			if test.name == "healthy" {
@@ -347,10 +347,10 @@ func runReviewRecovery(t *testing.T, factories scenariotest.Constructors) {
 					return strings.TrimSpace(string(output))
 				}
 				base := readHead()
-				if err := os.WriteFile(filepath.Join(info.Path, "PRESERVED.md"), []byte("published source\n"), 0o600); err != nil {
+				if err := os.WriteFile(filepath.Join(info.Path, "preserved.go"), []byte("published source\n"), 0o600); err != nil {
 					t.Fatal(err)
 				}
-				scenariotest.NativeChangeGit(t, info.Path, "add", "PRESERVED.md")
+				scenariotest.NativeChangeGit(t, info.Path, "add", "preserved.go")
 				scenariotest.NativeChangeGit(t, info.Path, "commit", "-m", "published source")
 				head := readHead()
 				capture, err := workspace.CaptureChangeSource(t.Context(), info.Path, base, head)

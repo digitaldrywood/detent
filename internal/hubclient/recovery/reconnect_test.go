@@ -354,7 +354,7 @@ func runNativeRunnerReconnectsRetainedAttempt(t *testing.T, factories scenariote
 				if err := h.Scheduler.ReleaseClaim(t.Context(), issue.ID, "orchestrator_release"); err != nil {
 					t.Fatal(err)
 				}
-			} else if err := h.Scheduler.ReleaseClaim(t.Context(), issue.ID, "orchestrator_release"); err != nil {
+			} else if err := h.Scheduler.ReleaseClaim(t.Context(), issue.ID, "interrupted"); err != nil {
 				t.Fatal(err)
 			}
 			if !test.released {

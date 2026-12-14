@@ -132,6 +132,7 @@ type durationLimitContextFactory func(context.Context, time.Duration, error) (co
 type Dependencies struct {
 	ProviderUsage          *ProviderUsage
 	BuildCache             *toolcache.Managed
+	BuildCacheSource       func() *toolcache.Managed
 	ProjectID              string
 	Workflow               config.Workflow
 	Workspace              workspace.Backend
@@ -168,6 +169,7 @@ type Dependencies struct {
 type Runner struct {
 	providerUsage             *ProviderUsage
 	buildCache                *toolcache.Managed
+	buildCacheSource          func() *toolcache.Managed
 	sleepInhibitor            func(context.Context, func()) (func(), error)
 	sleepFailures             int
 	mu                        sync.RWMutex
@@ -284,6 +286,7 @@ func NewRunner(deps Dependencies) (*Runner, error) {
 
 	return &Runner{
 		buildCache:          deps.BuildCache,
+		buildCacheSource:    deps.BuildCacheSource,
 		providerUsage:       deps.ProviderUsage,
 		projectID:           projectID,
 		workflow:            deps.Workflow,
@@ -3803,11 +3806,32 @@ func (s *runnerRun) handleRoundDeadline(ctx context.Context, sessionCtx context.
 		execution.err = errors.Join(execution.err, err)
 		return false, RunResult{}, nil, false
 	}
-	s.turnRequest.Resume = AgentResume{ThreadID: execution.turnResult.ThreadID, SessionID: execution.turnResult.SessionID}
+	resume := AgentResume{ThreadID: execution.turnResult.ThreadID, SessionID: execution.turnResult.SessionID}
 	if timedOut && providerTimeout.Kind != sessiontimeout.TurnDeadline {
-		s.turnRequest.Resume = AgentResume{}
+		resume = AgentResume{}
+	} else {
+		var fallbackErr, verifyErr error
+		resume, fallbackErr, verifyErr = s.verifyContinuationResume(sessionCtx, resume)
+		if verifyErr != nil {
+			execution.err = errors.Join(execution.err, verifyErr)
+			if StopProviderSupervision(s.req.Execution, execution.err) {
+				s.afterRunPending = false
+				execution.result.FinalState = FinalStateFailed
+				return false, execution.result, execution.err, true
+			}
+			return false, RunResult{}, nil, false
+		}
+		if fallbackErr != nil {
+			if err := s.observeResumeFallback(sessionCtx, fallbackErr); err != nil {
+				execution.err = errors.Join(execution.err, err)
+				return false, RunResult{}, nil, false
+			}
+		}
+	}
+	if agentResumeEmpty(resume) {
 		s.req.RetryMode = RetryModeFresh
 	}
+	s.turnRequest.Resume = resume
 	s.turnRequest.Prompt = s.prompt + "\n\nThe previous round ended before completing this phase. Continue in the retained worktree and inspect its existing edits. Use the available deadline evidence:\n" + s.deadlines.Evidence()
 	s.req.sessionTurnOffset = 0
 	s.req.sessionTokenOffset = execution.result.Tokens.TotalTokens
@@ -3952,29 +3976,16 @@ func (s *runnerRun) prepareAndHandleSourceRepair(ctx context.Context, sessionCtx
 			}
 			if incompleteKey == s.lastIncompleteKey {
 				incompleteStale = true
-			} else if resumeErr := verifyAgentResume(ctx, s.backend, s.processRequest, resume); (errors.Is(resumeErr, ErrAgentResumeUnsupported) || errors.Is(resumeErr, ErrAgentResumeUnavailable)) && !resumeVerifyFatalError(resumeErr) && ctx.Err() == nil {
-				s.lastIncompleteKey = incompleteKey
-				resume = AgentResume{}
-				fallbackErr = resumeErr
 			} else {
 				s.lastIncompleteKey = incompleteKey
-				if resumeErr != nil && !resumeVerifyFatalError(resumeErr) && ctx.Err() != nil {
-					err = context.Cause(ctx)
-				} else {
-					err = resumeErr
+				resume, fallbackErr, err = s.verifyContinuationResume(ctx, resume)
+				if err == nil && fallbackErr != nil && !errors.Is(fallbackErr, ErrAgentResumeUnsupported) && !errors.Is(fallbackErr, ErrAgentResumeUnavailable) {
+					err = fallbackErr
+					fallbackErr = nil
 				}
 			}
-		} else if err == nil && !agentResumeEmpty(resume) {
-			if verifyErr := verifyAgentResume(ctx, s.backend, s.processRequest, resume); verifyErr != nil {
-				if resumeVerifyFatalError(verifyErr) {
-					err = verifyErr
-				} else if ctx.Err() != nil {
-					err = context.Cause(ctx)
-				} else {
-					resume = AgentResume{}
-					fallbackErr = verifyErr
-				}
-			}
+		} else if err == nil {
+			resume, fallbackErr, err = s.verifyContinuationResume(ctx, resume)
 		}
 		var correctionPrompt string
 		if err == nil && repair.incomplete == nil {
@@ -4002,6 +4013,23 @@ func (s *runnerRun) prepareAndHandleSourceRepair(ctx context.Context, sessionCtx
 		err = errors.Join(repair, err)
 	}
 	return cleanupWorkspace, false, errors.Join(turnErr, err)
+}
+
+func (s *runnerRun) verifyContinuationResume(ctx context.Context, resume AgentResume) (AgentResume, error, error) {
+	if agentResumeEmpty(resume) {
+		return AgentResume{}, nil, nil
+	}
+	verifyErr := verifyAgentResume(ctx, s.backend, s.processRequest, resume)
+	if verifyErr == nil {
+		return resume, nil, nil
+	}
+	if resumeVerifyFatalError(verifyErr) {
+		return AgentResume{}, nil, verifyErr
+	}
+	if ctx.Err() != nil {
+		return AgentResume{}, nil, context.Cause(ctx)
+	}
+	return AgentResume{}, verifyErr, nil
 }
 
 func (s *runnerRun) observeResumeFallback(ctx context.Context, verifyErr error) error {
@@ -4036,18 +4064,7 @@ func (s *runnerRun) handleInSessionReview(sessionCtx context.Context, afterRunCt
 		if turnErr == nil {
 			expected := tracker.NativeChangeReference{ChangeID: change.ChangeID, VersionID: change.VersionID, HeadSHA: change.HeadSHA}
 			var fallbackErr error
-			if !agentResumeEmpty(resume) {
-				if verifyErr := verifyAgentResume(sessionCtx, s.backend, s.processRequest, resume); verifyErr != nil {
-					if resumeVerifyFatalError(verifyErr) {
-						turnErr = verifyErr
-					} else if sessionCtx.Err() != nil {
-						turnErr = context.Cause(sessionCtx)
-					} else {
-						resume = AgentResume{}
-						fallbackErr = verifyErr
-					}
-				}
-			}
+			resume, fallbackErr, turnErr = s.verifyContinuationResume(sessionCtx, resume)
 			if turnErr == nil && fallbackErr != nil {
 				turnErr = s.observeResumeFallback(sessionCtx, fallbackErr)
 			}

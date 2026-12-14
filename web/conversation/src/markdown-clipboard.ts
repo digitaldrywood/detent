@@ -359,7 +359,8 @@ export function serializeTableElementToCsv(table: Element): string {
     if (cells.length === 0) continue;
     lines.push(cells.map((cell) => csvCell(cell.textContent ?? "")).join(","));
   }
-  return lines.join("\n");
+  const csv = lines.join("\n");
+  return csv === "" && lines.length > 0 ? '""' : csv;
 }
 
 function sanitizedHtmlFrom(container: Element): string {

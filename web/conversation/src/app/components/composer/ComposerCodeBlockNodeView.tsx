@@ -1,8 +1,7 @@
 import { NodeViewContent, NodeViewWrapper, type NodeViewProps } from "@tiptap/react";
 import { createContext, use } from "react";
 
-import { Button } from "../../../components/ui/button.tsx";
-import { useCopyToClipboard } from "../../../hooks/useCopyToClipboard.ts";
+import { CopyButton } from "../../../components/CopyButton.tsx";
 import { useTheme } from "../../../hooks/useTheme.ts";
 import { ComposerCodeBlockLanguagePicker } from "./ComposerCodeBlockLanguagePicker.tsx";
 import { languageOfInfoString, withInfoStringLanguage } from "./composer-code-languages.ts";
@@ -12,7 +11,6 @@ export const ComposerCodeBlockDisabled = createContext(false);
 export function ComposerCodeBlockNodeView({ node, editor, getPos, updateAttributes }: NodeViewProps) {
   const { resolvedTheme } = useTheme();
   const disabled = use(ComposerCodeBlockDisabled);
-  const { copyToClipboard, isCopied } = useCopyToClipboard({ target: "code" });
   const info = typeof node.attrs.language === "string" ? node.attrs.language : "";
   const language = languageOfInfoString(info);
 
@@ -38,14 +36,7 @@ export function ComposerCodeBlockNodeView({ node, editor, getPos, updateAttribut
           disabled={disabled}
           onChange={changeLanguage}
         />
-        <Button
-          type="button"
-          variant="ghost"
-          size="xs"
-          onClick={() => copyToClipboard(node.textContent, undefined)}
-        >
-          {isCopied ? "Copied" : "Copy"}
-        </Button>
+        <CopyButton value={node.textContent} label="Copy code" buttonText="Copy" variant="ghost" size="xs" />
       </div>
       <div className="chat-markdown-shiki">
         <pre className="max-w-full overflow-x-auto px-3 pt-1 pb-2">

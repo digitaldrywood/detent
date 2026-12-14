@@ -1,5 +1,6 @@
 import React from "react";
 
+import { CopyButton } from "../../components/CopyButton.tsx";
 import { selectTriggerVariants } from "../../components/ui/select.tsx";
 import { Switch } from "../../components/ui/switch.tsx";
 import { cn } from "../../lib/utils.ts";
@@ -77,37 +78,20 @@ export function ToggleControl({
 }
 
 /** The artifact's `.pathv`: a monospace value with a copy affordance. */
-export function PathValue({ value, wrap = false }: { readonly value: string; readonly wrap?: boolean }): React.ReactElement {
-  const [copied, setCopied] = React.useState(false);
+export function PathValue({ value, label, chip = false }: {
+  readonly value: string;
+  readonly label: string;
+  readonly chip?: boolean;
+}): React.ReactElement {
   return (
-    <span className="flex items-center gap-2 font-mono text-xs text-muted-foreground">
-      <span className={wrap ? "min-w-0 whitespace-pre-wrap break-all" : "truncate"}>{value}</span>
-      <button
-        type="button"
-        className="shrink-0 rounded-sm p-0.5 text-muted-foreground outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
-        aria-label={copied ? `Copied ${value}` : `Copy ${value}`}
-        onClick={() => {
-          void globalThis.navigator?.clipboard?.writeText(value).catch(() => undefined);
-          setCopied(true);
-        }}
-      >
-        <svg
-          aria-hidden="true"
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          strokeWidth="1.5"
-          strokeLinecap="round"
-          strokeLinejoin="round"
-          className="size-3.5"
-        >
-          <rect x="9" y="9" width="11" height="11" rx="2" />
-          <path d="M5 15V5a2 2 0 0 1 2-2h10" />
-        </svg>
-      </button>
-      <span className="sr-only" role="status">
-        {copied ? "Copied" : ""}
-      </span>
+    <span className={cn(
+      "min-w-0 items-center gap-2 text-xs",
+      chip
+        ? "inline-flex max-w-full rounded-md border border-border/60 bg-background py-0.5 ps-2 pe-0.5 text-foreground"
+        : "flex text-muted-foreground",
+    )}>
+      <code className={cn("min-w-0 font-mono", chip ? "whitespace-pre-wrap [overflow-wrap:anywhere]" : "truncate")}>{value}</code>
+      <CopyButton value={value} label={label} size={chip ? "icon-sm" : "icon-xs"} />
     </span>
   );
 }

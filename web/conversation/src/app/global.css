@@ -1373,3 +1373,8 @@ code {
 .composer-rich-marker-hidden {
   display: none;
 }
+
+:root {
+  --z-toast: 100;
+  --z-anchored-toast: 110;
+}

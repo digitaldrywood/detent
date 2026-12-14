@@ -1328,6 +1328,9 @@ func (l *LocalGit) removeOwnedLandingWorktree(ctx context.Context, root *os.Root
 		if _, err := verifyCheckoutIdentityForRetention(root, relativePath, fullPath, wsInfo, record); err != nil {
 			return false, false, fmt.Errorf("retire owned landing worktree %s: %w", fullPath, err)
 		}
+		if l.beforeLandingContentVerify != nil {
+			l.beforeLandingContentVerify(fullPath)
+		}
 		var treeEntries map[string]fallbackTreeEntry
 		refCommit, treeEntries, err = l.verifyOwnedLandingWorktreePublished(ctx, root, relativePath, fullPath, sourceCommonDir, record, record.CleanupStarted)
 		if err != nil {
