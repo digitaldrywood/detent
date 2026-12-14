@@ -15,8 +15,8 @@ import (
 )
 
 const (
-	securityAuditMaxToolCalls   = 24
-	securityAuditMaxToolBytes   = 256 * 1024
+	securityAuditMaxToolCalls   = 8
+	securityAuditMaxToolBytes   = 64 * 1024
 	securityAuditMaxFileLines   = 400
 	securityAuditMaxFileBytes   = 32 * 1024
 	securityAuditMaxReadBuffer  = 512 * 1024

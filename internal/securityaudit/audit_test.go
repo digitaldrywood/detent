@@ -76,6 +76,13 @@ func TestEvaluateRequiresTrustedExactHeadAudit(t *testing.T) {
 		{name: "invalid successful verdict", mutate: func(run *Run, _ *Key) { run.Verdict = "" }, wantReason: ReasonFailed, wantDetail: "verdict"},
 		{name: "empty output", mutate: func(run *Run, _ *Key) { run.OutputBytes = 0 }, wantReason: ReasonEmptyOutput, wantDetail: "output_bytes"},
 		{name: "metered auth", mutate: func(run *Run, _ *Key) { run.AuthenticationMode = "api_key" }, wantAllowed: true, wantReason: ReasonReady},
+		{name: "not_run auto-pass without worker process", mutate: func(run *Run, _ *Key) {
+			run.AuthenticationMode = AuthenticationNotRun
+			run.WorkerPID = 0
+			run.WorkerPGID = 0
+			run.WorkerStartedAt = time.Time{}
+			run.Summary = "No security-relevant source files changed"
+		}, wantAllowed: true, wantReason: ReasonReady},
 		{name: "forged service", mutate: func(run *Run, _ *Key) { run.ServiceIdentity = "implementation-agent" }, wantAllowed: true, wantReason: ReasonReady},
 		{name: "changed reviewer version", mutate: func(run *Run, _ *Key) { run.ReviewerVersion = "old" }, wantReason: ReasonReviewerMismatch, wantDetail: "reviewer_version"},
 		{name: "changed reviewer digest", mutate: func(run *Run, _ *Key) { run.ReviewerDigest = "changed" }, wantReason: ReasonReviewerMismatch, wantDetail: "reviewer_digest"},
