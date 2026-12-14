@@ -1456,12 +1456,8 @@ func (s *Service) prepareLinkedScheduledDuplicate(ctx context.Context, scope hub
 		return matched, search, true, nil
 	}
 	externalID := "scheduled:" + verified.Evidence.OccurrenceKey
-	if verified.TrustedSourceOverride() {
-		occurrenceKey := verified.Evidence.OccurrenceKey
-		if occurrenceKey == "" {
-			occurrenceKey = verified.SourceExternalID
-		}
-		externalID = "scheduled-override:" + occurrenceKey
+	if verified.Evidence.OccurrenceKey == "" {
+		externalID = "scheduled-source:" + verified.SourceExternalID
 	}
 	err = s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
 		_, err := r.CommentBySource(ctx, scope.Project, matched.Current.NativeID, "github:"+externalID)

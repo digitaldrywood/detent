@@ -21,7 +21,7 @@ const maxBodyBytes = 2 << 20
 type Integration struct {
 	Scope      hubapi.Scope
 	Repository string
-	Import     func(context.Context, string, string, tracker.GitHubIssuePreview, tracker.GitHubIssueSnapshot) error
+	Import     func(context.Context, string, string, string, tracker.GitHubIssuePreview, tracker.GitHubIssueSnapshot) error
 	Apply      func(context.Context, string, tracker.NativeWorkItemID, string, string, tracker.GitHubIssueSnapshot) error
 }
 

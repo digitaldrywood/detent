@@ -261,19 +261,21 @@ func (s *Service) applyLinkedIssueRecordOnce(ctx context.Context, scope hubscope
 	}
 	snapshotStale := false
 	canAdmitOnStaleSnapshot := false
+	sameAdmissionState := false
 	conflictNarrowed := false
 	if !initialImport {
 		old, err := content.LinkedIssueSnapshot(ctx, scope.Organization, eventstore.Reference(source.SnapshotObjectKey, source.SnapshotSHA256, source.SnapshotBytes, source.SnapshotContentBytes))
 		if err != nil {
 			return nil, err
 		}
+		sameAdmissionState = sameSnapshotAdmissionState(request.Snapshot, old)
 		if request.Snapshot.Provenance.UpdatedAt.Before(old.Provenance.UpdatedAt) {
 			snapshotStale = true
-			canAdmitOnStaleSnapshot = labelUpdate && sameSnapshotAdmissionState(request.Snapshot, old)
+			canAdmitOnStaleSnapshot = sameAdmissionState
 		} else if request.Snapshot.Provenance.UpdatedAt.Equal(old.Provenance.UpdatedAt) {
-			if sameSnapshotAdmissionState(request.Snapshot, old) {
+			if sameAdmissionState {
 				snapshotStale = true
-				canAdmitOnStaleSnapshot = labelUpdate
+				canAdmitOnStaleSnapshot = true
 			} else if operation != "github.webhook" || !request.Snapshot.SourceAuthenticated {
 				snapshotStale = true
 			} else if live, liveErr := s.resolveLinkedIssueSnapshot(ctx, scope, canonical); liveErr != nil || live == nil || live.Provenance.UpdatedAt.Before(old.Provenance.UpdatedAt) {
@@ -298,12 +300,13 @@ func (s *Service) applyLinkedIssueRecordOnce(ctx context.Context, scope hubscope
 				}
 				live.AuthenticatedAddedLabel = request.Snapshot.AuthenticatedAddedLabel
 				request.Snapshot = *live
-				if labelUpdate {
-					scope.ScheduledRepair = s.observeImportedScheduledRepair(ctx, scope, request.Snapshot, true)
+				if scope.ScheduledRepair != nil {
+					scope.ScheduledRepair = s.observeImportedScheduledRepair(ctx, scope, request.Snapshot, labelUpdate)
 				}
-				if request.Snapshot.Provenance.UpdatedAt.Equal(old.Provenance.UpdatedAt) && sameSnapshotAdmissionState(request.Snapshot, old) {
+				sameAdmissionState = sameSnapshotAdmissionState(request.Snapshot, old)
+				if request.Snapshot.Provenance.UpdatedAt.Equal(old.Provenance.UpdatedAt) && sameAdmissionState {
 					snapshotStale = true
-					canAdmitOnStaleSnapshot = labelUpdate
+					canAdmitOnStaleSnapshot = true
 				}
 			}
 		}
@@ -316,7 +319,7 @@ func (s *Service) applyLinkedIssueRecordOnce(ctx context.Context, scope hubscope
 		issue.Body = request.Snapshot.Body
 	}
 	admitted := false
-	canAdmit := !conflictNarrowed && untouchedImportHold && ((!labelUpdate && initialImport) || (labelUpdate && scope.ScheduledRepair.TrustedSourceOverride()))
+	canAdmit := !conflictNarrowed && untouchedImportHold && ((!labelUpdate && (initialImport || sameAdmissionState)) || (labelUpdate && scope.ScheduledRepair.TrustedSourceOverride()))
 	if !snapshotStale {
 		issue.Provenance = &request.Snapshot.Provenance
 		issue.LastActivityAt = now

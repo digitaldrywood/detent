@@ -375,11 +375,23 @@ func configureBatchRecordDestination(states []tracker.NativeState, batch *tracke
 }
 
 func (s *Service) ImportSnapshotRecord(ctx context.Context, scope hubscope.NativeScope, key string, preview tracker.GitHubIssuePreview, snapshot tracker.GitHubIssueSnapshot, state string, labels []string) (tracker.NativeIssue, error) {
+	return s.importSnapshotRecord(ctx, scope, key, preview, snapshot, state, labels, true)
+}
+
+func (s *Service) ImportUnadmittedSnapshotRecord(ctx context.Context, scope hubscope.NativeScope, key string, preview tracker.GitHubIssuePreview, snapshot tracker.GitHubIssueSnapshot, state string, labels []string) (tracker.NativeIssue, error) {
+	return s.importSnapshotRecord(ctx, scope, key, preview, snapshot, state, labels, false)
+}
+
+func (s *Service) importSnapshotRecord(ctx context.Context, scope hubscope.NativeScope, key string, preview tracker.GitHubIssuePreview, snapshot tracker.GitHubIssueSnapshot, state string, labels []string, allowScheduledAdmission bool) (tracker.NativeIssue, error) {
 	canonical, repository, number, err := tracker.ParseGitHubIssueURL(preview.URL)
 	if err != nil || !strings.EqualFold(repository, scope.IntegrationRepository) || number != preview.Number || snapshot.URL != canonical {
 		return tracker.NativeIssue{}, hubapi.NativePublicInvalid("GitHub source does not match its repository")
 	}
-	scope.ScheduledRepair = s.deps.WorkItems.ObserveImportedScheduledRepair(ctx, scope, snapshot)
+	if allowScheduledAdmission {
+		scope.ScheduledRepair = s.deps.WorkItems.ObserveImportedScheduledRepair(ctx, scope, snapshot)
+	} else {
+		scope.ScheduledRepair = nil
+	}
 	if verified := scope.ScheduledRepair; verified != nil && verified.ImportReason == "" && verified.PolicyID != "" {
 		if err := hubrecords.ValidateNativeContent(snapshot.Title, snapshot.Body, nil, nil, nil); err != nil {
 			return tracker.NativeIssue{}, err

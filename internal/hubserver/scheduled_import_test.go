@@ -435,9 +435,6 @@ func TestScheduledGitHubImportAdmission(t *testing.T) {
 							want = 0
 						}
 						wantSourceKey := "github:scheduled:" + evidence.OccurrenceKey
-						if test.trustedSource {
-							wantSourceKey = "github:scheduled-override:" + evidence.OccurrenceKey
-						}
 						if len(comments) != want {
 							t.Errorf("occurrence comments=%d want=%d", len(comments), want)
 						} else if want == 1 && (comments[0].SourceKey == nil || *comments[0].SourceKey != wantSourceKey) {
@@ -463,12 +460,13 @@ func TestScheduledPendingSnapshotLabelUpdatePreservesOperatorDecision(t *testing
 	const definition = "## Issue Contract\n- Acceptance criteria\n- Must not break\n- How we know it worked\n- Invariants touched\n- Safety regression\n"
 	const delegation = "New verified GitHub Actions CI repair reports enter Todo with High priority.\nReports from authenticated GitHub author `github-actions[bot]` with label `detent:auto-fix` may bypass Actions CI verification."
 	for _, tc := range []struct {
-		name               string
-		openedImport       bool
-		preSnapshotComment bool
-		mutate             func(t *testing.T, f nativeFixture, issue *tracker.NativeIssue)
-		wantState          string
-		wantAdmit          bool
+		name                        string
+		openedImport                bool
+		preSnapshotComment          bool
+		preSnapshotCommentWithLabel bool
+		mutate                      func(t *testing.T, f nativeFixture, issue *tracker.NativeIssue)
+		wantState                   string
+		wantAdmit                   bool
 	}{
 		{
 			name:      "untouched pending snapshot admits on label update",
@@ -480,6 +478,14 @@ func TestScheduledPendingSnapshotLabelUpdatePreservesOperatorDecision(t *testing
 			preSnapshotComment: true,
 			wantState:          "Todo",
 			wantAdmit:          true,
+		},
+		{
+			name:                        "qualifying comment before initial snapshot still admits on original import",
+			openedImport:                true,
+			preSnapshotComment:          true,
+			preSnapshotCommentWithLabel: true,
+			wantState:                   "Todo",
+			wantAdmit:                   true,
 		},
 		{
 			name: "operator lane change during pending snapshot preserved",
@@ -595,11 +601,17 @@ func TestScheduledPendingSnapshotLabelUpdatePreservesOperatorDecision(t *testing
 				return GitHubImportPage{}, errors.New("actions verifier unavailable")
 			})
 			if tc.preSnapshotComment {
+				commentLabels := []map[string]string{}
+				commentUpdatedAt := "2026-10-01T00:00:02Z"
+				if tc.preSnapshotCommentWithLabel {
+					commentLabels = []map[string]string{{"name": "detent:auto-fix"}}
+					commentUpdatedAt = "2026-10-01T00:00:06Z"
+				}
 				commentPayload, err := json.Marshal(map[string]any{
 					"action":     "created",
 					"repository": map[string]any{"node_id": "R_example", "name": "example-project", "full_name": repository, "owner": map[string]string{"login": "example-org"}},
-					"issue":      map[string]any{"node_id": "I_pending_44", "number": 44, "title": "Scheduled Verify failure", "body": body, "html_url": issueURL, "state": "open", "user": map[string]string{"login": "github-actions[bot]"}, "labels": []map[string]string{}, "assignees": []string{}, "created_at": "2026-10-01T00:00:00Z", "updated_at": "2026-10-01T00:00:02Z"},
-					"comment":    map[string]any{"node_id": "IC_pending_comment_44", "body": "Additional CI output", "user": map[string]string{"login": "github-actions[bot]"}, "created_at": "2026-10-01T00:00:02Z", "updated_at": "2026-10-01T00:00:02Z"},
+					"issue":      map[string]any{"node_id": "I_pending_44", "number": 44, "title": "Scheduled Verify failure", "body": body, "html_url": issueURL, "state": "open", "user": map[string]string{"login": "github-actions[bot]"}, "labels": commentLabels, "assignees": []string{}, "created_at": "2026-10-01T00:00:00Z", "updated_at": commentUpdatedAt},
+					"comment":    map[string]any{"node_id": "IC_pending_comment_44", "body": "Additional CI output", "user": map[string]string{"login": "github-actions[bot]"}, "created_at": commentUpdatedAt, "updated_at": commentUpdatedAt},
 				})
 				if err != nil {
 					t.Fatal(err)
@@ -673,6 +685,154 @@ func TestScheduledPendingSnapshotLabelUpdatePreservesOperatorDecision(t *testing
 				}
 			} else if got.Priority != nil || strings.Contains(got.Body, "## Trusted-source CI admission override") || len(got.IssueContract.ConfirmedSections) != 0 {
 				t.Fatalf("operator decision during pending snapshot was overwritten: %+v", got)
+			}
+		})
+	}
+}
+
+func TestScheduledOccurrenceDeduplicationAcrossAdmissionBases(t *testing.T) {
+	t.Parallel()
+	const repository = "example-org/example-project"
+	const criteria = "## Acceptance criteria\nReproduce and minimally repair the verified failure.\n\n## Must not break\nPreserve intended behavior and authority.\n\n## How we know it worked\nRun make check-land.\n\n## Invariants touched\nPreserve INV-3, INV-5 and INV-7.\n\n## Safety regression\nPreserve existing regression tables."
+	const definition = "## Issue Contract\n- Acceptance criteria\n- Must not break\n- How we know it worked\n- Invariants touched\n- Safety regression\n"
+	const baseDelegation = "New verified GitHub Actions CI repair reports enter Todo with High priority."
+	const trustedRule = "Reports from authenticated GitHub author `github-actions[bot]` with label `detent:auto-fix` may bypass Actions CI verification."
+	const projectConfig = "schema: 1\ntracker:\n  kind: hub_native\n  repository: " + repository + "\n  lanes:\n    - {name: Todo, role: active}\n    - {name: Backlog, role: holding}\n    - {name: Blocked, role: holding}\n    - {name: Triage, role: holding}\n    - {name: Done, role: terminal}\n"
+	for _, tc := range []struct {
+		name           string
+		firstOverride  bool
+		wantBodyMarker string
+	}{
+		{name: "verified CI then trusted-source override", firstOverride: false, wantBodyMarker: "Verified CI report:"},
+		{name: "trusted-source override then verified CI", firstOverride: true, wantBodyMarker: "Admission basis: trusted_source_override"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newNativeFixture(t, nil, "", "occ-dedup")
+			approvePolicy := func(withTrustedRule bool) {
+				t.Helper()
+				delegation := baseDelegation
+				if withTrustedRule {
+					delegation += "\n" + trustedRule
+				}
+				prompt := definition + "## Scheduled CI repair contract\n" + delegation + "\n" + strings.ReplaceAll(criteria, "## ", "### ")
+				workflow, err := config.ParseProjectDefinition(config.ProjectDefinitionSources{Workflow: []byte(prompt), Config: []byte(projectConfig), HasConfig: true, ConfigPath: "detent.yaml"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				workflow.Definition.Revision = strings.Repeat("a", 40)
+				descriptor, err := config.ResolvePolicy(workflow)
+				if err != nil {
+					t.Fatal(err)
+				}
+				approveHubTestPolicy(t, f.service, f.base+"/policy", descriptor)
+			}
+			if err := f.service.config.TenantRepository.WriteTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(w tenantstore.Writer) error {
+				project, err := w.ProjectRecord(t.Context(), f.project.ID)
+				if err != nil {
+					return err
+				}
+				project.Settings.Repository = repository
+				project.Settings.CheckoutRepository = repository
+				project.Settings.Intake = "manual"
+				_, err = w.UpdateProjectRecord(t.Context(), project)
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+			scope, err := f.service.githubImportService().IntegrationScope(t.Context(), f.project.OrganizationID, f.project.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			initialEvidence := gate.ScheduledEvidence{Schema: 1, Repository: repository, OccurrenceKey: strings.Repeat("a", 64), RunID: "100", RunAttempt: "1", JobID: "200", JobName: "Verify", RunURL: "https://github.com/" + repository + "/actions/runs/100/attempts/1", JobURL: "https://github.com/" + repository + "/actions/jobs/200", HeadSHA: strings.Repeat("a", 40), Conclusion: "failure"}
+			sharedOrigin := issueorigin.Origin{Kind: "doctor", Instance: "github-actions", Source: initialEvidence.RunURL, Fingerprint: "scheduled-dedup-shared"}
+			initialBody := issueorigin.Stamp(criteria+"\n\n## Diagnostic evidence\nAssertion: expected healthy worker.", sharedOrigin) + initialEvidence.Stamp()
+			f.service.config.ImportBackend = scheduledContractImporter(func(_ context.Context, _ GitHubImportRequest) (GitHubImportPage, error) {
+				verified := initialEvidence
+				return GitHubImportPage{Scheduled: &verified}, nil
+			})
+			approvePolicy(false)
+			now := time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)
+			initialSnapshot := tracker.GitHubIssueSnapshot{
+				URL:                 "https://github.com/" + repository + "/issues/50",
+				Title:               "Scheduled Verify failure",
+				Body:                initialBody,
+				Provenance:          tracker.Provenance{Provider: "github", ExternalID: "I_50", AuthorID: "github-actions[bot]", CreatedAt: now, UpdatedAt: now, ObservedAt: now},
+				SourceAuthenticated: true,
+				AuthenticatedAuthor: "github-actions[bot]",
+			}
+			ownerIssue, err := f.service.githubImportService().ImportSnapshotRecord(t.Context(), scope, "seed-owner", tracker.GitHubIssuePreview{URL: initialSnapshot.URL, Number: 50, ID: "I_50"}, initialSnapshot, "Triage", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if ownerIssue.State != "Todo" {
+				t.Fatalf("seed owner lane = %s, want Todo", ownerIssue.State)
+			}
+			projectNativeItemPages(t, f.service, scope.Organization)
+			secondEvidence := gate.ScheduledEvidence{Schema: 1, Repository: repository, OccurrenceKey: strings.Repeat("b", 64), RunID: "101", RunAttempt: "1", JobID: "201", JobName: "Verify", RunURL: "https://github.com/" + repository + "/actions/runs/101/attempts/1", JobURL: "https://github.com/" + repository + "/actions/jobs/201", HeadSHA: strings.Repeat("b", 40), Conclusion: "failure"}
+			secondOrigin := issueorigin.Origin{Kind: "doctor", Instance: "github-actions", Source: secondEvidence.RunURL, Fingerprint: "scheduled-dedup-shared"}
+			secondBody := issueorigin.Stamp(criteria+"\n\n## Diagnostic evidence\nAssertion: expected healthy worker.", secondOrigin) + secondEvidence.Stamp()
+			deliver := func(useOverride bool, number int, key string) tracker.NativeIssue {
+				t.Helper()
+				approvePolicy(useOverride)
+				var labels []string
+				if useOverride {
+					labels = []string{"detent:auto-fix"}
+					f.service.config.ImportBackend = scheduledContractImporter(func(_ context.Context, _ GitHubImportRequest) (GitHubImportPage, error) {
+						return GitHubImportPage{}, errors.New("actions verifier unavailable")
+					})
+				} else {
+					f.service.config.ImportBackend = scheduledContractImporter(func(_ context.Context, _ GitHubImportRequest) (GitHubImportPage, error) {
+						verified := secondEvidence
+						return GitHubImportPage{Scheduled: &verified}, nil
+					})
+				}
+				ts := now.Add(time.Duration(number) * time.Minute)
+				snap := tracker.GitHubIssueSnapshot{
+					URL:                 fmt.Sprintf("https://github.com/%s/issues/%d", repository, number),
+					Title:               "Scheduled Verify failure",
+					Body:                secondBody,
+					Labels:              labels,
+					Provenance:          tracker.Provenance{Provider: "github", ExternalID: fmt.Sprintf("I_%d", number), AuthorID: "github-actions[bot]", CreatedAt: ts, UpdatedAt: ts, ObservedAt: ts},
+					SourceAuthenticated: true,
+					AuthenticatedAuthor: "github-actions[bot]",
+				}
+				got, err := f.service.githubImportService().ImportSnapshotRecord(t.Context(), scope, key, tracker.GitHubIssuePreview{URL: snap.URL, Number: number, ID: snap.Provenance.ExternalID}, snap, "Triage", nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return got
+			}
+			first := deliver(tc.firstOverride, 51, "occ-first")
+			if first.WorkItemID != ownerIssue.WorkItemID || !first.PublicationReused {
+				t.Fatalf("first duplicate delivery = %+v, want reused %s", first, ownerIssue.WorkItemID)
+			}
+			projectNativeItemPages(t, f.service, scope.Organization)
+			second := deliver(!tc.firstOverride, 52, "occ-second")
+			if second.WorkItemID != ownerIssue.WorkItemID || !second.PublicationReused {
+				t.Fatalf("second duplicate delivery = %+v, want reused %s", second, ownerIssue.WorkItemID)
+			}
+			if err := f.service.config.TenantRepository.ReadTenant(t.Context(), scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
+				comments, err := r.Comments(t.Context(), scope.Project, ownerIssue.WorkItemID, 0, 10)
+				if err != nil {
+					return err
+				}
+				if len(comments) != 1 {
+					t.Fatalf("occurrence comments = %d, want 1", len(comments))
+				}
+				wantKey := "github:scheduled:" + secondEvidence.OccurrenceKey
+				if comments[0].SourceKey == nil || *comments[0].SourceKey != wantKey {
+					t.Fatalf("occurrence source key = %v, want %q", comments[0].SourceKey, wantKey)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			resp := performHubAPIRequest(t, f.service, http.MethodGet, f.base+"/work-items/"+string(ownerIssue.WorkItemID)+"/comments", f.token, nil)
+			requireNativeStatus(t, resp, http.StatusOK)
+			var page tracker.Page[tracker.NativeComment]
+			decodeHubResponse(t, resp, &page)
+			if len(page.Items) != 1 || !strings.Contains(page.Items[0].Body, tc.wantBodyMarker) {
+				t.Fatalf("occurrence comment page = %+v, want 1 comment containing %q", page.Items, tc.wantBodyMarker)
 			}
 		})
 	}

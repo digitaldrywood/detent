@@ -23,6 +23,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/projectstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
+	"github.com/digitaldrywood/detent/internal/issueorigin"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
@@ -225,7 +226,8 @@ func (s *Service) Apply(ctx context.Context, scope Integration, row projectstore
 	if err != nil && !missing {
 		return err
 	}
-	if missing && (row.EventType != "issues" || row.Action != "opened") {
+	unlinkedUnlabeledScheduled := missing && row.EventType == "issues" && row.Action == "unlabeled" && isScheduledReportBody(source.Body)
+	if missing && (row.EventType != "issues" || row.Action != "opened") && !unlinkedUnlabeledScheduled {
 		return nil
 	}
 	snapshot := SnapshotFromSource(githubcontract.IssueSource{URL: canonical, NodeID: source.NodeID, Number: source.Number, Title: source.Title, Body: source.Body, AuthorID: source.AuthorID, Labels: source.Labels, CreatedAt: source.CreatedAt, UpdatedAt: source.UpdatedAt}, row.ReceivedAt)
@@ -256,7 +258,7 @@ func (s *Service) Apply(ctx context.Context, scope Integration, row projectstore
 	}
 	key := "webhook:" + identity
 	if missing {
-		err = scope.Import(ctx, scope.Repository, key, tracker.GitHubIssuePreview{Number: number, ID: source.NodeID, URL: canonical}, snapshot)
+		err = scope.Import(ctx, scope.Repository, key, row.EventType+"."+row.Action, tracker.GitHubIssuePreview{Number: number, ID: source.NodeID, URL: canonical}, snapshot)
 		return err
 	}
 	if row.EventType == "issues" && (row.Action == "closed" || row.Action == "reopened") {
@@ -269,6 +271,11 @@ func (s *Service) Apply(ctx context.Context, scope Integration, row projectstore
 	}
 	err = scope.Apply(ctx, scope.Repository, linked.WorkItemID, key, row.EventType+"."+row.Action, snapshot)
 	return err
+}
+
+func isScheduledReportBody(body string) bool {
+	origin, ok := issueorigin.Parse(body)
+	return ok && origin.Kind == "doctor" && origin.Instance == "github-actions"
 }
 
 func (s *Service) applyPullRequest(ctx context.Context, scope Integration, row projectstore.GitHubWebhook, payload Payload) error {
