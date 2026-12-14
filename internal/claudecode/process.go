@@ -23,6 +23,29 @@ import (
 	"github.com/digitaldrywood/detent/internal/toolcache"
 )
 
+type startupError struct {
+	err error
+}
+
+func (e *startupError) Error() string {
+	return e.err.Error()
+}
+
+func (e *startupError) Unwrap() error {
+	return e.err
+}
+
+func wrapStartupError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var existing *startupError
+	if errors.As(err, &existing) {
+		return err
+	}
+	return &startupError{err: err}
+}
+
 func (b *AgentBackend) SupportsReadOnlyInvestigation() bool { return b.options.IsolationPolicy != nil }
 
 func (b *AgentBackend) RunTurn(
@@ -67,7 +90,7 @@ func (b *AgentBackend) runTurn(ctx context.Context, lifetime *sessiontimeout.Ses
 	}
 	cmd, sandboxSettings, err := b.commandWithIsolation(ctx, req)
 	if err != nil {
-		return runner.AgentTurnResult{}, err
+		return runner.AgentTurnResult{}, wrapStartupError(err)
 	}
 	procgroup.SetEnvironment(cmd, req.Environment)
 	procgroup.SetTempDir(cmd, req.TempDir)
@@ -78,7 +101,7 @@ func (b *AgentBackend) runTurn(ctx context.Context, lifetime *sessiontimeout.Ses
 	if managedSandbox {
 		sandboxInput, err = cmd.StdinPipe()
 		if err != nil {
-			return runner.AgentTurnResult{}, err
+			return runner.AgentTurnResult{}, wrapStartupError(err)
 		}
 		defer func() {
 			if sandboxInput != nil {
@@ -91,7 +114,7 @@ func (b *AgentBackend) runTurn(ctx context.Context, lifetime *sessiontimeout.Ses
 	} else if len(runner.AttachmentImages(req.Attachments)) > 0 {
 		encoded, err := json.Marshal(userMessagePayload(req.Prompt, req.Attachments))
 		if err != nil {
-			return runner.AgentTurnResult{}, fmt.Errorf("encode claude multimodal prompt: %w", err)
+			return runner.AgentTurnResult{}, wrapStartupError(fmt.Errorf("encode claude multimodal prompt: %w", err))
 		}
 		cmd.Stdin = bytes.NewReader(append(encoded, '\n'))
 	} else {
@@ -100,15 +123,15 @@ func (b *AgentBackend) runTurn(ctx context.Context, lifetime *sessiontimeout.Ses
 
 	stdout, stdoutWriter, err := os.Pipe()
 	if err != nil {
-		return runner.AgentTurnResult{}, fmt.Errorf("create stdout pipe: %w", err)
+		return runner.AgentTurnResult{}, wrapStartupError(fmt.Errorf("create stdout pipe: %w", err))
 	}
 	stderrReader, stderrWriter, err := os.Pipe()
 	if err != nil {
-		return runner.AgentTurnResult{}, errors.Join(
+		return runner.AgentTurnResult{}, wrapStartupError(errors.Join(
 			fmt.Errorf("create stderr pipe: %w", err),
 			stdout.Close(),
 			stdoutWriter.Close(),
-		)
+		))
 	}
 	cmd.Stdout = stdoutWriter
 	cmd.Stderr = stderrWriter
@@ -116,23 +139,23 @@ func (b *AgentBackend) runTurn(ctx context.Context, lifetime *sessiontimeout.Ses
 	procgroup.Configure(ctx, cmd)
 	startedAt := time.Now()
 	if err := procgroup.StartAuthorized(ctx, cmd); err != nil {
-		return runner.AgentTurnResult{}, errors.Join(
+		return runner.AgentTurnResult{}, wrapStartupError(errors.Join(
 			fmt.Errorf("start claude command: %w", err),
 			stdout.Close(),
 			stdoutWriter.Close(),
 			stderrReader.Close(),
 			stderrWriter.Close(),
-		)
+		))
 	}
 	if err := procgroup.Deprioritize(cmd); err != nil {
 		processGroupID := procgroup.GroupID(cmd)
 		err = terminateWithCause(cmd, processGroupID, fmt.Errorf("deprioritize claude worker process: %w", err))
-		return runner.AgentTurnResult{}, errors.Join(err, waitAndCleanup(ctx, cmd, processGroupID, startedAt), stdout.Close(), stdoutWriter.Close(), stderrReader.Close(), stderrWriter.Close())
+		return runner.AgentTurnResult{}, wrapStartupError(errors.Join(err, waitAndCleanup(ctx, cmd, processGroupID, startedAt), stdout.Close(), stdoutWriter.Close(), stderrReader.Close(), stderrWriter.Close()))
 	}
 	if err := errors.Join(stdoutWriter.Close(), stderrWriter.Close()); err != nil {
 		processGroupID := procgroup.GroupID(cmd)
 		err = terminateWithCause(cmd, processGroupID, fmt.Errorf("close parent output writers: %w", err))
-		return runner.AgentTurnResult{}, errors.Join(err, waitAndCleanup(ctx, cmd, processGroupID, startedAt), stdout.Close(), stderrReader.Close())
+		return runner.AgentTurnResult{}, wrapStartupError(errors.Join(err, waitAndCleanup(ctx, cmd, processGroupID, startedAt), stdout.Close(), stderrReader.Close()))
 	}
 	stderrDone := make(chan error)
 	go func() {
@@ -149,7 +172,7 @@ func (b *AgentBackend) runTurn(ctx context.Context, lifetime *sessiontimeout.Ses
 		if stderrErr := <-stderrDone; stderrErr != nil {
 			err = errors.Join(err, fmt.Errorf("read claude stderr: %w", stderrErr))
 		}
-		return runner.AgentTurnResult{}, errors.Join(err, stdout.Close(), stderrReader.Close())
+		return runner.AgentTurnResult{}, wrapStartupError(errors.Join(err, stdout.Close(), stderrReader.Close()))
 	}
 
 	processIdentity := "claude-" + strconv.Itoa(cmd.Process.Pid)
@@ -165,7 +188,7 @@ func (b *AgentBackend) runTurn(ctx context.Context, lifetime *sessiontimeout.Ses
 		if stderrErr := <-stderrDone; stderrErr != nil {
 			err = errors.Join(err, fmt.Errorf("read claude stderr: %w", stderrErr))
 		}
-		return runner.AgentTurnResult{}, errors.Join(err, stdout.Close(), stderrReader.Close())
+		return runner.AgentTurnResult{}, wrapStartupError(errors.Join(err, stdout.Close(), stderrReader.Close()))
 	}
 
 	waitDone := make(chan error)
@@ -183,8 +206,17 @@ func (b *AgentBackend) runTurn(ctx context.Context, lifetime *sessiontimeout.Ses
 		}
 		sandboxInput = nil
 		if verifyErr != nil {
-			verifyErr = terminateWithCause(cmd, processGroupID, verifyErr)
-			return runner.AgentTurnResult{}, errors.Join(verifyErr, <-waitDone, <-stderrDone, stdout.Close(), stderrReader.Close())
+			definitive := isDefinitiveHandshakeError(verifyErr)
+			terminateErr := procgroup.TerminateTree(cmd, processGroupID)
+			waitErr := <-waitDone
+			if terminateErr = procgroup.ReapedGroupSignalError(cmd.ProcessState, processGroupID, terminateErr); terminateErr != nil {
+				verifyErr = errors.Join(verifyErr, runner.ErrWorkerProcessReap, fmt.Errorf("terminate claude process tree: %w", terminateErr))
+			}
+			joined := errors.Join(verifyErr, waitErr, <-stderrDone, stdout.Close(), stderrReader.Close())
+			if !definitive {
+				joined = wrapStartupError(joined)
+			}
+			return runner.AgentTurnResult{}, joined
 		}
 		streamOutput = reader
 	}

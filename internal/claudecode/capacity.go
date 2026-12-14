@@ -68,6 +68,15 @@ func ClassifyCapacityError(err error, limits *telemetry.RateLimits, now time.Tim
 			Trigger: strings.TrimSpace(err.Error()),
 		}, true
 	}
+	var startErr *startupError
+	if errors.As(err, &startErr) && !isDefinitiveHandshakeError(err) && (errors.Is(err, context.DeadlineExceeded) || errors.Is(err, sessiontimeout.ErrIdle)) {
+		return backendcapacity.Details{
+			Type:    backendcapacity.ErrorTypeTransientOverload,
+			Kind:    backendcapacity.StartupTimeoutKind,
+			Reason:  "claude startup timed out",
+			Trigger: strings.TrimSpace(err.Error()),
+		}, true
+	}
 	if details, ok := backendcapacity.ClassifyTransientOverload(err.Error(), claudeOverloadRules); ok {
 		return details, true
 	}

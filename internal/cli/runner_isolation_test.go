@@ -4,13 +4,16 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/claudecode"
 	workflowconfig "github.com/digitaldrywood/detent/internal/config"
 	globalconfig "github.com/digitaldrywood/detent/internal/config/global"
 	"github.com/digitaldrywood/detent/internal/isolation"
@@ -261,5 +264,41 @@ func TestAllowsNativeTrustedRemoteChecks(t *testing.T) {
 				t.Fatalf("allowsNativeTrustedRemoteChecks() = %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestClaudeMismatchVerifySandboxCommandClassifiesAsTierUnavailable(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fixture requires Unix")
+	}
+	t.Parallel()
+	settings, err := claudecode.IsolationSettings(isolation.Policy{
+		Tier:          isolation.Sandbox,
+		WritableRoots: []string{t.TempDir()},
+	})
+	if err != nil {
+		t.Fatalf("claudecode.IsolationSettings() error = %v", err)
+	}
+	script := `
+IFS= read -r _
+printf '%s\n' '{"type":"control_response","response":{"subtype":"success","request_id":"initialize","response":{}}}'
+IFS= read -r _
+printf '%s\n' '{"type":"control_response","response":{"subtype":"success","request_id":"get_settings","response":{"effective":{"sandbox":{"enabled":false}}}}}'
+sleep 30
+`
+	cmd := exec.CommandContext(t.Context(), "sh", "-c", script)
+	verifyErr := claudecode.VerifySandboxCommand(t.Context(), cmd, settings)
+	if verifyErr == nil {
+		t.Fatal("VerifySandboxCommand() error = nil, want definitive settings mismatch")
+	}
+	if !strings.Contains(verifyErr.Error(), "claude effective settings do not enforce runner isolation") {
+		t.Fatalf("VerifySandboxCommand() error = %v, want settings mismatch", verifyErr)
+	}
+	problem := backendReadinessProblem("example-project/claude", workflowconfig.AgentBackendClaudeCode, isolation.Sandbox, runtime.GOOS, &backendCheckError{
+		Check: "claude --print",
+		Err:   verifyErr,
+	})
+	if problem.Code != "tier_unavailable" {
+		t.Fatalf("backendReadinessProblem().Code = %q (problem=%+v), want tier_unavailable", problem.Code, problem)
 	}
 }

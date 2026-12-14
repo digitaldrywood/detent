@@ -98,12 +98,22 @@ func VerifySandboxCommand(ctx context.Context, cmd *exec.Cmd, settings map[strin
 	}
 	groupID := procgroup.GroupID(cmd)
 	_, err = verifySandboxProcess(ctx, input, output, settings)
-	err = errors.Join(err, input.Close())
+	closeErr := input.Close()
+	definitive := isDefinitiveHandshakeError(err)
 	if err != nil {
-		err = errors.Join(err, procgroup.TerminateTree(cmd, groupID))
+		terminateErr := procgroup.TerminateTree(cmd, groupID)
+		if !definitive {
+			err = errors.Join(err, closeErr, terminateErr)
+		}
+	} else {
+		err = closeErr
 	}
 	waitErr := wait()
-	return errors.Join(err, waitErr, procgroup.Cleanup(groupID))
+	cleanupErr := procgroup.Cleanup(groupID)
+	if definitive {
+		return errors.Join(err, cleanupErr)
+	}
+	return errors.Join(err, waitErr, cleanupErr)
 }
 
 const maxControlHandshakeLineBytes = 1 << 20
@@ -118,6 +128,23 @@ func (e *sandboxHandshakeError) Error() string {
 
 func (e *sandboxHandshakeError) Unwrap() error {
 	return e.err
+}
+
+type sandboxVerificationError struct {
+	err error
+}
+
+func (e *sandboxVerificationError) Error() string {
+	return e.err.Error()
+}
+
+func (e *sandboxVerificationError) Unwrap() error {
+	return e.err
+}
+
+func isDefinitiveHandshakeError(err error) bool {
+	var verified *sandboxVerificationError
+	return errors.As(err, &verified) || errors.Is(err, ErrResumeUnavailable)
 }
 
 func sandboxHandshakeContextErr(ctx context.Context) error {
@@ -144,14 +171,28 @@ func verifySandboxProcess(ctx context.Context, input io.Writer, output io.Reader
 	}()
 	select {
 	case err := <-done:
-		if err != nil {
+		if err != nil && !isDefinitiveHandshakeError(err) {
 			if ctxErr := sandboxHandshakeContextErr(ctx); ctxErr != nil {
 				return nil, &sandboxHandshakeError{err: errors.Join(ctxErr, err)}
 			}
 		}
 		return reader, err
 	case <-ctx.Done():
-		return nil, &sandboxHandshakeError{err: sandboxHandshakeContextErr(ctx)}
+		select {
+		case err := <-done:
+			if err == nil {
+				return reader, nil
+			}
+			if isDefinitiveHandshakeError(err) {
+				return nil, err
+			}
+			if ctxErr := sandboxHandshakeContextErr(ctx); ctxErr != nil {
+				return nil, &sandboxHandshakeError{err: errors.Join(ctxErr, err)}
+			}
+			return nil, err
+		default:
+			return nil, &sandboxHandshakeError{err: sandboxHandshakeContextErr(ctx)}
+		}
 	}
 }
 
@@ -258,7 +299,7 @@ func verifyControlHandshake(input io.Writer, reader *bufio.Reader, subtypes []st
 			var response controlHandshakeMessage
 			if err := json.Unmarshal([]byte(trimmed), &response); err != nil {
 				if settings != nil {
-					return errors.New("invalid Claude isolation response")
+					return &sandboxVerificationError{err: errors.New("invalid Claude isolation response")}
 				}
 				return fmt.Errorf("%w: invalid claude resume response", ErrResumeUnavailable)
 			}
@@ -276,7 +317,7 @@ func verifyControlHandshake(input io.Writer, reader *bufio.Reader, subtypes []st
 			}
 			if response.Response.Subtype != "success" {
 				if settings != nil {
-					return errors.New("claude cannot verify effective isolation settings")
+					return &sandboxVerificationError{err: errors.New("claude cannot verify effective isolation settings")}
 				}
 				return fmt.Errorf("%w: control request %s failed", ErrResumeUnavailable, subtype)
 			}
@@ -301,7 +342,7 @@ func VerifyEffectiveIsolation(expected, effective map[string]any) error {
 		return err
 	}
 	if !containsIsolationSettings(effective, normalized) {
-		return errors.New("claude effective settings do not enforce runner isolation")
+		return &sandboxVerificationError{err: errors.New("claude effective settings do not enforce runner isolation")}
 	}
 	return nil
 }

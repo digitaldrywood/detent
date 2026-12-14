@@ -753,3 +753,164 @@ func TestRunHeartbeatsRecoversStalledProviderCatalogWithBackoff(t *testing.T) {
 		}
 	})
 }
+
+func TestRunHeartbeatsKeepsLivenessCurrentDuringSlowProbe(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "private", "identity.json")
+		file, err := runnerauth.Initialize(path, "https://hub.test")
+		if err != nil {
+			t.Fatal(err)
+		}
+		file.Identity.OrganizationID = "org_test"
+		file.Identity.ProjectIDs = []tracker.ProjectID{"prj_test"}
+		file.Identity.ExpiresAt = time.Now().Add(24 * time.Hour)
+		if err := runnerauth.Save(path, file); err != nil {
+			t.Fatal(err)
+		}
+
+		type heartbeatBody struct {
+			BackendIsolation isolation.Report     `json:"backend_isolation"`
+			Problems         []runnerauth.Problem `json:"problems"`
+		}
+		var mu sync.Mutex
+		var published []heartbeatBody
+		var publishedAt []time.Time
+		completed := make(chan struct{})
+		var completedOnce sync.Once
+
+		transport := heartbeatRoundTrip(func(r *http.Request) (*http.Response, error) {
+			w := httptest.NewRecorder()
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case strings.HasSuffix(r.URL.Path, "/capabilities"):
+				_ = json.NewEncoder(w).Encode(struct {
+					Version        string   `json:"version"`
+					ProtocolMajors []int    `json:"protocol_majors"`
+					EventSchemas   []int    `json:"event_schemas"`
+					Features       []string `json:"features"`
+				}{
+					Version:        "test",
+					ProtocolMajors: []int{2},
+					EventSchemas:   []int{1},
+					Features:       []string{"native_issues", "scoped_collaboration", "repository_policy"},
+				})
+			case strings.HasSuffix(r.URL.Path, "/projects/prj_test"):
+				_ = json.NewEncoder(w).Encode(tracker.NativeProject{ID: "prj_test", Profile: "native"})
+			case strings.HasSuffix(r.URL.Path, "/heartbeat"):
+				var body heartbeatBody
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+					t.Errorf("decode heartbeat body: %v", err)
+				}
+				mu.Lock()
+				published = append(published, body)
+				publishedAt = append(publishedAt, time.Now())
+				claudeVerified := len(body.BackendIsolation["example-project/claude"]) > 0
+				mu.Unlock()
+				if claudeVerified {
+					completedOnce.Do(func() { close(completed) })
+				}
+				_ = json.NewEncoder(w).Encode(runnerauth.RoutingSnapshot{
+					RunnerID: file.Identity.RunnerID,
+					Revision: 1,
+					Routing:  runnerauth.Routing{DisplayName: "Runner", State: "active", CapacityLimit: 1, IsolationTier: isolation.Sandbox}.Normalized(),
+				})
+			case strings.HasSuffix(r.URL.Path, "/claims"):
+				_ = json.NewEncoder(w).Encode(tracker.Page[tracker.NativeLease]{})
+			default:
+				t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+			}
+			return w.Result(), nil
+		})
+
+		client, err := api.New(api.Config{
+			Now:          time.Now,
+			URL:          file.HubURL,
+			IdentityFile: path,
+			HTTPClient:   &http.Client{Transport: transport},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		var probeCalls int
+		var slowProbeDone time.Time
+		scheduler, err := dispatch.NewScheduler(client, dispatch.SchedulerConfig{
+			OrganizationID:    "org_test",
+			NativeProjects:    map[string]tracker.ProjectID{"native": "prj_test"},
+			Machine:           dispatch.Machine{ID: file.Identity.MachineID, Hostname: "host", DisplayName: "host", Capacity: 1, Version: "test"},
+			HeartbeatInterval: 30 * time.Second,
+			LeaseTTL:          90 * time.Minute,
+			Now:               time.Now,
+			IsolationReport: func(probeCtx context.Context) (isolation.Report, []runnerauth.Problem) {
+				probeCalls++
+				if probeCalls == 1 {
+					return isolation.Report{
+						"example-project/codex": {isolation.NativeTrusted, isolation.Sandbox},
+					}, nil
+				}
+				timer := time.NewTimer(3 * time.Minute)
+				defer timer.Stop()
+				select {
+				case <-probeCtx.Done():
+					return isolation.Report{}, nil
+				case <-timer.C:
+					slowProbeDone = time.Now()
+					return isolation.Report{
+						"example-project/codex":  {isolation.NativeTrusted, isolation.Sandbox},
+						"example-project/claude": {isolation.NativeTrusted, isolation.Sandbox},
+					}, nil
+				}
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			runHeartbeats(ctx, scheduler, nil, func(time.Duration) time.Duration { return 0 }, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		}()
+
+		select {
+		case <-completed:
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+		cancel()
+		<-done
+
+		const hubHeartbeatFreshnessLimit = 2 * time.Minute
+		mu.Lock()
+		defer mu.Unlock()
+		if len(published) < 4 {
+			t.Fatalf("published heartbeats = %d, want >= 4 (initial healthy + in-flight keepalives + post-probe)", len(published))
+		}
+		for i := 1; i < len(publishedAt); i++ {
+			if gap := publishedAt[i].Sub(publishedAt[i-1]); gap >= hubHeartbeatFreshnessLimit {
+				t.Fatalf("heartbeat gap %d->%d = %s, want < %s", i, i+1, gap, hubHeartbeatFreshnessLimit)
+			}
+		}
+		inFlightKeepalives := 0
+		for i, body := range published {
+			if publishedAt[i].Before(slowProbeDone) {
+				if len(body.BackendIsolation["example-project/claude"]) > 0 {
+					t.Fatalf("heartbeat %d advertised unverified claude capability before slow probe finished: %+v", i+1, body.BackendIsolation)
+				}
+				if i > 0 {
+					inFlightKeepalives++
+				}
+			}
+		}
+		if inFlightKeepalives == 0 {
+			t.Fatalf("expected in-flight keepalive heartbeats during 3m probe, got %d (total=%d)", inFlightKeepalives, len(published))
+		}
+		latest := published[len(published)-1]
+		if len(latest.BackendIsolation["example-project/claude"]) == 0 || len(latest.BackendIsolation["example-project/codex"]) == 0 {
+			t.Fatalf("final heartbeat missing verified capabilities: %+v", latest.BackendIsolation)
+		}
+	})
+}

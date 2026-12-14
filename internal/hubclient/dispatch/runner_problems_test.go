@@ -397,6 +397,45 @@ func TestIsolationProbeSlowHostDerivesFromCallerOrLeaseContext(t *testing.T) {
 			}
 		})
 	})
+
+	t.Run("definitive mismatch at deadline does not reuse prior cached sandbox capability", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			calls := 0
+			scheduler := &Scheduler{
+				now:      time.Now,
+				leaseTTL: time.Minute,
+				isolationReport: func(ctx context.Context) (isolation.Report, []runnerauth.Problem) {
+					calls++
+					if calls == 1 {
+						return isolation.Report{
+							"example-project/claude": {isolation.NativeTrusted, isolation.Sandbox},
+						}, nil
+					}
+					<-ctx.Done()
+					return isolation.Report{
+						"example-project/claude": {isolation.NativeTrusted},
+					}, []runnerauth.Problem{{
+						Code:        "tier_unavailable",
+						Subject:     "example-project/claude/sandbox",
+						Check:       "claude --print",
+						ErrorOutput: "claude effective settings do not enforce runner isolation",
+						ReportedAt:  time.Now().UTC(),
+					}}
+				},
+			}
+			first, firstProblems, err := scheduler.probeIsolation(t.Context())
+			if err != nil || !first.Supports(isolation.Sandbox) || len(firstProblems) != 0 {
+				t.Fatalf("initial probe failed: report=%+v problems=%+v err=%v", first, firstProblems, err)
+			}
+			second, secondProblems, _ := scheduler.probeIsolation(t.Context())
+			if second.Supports(isolation.Sandbox) {
+				t.Fatalf("definitive mismatch at deadline reused cached sandbox capability: report=%+v problems=%+v", second, secondProblems)
+			}
+			if !second.Supports(isolation.NativeTrusted) {
+				t.Fatalf("completed native-trusted capability lost: report=%+v", second)
+			}
+		})
+	})
 }
 
 func TestHeartbeatBackoffIsolatesUnrelatedProject(t *testing.T) {

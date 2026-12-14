@@ -297,4 +297,53 @@ func TestSandboxHandshakeSlowProcessDerivesFromCallerContext(t *testing.T) {
 			t.Fatalf("FailureDecision() = (%+v, %v), want instance outcome", decision, hasDecision)
 		}
 	})
+
+	t.Run("definitive settings mismatch delivered at deadline is not masked as timeout", func(t *testing.T) {
+		inReader, inWriter := io.Pipe()
+		outReader, outWriter := io.Pipe()
+		defer inReader.Close()
+		defer inWriter.Close()
+		defer outReader.Close()
+		defer outWriter.Close()
+
+		go func() {
+			scanner := bufio.NewScanner(inReader)
+			for scanner.Scan() {
+				var req struct {
+					RequestID string `json:"request_id"`
+				}
+				if err := json.Unmarshal(scanner.Bytes(), &req); err != nil {
+					return
+				}
+				switch req.RequestID {
+				case "initialize":
+					_, _ = io.WriteString(outWriter, `{"type":"control_response","response":{"subtype":"success","request_id":"initialize","response":{}}}`+"\n")
+				case "get_settings":
+					_, _ = io.WriteString(outWriter, `{"type":"control_response","response":{"subtype":"success","request_id":"get_settings","response":{"effective":{"sandbox":{"enabled":false}}}}}`+"\n")
+					return
+				}
+			}
+		}()
+
+		ctx := deadlineErrContext{Context: t.Context()}
+		_, err := verifySandboxProcess(ctx, inWriter, outReader, settings)
+		if err == nil {
+			t.Fatal("verifySandboxProcess() error = nil, want definitive settings mismatch")
+		}
+		if !strings.Contains(err.Error(), "claude effective settings do not enforce runner isolation") {
+			t.Fatalf("verifySandboxProcess() error = %v, want settings mismatch", err)
+		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("verifySandboxProcess() masked definitive mismatch as context.DeadlineExceeded: %v", err)
+		}
+		if details, ok := ClassifyCapacityError(err, nil, time.Now()); ok {
+			t.Fatalf("ClassifyCapacityError() = (%+v, true), want false for definitive mismatch", details)
+		}
+	})
 }
+
+type deadlineErrContext struct {
+	context.Context
+}
+
+func (deadlineErrContext) Err() error { return context.DeadlineExceeded }
