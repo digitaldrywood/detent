@@ -1045,9 +1045,17 @@ func (o *Orchestrator) adoptLeaseClaimedBackendOutage(ctx context.Context, state
 	issueID = strings.TrimSpace(issueID)
 	if claim.CapacityProbe != nil {
 		syncNow := o.clockNow()
-		adopted := backendOutageFromHub(*claim.CapacityProbe, claim.ServerTime, syncNow)
+		receivedAt := claim.ServerTimeLocal
+		if receivedAt.IsZero() {
+			if !claim.LocalLeaseDeadline.IsZero() && !claim.LeaseExpiresAt.IsZero() && !claim.ServerTime.IsZero() {
+				receivedAt = claim.LocalLeaseDeadline.Add(-claim.LeaseExpiresAt.Sub(claim.ServerTime))
+			} else {
+				receivedAt = syncNow
+			}
+		}
+		adopted := backendOutageFromHub(*claim.CapacityProbe, claim.ServerTime, receivedAt)
 		if key := adopted.Scope.Normalize().Key(); key != "" {
-			state.recordProviderOutageClock(claim.ServerTime, syncNow)
+			state.recordProviderOutageClock(claim.ServerTime, receivedAt)
 			if state.BackendOutages == nil {
 				state.BackendOutages = map[string]BackendOutage{}
 			}

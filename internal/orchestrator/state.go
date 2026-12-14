@@ -248,6 +248,7 @@ type Claimed struct {
 	LocalLeaseDeadline time.Time
 	CapacityProbe      *providercapacity.Outage
 	ServerTime         time.Time
+	ServerTimeLocal    time.Time
 }
 
 type pendingClaimRelease struct {

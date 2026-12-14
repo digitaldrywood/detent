@@ -34,6 +34,7 @@ type nativeClaim struct {
 	lease                tracker.NativeLease
 	recovery             tracker.NativeRecovery
 	deadline             time.Time
+	serverTimeLocal      time.Time
 	leaseChanged         chan struct{}
 }
 
@@ -669,7 +670,7 @@ func (s *Scheduler) fetchNativeCandidate(ctx context.Context, request orchestrat
 	claims := make([]nativeClaim, 0, len(hydrated.Candidates))
 	for _, candidate := range hydrated.Candidates {
 		issues = append(issues, candidate.Issue)
-		claims = append(claims, nativeClaim{landingCapacity: request.LandingCapacity, availabilityDeadline: availabilityDeadline, source: source, lease: candidate.Lease, recovery: candidate.Recovery, deadline: nativeLeaseDeadline(claimStarted, candidate.Lease)})
+		claims = append(claims, nativeClaim{landingCapacity: request.LandingCapacity, availabilityDeadline: availabilityDeadline, source: source, lease: candidate.Lease, recovery: candidate.Recovery, deadline: nativeLeaseDeadline(claimStarted, candidate.Lease), serverTimeLocal: claimStarted})
 	}
 	if hydrated.Degraded != nil {
 		slog.Default().Warn("native candidate fetch degraded", "project_id", source.NativeClient().ProjectID(), "retained", len(claims), "error", hydrated.Degraded)
@@ -923,6 +924,7 @@ func (s *Scheduler) applyNativeLeaseRenewal(issueID string, started time.Time, e
 		current.signalLeaseChange()
 		current.lease = lease
 		current.deadline = nativeLeaseDeadline(started, lease)
+		current.serverTimeLocal = started
 		s.nativeClaims[issueID] = current
 	}
 	s.claims[issueID] = nativeTrackerLease(lease)
