@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"mime"
-	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
@@ -22,7 +21,6 @@ import (
 	"github.com/digitaldrywood/detent/internal/auth"
 	"github.com/digitaldrywood/detent/internal/cloudassert"
 	"github.com/digitaldrywood/detent/internal/cloudentry/oauth"
-	"github.com/digitaldrywood/detent/internal/cloudentry/socket"
 	"github.com/digitaldrywood/detent/internal/entryauthority"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/tracker"
@@ -42,31 +40,6 @@ func (s *Service) tenantRequestBudget() time.Duration {
 
 func (s *Service) proxyResponseHeaderTimeout() time.Duration {
 	return max(s.tenantRequestBudget(), tracker.NativeLongPollRequestBudget)
-}
-
-func (s *Service) tenantTransport(organization Organization) (http.RoundTripper, error) {
-	if cached, ok := s.transports.Load(organization.Endpoint); ok {
-		if transport, ok := cached.(http.RoundTripper); ok {
-			return transport, nil
-		}
-	}
-	if !ValidEndpoint(organization.Endpoint) {
-		return nil, errors.New("tenant endpoint is invalid")
-	}
-	path := strings.TrimPrefix(organization.Endpoint, "unix:")
-	transport := &http.Transport{MaxIdleConnsPerHost: 16, IdleConnTimeout: time.Minute, ResponseHeaderTimeout: s.proxyResponseHeaderTimeout(), DisableCompression: true,
-		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-			if err := socket.Verify(path); err != nil {
-				return nil, err
-			}
-			var dialer net.Dialer
-			return dialer.DialContext(ctx, "unix", path)
-		}}
-	actual, _ := s.transports.LoadOrStore(organization.Endpoint, transport)
-	if stored, ok := actual.(http.RoundTripper); ok {
-		return stored, nil
-	}
-	return transport, nil
 }
 
 func (s *Service) browserFailure(c echo.Context, organization string, status int) error {

@@ -317,6 +317,39 @@ func TestSharedHubTenantConfigRevalidatesWaitForChangesAndPreservesWorkspaces(t 
 		t.Fatalf("list_workspaces status = %d body = %s, want 200 with workspaces (preserved workspaces config must stay enabled)", wsRec.Code, wsRec.Body.String())
 	}
 
+	// Corrupt the legacy tenant.yaml after initial import and reopen the tenant;
+	// OpenTenant must consult PostgreSQL first and ignore the malformed legacy file.
+	if err := os.WriteFile(filepath.Join(tenantDir, "tenant.yaml"), []byte(":::not valid yaml [[\n"), 0o600); err != nil {
+		t.Fatalf("corrupt legacy tenant.yaml: %v", err)
+	}
+	malformedRaw, err := tenantConfiguration(cfgFile)(spec)
+	if err != nil {
+		t.Fatalf("tenantConfiguration with malformed legacy file: %v", err)
+	}
+	malformedBuilt, err := sharedHubTenantConfig(func(name string) string { return envValues[name] })(malformedRaw, spec)
+	if err != nil {
+		t.Fatalf("sharedHubTenantConfig with malformed legacy file: %v", err)
+	}
+	malformedService, err := rt.OpenTenant(t.Context(), tracker.OrganizationID(orgID), malformedBuilt)
+	if err != nil {
+		t.Fatalf("OpenTenant with malformed legacy tenant.yaml after import: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := malformedService.Close(); err != nil {
+			t.Errorf("close malformed-legacy tenant service: %v", err)
+		}
+	})
+	malformedRec := signedRequestOn(malformedService, http.MethodPost, "/internal/v1/keys/call", map[string]any{
+		"name":          "list_workspaces",
+		"connection_id": "conn_example",
+		"arguments": map[string]any{
+			"project_id": projectID,
+		},
+	})
+	if malformedRec.Code != http.StatusOK || !strings.Contains(malformedRec.Body.String(), `"workspaces"`) {
+		t.Fatalf("reopened list_workspaces with malformed legacy tenant.yaml status = %d body = %s, want 200 with workspaces", malformedRec.Code, malformedRec.Body.String())
+	}
+
 	// Remove the legacy tenant.yaml and reopen the tenant; PostgreSQL-persisted
 	// workspace policy must preserve the organization's workspace settings.
 	if err := os.Remove(filepath.Join(tenantDir, "tenant.yaml")); err != nil {

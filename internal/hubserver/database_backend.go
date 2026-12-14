@@ -107,6 +107,14 @@ func (h *HostedRuntime) ProvisionTenant(ctx context.Context, organization tracke
 		}
 		return w.StoreAccessSecret(ctx, secret, audit)
 	})
+	if writeErr == nil && cfg.Workspace == nil && cfg.LegacyWorkspacePolicy != nil {
+		legacy, err := cfg.LegacyWorkspacePolicy()
+		if err != nil {
+			writeErr = err
+		} else if legacy != nil {
+			cfg.Workspace = legacy
+		}
+	}
 	if writeErr == nil && cfg.Workspace != nil && cfg.Workspace.Enabled {
 		if err := cfg.Workspace.Normalized().Validate(); err != nil {
 			writeErr = err
@@ -170,11 +178,21 @@ func (h *HostedRuntime) OpenTenant(ctx context.Context, organization tracker.Org
 			} else {
 				cfg.Workspace = nil
 			}
-		} else if cfg.Workspace != nil && cfg.Workspace.Enabled {
-			if err := cfg.Workspace.Normalized().Validate(); err != nil {
-				readErr = err
-			} else {
-				readErr = view.SaveOrganizationWorkspacePolicy(ctx, organization, workspacePolicyToPostgres(*cfg.Workspace))
+		} else {
+			if cfg.Workspace == nil && cfg.LegacyWorkspacePolicy != nil {
+				legacy, err := cfg.LegacyWorkspacePolicy()
+				if err != nil {
+					readErr = err
+				} else if legacy != nil {
+					cfg.Workspace = legacy
+				}
+			}
+			if readErr == nil && cfg.Workspace != nil && cfg.Workspace.Enabled {
+				if err := cfg.Workspace.Normalized().Validate(); err != nil {
+					readErr = err
+				} else {
+					readErr = view.SaveOrganizationWorkspacePolicy(ctx, organization, workspacePolicyToPostgres(*cfg.Workspace))
+				}
 			}
 		}
 	}

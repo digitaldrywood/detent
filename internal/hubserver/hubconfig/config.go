@@ -77,6 +77,7 @@ type Config struct {
 	// Workspace enables workspace sessions and the relay.
 	// Nil means the surfaces stay disabled with their reason.
 	Workspace             *workspacehub.Config
+	LegacyWorkspacePolicy func() (*workspacehub.Config, error)
 	GitHubRequestCounts   func() []githubcontract.GitHubRequestCount
 	GitHubAppInstallation func(context.Context, string) (githubcontract.GitHubAppInstallation, error)
 

@@ -338,14 +338,6 @@ func TestTenantRequestBudget(t *testing.T) {
 			if got := service.tenantSpec(organization).RequestBudget; got != tc.wantHub {
 				t.Errorf("tenant launch budget = %s, want %s", got, tc.wantHub)
 			}
-			transport, err := service.tenantTransport(organization)
-			if err != nil {
-				t.Fatal(err)
-			}
-			proxy, ok := transport.(*http.Transport)
-			if !ok || proxy.ResponseHeaderTimeout != tc.wantProxy {
-				t.Fatalf("unexpected proxy transport %+v, want %s response header budget", transport, tc.wantProxy)
-			}
 			service.sharedHub = newSharedHub(service, nil)
 			shared, err := service.sharedTransport(organization)
 			if err != nil {

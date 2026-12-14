@@ -108,6 +108,9 @@ func (c Config) validate() error {
 	if c.Storage.Backend == "postgres" && c.Attachments == nil {
 		return errors.New("PostgreSQL entry storage requires immutable object storage")
 	}
+	if c.Storage.Backend == "postgres" && c.SharedHub == nil && c.Transport == nil {
+		return errors.New("PostgreSQL entry storage requires a shared Hub runtime")
+	}
 	u, err := url.Parse(c.PublicURL)
 	if err != nil || u.Host == "" || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
 		return errors.New("shared entry public URL must be an origin without a path")
@@ -147,7 +150,6 @@ type Service struct {
 	auth                  *authStore
 	echo                  *echo.Echo
 	secure                bool
-	transports            sync.Map
 	mutationMu            sync.Mutex
 	verified              sessionVerifications
 	refreshes             keylock.Mutex
@@ -253,7 +255,7 @@ func Open(ctx context.Context, cfg Config) (result *Service, resultErr error) {
 		}
 	}
 	if cfg.Transport == nil && service.config.Transport == nil {
-		service.config.Transport = service.tenantTransport
+		return nil, errors.Join(errors.New("shared Hub runtime is required"), authStorage.Close(), registry.Close())
 	}
 	service.githubWebhooks = webhooks.New(webhooks.Deps{
 		Secret: service.config.GitHubWebhookSecret, Logger: service.config.Logger,

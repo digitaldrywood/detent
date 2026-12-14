@@ -146,6 +146,12 @@ func sharedHubTenantConfigWithGitHubApp(lookupEnv func(string) string, githubApp
 			ArchiveReader:       spec.ReadArchive,
 			GitHubWebhookSecret: []byte(strings.TrimSpace(lookupEnv("DETENT_HUB_GITHUB_WEBHOOK_SECRET"))),
 		}
+		if workspaces == nil && spec.Directory != "" {
+			legacySpec := spec
+			cfg.LegacyWorkspacePolicy = func() (*hubserver.WorkspaceConfig, error) {
+				return legacyWorkspacePolicy(legacySpec)
+			}
+		}
 		var appConfig *connectorgithub.InstallationTokenConfig
 		if githubApp != nil {
 			copyCfg := *githubApp
@@ -167,14 +173,9 @@ func sharedHubTenantConfigWithGitHubApp(lookupEnv func(string) string, githubApp
 
 func tenantConfiguration(config cloudFileConfig) func(cloudentry.TenantSpec) ([]byte, error) {
 	return func(spec cloudentry.TenantSpec) ([]byte, error) {
-		preserved, err := preservedTenantConfiguration(spec)
-		if err != nil {
-			return nil, err
-		}
 		tenant := hostedFileConfig{
 			OrganizationID: spec.Organization.ID, WorkOSOrganizationID: spec.Organization.ProviderID, PublicURL: spec.PublicURL,
 			Conversation: &hostedConversationFileConfig{Enabled: true},
-			Workspaces:   preserved.Workspaces,
 			SharedEntry:  &hostedSharedEntryFileConfig{Issuer: spec.Issuer, PublicKeys: []string{spec.PublicKey}, AllocationGeneration: spec.Organization.Generation},
 			Postgres:     config.TenantPostgres,
 		}
@@ -190,6 +191,21 @@ func tenantConfiguration(config cloudFileConfig) func(cloudentry.TenantSpec) ([]
 		tenant.WorkOS.ClientID, tenant.WorkOS.APIKeyEnv, tenant.WorkOS.APIURL, tenant.WorkOS.IssuerURL = config.WorkOS.ClientID, config.WorkOS.APIKeyEnv, config.WorkOS.APIURL, config.WorkOS.IssuerURL
 		return yaml.Marshal(tenant)
 	}
+}
+
+func legacyWorkspacePolicy(spec cloudentry.TenantSpec) (*hubserver.WorkspaceConfig, error) {
+	preserved, err := preservedTenantConfiguration(spec)
+	if err != nil {
+		return nil, err
+	}
+	if preserved.Workspaces == nil {
+		return nil, nil
+	}
+	ws, enabled, err := readWorkspaceConfig(preserved.Workspaces)
+	if err != nil || !enabled {
+		return nil, err
+	}
+	return &ws, nil
 }
 
 func preservedTenantConfiguration(spec cloudentry.TenantSpec) (hostedFileConfig, error) {
@@ -327,8 +343,8 @@ func readCloudConfig(path string, lookupEnv func(string) string) (cloudentry.Con
 	if config.TenantPostgres != nil && config.Storage.Backend != "postgres" {
 		return cloudentry.Config{}, errors.New("tenant PostgreSQL requires PostgreSQL platform storage")
 	}
-	if config.Allocation != nil && config.Storage.Backend == "postgres" && config.TenantPostgres == nil {
-		return cloudentry.Config{}, errors.New("PostgreSQL tenant runtime is required when allocating PostgreSQL tenants")
+	if config.Storage.Backend == "postgres" && config.TenantPostgres == nil {
+		return cloudentry.Config{}, errors.New("PostgreSQL tenant runtime is required for PostgreSQL entry storage")
 	}
 	var tenantPG *postgres.Config
 	if config.TenantPostgres != nil {

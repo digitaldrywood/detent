@@ -171,36 +171,48 @@ func (h *sharedHub) acquireTenant(ctx context.Context, org Organization) (*serve
 		return nil, err
 	}
 	defer unlock()
-	h.mu.Lock()
-	for done := h.closing[id]; done != nil; done = h.closing[id] {
-		h.mu.Unlock()
-		select {
-		case <-done:
-		case <-ctx.Done():
-			return nil, ctx.Err()
+	var existing *servedTenant
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
 		h.mu.Lock()
-	}
-	if h.closed {
-		h.mu.Unlock()
-		return nil, net.ErrClosed
-	}
-	existing := h.tenants[id]
-	if existing != nil && org.Generation <= existing.generation {
-		defer h.mu.Unlock()
-		if org.Generation != existing.generation || org.ProviderID != existing.provider {
-			return nil, ErrOrganizationConflict
+		for done := h.closing[id]; done != nil; done = h.closing[id] {
+			h.mu.Unlock()
+			select {
+			case <-done:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			h.mu.Lock()
 		}
-		h.pin(existing)
-		return existing, nil
-	}
-	if existing == nil && len(h.tenants)+len(h.closing)+h.opening >= h.idleLimit+hubmaintenance.TenantLimit {
+		if h.closed {
+			h.mu.Unlock()
+			return nil, net.ErrClosed
+		}
+		existing = h.tenants[id]
+		if existing != nil && org.Generation <= existing.generation {
+			defer h.mu.Unlock()
+			if org.Generation != existing.generation || org.ProviderID != existing.provider {
+				return nil, ErrOrganizationConflict
+			}
+			h.pin(existing)
+			return existing, nil
+		}
+		if existing == nil && len(h.tenants)+len(h.closing)+h.opening >= h.idleLimit+hubmaintenance.TenantLimit {
+			victims := h.popIdleLocked(1)
+			h.mu.Unlock()
+			if len(victims) == 0 {
+				return nil, errSharedHubCapacity
+			}
+			h.closeEvicted(ctx, victims)
+			continue
+		}
+		h.opening++
+		h.starting.Add(1)
 		h.mu.Unlock()
-		return nil, errSharedHubCapacity
+		break
 	}
-	h.opening++
-	h.starting.Add(1)
-	h.mu.Unlock()
 	defer func() {
 		h.mu.Lock()
 		h.opening--
@@ -389,20 +401,9 @@ func (h *sharedHub) step(ctx context.Context, selected hubmaintenance.Tenant, bu
 	return tenant.service.RunSharedMaintenanceStep(stepCtx, selected, budget, feature)
 }
 
-func (h *sharedHub) unpin(t *servedTenant) []*servedTenant {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	t.users--
-	t.work.Done()
-	if t.users != 0 || h.closed || h.tenants[t.id] != t {
-		return nil
-	}
-	t.idle = h.idle.PushBack(t)
-	victims := make([]*servedTenant, 0, 2)
-	for range 2 {
-		if h.idle.Len() <= h.idleLimit {
-			break
-		}
+func (h *sharedHub) popIdleLocked(maxCount int) []*servedTenant {
+	victims := make([]*servedTenant, 0, maxCount)
+	for range maxCount {
 		head := h.idle.Front()
 		if head == nil {
 			break
@@ -421,8 +422,24 @@ func (h *sharedHub) unpin(t *servedTenant) []*servedTenant {
 	return victims
 }
 
-func (h *sharedHub) release(ctx context.Context, t *servedTenant) {
-	for _, victim := range h.unpin(t) {
+func (h *sharedHub) unpin(t *servedTenant) []*servedTenant {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	t.users--
+	t.work.Done()
+	if t.users != 0 || h.closed || h.tenants[t.id] != t {
+		return nil
+	}
+	t.idle = h.idle.PushBack(t)
+	excess := h.idle.Len() - h.idleLimit
+	if excess <= 0 {
+		return nil
+	}
+	return h.popIdleLocked(min(excess, 2))
+}
+
+func (h *sharedHub) closeEvicted(ctx context.Context, victims []*servedTenant) {
+	for _, victim := range victims {
 		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 		err := closeServedTenantContext(cleanup, victim)
 		cancel()
@@ -435,6 +452,10 @@ func (h *sharedHub) release(ctx context.Context, t *servedTenant) {
 			h.entry.config.Logger.Error("evict idle hosted service", "organization", victim.id, "error", err)
 		}
 	}
+}
+
+func (h *sharedHub) release(ctx context.Context, t *servedTenant) {
+	h.closeEvicted(ctx, h.unpin(t))
 }
 
 func (h *sharedHub) WaitReady(ctx context.Context, id string) error {

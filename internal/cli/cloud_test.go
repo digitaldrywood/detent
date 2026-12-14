@@ -58,18 +58,19 @@ func TestReadCloudConfig(t *testing.T) {
 	t.Parallel()
 	seed := "A6EHv/POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg="
 	base := "public_url: https://hub.example.test\nstate_directory: /var/lib/detent/cloud\nassertion:\n  issuer: detent-cloud\nworkos:\n  client_id: client_example\n"
-	postgresStorage := "storage:\n  backend: postgres\n  postgres_dsn_env: EXAMPLE_PLATFORM_DSN\nattachments:\n  endpoint: https://storage.example.test\n  region: test\n  bucket: private\n"
+	postgresStorage := "storage:\n  backend: postgres\n  postgres_dsn_env: EXAMPLE_PLATFORM_DSN\ntenant_postgres:\n  host: db.example.test\n  port: 5432\n  database: detent\n  user: detent_runtime\n  password_env: TENANT_DATABASE_PASSWORD\n  sslmode: verify-full\n  max_connections: 8\n  serving_connections: 4\n  background_connections: 2\nattachments:\n  endpoint: https://storage.example.test\n  region: test\n  bucket: private\n"
 	for _, test := range []struct {
 		name, body string
 		env        map[string]string
 		wantError  bool
 	}{
-		{name: "valid", body: base + postgresStorage, env: map[string]string{"WORKOS_API_KEY": "sk_test", "DETENT_CLOUD_ASSERTION_KEY": seed, "EXAMPLE_PLATFORM_DSN": "postgres://example:example@localhost/example"}},
+		{name: "valid", body: base + postgresStorage, env: map[string]string{"WORKOS_API_KEY": "sk_test", "DETENT_CLOUD_ASSERTION_KEY": seed, "EXAMPLE_PLATFORM_DSN": "postgres://example:example@localhost/example", "TENANT_DATABASE_PASSWORD": "private-database-password"}},
 		{name: "unknown entry backend", body: base + "storage:\n  backend: other\n", env: map[string]string{"WORKOS_API_KEY": "sk_test", "DETENT_CLOUD_ASSERTION_KEY": seed}, wantError: true},
 		{name: "postgres needs explicit settings", body: base + "storage:\n  backend: postgres\n", env: map[string]string{"WORKOS_API_KEY": "sk_test", "DETENT_CLOUD_ASSERTION_KEY": seed}, wantError: true},
 		{name: "postgres DSN stays in environment", body: base + "storage:\n  backend: postgres\n  postgres_dsn: forbidden\n", env: map[string]string{"WORKOS_API_KEY": "sk_test", "DETENT_CLOUD_ASSERTION_KEY": seed}, wantError: true},
-		{name: "postgres", body: base + "storage:\n  backend: postgres\n  postgres_dsn_env: EXAMPLE_PLATFORM_DSN\n  max_connections: 5\n  serving_connections: 3\n  background_connections: 1\nattachments:\n  endpoint: https://storage.example.test\n  region: test\n  bucket: private\n", env: map[string]string{"WORKOS_API_KEY": "sk_test", "DETENT_CLOUD_ASSERTION_KEY": seed, "EXAMPLE_PLATFORM_DSN": "postgres://example:example@localhost/example"}},
-		{name: "product App webhook", body: base + postgresStorage, env: map[string]string{"EXAMPLE_PLATFORM_DSN": "postgres://example:example@localhost/example", "WORKOS_API_KEY": "sk_test", "DETENT_CLOUD_ASSERTION_KEY": seed, "DETENT_HUB_GITHUB_WEBHOOK_SECRET": "webhook-secret", "DETENT_HUB_GITHUB_APP_ID": "123", "DETENT_HUB_GITHUB_APP_PRIVATE_KEY": "app-key", "DETENT_HUB_GITHUB_APP_CLIENT_ID": "app-client", "DETENT_HUB_GITHUB_APP_CLIENT_SECRET": "app-secret"}},
+		{name: "postgres without allocation or tenant_postgres", body: base + "storage:\n  backend: postgres\n  postgres_dsn_env: EXAMPLE_PLATFORM_DSN\n  max_connections: 5\n  serving_connections: 3\n  background_connections: 1\nattachments:\n  endpoint: https://storage.example.test\n  region: test\n  bucket: private\n", env: map[string]string{"WORKOS_API_KEY": "sk_test", "DETENT_CLOUD_ASSERTION_KEY": seed, "EXAMPLE_PLATFORM_DSN": "postgres://example:example@localhost/example"}, wantError: true},
+		{name: "postgres", body: base + "storage:\n  backend: postgres\n  postgres_dsn_env: EXAMPLE_PLATFORM_DSN\n  max_connections: 5\n  serving_connections: 3\n  background_connections: 1\ntenant_postgres:\n  host: db.example.test\n  port: 5432\n  database: detent\n  user: detent_runtime\n  password_env: TENANT_DATABASE_PASSWORD\n  sslmode: verify-full\n  max_connections: 8\n  serving_connections: 4\n  background_connections: 2\nattachments:\n  endpoint: https://storage.example.test\n  region: test\n  bucket: private\n", env: map[string]string{"WORKOS_API_KEY": "sk_test", "DETENT_CLOUD_ASSERTION_KEY": seed, "EXAMPLE_PLATFORM_DSN": "postgres://example:example@localhost/example", "TENANT_DATABASE_PASSWORD": "private-database-password"}},
+		{name: "product App webhook", body: base + postgresStorage, env: map[string]string{"EXAMPLE_PLATFORM_DSN": "postgres://example:example@localhost/example", "TENANT_DATABASE_PASSWORD": "private-database-password", "WORKOS_API_KEY": "sk_test", "DETENT_CLOUD_ASSERTION_KEY": seed, "DETENT_HUB_GITHUB_WEBHOOK_SECRET": "webhook-secret", "DETENT_HUB_GITHUB_APP_ID": "123", "DETENT_HUB_GITHUB_APP_PRIVATE_KEY": "app-key", "DETENT_HUB_GITHUB_APP_CLIENT_ID": "app-client", "DETENT_HUB_GITHUB_APP_CLIENT_SECRET": "app-secret"}},
 		{name: "missing signing key", body: base, env: map[string]string{"WORKOS_API_KEY": "sk_test"}, wantError: true},
 		{name: "literal secret rejected", body: base + "signing_key: " + seed + "\n", env: map[string]string{"WORKOS_API_KEY": "sk_test", "DETENT_CLOUD_ASSERTION_KEY": seed}, wantError: true},
 		{name: "attachment secret in YAML rejected", body: base + "attachments:\n  endpoint: https://nyc3.digitaloceanspaces.com\n  region: nyc3\n  bucket: private\n  access_key_id: forbidden\n", env: map[string]string{"WORKOS_API_KEY": "sk_test", "DETENT_CLOUD_ASSERTION_KEY": seed}, wantError: true},
@@ -275,12 +276,6 @@ func TestCloudAllocationGeneratesTenantConfiguration(t *testing.T) {
 				}
 				spec.Organization.Generation = generation
 				generated, err := config.SharedHub.Configure(spec)
-				if test.wrongOrganization {
-					if err == nil {
-						t.Fatal("another organization's workspace policy was accepted")
-					}
-					return
-				}
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -288,10 +283,39 @@ func TestCloudAllocationGeneratesTenantConfiguration(t *testing.T) {
 				if err := yaml.Unmarshal(generated, &next); err != nil {
 					t.Fatal(err)
 				}
-				if !reflect.DeepEqual(next.Workspaces, prior.Workspaces) {
-					t.Fatal("tenant workspace policy changed during generation")
+				if next.Workspaces != nil {
+					t.Fatal("generated tenant configuration should not eagerly embed legacy tenant.yaml workspaces")
 				}
-				next.Workspaces, prior.Workspaces = nil, nil
+				built, err := config.SharedHub.TenantConfig(generated, spec)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if built.LegacyWorkspacePolicy == nil {
+					t.Fatal("expected lazy LegacyWorkspacePolicy loader when tenant directory is set")
+				}
+				legacyWS, legacyErr := built.LegacyWorkspacePolicy()
+				if test.wrongOrganization {
+					if legacyErr == nil {
+						t.Fatal("another organization's workspace policy was accepted")
+					}
+					return
+				}
+				if legacyErr != nil {
+					t.Fatal(legacyErr)
+				}
+				wantWS, wantEnabled, err := readWorkspaceConfig(prior.Workspaces)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !wantEnabled {
+					if legacyWS != nil {
+						t.Fatalf("legacy workspace policy = %+v, want nil", legacyWS)
+					}
+				} else if legacyWS == nil || !reflect.DeepEqual(*legacyWS, wantWS) {
+					t.Fatalf("legacy workspace policy = %+v, want %+v", legacyWS, wantWS)
+				}
+				savedWorkspaces := prior.Workspaces
+				prior.Workspaces = nil
 				prior.SharedEntry.AllocationGeneration = generation
 				if !reflect.DeepEqual(next, prior) {
 					t.Fatal("unrelated tenant settings changed")
@@ -299,14 +323,22 @@ func TestCloudAllocationGeneratesTenantConfiguration(t *testing.T) {
 				if err := yaml.Unmarshal(generated, &prior); err != nil {
 					t.Fatal(err)
 				}
+				prior.Workspaces = savedWorkspaces
 			}
-			other, err := config.SharedHub.Configure(cloudentry.TenantSpec{Directory: t.TempDir(), Organization: cloudentry.Organization{ID: "org_other", ProviderID: "org_other", Generation: 1}})
+			otherSpec := cloudentry.TenantSpec{Directory: t.TempDir(), Organization: cloudentry.Organization{ID: "org_other", ProviderID: "org_other", Generation: 1}, PublicURL: "https://hub.example.test", Issuer: "detent-cloud", PublicKey: cloudassert.PublicKeyOf(key)}
+			other, err := config.SharedHub.Configure(otherSpec)
 			if err != nil {
 				t.Fatal(err)
 			}
-			var unrelated hostedFileConfig
-			if err := yaml.Unmarshal(other, &unrelated); err != nil || unrelated.Workspaces != nil {
-				t.Fatal("workspace policy propagated to another tenant")
+			otherBuilt, err := config.SharedHub.TenantConfig(other, otherSpec)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if otherBuilt.LegacyWorkspacePolicy != nil {
+				otherWS, err := otherBuilt.LegacyWorkspacePolicy()
+				if err != nil || otherWS != nil {
+					t.Fatalf("workspace policy propagated to another tenant: ws=%+v err=%v", otherWS, err)
+				}
 			}
 		})
 	}
@@ -638,7 +670,44 @@ func TestSharedHubTenantConfigWiresResolveKeyAndPreservedWorkspaces(t *testing.T
 	if !resolved {
 		t.Fatal("ResolveKey did not invoke spec.ResolveKey")
 	}
-	if built.Workspace == nil || !built.Workspace.Enabled || built.Workspace.PersonMaxOpen != 3 || built.Workspace.IdleTimeout != 15*time.Minute {
-		t.Fatalf("built.Workspace = %+v, want enabled workspaces with person_max_open=3 idle_timeout=15m", built.Workspace)
+	if built.Workspace != nil {
+		t.Fatalf("built.Workspace = %+v, want nil until PostgreSQL or lazy legacy import resolves it", built.Workspace)
+	}
+	if built.LegacyWorkspacePolicy == nil {
+		t.Fatal("built.LegacyWorkspacePolicy was not wired for tenant directory")
+	}
+	legacyWS, err := built.LegacyWorkspacePolicy()
+	if err != nil {
+		t.Fatalf("LegacyWorkspacePolicy: %v", err)
+	}
+	if legacyWS == nil || !legacyWS.Enabled || legacyWS.PersonMaxOpen != 3 || legacyWS.IdleTimeout != 15*time.Minute {
+		t.Fatalf("legacyWS = %+v, want enabled workspaces with person_max_open=3 idle_timeout=15m", legacyWS)
+	}
+}
+
+func TestCloudServeRejectsPostgresWithoutSharedRuntime(t *testing.T) {
+	t.Parallel()
+	seed := "A6EHv/POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg="
+	configBody := "public_url: https://hub.example.test\nstate_directory: " + t.TempDir() + "\nassertion:\n  issuer: detent-cloud\nworkos:\n  client_id: client_example\nstorage:\n  backend: postgres\n  postgres_dsn_env: EXAMPLE_PLATFORM_DSN\n  max_connections: 5\n  serving_connections: 3\n  background_connections: 1\nattachments:\n  endpoint: https://storage.example.test\n  region: test\n  bucket: private\n"
+	path := filepath.Join(t.TempDir(), "cloud.yaml")
+	if err := os.WriteFile(path, []byte(configBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	env := map[string]string{
+		"WORKOS_API_KEY":             "sk_test",
+		"DETENT_CLOUD_ASSERTION_KEY": seed,
+		"EXAMPLE_PLATFORM_DSN":       "postgres://example:example@localhost/example",
+	}
+	cmd := newCloudCommand(options{lookupEnv: func(name string) string { return env[name] }})
+	cmd.SetArgs([]string{"serve", "--entry-config", path})
+	var stdout, stderr bytes.Buffer
+	cmd.SetOut(&stdout)
+	cmd.SetErr(&stderr)
+	err := cmd.Execute()
+	if err == nil {
+		t.Fatal("detent cloud serve succeeded without tenant_postgres or allocation")
+	}
+	if !strings.Contains(err.Error(), "PostgreSQL tenant runtime is required") {
+		t.Fatalf("unexpected error = %v", err)
 	}
 }

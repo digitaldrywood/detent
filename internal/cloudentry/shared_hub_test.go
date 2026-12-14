@@ -140,6 +140,7 @@ func TestSharedHubServesMultipleOrganizationsOnOnePool(t *testing.T) {
 	provider := newFakeProvider()
 	var logs lockedBuffer
 	cfg := secretEntryConfig(t, &logs)
+	cfg.Transport = nil
 	cfg.Provider = provider
 	cfg.Now = time.Now
 	cfg.Storage = StorageConfig{
@@ -311,6 +312,7 @@ func TestSharedHubPooledConnectionReuseAndGenerationFence(t *testing.T) {
 	provider := newFakeProvider()
 	var logs lockedBuffer
 	cfg := secretEntryConfig(t, &logs)
+	cfg.Transport = nil
 	cfg.Provider = provider
 	cfg.Now = time.Now
 	cfg.Storage = StorageConfig{
@@ -457,6 +459,7 @@ func TestSharedHubSchedulerPagesWhileServingSlotsOccupied(t *testing.T) {
 	provider := newFakeProvider()
 	var logs lockedBuffer
 	cfg := secretEntryConfig(t, &logs)
+	cfg.Transport = nil
 	cfg.Provider = provider
 	cfg.Now = time.Now
 	cfg.Storage = StorageConfig{
@@ -672,7 +675,6 @@ func TestSharedHubAttachmentSweepBoundedWithCursor(t *testing.T) {
 	var deletedInTick []string
 	var lookupCallsInTick int
 	service.attachments = storage
-	service.transports.Clear()
 	service.config.Transport = func(organization Organization) (http.RoundTripper, error) {
 		return handlerTransport{http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch r.URL.Path {
@@ -1113,6 +1115,7 @@ func TestSharedHubHealthUsesBoundedAggregates(t *testing.T) {
 	provider := newFakeProvider()
 	var logs lockedBuffer
 	cfg := secretEntryConfig(t, &logs)
+	cfg.Transport = nil
 	cfg.Provider = provider
 	cfg.Now = time.Now
 	cfg.Storage = StorageConfig{
@@ -1252,4 +1255,172 @@ func TestSharedHubHealthUsesBoundedAggregates(t *testing.T) {
 	if calls := tenantHealthCalls.Load(); calls != 0 {
 		t.Fatalf("per-tenant health calls with pending org = %d, want 0", calls)
 	}
+}
+
+func TestSharedHubReclaimsIdleTenantWhenAtCapacity(t *testing.T) {
+	admin := requiredSharedPostgresDatabase(t)
+	platformConn := createPostgresRoleConnection(t, admin, postgres.PlatformRoleName)
+	runtimeConn := createPostgresRoleConnection(t, admin, postgres.RuntimeRoleName)
+	platformPoolCfg, err := platformConn.PoolConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	objects := newSpacesFixture(t, false)
+	keys := sharedHubTestKeyring(t)
+	provider := newFakeProvider()
+	var logs lockedBuffer
+	cfg := secretEntryConfig(t, &logs)
+	cfg.Transport = nil
+	cfg.Provider = provider
+	cfg.Now = time.Now
+	cfg.Storage = StorageConfig{
+		Backend:     "postgres",
+		PostgresDSN: platformPoolCfg.ConnString(),
+		Pool:        platformstore.PoolConfig{MaxConnections: 4, ServingConnections: 2, BackgroundConnections: 1},
+	}
+	attachments := objects.Config()
+	attachments.Endpoint = "https://storage.example.test"
+	cfg.Attachments, cfg.AttachmentTransport = &attachments, objects.Transport
+	pubKey := cfg.SigningKey.Public().(ed25519.PublicKey)
+	cfg.SharedHub = &SharedHubConfig{
+		runMaintenance: func(_ *hubmaintenance.Scheduler, ctx context.Context, _ func(error)) error {
+			<-ctx.Done()
+			return ctx.Err()
+		},
+		Postgres: postgres.Config{
+			Connection: runtimeConn,
+			Pool:       postgres.PoolConfig{MaxConnections: 4, ServingConnections: 2, BackgroundConnections: 1},
+		},
+		Configure: func(spec TenantSpec) ([]byte, error) {
+			return []byte(spec.Organization.ID), nil
+		},
+		TenantConfig: func(_ []byte, spec TenantSpec) (hubserver.Config, error) {
+			return hubserver.Config{
+				Hosted: &hostedplans.HostedConfig{
+					OrganizationID:       spec.Organization.ID,
+					WorkOSOrganizationID: spec.Organization.ProviderID,
+					PublicURL:            spec.PublicURL,
+					Provider:             provider,
+					Plans:                sharedHubTestPlans(),
+					SharedEntry: &hostedplans.HostedSharedEntry{
+						Issuer:     spec.Issuer,
+						PublicKeys: []ed25519.PublicKey{pubKey},
+						Generation: spec.Organization.Generation,
+						ResolveKey: spec.ResolveKey,
+					},
+				},
+				SecretKeys:    keys,
+				Logger:        slog.New(slog.NewTextHandler(io.Discard, nil)),
+				Content:       spec.Content,
+				RunDetails:    spec.RunDetails,
+				Icons:         spec.Icons,
+				ArchiveReader: spec.ReadArchive,
+			}, nil
+		},
+	}
+	service, err := Open(t.Context(), cfg)
+	if err != nil {
+		t.Fatalf("Open shared Hub entry: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := service.Close(); err != nil {
+			t.Errorf("close shared Hub entry: %v", err)
+		}
+	})
+
+	extraClient := seedSharedOrganization(t, service, provider, service.sharedHub.runtime, keys, "org_extra", "extra", "Extra", "user_extra", "extra@example.test", "extra-project")
+	if err := service.sharedHub.Stop("org_extra"); err != nil {
+		t.Fatalf("stop org_extra before capacity test: %v", err)
+	}
+
+	provisionMinimal := func(id string) Organization {
+		t.Helper()
+		org := Organization{
+			ID:         id,
+			Slug:       id,
+			ProviderID: "p_" + id,
+			Name:       id,
+			State:      "ready",
+			Endpoint:   "unix:/unused/" + id + ".sock",
+			Generation: 1,
+			Managed:    true,
+		}
+		if _, err := service.Registry().Register(t.Context(), org); err != nil {
+			t.Fatalf("register %s: %v", id, err)
+		}
+		if err := service.sharedHub.ProvisionTenant(t.Context(), org); err != nil {
+			t.Fatalf("provision %s: %v", id, err)
+		}
+		return org
+	}
+
+	activeTenants := make([]*servedTenant, 0, hubmaintenance.TenantLimit)
+	t.Cleanup(func() {
+		for _, tenant := range activeTenants {
+			service.sharedHub.release(context.Background(), tenant)
+		}
+	})
+	for i := range hubmaintenance.TenantLimit {
+		org := provisionMinimal(fmt.Sprintf("org_active_%02d", i))
+		tenant, err := service.sharedHub.acquireTenant(t.Context(), org)
+		if err != nil {
+			t.Fatalf("acquire active %s: %v", org.ID, err)
+		}
+		activeTenants = append(activeTenants, tenant)
+	}
+	for i := range hubmaintenance.TenantLimit {
+		org := provisionMinimal(fmt.Sprintf("org_idle_%02d", i))
+		if err := service.sharedHub.ensureTenant(t.Context(), org); err != nil {
+			t.Fatalf("ensure idle %s: %v", org.ID, err)
+		}
+	}
+
+	service.sharedHub.mu.Lock()
+	totalBefore := len(service.sharedHub.tenants)
+	idleBefore := service.sharedHub.idle.Len()
+	service.sharedHub.mu.Unlock()
+	wantCapacity := service.sharedHub.idleLimit + hubmaintenance.TenantLimit
+	if totalBefore != wantCapacity || idleBefore != service.sharedHub.idleLimit {
+		t.Fatalf("cache before extra = %d total / %d idle, want %d total / %d idle", totalBefore, idleBefore, wantCapacity, service.sharedHub.idleLimit)
+	}
+
+	// While all 32 active tenants remain held open and 32 idle tenants fill the cache,
+	// an uncached organization must reclaim an idle slot to serve a request and run maintenance.
+	resp := extraClient.Do(http.MethodGet, "/api/v2/organizations/org_extra/projects", nil, map[string]string{"Accept": "application/json"})
+	if resp.StatusCode != http.StatusOK || !strings.Contains(resp.Body, "extra-project") {
+		t.Fatalf("GET projects for org_extra at full cache = %d: %s", resp.StatusCode, resp.Body)
+	}
+	if err := service.sharedHub.Stop("org_extra"); err != nil {
+		t.Fatalf("stop org_extra before maintenance check: %v", err)
+	}
+	if err := service.sharedHub.ensureTenant(t.Context(), Organization{ID: "org_idle_00", ProviderID: "p_org_idle_00", Generation: 1}); err != nil {
+		t.Fatalf("refill idle cache: %v", err)
+	}
+	stepRan := false
+	extraScheduler, err := hubmaintenance.New(staticTenantPage([]hubmaintenance.Tenant{{Organization: "org_extra", Generation: 1}}), []hubmaintenance.Feature{{
+		Name:  "board-projection",
+		Bytes: 4 << 20,
+		Step: func(ctx context.Context, tenant hubmaintenance.Tenant, budget hubmaintenance.Budget) (hubmaintenance.Outcome, error) {
+			stepRan = true
+			return service.sharedHub.step(ctx, tenant, budget, "board-projection")
+		},
+	}})
+	if err != nil {
+		t.Fatalf("new extra scheduler: %v", err)
+	}
+	if err := extraScheduler.Tick(t.Context()); err != nil {
+		t.Fatalf("maintenance tick for org_extra at full cache: %v", err)
+	}
+	if !stepRan {
+		t.Fatal("maintenance step for org_extra did not run")
+	}
+}
+
+type staticTenantPage []hubmaintenance.Tenant
+
+func (p staticTenantPage) Page(_ context.Context, after string, limit int) ([]hubmaintenance.Tenant, error) {
+	if after != "" || limit <= 0 {
+		return nil, nil
+	}
+	return p, nil
 }
