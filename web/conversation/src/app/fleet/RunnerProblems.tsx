@@ -15,7 +15,9 @@ export function RunnerProblems({ runner, projects = [], alert = false }: {
           <p className="font-medium">{runnerProblemLabel(problem)}</p>
           {problem.subject || problem.project_id ? <p className="break-words text-muted-foreground">{[problem.subject, problem.project_id ? projects.find((project) => project.id === problem.project_id)?.name ?? "Unavailable project" : undefined].filter(Boolean).join(" · ")}</p> : null}
         </div>
-        {problem.fix_command ? <PathValue value={problem.fix_command} wrap /> : <span className="text-muted-foreground">{problem.fix_hint}</span>}
+        {problem.fix_command ? (
+          <PathValue value={problem.fix_command} label="Copy fix command" chip />
+        ) : <span className="text-muted-foreground">{problem.fix_hint}</span>}
       </li>)}
     </ul>;
 }

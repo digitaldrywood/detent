@@ -612,7 +612,7 @@ func UpdateRunnerIdentity(ctx context.Context, tx pgcore.Transaction, row runner
 	if err := tx.CheckOrganization(row.OrganizationID); err != nil {
 		return err
 	}
-	result, err := tx.DB.Exec(ctx, `UPDATE runner_identities SET display_name=$3,capacity_limit=$4,reported_capacity=$5,os=$6,architecture=$7,antigravity_home=$8,last_heartbeat_at=$9,expires_at=$10 WHERE organization_id=$1 AND runner_id=$2 AND removed_at IS NULL`, row.OrganizationID, row.RunnerID, row.DisplayName, row.CapacityLimit, row.ReportedCapacity, row.OS, row.Architecture, row.AntigravityHome, row.LastHeartbeatAt, row.ExpiresAt)
+	result, err := tx.DB.Exec(ctx, `UPDATE runner_identities SET capacity_limit=$3,reported_capacity=$4,os=$5,architecture=$6,antigravity_home=$7,last_heartbeat_at=$8,expires_at=$9 WHERE organization_id=$1 AND runner_id=$2 AND removed_at IS NULL`, row.OrganizationID, row.RunnerID, row.CapacityLimit, row.ReportedCapacity, row.OS, row.Architecture, row.AntigravityHome, row.LastHeartbeatAt, row.ExpiresAt)
 	return updateOwned(ctx, result, err)
 }
 

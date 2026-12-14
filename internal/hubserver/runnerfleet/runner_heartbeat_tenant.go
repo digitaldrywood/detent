@@ -78,8 +78,8 @@ func (d HeartbeatDeps) HeartbeatNativeMachineTenant(c echo.Context, request Nati
 	if !ok || credential.Runner.RunnerID == "" || credential.ID == "" || credential.Runner.OrganizationID != tracker.OrganizationID(c.Param("organization")) || credential.Runner.MachineID != tracker.MachineID(c.Param("machine")) {
 		return d.HTTPError(c, hubapi.NativeNotFound())
 	}
-	if len(request.DisplayName) == 0 || len(request.DisplayName) > 200 || request.Capacity < 0 || request.Capacity > 10000 || strings.TrimSpace(request.Version) == "" || len(request.Version) > 100 || !ValidRunnerPlatform(request.OS, request.Architecture) {
-		return d.HTTPError(c, hubapi.NativePublicInvalid("Display name, version and nonnegative capacity are required"))
+	if request.Capacity < 0 || request.Capacity > 10000 || strings.TrimSpace(request.Version) == "" || len(request.Version) > 100 || !ValidRunnerPlatform(request.OS, request.Architecture) {
+		return d.HTTPError(c, hubapi.NativePublicInvalid("Version and nonnegative capacity are required"))
 	}
 	if request.AntigravityHome != nil && !validAntigravityHome(*request.AntigravityHome) {
 		return d.HTTPError(c, hubapi.NativePublicInvalid("Antigravity home path is invalid"))
@@ -248,7 +248,7 @@ func (d HeartbeatDeps) HeartbeatNativeMachineTenant(c echo.Context, request Nati
 		if err := w.UpdateRunnerIdentity(ctx, identity); err != nil {
 			return err
 		}
-		machineUpdate := leasestore.Machine{OrganizationID: identity.OrganizationID, ID: string(identity.MachineID), DisplayName: request.DisplayName, Capacity: int64(request.Capacity), Version: request.Version, SpriteName: request.SpriteName}
+		machineUpdate := leasestore.Machine{OrganizationID: identity.OrganizationID, ID: string(identity.MachineID), Capacity: int64(request.Capacity), Version: request.Version, SpriteName: request.SpriteName}
 		if request.SpriteName != "" {
 			machine, err := w.Machine(ctx, machineUpdate.ID)
 			if err != nil {

@@ -42,12 +42,14 @@ func validatorEvidenceTools(tools []AgentTool, paged bool) []AgentTool {
 		switch tool.Name {
 		case operatortool.WorkAttemptReceipt:
 			if paged {
+				tool.Concurrent = true
 				result = append(result, tool)
 			}
 		case operatortool.WorkItem, operatortool.WorkComments, operatortool.ReadAttachmentMetadata, operatortool.ReadAttachment:
 			if tool.Name == operatortool.ReadAttachment {
 				tool.Description += " During native acceptance validation, reading an image or text/plain attachment from offset 0 displays its content and returns a host read_receipt bound to the reviewed head and tree."
 			}
+			tool.Concurrent = true
 			result = append(result, tool)
 		}
 	}

@@ -39,8 +39,8 @@ func (f *FleetClient) Fleet(ctx context.Context) (runnerauth.Fleet, error) {
 		if err != nil {
 			return result, err
 		}
-		var runner runnerauth.Runner
-		if err := f.client.request(ctx, http.MethodGet, f.base()+"/runners/"+url.PathEscape(file.Identity.RunnerID)+"/routing", nil, &runner); err != nil {
+		runner, err := f.RunnerRouting(ctx, file.Identity.RunnerID)
+		if err != nil {
 			return result, err
 		}
 		result.Runners = append(result.Runners, runner)
@@ -69,7 +69,21 @@ func (f *FleetClient) Fleet(ctx context.Context) (runnerauth.Fleet, error) {
 	}
 }
 
+func (f *FleetClient) RunnerRouting(ctx context.Context, id string) (runnerauth.Runner, error) {
+	var runner runnerauth.Runner
+	err := f.client.request(ctx, http.MethodGet, f.base()+"/runners/"+url.PathEscape(id)+"/routing", nil, &runner)
+	return runner, err
+}
+
 func (f *FleetClient) UpdateRunner(ctx context.Context, id string, change runnerauth.RoutingChange) error {
+	return f.updateRunnerRouting(ctx, id, change)
+}
+
+func (f *FleetClient) RenameRunner(ctx context.Context, id string, revision int64, name string) error {
+	return f.updateRunnerRouting(ctx, id, runnerauth.RunnerNameChange{ExpectedRevision: revision, DisplayName: name})
+}
+
+func (f *FleetClient) updateRunnerRouting(ctx context.Context, id string, change any) error {
 	if f.client.runner != nil {
 		return errors.New("runner routing edits require administrator credentials")
 	}

@@ -30,9 +30,14 @@ type Service struct{ deps Deps }
 func New(deps Deps) *Service { return &Service{deps: deps} }
 
 func (s *Service) Redeem(ctx context.Context, organization tracker.OrganizationID, token string, request runnerauth.Redemption) (runnerauth.Identity, error) {
-	if !request.Valid() || !runnerauth.ValidCredential(request.Credential) || token == request.Credential || strings.TrimSpace(request.Hostname) == "" || len(request.Hostname) > 200 || len(request.DisplayName) > 200 || request.Capacity < 0 || strings.TrimSpace(request.Version) == "" || len(request.Version) > 100 || !s.deps.ValidPlatform(request.OS, request.Architecture) {
+	if !request.Valid() || !runnerauth.ValidCredential(request.Credential) || token == request.Credential || strings.TrimSpace(request.Hostname) == "" || len(request.Hostname) > 200 || request.Capacity < 0 || strings.TrimSpace(request.Version) == "" || len(request.Version) > 100 || !s.deps.ValidPlatform(request.OS, request.Architecture) {
 		return runnerauth.Identity{}, hubapi.PublicInvalid("Host identity, a separate generated credential, hostname, version and nonnegative capacity are required")
 	}
+	name, valid := runnerauth.NormalizeDisplayNameForHost(request.DisplayName, request.Hostname)
+	if !valid {
+		return runnerauth.Identity{}, hubapi.PublicInvalid(runnerauth.InvalidDisplayName)
+	}
+	request.DisplayName = name
 	if request.SpriteName != "" && (request.SpriteName != request.Hostname || !s.deps.ValidSpriteSlug(request.SpriteName)) {
 		return runnerauth.Identity{}, hubapi.PublicInvalid("Sprite name must match the runner hostname")
 	}

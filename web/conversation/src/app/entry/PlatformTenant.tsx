@@ -52,6 +52,7 @@ import { SettingsRow, SettingsSection } from "../settings/settingsLayout.tsx";
 import { validateTenantSearch, type TenantSearch } from "./tenantList.ts";
 import { planUsageRows } from "../settings/planUsage.ts";
 import { ControlError } from "../account/controls.tsx";
+import { CopyButton } from "../../components/CopyButton.tsx";
 import { useMutation } from "../account/useResource.ts";
 import { usePageTitle } from "../pageTitle.ts";
 import {
@@ -584,7 +585,7 @@ export function PlatformTenant({
                       <span className="break-all font-mono text-xs">
                         {organization}
                       </span>
-                      <CopyOrganization key={organization} id={organization} />
+                      <CopyButton key={organization} value={organization} label="Copy organization ID" buttonText="Copy" size="sm" variant="outline" />
                     </>
                   }
                 />
@@ -734,34 +735,5 @@ export function PlatformTenant({
         </>
       )}
     </div>
-  );
-}
-
-function CopyOrganization({ id }: { readonly id: string }): React.ReactElement {
-  const [copied, setCopied] = React.useState(false);
-  const [error, setError] = React.useState(false);
-  return (
-    <>
-      <Button
-        size="sm"
-        variant="outline"
-        onClick={async () => {
-          try {
-            await navigator.clipboard.writeText(id);
-            setCopied(true);
-            setError(false);
-          } catch {
-            setError(true);
-          }
-        }}
-      >
-        {copied ? "Copied" : "Copy"}
-      </Button>
-      {error ? (
-        <span role="alert" className="text-xs text-error-foreground">
-          Copy failed. Select the ID to copy it.
-        </span>
-      ) : null}
-    </>
   );
 }

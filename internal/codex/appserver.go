@@ -195,6 +195,7 @@ type RunTurnRequest struct {
 	FinalPrompt           func() string
 	TextOnly              bool
 	IsolatedTools         bool
+	DisableMCP            bool
 	Permissions           string
 	RuntimeWorkspaceRoots []string
 	Config                map[string]any
@@ -239,6 +240,7 @@ type DynamicTool struct {
 	Name        string          `json:"name"`
 	Description string          `json:"description"`
 	InputSchema json.RawMessage `json:"inputSchema"`
+	Concurrent  bool            `json:"-"`
 }
 
 type DynamicToolCall struct {
@@ -539,7 +541,7 @@ func (s *AppServer) RunTurn(ctx context.Context, req RunTurnRequest, onUpdate Up
 	if err := s.initialize(ctx, transport, onUpdate); err != nil {
 		return RunTurnResult{}, err
 	}
-	if req.TextOnly || req.IsolatedTools {
+	if req.TextOnly || req.IsolatedTools || req.DisableMCP {
 		if err := s.disableTextOnlyMCP(ctx, transport, &req); err != nil {
 			return RunTurnResult{}, err
 		}
@@ -598,7 +600,7 @@ func (s *AppServer) RunTurn(ctx context.Context, req RunTurnRequest, onUpdate Up
 	turnTransport := transport
 	var tools *toolTransport
 	if req.ToolHandler != nil {
-		tools = newToolTransport(ctx, transport, req.ToolHandler, s.logger, lifetime)
+		tools = newToolTransport(ctx, transport, req.ToolHandler, s.logger, lifetime, concurrentDynamicTools(req.DynamicTools))
 		defer func() { err = tools.finish(turnError(err)) }()
 		turnTransport = tools
 	}

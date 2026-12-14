@@ -469,6 +469,9 @@ func (b *AgentBackend) argv(req runner.AgentTurnRequest) []string {
 			args = append(args, "--add-dir", root)
 		}
 		args = append(args, writableExtra...)
+		if req.DisableMCP {
+			args = append(args, "--strict-mcp-config", "--mcp-config", `{"mcpServers":{}}`)
+		}
 	} else {
 		args = append(args,
 			"--safe-mode",

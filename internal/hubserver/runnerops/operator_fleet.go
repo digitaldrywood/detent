@@ -485,13 +485,17 @@ func (s *Service) ProposeFleetAction(ctx context.Context, name string, arguments
 		}
 		if name == operatortool.UpdateRunnerRouting {
 			var change runnerfleet.RunnerRoutingRequest
-			if operatortool.DecodeArguments(r.Change, &change) != nil || change.Effective(runner.Routing).Validate() != nil {
+			if operatortool.DecodeArguments(r.Change, &change) != nil {
+				return a, operatortool.ErrInvalidArguments
+			}
+			effective, err := change.Effective(runner)
+			if err != nil || effective.Validate() != nil {
 				return a, operatortool.ErrInvalidArguments
 			}
 			if change.ExpectedRevision != runner.Revision {
 				return a, runnerRevisionConflict(runner.Revision)
 			}
-			a.MaterialChange = operatortool.RoutingRequiresApproval(runner.Routing, change.Effective(runner.Routing).Routing) || runner.CapacityRequiresApplication(change.CapacityLimit)
+			a.MaterialChange = operatortool.RoutingRequiresApproval(runner.Routing, effective.Routing) || runner.CapacityRequiresApplication(change.CapacityLimit)
 		}
 	case operatortool.UpdateRunnerHost:
 		var change runnerauth.HostChange

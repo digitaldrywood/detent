@@ -1,6 +1,7 @@
 import React from "react";
 import { Link } from "@tanstack/react-router";
-import { CopyIcon, PlusIcon } from "lucide-react";
+import { PlusIcon } from "lucide-react";
+import { CopyButton } from "../../components/CopyButton.tsx";
 import { Button } from "../../components/ui/button.tsx";
 import { Input } from "../../components/ui/input.tsx";
 import { Label } from "../../components/ui/label.tsx";
@@ -10,7 +11,6 @@ import {
   TabsTab,
   TabsPanel,
 } from "../../components/ui/tabs.tsx";
-import { useCopyToClipboard } from "../../hooks/useCopyToClipboard.ts";
 import { useAccountApi, useAccountBootstrap } from "../account/context.ts";
 import { useMutation, useResource } from "../account/useResource.ts";
 import type { CreatedAccessKey } from "../../contracts/accessKeys.ts";
@@ -22,40 +22,6 @@ import {
   reporterInstructions,
 } from "./connections.ts";
 import { useRelativeTimeTick } from "../settings/settingsLayout.tsx";
-
-function Copy({
-  value,
-  children,
-  primary = false,
-}: {
-  value: string;
-  children: React.ReactNode;
-  primary?: boolean;
-}) {
-  const [failed, setFailed] = React.useState(false);
-  const copy = useCopyToClipboard({
-    target: "Connection instructions",
-    onError: () => setFailed(true),
-    onCopy: () => setFailed(false),
-  });
-  return (
-    <>
-      <Button
-        variant={primary ? "default" : "outline"}
-        size="sm"
-        onClick={() => copy.copyToClipboard(value)}
-      >
-        <CopyIcon aria-hidden />
-        {copy.isCopied ? "Copied" : children}
-      </Button>
-      {failed ? (
-        <p role="alert" className="text-sm text-destructive-foreground">
-          Could not copy. Select the text and copy it manually.
-        </p>
-      ) : null}
-    </>
-  );
-}
 
 function KeyInstructions({
   token,
@@ -71,9 +37,7 @@ function KeyInstructions({
         {instructions}
       </pre>
       <div className="flex flex-wrap items-center gap-2">
-        <Copy value={instructions} primary>
-          Copy instructions
-        </Copy>
+        <CopyButton value={instructions} label="Copy instructions" buttonText="Copy instructions" size="sm" showIcon />
         {onDone ? (
           <Button size="sm" variant="outline" onClick={onDone}>
             Done
@@ -115,7 +79,7 @@ function AssistantSteps({
           readOnly
           className="min-w-0 flex-1 font-mono"
         />
-        <Copy value={MCP_URL}>Copy</Copy>
+        <CopyButton value={MCP_URL} label="Copy server URL" buttonText="Copy" size="sm" variant="outline" showIcon />
       </div>
     </>,
     assistant === "ChatGPT" ? (

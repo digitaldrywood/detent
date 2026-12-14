@@ -100,7 +100,7 @@
   gap: 8px;
   font-size: 14px;
 }
-.detent-entry .entry-device-code input {
+.detent-entry :is(.entry-device-code, .entry-runner-name) input {
   width: 100%;
   min-height: 44px;
   padding: 8px 14px;
@@ -109,8 +109,8 @@
   background: var(--card);
   color: var(--foreground);
   font: inherit;
-  letter-spacing: 0.08em;
 }
+.detent-entry .entry-device-code input { letter-spacing: 0.08em; }
 .detent-entry .entry-device-code input::placeholder { color: var(--muted-foreground); }
 
 .detent-entry .entry-summary {
@@ -129,6 +129,9 @@
   padding: 0 0 0 2px;
 }
 .detent-entry .entry-summary > div + div { border-top: 1px solid var(--border); }
+.detent-entry .entry-summary .entry-runner-name { display: grid; gap: 4px; padding: 8px 0; }
+.detent-entry .entry-runner-name small { color: var(--muted-foreground); }
+.detent-entry .entry-runner-name-error { display: block; color: var(--foreground); }
 .detent-entry .entry-summary dt { color: var(--muted-foreground); }
 .detent-entry .entry-summary dd { display: flex; flex-wrap: wrap; align-items: center; column-gap: 8px; margin: 0; overflow-wrap: anywhere; }
 .detent-entry .entry-summary a { display: inline-flex; align-items: center; justify-content: center; min-height: 44px; min-width: 44px; color: var(--primary); }

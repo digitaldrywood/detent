@@ -10,6 +10,7 @@ import { Input } from "../../components/ui/input.tsx";
 import { Label } from "../../components/ui/label.tsx";
 import { Checkbox } from "../../components/ui/checkbox.tsx";
 import { Badge } from "../../components/ui/badge.tsx";
+import { CopyButton } from "../../components/CopyButton.tsx";
 import { Button } from "../../components/ui/button.tsx";
 import {
   Dialog,
@@ -99,7 +100,6 @@ export function APIKeysSettings({
   const [created, setCreated] = React.useState<CreatedOperatorAPIKey | null>(
     null,
   );
-  const [secretCopied, setSecretCopied] = React.useState(false);
   const [revokeKey, setRevokeKey] = React.useState<OperatorAPIKey | null>(null);
   const [historyOpen, setHistoryOpen] = React.useState(false);
   const currentAccount = React.useRef(account);
@@ -142,7 +142,6 @@ export function APIKeysSettings({
     setProjectAccess("all");
     setSelectedProjects([]);
     setCreated(null);
-    setSecretCopied(false);
     setDialogError(null);
     setOpen(true);
   }
@@ -152,7 +151,6 @@ export function APIKeysSettings({
     setOpen(nextOpen);
     if (!nextOpen) {
       setCreated(null);
-      setSecretCopied(false);
       setDialogError(null);
     }
   }
@@ -226,19 +224,6 @@ export function APIKeysSettings({
         );
     } finally {
       setBusy(false);
-    }
-  }
-
-  async function copyKey() {
-    if (created === null) return;
-    try {
-      await navigator.clipboard.writeText(created.token);
-      setSecretCopied(true);
-      setDialogError(null);
-    } catch {
-      setDialogError(
-        "Could not copy the key. Check clipboard permissions before closing this dialog.",
-      );
     }
   }
 
@@ -418,13 +403,14 @@ export function APIKeysSettings({
                       autoComplete="off"
                       className="min-w-0 flex-1 font-mono"
                     />
-                    <Button onClick={() => void copyKey()}>
-                      {secretCopied ? "Key copied" : "Copy key privately"}
-                    </Button>
+                    <CopyButton
+                      value={created.token}
+                      label="Copy key privately"
+                      buttonText="Copy key privately"
+                      onCopy={() => setDialogError(null)}
+                      onError={() => setDialogError("Could not copy the key. Check clipboard permissions before closing this dialog.")}
+                    />
                   </div>
-                  <span className="sr-only" role="status">
-                    {secretCopied ? "Key copied privately." : ""}
-                  </span>
                 </div>
                 <div className="space-y-3">
                   <h3 className="text-sm font-medium">

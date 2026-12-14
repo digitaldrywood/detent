@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"html"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -26,7 +27,8 @@ func TestOAuthDeviceAuthorization(t *testing.T) {
 	terminal := harness.NewBrowser(t, handler)
 	owner := harness.NewBrowser(t, handler)
 	member := harness.NewBrowser(t, handler)
-	client := harness.RegisterOAuth(t, terminal, "Example Computer", "none")
+	prefill := "example-computer"
+	client := harness.RegisterOAuth(t, terminal, "Detent CLI ("+prefill+")", "none")
 	otherClient := harness.RegisterOAuth(t, terminal, "Other Example Computer", "none")
 	confidential := harness.RegisterOAuth(t, terminal, "Example Web Client", "client_secret_basic")
 	metadata := terminal.Do(http.MethodGet, "/.well-known/oauth-authorization-server", nil, nil)
@@ -56,9 +58,12 @@ func TestOAuthDeviceAuthorization(t *testing.T) {
 		expectProblem(response, test.want)
 	}
 
-	start := func(client oauth.Client) oauth.DeviceAuthorization {
+	start := func(client oauth.Client, editable bool) oauth.DeviceAuthorization {
 		t.Helper()
 		request := url.Values{"client_id": {client.ID}, "resource": {harness.PublicURL + "/cli"}, "scope": {oauth.ScopeCLI}, "runner_scope": {"choose"}}
+		if editable {
+			request.Set("runner_name_edit", "true")
+		}
 		response := terminal.Do(http.MethodPost, "/oauth/device_authorization", request, nil)
 		var device oauth.DeviceAuthorization
 		if err := json.Unmarshal([]byte(response.Body), &device); response.StatusCode != http.StatusOK || err != nil || len(device.UserCode) != 9 || device.DeviceCode == "" ||
@@ -71,7 +76,7 @@ func TestOAuthDeviceAuthorization(t *testing.T) {
 	poll := func(device oauth.DeviceAuthorization, clientID string) harness.Page {
 		return terminal.Do(http.MethodPost, "/oauth/token", url.Values{"grant_type": {oauth.DeviceGrantType}, "device_code": {device.DeviceCode}, "client_id": {clientID}}, nil)
 	}
-	expectToken := func(reply harness.Page, org, scope string, projects []string) oauth.TokenResponse {
+	expectToken := func(reply harness.Page, org, scope, name string, projects []string) oauth.TokenResponse {
 		t.Helper()
 		var token oauth.TokenResponse
 		if err := json.Unmarshal([]byte(reply.Body), &token); err != nil || reply.StatusCode != http.StatusOK ||
@@ -79,13 +84,16 @@ func TestOAuthDeviceAuthorization(t *testing.T) {
 			token.OrganizationID != org || token.RunnerScope != scope || !slices.Equal(token.RunnerProjectIDs, projects) || reply.Header.Get("Cache-Control") != "no-store" {
 			t.Fatalf("token status=%d organization=%q scope=%q projects=%q", reply.StatusCode, token.OrganizationID, token.RunnerScope, token.RunnerProjectIDs)
 		}
+		if token.RunnerName != name {
+			t.Errorf("device token name = %q, want %q", token.RunnerName, name)
+		}
 		return token
 	}
 
 	base := time.Now().UTC().Truncate(time.Second)
 	setClock := func(at time.Time) { f.Seams.SetNow(func() time.Time { return at }) }
 	setClock(base.Add(-40 * time.Second))
-	device := start(client)
+	device := start(client, true)
 	expectProblem(poll(device, otherClient.ID), "invalid_grant")
 
 	complete := strings.TrimPrefix(device.VerificationURIComplete, harness.PublicURL)
@@ -142,7 +150,7 @@ func TestOAuthDeviceAuthorization(t *testing.T) {
 		t.Helper()
 		typed := strings.ReplaceAll(strings.ToLower(device.UserCode), "-", " ")
 		confirm := b.Do(http.MethodPost, "/oauth/device", url.Values{"csrf": {csrf}, "user_code": {typed}}, nil)
-		if confirm.StatusCode != http.StatusOK || !strings.Contains(confirm.Body, name) || !strings.Contains(confirm.Body, device.UserCode) ||
+		if confirm.StatusCode != http.StatusOK || !strings.Contains(confirm.Body, html.EscapeString(name)) || !strings.Contains(confirm.Body, device.UserCode) ||
 			!strings.Contains(confirm.Body, "Confirm that you started this sign-in") || strings.Contains(confirm.Body, `name="runner_scope"`) {
 			t.Fatalf("confirmation status=%d body=%s", confirm.StatusCode, confirm.Body)
 		}
@@ -198,13 +206,15 @@ func TestOAuthDeviceAuthorization(t *testing.T) {
 	}
 	alphaProject, betaProject := project("org_alpha"), project("org_beta")
 	approval := url.Values{"csrf": {csrf}, "organization": {"org_alpha"}, "decision": {"allow"}, "runner_scope": {"projects"}, "project": {betaProject}}
-	if refused := owner.Do(http.MethodPost, consent, approval, nil); refused.StatusCode != http.StatusSeeOther || !strings.Contains(refused.Header.Get("Location"), "error=projects") {
-		t.Fatalf("approval accepted another workspace's project: %d", refused.StatusCode)
-	}
+	assertRunnerScopeRechoice(t, owner.Do(http.MethodPost, consent, approval, nil))
 	approval.Set("project", alphaProject)
 	if got := owner.Do(http.MethodPost, consent, url.Values{"decision": {"allow"}, "organization": {"org_alpha"}}, nil); got.StatusCode != http.StatusForbidden {
 		t.Fatalf("approval without CSRF: %d", got.StatusCode)
 	}
+	consentForm := owner.Do(http.MethodGet, consent+"?organization=org_alpha", nil, nil)
+	assertRunnerNameConsent(t, consentForm, prefill, true)
+	assertRunnerConsentRetries(t, f, owner, consent, consentForm, alphaProject)
+	approval.Set("runner_name", " Build host ")
 	approved := owner.Do(http.MethodPost, consent, approval, nil)
 	if approved.StatusCode != http.StatusOK || !strings.Contains(approved.Body, "This computer is approved. Return to your terminal.") {
 		t.Fatalf("approve status=%d body=%s", approved.StatusCode, approved.Body)
@@ -212,16 +222,16 @@ func TestOAuthDeviceAuthorization(t *testing.T) {
 	expectInvalid(owner.Do(http.MethodPost, "/oauth/device", url.Values{"csrf": {csrf}, "user_code": {device.UserCode}}, nil))
 	expectProblem(poll(device, otherClient.ID), "invalid_grant")
 	f.Seams.SetNow(time.Now)
-	token := expectToken(poll(device, client.ID), "org_alpha", "projects", []string{alphaProject})
+	token := expectToken(poll(device, client.ID), "org_alpha", "projects", "Build host", []string{alphaProject})
 	expectProblem(poll(device, client.ID), "invalid_grant")
 
-	var ownerSubject, org, scope string
+	var ownerSubject, org, scope, name string
 	var projectsMatch bool
-	if err := f.DB.QueryRowContext(t.Context(), `SELECT g.owner_subject,g.organization_id,g.runner_scope,g.runner_project_ids=ARRAY[$3]::text[]
+	if err := f.DB.QueryRowContext(t.Context(), `SELECT g.owner_subject,g.organization_id,g.runner_scope,g.runner_project_ids=ARRAY[$3]::text[],g.runner_name
 		FROM platform.oauth_device_requests d JOIN platform.oauth_grants g ON g.organization_id=d.organization_id AND g.id=d.grant_id
-		WHERE d.device_hash=$1 AND d.client_id=$2 AND d.consumed_at IS NOT NULL`, apikey.HashToken(device.DeviceCode), client.ID, alphaProject).Scan(&ownerSubject, &org, &scope, &projectsMatch); err != nil ||
-		ownerSubject != "user_alice" || org != "org_alpha" || scope != "projects" || !projectsMatch {
-		t.Fatalf("stored grant owner=%q organization=%q scope=%q selected project matches=%t err=%v", ownerSubject, org, scope, projectsMatch, err)
+		WHERE d.device_hash=$1 AND d.client_id=$2 AND d.consumed_at IS NOT NULL`, apikey.HashToken(device.DeviceCode), client.ID, alphaProject).Scan(&ownerSubject, &org, &scope, &projectsMatch, &name); err != nil ||
+		ownerSubject != "user_alice" || org != "org_alpha" || scope != "projects" || !projectsMatch || name != "Build host" {
+		t.Fatalf("stored grant owner=%q organization=%q scope=%q selected project matches=%t name=%q err=%v", ownerSubject, org, scope, projectsMatch, name, err)
 	}
 	for _, test := range []struct {
 		org, scope string
@@ -248,8 +258,9 @@ func TestOAuthDeviceAuthorization(t *testing.T) {
 	}
 
 	setClock(base.Add(-5 * time.Second))
-	memberDevice := start(otherClient)
+	memberDevice := start(otherClient, false)
 	memberConsent := openConsent(member, memberDevice, memberCSRF, otherClient.Name)
+	assertRunnerNameConsent(t, member.Do(http.MethodGet, memberConsent+"?organization=org_beta", nil, nil), otherClient.Name, false)
 	memberApproval := url.Values{"csrf": {memberCSRF}, "decision": {"allow"}, "organization": {"org_alpha"}, "runner_scope": {"organization"}}
 	if refused := member.Do(http.MethodPost, memberConsent, memberApproval, nil); refused.StatusCode != http.StatusForbidden {
 		t.Fatalf("approval in another account's workspace returned %d", refused.StatusCode)
@@ -259,15 +270,25 @@ func TestOAuthDeviceAuthorization(t *testing.T) {
 		t.Fatalf("member approval status=%d body=%s", accepted.StatusCode, accepted.Body)
 	}
 	setClock(base)
-	expectToken(poll(memberDevice, otherClient.ID), "org_beta", "organization", nil)
+	expectToken(poll(memberDevice, otherClient.ID), "org_beta", "organization", "", nil)
 
-	refused := start(client)
+	setClock(base.Add(-oauth.DevicePollInterval))
+	another := start(client, true)
+	setClock(base)
+	path := openConsent(owner, another, csrf, client.Name)
+	form := url.Values{"csrf": {csrf}, "decision": {"allow"}, "organization": {"org_alpha"}, "runner_scope": {"organization"}, "runner_name": {"Test host"}}
+	if page := owner.Do(http.MethodPost, path, form, nil); page.StatusCode != http.StatusOK {
+		t.Fatalf("second device approval returned %d", page.StatusCode)
+	}
+	expectToken(poll(another, client.ID), "org_alpha", "organization", "Test host", nil)
+
+	refused := start(client, true)
 	refusedConsent := openConsent(owner, refused, csrf, client.Name)
 	if denied := owner.Do(http.MethodPost, refusedConsent, url.Values{"csrf": {csrf}, "decision": {"deny"}}, nil); denied.StatusCode != http.StatusOK {
 		t.Fatalf("deny status=%d body=%s", denied.StatusCode, denied.Body)
 	}
 	expectProblem(poll(refused, client.ID), "access_denied")
-	expired := start(client)
+	expired := start(client, true)
 	setClock(base.Add(oauth.DeviceLifetime))
 	expectProblem(poll(expired, client.ID), "expired_token")
 	expectInvalid(owner.Do(http.MethodPost, "/oauth/device", url.Values{"csrf": {csrf}, "user_code": {expired.UserCode}}, nil))
