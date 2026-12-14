@@ -15,12 +15,10 @@ import (
 	"testing"
 	"time"
 
-	workflowconfig "github.com/digitaldrywood/detent/internal/config"
 	globalconfig "github.com/digitaldrywood/detent/internal/config/global"
 	"github.com/digitaldrywood/detent/internal/hubclient"
 	"github.com/digitaldrywood/detent/internal/isolation"
 	"github.com/digitaldrywood/detent/internal/orchestrator"
-	"github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
 	"github.com/digitaldrywood/detent/internal/testenv"
 	"github.com/digitaldrywood/detent/internal/testutil/projectfixture"
@@ -82,7 +80,6 @@ func TestRemoteRunnerWorkspaceLane(t *testing.T) {
 				merged.isolationReport = func(context.Context, globalconfig.Config) (isolation.Report, []runnerauth.Problem) {
 					return isolation.Report{}, nil
 				}
-				merged.providerRefresh = func(context.Context, workflowconfig.AgentBackend, *runner.ProviderUsage, time.Time) {}
 				merged.now = clock
 				return newHubScheduling(ctx, cfg, version, merged)
 			}

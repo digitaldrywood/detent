@@ -51,7 +51,6 @@ type hubSchedulingOptions struct {
 	intakeToken               githubconnector.TokenSource
 	problems                  func() []runnerauth.Problem
 	isolationReport           func(context.Context, globalconfig.Config) (isolation.Report, []runnerauth.Problem)
-	providerRefresh           func(context.Context, workflowconfig.AgentBackend, *runner.ProviderUsage, time.Time)
 	now                       func() time.Time
 }
 
