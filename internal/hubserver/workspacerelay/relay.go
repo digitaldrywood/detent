@@ -125,13 +125,13 @@ type BufferedFrame struct {
 }
 
 type Connection struct {
-	ID            string
-	WorkspaceID   string
-	Scope         hubauth.Input
-	Owner         workspacesession.Owner
-	Socket        *websocket.Conn
-	Runner        bool
-	Actor         workspacesession.Actor
+	ID             string
+	WorkspaceID    string
+	Scope          hubauth.Input
+	Owner          workspacesession.Owner
+	Socket         *websocket.Conn
+	Runner         bool
+	Actor          workspacesession.Actor
 	PrincipalID    string
 	SessionID      string
 	CredentialID   string
@@ -143,16 +143,16 @@ type Connection struct {
 	HostedRole     string
 	SessionHash    string
 	Subject        string
-	Out           chan Outbound
-	Done          chan struct{}
-	closeOnce     sync.Once
-	closeReason   string
-	streams       int
-	streamSeq     int
-	bytesIn       int64
-	bytesOut      int64
-	AuditID       string
-	mu            sync.Mutex
+	Out            chan Outbound
+	Done           chan struct{}
+	closeOnce      sync.Once
+	closeReason    string
+	streams        int
+	streamSeq      int
+	bytesIn        int64
+	bytesOut       int64
+	AuditID        string
+	mu             sync.Mutex
 }
 
 func New(deps Deps) *Relay {
