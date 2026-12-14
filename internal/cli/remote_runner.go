@@ -176,8 +176,21 @@ func startRemoteRunner(ctx context.Context, cfg BootConfig, newScheduling func(c
 	if lifecycle != nil {
 		update.SetLifecycleReporter(lifecycle.ReportTransition)
 	}
+	var inactiveCaches inactiveBuildCaches
+	inactiveCaches.workerArtifacts = update.WorkerArtifacts()
+	if runtime.GOOS != "windows" {
+		inactiveCaches.retiredRoot = workspace.ExistingExecutionScratchRoot
+	}
+	defer func() {
+		if err := inactiveCaches.close(); err != nil {
+			logger.Warn("close inactive Go cache scan", "error", err)
+		}
+	}()
 	if err := update.PrepareWorkers(ctx); err != nil {
-		return fmt.Errorf("prepare runner worker artifacts: %w", err)
+		if ctx.Err() != nil {
+			return fmt.Errorf("prepare runner worker artifacts: %w", err)
+		}
+		logger.Warn("prepare runner worker artifacts failed; continuing startup", "error", err)
 	}
 	updateCoordinator := newEnrolledUpdateCoordinator(update)
 	if owner, ok := scheduling.(interface {
@@ -192,15 +205,6 @@ func startRemoteRunner(ctx context.Context, cfg BootConfig, newScheduling func(c
 		ConnectorFactory: cfg.ConnectorFactory, Runner: cfg.Runner,
 		OrchestratorFactory: cfg.remoteOrchestratorFactory,
 	}
-	var inactiveCaches inactiveBuildCaches
-	if runtime.GOOS != "windows" {
-		inactiveCaches.retiredRoot = workspace.ExistingExecutionScratchRoot
-	}
-	defer func() {
-		if err := inactiveCaches.close(); err != nil {
-			logger.Warn("close inactive Go cache scan", "error", err)
-		}
-	}()
 	factory := withRunnerFactoryWithProjectTokens(ctx, provider, nil, nil, serviceapi.Connection{}, nil,
 		runnerIsolationPolicy(cfg.Global.Client.IdentityFile),
 		func(ctx context.Context, projectConfig globalconfig.Project, workflow workflowconfig.Config) (string, error) {
