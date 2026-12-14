@@ -441,15 +441,18 @@ func TestRunnerUpdateStaleExpectedRevisionReconciliation(t *testing.T) {
 
 	t.Run("pending ordinary updates reconcile once and preserve stale-write fence", func(t *testing.T) {
 		for _, test := range []struct {
-			name   string
-			manual bool
+			name       string
+			manual     bool
+			hubVersion string
 		}{
-			{name: "follow_hub ordinary upgrade", manual: false},
-			{name: "selected ordinary upgrade", manual: true},
+			{name: "follow_hub ordinary upgrade", manual: false, hubVersion: "v0.173.1"},
+			{name: "selected ordinary upgrade matching hub target", manual: true, hubVersion: "v0.173.1"},
+			{name: "selected ordinary upgrade differing from hub target", manual: true, hubVersion: "v0.173.0"},
 		} {
 			t.Run(test.name, func(t *testing.T) {
 				clock := hubtest.NewClock(now)
 				f := newUpdateHTTPFixture(t, clock)
+				f.service.deps.Version = test.hubVersion
 				build := runnerauth.BuildEvidence{
 					Version: "0.173.0", Commit: strings.Repeat("a", 40), Source: "release",
 					SHA256: strings.Repeat("b", 64), OS: "linux", Architecture: "amd64",
@@ -483,9 +486,7 @@ func TestRunnerUpdateStaleExpectedRevisionReconciliation(t *testing.T) {
 					resp := performHubAPIRequest(t, f.h, http.MethodPost, f.path+"/apply", f.admin.Token, manualApplyRequest)
 					requireNativeStatus(t, resp, http.StatusAccepted)
 					manualApplyBody = resp.Body.Bytes()
-					f.service.deps.Version = "v0.173.1"
 				} else {
-					f.service.deps.Version = "v0.173.1"
 					observePublished(t, f, initial)
 				}
 
@@ -514,7 +515,7 @@ func TestRunnerUpdateStaleExpectedRevisionReconciliation(t *testing.T) {
 				if reconciledView.Status != "requested" || reconciledView.Desired == nil {
 					t.Fatalf("reconciled view = %+v", reconciledView)
 				}
-				if reconciledView.Desired.ID == staleDesired.ID || reconciledView.Desired.ExpectedBuildRevision != newer.Revision || reconciledView.Desired.Version != "0.173.1" {
+				if reconciledView.Desired.ID == staleDesired.ID || reconciledView.Desired.ExpectedBuildRevision != newer.Revision || reconciledView.Desired.Version != "0.173.1" || reconciledView.Desired.FollowHub != !test.manual {
 					t.Fatalf("desired not reconciled to newer build revision: got=%+v stale=%+v wantRev=%s", reconciledView.Desired, staleDesired, newer.Revision)
 				}
 				if reconciledView.Revision != firstView.Revision+1 {
