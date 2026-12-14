@@ -3,9 +3,12 @@ package workspace
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -67,6 +70,105 @@ func TestMaintainSourceRepoStaleTmpPacks(t *testing.T) {
 	}
 }
 
+func TestMaintainSourceRepoRefusesSymlinkedPackDir(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name        string
+		symlinkPath func(commonDir string) string
+		setupTarget func(outsideDir string) string
+	}{
+		{
+			name:        "symlinked objects/pack",
+			symlinkPath: func(commonDir string) string { return filepath.Join(commonDir, "objects", "pack") },
+			setupTarget: func(outsideDir string) string { return outsideDir },
+		},
+		{
+			name:        "symlinked objects",
+			symlinkPath: func(commonDir string) string { return filepath.Join(commonDir, "objects") },
+			setupTarget: func(outsideDir string) string { return filepath.Join(outsideDir, "pack") },
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			backend := retentionBackend(t)
+			backend.gitMaintenance.runGC = func(context.Context, string) error { return nil }
+
+			commonDir, err := gitCommonDir(t.Context(), backend.sourceRoot)
+			if err != nil {
+				t.Fatalf("gitCommonDir: %v", err)
+			}
+			outsideDir := t.TempDir()
+			outsidePackDir := tc.setupTarget(outsideDir)
+			now := time.Now().Truncate(time.Second)
+			outsideFile := filepath.Join(outsidePackDir, "tmp_pack_outside")
+			retentionFixture(t, outsideFile, now.Add(-2*time.Hour))
+
+			linkPath := tc.symlinkPath(commonDir)
+			if err := os.RemoveAll(linkPath); err != nil {
+				t.Fatalf("remove %s: %v", linkPath, err)
+			}
+			if err := os.Symlink(outsideDir, linkPath); err != nil {
+				t.Fatalf("symlink %s -> %s: %v", linkPath, outsideDir, err)
+			}
+
+			_, err = backend.SweepRetention(t.Context(), RetentionRequest{Now: now})
+			if err == nil {
+				t.Fatalf("expected SweepRetention() to refuse %s, got nil", tc.name)
+			}
+			if _, statErr := os.Lstat(outsideFile); statErr != nil {
+				t.Fatalf("outside file should be preserved, stat err = %v", statErr)
+			}
+		})
+	}
+}
+
+func TestMaintainSourceRepoBoundsTmpPackRemovalsPerSweep(t *testing.T) {
+	t.Parallel()
+	backend := retentionBackend(t)
+	backend.gitMaintenance.runGC = func(context.Context, string) error { return nil }
+
+	commonDir, err := gitCommonDir(t.Context(), backend.sourceRoot)
+	if err != nil {
+		t.Fatalf("gitCommonDir: %v", err)
+	}
+	packDir := filepath.Join(commonDir, "objects", "pack")
+	now := time.Now().Truncate(time.Second)
+	extra := 6
+	total := maxTmpPackRemovals + extra
+	for i := range total {
+		retentionFixture(t, filepath.Join(packDir, fmt.Sprintf("tmp_pack_%03d", i)), now.Add(-2*time.Hour))
+	}
+
+	countRemaining := func() int {
+		t.Helper()
+		entries, err := os.ReadDir(packDir)
+		if err != nil {
+			t.Fatalf("ReadDir: %v", err)
+		}
+		n := 0
+		for _, entry := range entries {
+			if strings.HasPrefix(entry.Name(), "tmp_pack_") {
+				n++
+			}
+		}
+		return n
+	}
+
+	if _, err := backend.SweepRetention(t.Context(), RetentionRequest{Now: now}); err != nil {
+		t.Fatalf("first SweepRetention() error = %v", err)
+	}
+	if got := countRemaining(); got != extra {
+		t.Fatalf("remaining tmp_pack files after first sweep = %d, want %d", got, extra)
+	}
+
+	if _, err := backend.SweepRetention(t.Context(), RetentionRequest{Now: now.Add(time.Minute)}); err != nil {
+		t.Fatalf("second SweepRetention() error = %v", err)
+	}
+	if got := countRemaining(); got != 0 {
+		t.Fatalf("remaining tmp_pack files after second sweep = %d, want 0", got)
+	}
+}
+
 func TestMaintainSourceRepoGitGCRateLimit(t *testing.T) {
 	t.Parallel()
 	base := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
@@ -92,8 +194,8 @@ func TestMaintainSourceRepoGitGCRateLimit(t *testing.T) {
 			wantCalls: 2,
 		},
 		{
-			name:      "retries after failure without advancing window",
-			sweeps:    []time.Time{base, base.Add(time.Minute), base.Add(2 * time.Minute)},
+			name:      "failure cools down before retrying",
+			sweeps:    []time.Time{base, base.Add(30 * time.Second), base.Add(gitGCFailureCooldown - time.Second), base.Add(gitGCFailureCooldown)},
 			failOn:    1,
 			wantCalls: 2,
 		},
@@ -142,8 +244,9 @@ func TestMaintainSourceRepoRealGitGC(t *testing.T) {
 	if _, err := backend.SweepRetention(t.Context(), RetentionRequest{Now: now}); err != nil {
 		t.Fatalf("SweepRetention() with real git gc --auto error = %v", err)
 	}
-	if backend.gitMaintenance.lastGC != now {
-		t.Fatalf("lastGC = %v, want %v", backend.gitMaintenance.lastGC, now)
+	wantNext := now.Add(gitGCInterval)
+	if backend.gitMaintenance.nextGC != wantNext {
+		t.Fatalf("nextGC = %v, want %v", backend.gitMaintenance.nextGC, wantNext)
 	}
 }
 
@@ -180,13 +283,9 @@ func TestMaintainSourceRepoErrorDoesNotBreakRetention(t *testing.T) {
 	}
 }
 
-func TestMaintainSourceRepoSerializesOnCommonDirLock(t *testing.T) {
+func TestMaintainSourceRepoGCDoesNotHoldCommonDirLock(t *testing.T) {
 	t.Parallel()
 	backend := retentionBackend(t)
-	commonDir, err := gitCommonDir(t.Context(), backend.sourceRoot)
-	if err != nil {
-		t.Fatalf("gitCommonDir: %v", err)
-	}
 
 	entered := make(chan struct{})
 	proceed := make(chan struct{})
@@ -197,36 +296,38 @@ func TestMaintainSourceRepoSerializesOnCommonDirLock(t *testing.T) {
 			close(proceed)
 		}
 	})
+	var calls atomic.Int32
 	backend.gitMaintenance.runGC = func(context.Context, string) error {
-		close(entered)
-		<-proceed
+		if calls.Add(1) == 1 {
+			close(entered)
+			<-proceed
+		}
 		return nil
 	}
 
+	now := time.Now().Truncate(time.Second)
 	done := make(chan error, 1)
 	go func() {
-		done <- backend.maintainSourceRepo(t.Context(), time.Now())
+		done <- backend.maintainSourceRepo(t.Context(), now)
 	}()
 
 	<-entered
 
-	canceledCtx, cancel := context.WithCancel(t.Context())
-	cancel()
-	if release, err := sourceOperationLockFor(commonDir).acquire(canceledCtx); err == nil {
-		release()
-		t.Fatal("expected source common-dir lock to be held during git maintenance")
-	} else if !errors.Is(err, context.Canceled) {
-		t.Fatalf("acquire with canceled ctx error = %v, want context.Canceled", err)
+	release, err := AcquireGitCommonDirLock(t.Context(), backend.sourceRoot)
+	if err != nil {
+		t.Fatalf("AcquireGitCommonDirLock during git gc error = %v", err)
+	}
+	release()
+
+	if err := backend.maintainSourceRepo(t.Context(), now.Add(time.Minute)); err != nil {
+		t.Fatalf("concurrent maintainSourceRepo() error = %v", err)
 	}
 
 	close(proceed)
 	if err := <-done; err != nil {
 		t.Fatalf("maintainSourceRepo() error = %v", err)
 	}
-
-	release, err := sourceOperationLockFor(commonDir).acquire(t.Context())
-	if err != nil {
-		t.Fatalf("acquire after maintenance error = %v", err)
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("runGC calls = %d, want 1", got)
 	}
-	release()
 }
