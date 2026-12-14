@@ -1429,13 +1429,23 @@ func TestStageBackendSelectionFailsClosedWhenMissingOrUnavailable(t *testing.T) 
 				wantErrText:    "does not support read-only execution",
 			},
 			{
-				name: "explicit code stage on antigravity without routine stage fails closed instead of substituting claude",
+				name: "explicit code stage on antigravity without routine stage fails closed instead of substituting routine codex or claude",
 				role: roleCode,
 				stages: map[string]config.ModelSelectionStage{
 					roleCode: {Backend: new(config.AgentBackendAntigravity), Model: new("gemini-4-neon-medium")},
 				},
-				backendConfigs: map[string]config.AgentBackend{"antigravity": antigravityCfg, "claude": claudeCfg},
-				backends:       map[string]string{"antigravity": "agy-backend", "claude": "claude-backend"},
+				backendConfigs: map[string]config.AgentBackend{"antigravity": antigravityCfg, "claude": claudeCfg, "codex": codexCfg},
+				backends:       map[string]string{"antigravity": "agy-backend", "claude": "claude-backend", "codex": "codex-backend"},
+				wantErrText:    "does not support read-only execution",
+			},
+			{
+				name: "rework inheriting explicit code stage on antigravity without routine stage fails closed instead of substituting routine codex",
+				role: "rework",
+				stages: map[string]config.ModelSelectionStage{
+					roleCode: {Backend: new(config.AgentBackendAntigravity), Model: new("gemini-4-neon-medium")},
+				},
+				backendConfigs: map[string]config.AgentBackend{"antigravity": antigravityCfg, "claude": claudeCfg, "codex": codexCfg},
+				backends:       map[string]string{"antigravity": "agy-backend", "claude": "claude-backend", "codex": "codex-backend"},
 				wantErrText:    "does not support read-only execution",
 			},
 			{
@@ -1481,8 +1491,9 @@ func TestStageBackendSelectionFailsClosedWhenMissingOrUnavailable(t *testing.T) 
 					BackendConfigs: tc.backendConfigs,
 					BackendOrder:   []string{"antigravity", "claude", "codex"},
 					Router: roleMapRouter{routes: map[string]RouteSelection{
-						roleCode: {BackendID: "antigravity", Model: "gemini-4-neon-medium", RouteName: "default"},
-						rolePlan: {BackendID: "codex", Model: "gpt-5-plan", RouteName: "plan"},
+						roleCode:    {BackendID: "antigravity", Model: "gemini-4-neon-medium", RouteName: "default"},
+						rolePlan:    {BackendID: "codex", Model: "gpt-5-plan", RouteName: "plan"},
+						roleRoutine: {BackendID: "codex", Model: "gpt-6.2-astra", RouteName: "routine"},
 					}},
 					ModelSelection: config.ModelSelection{
 						Enabled: new(true),

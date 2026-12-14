@@ -863,6 +863,16 @@ func TestStageModelSelectionFailClosedAndExecution(t *testing.T) {
 				wantCodexCalls:   1,
 			},
 			{
+				name: "review refuses retained pass with configured-only provenance resolved model",
+				step: RoleReview,
+				previousIdentity: func() *agentidentity.Identity {
+					id := agentidentity.Configured("codex", config.AgentBackendCodex, "model_selection.review", RoleReview, targetModel, "", "", "", time.Now()).
+						Merge(agentidentity.Identity{ResolvedModel: agentidentity.NewValue(targetModel, agentidentity.ProvenanceConfigured)})
+					return &id
+				}(),
+				wantCodexCalls: 1,
+			},
+			{
 				name: "review reuses prior step with matching codex identity",
 				step: RoleReview,
 				previousIdentity: func() *agentidentity.Identity {
@@ -878,6 +888,16 @@ func TestStageModelSelectionFailClosedAndExecution(t *testing.T) {
 				previousIdentity: func() *agentidentity.Identity {
 					id := agentidentity.Configured("antigravity", config.AgentBackendAntigravity, "default", RoleValidator, "provider_default", "", "", "", time.Now()).
 						Merge(agentidentity.RuntimeUpdate("provider_default", "", "", "", time.Now()))
+					return &id
+				}(),
+				wantCodexCalls: 1,
+			},
+			{
+				name: "validator refuses retained pass with configured-only provenance resolved model",
+				step: RoleValidator,
+				previousIdentity: func() *agentidentity.Identity {
+					id := agentidentity.Configured("codex", config.AgentBackendCodex, "model_selection.validator", RoleValidator, targetModel, "", "", "", time.Now()).
+						Merge(agentidentity.Identity{ResolvedModel: agentidentity.NewValue(targetModel, agentidentity.ProvenanceConfigured)})
 					return &id
 				}(),
 				wantCodexCalls: 1,
@@ -1084,18 +1104,33 @@ func TestStageModelSelectionFailClosedAndExecution(t *testing.T) {
 		t.Parallel()
 		for _, tc := range []struct {
 			name           string
+			issueState     string
+			includeCodex   bool
 			stages         map[string]config.ModelSelectionStage
 			wantErrContain string
 		}{
 			{
-				name: "code stage on antigravity without routine stage fails closed instead of substituting claude",
+				name:         "code stage on antigravity without routine stage fails closed instead of substituting available routine codex",
+				issueState:   "Todo",
+				includeCodex: true,
 				stages: map[string]config.ModelSelectionStage{
 					RoleCode: {Backend: new(config.AgentBackendAntigravity), Model: new("gemini-4-neon-medium"), Effort: new("medium")},
 				},
 				wantErrContain: "does not support read-only execution",
 			},
 			{
-				name: "code stage on antigravity with routine stage codex omitted from detent.yaml fails closed",
+				name:         "rework stage on antigravity without routine stage fails closed instead of substituting available routine codex",
+				issueState:   "Rework",
+				includeCodex: true,
+				stages: map[string]config.ModelSelectionStage{
+					RoleCode: {Backend: new(config.AgentBackendAntigravity), Model: new("gemini-4-neon-medium"), Effort: new("medium")},
+				},
+				wantErrContain: "does not support read-only execution",
+			},
+			{
+				name:         "code stage on antigravity with routine stage codex omitted from detent.yaml fails closed",
+				issueState:   "Todo",
+				includeCodex: false,
 				stages: map[string]config.ModelSelectionStage{
 					RoleCode:    {Backend: new(config.AgentBackendAntigravity), Model: new("gemini-4-neon-medium"), Effort: new("medium")},
 					RoleRoutine: {Backend: new(config.AgentBackendCodex), Model: new(targetModel), Effort: new("medium")},
@@ -1113,18 +1148,25 @@ func TestStageModelSelectionFailClosedAndExecution(t *testing.T) {
 				cfg.Agents.Routes = []config.AgentRoute{
 					{Name: "default", Role: RoleCode, Backend: "antigravity", Model: "gemini-4-neon-medium", Default: true},
 				}
+				agyBackend := &fakeCodexClient{}
+				claudeBackend := &fakeCodexClient{}
+				codexBackend := &fakeCodexClient{}
+				backends := map[string]AgentBackend{"antigravity": agyBackend, "claude": claudeBackend}
+				if tc.includeCodex {
+					cfg.Agents.Backends = append(cfg.Agents.Backends, config.AgentBackend{ID: "codex", Kind: config.AgentBackendCodex, Protocol: "app-server", Command: "codex app-server"})
+					cfg.Agents.Routes = append(cfg.Agents.Routes, config.AgentRoute{Name: "routine", Role: RoleRoutine, Backend: "codex", Model: targetModel})
+					backends["codex"] = codexBackend
+				}
 				cfg.Agents.ModelSelection = config.ModelSelection{
 					Enabled: new(true),
 					Stages:  tc.stages,
 				}
-				agyBackend := &fakeCodexClient{}
-				claudeBackend := &fakeCodexClient{}
 				sessions := &fakeSessionStore{sessionID: 93}
 				r, err := NewRunner(Dependencies{
 					ProcessSource:     emptyProcessSource,
 					Workflow:          config.Workflow{Config: cfg, Prompt: "Complete the issue."},
 					Workspace:         &fakeWorkspaceBackend{info: workspace.Info{Path: t.TempDir(), Key: "triage-fail-closed"}},
-					AgentBackends:     map[string]AgentBackend{"antigravity": agyBackend, "claude": claudeBackend},
+					AgentBackends:     backends,
 					Store:             sessions,
 					SecurityAuditRoot: t.TempDir(),
 				})
@@ -1132,15 +1174,15 @@ func TestStageModelSelectionFailClosedAndExecution(t *testing.T) {
 					t.Fatalf("NewRunner() error = %v", err)
 				}
 				_, err = r.Run(t.Context(), RunRequest{
-					Issue:         connector.Issue{ID: "wi_example", Identifier: "owner/repository#1", State: "Todo"},
+					Issue:         connector.Issue{ID: "wi_example", Identifier: "owner/repository#1", State: tc.issueState},
 					Mode:          RunModeTriage,
 					TriageContext: "stalled evidence",
 				})
 				if !errors.Is(err, ErrMissingAgentBackend) || !strings.Contains(err.Error(), tc.wantErrContain) {
 					t.Fatalf("Run(triage) error = %v, want ErrMissingAgentBackend containing %q", err, tc.wantErrContain)
 				}
-				if agyBackend.calls != 0 || claudeBackend.calls != 0 {
-					t.Fatalf("backend calls on fail-closed triage = agy:%d claude:%d, want 0/0", agyBackend.calls, claudeBackend.calls)
+				if agyBackend.calls != 0 || claudeBackend.calls != 0 || codexBackend.calls != 0 {
+					t.Fatalf("backend calls on fail-closed triage = agy:%d claude:%d codex:%d, want 0/0/0", agyBackend.calls, claudeBackend.calls, codexBackend.calls)
 				}
 				if sessions.startCalls != 0 {
 					t.Fatalf("sessions started on fail-closed triage = %d, want 0", sessions.startCalls)

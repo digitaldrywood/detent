@@ -163,7 +163,8 @@ func SelectReadOnlyBackend[B any](set BackendSet[B], issue connector.Issue, ctx 
 	if err != nil || BackendSupportsReadOnly(backendConfig) {
 		return role, selection, backend, backendConfig, err
 	}
-	if HasExplicitStageSelection(set.ModelSelection, role) {
+	effectiveRole := effectiveRunRole(set.Router, set.ModelSelection, role)
+	if HasExplicitStageSelection(set.ModelSelection, role) || (!isReadOnlyRole(role) && HasExplicitStageSelection(set.ModelSelection, effectiveRole)) {
 		if !isReadOnlyRole(role) && HasExplicitStageSelection(set.ModelSelection, roleRoutine) {
 			routineSel, routineBackend, routineCfg, routineErr := SelectBackendForRole(set, issue, ctx, roleRoutine)
 			if routineErr != nil {
