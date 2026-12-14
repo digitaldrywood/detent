@@ -12,9 +12,13 @@ import (
 
 	"github.com/labstack/echo/v4"
 
+	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hostedplans"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
+	"github.com/digitaldrywood/detent/internal/hubserver/postgres"
+	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
+	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workspacesession"
 )
 
@@ -264,3 +268,126 @@ func TestProjectActionPatch(t *testing.T) {
 
 // Authoring an action is a project write: it adds a command the whole project
 // runs, so a reader and a viewer are refused exactly as they are for an issue.
+
+func TestProjectActionHostedRunnerAuthorization(t *testing.T) {
+	t.Parallel()
+	seedReadyWorkspace := func(t *testing.T, f hostedSecurityFixture, owner hostedSecurityUser) string {
+		t.Helper()
+		item := f.seedIssue(t, 1)
+		response := f.request(t, owner, http.MethodPost, f.base+"/workspaces", workspaceRequest{
+			Mutation: tracker.Mutation{IdempotencyKey: hubapi.NewID("wskey")}, WorkItemID: string(item), Requires: []string{"files"},
+		})
+		requireNativeStatus(t, response, http.StatusCreated)
+		var session workspacesession.Session
+		decodeHubResponse(t, response, &session)
+		if err := f.service.config.TenantRepository.WriteTenant(t.Context(), "org_security", corestore.Serving, func(writer tenantstore.Writer) error {
+			wsOwner := writer.(postgres.WorkspaceWriter)
+			record, err := wsOwner.WorkspaceSession(t.Context(), f.project, session.ID)
+			if err != nil {
+				return err
+			}
+			expected := record
+			record.Capabilities = []string{workspacesession.CapabilityFiles, workspacesession.CapabilityExec}
+			record.ReadOnly = false
+			now := f.service.config.Clock()
+			record.OpenedAt = &now
+			_, err = updateWorkspaceState(t.Context(), wsOwner, record, expected, workspacesession.StateReady, "", now)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return session.ID
+	}
+
+	t.Run("manage_runner gate across create patch delete and run", func(t *testing.T) {
+		t.Parallel()
+		f := newHostedSecurityFixture(t, func(cfg *Config) {
+			cfg.Workspace = &WorkspaceConfig{Enabled: true}
+		})
+		admin := f.user(t, "admin", "admin", "admin@example.test", "", "")
+		workspaceID := seedReadyWorkspace(t, f, admin)
+
+		writeOnly := f.user(t, "writer", "member", "writer@example.test", "write", "")
+		runnerMember := f.user(t, "runner", "member", "runner@example.test", "write", "")
+		f.grant(t, runnerMember, true, true)
+
+		createResp := f.request(t, runnerMember, http.MethodPost, f.base+"/actions", projectActionRequest{
+			Mutation: tracker.Mutation{IdempotencyKey: "runner-create"}, Name: "Tests", Command: "go test ./...",
+		})
+		requireNativeStatus(t, createResp, http.StatusCreated)
+		var action workspacesession.Action
+		decodeHubResponse(t, createResp, &action)
+
+		requireNativeCode(t, f.request(t, writeOnly, http.MethodPost, f.base+"/actions", projectActionRequest{
+			Mutation: tracker.Mutation{IdempotencyKey: "write-only-create"}, Name: "Denied", Command: "true",
+		}), http.StatusForbidden, "forbidden")
+		name := "Updated"
+		requireNativeCode(t, f.request(t, writeOnly, http.MethodPatch, f.base+"/actions/"+action.ID, projectActionPatch{
+			Mutation: tracker.Mutation{IdempotencyKey: "write-only-patch"}, ExpectedRevision: 1, Name: &name,
+		}), http.StatusForbidden, "forbidden")
+		requireNativeCode(t, f.request(t, writeOnly, http.MethodPost, f.base+"/actions/"+action.ID+"/runs", projectActionRunRequest{
+			Mutation: tracker.Mutation{IdempotencyKey: "write-only-run"}, WorkspaceID: workspaceID,
+		}), http.StatusForbidden, "forbidden")
+		requireNativeCode(t, f.request(t, writeOnly, http.MethodDelete, f.base+"/actions/"+action.ID, nil), http.StatusForbidden, "forbidden")
+
+		requireNativeStatus(t, f.request(t, runnerMember, http.MethodPatch, f.base+"/actions/"+action.ID, projectActionPatch{
+			Mutation: tracker.Mutation{IdempotencyKey: "runner-patch"}, ExpectedRevision: 1, Name: &name,
+		}), http.StatusOK)
+		requireNativeStatus(t, f.request(t, runnerMember, http.MethodPost, f.base+"/actions/"+action.ID+"/runs", projectActionRunRequest{
+			Mutation: tracker.Mutation{IdempotencyKey: "runner-run"}, WorkspaceID: workspaceID,
+		}), http.StatusAccepted)
+		requireNativeStatus(t, f.request(t, runnerMember, http.MethodDelete, f.base+"/actions/"+action.ID, nil), http.StatusNoContent)
+	})
+
+	t.Run("user isolation restricts actions to owner and admin", func(t *testing.T) {
+		t.Parallel()
+		f := newHostedSecurityFixture(t, func(cfg *Config) {
+			cfg.Workspace = &WorkspaceConfig{Enabled: true, Terminal: WorkspaceTerminalConfig{Isolation: workspacesession.IsolationUser}}
+		})
+		admin := f.user(t, "admin", "admin", "admin@example.test", "", "")
+		workspaceID := seedReadyWorkspace(t, f, admin)
+		runnerMember := f.user(t, "runner", "member", "runner@example.test", "write", "")
+		f.grant(t, runnerMember, true, true)
+
+		createResp := f.request(t, admin, http.MethodPost, f.base+"/actions", projectActionRequest{
+			Mutation: tracker.Mutation{IdempotencyKey: "admin-create"}, Name: "Tests", Command: "go test ./...",
+		})
+		requireNativeStatus(t, createResp, http.StatusCreated)
+		var action workspacesession.Action
+		decodeHubResponse(t, createResp, &action)
+
+		requireNativeCode(t, f.request(t, runnerMember, http.MethodPost, f.base+"/actions", projectActionRequest{
+			Mutation: tracker.Mutation{IdempotencyKey: "member-user-iso-create"}, Name: "Denied", Command: "true",
+		}), http.StatusForbidden, "forbidden")
+		requireNativeCode(t, f.request(t, runnerMember, http.MethodPost, f.base+"/actions/"+action.ID+"/runs", projectActionRunRequest{
+			Mutation: tracker.Mutation{IdempotencyKey: "member-user-iso-run"}, WorkspaceID: workspaceID,
+		}), http.StatusForbidden, "forbidden")
+		requireNativeStatus(t, f.request(t, admin, http.MethodPost, f.base+"/actions/"+action.ID+"/runs", projectActionRunRequest{
+			Mutation: tracker.Mutation{IdempotencyKey: "admin-user-iso-run"}, WorkspaceID: workspaceID,
+		}), http.StatusAccepted)
+	})
+
+	t.Run("support sessions require container isolation", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name      string
+			isolation string
+			want      int
+		}{
+			{name: "sandbox isolation refuses support session", isolation: workspacesession.IsolationSandbox, want: http.StatusForbidden},
+			{name: "container isolation allows support session", isolation: workspacesession.IsolationContainer, want: http.StatusCreated},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				f := newHostedSecurityFixture(t, func(cfg *Config) {
+					cfg.Workspace = &WorkspaceConfig{Enabled: true, Terminal: WorkspaceTerminalConfig{Isolation: tc.isolation}}
+				})
+				supportOwner := f.user(t, "support_owner", "owner", "owner@example.test", "", "support@example.test")
+				resp := f.request(t, supportOwner, http.MethodPost, f.base+"/actions", projectActionRequest{
+					Mutation: tracker.Mutation{IdempotencyKey: "support-create"}, Name: "Tests", Command: "go test ./...",
+				})
+				requireNativeStatus(t, resp, tc.want)
+			})
+		}
+	})
+}

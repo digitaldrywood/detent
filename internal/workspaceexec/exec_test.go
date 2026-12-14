@@ -6,6 +6,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -252,5 +253,23 @@ func TestNewRefusesAWorktreeThatIsNotADirectory(t *testing.T) {
 	}
 	if _, err := New(filepath.Join(root, "missing"), "", discardLogger()); err == nil {
 		t.Fatal("a worktree that is not there must be refused")
+	}
+}
+
+func TestSetCommandWrapperErrorRefusesRun(t *testing.T) {
+	t.Parallel()
+
+	service, _ := newService(t)
+	called := false
+	service.SetCommandWrapper(func(*exec.Cmd) error {
+		called = true
+		return errors.New("sandbox denied")
+	})
+	_, err := service.Run(t.Context(), "printf ok", (&collector{}).emit)
+	if !called {
+		t.Fatal("command wrapper was not invoked")
+	}
+	if got := ErrorCode(err); got != workspacesession.CodeForbidden {
+		t.Fatalf("ErrorCode(%v) = %q, want %q", err, got, workspacesession.CodeForbidden)
 	}
 }

@@ -132,6 +132,7 @@ type durationLimitContextFactory func(context.Context, time.Duration, error) (co
 type Dependencies struct {
 	ProviderUsage            *ProviderUsage
 	BuildCache               *toolcache.Managed
+	BuildCacheSource         func() *toolcache.Managed
 	ProjectID                string
 	Workflow                 config.Workflow
 	Workspace                workspace.Backend
@@ -169,6 +170,7 @@ type Dependencies struct {
 type Runner struct {
 	providerUsage             *ProviderUsage
 	buildCache                *toolcache.Managed
+	buildCacheSource          func() *toolcache.Managed
 	sleepInhibitor            func(context.Context, func()) (func(), error)
 	sleepFailures             int
 	mu                        sync.RWMutex
@@ -286,6 +288,7 @@ func NewRunner(deps Dependencies) (*Runner, error) {
 
 	return &Runner{
 		buildCache:               deps.BuildCache,
+		buildCacheSource:         deps.BuildCacheSource,
 		providerUsage:            deps.ProviderUsage,
 		projectCheckoutRetention: deps.ProjectCheckoutRetention,
 		projectID:                projectID,

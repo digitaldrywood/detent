@@ -66,6 +66,8 @@ var ErrNoRemote = errors.New("workspacegit: no remote to push to")
 // that could forge a second identity into a commit.
 var ErrInvalidIdentity = errors.New("workspacegit: invalid git identity")
 
+var ErrInvalidRef = errors.New("workspacegit: invalid remote or branch name")
+
 // Error is a failure in the git channel's own vocabulary.
 //
 // Code is set when the failure maps onto a relay code the caller should answer
@@ -339,17 +341,26 @@ func (s *Service) Push(ctx context.Context) (workspacesession.GitPushed, error) 
 		return workspacesession.GitPushed{}, fail(
 			"HEAD is not on a branch, so there is nothing to push", "", ErrDetachedHead)
 	}
+	if strings.HasPrefix(branch, "-") {
+		return workspacesession.GitPushed{}, fail(
+			"The current branch name cannot start with a hyphen", "", ErrInvalidRef)
+	}
 	remote := s.remote(ctx, branch)
 	if remote == "" {
 		return workspacesession.GitPushed{}, fail(
 			"This worktree has no remote to push to", "", ErrNoRemote)
+	}
+	if strings.HasPrefix(remote, "-") {
+		return workspacesession.GitPushed{}, fail(
+			"The remote name cannot start with a hyphen", "", ErrInvalidRef)
 	}
 	// No force flag, ever: not --force, not --force-with-lease, not a leading
 	// plus on the refspec. A push that would overwrite history on the remote is
 	// refused by the remote, and the person is shown that refusal in git's own
 	// words. Overwriting somebody else's commits is not a thing a header button
 	// may do.
-	push := s.exec(ctx, pushTimeout, nil, "push", remote, branch)
+	refspec := "refs/heads/" + branch + ":refs/heads/" + branch
+	push := s.exec(ctx, pushTimeout, nil, "push", "--end-of-options", remote, refspec)
 	if push.err != nil {
 		return workspacesession.GitPushed{}, fail("The push failed", push.stderr, push.err)
 	}
@@ -555,7 +566,7 @@ func (s *Service) upstream(ctx context.Context) (string, bool) {
 // Reading them the other way round would tell a person to pull when they should
 // push.
 func (s *Service) divergence(ctx context.Context, upstream string) (ahead, behind int) {
-	counts := s.exec(ctx, readTimeout, nil, "rev-list", "--left-right", "--count", upstream+"...HEAD")
+	counts := s.exec(ctx, readTimeout, nil, "rev-list", "--left-right", "--count", "--end-of-options", upstream+"...HEAD")
 	if counts.err != nil {
 		return 0, 0
 	}
@@ -669,7 +680,10 @@ type result struct {
 func (s *Service) exec(ctx context.Context, timeout time.Duration, extraEnv []string, args ...string) result {
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	command := exec.CommandContext(runCtx, "git", args...) // #nosec G204 -- git runs without a shell and every argument is a literal built by this package.
+	fullArgs := make([]string, 0, 4+len(args))
+	fullArgs = append(fullArgs, "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null")
+	fullArgs = append(fullArgs, args...)
+	command := exec.CommandContext(runCtx, "git", fullArgs...) // #nosec G204 -- git runs without a shell and every argument is a literal built by this package.
 	// The worktree is the working directory rather than a -C argument, for the
 	// same reason the files service does it: every argument then being a
 	// literal is what makes it plain, here and to a scanner, that nothing a

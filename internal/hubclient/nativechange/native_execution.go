@@ -1031,7 +1031,7 @@ func (e *nativeExecution) finalizationFailure(err error) *tracker.NativeTerminal
 	return &public
 }
 
-const terminalWorkerCloseTimeout = 10 * time.Second
+const terminalWorkerCloseTimeout = 30 * time.Second
 
 func (e *nativeExecution) finishPrepared(ctx context.Context, reason string) (err error) {
 	defer func() {
@@ -1046,7 +1046,9 @@ func (e *nativeExecution) finishPrepared(ctx context.Context, reason string) (er
 		localAttemptStarted = e.diagnostic.LocalAttemptID > 0 && e.diagnostic.Generation > 0
 		e.diagnosticMu.Unlock()
 	}
-	if e.preparedOutcome == "" && e.data.Outcome == "" && (e.data.Identity == nil && localAttemptStarted || e.data.Identity != nil && (reason == "dispatch_deferred" || reason == "provider_capacity_unavailable")) {
+	preProviderRelease := e.data.Identity == nil && localAttemptStarted || e.data.Identity != nil && (reason == "dispatch_deferred" || reason == "provider_capacity_unavailable")
+	terminalReleaseWithoutOutcome := e.data.Identity != nil && (reason == "orchestrator_release" || reason == runner.FinalStateOperatorStopped) && e.claimActive()
+	if e.preparedOutcome == "" && e.data.Outcome == "" && (preProviderRelease || terminalReleaseWithoutOutcome) {
 		e.preparedOutcome = "cancelled"
 		if e.data.Runtime != nil {
 			observation := *e.data.Runtime
@@ -1056,7 +1058,11 @@ func (e *nativeExecution) finishPrepared(ctx context.Context, reason string) (er
 			e.data.Runtime = &observation
 		}
 		if e.preparedFailure == nil {
-			failure := (tracker.NativeTerminalFailure{ErrorClass: "lease_released", Stage: "pre_provider", ObservedAt: e.scheduler.now().UTC(), Error: "attempt cancelled before provider start; release reason: " + reason}).Public()
+			stage, msg := "pre_provider", "attempt cancelled before provider start; release reason: "+reason
+			if !preProviderRelease {
+				stage, msg = "lease_release", "attempt cancelled on lease release without terminal outcome; release reason: "+reason
+			}
+			failure := (tracker.NativeTerminalFailure{ErrorClass: "lease_released", Stage: stage, ObservedAt: e.scheduler.now().UTC(), Error: msg}).Public()
 			e.preparedFailure = &failure
 		}
 	}
@@ -1185,7 +1191,7 @@ func (e *nativeExecution) finishPrepared(ctx context.Context, reason string) (er
 	completedSource := data.Disposition != nil && data.Disposition.Status == "complete" && finalization != nil &&
 		finalization.Settled && finalization.Changed && finalization.ChangeID != "" && finalization.VersionID != "" && finalization.HeadSHA != "" &&
 		finalization.VersionError == "" && finalization.Error == ""
-	retain := reason != runner.FinalStateOperatorStopped && reason != "completed" && data.Identity != nil && rejection == nil && e.scheduler.client.Enrolled() && (data.Outcome == "" || data.Outcome == "interrupted" && !completedSource)
+	retain := reason == "interrupted" && data.Identity != nil && rejection == nil && e.scheduler.client.Enrolled() && (data.Outcome == "" || data.Outcome == "interrupted" && !completedSource)
 	if !retain {
 		var refusal *tracker.NativePreStartRefusal
 		if data.Sequence == 0 && data.Identity == nil && releasedAttempt == nil {

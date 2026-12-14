@@ -31,6 +31,7 @@ func TestHostedEventsWorkspace(t *testing.T) {
 		cfg.Workspace = &WorkspaceConfig{Enabled: true}
 	})
 	user := f.user(t, "member", "member", "member@example.test", "write", "")
+	f.grant(t, user, true, true)
 	item := f.seedIssue(t, 1)
 	before := dashboardPostgresHead(t, f)
 	response := f.request(t, user, http.MethodPost, f.base+"/workspaces", workspaceRequest{

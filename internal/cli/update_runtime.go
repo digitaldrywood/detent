@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -15,6 +16,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/buildinfo"
 	"github.com/digitaldrywood/detent/internal/cli/remoterunner"
 	"github.com/digitaldrywood/detent/internal/orchestrator"
+	"github.com/digitaldrywood/detent/internal/procgroup"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
 
 	"github.com/digitaldrywood/detent/internal/project"
@@ -131,9 +133,17 @@ func newRuntimeUpdateScheduler(
 		if !ok {
 			return nil, errors.New("worker release service is unavailable")
 		}
-		artifactRoot := filepath.Join(filepath.Dir(runtimeUpdateStatePath(cfg)), "workers")
+		workersRoot := filepath.Join(filepath.Dir(runtimeUpdateStatePath(cfg)), "workers")
+		if err := pruneStaleControllerArtifactRoots(workersRoot, os.Getpid(), controllerProcessAlive); err != nil {
+			runtimeLogger := logger
+			if runtimeLogger == nil {
+				runtimeLogger = slog.Default()
+			}
+			runtimeLogger.Warn("prune stale controller execution caches", "error", err)
+		}
+		artifactRoot := workersRoot
 		if cfg.Restart != nil && cfg.Restart.control != nil {
-			artifactRoot = filepath.Join(artifactRoot, fmt.Sprintf("controller-%d", os.Getpid()))
+			artifactRoot = filepath.Join(workersRoot, fmt.Sprintf("controller-%d", os.Getpid()))
 		}
 		schedulerConfig.WorkerArtifacts, err = detentupdate.NewWorkerArtifacts(service, artifactRoot)
 		if err != nil {
@@ -511,4 +521,45 @@ func enrolledUpdateOwner(runtimeCtx context.Context, scheduler *detentupdate.Sch
 		}
 		return scheduler.EnrolledUpdate(ctx, running, request)
 	}
+}
+
+func controllerProcessAlive(pid int) (bool, error) {
+	_, err := procgroup.InspectPID(pid)
+	if errors.Is(err, procgroup.ErrProcessNotRunning) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func pruneStaleControllerArtifactRoots(workersRoot string, currentPID int, processAlive func(int) (bool, error)) error {
+	entries, err := os.ReadDir(workersRoot)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var errs []error
+	for _, entry := range entries {
+		if !entry.IsDir() || !strings.HasPrefix(entry.Name(), "controller-") {
+			continue
+		}
+		pid, err := strconv.Atoi(strings.TrimPrefix(entry.Name(), "controller-"))
+		if err != nil || pid <= 0 || pid == currentPID {
+			continue
+		}
+		alive, err := processAlive(pid)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("inspect controller %d: %w", pid, err))
+			continue
+		}
+		if alive {
+			continue
+		}
+		errs = append(errs, os.RemoveAll(filepath.Join(workersRoot, entry.Name())))
+	}
+	return errors.Join(errs...)
 }

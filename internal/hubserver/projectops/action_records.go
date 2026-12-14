@@ -98,6 +98,9 @@ func (a *ActionService) MutateActionRecord(ctx context.Context, scope hubscope.N
 	if err := a.deps.RecheckProjectRecordMutation(ctx, scope); err != nil {
 		return nil, err
 	}
+	if err := a.authorizeActionRunnerRead(ctx, scope); err != nil {
+		return nil, err
+	}
 	suffix := "/actions"
 	if id != "" {
 		suffix += "/" + url.PathEscape(id)
@@ -202,6 +205,9 @@ func (a *ActionService) MutateActionRecord(ctx context.Context, scope hubscope.N
 	var replay *eventstore.Receipt
 	err = a.deps.Repository.WriteTenant(ctx, scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
 		if err := a.deps.AuthorizeAccessScope(ctx, w, scope, true); err != nil {
+			return err
+		}
+		if err := a.authorizeActionRunner(ctx, w, scope); err != nil {
 			return err
 		}
 		if err := w.LockWorkItemProject(ctx, scope.Project); err != nil {

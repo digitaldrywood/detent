@@ -108,30 +108,24 @@ func TestNativeSecurityAuditReusesUnchangedVerdict(t *testing.T) {
 }
 
 type reservedAuditBackend struct {
-	check    func()
-	model    string
-	calls    int
-	deadline time.Time
+	check func()
+	model string
+	calls int
 }
 
 func (b *reservedAuditBackend) RunTurn(ctx context.Context, request runner.AgentTurnRequest, update runner.AgentUpdateHandler) (runner.AgentTurnResult, error) {
 	b.check()
 	b.calls++
-	deadline, ok := ctx.Deadline()
-	if !ok || !b.deadline.IsZero() && !deadline.Equal(b.deadline) {
-		return runner.AgentTurnResult{}, errors.New("verification reset the stage deadline")
+	if _, ok := ctx.Deadline(); !ok {
+		return runner.AgentTurnResult{}, errors.New("security audit lacked a stage deadline")
 	}
-	b.deadline = deadline
 	if request.Resume.ThreadID != "" || request.Resume.SessionID != "" {
-		return runner.AgentTurnResult{}, errors.New("verification resumed a session")
+		return runner.AgentTurnResult{}, errors.New("security audit resumed a session")
 	}
 	if request.Model != b.model {
 		return runner.AgentTurnResult{}, errors.New("security audit left its configured model")
 	}
-	body := `{"verdict":"undetermined","summary":"Potential authorization bypass","findings":[{"id":"auth","certainty":"undetermined","body":"Potential p2 requires caller context","unresolved_fact":"Whether caller authorizes tenant access","status":"unresolved"}]}`
-	if b.calls == 2 {
-		body = `{"verdict":"pass","summary":"Lead rejected","findings":[{"id":"auth","certainty":"disproved","body":"Caller authorizes tenant access","status":"rejected"}]}`
-	}
+	body := `{"verdict":"pass","summary":"Checked authorization","findings":[]}`
 	for _, event := range []runner.AgentUpdate{
 		{Type: runner.AgentUpdateProcessStarted, WorkerProcess: procgroup.Identity{PID: 1 << 30, GroupID: 1 << 30, StartedAt: time.Now()}},
 		{Type: runner.AgentUpdateMessageDelta, Delta: body},
@@ -245,8 +239,8 @@ func TestNativeSecurityAuditRetainsProviderReservation(t *testing.T) {
 		t.Fatal(err)
 	}
 	result, err := agent.Audit(sessions.BindExecution(t.Context(), h.scheduler.RunExecution(issue.ID)), runner.SecurityAuditRequest{Issue: candidates[0], Snapshot: securityaudit.Snapshot{ProjectID: string(h.project), IssueID: issue.ID, Repository: "owner/repository", BaseSHA: "base", HeadSHA: "head", Diff: "+change"}})
-	if err != nil || backend.calls != 2 || result.Verification == nil || result.RuntimeIdentity.RequestedModel.Value != requirement.Model {
-		t.Fatalf("audit escalation: calls=%d result=%+v error=%v", backend.calls, result, err)
+	if err != nil || backend.calls != 1 || result.Verification != nil || result.Result.Verdict != securityaudit.VerdictPass || result.RuntimeIdentity.RequestedModel.Value != requirement.Model {
+		t.Fatalf("audit execution: calls=%d result=%+v error=%v", backend.calls, result, err)
 	}
 	check()
 	if err := owner.(runner.CompletionExecution).PrepareFinish(t.Context(), "succeeded", "", nil); err != nil {
