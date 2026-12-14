@@ -3452,6 +3452,29 @@
       }
     },
     {
+      "name": "--z-anchored-toast",
+      "scope": "root",
+      "group": "layer",
+      "utility": null,
+      "themed": false,
+      "light": {
+        "value": "110",
+        "resolved": "110",
+        "hex": null,
+        "inGamut": null,
+        "px": null,
+        "owner": "src/app/global.css:1379"
+      },
+      "dark": {
+        "value": "110",
+        "resolved": "110",
+        "hex": null,
+        "inGamut": null,
+        "px": null,
+        "owner": "src/app/global.css:1379"
+      }
+    },
+    {
       "name": "--z-sheet",
       "scope": "root",
       "group": "layer",
@@ -3472,6 +3495,29 @@
         "inGamut": null,
         "px": null,
         "owner": "src/app/global.css:114"
+      }
+    },
+    {
+      "name": "--z-toast",
+      "scope": "root",
+      "group": "layer",
+      "utility": null,
+      "themed": false,
+      "light": {
+        "value": "100",
+        "resolved": "100",
+        "hex": null,
+        "inGamut": null,
+        "px": null,
+        "owner": "src/app/global.css:1378"
+      },
+      "dark": {
+        "value": "100",
+        "resolved": "100",
+        "hex": null,
+        "inGamut": null,
+        "px": null,
+        "owner": "src/app/global.css:1378"
       }
     },
     {

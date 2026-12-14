@@ -36,10 +36,24 @@ const FLEET_TTL_MS = 60_000;
 let cached: { readonly at: number; readonly names: RunnerNames } | null = null;
 let inflight: Promise<RunnerNames> | null = null;
 let owner = "";
+let generation = 0;
+const changes = new EventTarget();
+
+function runnerNamesScope(client: React.ContextType<typeof ClientContext>): string {
+  return client === null ? "" : JSON.stringify([client.http.origin, client.http.apiBase,
+    client.bootstrap.organization.id, client.bootstrap.actor?.principal_id]);
+}
+
+export function refreshRunnerNames(client: NonNullable<React.ContextType<typeof ClientContext>>): void {
+  if (runnerNamesScope(client) !== owner) return;
+  generation++;
+  inflight = null;
+  if (cached !== null) cached = { ...cached, at: -Infinity };
+  changes.dispatchEvent(new Event("change"));
+}
 
 /**
- * The fleet's runner names, read at most once a minute per session and shared
- * by every surface that shows an actor. A fleet that cannot be read yields no
+ * The fleet's runner names, shared by every surface that shows an actor. A fleet that cannot be read yields no
  * names rather than an error: the ids still identify the runner.
  */
 export function useRunnerNames(): RunnerNames {
@@ -47,19 +61,21 @@ export function useRunnerNames(): RunnerNames {
   // where no client is mounted: a surface drawn on its own (tests, previews)
   // shows short ids instead of failing.
   const client = React.useContext(ClientContext);
-  const scope = client === null ? "" : JSON.stringify([client.http.origin, client.http.apiBase,
-    client.bootstrap.organization.id, client.bootstrap.actor?.principal_id]);
+  const scope = runnerNamesScope(client);
   const [state, setState] = React.useState(() => ({ scope, names: scope === owner ? cached?.names ?? NO_RUNNER_NAMES : NO_RUNNER_NAMES }));
   const setNames = (names: RunnerNames) => setState({ scope, names });
   React.useEffect(() => {
     if (client === null) return;
-    if (scope !== owner) { owner = scope; cached = null; inflight = null; }
+    if (scope !== owner) { owner = scope; cached = null; inflight = null; generation++; }
     let cancelled = false;
     const refresh = () => {
+      if (scope !== owner) return;
       if (cached !== null && Date.now() - cached.at < FLEET_TTL_MS) {
         setNames(cached.names);
         return;
       }
+      const activeGeneration = generation;
+      const current = () => scope === owner && generation === activeGeneration;
       inflight ??= makeAccountApi({
         origin: client.http.origin,
         apiBase: client.http.apiBase,
@@ -67,7 +83,7 @@ export function useRunnerNames(): RunnerNames {
       })
         .fleetNames()
         .then((fleet) => {
-          if (scope !== owner) return NO_RUNNER_NAMES;
+          if (!current()) return NO_RUNNER_NAMES;
           const next = new Map<string, RunnerName>();
           for (const [id, runner] of Object.entries(fleet.runner_names ?? {})) {
             next.set(id, { display: runner.display_name, host: runner.hostname });
@@ -75,14 +91,15 @@ export function useRunnerNames(): RunnerNames {
           cached = { at: Date.now(), names: next };
           return next as RunnerNames;
         })
-        .catch(() => scope === owner ? cached?.names ?? NO_RUNNER_NAMES : NO_RUNNER_NAMES)
+        .catch(() => current() ? cached?.names ?? NO_RUNNER_NAMES : NO_RUNNER_NAMES)
         .finally(() => {
-          if (scope === owner) inflight = null;
+          if (current()) inflight = null;
         });
       void inflight.then((next) => {
-        if (!cancelled && scope === owner) setNames(next);
+        if (!cancelled && current()) setNames(next);
       });
     };
+    changes.addEventListener("change", refresh);
     refresh();
     // A surface that stays open outlives the cache: read the fleet again
     // each time the entry expires, so a renamed or newly enrolled runner
@@ -90,6 +107,7 @@ export function useRunnerNames(): RunnerNames {
     const timer = setInterval(refresh, FLEET_TTL_MS);
     return () => {
       cancelled = true;
+      changes.removeEventListener("change", refresh);
       clearInterval(timer);
     };
   }, [client, scope]);
@@ -99,6 +117,7 @@ export function useRunnerNames(): RunnerNames {
 /** For tests: forget the cached fleet. */
 export function resetRunnerNamesForTests(): void {
   owner = "";
+  generation++;
   cached = null;
   inflight = null;
 }

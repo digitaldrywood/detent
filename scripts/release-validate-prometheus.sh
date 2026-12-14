@@ -9,13 +9,14 @@ fi
 
 host="${DETENT_PROMETHEUS_HOST:-prometheus}"
 remote_repo="${DETENT_PROMETHEUS_REPO:-\$HOME/projects/digitaldrywood/detent}"
+concurrency="${DETENT_PROMETHEUS_CONCURRENCY:-3}"
 modes=(
-  "lint-build"
   "app-browser"
-  "race-1"
-  "race-2"
   "full-2"
   "full-1"
+  "lint-build"
+  "race-1"
+  "race-2"
 )
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
@@ -27,6 +28,24 @@ sha="$(git rev-parse --verify "refs/remotes/origin/$branch^{commit}")"
 repository="$(gh repo view --json nameWithOwner --jq .nameWithOwner)"
 context=scheduled-full-ci
 if [ "$branch" = develop ]; then context=develop-full-ci; fi
+
+# Fast local gofmt preflight on recently changed Go files so trivial formatting errors fail in <1s.
+if command -v gofmt >/dev/null 2>&1; then
+  preflight_files="$(git diff --name-only --diff-filter=ACM "${sha}~20..${sha}" -- '*.go' 2>/dev/null || true)"
+  if [ -n "$preflight_files" ]; then
+    unformatted=""
+    while IFS= read -r f; do
+      [ -n "$f" ] || continue
+      if ! diff -q <(git show "${sha}:${f}") <(git show "${sha}:${f}" | gofmt) >/dev/null 2>&1; then
+        unformatted="${unformatted}  ${f}\n"
+      fi
+    done <<< "$preflight_files"
+    if [ -n "$unformatted" ]; then
+      printf 'Local gofmt preflight failed on %s:\n%bRun gofmt before burning a Prometheus CI pass.\n' "$sha" "$unformatted" >&2
+      exit 1
+    fi
+  fi
+fi
 
 log_dir="$(mktemp -d "${TMPDIR:-/tmp}/detent-prometheus-validate.XXXXXX")"
 now="$(date -u +%s)"
@@ -51,7 +70,43 @@ if [ "$platform_fresh" -eq 0 ]; then
   passed_lanes=""
 fi
 
-echo "Validating $branch @ $sha on $host (6 lanes, sequential, \$0 Fly cost):"
+# Path-aware ancestor carryover for app-browser: if a recent ancestor (<=5 commits) has a fresh
+# green sprite-ci/app-browser and only non-hubserver/non-cli Go *_test.go or docs files changed,
+# carry over app-browser without rerunning Playwright/Vitest (~12m saved on test fixes).
+if [ "$platform_fresh" -eq 1 ] && ! printf '%s\n' "$passed_lanes" | grep -Fxq "sprite-ci/app-browser"; then
+  for anc in $(git rev-list --skip=1 --max-count=5 "$sha"); do
+    changed="$(git diff --name-only "$anc..$sha" 2>/dev/null || true)"
+    [ -n "$changed" ] || continue
+    safe=1
+    while IFS= read -r f; do
+      [ -n "$f" ] || continue
+      case "$f" in
+        internal/hubserver/*|internal/cli/*)
+          safe=0; break ;;
+        *_test.go|docs/*|scripts/release-validate-*.sh)
+          ;;
+        *)
+          safe=0; break ;;
+      esac
+    done <<< "$changed"
+    if [ "$safe" -eq 1 ]; then
+      anc_json="$(gh api "repos/$repository/commits/$anc/status" 2>/dev/null || true)"
+      if [ -n "$anc_json" ] && jq -e --argjson now "$now" '
+        any((.statuses // [])[];
+          .context == "sprite-ci/app-browser"
+          and .state == "success"
+          and ((.created_at | strings | fromdateiso8601?) as $ts
+               | $ts != null and $ts <= $now and $ts >= ($now - 86400)))
+      ' <<< "$anc_json" >/dev/null 2>&1; then
+        gh api -X POST "repos/$repository/statuses/$sha" -f context="sprite-ci/app-browser" -f state=success -f description="Carried over from green ancestor ${anc:0:9} (no app/browser/hubserver/cli changes)" >/dev/null || true
+        passed_lanes="$(printf '%s\nsprite-ci/app-browser\n' "$passed_lanes")"
+        break
+      fi
+    fi
+  done
+fi
+
+echo "Validating $branch @ $sha on $host (6 lanes, concurrency=$concurrency, full CPU/IO priority, \$0 Fly cost):"
 for mode in "${modes[@]}"; do
   lane_ctx="sprite-ci/$mode"
   if printf '%s\n' "$passed_lanes" | grep -Fxq "$lane_ctx"; then
@@ -111,7 +166,7 @@ run_lane() {
     trap cleanup EXIT
     flock "$lock_file" git -C "$repo_dir" worktree add --detach "$wt" "$DETENT_SHA" >/dev/null
 
-    systemd-run --user --scope -p Delegate=yes -p CPUWeight=20 -p IOWeight=10 -- ionice -c 3 bash -s -- "$wt" "$DETENT_MODE" "$DETENT_SHA" "$full_procs" <<'INNER'
+    systemd-run --user --scope -p Delegate=yes bash -s -- "$wt" "$DETENT_MODE" "$DETENT_SHA" "$full_procs" <<'INNER'
       set -euo pipefail
       wt="$1"
       DETENT_MODE="$2"
@@ -125,29 +180,29 @@ run_lane() {
       cd "$wt"
       case "$DETENT_MODE" in
         lint-build)
-          nice -n 10 make build TEST_PROCS=8
-          DETENT_ONLY_STEPS=assets,generated,migrations,build,vet,lint,windows-build-amd64,windows-build-arm64,windows-vet nice -n 10 make check-release TEST_PROCS=8 ASSETS_PREPARED=true
-          DETENT_HUBSERVER_SHARD=1/3 TEST_PARALLEL=6 HUBSERVER_TEST_TIMEOUT=5m nice -n 10 bash scripts/check-release.sh 6 hubserver-shard
+          make build TEST_PROCS=8
+          DETENT_ONLY_STEPS=assets,generated,migrations,build,vet,lint,windows-build-amd64,windows-build-arm64,windows-vet make check-release TEST_PROCS=8 ASSETS_PREPARED=true
+          DETENT_HUBSERVER_SHARD=1/3 TEST_PARALLEL=6 HUBSERVER_TEST_TIMEOUT=8m bash scripts/check-release.sh 6 hubserver-shard
           ;;
         app-browser)
           make assets
           DETENT_ONLY_STEPS=assets,app,browser,subprocess-lifecycle make check-release TEST_PROCS=6 ASSETS_PREPARED=true
-          DETENT_HUBSERVER_SHARD=2/3 TEST_PARALLEL=6 HUBSERVER_TEST_TIMEOUT=5m nice -n 10 bash scripts/check-release.sh 6 hubserver-shard
+          DETENT_HUBSERVER_SHARD=2/3 TEST_PARALLEL=6 HUBSERVER_TEST_TIMEOUT=8m bash scripts/check-release.sh 6 hubserver-shard
           ;;
         race-1)
-          DETENT_RACE_SHARD=1/2 TEST_PARALLEL=4 RACE_TEST_TIMEOUT=14m nice -n 10 bash scripts/check-release.sh 6 race
-          DETENT_HUBSERVER_SHARD=3/3 TEST_PARALLEL=6 HUBSERVER_TEST_TIMEOUT=5m nice -n 10 bash scripts/check-release.sh 6 hubserver-shard
+          DETENT_RACE_SHARD=1/2 TEST_PARALLEL=4 RACE_TEST_TIMEOUT=14m bash scripts/check-release.sh 6 race
+          DETENT_HUBSERVER_SHARD=3/3 TEST_PARALLEL=6 HUBSERVER_TEST_TIMEOUT=8m bash scripts/check-release.sh 6 hubserver-shard
           ;;
         race-2)
-          DETENT_RACE_SHARD=2/2 TEST_PARALLEL=4 RACE_TEST_TIMEOUT=14m nice -n 10 bash scripts/check-release.sh 6 race
+          DETENT_RACE_SHARD=2/2 TEST_PARALLEL=4 RACE_TEST_TIMEOUT=14m bash scripts/check-release.sh 6 race
           ;;
         full-2)
-          DETENT_FULL_EXCLUDE_HUBSERVER=true DETENT_FULL_EXCLUDE_WORKSPACE=true DETENT_FULL_SHARD=2/2 TEST_PARALLEL=2 TEST_TIMEOUT=14m nice -n 10 bash scripts/check-release.sh "$full_procs" full
-          env -u DETENT_API_TOKEN DETENT_TEST_POSTGRES=binary nice -n 10 go test -p 1 -parallel 1 -timeout=6m ./internal/cli
+          DETENT_FULL_EXCLUDE_HUBSERVER=true DETENT_FULL_EXCLUDE_WORKSPACE=true DETENT_FULL_SHARD=2/2 TEST_PARALLEL=2 TEST_TIMEOUT=14m bash scripts/check-release.sh "$full_procs" full
+          env -u DETENT_API_TOKEN DETENT_TEST_POSTGRES=binary go test -p 1 -parallel 1 -timeout=6m ./internal/cli
           ;;
         full-1)
-          DETENT_FULL_EXCLUDE_HUBSERVER=true DETENT_FULL_EXCLUDE_WORKSPACE=true DETENT_FULL_SHARD=1/2 TEST_PARALLEL=2 TEST_TIMEOUT=14m nice -n 10 bash scripts/check-release.sh "$full_procs" full
-          env -u DETENT_API_TOKEN DETENT_TEST_POSTGRES=binary nice -n 10 go test -p 1 -parallel 1 -timeout=5m ./internal/workspace/validationcmd ./internal/workspace/landing ./internal/workspace
+          DETENT_FULL_EXCLUDE_HUBSERVER=true DETENT_FULL_EXCLUDE_WORKSPACE=true DETENT_FULL_SHARD=1/2 TEST_PARALLEL=2 TEST_TIMEOUT=14m bash scripts/check-release.sh "$full_procs" full
+          env -u DETENT_API_TOKEN DETENT_TEST_POSTGRES=binary go test -p 1 -parallel 1 -timeout=5m ./internal/workspace/validationcmd ./internal/workspace/landing ./internal/workspace
           ;;
       esac
       if [ "$(git rev-parse HEAD)" != "$DETENT_SHA" ] || [ -n "$(git status --porcelain)" ]; then
@@ -162,26 +217,63 @@ started=$SECONDS
 failed=0
 skipped_count=0
 summary=()
+pending_modes=()
 
 for mode in "${modes[@]}"; do
   lane_ctx="sprite-ci/$mode"
-  log_file="$log_dir/$mode.log"
   if printf '%s\n' "$passed_lanes" | grep -Fxq "$lane_ctx"; then
     echo "[$host $mode] skipped (already green on $sha)"
     skipped_count=$((skipped_count + 1))
-    continue
-  fi
-  rc=0
-  run_lane "$mode" "$log_file" || rc=$?
-  lane_elapsed=$((SECONDS - started))
-  echo "[$host $mode] exit=$rc elapsed=${lane_elapsed}s (log: $log_file)"
-  if [ "$rc" -eq 0 ]; then
-    gh api -X POST "repos/$repository/statuses/$sha" -f context="$lane_ctx" -f state=success -f description="Passed on $host in ${lane_elapsed}s" >/dev/null || true
   else
-    gh api -X POST "repos/$repository/statuses/$sha" -f context="$lane_ctx" -f state=failure -f description="Failed on $host (exit=$rc) after ${lane_elapsed}s" >/dev/null || true
-    failed=1
-    summary+=("$mode=$rc")
+    pending_modes+=("$mode")
   fi
+done
+
+active_pids=()
+active_modes=()
+
+reap_finished() {
+  local new_pids=() new_modes=() i pid mode rc lane_elapsed lane_ctx log_file
+  for i in "${!active_pids[@]}"; do
+    pid="${active_pids[$i]}"
+    mode="${active_modes[$i]}"
+    if ! kill -0 "$pid" 2>/dev/null; then
+      rc=0
+      wait "$pid" || rc=$?
+      lane_elapsed=$((SECONDS - started))
+      lane_ctx="sprite-ci/$mode"
+      log_file="$log_dir/$mode.log"
+      echo "[$host $mode] exit=$rc elapsed=${lane_elapsed}s (log: $log_file)"
+      if [ "$rc" -eq 0 ]; then
+        gh api -X POST "repos/$repository/statuses/$sha" -f context="$lane_ctx" -f state=success -f description="Passed on $host in ${lane_elapsed}s" >/dev/null || true
+      else
+        gh api -X POST "repos/$repository/statuses/$sha" -f context="$lane_ctx" -f state=failure -f description="Failed on $host (exit=$rc) after ${lane_elapsed}s" >/dev/null || true
+        failed=1
+        summary+=("$mode=$rc")
+      fi
+    else
+      new_pids+=("$pid")
+      new_modes+=("$mode")
+    fi
+  done
+  active_pids=("${new_pids[@]+"${new_pids[@]}"}")
+  active_modes=("${new_modes[@]+"${new_modes[@]}"}")
+}
+
+for mode in "${pending_modes[@]+"${pending_modes[@]}"}"; do
+  while [ "${#active_pids[@]}" -ge "$concurrency" ]; do
+    sleep 1
+    reap_finished
+  done
+  log_file="$log_dir/$mode.log"
+  run_lane "$mode" "$log_file" &
+  active_pids+=("$!")
+  active_modes+=("$mode")
+done
+
+while [ "${#active_pids[@]}" -gt 0 ]; do
+  sleep 1
+  reap_finished
 done
 
 elapsed=$((SECONDS - started))

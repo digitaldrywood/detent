@@ -4,7 +4,9 @@ import { useClient } from "../client.ts";
 import { PanelLayoutControls, RightPanelMaximizeControl } from "../../components/chat/PanelLayoutControls.tsx";
 import { RightPanelSheet } from "../../components/RightPanelSheet.tsx";
 import { RightPanelTabs } from "../../components/RightPanelTabs.tsx";
+import { toastManager } from "../../components/ui/toast.tsx";
 import { RIGHT_PANEL_INLINE_LAYOUT_MEDIA_QUERY } from "../../rightPanelLayout.ts";
+import { useCopyToClipboard } from "../../hooks/useCopyToClipboard.ts";
 import { useMediaQuery } from "../../hooks/useMediaQuery.ts";
 import { detentKeybindings, resolveShortcutCommand, shortcutLabelForCommand } from "../adapters/keybindings.ts";
 import { type RightPanelController, type RightPanelSurface } from "../adapters/rightPanel.ts";
@@ -166,6 +168,11 @@ export function useRightPanelWorkspace(input: {
 }): RightPanelWorkspace {
   const client = useClient();
   const panel = input.panel;
+  const { copyToClipboard: copyFilePath } = useCopyToClipboard({
+    target: "file path",
+    onCopy: () => toastManager.add({ type: "success", title: "Path copied" }),
+    onError: () => toastManager.add({ type: "error", title: "Could not copy path" }),
+  });
   const shouldUseSheet = useMediaQuery(RIGHT_PANEL_INLINE_LAYOUT_MEDIA_QUERY);
   const { active: panelAnimationsActive, durationMs: panelAnimationDurationMs } =
     usePanelAnimationSettings();
@@ -565,7 +572,7 @@ export function useRightPanelWorkspace(input: {
     onCloseOtherSurfaces: panel.closeOthers,
     onCloseSurfacesToRight: panel.closeToRight,
     onCloseAllSurfaces: panel.closeAll,
-    onCopyFilePath: noop,
+    onCopyFilePath: copyFilePath,
     onAddBrowser: noop,
     onAddBrowserInProfile: noop,
     onAddTerminal: addTerminal,

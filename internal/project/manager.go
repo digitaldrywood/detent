@@ -149,6 +149,7 @@ func ManagerConfigFromGlobal(cfg globalconfig.Config) ManagerConfig {
 		projects[index].GlobalMemory = cfg.Global.Memory
 		projects[index].GlobalIO = cfg.Global.IO
 		projects[index].GlobalCPU = cfg.Global.CPU
+		projects[index].GlobalHooks = cfg.Hooks
 		projects[index].GlobalJobSlots = cfg.Global.MaxConcurrentAgents
 		if cfg.Global.ActiveHours != nil {
 			activeHours := cfg.Global.ActiveHours.Normalize()

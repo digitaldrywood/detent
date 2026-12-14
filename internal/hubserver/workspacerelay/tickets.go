@@ -118,10 +118,18 @@ func (w *HTTP) ResolvePrincipal(ctx context.Context, c echo.Context) (Principal,
 	if !ok {
 		return Principal{}, hubapi.NativeNotFound()
 	}
-	return Principal{
+	principal := Principal{
 		Credential: credential, Subject: credential.Name,
 		SessionID: credential.ID, PrincipalID: credential.ID,
-	}, nil
+	}
+	if credential.Hosted != nil && credential.Hosted.Subject != "" {
+		principal.Subject = credential.Hosted.Subject
+		if credential.Hosted.SupportActor != "" {
+			principal.SupportReason = credential.Hosted.SupportReason
+			principal.Subject = credential.Hosted.SupportActor
+		}
+	}
+	return principal, nil
 }
 
 // requireRelayOrigin refuses a cross-origin mint or upgrade. A browser sends

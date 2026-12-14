@@ -9,10 +9,10 @@ tmp_dir = "tmp"
   bin = "./tmp/detent"
   cmd = "make build VERSION=${DETENT_AIR_VERSION:-dev}"
   delay = 1000
-  exclude_dir = ["tmp", "vendor", "testdata", "node_modules", "internal/database/sqlc"]
-  exclude_file = ["go.sum"]
+  exclude_dir = ["tmp", "vendor", "testdata", "node_modules", "web/conversation/node_modules", "static/app/conversation", "internal/database/sqlc"]
+  exclude_file = ["go.sum", "config.reference.yaml", "static/css/output.css"]
   exclude_regex = ["_test\\.go", "_templ\\.go$"]
-  exclude_unchanged = false
+  exclude_unchanged = true
   follow_symlink = false
   full_bin = "./tmp/detent"
   include_dir = []

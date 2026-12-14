@@ -10,7 +10,7 @@ import { useNow } from "../lib/useWork.ts";
 import { LaneMenu } from "./LaneMenu.tsx";
 
 import { Pill, type PillTone } from "./Pill.tsx";
-import { waitingLabel } from "../lib/dependencies.ts";
+import { unblocksLabel, waitingLabel } from "../lib/dependencies.ts";
 import { DependencyPopover } from "./DependencyDetails.tsx";
 import { resolveAssignee, type MemberOption } from "../lib/issuePickers.ts";
 import { AssigneeAvatar } from "./issueGlyphs.tsx";
@@ -270,7 +270,7 @@ export function IssueCard({
             </Pill>
           </DependencyPopover>
         )}
-        {(item.dependents?.length ?? 0) > 0 ? <DependencyPopover item={item} kind="unblocks"><Pill tone="info"><UnlockIcon aria-hidden />Unblocks {item.dependents!.length}</Pill></DependencyPopover> : null}
+        {(item.dependents?.length ?? 0) > 0 ? <DependencyPopover item={item} kind="unblocks"><Pill tone="info"><UnlockIcon aria-hidden />{unblocksLabel(item.dependents!)}</Pill></DependencyPopover> : null}
         {item.priority === null ? null : (
           <Pill className="ml-auto" tone={priorityTone(item.priority, terminal)} aria-label={`Priority: ${item.priority}`}>
             {item.priority}

@@ -58,6 +58,15 @@ type HTTP struct {
 	HTTPDeps
 }
 
-func (w *HTTP) now() time.Time { return w.Clock().UTC() }
+func (w *HTTP) now() time.Time {
+	if w.Clock == nil {
+		return time.Now().UTC()
+	}
+	return w.Clock().UTC()
+}
+
+func (w *HTTP) isHosted() bool {
+	return w.Hosted != nil && w.Hosted()
+}
 
 type WorkerIdentity = workspacehub.WorkerIdentity

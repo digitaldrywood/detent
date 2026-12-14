@@ -30,7 +30,7 @@ import { publishPaletteShell } from "./adapters/paletteContext.ts";
 import { CommandPalette } from "./components/CommandPalette.tsx";
 import { NewProjectProvider } from "./projects/NewProject.tsx";
 import { NewIssueProvider, useNewIssue } from "./work/NewIssue.tsx";
-import { AnchoredToastProvider, ToastProvider } from "../components/ui/toast.tsx";
+import { ToastProvider } from "../components/ui/toast.tsx";
 import {
   focusSidebarSearch,
   SidebarSearchProvider,
@@ -184,15 +184,13 @@ export function Shell(): React.ReactElement {
 
   return (
     <ToastProvider>
-      <AnchoredToastProvider>
-        <OrganizationMembersProvider enabled={/^\/settings(\/|$)/.test(pathname)}>
-          <HealthFindingsProvider projects={client.bootstrap.projects}>
-            <SavedViewsProvider key={JSON.stringify([client.http.origin, client.http.apiBase, client.bootstrap.organization.id, client.bootstrap.actor?.principal_id])}>
-              <ShellBody />
-            </SavedViewsProvider>
-          </HealthFindingsProvider>
-        </OrganizationMembersProvider>
-      </AnchoredToastProvider>
+      <OrganizationMembersProvider enabled={/^\/settings(\/|$)/.test(pathname)}>
+        <HealthFindingsProvider projects={client.bootstrap.projects}>
+          <SavedViewsProvider key={JSON.stringify([client.http.origin, client.http.apiBase, client.bootstrap.organization.id, client.bootstrap.actor?.principal_id])}>
+            <ShellBody />
+          </SavedViewsProvider>
+        </HealthFindingsProvider>
+      </OrganizationMembersProvider>
     </ToastProvider>
   );
 }

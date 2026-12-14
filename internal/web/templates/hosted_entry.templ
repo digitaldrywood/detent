@@ -1,6 +1,10 @@
 package templates
 
-import "net/url"
+import (
+	"net/url"
+	"slices"
+	"strconv"
+)
 
 templ hostedEntryPage(data HostedPageData) {
 	<!DOCTYPE html>
@@ -104,7 +108,7 @@ templ hostedEntryBrand() {
 
 templ hostedOAuthConsent(data HostedPageData) {
 	if data.OAuthRunner {
-		<p class="entry-intro">{ data.OAuthClient } is asking to join your workspace as a runner.</p>
+		<p class="entry-intro">This computer is asking to join your workspace as a runner.</p>
 	} else {
 		<p class="entry-intro">{ data.OAuthClient } wants to connect to your Detent account.</p>
 		<p class="entry-message">It can read and act with your current role and project permissions in the workspace you choose. You can revoke access at any time.</p>
@@ -128,8 +132,21 @@ templ hostedOAuthConsent(data HostedPageData) {
 				<input type="hidden" name="organization" value={ data.OrganizationID }/>
 				<dl class="entry-summary">
 					<div>
-						<dt>Computer</dt>
-						<dd>{ data.OAuthClient }</dd>
+						if data.OAuthRunnerNameEdit {
+							<dt><label for="runner-name">Name</label></dt>
+							<dd class="entry-runner-name">
+								<input id="runner-name" name="runner_name" type="text" value={ data.OAuthRunnerName } maxlength={ strconv.Itoa(data.OAuthRunnerNameLimit) } required aria-invalid={ strconv.FormatBool(data.OAuthRunnerNameError != "") } aria-describedby="runner-name-hint"/>
+								<small id="runner-name-hint">
+									Shown in Detent for this computer. You can change it later.
+									if data.OAuthRunnerNameError != "" {
+										<span class="entry-runner-name-error" role="alert">{ data.OAuthRunnerNameError }</span>
+									}
+								</small>
+							</dd>
+						} else {
+							<dt>Computer</dt>
+							<dd>{ data.OAuthClient }</dd>
+						}
 					</div>
 					<div>
 						<dt>Signed in as</dt>
@@ -149,22 +166,22 @@ templ hostedOAuthConsent(data HostedPageData) {
 					<legend>Projects this computer can work on</legend>
 					<div class="entry-option">
 						<label>
-							<input type="radio" name="runner_scope" value="organization" checked aria-describedby="all-projects-description"/>
+							<input type="radio" name="runner_scope" value="organization" checked?={ !data.OAuthScopeRetry && data.OAuthRunnerScope != "projects" } required aria-describedby="all-projects-description"/>
 							<span>
 								All current and future projects
 								<small id="all-projects-description">This computer can work on every project in the workspace.</small>
 							</span>
 						</label>
 					</div>
-					if len(data.Projects) > 0 {
+					if len(data.Projects) > 0 || data.OAuthRunnerScope == "projects" || data.OAuthScopeRetry {
 						<div class="entry-option">
 							<label>
-								<input type="radio" name="runner_scope" value="projects"/>
+								<input type="radio" name="runner_scope" value="projects" checked?={ !data.OAuthScopeRetry && data.OAuthRunnerScope == "projects" } required/>
 								<span>Only the projects I select</span>
 							</label>
 							<div class="entry-projects">
 								for _, project := range data.Projects {
-									<label><input type="checkbox" name="project" value={ project.ID }/> { project.Name }</label>
+									<label><input type="checkbox" name="project" value={ project.ID } checked?={ slices.Contains(data.OAuthRunnerProjects, project.ID) }/> { project.Name }</label>
 								}
 							</div>
 						</div>
@@ -198,7 +215,7 @@ templ hostedOAuthConsent(data HostedPageData) {
 	}
 	<p class="entry-footnote">
 		if data.OAuthCLI {
-			Approve only if you started this from a terminal. The name is supplied by that computer.
+			Approve only if you started this from a terminal.
 		} else {
 			Approve only if you started this connection. The client supplies its name.
 		}

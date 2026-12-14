@@ -122,13 +122,18 @@ describe("the Enroll dialog", () => {
     fireEvent.change(screen.getByLabelText("Name"), { target: { value: "Owner's $host" } });
     await waitFor(() => expect((screen.getByRole("button", { name: "Create command" }) as HTMLButtonElement).disabled).toBe(false));
     fireEvent.click(screen.getByRole("button", { name: "Create command" }));
-    fireEvent.click(await screen.findByRole("button", { name: "Copy the install and register command" }));
+    const copy = await screen.findByRole("button", { name: "Copy the install and register command" });
+    await act(async () => { fireEvent.click(copy); });
+    expect(copy.textContent).toBe("Copied");
     expect(writeText.mock.calls[0]![0]).toContain("install.ps1 | iex;");
     expect(writeText.mock.calls[0]![0]).toContain("--name 'Owner''s $host' --isolation-tier native-trusted --service");
     expect(writeText.mock.calls[0]![0]).toContain("--token 'det_enroll_secret'");
     expect(document.body.textContent).not.toContain("det_enroll_secret");
     expect(document.body.textContent).toContain("--token 'detent_••••••••'");
     expect(screen.queryByRole("radio", { name: "Windows" })).toBeNull();
+    writeText.mockRejectedValueOnce(new Error("Clipboard denied"));
+    await act(async () => { fireEvent.click(copy); });
+    expect(copy.textContent).toBe("Copy failed");
   });
 
   it.each([false, true])("warns when a connected runner reports no providers (providers: %s)", async (hasProviders) => {
@@ -546,12 +551,13 @@ describe("the Enroll dialog", () => {
     expect(steps.textContent).toContain("detent connect --url https://hub.example.test");
     expect(steps.textContent).toContain("\"All current and future projects\"");
     const writeText = vi.spyOn(globalThis.navigator.clipboard, "writeText");
-    await user.click(within(assistance).getByRole("button", { name: "Copy AI prompt" }));
+    const copy = within(assistance).getByRole("button", { name: "Copy AI prompt" });
+    await user.click(copy);
     expect(writeText).toHaveBeenCalledWith(runnerMachinePrompt({ projectOnly: false, hubUrl: "https://hub.example.test", minimumVersion: "1.2.3" }));
-    expect(await within(assistance).findByRole("button", { name: "Copied" })).toBeTruthy();
+    expect(copy.textContent).toBe("Copied");
     writeText.mockRejectedValueOnce(new Error("denied"));
-    await user.click(await within(assistance).findByRole("button", { name: "Copied" }));
-    expect(await within(assistance).findByRole("button", { name: "Copy failed" })).toBeTruthy();
+    await user.click(copy);
+    expect(copy.textContent).toBe("Copy failed");
     await user.click(within(assistance).getByRole("button", { name: "Open chat" }));
     const draft = drafts.readDraft({ accountKey: accountKey(client!), projectId: "", conversationId: "new" });
     expect(draft).toContain("all current and future projects in this organization");
@@ -560,7 +566,9 @@ describe("the Enroll dialog", () => {
     expect(draft).toContain("ask me before updating");
     expect(draft).toContain("1.2.3 or newer");
     expect(draft).toContain("Ask me whether the browser I will approve in is on this same computer");
-    expect(draft).toContain("detent connect --url https://hub.example.test --remote");
+    expect(draft).toContain('detent connect --url https://hub.example.test --name "<name>" --remote');
+    expect(draft).toContain("what I want this computer called in Detent");
+    expect(draft).toContain("approval page and later from the runner’s page");
     expect(draft).toContain("detent connect --help");
     expect(draft).toContain("ask me before updating detent");
     expect(draft).toContain("Show me the link and code exactly as printed");
@@ -568,7 +576,7 @@ describe("the Enroll dialog", () => {
     expect(draft).toContain("Leave the command running until it reports connected");
     expect(draft).toContain("Do not rerun it while I am approving");
     expect(draft).not.toContain("127.0.0.1");
-    expect(draft).toContain("```sh\n   detent connect --url https://hub.example.test\n   ```");
+    expect(draft).toContain("```sh\n   detent connect --url https://hub.example.test --name \"<name>\"\n   ```");
     expect(draft).toContain("\"All current and future projects\"");
     expect(draft).not.toContain("hub runner register");
     expect(draft).not.toContain("creating the enrollment token");
@@ -579,7 +587,7 @@ describe("the Enroll dialog", () => {
     const draft = runnerAssistPrompt({ projectOnly: true, hubUrl: "https://hub.example.test", minimumVersion: "1.2.3" });
     expect(draft).toContain("this project only");
     expect(draft).toContain("command -v detent");
-    expect(draft).toContain("```sh\n   detent connect --url https://hub.example.test\n   ```");
+    expect(draft).toContain("```sh\n   detent connect --url https://hub.example.test --name \"<name>\"\n   ```");
     expect(draft).toContain("\"Only the projects I select\" and tick this project");
     expect(draft).toContain("I must not approve");
     expect(draft).toContain("serves only this project");

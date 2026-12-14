@@ -251,6 +251,7 @@ type AgentTool struct {
 	Name        string
 	Description string
 	InputSchema json.RawMessage
+	Concurrent  bool
 }
 
 type AgentToolCall struct {
@@ -315,6 +316,7 @@ type AgentTurnRequest struct {
 	ReadOnly                bool
 	TextOnly                bool
 	IsolatedTools           bool
+	DisableMCP              bool
 	ToolBudget              *AgentToolBudget
 	RequireSubscriptionAuth bool
 	Model                   string

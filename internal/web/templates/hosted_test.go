@@ -98,22 +98,34 @@ func TestHostedOAuthConsent(t *testing.T) {
 		name         string
 		cli          bool
 		runner       bool
+		editable     bool
 		organization string
 		path         string
 		want         []string
 		omit         []string
 	}{
 		{
-			name: "runner approval", cli: true, runner: true, organization: "org_example",
+			name: "runner approval", cli: true, runner: true, editable: true, organization: "org_example",
 			want: []string{
-				"Approve this computer", "is asking to join your workspace as a runner.", "<dt>Computer</dt>",
+				"Approve this computer", "is asking to join your workspace as a runner.", `<label for="runner-name">Name</label>`,
 				"<dt>Signed in as</dt>", "<dt>Workspace</dt>", ">Change</a>", `class="entry-projects"`,
 				`name="runner_scope" value="organization" checked`, `name="runner_scope" value="projects"`,
 				`name="project" value="prj_example"`, ">Approve</button>", "cancel and run <code>detent connect --remote</code>",
 				`</fieldset><p class="entry-footnote">This connection can read and act with your current role and project permissions in this workspace. The CLI can also create and link projects if your role allows it. You can revoke access at any time.</p>`,
-				terminalWarning,
+				terminalWarning, `name="runner_name" type="text" value="Build host" maxlength="200" required`,
+				"Shown in Detent for this computer. You can change it later.",
 			},
 			omit: []string{connectionWarning},
+		},
+		{
+			name: "device runner approval", cli: true, runner: true, editable: true, organization: "org_example", path: "/oauth/device/consent/example-request",
+			want: []string{terminalWarning, `name="runner_name" type="text" value="Build host" maxlength="200" required`},
+			omit: []string{connectionWarning, "After approval your browser returns to"},
+		},
+		{
+			name: "older runner approval", cli: true, runner: true, organization: "org_example",
+			want: []string{"<dt>Computer</dt><dd>Example Computer</dd>"},
+			omit: []string{`name="runner_name"`},
 		},
 		{
 			name: "runner workspace choice", cli: true, runner: true,
@@ -123,7 +135,7 @@ func TestHostedOAuthConsent(t *testing.T) {
 		{
 			name: "device approval without runner scope", cli: true, path: "/oauth/device/consent/example-request",
 			want: []string{terminalWarning},
-			omit: []string{connectionWarning, "After approval your browser returns to"},
+			omit: []string{connectionWarning, "After approval your browser returns to", `name="runner_name"`},
 		},
 		{
 			name: "assistant approval",
@@ -139,7 +151,7 @@ func TestHostedOAuthConsent(t *testing.T) {
 			data := HostedPageData{
 				Mode: "oauth", Title: "Connect assistant", Email: "person@example.test", CSRF: "csrf-example",
 				OAuthClient: "Example Computer", OAuthConsentPath: path, OAuthCLI: test.cli, OAuthRunner: test.runner,
-				OAuthRedirect: redirect, OrganizationID: test.organization, OrganizationName: "Example Workspace",
+				OAuthRunnerName: "Build host", OAuthRunnerNameLimit: 200, OAuthRunnerNameEdit: test.editable, OAuthRedirect: redirect, OrganizationID: test.organization, OrganizationName: "Example Workspace",
 				Organizations: []HostedOrganizationChoice{{ID: "org_example", Name: "Example Workspace"}, {ID: "org_other", Name: "Other Workspace"}},
 				Projects:      []HostedProjectChoice{{ID: "prj_example", Name: "example-project"}},
 			}

@@ -38,6 +38,10 @@ const (
 var (
 	RunImageCommand    = imageCommand
 	LookupDeviceImages = lookupDeviceImages
+	reapMountHolders   = terminateMountHolders
+	listMountHolders   = listMountHolderPIDs
+	terminateProcess   = procgroup.Terminate
+	inspectHolderPID   = inspectMountHolder
 	mountTableLimit    = maxMountEntries
 	getMountTable      = unix.Getfsstat
 )
@@ -500,6 +504,7 @@ func detachTarget(ctx context.Context, root, imagePath, target string) error {
 	if ctx.Err() != nil {
 		return fmt.Errorf("detach scratch volume: %w", detachErr)
 	}
+	reapMountHolders(ctx, root, filepath.Join(filepath.Dir(imagePath), MountName))
 	_, forceErr := RunImageCommand(ctx, nil, "detach", "-force", "-quiet", target)
 	if forceErr == nil {
 		return nil
@@ -508,6 +513,105 @@ func detachTarget(ctx context.Context, root, imagePath, target string) error {
 		return nil
 	}
 	return fmt.Errorf("detach scratch volume: %w", errors.Join(detachErr, forceErr))
+}
+
+func terminateMountHolders(ctx context.Context, root, mountPoint string) {
+	if mountPoint == "" || mountPoint == "/" || !workpath.PathWithin(root, mountPoint) {
+		return
+	}
+	mounts, overflow, err := listMounts(root)
+	if err != nil || overflow {
+		return
+	}
+	mounted := false
+	for _, mount := range mounts {
+		if mount.Mount == mountPoint {
+			mounted = true
+			break
+		}
+	}
+	if !mounted {
+		return
+	}
+	reapCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	pids := listMountHolders(reapCtx, mountPoint)
+	if len(pids) == 0 {
+		return
+	}
+	selfPID := os.Getpid()
+	selfPPID := os.Getppid()
+	selfPGID, _ := syscall.Getpgid(selfPID)
+	selfUID := os.Getuid()
+	seenPIDs := make(map[int]struct{}, len(pids))
+	seenGroups := make(map[int]struct{}, len(pids))
+	for _, pid := range pids {
+		if reapCtx.Err() != nil {
+			return
+		}
+		if pid <= 1 || pid == selfPID || pid == selfPPID {
+			continue
+		}
+		if _, dup := seenPIDs[pid]; dup {
+			continue
+		}
+		seenPIDs[pid] = struct{}{}
+		identity, uid, ppid, err := inspectHolderPID(pid)
+		if err != nil || uid != selfUID || ppid != 1 || identity.GroupID <= 1 || identity.GroupID == selfPGID || identity.PID != identity.GroupID {
+			continue
+		}
+		if reapCtx.Err() != nil {
+			return
+		}
+		if _, dup := seenGroups[identity.GroupID]; dup {
+			continue
+		}
+		seenGroups[identity.GroupID] = struct{}{}
+		termCtx, termCancel := context.WithTimeout(context.WithoutCancel(reapCtx), time.Second)
+		_, _ = terminateProcess(termCtx, identity, procgroup.DefaultTerminationGrace)
+		termCancel()
+	}
+}
+
+func inspectMountHolder(pid int) (procgroup.Identity, int, int, error) {
+	info, err := unix.SysctlKinfoProc("kern.proc.pid", pid)
+	if err != nil {
+		return procgroup.Identity{}, 0, 0, err
+	}
+	if int(info.Proc.P_pid) != pid {
+		return procgroup.Identity{}, 0, 0, procgroup.ErrProcessNotRunning
+	}
+	identity := procgroup.Identity{
+		PID:       pid,
+		GroupID:   int(info.Eproc.Pgid),
+		StartedAt: time.Unix(info.Proc.P_starttime.Sec, int64(info.Proc.P_starttime.Usec)*int64(time.Microsecond)).UTC(),
+	}
+	return identity, int(info.Eproc.Pcred.P_ruid), int(info.Eproc.Ppid), nil
+}
+
+func listMountHolderPIDs(ctx context.Context, mountPoint string) []int {
+	cmd := exec.CommandContext(ctx, "/usr/sbin/lsof", "-t", "-l", "-n", "-P", "--", mountPoint)
+	cmd.Stderr = io.Discard
+	var output commandOutput
+	cmd.Stdout = &output
+	_, _ = procgroup.RunOwned(ctx, cmd)
+	return parseHolderPIDs(output.buffer.String())
+}
+
+func parseHolderPIDs(raw string) []int {
+	var pids []int
+	for line := range strings.SplitSeq(raw, "\n") {
+		field := strings.TrimSpace(line)
+		if field == "" {
+			continue
+		}
+		pid, err := strconv.Atoi(field)
+		if err != nil || pid <= 1 {
+			continue
+		}
+		pids = append(pids, pid)
+	}
+	return pids
 }
 
 func targetAlreadyDetached(ctx context.Context, root, imagePath, target string) bool {
@@ -558,6 +662,40 @@ func HasVolume(root string) (bool, error) {
 	}
 	mounts, overflow, err := listMounts(root)
 	return overflow || len(mounts) > 0, err
+}
+
+func HasMountedVolume(root string) (bool, error) {
+	if strings.TrimSpace(root) == "" {
+		return false, nil
+	}
+	root, err := workpath.CanonicalExistingPath(root)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return true, err
+	}
+	rootInfo, err := os.Lstat(root)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return true, err
+	}
+	parentInfo, err := os.Lstat(filepath.Dir(root))
+	if err != nil {
+		return true, err
+	}
+	if rootStat, ok := rootInfo.Sys().(*syscall.Stat_t); ok {
+		if parentStat, ok := parentInfo.Sys().(*syscall.Stat_t); ok && rootStat.Dev != parentStat.Dev {
+			return true, nil
+		}
+	}
+	mounts, overflow, err := listMountsWithin(root, false)
+	if err != nil || overflow {
+		return true, err
+	}
+	return len(mounts) > 0, nil
 }
 
 type attachedEntity struct {

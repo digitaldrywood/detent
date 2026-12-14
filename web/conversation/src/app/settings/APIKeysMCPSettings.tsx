@@ -30,6 +30,7 @@ import type {
   KeyOrganization,
 } from "../../contracts/accessKeys.ts";
 import { Toggle, ToggleGroup } from "../../components/ui/toggle-group.tsx";
+import { CopyButton } from "../../components/CopyButton.tsx";
 import { Button } from "../../components/ui/button.tsx";
 import { Badge } from "../../components/ui/badge.tsx";
 import { Radio, RadioGroup } from "../../components/ui/radio-group.tsx";
@@ -265,7 +266,6 @@ function CreatedKeySteps({
   const { kind } = created;
   const [revealed, setRevealed] = React.useState(false);
   const [keyCopied, setKeyCopied] = React.useState(false);
-  const [copied, setCopied] = React.useState<string | null>(null);
   const [error, setError] = React.useState<string | null>(null);
   const [transport, setTransport] = React.useState("mcp");
   const [fullPrompt, setFullPrompt] = React.useState(false);
@@ -274,18 +274,12 @@ function CreatedKeySteps({
   const prompt = keySetupPrompt(endpoint, transport === "rest", kind);
   const promptLabel = `${transport === "mcp" ? "MCP" : "REST API"} setup prompt`;
 
-  async function copy(value: string, target: string) {
-    try {
-      await navigator.clipboard.writeText(value);
-      setError(null);
-      setCopied(target);
-      if (target === "key" || target === "export") setKeyCopied(true);
-    } catch {
-      setError(
-        "Could not copy. Select and save the key privately before closing.",
-      );
-    }
-  }
+  const onCopyKey = () => {
+    setError(null);
+    setKeyCopied(true);
+  };
+  const onCopyError = () =>
+    setError("Could not copy. Select and save the key privately before closing.");
 
   return (
     <>
@@ -332,27 +326,22 @@ function CreatedKeySteps({
                 </Button>
               </div>
               <div className="flex flex-wrap items-center gap-2">
-                <Button
-                  aria-label="Copy key"
-                  onClick={() => void copy(created.token, "key")}
-                >
-                  {copied === "key" ? "Copied" : "Copy key"}
-                </Button>
-                <Button
+                <CopyButton
+                  value={created.token}
+                  label="Copy key"
+                  buttonText="Copy key"
+                  onCopy={onCopyKey}
+                  onError={onCopyError}
+                />
+                <CopyButton
+                  value={`export DETENT_API_KEY='${created.token.replace(/'/g, "'\\''")}'`}
+                  label="Copy as export DETENT_API_KEY=… line"
+                  buttonText="Copy as export DETENT_API_KEY=… line"
                   size="sm-multiline"
                   variant="link"
-                  aria-label="Copy as export DETENT_API_KEY=… line"
-                  onClick={() =>
-                    void copy(
-                      `export DETENT_API_KEY='${created.token.replace(/'/g, "'\\''")}'`,
-                      "export",
-                    )
-                  }
-                >
-                  {copied === "export"
-                    ? "Copied"
-                    : "Copy as export DETENT_API_KEY=… line"}
-                </Button>
+                  onCopy={onCopyKey}
+                  onError={onCopyError}
+                />
               </div>
             </div>
           </li>
@@ -372,7 +361,6 @@ function CreatedKeySteps({
                 onValueChange={(values) => {
                   if (values[0]) {
                     setTransport(values[0]);
-                    setCopied(null);
                   }
                 }}
               >
@@ -391,14 +379,16 @@ function CreatedKeySteps({
                     : `Use Authorization: Bearer with DETENT_API_KEY at ${endpoint.replace(/\/mcp$/, "")}/api/v2.`}
               </pre>
               <div className="flex flex-wrap items-center gap-2">
-                <Button
+                <CopyButton
+                  key={transport}
+                  value={prompt}
+                  label={`Copy ${promptLabel}`}
+                  buttonText={`Copy ${promptLabel}`}
                   size="sm-multiline"
                   variant="outline"
-                  aria-label={`Copy ${promptLabel}`}
-                  onClick={() => void copy(prompt, transport)}
-                >
-                  {copied === transport ? "Copied" : `Copy ${promptLabel}`}
-                </Button>
+                  onCopy={() => setError(null)}
+                  onError={onCopyError}
+                />
                 <Button
                   size="sm"
                   variant="link"
@@ -444,9 +434,6 @@ function CreatedKeySteps({
             </div>
           </li>
         </ol>
-        <span role="status" className="sr-only">
-          {copied ? "Copied" : ""}
-        </span>
         <ControlError message={error} />
       </DialogPanel>
       <DialogFooter>

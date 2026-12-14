@@ -10,7 +10,15 @@ import (
 	"github.com/digitaldrywood/detent/internal/workspace/gitexec"
 )
 
+const blobRecoveryTimeout = 90 * time.Second
+
 func withBlobRecovery(git checkpointGitRunner, dir string, env []string, prepare func(context.Context) (func(), error)) checkpointGitRunner {
+	return withBlobRecoveryUsing(git, prepare, func(ctx context.Context, oid string) error {
+		return restoreGitBlob(ctx, dir, oid, env)
+	})
+}
+
+func withBlobRecoveryUsing(git checkpointGitRunner, prepare func(context.Context) (func(), error), restore func(context.Context, string) error) checkpointGitRunner {
 	return func(ctx context.Context, args ...string) (string, error) {
 		output, err := git(ctx, args...)
 		var failure *gitexec.CommandError
@@ -19,15 +27,18 @@ func withBlobRecovery(git checkpointGitRunner, dir string, env []string, prepare
 			return output, err
 		}
 		oid := args[2]
-		ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-		defer cancel()
 		release, err := prepare(ctx)
 		if err != nil {
 			return "", fmt.Errorf("prepare recovery for required Git blob %s: %w", oid, err)
 		}
-		defer release()
-		if err := restoreGitBlob(ctx, dir, oid, env); err != nil {
-			return "", fmt.Errorf("restore required Git blob %s: %w", oid, err)
+		restoreErr := func() error {
+			defer release()
+			fetchCtx, cancel := context.WithTimeout(ctx, blobRecoveryTimeout)
+			defer cancel()
+			return restore(fetchCtx, oid)
+		}()
+		if restoreErr != nil {
+			return "", fmt.Errorf("restore required Git blob %s: %w", oid, restoreErr)
 		}
 		output, err = git(ctx, args...)
 		if err != nil {
@@ -44,6 +55,9 @@ func restoreGitBlob(ctx context.Context, dir, oid string, env []string) error {
 			return fmt.Errorf("object is a %s, expected blob", kind)
 		}
 		return nil
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
 	}
 	if err := gitexec.FetchBlob(ctx, dir, defaultGitRemote, oid, env); err != nil {
 		return fmt.Errorf("configured origin could not supply the exact object; verify it is reachable from a published ref: %w", err)

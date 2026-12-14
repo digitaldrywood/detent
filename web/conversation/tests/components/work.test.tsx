@@ -325,24 +325,47 @@ describe("the board card", () => {
 
   it("keeps the dependency popover open while live chips update", async () => {
     const blocker = { work_item_id: "wi_one", project_id: "prj_example", number: 7, title: "Foundation", web_url: "/example/project/issues/7", state: "Todo", terminal: false };
-    const view = item({ attempt: null, blockedBy: [blocker.work_item_id], blockers: [blocker], blockedReason: "Waits for the shared foundation.", dependents: [blocker] });
+    const view = item({ attempt: null, blockedBy: [blocker.work_item_id], blockers: [blocker], blockedReason: "Waits for the shared foundation.", dependents: [{ ...blocker, work_item_id: "wi_next", number: 12, title: "Follow-up", web_url: "/example/project/issues/12" }] });
     const props = { showProject: false, now: NOW, onOpen: vi.fn(), moves: [], onMove: vi.fn() };
     const rendered = render(<IssueCard {...props} item={view} />);
-    fireEvent.focus(screen.getByRole("button", { name: "Waiting on #7" }));
+    const second = { ...blocker, work_item_id: "wi_two", number: 8, title: "Settings", web_url: "/example/project/issues/8" };
+    expect(screen.getByRole("link", { name: "Waiting on #7" }).getAttribute("href")).toBe("/example/project/issues/7");
+    expect(screen.getByRole("link", { name: "Unblocks #12" }).getAttribute("href")).toBe("/example/project/issues/12");
+    const waiting = screen.getByRole("link", { name: "Waiting on #7" });
+    fireEvent.focus(waiting);
+    expect(await screen.findByText("#7 Foundation")).not.toBeNull();
+    expect(screen.getAllByRole("link").filter((link) => link.getAttribute("href") === "/example/project/issues/7")).toEqual([waiting]);
+    waiting.focus();
+    const several = { ...view, blockedBy: [blocker.work_item_id, second.work_item_id], blockers: [blocker, second], dependents: [{ ...second, work_item_id: "wi_three", number: 9, title: "Billing", web_url: "/example/project/issues/9" }, { ...second, work_item_id: "wi_four", number: 10, title: "Reports" }] };
+    rendered.rerender(<IssueCard {...props} item={several} />);
+    expect(screen.queryByRole("link", { name: /Waiting on|Unblocks/ })).toBeNull();
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Waiting on 2" }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    rendered.rerender(<IssueCard {...props} item={view} />);
+    expect(document.activeElement).toBe(screen.getByRole("link", { name: "Waiting on #7" }));
+    rendered.rerender(<IssueCard {...props} item={several} />);
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Waiting on 2" }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    screen.getByRole("button", { name: "Unblocks 2" }).focus();
+    expect((await screen.findByRole("link", { name: "#9 Billing" })).getAttribute("href")).toBe("/example/project/issues/9");
+    const unblocks = screen.getByRole("dialog", { name: "Unblocks" });
+    await waitFor(() => expect(unblocks.contains(document.activeElement)).toBe(true));
+    fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByRole("button", { name: "Unblocks 2" })));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    fireEvent.focus(screen.getByRole("button", { name: "Waiting on 2" }));
     const chip = await screen.findByRole("link", { name: "#7 Foundation" });
     expect(chip.closest("[data-slot=popover-popup]")?.closest("[data-testid=issue-card]")).toBeNull();
     expect(screen.getByText("Waits for the shared foundation.")).not.toBeNull();
-    rendered.rerender(<IssueCard {...props} item={{ ...view, blockedReason: undefined, blockers: [{ ...blocker, state: "In Progress", started_at: "2026-09-09T10:00:00Z" }] }} />);
+    rendered.rerender(<IssueCard {...props} item={{ ...view, blockedBy: [blocker.work_item_id, second.work_item_id], blockedReason: undefined, blockers: [{ ...blocker, state: "In Progress", started_at: "2026-09-09T10:00:00Z" }, second] }} />);
     expect(await screen.findByRole("link", { name: /#7 Foundation/ })).not.toBeNull();
     expect(screen.queryByText("Waits for the shared foundation.")).toBeNull();
-    expect(screen.getByText("Unblocks 1")).not.toBeNull();
-    fireEvent.focus(screen.getByRole("button", { name: "Unblocks 1" }));
-    expect(await screen.findByRole("link", { name: "#7 Foundation" })).not.toBeNull();
+    expect(screen.getByRole("link", { name: "Unblocks #12" })).not.toBeNull();
     const completed = toWorkItemView({ ...(itemFixture as unknown as NativeIssue), dependents: [{ ...blocker, state: "Done", terminal: true }] }, "example-project");
     rendered.rerender(<IssueCard {...props} item={{ ...view, dependents: completed.dependents }} />);
-    expect(screen.queryByRole("button", { name: "Unblocks 1" })).toBeNull();
+    expect(screen.queryByText(/Unblocks/)).toBeNull();
     rendered.rerender(<IssueCard {...props} item={{ ...view, dependents: [] }} />);
-    expect(screen.queryByRole("button", { name: "Unblocks 1" })).toBeNull();
+    expect(screen.queryByText(/Unblocks/)).toBeNull();
   });
 
   it("shows blocked and unblocks panels without requiring a sentence, then queues from live data", () => {

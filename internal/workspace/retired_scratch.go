@@ -24,6 +24,7 @@ const (
 type RetiredScratchReclaimer struct {
 	Now            func() time.Time
 	OrphanMaxAge   time.Duration
+	HasMounted     func(string) (bool, error)
 	entries        *os.File
 	current        string
 	volumesCleaned bool
@@ -61,7 +62,7 @@ func (r *RetiredScratchReclaimer) Reclaim(ctx context.Context, root string) erro
 			if err != nil {
 				return errors.Join(err, r.Close())
 			}
-			if entry := entries[0]; entry.IsDir() && (retiredScratchName(entry.Name()) || orphanScratchGroupName(entry.Name())) {
+			if entry := entries[0]; entry.IsDir() && (retiredScratchName(entry.Name()) || orphanScratchGroupName(entry.Name()) || orphanExecutionScratchName(entry.Name())) {
 				r.current = entry.Name()
 				break
 			}
@@ -83,7 +84,15 @@ func (r *RetiredScratchReclaimer) Reclaim(ctx context.Context, root string) erro
 	if err != nil {
 		return errors.Join(err, r.next())
 	}
-	if orphanScratchGroupName(r.current) {
+	hasMounted := r.HasMounted
+	if hasMounted == nil {
+		hasMounted = hasMountedScratchVolume
+	}
+	mounted, err := hasMounted(path)
+	if err != nil || mounted {
+		return errors.Join(err, r.next())
+	}
+	if orphanScratchGroupName(r.current) || orphanExecutionScratchName(r.current) {
 		idle, err := r.orphanGroupIdle(path, info)
 		if err != nil || !idle {
 			return errors.Join(err, r.next())
@@ -92,7 +101,7 @@ func (r *RetiredScratchReclaimer) Reclaim(ctx context.Context, root string) erro
 		if err != nil || len(pids) != 0 {
 			return errors.Join(err, r.next())
 		}
-		retiredName := r.current + retiredExecutionScratchSuffix
+		retiredName := strings.TrimSuffix(r.current, "-execution") + retiredExecutionScratchSuffix
 		retiredPath := filepath.Join(root, retiredName)
 		if err := os.Rename(path, retiredPath); err != nil {
 			if errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrExist) || errors.Is(err, syscall.ENOTEMPTY) {

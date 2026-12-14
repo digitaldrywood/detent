@@ -22,7 +22,6 @@ import (
 	"github.com/digitaldrywood/detent/internal/procgroup"
 	"github.com/digitaldrywood/detent/internal/providercapacity"
 	"github.com/digitaldrywood/detent/internal/securityaudit"
-	"github.com/digitaldrywood/detent/internal/store"
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workspace"
 )
@@ -95,8 +94,12 @@ func (e *nativeSecurityAuditTestExecution) SecurityAuditVersion(ctx context.Cont
 }
 
 func (e *nativeSecurityAuditTestExecution) RecordSecurityAudit(_ context.Context, review tracker.SecurityAuditReview) error {
-	if _, err := os.Stat(e.workspace()); err != nil {
-		return errors.New("audit workspace disappeared before submission")
+	if e.workspace != nil {
+		if ws := e.workspace(); ws != "" {
+			if _, err := os.Stat(ws); err != nil {
+				return errors.New("audit workspace disappeared before submission")
+			}
+		}
 	}
 	if e.submitErr != nil {
 		if e.cleanWorkspace {
@@ -363,10 +366,9 @@ func (b *landingAuditDeadlineBackend) RunTurn(ctx context.Context, _ AgentTurnRe
 func TestLandingAuditKeepsClaimProvider(t *testing.T) {
 	for _, test := range []struct {
 		name, held, alternate string
-		expires, verify       bool
+		expires               bool
 	}{
 		{name: "first landing with opposite audit route", held: "first", alternate: "second"},
-		{name: "second landing verifies on its held account", held: "second", alternate: "first", verify: true},
 		{name: "deadline leaves no host acquisition to wake", held: "first", alternate: "second", expires: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -419,18 +421,10 @@ func TestLandingAuditKeepsClaimProvider(t *testing.T) {
 				success := &fakeCodexClient{updates: []AgentUpdate{{Type: AgentUpdateMessageDelta, Delta: `{"verdict":"pass","summary":"No findings","findings":[]}`}}}
 				alternate := &fakeCodexClient{}
 				deadline := &landingAuditDeadlineBackend{}
-				verification := &verificationAuditBackend{t: t, outputs: []string{
-					`{"verdict":"undetermined","summary":"Potential authorization issue","findings":[{"id":"auth","certainty":"undetermined","body":"Requires caller context","unresolved_fact":"Whether the caller checks access","status":"unresolved"}]}`,
-					`{"verdict":"pass","summary":"Lead disproved","findings":[{"id":"auth","certainty":"disproved","body":"The caller checks access","status":"rejected"}]}`,
-				}}
 				var held AgentBackend = success
 				var sessions SessionStore = &fakeSessionStore{sessionID: 73}
-				switch {
-				case test.expires:
+				if test.expires {
 					held = deadline
-				case test.verify:
-					held = verification
-					sessions = &verificationAuditSessionStore{fakeSessionStore: &fakeSessionStore{sessionID: 73}}
 				}
 				r, err := NewRunner(Dependencies{ProcessSource: emptyProcessSource, Workflow: config.Workflow{Config: cfg}, Workspace: &fakeWorkspaceBackend{},
 					AgentBackends:     map[string]AgentBackend{test.held: held, test.alternate: alternate},
@@ -451,10 +445,6 @@ func TestLandingAuditKeepsClaimProvider(t *testing.T) {
 					if !errors.Is(err, context.DeadlineExceeded) || !deadline.started {
 						t.Fatalf("audit deadline did not stop a turn on the held backend: started=%t error=%v", deadline.started, err)
 					}
-				} else if test.verify {
-					if err != nil || result.Verification == nil || len(verification.requests) != 2 || verification.requests[0].Model != reserved.Model || verification.requests[1].Model != reserved.Model || result.RuntimeIdentity.BackendID != reserved.Backend {
-						t.Fatalf("verification left the held backend/model: turns=%d identity=%+v error=%v", len(verification.requests), result.RuntimeIdentity, err)
-					}
 				} else if err != nil || success.calls != 1 || success.request.Model != reserved.Model || result.RuntimeIdentity.BackendID != reserved.Backend {
 					t.Fatalf("audit missed its held backend/model: calls=%d model=%q identity=%+v error=%v", success.calls, success.request.Model, result.RuntimeIdentity, err)
 				}
@@ -468,186 +458,119 @@ func TestLandingAuditKeepsClaimProvider(t *testing.T) {
 	}
 }
 
-type verificationAuditSessionStore struct {
-	*fakeSessionStore
-	secondStartEntered chan struct{}
-	holdSecondStart    chan struct{}
-}
-
-func (s *verificationAuditSessionStore) StartSession(ctx context.Context, attrs store.SessionStart) (int64, error) {
-	id, err := s.fakeSessionStore.StartSession(ctx, attrs)
-	if err != nil {
-		return 0, err
-	}
-	if s.startCalls == 2 && s.secondStartEntered != nil {
-		close(s.secondStartEntered)
-		select {
-		case <-s.holdSecondStart:
-		case <-ctx.Done():
-			return 0, ctx.Err()
-		}
-	}
-	return id + int64(s.startCalls-1), nil
-}
-
-type verificationAuditBackend struct {
-	fakeCodexClient
-	t                *testing.T
-	outputs          []string
-	requests         []AgentTurnRequest
-	deadline         time.Time
-	failVerification bool
-}
-
-func (b *verificationAuditBackend) RunTurn(ctx context.Context, req AgentTurnRequest, update AgentUpdateHandler) (AgentTurnResult, error) {
-	b.t.Helper()
-	deadline, ok := ctx.Deadline()
-	if !ok || !b.deadline.IsZero() && !deadline.Equal(b.deadline) {
-		b.t.Fatal("verification reset the stage deadline")
-	}
-	b.deadline = deadline
-	if !agentResumeEmpty(req.Resume) || !req.ReadOnly || !strings.Contains(req.ToolInstructions, "Use no tools") {
-		b.t.Fatal("verification weakened the fresh no-tools audit boundary")
-	}
-	b.requests = append(b.requests, req)
-	if len(b.requests) == 2 {
-		if !strings.Contains(req.Prompt, `"verification_of"`) || !strings.Contains(req.Prompt, `"textual_diff":"+change"`) || !strings.Contains(req.Prompt, `"id":"auth"`) {
-			b.t.Fatal("verification lost supplied evidence or lead identity")
-		}
-		if b.failVerification {
-			return AgentTurnResult{}, errors.New("verification provider unavailable")
-		}
-	}
-	b.updates = []AgentUpdate{
-		{Type: AgentUpdateProcessStarted, WorkerProcess: procgroup.Identity{PID: 4242, GroupID: 4242, StartedAt: time.Now().UTC()}},
-		{Type: AgentUpdateTokenUsage, Tokens: AgentTokenUsage{TotalTokens: 10, ThreadTotal: &AgentTokenCounts{TotalTokens: 10}}},
-		{Type: AgentUpdateMessageDelta, Delta: b.outputs[len(b.requests)-1]},
-	}
-	return b.fakeCodexClient.RunTurn(ctx, req, update)
-}
-
-func TestNativeSecurityAuditVerification(t *testing.T) {
+func TestNativeSecurityAuditSinglePass(t *testing.T) {
 	t.Parallel()
 	confirmed := `{"verdict":"fail","summary":"Confirmed authorization bypass","findings":[{"id":"auth","certainty":"confirmed","severity":"p1","body":"Attacker reaches unchecked handler","status":"unresolved"}]}`
-	undetermined := `{"verdict":"undetermined","summary":"Potential cross-tenant access","findings":[{"id":"auth","certainty":"undetermined","body":"A p2 lead requires caller context","unresolved_fact":"Whether the caller enforces tenant authorization","path":"auth.go","status":"unresolved"}]}`
-	disproved := `{"verdict":"pass","summary":"Lead disproved","findings":[{"id":"auth","certainty":"disproved","body":"The supplied caller validates tenant authorization","status":"rejected"}]}`
+	undetermined := `{"verdict":"undetermined","summary":"Potential cross-tenant access","findings":[{"id":"auth","certainty":"undetermined","body":"A lead requires caller context","unresolved_fact":"Whether the caller enforces tenant authorization","path":"auth.go","status":"unresolved"}]}`
 	for _, tt := range []struct {
-		name, initial, final, verdict string
-		failed                        bool
+		name, output, verdict string
 	}{
-		{name: "confirmed first session", initial: confirmed, verdict: "rework"},
-		{name: "fresh verification confirms p2", initial: undetermined, final: strings.ReplaceAll(confirmed, "p1", "p2"), verdict: "rework"},
-		{name: "fresh verification rejects", initial: undetermined, final: disproved, verdict: "pass"},
-		{name: "fresh verification returns unresolved facts to implementation", initial: undetermined, final: undetermined, verdict: "rework"},
-		{name: "verifier failure stays instance owned", initial: undetermined, final: undetermined, failed: true},
-		{name: "verifier omission stays instance owned", initial: undetermined, final: `{"verdict":"pass","summary":"Safe","findings":[]}`, failed: true},
+		{name: "confirmed finding returns rework in one session", output: confirmed, verdict: "rework"},
+		{name: "undetermined finding returns rework in one session without second pass", output: undetermined, verdict: "rework"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			backend := &verificationAuditBackend{t: t, outputs: []string{tt.initial}, failVerification: tt.failed && tt.name == "verifier failure stays instance owned"}
-			if tt.final != "" {
-				backend.outputs = append(backend.outputs, tt.final)
-			}
-			backend.models = []AgentModel{{ID: "audit-model", Model: "audit-model", SupportedReasoningEfforts: []string{"low", "medium", "high"}}}
+			backend := &fakeCodexClient{updates: []AgentUpdate{
+				{Type: AgentUpdateProcessStarted, WorkerProcess: procgroup.Identity{PID: 4242, GroupID: 4242, StartedAt: time.Now().UTC()}},
+				{Type: AgentUpdateTokenUsage, Tokens: AgentTokenUsage{TotalTokens: 10, ThreadTotal: &AgentTokenCounts{TotalTokens: 10}}},
+				{Type: AgentUpdateMessageDelta, Delta: tt.output},
+			}}
 			cfg := config.Default()
 			cfg.Agents.ModelSelection.Enabled = new(false)
 			cfg.Agents.Backends = []config.AgentBackend{{ID: "audit", Kind: config.AgentBackendCodex, Protocol: "app-server", Command: "test-audit"}}
 			cfg.Agents.Routes = []config.AgentRoute{{Name: "audit", Role: RoleSecurityAudit, Backend: "audit", Model: "audit-model", Default: true}}
-			initialModel := "audit-model"
-			sessions := &verificationAuditSessionStore{fakeSessionStore: &fakeSessionStore{sessionID: 73}}
-			baseTime := time.Date(2026, time.November, 3, 12, 0, 0, 0, time.UTC)
-			verifyEntryTime := baseTime.Add(5 * time.Minute)
-			var clockMu sync.Mutex
-			currentTime := baseTime
-			clock := func() time.Time {
-				clockMu.Lock()
-				defer clockMu.Unlock()
-				return currentTime
-			}
+			sessions := &fakeSessionStore{sessionID: 73}
 			runner, err := NewRunner(Dependencies{ProcessSource: emptyProcessSource, ProjectID: "prj_example", Workflow: config.Workflow{Config: cfg}, Workspace: &fakeWorkspaceBackend{}, AgentBackends: map[string]AgentBackend{"audit": backend}, SecurityAuditRoot: t.TempDir(), Store: sessions})
 			if err != nil {
 				t.Fatal(err)
 			}
-			runner.now = clock
-			execution := &nativeSecurityAuditTestExecution{diff: "+change", workspace: func() string { return backend.requests[len(backend.requests)-1].Workspace }}
+			execution := &nativeSecurityAuditTestExecution{diff: "+change", workspace: func() string { return backend.request.Workspace }}
 			execution.recovery.Issue = tracker.NativeIssue{NativeReference: tracker.NativeReference{ProjectID: "prj_example", WorkItemID: "wi_example"}}
-			var releaseHold sync.Once
-			if tt.final != "" {
-				sessions.secondStartEntered = make(chan struct{})
-				sessions.holdSecondStart = make(chan struct{})
-				t.Cleanup(func() { releaseHold.Do(func() { close(sessions.holdSecondStart) }) })
-				execution.onObserve = func(observation tracker.NativeRuntimeObservation) {
-					if observation.Phase == "finalizing" {
-						clockMu.Lock()
-						if currentTime.Equal(baseTime) {
-							currentTime = verifyEntryTime
-						}
-						clockMu.Unlock()
-					}
-				}
-			}
-			var usage []int64
-			type auditResult struct {
-				approved bool
-				err      error
-			}
-			done := make(chan auditResult, 1)
-			go func() {
-				approved, runErr := runner.auditNativeChange(t.Context(), RunRequest{Execution: execution, Issue: connector.Issue{ID: "wi_example"}, OnUsageUpdate: func(update UsageUpdate) error { usage = append(usage, update.Tokens.TotalTokens); return nil }})
-				done <- auditResult{approved: approved, err: runErr}
-			}()
-			if tt.final != "" {
-				select {
-				case <-sessions.secondStartEntered:
-					obs := execution.latestRuntimeObservation()
-					releaseHold.Do(func() { close(sessions.holdSecondStart) })
-					if obs.Phase != "security_audit" || !obs.HeartbeatAt.Equal(verifyEntryTime) {
-						t.Errorf("verification start observation = {phase:%q heartbeat:%s}, want {phase:%q heartbeat:%s}", obs.Phase, obs.HeartbeatAt, "security_audit", verifyEntryTime)
-					}
-				case res := <-done:
-					t.Fatalf("audit exited before verification session start: approved=%v err=%v", res.approved, res.err)
-				}
-			}
-			res := <-done
-			approved, err := res.approved, res.err
-			if tt.failed {
-				if !errors.Is(err, ErrValidatorInfrastructure) || execution.audit != nil || approved {
-					t.Fatalf("verification failure became a result: %+v, %v", execution.audit, err)
-				}
-				return
-			}
-			if err != nil || execution.audit == nil || execution.audit.Verdict != tt.verdict || approved != (tt.verdict == "pass") {
+			approved, err := runner.auditNativeChange(t.Context(), RunRequest{Execution: execution, Issue: connector.Issue{ID: "wi_example"}})
+			if err != nil || execution.audit == nil || execution.audit.Verdict != tt.verdict || approved {
 				t.Fatalf("audit = %+v, approved=%v, error=%v", execution.audit, approved, err)
 			}
-			calls := len(backend.outputs)
-			if len(backend.requests) != calls || sessions.startCalls != calls || sessions.finishCalls != calls {
-				t.Fatalf("audit session counts: requests=%d starts=%d finishes=%d", len(backend.requests), sessions.startCalls, sessions.finishCalls)
-			}
-			if usage[len(usage)-1] != int64(10*calls) {
-				t.Fatalf("stage usage = %v", usage)
-			}
-			if execution.audit.SessionID != int64(72+calls) {
-				t.Fatal("verification reused the original Detent session")
-			}
-			if calls == 2 {
-				if backend.requests[0].Model != initialModel || backend.requests[1].Model != initialModel || backend.requests[0].Workspace == backend.requests[1].Workspace {
-					t.Fatal("verification did not run in a fresh workspace with the configured audit model")
-				}
-				if execution.audit.Run.Verification == nil || execution.audit.Run.Verification.Initial.Findings[0].Certainty != securityaudit.CertaintyUndetermined {
-					t.Fatal("initial verdict was not retained on the Change")
-				}
-			}
-			if tt.verdict == "pass" && (execution.audit.Run.Findings[0].Status != "rejected" || execution.audit.Run.Findings[0].Body == "") {
-				t.Fatal("rejected lead or reasoning was discarded")
+			if backend.calls != 1 || sessions.startCalls != 1 || sessions.finishCalls != 1 {
+				t.Fatalf("single-pass audit counts: calls=%d starts=%d finishes=%d", backend.calls, sessions.startCalls, sessions.finishCalls)
 			}
 			if execution.audit.Run.Verdict == securityaudit.VerdictUndetermined {
 				feedback := execution.audit.Run.RepairEvidence()
-				if execution.audit.Verdict != "rework" || !strings.Contains(feedback, "Whether the caller enforces tenant authorization") {
+				if !strings.Contains(feedback, "Whether the caller enforces tenant authorization") {
 					t.Fatalf("undetermined lead did not return evidence to Rework: %q", feedback)
 				}
 			}
-			if sessions.finished.TotalTokens != 10 {
-				t.Fatalf("session accounting double-counted verification: %+v", sessions.finished)
+		})
+	}
+}
+
+func TestNativeSecurityAuditDiffFiltering(t *testing.T) {
+	t.Parallel()
+	testOnlyPatch := "diff --git a/internal/auth/handler_test.go b/internal/auth/handler_test.go\n@@ -1 +1 @@\n+test\n" +
+		"diff --git a/README.md b/README.md\n@@ -1 +1 @@\n+docs\n" +
+		"diff --git a/internal/store/queries.sql.go b/internal/store/queries.sql.go\n@@ -1 +1 @@\n+generated\n"
+	prodPatch := "diff --git a/internal/auth/handler.go b/internal/auth/handler.go\n@@ -1 +1 @@\n+prod\n"
+
+	for _, tt := range []struct {
+		name      string
+		patch     string
+		landing   bool
+		wantCalls int
+	}{
+		{name: "change with only tests docs and generated auto-passes without LLM", patch: testOnlyPatch, wantCalls: 0},
+		{name: "landing with only tests docs and generated auto-passes without LLM", patch: testOnlyPatch, landing: true, wantCalls: 0},
+		{name: "mixed diff sends only security-relevant hunks to LLM", patch: testOnlyPatch + prodPatch, wantCalls: 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			now := time.Now().UTC()
+			backend := &fakeCodexClient{updates: []AgentUpdate{
+				{Type: AgentUpdateProcessStarted, WorkerProcess: procgroup.Identity{PID: 4242, GroupID: 4242, StartedAt: now}},
+				{Type: AgentUpdateMessageDelta, Delta: `{"verdict":"pass","summary":"No findings","findings":[]}`},
+			}}
+			cfg := config.Default()
+			cfg.Tracker.Kind = config.TrackerHubNative
+			cfg.Gate.AutomatedReview = gate.AutomatedReviewOff
+			cfg.Agents.ModelSelection.Enabled = new(false)
+			cfg.Agents.Backends = []config.AgentBackend{{ID: "audit", Kind: config.AgentBackendCodex, Protocol: "app-server", Command: "test-audit"}}
+			cfg.Agents.Routes = []config.AgentRoute{{Name: "audit", Role: RoleSecurityAudit, Backend: "audit", Model: "audit-model", Default: true}}
+			runner, err := NewRunner(Dependencies{ProcessSource: emptyProcessSource, ProjectID: "prj_example", Workflow: config.Workflow{Config: cfg}, Workspace: &fakeWorkspaceBackend{}, AgentBackends: map[string]AgentBackend{"audit": backend}, SecurityAuditRoot: t.TempDir(), Store: &fakeSessionStore{sessionID: 73}, Now: func() time.Time { return now }})
+			if err != nil {
+				t.Fatal(err)
+			}
+			execution := &nativeSecurityAuditTestExecution{diff: tt.patch, workspace: func() string { return backend.request.Workspace }}
+			execution.recovery.Issue = tracker.NativeIssue{NativeReference: tracker.NativeReference{ProjectID: "prj_example", WorkItemID: "wi_example"}}
+			req := RunRequest{Execution: execution, Issue: connector.Issue{ID: "wi_example", Identifier: "prj_example#1"}}
+
+			if tt.landing {
+				review, err := runner.auditNativeLanding(t.Context(), req, NativeLandingTarget{VersionID: "version", Repository: "https://github.com/example-org/example-project"}, workspace.FileDiffs{BaseSHA: "base", HeadSHA: "head", Files: []workspace.FileDiff{{Path: "internal/auth/handler_test.go", Patch: tt.patch}}})
+				if err != nil || review == nil || review.Verdict != "pass" {
+					t.Fatalf("auditNativeLanding() = %+v, %v", review, err)
+				}
+			} else {
+				approved, err := runner.auditNativeChange(t.Context(), req)
+				if err != nil || !approved {
+					t.Fatalf("auditNativeChange() = %v, %v", approved, err)
+				}
+			}
+			if backend.calls != tt.wantCalls {
+				t.Fatalf("backend calls = %d, want %d", backend.calls, tt.wantCalls)
+			}
+			if execution.audit == nil {
+				t.Fatal("missing recorded security audit")
+			}
+			if tt.wantCalls == 0 {
+				run := execution.audit.Run
+				if run.Verdict != securityaudit.VerdictPass || run.Summary != autoPassSecurityAuditSummary || run.Findings != nil || run.ExitStatus != securityaudit.ExitStatusSuccess || run.AuthenticationMode != securityaudit.AuthenticationNotRun {
+					t.Fatalf("auto-pass run = %+v", run)
+				}
+				eval := securityaudit.Evaluate(run, nil, securityaudit.Key{ProjectID: "prj_example", Repository: run.Repository, PRNumber: run.PRNumber, BaseSHA: "base", HeadSHA: "head"}, securityaudit.ServiceIdentity("prj_example"), []string{"p1"})
+				if !eval.Allowed {
+					t.Fatalf("Evaluate(auto-pass) = %+v, want allowed", eval)
+				}
+				return
+			}
+			if !strings.Contains(backend.request.Prompt, "handler.go") || strings.Contains(backend.request.Prompt, "handler_test.go") || strings.Contains(backend.request.Prompt, "README.md") || strings.Contains(backend.request.Prompt, "queries.sql.go") {
+				t.Fatalf("prompt was not filtered to security-relevant files: %s", backend.request.Prompt)
 			}
 		})
 	}

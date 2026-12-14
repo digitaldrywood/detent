@@ -56,6 +56,7 @@ func (s *Service) creditHTTPDeps() credits.HTTPDeps {
 		},
 		SharedClaims: hostedSharedClaims, JSONError: s.hostedJSONError, InternalError: s.internalAPIError,
 		PlatformOrganization: func() tracker.OrganizationID { return s.database.hostedOrganization },
+		Session:              s.hostedSessionOnly,
 	}
 }
 

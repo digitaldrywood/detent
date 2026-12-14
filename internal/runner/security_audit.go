@@ -49,70 +49,12 @@ func (r *Runner) audit(ctx context.Context, req SecurityAuditRequest) (SecurityA
 	if err != nil {
 		return SecurityAuditExecution{}, err
 	}
-	originalComplete := req.complete
-	originalUsage := req.OnUsageUpdate
-	var firstUsage TokenTotals
-	req.OnUsageUpdate = func(update UsageUpdate) error {
-		firstUsage = update.Tokens
-		if originalUsage != nil {
-			return originalUsage(update)
-		}
-		return nil
-	}
-	var verified *SecurityAuditExecution
-	req.complete = func(ctx context.Context, first SecurityAuditExecution) error {
-		if !first.Result.NeedsVerification() {
-			if originalComplete != nil {
-				return originalComplete(ctx, first)
-			}
-			return nil
-		}
-		verification := req
-		verification.Snapshot.Verification = &first.Result
-		verification.OnUsageUpdate = func(update UsageUpdate) error {
-			update.Tokens = addAgentTokenTotals(firstUsage, update.Tokens)
-			if originalUsage != nil {
-				return originalUsage(update)
-			}
-			return nil
-		}
-		verification.complete = func(ctx context.Context, final SecurityAuditExecution) error {
-			final.Verification = &securityaudit.Verification{Initial: first.Result, Final: final.Result}
-			raw, err := json.Marshal(struct {
-				Initial string `json:"initial_output"`
-				Final   string `json:"verification_output"`
-			}{first.Output, final.Output})
-			if err != nil {
-				return err
-			}
-			final.Output = string(raw)
-			final.StartedAt = first.StartedAt
-			verified = &final
-			if originalComplete != nil {
-				return originalComplete(ctx, final)
-			}
-			return nil
-		}
-		_, err := r.auditSession(ctx, verification, true)
-		return err
-	}
-	first, err := r.auditSession(ctx, req, false)
-	if verified != nil {
-		return *verified, err
-	}
-	return first, err
+	return r.auditSession(ctx, req)
 }
 
-func (r *Runner) auditSession(ctx context.Context, req SecurityAuditRequest, verification bool) (execution SecurityAuditExecution, err error) {
+func (r *Runner) auditSession(ctx context.Context, req SecurityAuditRequest) (execution SecurityAuditExecution, err error) {
 	if ctx == nil {
 		ctx = context.Background()
-	}
-	if verification && req.usageExecution != nil {
-		if obsErr := r.observeRuntimePhase(ctx, req.usageExecution, req.workAttemptID, req.generation, "security_audit", r.now()); errors.Is(obsErr, ErrExecutionAuthorityUnavailable) {
-			return execution, obsErr
-		} else if obsErr != nil && r.logger != nil {
-			r.logger.Warn("native runtime observation unavailable", "issue_id", req.Issue.ID, "error", obsErr)
-		}
 	}
 	workflow, agentRuntime, _, _ := r.runtimeSnapshot()
 	if req.Issue.IsolationPolicy != nil {

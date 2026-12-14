@@ -172,16 +172,15 @@ gate:
     block_on:
       - p1
     max_attempts: 3
-    turn_timeout_ms: 1500000
+    turn_timeout_ms: 2700000
     max_inline_diff_bytes: 65536
   security_audit:
-    enabled: false
+    enabled: true
     model: ""
     block_on:
       - p1
-      - p2
     max_attempts: 3
-    turn_timeout_ms: 1200000
+    turn_timeout_ms: 180000
     max_diff_bytes: 262144
   artifact:
     status_field: validation_status

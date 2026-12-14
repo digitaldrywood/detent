@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/gate"
@@ -148,6 +149,136 @@ func TestValidatorCommandsPreserveAIVerdictOnFailedCommand(t *testing.T) {
 			if result.Commands[0].Attribution != tc.wantAttribution {
 				t.Fatalf("receipt[0].Attribution=%q want=%q", result.Commands[0].Attribution, tc.wantAttribution)
 			}
+		})
+	}
+}
+
+type blockingValidationRunner struct {
+	head              string
+	tree              string
+	validationStarted chan struct{}
+	releaseValidation chan struct{}
+	secondStarted     chan struct{}
+	validationCalls   int
+}
+
+func (r *blockingValidationRunner) RunReviewCommand(ctx context.Context, _ workspace.Info, _ workspace.Issue, command string) (gate.CommandResult, error) {
+	r.validationCalls++
+	if r.validationCalls == 1 {
+		close(r.validationStarted)
+		select {
+		case <-r.releaseValidation:
+		case <-ctx.Done():
+			return gate.CommandResult{}, ctx.Err()
+		}
+	} else if r.secondStarted != nil {
+		close(r.secondStarted)
+	}
+	return gate.CommandResult{ReceiptID: "rcpt_val", Command: command, HeadSHA: r.head, TreeSHA: r.tree, ExitCode: 0}, nil
+}
+
+func (r *blockingValidationRunner) ReadReviewSource(_ context.Context, _ workspace.Info, _ workspace.Issue, command string, _ []string, _ workspace.ReviewOutputRange) (gate.CommandResult, error) {
+	return gate.CommandResult{ReceiptID: "rcpt_read", Command: command, HeadSHA: r.head, TreeSHA: r.tree, ExitCode: 0, Output: "source"}, nil
+}
+
+func TestValidatorCommandsReadSourceDoesNotBlockOnValidation(t *testing.T) {
+	t.Parallel()
+
+	base := strings.Repeat("a", 40)
+	head := strings.Repeat("b", 40)
+	tree := strings.Repeat("c", 40)
+
+	for _, tc := range []struct {
+		name               string
+		secondTool         string
+		secondArgs         string
+		wantConcurrentDone bool
+	}{
+		{
+			name:               "read source completes while validation is running",
+			secondTool:         "detent_read_source",
+			secondArgs:         `{"operation":"read","revision":"head","path":"main.go"}`,
+			wantConcurrentDone: true,
+		},
+		{
+			name:               "second validation stays serialized behind first validation",
+			secondTool:         "detent_run_validation",
+			secondArgs:         `{"command":"go vet ./..."}`,
+			wantConcurrentDone: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				host := &blockingValidationRunner{
+					head:              head,
+					tree:              tree,
+					validationStarted: make(chan struct{}),
+					releaseValidation: make(chan struct{}),
+					secondStarted:     make(chan struct{}),
+				}
+				released := false
+				release := func() {
+					if !released {
+						released = true
+						close(host.releaseValidation)
+					}
+				}
+				defer func() {
+					release()
+					synctest.Wait()
+				}()
+
+				commands := &validatorCommands{
+					run:   host,
+					base:  base,
+					issue: workspace.Issue{PullRequestHeadSHA: head},
+				}
+				_, handler := commands.tools()
+
+				firstDone := make(chan error, 1)
+				go func() {
+					_, err := handler(t.Context(), AgentToolCall{Name: "detent_run_validation", Arguments: []byte(`{"command":"go test ./..."}`)})
+					firstDone <- err
+				}()
+				<-host.validationStarted
+
+				secondDone := make(chan error, 1)
+				go func() {
+					_, err := handler(t.Context(), AgentToolCall{Name: tc.secondTool, Arguments: []byte(tc.secondArgs)})
+					secondDone <- err
+				}()
+
+				synctest.Wait()
+				if tc.wantConcurrentDone {
+					select {
+					case err := <-secondDone:
+						if err != nil {
+							t.Fatalf("second tool error = %v", err)
+						}
+					default:
+						t.Fatal("read source blocked while validation was running")
+					}
+					release()
+					if err := <-firstDone; err != nil {
+						t.Fatalf("first validation error = %v", err)
+					}
+					return
+				}
+
+				select {
+				case <-host.secondStarted:
+					t.Fatal("second validation started while first validation was still running")
+				default:
+				}
+				release()
+				if err := <-firstDone; err != nil {
+					t.Fatalf("first validation error = %v", err)
+				}
+				if err := <-secondDone; err != nil {
+					t.Fatalf("second validation error = %v", err)
+				}
+			})
 		})
 	}
 }

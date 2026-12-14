@@ -61,6 +61,8 @@ GOSEC_EXCLUDE_DIRS ?= .detent
 GOSEC_EXCLUDE_DIR_FLAGS := $(addprefix -exclude-dir=,$(GOSEC_EXCLUDE_DIRS))
 .PHONY: dev generate check-migrations check-generated css css-watch app app-dev app-test app-test-run app-contract board-contract-run check-app build macos-menu-build macos-menu-test test test-fast test-race coverage-check test-cover soak visual-e2e lint vet gosec-build security check check-landing check-release modernize-check source-metadata release-snapshot sqlc db-create db-migrate setup clean help
 
+.DEFAULT_GOAL := help
+
 dev:
 	@mkdir -p tmp
 	@if [ -f tmp/air-combined.log ]; then \

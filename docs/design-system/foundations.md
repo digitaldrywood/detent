@@ -23,7 +23,7 @@ The generated data is [`tokens.generated.json`](../../web/conversation/src/desig
 <!-- tokens:summary:start -->
 | Scope | Tokens | Different in dark | Colours |
 | --- | --- | --- | --- |
-| `root` | 150 | 82 | 91 |
+| `root` | 152 | 82 | 91 |
 | `sidebar` | 37 | 37 | 37 |
 | `sign-in` | 14 | 14 | 14 |
 <!-- tokens:summary:end -->
@@ -589,7 +589,8 @@ Each layer belongs to a primitive. A feature never sets a z-index of its own; if
 | `z-(--z-sheet)` (46) | Sheets: the mobile sidebar and the right-panel sheet |
 | `z-50` | Dialog and alert-dialog backdrop and popup; the command palette |
 | `z-[60]` | The media viewer, which opens over a dialog |
-| `z-100` | Toasts |
+| `z-(--z-toast)` (100) | Toast stack |
+| `z-(--z-anchored-toast)` (110) | Anchored toast feedback |
 | `z-[130]` | Menu, select, combobox, autocomplete and popover positioners |
 | `z-[140]` | Tooltip and preview-card positioners |
 
@@ -598,7 +599,9 @@ Popups sit above dialogs, so a select or menu opened inside a dialog shows; tool
 <!-- tokens:layers:start -->
 | Token | Utility | Light | Dark | Owner |
 | --- | --- | --- | --- | --- |
+| `--z-anchored-toast` | — | `110` | same | `src/app/global.css:1379` |
 | `--z-sheet` | — | `46` | same | `src/app/global.css:114` |
+| `--z-toast` | — | `100` | same | `src/app/global.css:1378` |
 <!-- tokens:layers:end -->
 
 ## Motion

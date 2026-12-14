@@ -2665,6 +2665,7 @@ type CommittingAgent struct {
 	sourceFeedback   string
 	sourceRecord     string
 	SourceVerdict    string
+	FilePath         string
 	FinalMessage     string
 	validatorCommand string
 	dependencyOnly   bool
@@ -3054,12 +3055,16 @@ func (a *CommittingAgent) RunTurn(ctx context.Context, request runner.AgentTurnR
 		}
 	}
 	if (a.commit || a.Staged) && (!a.InProgress || !strings.Contains(request.Prompt, "unresolved conflicts")) {
-		if err := os.WriteFile(filepath.Join(request.Workspace, "CHANGE.md"), []byte("changed\n"), 0o600); err != nil {
+		filePath := a.FilePath
+		if filePath == "" {
+			filePath = "CHANGE.md"
+		}
+		if err := os.WriteFile(filepath.Join(request.Workspace, filePath), []byte("changed\n"), 0o600); err != nil {
 			return runner.AgentTurnResult{}, err
 		}
-		commands := [][]string{{"add", "CHANGE.md"}}
+		commands := [][]string{{"add", filePath}}
 		if a.dependencyOnly {
-			if err := os.Remove(filepath.Join(request.Workspace, "CHANGE.md")); err != nil {
+			if err := os.Remove(filepath.Join(request.Workspace, filePath)); err != nil {
 				return runner.AgentTurnResult{}, err
 			}
 			if err := os.WriteFile(filepath.Join(request.Workspace, "frontend/package.json"), []byte(`{"dependencies":{}}`), 0o600); err != nil {
