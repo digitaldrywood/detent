@@ -100,6 +100,9 @@ type Scheduler struct {
 	isolationProbeProblems []runnerauth.Problem
 	isolationProbeErr      error
 	providerReports        func(context.Context) ([]providercapacity.Report, error)
+	providerProbeReports   []providercapacity.Report
+	providerProbeProblems  []runnerauth.Problem
+	providerProbeErr       error
 	claimPolicies          map[string]claimPolicy
 	nativeProjects         map[string]*NativeConnector
 	nativeClaims           map[string]nativeClaim

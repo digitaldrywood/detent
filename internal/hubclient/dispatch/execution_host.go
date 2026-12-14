@@ -98,7 +98,9 @@ func (s *Scheduler) ProviderObservations() func(context.Context) ([]providercapa
 		return nil
 	}
 	return func(ctx context.Context) ([]providercapacity.Report, error) {
-		reports, err := s.providerReports(ctx)
+		probeCtx, cancel := s.probeContext(ctx)
+		defer cancel()
+		reports, err := s.providerReports(probeCtx)
 		if s.client != nil && len(reports) > 0 {
 			if declarations := s.client.ProviderCapacityDeclarations(); len(declarations) > 0 {
 				reports = providercapacity.ApplyDeclarations(reports, declarations)

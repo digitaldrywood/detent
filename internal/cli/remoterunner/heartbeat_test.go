@@ -21,6 +21,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/isolation"
 	"github.com/digitaldrywood/detent/internal/orchestrator"
 	"github.com/digitaldrywood/detent/internal/policy"
+	"github.com/digitaldrywood/detent/internal/providercapacity"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
@@ -570,6 +571,185 @@ func TestRunHeartbeatsAllowsActiveClaimRenewalDuringProbeBackoff(t *testing.T) {
 		}
 		if retryWait2 := probeStarts[3].Sub(expiredAt2); retryWait2 != 60*time.Second {
 			t.Fatalf("second retry probe waited %s after expiry, want 60s", retryWait2)
+		}
+	})
+}
+
+func TestRunHeartbeatsRecoversStalledProviderCatalogWithBackoff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "private", "identity.json")
+		file, err := runnerauth.Initialize(path, "https://hub.test")
+		if err != nil {
+			t.Fatal(err)
+		}
+		file.Identity.OrganizationID = "org_test"
+		file.Identity.ProjectIDs = []tracker.ProjectID{"prj_alpha", "prj_beta"}
+		file.Identity.ExpiresAt = time.Now().Add(runnerauth.CredentialTTL)
+		if err := runnerauth.Save(path, file); err != nil {
+			t.Fatal(err)
+		}
+
+		type heartbeatBody struct {
+			ProviderReports []providercapacity.Report `json:"provider_reports"`
+			Problems        []runnerauth.Problem      `json:"problems"`
+		}
+		type nativeCapabilities struct {
+			Version        string   `json:"version"`
+			ProtocolMajors []int    `json:"protocol_majors"`
+			EventSchemas   []int    `json:"event_schema_versions"`
+			Features       []string `json:"features"`
+		}
+
+		var mu sync.Mutex
+		published := map[string][]heartbeatBody{}
+		publishedAt := map[string][]time.Time{}
+		recoveredCh := make(chan struct{})
+		var recoveredOnce sync.Once
+		transport := heartbeatRoundTrip(func(r *http.Request) (*http.Response, error) {
+			w := httptest.NewRecorder()
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case strings.HasSuffix(r.URL.Path, "/capabilities"):
+				_ = json.NewEncoder(w).Encode(nativeCapabilities{
+					Version:        "test",
+					ProtocolMajors: []int{2},
+					EventSchemas:   []int{1},
+					Features:       []string{"native_issues", "scoped_collaboration", "repository_policy", tracker.NativeProviderCapacityCapability},
+				})
+			case strings.HasSuffix(r.URL.Path, "/projects/prj_alpha"):
+				_ = json.NewEncoder(w).Encode(tracker.NativeProject{ID: "prj_alpha", Profile: "native"})
+			case strings.HasSuffix(r.URL.Path, "/projects/prj_beta"):
+				_ = json.NewEncoder(w).Encode(tracker.NativeProject{ID: "prj_beta", Profile: "native"})
+			case strings.HasSuffix(r.URL.Path, "/heartbeat"):
+				var body heartbeatBody
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+					t.Errorf("decode heartbeat body: %v", err)
+				}
+				project := "prj_alpha"
+				if strings.Contains(r.URL.Path, "/projects/prj_beta/") {
+					project = "prj_beta"
+				}
+				mu.Lock()
+				published[project] = append(published[project], body)
+				publishedAt[project] = append(publishedAt[project], time.Now())
+				alphaRecovered := len(published["prj_alpha"]) > 0 && len(published["prj_alpha"][len(published["prj_alpha"])-1].ProviderReports) > 0
+				betaRecovered := len(published["prj_beta"]) > 0 && len(published["prj_beta"][len(published["prj_beta"])-1].ProviderReports) > 0
+				mu.Unlock()
+				if alphaRecovered && betaRecovered {
+					recoveredOnce.Do(func() { close(recoveredCh) })
+				}
+				_ = json.NewEncoder(w).Encode(runnerauth.RoutingSnapshot{
+					RunnerID: file.Identity.RunnerID,
+					Revision: 1,
+					Routing:  runnerauth.Routing{DisplayName: "Runner", State: "active", CapacityLimit: 1, IsolationTier: isolation.NativeTrusted}.Normalized(),
+				})
+			case strings.HasSuffix(r.URL.Path, "/claims"):
+				_ = json.NewEncoder(w).Encode(tracker.Page[tracker.NativeLease]{})
+			default:
+				t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+			}
+			return w.Result(), nil
+		})
+
+		client, err := api.New(api.Config{
+			Now:          time.Now,
+			URL:          file.HubURL,
+			IdentityFile: path,
+			HTTPClient:   &http.Client{Transport: transport},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		var probeStarts []time.Time
+		scheduler, err := dispatch.NewScheduler(client, dispatch.SchedulerConfig{
+			OrganizationID:    "org_test",
+			NativeProjects:    map[string]tracker.ProjectID{"alpha": "prj_alpha", "beta": "prj_beta"},
+			Machine:           dispatch.Machine{BackendIsolation: isolation.Report{"codex": {isolation.NativeTrusted, isolation.Sandbox}}, ID: file.Identity.MachineID, Hostname: "host", DisplayName: "host", Capacity: 1, Version: "test"},
+			HeartbeatInterval: 30 * time.Second,
+			LeaseTTL:          time.Minute,
+			Now:               time.Now,
+			ProviderReports: func(probeCtx context.Context) ([]providercapacity.Report, error) {
+				if _, ok := probeCtx.Deadline(); !ok {
+					t.Errorf("provider catalog probe context missing lease-derived deadline")
+				}
+				probeStarts = append(probeStarts, time.Now())
+				if len(probeStarts) <= 2 {
+					<-probeCtx.Done()
+					return nil, probeCtx.Err()
+				}
+				timer := time.NewTimer(10 * time.Second)
+				defer timer.Stop()
+				select {
+				case <-probeCtx.Done():
+					return nil, probeCtx.Err()
+				case <-timer.C:
+					return []providercapacity.Report{{
+						Provider:     "openai",
+						Backend:      "codex",
+						AccountAlias: "local-runner",
+						Models:       []string{"sol", "provider_default"},
+						Availability: "available",
+						ObservedAt:   time.Now().UTC(),
+					}}, nil
+				}
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			runHeartbeats(ctx, scheduler, nil, func(time.Duration) time.Duration { return 0 }, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		}()
+
+		select {
+		case <-recoveredCh:
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+		cancel()
+		<-done
+
+		if len(probeStarts) != 4 {
+			t.Fatalf("probeStarts = %d, want 4 (2 stalled attempts shared across both projects + 2 recovery observations)", len(probeStarts))
+		}
+		gap12 := probeStarts[1].Sub(probeStarts[0])
+		gap23 := probeStarts[2].Sub(probeStarts[1])
+		if gap12 != 90*time.Second || gap23 != 120*time.Second {
+			t.Fatalf("catalog probe retry gaps = (%s, %s), want (1m30s, 2m0s)", gap12, gap23)
+		}
+
+		const hubHeartbeatFreshnessLimit = 2 * time.Minute
+		mu.Lock()
+		defer mu.Unlock()
+		for _, project := range []string{"prj_alpha", "prj_beta"} {
+			bodies := published[project]
+			times := publishedAt[project]
+			if len(bodies) < 3 {
+				t.Fatalf("project %s received %d heartbeats, want >= 3 (stalled attempts + recovery)", project, len(bodies))
+			}
+			for i := 1; i < len(times); i++ {
+				if gap := times[i].Sub(times[i-1]); gap >= hubHeartbeatFreshnessLimit {
+					t.Fatalf("project %s heartbeat gap %d->%d = %s, want < %s", project, i, i+1, gap, hubHeartbeatFreshnessLimit)
+				}
+			}
+			for i, body := range bodies {
+				for _, problem := range body.Problems {
+					if problem.Code == "backend_probe_failed" {
+						t.Fatalf("project %s heartbeat %d reported probe problem on transient catalog timeout: %+v", project, i+1, body.Problems)
+					}
+				}
+			}
+			latest := bodies[len(bodies)-1]
+			if len(latest.ProviderReports) != 1 || latest.ProviderReports[0].Backend != "codex" || len(latest.Problems) != 0 {
+				t.Fatalf("project %s recovered heartbeat = %+v, want codex report and no problems", project, latest)
+			}
 		}
 	})
 }
