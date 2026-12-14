@@ -1435,6 +1435,29 @@ func TestRunnerCheckoutRetentionPreservationGuards(t *testing.T) {
 			wantRetired: true,
 		},
 		{
+			name: "edited .git/description",
+			setup: func(t *testing.T, _, _, _, clonePath string) (map[string]struct{}, workspace.ProcessSource, func()) {
+				descPath := filepath.Join(clonePath, ".git", "description")
+				if err := os.WriteFile(descPath, []byte("Operator custom repository description\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if status := strings.TrimSpace(runDoctorWorkflowSourceGit(t, clonePath, "status", "--porcelain", "--untracked-files=all", "--ignored")); status != "" {
+					t.Fatalf("expected clean status with edited .git/description, got %q", status)
+				}
+				return nil, nil, nil
+			},
+			wantRetired: false,
+			verifySurvived: func(t *testing.T, _, clonePath string) {
+				raw, err := os.ReadFile(filepath.Join(clonePath, ".git", "description"))
+				if err != nil {
+					t.Fatalf("edited .git/description did not survive detach: %v", err)
+				}
+				if string(raw) != "Operator custom repository description\n" {
+					t.Fatalf("edited .git/description = %q, want %q", string(raw), "Operator custom repository description\n")
+				}
+			},
+		},
+		{
 			name: "clean detached runner clone with origin annotated tag retires",
 			setupOrigin: func(t *testing.T, origin string) {
 				runDoctorWorkflowSourceGit(t, origin, "-c", "user.name=Detent Test", "-c", "user.email=test@example.com", "-c", "tag.gpgsign=false", "tag", "-a", "v1.0.0", "-m", "origin release tag", "HEAD")

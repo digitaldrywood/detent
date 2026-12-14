@@ -795,6 +795,19 @@ func TestRunnerCheckoutRetentionReclaimsInterruptedRetirementAfterRestart(t *tes
 		}
 		runGit(emptyInitCheckout, "init", "-q")
 
+		conflictingOriginStaging := filepath.Join(subWorkspaceRoot, CheckoutStagingPrefix+"interrupted-conflicting-origin")
+		conflictingOriginCheckout := filepath.Join(conflictingOriginStaging, "checkout")
+		if err := os.MkdirAll(conflictingOriginCheckout, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := WriteCheckoutStagingIdentity(conflictingOriginStaging, filepath.Join(subWorkspaceRoot, "prj_conflicting_origin"), "prj_conflicting_origin", repo); err != nil {
+			t.Fatalf("WriteCheckoutStagingIdentity(conflictingOrigin) error = %v", err)
+		}
+		runGit(conflictingOriginCheckout, "init", "-q")
+		const conflictingOriginURL = "https://github.com/other-org/other-project.git"
+		runGit(conflictingOriginCheckout, "remote", "add", "origin", conflictingOriginURL)
+		assertOnlyGitDir(t, conflictingOriginCheckout)
+
 		fetchedOnlyStaging := filepath.Join(subWorkspaceRoot, CheckoutStagingPrefix+"interrupted-fetch")
 		fetchedOnlyCheckout := filepath.Join(fetchedOnlyStaging, "checkout")
 		if err := os.MkdirAll(fetchedOnlyCheckout, 0o700); err != nil {
@@ -855,6 +868,15 @@ func TestRunnerCheckoutRetentionReclaimsInterruptedRetirementAfterRestart(t *tes
 		if _, err := os.Lstat(emptyInitStaging); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("interrupted empty git init staging should be reclaimed: %v", err)
 		}
+		if _, err := os.Stat(filepath.Join(conflictingOriginCheckout, ".git")); err != nil {
+			t.Fatalf("interrupted staging with conflicting origin should be preserved: %v", err)
+		}
+		originCmd := exec.CommandContext(t.Context(), "git", "config", "--get", "remote.origin.url")
+		originCmd.Dir = conflictingOriginCheckout
+		originOut, err := originCmd.CombinedOutput()
+		if err != nil || strings.TrimSpace(string(originOut)) != conflictingOriginURL {
+			t.Fatalf("conflicting staging origin = %q, err=%v, want %q", strings.TrimSpace(string(originOut)), err, conflictingOriginURL)
+		}
 		if _, err := os.Lstat(fetchedOnlyStaging); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("interrupted no-checkout clone staging should be reclaimed: %v", err)
 		}
@@ -906,6 +928,116 @@ func TestRunnerCheckoutRetentionReclaimsInterruptedRetirementAfterRestart(t *tes
 		}
 		if got := strings.TrimSpace(string(deleteOut)); got != "D\tREADME.md" {
 			t.Fatalf("staged deletion diff = %q, want %q", got, "D\tREADME.md")
+		}
+	})
+
+	t.Run("resumes retirement interrupted during recursive removal while preserving replacement payload", func(t *testing.T) {
+		t.Parallel()
+		subBase, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		subOrigin := filepath.Join(subBase, "origin")
+		if err := os.MkdirAll(subOrigin, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		runGit(subOrigin, "init", "-q")
+		if err := os.WriteFile(filepath.Join(subOrigin, "README.md"), []byte("hello\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		runGit(subOrigin, "add", "README.md")
+		runGit(subOrigin, "-c", "user.name=Detent Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "initial")
+
+		subWorkspaceRoot := filepath.Join(subBase, "workspaces")
+		if err := os.MkdirAll(subWorkspaceRoot, 0o700); err != nil {
+			t.Fatal(err)
+		}
+
+		provisionClone := func(projectID string) string {
+			t.Helper()
+			dir := filepath.Join(subWorkspaceRoot, projectID)
+			runGit(subBase, "clone", "-q", subOrigin, dir)
+			runGit(dir, "remote", "set-url", "origin", cloneURL)
+			if err := WriteCheckoutIdentity(t.Context(), dir, dir, projectID, repo); err != nil {
+				t.Fatalf("WriteCheckoutIdentity(%s) error = %v", projectID, err)
+			}
+			return dir
+		}
+
+		interruptDuringRemoval := func(projectID string, removeRel string, holdActive map[string]struct{}) string {
+			t.Helper()
+			provisionClone(projectID)
+			var retiredPath string
+			crashCtx := WithProcessSource(t.Context(), noProcs)
+			crashCtx = context.WithValue(crashCtx, retireDuringRemovalHookKey{}, func(path string) error {
+				retiredPath = path
+				if err := os.RemoveAll(filepath.Join(path, "checkout", removeRel)); err != nil {
+					return err
+				}
+				return context.Canceled
+			})
+			_, sweepErr := SweepProjectCheckouts(crashCtx, RetentionRequest{
+				Now: time.Now().UTC(),
+				ProjectCheckouts: &ProjectCheckoutRetention{
+					WorkspaceRoot:    subWorkspaceRoot,
+					ActiveProjectIDs: holdActive,
+				},
+			}, nil)
+			if !errors.Is(sweepErr, context.Canceled) {
+				t.Fatalf("interrupted removal sweep(%s) error = %v, want context.Canceled", projectID, sweepErr)
+			}
+			if retiredPath == "" {
+				t.Fatalf("expected retireDuringRemovalHook to capture path for %s", projectID)
+			}
+			if _, err := os.Stat(filepath.Join(retiredPath, "checkout", "README.md")); err != nil {
+				t.Fatalf("expected remaining payload file in %s after mid-removal interrupt: %v", retiredPath, err)
+			}
+			return retiredPath
+		}
+
+		markerDeletedRetire := interruptDuringRemoval("prj_mid_removal_marker", filepath.Join(".git", CheckoutIdentityFile), nil)
+		gitDeletedRetire := interruptDuringRemoval("prj_mid_removal_git", ".git", map[string]struct{}{
+			"prj_mid_removal_marker": {},
+		})
+		replacedRetire := interruptDuringRemoval("prj_mid_removal_replaced", ".git", map[string]struct{}{
+			"prj_mid_removal_marker": {},
+			"prj_mid_removal_git":    {},
+		})
+
+		replacementDir := filepath.Join(subBase, "replacement-payload")
+		if err := os.MkdirAll(replacementDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(replacementDir, "replacement-keep.txt"), []byte("do-not-delete\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.RemoveAll(filepath.Join(replacedRetire, "checkout")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(replacementDir, filepath.Join(replacedRetire, "checkout")); err != nil {
+			t.Fatal(err)
+		}
+
+		report, err := SweepProjectCheckouts(WithProcessSource(t.Context(), noProcs), RetentionRequest{
+			Now: time.Now().UTC(),
+			ProjectCheckouts: &ProjectCheckoutRetention{
+				WorkspaceRoot: subWorkspaceRoot,
+			},
+		}, nil)
+		if err != nil {
+			t.Fatalf("restart sweep error = %v", err)
+		}
+		if report.Clones.Count != 2 || report.Clones.Bytes <= 0 {
+			t.Fatalf("restart sweep clones = %+v, want count=2 and bytes>0", report.Clones)
+		}
+		if _, err := os.Lstat(markerDeletedRetire); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("retire directory interrupted after inner marker deletion still exists: %v", err)
+		}
+		if _, err := os.Lstat(gitDeletedRetire); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("retire directory interrupted after .git deletion still exists: %v", err)
+		}
+		if raw, err := os.ReadFile(filepath.Join(replacedRetire, "checkout", "replacement-keep.txt")); err != nil || string(raw) != "do-not-delete\n" {
+			t.Fatalf("replacement payload inside interrupted retire wrapper did not survive: %q, %v", raw, err)
 		}
 	})
 }
