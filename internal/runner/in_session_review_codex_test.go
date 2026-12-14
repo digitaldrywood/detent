@@ -480,3 +480,149 @@ func TestNativeResumeVerifyClassifiesStalledCodexInitialize(t *testing.T) {
 			backend.verifyCalls.Load(), factory.calls.Load())
 	}
 }
+
+type sendExpireCodexTransportFactory struct {
+	failMethod string
+	calls      atomic.Int32
+}
+
+func (f *sendExpireCodexTransportFactory) NewTransport(context.Context) (codex.Transport, error) {
+	f.calls.Add(1)
+	return &sendExpireCodexTransport{
+		failMethod: f.failMethod,
+		inbox:      make(chan codex.Message, 8),
+		closed:     make(chan struct{}),
+	}, nil
+}
+
+type sendExpireCodexTransport struct {
+	failMethod string
+	inbox      chan codex.Message
+	closed     chan struct{}
+	closeOnce  sync.Once
+}
+
+func (t *sendExpireCodexTransport) Send(ctx context.Context, msg codex.Message) error {
+	if msg.Method == "initialize" {
+		t.inbox <- codex.Message{
+			JSONRPC: "2.0",
+			ID:      msg.ID,
+			Result:  json.RawMessage(`{"userAgent":"codex-cli/0.144.0"}`),
+		}
+		return nil
+	}
+	if msg.Method == t.failMethod {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	return nil
+}
+
+func (t *sendExpireCodexTransport) Receive(ctx context.Context) (codex.Message, error) {
+	select {
+	case <-ctx.Done():
+		return codex.Message{}, ctx.Err()
+	case <-t.closed:
+		return codex.Message{}, io.EOF
+	case msg := <-t.inbox:
+		return msg, nil
+	}
+}
+
+func (t *sendExpireCodexTransport) Close(context.Context) error {
+	t.closeOnce.Do(func() { close(t.closed) })
+	return nil
+}
+
+type preTurnFlagCodexBackend struct {
+	*codex.AgentBackend
+	disableMCP              bool
+	requireSubscriptionAuth bool
+}
+
+func (b *preTurnFlagCodexBackend) RunTurn(ctx context.Context, req runner.AgentTurnRequest, onUpdate runner.AgentUpdateHandler) (runner.AgentTurnResult, error) {
+	req.DisableMCP = req.DisableMCP || b.disableMCP
+	req.RequireSubscriptionAuth = req.RequireSubscriptionAuth || b.requireSubscriptionAuth
+	return b.AgentBackend.RunTurn(ctx, req, onUpdate)
+}
+
+func (b *preTurnFlagCodexBackend) RunTurnWithTools(ctx context.Context, req runner.AgentTurnRequest, tools []runner.AgentTool, handler runner.AgentToolHandler, onUpdate runner.AgentUpdateHandler) (runner.AgentTurnResult, error) {
+	req.DisableMCP = req.DisableMCP || b.disableMCP
+	req.RequireSubscriptionAuth = req.RequireSubscriptionAuth || b.requireSubscriptionAuth
+	return b.AgentBackend.RunTurnWithTools(ctx, req, tools, handler, onUpdate)
+}
+
+func TestNativeImplementationClassifiesPreTurnCodexSendDeadline(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name                    string
+		failMethod              string
+		disableMCP              bool
+		requireSubscriptionAuth bool
+	}{
+		{
+			name:       "config/read send expires after initialize",
+			failMethod: "config/read",
+			disableMCP: true,
+		},
+		{
+			name:                    "account/read send expires after initialize",
+			failMethod:              "account/read",
+			requireSubscriptionAuth: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			factory := &sendExpireCodexTransportFactory{failMethod: tc.failMethod}
+			server, err := codex.NewAppServer(factory)
+			if err != nil {
+				t.Fatalf("NewAppServer() error = %v", err)
+			}
+			codexBackend, err := codex.NewAgentBackend(server, codex.Options{})
+			if err != nil {
+				t.Fatalf("NewAgentBackend() error = %v", err)
+			}
+			backend := &preTurnFlagCodexBackend{
+				AgentBackend:            codexBackend,
+				disableMCP:              tc.disableMCP,
+				requireSubscriptionAuth: tc.requireSubscriptionAuth,
+			}
+
+			cfg := config.Default()
+			cfg.Agent.MaxTurnDurationMS = 10
+			cfg.Agent.MaxSessionDurationMS = 5000
+			cfg.Agents.Backends = []config.AgentBackend{
+				{ID: "codex", Kind: config.AgentBackendCodex},
+			}
+			cfg.Agents.Routes = []config.AgentRoute{
+				{Name: "default", Role: runner.RoleCode, Backend: "codex", Default: true},
+			}
+
+			r, err := runner.NewRunner(runner.Dependencies{
+				Workflow:  config.Workflow{Config: cfg, Prompt: "Complete the issue"},
+				Workspace: &reviewStaticWorkspace{info: workspace.Info{Path: t.TempDir()}},
+				AgentBackends: map[string]runner.AgentBackend{
+					"codex": backend,
+				},
+			})
+			if err != nil {
+				t.Fatalf("NewRunner() error = %v", err)
+			}
+
+			execution := &reviewRoundRecordingExecution{}
+			_, runErr := r.Run(t.Context(), runner.RunRequest{
+				Execution: execution,
+				Mode:      runner.RunModeImplement,
+				Issue:     connector.Issue{ID: "wi_codex_pre_turn_send", Identifier: "example#3", Title: "Pre-turn send deadline", State: "Rework"},
+			})
+
+			runCap, classified := backendcapacity.As(runErr)
+			decision, ok := runner.FailureDecision(runErr)
+			if !classified || runCap.Details.Type != backendcapacity.ErrorTypeTransientOverload || runCap.Details.Kind != backendcapacity.StartupTimeoutKind ||
+				!ok || decision.Outcome != "instance" || factory.calls.Load() != 1 || len(execution.verdicts) != 0 {
+				t.Fatalf("runErr=%v classified=%v capacity=%+v decision=%+v launches=%d verdicts=%+v, want instance StartupTimeoutKind with 1 launch and 0 round verdicts",
+					runErr, classified, runCap, decision, factory.calls.Load(), execution.verdicts)
+			}
+		})
+	}
+}

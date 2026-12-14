@@ -760,6 +760,10 @@ func (s *AppServer) ReadCapacity(ctx context.Context) (observation runner.Capaci
 }
 
 func (s *AppServer) account(ctx context.Context, transport Transport) (account Account, err error) {
+	startedAt := s.now()
+	defer func() {
+		err = startupStageError(err, "account/read", startedAt, s.now(), s.startupDeadline(ctx, startedAt))
+	}()
 	if err := sendRequest(ctx, transport, accountReadRequestID, "account/read", map[string]any{"refreshToken": false}); err != nil {
 		return Account{}, err
 	}
@@ -1267,7 +1271,11 @@ func (s *AppServer) resolveDefaultModel(
 	transport Transport,
 	workspace string,
 	onUpdate UpdateHandler,
-) (string, error) {
+) (model string, err error) {
+	startedAt := s.now()
+	defer func() {
+		err = startupStageError(err, "config/read", startedAt, s.now(), s.startupDeadline(ctx, startedAt))
+	}()
 	params := map[string]any{
 		"includeLayers": false,
 	}
@@ -1512,11 +1520,14 @@ func sendRequest(ctx context.Context, transport Transport, id int, method string
 		return fmt.Errorf("marshal %s params: %w", method, err)
 	}
 
-	return transport.Send(ctx, Message{
+	if err := transport.Send(ctx, Message{
 		ID:     requestID(id),
 		Method: method,
 		Params: data,
-	})
+	}); err != nil {
+		return fmt.Errorf("send %s request: %w", method, err)
+	}
+	return nil
 }
 
 func handleServerRequest(

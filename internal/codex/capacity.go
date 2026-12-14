@@ -232,8 +232,8 @@ func codexStartupOperation(text string) bool {
 	if strings.Contains(text, "start codex app-server transport") {
 		return true
 	}
-	for _, operation := range []string{"initialize", "thread/start", "thread/resume", "turn/start", "model/list", "config/read", "thread/read", "account/read"} {
-		if strings.Contains(text, "wait for "+operation+" response") {
+	for _, operation := range []string{"initialize", "thread/start", "thread/resume", "turn/start", "model/list", "config/read", "thread/read", "account/read", "account/ratelimits/read"} {
+		if strings.Contains(text, "wait for "+operation+" response") || strings.Contains(text, "send "+operation+" request") {
 			return true
 		}
 	}

@@ -786,7 +786,7 @@ func TestRunHeartbeatsKeepsLivenessCurrentDuringSlowProbe(t *testing.T) {
 				_ = json.NewEncoder(w).Encode(struct {
 					Version        string   `json:"version"`
 					ProtocolMajors []int    `json:"protocol_majors"`
-					EventSchemas   []int    `json:"event_schemas"`
+					EventSchemas   []int    `json:"event_schema_versions"`
 					Features       []string `json:"features"`
 				}{
 					Version:        "test",
@@ -911,6 +911,149 @@ func TestRunHeartbeatsKeepsLivenessCurrentDuringSlowProbe(t *testing.T) {
 		latest := published[len(published)-1]
 		if len(latest.BackendIsolation["example-project/claude"]) == 0 || len(latest.BackendIsolation["example-project/codex"]) == 0 {
 			t.Fatalf("final heartbeat missing verified capabilities: %+v", latest.BackendIsolation)
+		}
+	})
+}
+
+func TestRunHeartbeatsKeepsHealthyProjectFreshWhileOtherProjectAndProbeBackOff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "private", "identity.json")
+		file, err := runnerauth.Initialize(path, "https://hub.test")
+		if err != nil {
+			t.Fatal(err)
+		}
+		file.Identity.OrganizationID = "org_test"
+		file.Identity.ProjectIDs = []tracker.ProjectID{"prj_a", "prj_b"}
+		file.Identity.ExpiresAt = time.Now().Add(runnerauth.CredentialTTL)
+		if err := runnerauth.Save(path, file); err != nil {
+			t.Fatal(err)
+		}
+
+		type nativeCapabilities struct {
+			Version        string   `json:"version"`
+			ProtocolMajors []int    `json:"protocol_majors"`
+			EventSchemas   []int    `json:"event_schema_versions"`
+			Features       []string `json:"features"`
+		}
+
+		var mu sync.Mutex
+		var attemptsA []time.Time
+		var publishedB []time.Time
+		doneCh := make(chan struct{})
+		var doneOnce sync.Once
+		transport := heartbeatRoundTrip(func(r *http.Request) (*http.Response, error) {
+			w := httptest.NewRecorder()
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case strings.HasSuffix(r.URL.Path, "/capabilities"):
+				_ = json.NewEncoder(w).Encode(nativeCapabilities{
+					Version:        "test",
+					ProtocolMajors: []int{2},
+					EventSchemas:   []int{1},
+					Features:       []string{"native_issues", "scoped_collaboration", "repository_policy"},
+				})
+			case strings.HasSuffix(r.URL.Path, "/projects/prj_a"):
+				_ = json.NewEncoder(w).Encode(tracker.NativeProject{ID: "prj_a", Profile: "native"})
+			case strings.HasSuffix(r.URL.Path, "/projects/prj_b"):
+				_ = json.NewEncoder(w).Encode(tracker.NativeProject{ID: "prj_b", Profile: "native"})
+			case strings.Contains(r.URL.Path, "/projects/prj_a/") && strings.HasSuffix(r.URL.Path, "/heartbeat"):
+				mu.Lock()
+				attemptsA = append(attemptsA, time.Now())
+				enough := len(attemptsA) >= 5 && len(publishedB) >= 12
+				mu.Unlock()
+				if enough {
+					doneOnce.Do(func() { close(doneCh) })
+				}
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = w.Write([]byte(`{"error":"persistent project a rejection"}`))
+			case strings.Contains(r.URL.Path, "/projects/prj_b/") && strings.HasSuffix(r.URL.Path, "/heartbeat"):
+				mu.Lock()
+				publishedB = append(publishedB, time.Now())
+				enough := len(attemptsA) >= 5 && len(publishedB) >= 12
+				mu.Unlock()
+				if enough {
+					doneOnce.Do(func() { close(doneCh) })
+				}
+				_ = json.NewEncoder(w).Encode(runnerauth.RoutingSnapshot{
+					RunnerID: file.Identity.RunnerID,
+					Revision: 1,
+					Routing:  runnerauth.Routing{DisplayName: "Runner", State: "active", CapacityLimit: 1, IsolationTier: isolation.NativeTrusted}.Normalized(),
+				})
+			case strings.HasSuffix(r.URL.Path, "/claims"):
+				_ = json.NewEncoder(w).Encode(tracker.Page[tracker.NativeLease]{})
+			default:
+				t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+			}
+			return w.Result(), nil
+		})
+
+		client, err := api.New(api.Config{
+			Now:          time.Now,
+			URL:          file.HubURL,
+			IdentityFile: path,
+			HTTPClient:   &http.Client{Transport: transport},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		scheduler, err := dispatch.NewScheduler(client, dispatch.SchedulerConfig{
+			OrganizationID:    "org_test",
+			NativeProjects:    map[string]tracker.ProjectID{"project-a": "prj_a", "project-b": "prj_b"},
+			Machine:           dispatch.Machine{ID: file.Identity.MachineID, Hostname: "host", DisplayName: "host", Capacity: 1, Version: "test"},
+			HeartbeatInterval: 30 * time.Second,
+			LeaseTTL:          time.Minute,
+			Now:               time.Now,
+			IsolationReport: func(probeCtx context.Context) (isolation.Report, []runnerauth.Problem) {
+				<-probeCtx.Done()
+				return isolation.Report{"example-project/codex": {}}, nil
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			runHeartbeats(ctx, scheduler, nil, func(time.Duration) time.Duration { return 0 }, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		}()
+
+		select {
+		case <-doneCh:
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+		cancel()
+		<-done
+
+		mu.Lock()
+		defer mu.Unlock()
+		if len(attemptsA) < 5 {
+			t.Fatalf("project-a attempts = %d, want >= 5", len(attemptsA))
+		}
+		if len(publishedB) <= len(attemptsA) {
+			t.Fatalf("project-b heartbeats = %d, project-a attempts = %d; want project-b to keep refreshing during project-a backoff", len(publishedB), len(attemptsA))
+		}
+		totalSpanB := publishedB[len(publishedB)-1].Sub(publishedB[0])
+		if totalSpanB <= 2*time.Minute {
+			t.Fatalf("project-b observation span = %s, want > 2m", totalSpanB)
+		}
+		const hubHeartbeatFreshnessLimit = 2 * time.Minute
+		for i := 1; i < len(publishedB); i++ {
+			if gap := publishedB[i].Sub(publishedB[i-1]); gap >= hubHeartbeatFreshnessLimit {
+				t.Fatalf("project-b heartbeat gap %d->%d = %s, want < %s while project-a backs off", i, i+1, gap, hubHeartbeatFreshnessLimit)
+			}
+		}
+		n := len(attemptsA)
+		gap1 := attemptsA[n-3].Sub(attemptsA[n-4])
+		gap2 := attemptsA[n-2].Sub(attemptsA[n-3])
+		gap3 := attemptsA[n-1].Sub(attemptsA[n-2])
+		if gap2 <= gap1 || gap3 <= gap2 {
+			t.Fatalf("project-a backoff retry gaps = (%s, %s, %s), want strictly growing backoff", gap1, gap2, gap3)
 		}
 	})
 }

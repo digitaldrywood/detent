@@ -103,9 +103,25 @@ func (s *Scheduler) Heartbeat(ctx context.Context) error {
 }
 
 func (s *Scheduler) HeartbeatLivenessPending() bool {
+	projects := s.nativeProjectSnapshot()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return (s.isolationProbeErr != nil || s.providerProbeErr != nil) && len(s.nativeHeartbeatErrors) == 0 && !s.heartbeatRetryAfter.IsZero() && s.now().Before(s.heartbeatRetryAfter)
+	if s.heartbeatRetryAfter.IsZero() || !s.now().Before(s.heartbeatRetryAfter) {
+		return false
+	}
+	if s.isolationProbeErr == nil && s.providerProbeErr == nil && len(s.nativeHeartbeatErrors) == 0 {
+		return false
+	}
+	for _, source := range projects {
+		if source == nil {
+			continue
+		}
+		project := source.NativeClient().ProjectID()
+		if s.nativeHeartbeatErrors[project] == nil && !s.nativeHeartbeats[project].IsZero() {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Scheduler) RefreshHeartbeatLiveness(ctx context.Context) error {
@@ -120,6 +136,16 @@ func (s *Scheduler) RefreshHeartbeatLiveness(ctx context.Context) error {
 	}
 	var result error
 	for _, source := range s.nativeProjectSnapshot() {
+		if source == nil {
+			continue
+		}
+		project := source.NativeClient().ProjectID()
+		s.mu.Lock()
+		backedOff := s.nativeHeartbeatErrors[project] != nil || s.nativeHeartbeats[project].IsZero()
+		s.mu.Unlock()
+		if backedOff {
+			continue
+		}
 		accepted, err := s.heartbeatNativeMachineOutcome(ctx, source, projectOwner, true)
 		if err != nil && !accepted {
 			result = errors.Join(result, err)
@@ -512,6 +538,7 @@ func (s *Scheduler) startProbeLivenessKeepalive(ctx context.Context, source *Nat
 		defer close(done)
 		timer := time.NewTimer(interval)
 		defer timer.Stop()
+		failedTargets := make(map[tracker.ProjectID]bool)
 		for {
 			select {
 			case <-keepaliveCtx.Done():
@@ -540,18 +567,25 @@ func (s *Scheduler) startProbeLivenessKeepalive(ctx context.Context, source *Nat
 				}
 				for _, target := range targets {
 					targetProject := target.NativeClient().ProjectID()
-					if targetProject != project {
-						s.mu.Lock()
-						targetRegistered := !s.nativeHeartbeats[targetProject].IsZero()
-						s.mu.Unlock()
-						if !targetRegistered && !s.client.Enrolled() {
-							continue
-						}
+					if failedTargets[targetProject] {
+						continue
+					}
+					s.mu.Lock()
+					targetBackedOff := s.nativeHeartbeatErrors[targetProject] != nil
+					targetRegistered := !s.nativeHeartbeats[targetProject].IsZero()
+					s.mu.Unlock()
+					if targetBackedOff {
+						continue
+					}
+					if targetProject != project && !targetRegistered && !s.client.Enrolled() {
+						continue
 					}
 					if err := s.sendNativeMachineHeartbeat(keepaliveCtx, target, machine, false); err == nil {
 						s.mu.Lock()
 						s.nativeHeartbeats[targetProject] = s.now()
 						s.mu.Unlock()
+					} else {
+						failedTargets[targetProject] = true
 					}
 				}
 				timer.Reset(interval)

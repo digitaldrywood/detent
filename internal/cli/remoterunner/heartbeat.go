@@ -168,7 +168,9 @@ func waitHeartbeatBackoff(
 			if logger != nil {
 				logger.Warn("Hub runner liveness heartbeat failed during backoff", "error", err)
 			}
-			break
+			if !refresher.HeartbeatLivenessPending() {
+				break
+			}
 		}
 	}
 	if remaining > 0 {

@@ -3662,4 +3662,96 @@ func TestAppServerStartupDerivesDeadlineFromCallerContext(t *testing.T) {
 			})
 		}
 	})
+
+	t.Run("pre-turn RPC send deadline preserves startup attribution", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name      string
+			req       RunTurnRequest
+			failOn    string
+			wantStage string
+		}{
+			{
+				name:      "config/read send deadline in disableTextOnlyMCP",
+				req:       RunTurnRequest{Workspace: "/worktree", Prompt: "complete task", DisableMCP: true},
+				failOn:    "config/read",
+				wantStage: "config/read",
+			},
+			{
+				name:      "account/read send deadline in subscription verification",
+				req:       RunTurnRequest{Workspace: "/worktree", Prompt: "complete task", RequireSubscriptionAuth: true},
+				failOn:    "account/read",
+				wantStage: "account/read",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				synctest.Test(t, func(t *testing.T) {
+					transport := &sendExpireAfterInitializeTransport{
+						failMethod: tc.failOn,
+						inbox:      make(chan Message, 4),
+						closed:     make(chan struct{}),
+					}
+					server, err := NewAppServer(staticTransportFactory{transport: transport})
+					if err != nil {
+						t.Fatalf("NewAppServer() error = %v", err)
+					}
+					ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+					defer cancel()
+
+					_, err = server.RunTurn(ctx, tc.req, nil)
+					if !errors.Is(err, context.DeadlineExceeded) {
+						t.Fatalf("RunTurn() error = %v, want context.DeadlineExceeded", err)
+					}
+					evidence, ok := startupEvidence(err)
+					if !ok || evidence.Stage != tc.wantStage {
+						t.Fatalf("startup evidence = %+v, %v, want stage %q", evidence, ok, tc.wantStage)
+					}
+					details, ok := ClassifyCapacityError(err, nil, time.Now())
+					if !ok || details.Type != backendcapacity.ErrorTypeTransientOverload || details.Kind != backendcapacity.StartupTimeoutKind {
+						t.Fatalf("ClassifyCapacityError() = %+v, %v, want transient startup timeout", details, ok)
+					}
+				})
+			})
+		}
+	})
+}
+
+type sendExpireAfterInitializeTransport struct {
+	failMethod string
+	inbox      chan Message
+	closed     chan struct{}
+	closeOnce  sync.Once
+}
+
+func (t *sendExpireAfterInitializeTransport) Send(ctx context.Context, msg Message) error {
+	if msg.Method == "initialize" {
+		t.inbox <- Message{
+			JSONRPC: "2.0",
+			ID:      msg.ID,
+			Result:  json.RawMessage(`{"userAgent":"codex-cli/0.144.0"}`),
+		}
+		return nil
+	}
+	if msg.Method == t.failMethod {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	return nil
+}
+
+func (t *sendExpireAfterInitializeTransport) Receive(ctx context.Context) (Message, error) {
+	select {
+	case <-ctx.Done():
+		return Message{}, ctx.Err()
+	case <-t.closed:
+		return Message{}, io.EOF
+	case msg := <-t.inbox:
+		return msg, nil
+	}
+}
+
+func (t *sendExpireAfterInitializeTransport) Close(context.Context) error {
+	t.closeOnce.Do(func() { close(t.closed) })
+	return nil
 }
