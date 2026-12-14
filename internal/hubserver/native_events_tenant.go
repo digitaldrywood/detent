@@ -1664,6 +1664,20 @@ func (f *runEventContentFlight) endDelete(org tracker.OrganizationID, key string
 	}
 }
 
+func (f *runEventContentFlight) endDeletePreservingUncertain(org tracker.OrganizationID, key string) {
+	if f == nil || key == "" {
+		return
+	}
+	k := runEventContentFlightKey{org: org, key: key}
+	f.mu.Lock()
+	entry := f.entries[k]
+	delete(f.entries, k)
+	f.mu.Unlock()
+	if entry != nil && entry.done != nil {
+		close(entry.done)
+	}
+}
+
 func (f *runEventContentFlight) recordUncertain(org tracker.OrganizationID, ref attachment.ArchiveReference) {
 	if f == nil || ref.Key == "" {
 		return
@@ -2521,7 +2535,7 @@ func (p *runEventArchiveProtector) releaseUnreferenced(ctx context.Context, cand
 	if len(owned) == 0 {
 		return
 	}
-	if err := reconcileOwnedRunEventContent(ctx, p.repo, corestore.Serving, p.deleter, p.inFlight, p.org, owned, p.now().UTC(), hasDurableOwned); err != nil && p.logger != nil {
+	if err := reconcileOwnedRunEventContent(ctx, p.repo, corestore.Serving, p.deleter, p.inFlight, p.org, owned, p.now().UTC(), hasDurableOwned && p.ownerToken != "", p.ownerToken); err != nil && p.logger != nil {
 		p.logger.WarnContext(ctx, "reconcile rejected run event content", "organization_id", p.org, "count", len(owned), "error", err)
 	}
 }
@@ -2611,7 +2625,7 @@ func (s *Service) reconcileUncertainRunEventContent(ctx context.Context, org tra
 			if len(claimed) == 0 {
 				return fmt.Errorf("list uncertain run event content: %w", err)
 			}
-			reconcileErr := reconcileOwnedRunEventContent(ctx, s.config.TenantRepository, corestore.Background, deleter, &s.runEventInFlight, org, claimed, s.config.Clock().UTC(), true)
+			reconcileErr := reconcileOwnedRunEventContent(ctx, s.config.TenantRepository, corestore.Background, deleter, &s.runEventInFlight, org, claimed, s.config.Clock().UTC(), true, "")
 			return errors.Join(fmt.Errorf("list uncertain run event content: %w", err), reconcileErr)
 		}
 		s.runEventInFlight.setDurableCursor(org, nextCursor)
@@ -2622,16 +2636,17 @@ func (s *Service) reconcileUncertainRunEventContent(ctx context.Context, org tra
 	if len(claimed) == 0 {
 		return nil
 	}
-	return reconcileOwnedRunEventContent(ctx, s.config.TenantRepository, corestore.Background, deleter, &s.runEventInFlight, org, claimed, s.config.Clock().UTC(), true)
+	return reconcileOwnedRunEventContent(ctx, s.config.TenantRepository, corestore.Background, deleter, &s.runEventInFlight, org, claimed, s.config.Clock().UTC(), true, "")
 }
 
-func reconcileOwnedRunEventContent(ctx context.Context, repo tenantstore.Repository, workload corestore.Workload, deleter attachment.ArchiveContentDeleter, flight *runEventContentFlight, org tracker.OrganizationID, owned []attachment.ArchiveReference, now time.Time, clearDurable bool) error {
+func reconcileOwnedRunEventContent(ctx context.Context, repo tenantstore.Repository, workload corestore.Workload, deleter attachment.ArchiveContentDeleter, flight *runEventContentFlight, org tracker.OrganizationID, owned []attachment.ArchiveReference, now time.Time, clearDurable bool, ownerToken string) error {
 	if len(owned) == 0 {
 		return nil
 	}
 	var reconcileErr error
 	var failedRefs []attachment.ArchiveReference
-	var resolvedKeys []string
+	var referencedKeys []string
+	var deletedKeys []string
 	for start := 0; start < len(owned); start += attachment.ReferenceBatchSize {
 		batch := owned[start:min(start+attachment.ReferenceBatchSize, len(owned))]
 		keys := make([]string, len(batch))
@@ -2655,7 +2670,7 @@ func reconcileOwnedRunEventContent(ctx context.Context, repo tenantstore.Reposit
 		}
 		for i, ref := range batch {
 			if referenced[i] {
-				resolvedKeys = append(resolvedKeys, ref.Key)
+				referencedKeys = append(referencedKeys, ref.Key)
 				continue
 			}
 			var resolved bool
@@ -2675,7 +2690,7 @@ func reconcileOwnedRunEventContent(ctx context.Context, repo tenantstore.Reposit
 				failedRefs = append(failedRefs, ref)
 				continue
 			}
-			resolvedKeys = append(resolvedKeys, ref.Key)
+			deletedKeys = append(deletedKeys, ref.Key)
 		}
 	}
 	persistedFailed := false
@@ -2686,9 +2701,27 @@ func reconcileOwnedRunEventContent(ctx context.Context, repo tenantstore.Reposit
 			reconcileErr = errors.Join(reconcileErr, fmt.Errorf("record uncertain run event content: %w", recordErr))
 		}
 	}
-	if clearDurable && len(resolvedKeys) > 0 {
-		if delErr := deleteUncertainRunEventContent(ctx, repo, workload, org, resolvedKeys); delErr != nil {
-			reconcileErr = errors.Join(reconcileErr, fmt.Errorf("delete reconciled uncertain run event content: %w", delErr))
+	if clearDurable {
+		if ownerToken == "" {
+			resolvedKeys := make([]string, 0, len(referencedKeys)+len(deletedKeys))
+			resolvedKeys = append(resolvedKeys, referencedKeys...)
+			resolvedKeys = append(resolvedKeys, deletedKeys...)
+			if len(resolvedKeys) > 0 {
+				if delErr := deleteUncertainRunEventContent(ctx, repo, workload, org, resolvedKeys); delErr != nil {
+					reconcileErr = errors.Join(reconcileErr, fmt.Errorf("delete reconciled uncertain run event content: %w", delErr))
+				}
+			}
+		} else {
+			if len(referencedKeys) > 0 {
+				if delErr := deleteUncertainRunEventContent(ctx, repo, workload, org, referencedKeys); delErr != nil {
+					reconcileErr = errors.Join(reconcileErr, fmt.Errorf("delete referenced uncertain run event content: %w", delErr))
+				}
+			}
+			if len(deletedKeys) > 0 {
+				if delErr := deleteOwnedUncertainRunEventContent(ctx, repo, workload, org, deletedKeys, ownerToken); delErr != nil {
+					reconcileErr = errors.Join(reconcileErr, fmt.Errorf("delete owned uncertain run event content: %w", delErr))
+				}
+			}
 		}
 	}
 	for _, ref := range failedRefs {
@@ -2699,8 +2732,15 @@ func reconcileOwnedRunEventContent(ctx context.Context, repo tenantstore.Reposit
 			flight.endDelete(org, ref.Key, &refCopy)
 		}
 	}
-	for _, key := range resolvedKeys {
+	for _, key := range referencedKeys {
 		flight.endDelete(org, key, nil)
+	}
+	for _, key := range deletedKeys {
+		if ownerToken == "" {
+			flight.endDelete(org, key, nil)
+		} else {
+			flight.endDeletePreservingUncertain(org, key)
+		}
 	}
 	return reconcileErr
 }
