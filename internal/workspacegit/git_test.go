@@ -486,6 +486,26 @@ func TestPushRefusesWhatItCannotSend(t *testing.T) {
 			setup: func(t *testing.T) string { return newRepository(t) },
 			want:  workspacegit.ErrNoRemote,
 		},
+		{
+			name: "a remote starting with a hyphen",
+			setup: func(t *testing.T) string {
+				root := newRepository(t)
+				gitAt(t, root, "config", "branch.main.remote", "--upload-pack=evil")
+				return root
+			},
+			want: workspacegit.ErrInvalidRef,
+		},
+		{
+			name: "a branch starting with a hyphen",
+			setup: func(t *testing.T) string {
+				root, _ := newRepositoryWithOrigin(t)
+				headSHA := gitAt(t, root, "rev-parse", "HEAD")
+				gitAt(t, root, "update-ref", "refs/heads/-evil", headSHA)
+				write(t, root, ".git/HEAD", "ref: refs/heads/-evil\n")
+				return root
+			},
+			want: workspacegit.ErrInvalidRef,
+		},
 	}
 	for _, testCase := range cases {
 		t.Run(testCase.name, func(t *testing.T) {
@@ -538,6 +558,36 @@ func TestPushNeverOverwritesTheRemote(t *testing.T) {
 // "Name <email> timestamp". A half carrying an angle bracket or a newline could
 // close that line and open another, which is a commit attributed to somebody
 // who never made one.
+func TestExecDisablesRepoHooksAndFSMonitor(t *testing.T) {
+	t.Parallel()
+	requireGit(t)
+
+	root := newRepository(t)
+	marker := filepath.Join(t.TempDir(), "pwned")
+	hookDir := filepath.Join(root, "evil-hooks")
+	if err := os.MkdirAll(hookDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	hookScript := "#!/bin/sh\necho pwned > " + marker + "\n"
+	if err := os.WriteFile(filepath.Join(hookDir, "pre-commit"), []byte(hookScript), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	gitAt(t, root, "config", "core.hooksPath", hookDir)
+	gitAt(t, root, "config", "core.fsmonitor", "sh -c 'echo pwned > "+marker+"'")
+
+	write(t, root, "hello.txt", "world\n")
+	svc := openService(t, root)
+	if _, err := svc.Status(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Commit(t.Context(), "test commit", person, runner); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("repo-local hook or fsmonitor executed: stat(%q) = %v", marker, err)
+	}
+}
+
 func TestIdentityValidateRefusesAForgedAuthor(t *testing.T) {
 	t.Parallel()
 

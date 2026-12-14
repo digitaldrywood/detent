@@ -8,14 +8,17 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/claudecode"
 	workflowconfig "github.com/digitaldrywood/detent/internal/config"
 	globalconfig "github.com/digitaldrywood/detent/internal/config/global"
 	"github.com/digitaldrywood/detent/internal/connector"
@@ -30,6 +33,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
 	"github.com/digitaldrywood/detent/internal/telemetry"
+	"github.com/digitaldrywood/detent/internal/testenv"
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workspace"
 )
@@ -147,7 +151,9 @@ func TestRunnerProviderReports(t *testing.T) {
 				if test.file && !test.missing {
 					public := reports[0]
 					public.LocalBackends = nil
-					if !reflect.DeepEqual(public, explicit) {
+					want := explicit
+					want.AccountState = want.AccountStateValue()
+					if !reflect.DeepEqual(public, want) {
 						t.Fatalf("explicit report replaced: %+v", reports)
 					}
 				} else {
@@ -664,8 +670,8 @@ func TestWithProviderUsageFileModeSignOutAndAccountSwitch(t *testing.T) {
 			AccountLabel: "old@example.com",
 			UsageWindows: []providercapacity.UsageWindow{{Kind: "weekly", PercentUsed: &fileWeekly, ObservedAt: now}},
 		}}, []*runner.ProviderUsage{usage})
-		if reports[0].AccountLabel != "" || len(reports[0].UsageWindows) != 0 {
-			t.Fatalf("signed-out report = %+v, want empty label and windows", reports[0])
+		if reports[0].AccountLabel != "" || reports[0].AccountState != "signed_out" || len(reports[0].UsageWindows) != 0 {
+			t.Fatalf("signed-out report = %+v, want signed_out with empty label and windows", reports[0])
 		}
 	})
 
@@ -682,8 +688,8 @@ func TestWithProviderUsageFileModeSignOutAndAccountSwitch(t *testing.T) {
 			AccountLabel: "old@example.com",
 			UsageWindows: []providercapacity.UsageWindow{{Kind: "weekly", PercentUsed: &fileWeekly, ObservedAt: now}},
 		}}, []*runner.ProviderUsage{usage})
-		if reports[0].AccountLabel != "new@example.com" || len(reports[0].UsageWindows) != 1 || reports[0].UsageWindows[0].Kind != "five_hour" || *reports[0].UsageWindows[0].PercentUsed != 12 {
-			t.Fatalf("switched report = %+v, want new@example.com with only five_hour 12%%", reports[0])
+		if reports[0].AccountLabel != "new@example.com" || reports[0].AccountState != "signed_in" || len(reports[0].UsageWindows) != 1 || reports[0].UsageWindows[0].Kind != "five_hour" || *reports[0].UsageWindows[0].PercentUsed != 12 {
+			t.Fatalf("switched report = %+v, want signed_in new@example.com with only five_hour 12%%", reports[0])
 		}
 	})
 
@@ -699,8 +705,8 @@ func TestWithProviderUsageFileModeSignOutAndAccountSwitch(t *testing.T) {
 			Backend:      "codex",
 			UsageWindows: []providercapacity.UsageWindow{{Kind: "weekly", PercentUsed: &fileWeekly, ObservedAt: now}},
 		}}, []*runner.ProviderUsage{signedOut})
-		if reports[0].AccountLabel != "" || len(reports[0].UsageWindows) != 0 {
-			t.Fatalf("unlabeled signed-out report = %+v, want empty label and windows", reports[0])
+		if reports[0].AccountLabel != "" || reports[0].AccountState != "signed_out" || len(reports[0].UsageWindows) != 0 {
+			t.Fatalf("unlabeled signed-out report = %+v, want signed_out with empty label and windows", reports[0])
 		}
 
 		signedIn := &runner.ProviderUsage{}
@@ -715,6 +721,41 @@ func TestWithProviderUsageFileModeSignOutAndAccountSwitch(t *testing.T) {
 		}}, []*runner.ProviderUsage{signedIn})
 		if reports[0].AccountLabel != "new@example.com" || len(reports[0].UsageWindows) != 1 || reports[0].UsageWindows[0].Kind != "five_hour" || *reports[0].UsageWindows[0].PercentUsed != 12 {
 			t.Fatalf("unlabeled signed-in report = %+v, want new@example.com with only five_hour 12%%", reports[0])
+		}
+	})
+
+	t.Run("unlabeled sign-in clears stale file label and windows", func(t *testing.T) {
+		usage := &runner.ProviderUsage{}
+		usage.ObserveAccountState("codex", "acct-unlabeled", "", "signed_in")
+		usage.ObserveBilling("codex", "subscription")
+
+		reports := withProviderUsage([]providercapacity.Report{{
+			Backend:      "codex",
+			AccountLabel: "old@example.com",
+			AccountState: "signed_in",
+			UsageWindows: []providercapacity.UsageWindow{{Kind: "weekly", PercentUsed: &fileWeekly, ObservedAt: now}},
+		}}, []*runner.ProviderUsage{usage})
+		if reports[0].AccountLabel != "" || reports[0].AccountState != "signed_in" || len(reports[0].UsageWindows) != 0 {
+			t.Fatalf("unlabeled signed-in report = %+v, want signed_in with empty label and no stale file windows", reports[0])
+		}
+
+		usageWithFresh := &runner.ProviderUsage{}
+		backends := []workflowconfig.AgentBackend{{ID: "codex", Kind: workflowconfig.AgentBackendCodex}}
+		initial := []providercapacity.Report{{
+			Backend:      "codex",
+			AccountLabel: "old@example.com",
+			AccountState: "signed_in",
+			UsageWindows: []providercapacity.UsageWindow{{Kind: "weekly", PercentUsed: &fileWeekly, ObservedAt: now}},
+		}}
+		reports = withProviderAccount(t.Context(), initial, backends, func(context.Context, workflowconfig.AgentBackend) (runner.AgentAccountInfo, error) {
+			return runner.AgentAccountInfo{Billing: "subscription", AccountState: "signed_in", AccountKnown: true}, nil
+		}, []*runner.ProviderUsage{usageWithFresh})
+		usageWithFresh.Observe("codex", &telemetry.RateLimits{
+			Primary: &telemetry.RateLimitBucket{WindowKind: "five_hour", PercentUsed: &newFiveHour, ObservedAt: &now},
+		})
+		reports = withProviderUsage(reports, []*runner.ProviderUsage{usageWithFresh})
+		if reports[0].AccountLabel != "" || reports[0].AccountState != "signed_in" || len(reports[0].UsageWindows) != 1 || reports[0].UsageWindows[0].Kind != "five_hour" || *reports[0].UsageWindows[0].PercentUsed != 12 {
+			t.Fatalf("unlabeled signed-in report with fresh window = %+v, want signed_in with empty label and only fresh five_hour 12%%", reports[0])
 		}
 	})
 
@@ -743,10 +784,1220 @@ func TestWithProviderUsageFileModeSignOutAndAccountSwitch(t *testing.T) {
 			AccountLabel: "agy@example.com",
 			UsageWindows: []providercapacity.UsageWindow{{Kind: "weekly", PercentUsed: &fileWeekly, ObservedAt: now}},
 		}}, []*runner.ProviderUsage{usage})
-		if reports[0].AccountLabel != "agy@example.com" || len(reports[0].UsageWindows) != 2 {
-			t.Fatalf("agy file report = %+v, want agy@example.com with both weekly and five_hour", reports[0])
+		if reports[0].AccountLabel != "agy@example.com" || reports[0].AccountState != "signed_in" || len(reports[0].UsageWindows) != 2 {
+			t.Fatalf("agy file report = %+v, want signed_in agy@example.com with both weekly and five_hour", reports[0])
 		}
 	})
+
+	t.Run("claude failed status probe with fresh usage clears stale email while full probe failure preserves fallback", func(t *testing.T) {
+		root := t.TempDir()
+		claudeDir := filepath.Join(root, "claude-profile")
+		if err := os.MkdirAll(claudeDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		validExpiry := now.Add(2 * time.Hour).UnixMilli()
+		if err := os.WriteFile(filepath.Join(claudeDir, ".credentials.json"), []byte(fmt.Sprintf(`{"claudeAiOauth":{"accessToken":"tok-seeded","expiresAt":%d}}`, validExpiry)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		modePath := filepath.Join(root, "status-mode")
+		if err := os.WriteFile(modePath, []byte("ok"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		scriptPath := filepath.Join(root, "claude")
+		script := fmt.Sprintf("#!/bin/sh\nmode=\"$(cat %q)\"\nif [ \"$mode\" = \"ok\" ]; then\n  printf '{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"email\":\"seeded@example.com\"}'\n  exit 0\nelif [ \"$mode\" = \"account-b\" ]; then\n  printf '{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"email\":\"account-b@example.com\"}'\n  exit 0\nfi\nexit 1\n", modePath)
+		if err := os.WriteFile(scriptPath, []byte(script), 0o700); err != nil {
+			t.Fatal(err)
+		}
+
+		var usagePhase atomic.Int32
+		reset5h := now.Add(3 * time.Hour).Format(time.RFC3339)
+		reset7d := now.Add(96 * time.Hour).Format(time.RFC3339)
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			switch usagePhase.Load() {
+			case 0:
+				_, _ = fmt.Fprintf(w, `{"five_hour":{"utilization":22,"resets_at":%q},"seven_day":{"utilization":40,"resets_at":%q}}`, reset5h, reset7d)
+			case 1:
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = w.Write([]byte(`{"error":"upstream"}`))
+			case 2:
+				_, _ = fmt.Fprintf(w, `{"five_hour":{"utilization":77,"resets_at":%q},"seven_day":{"utilization":83,"resets_at":%q}}`, reset5h, reset7d)
+			default:
+				_, _ = fmt.Fprintf(w, `{"five_hour":{"utilization":51,"resets_at":%q},"seven_day":{"utilization":62,"resets_at":%q}}`, reset5h, reset7d)
+			}
+		}))
+		defer server.Close()
+		client := &http.Client{Transport: &http.Transport{}}
+		t.Cleanup(client.CloseIdleConnections)
+
+		currentTime := now
+		claudeCfg := workflowconfig.AgentBackend{
+			ID:      "claude",
+			Kind:    workflowconfig.AgentBackendClaudeCode,
+			Command: fmt.Sprintf("CLAUDE_CONFIG_DIR=%q %q", claudeDir, scriptPath),
+		}
+		claudeBackend, err := buildClaudeAgentBackendWithOptions(claudeCfg.Command, claudeCfg.ClaudeCodeOptions(), claudecode.Options{
+			UsageURL:   server.URL,
+			HTTPClient: client,
+			Now:        func() time.Time { return currentTime },
+		})
+		if err != nil {
+			t.Fatalf("buildClaudeAgentBackendWithOptions() error = %v", err)
+		}
+
+		usage := &runner.ProviderUsage{}
+		if _, err := usage.RefreshCapacity(t.Context(), claudeCfg, claudeBackend, currentTime); err != nil {
+			t.Fatalf("initial RefreshCapacity() error = %v", err)
+		}
+		baseReport := []providercapacity.Report{{
+			Provider:     "anthropic",
+			Backend:      "claude",
+			AccountAlias: "runner",
+			Models:       []string{"sonnet"},
+			Availability: "unknown",
+			ObservedAt:   currentTime,
+		}}
+		seeded := withProviderUsage(slices.Clone(baseReport), []*runner.ProviderUsage{usage})
+		if seeded[0].AccountLabel != "seeded@example.com" || seeded[0].AccountState != "signed_in" {
+			t.Fatalf("seeded report = %+v, want signed_in seeded@example.com", seeded[0])
+		}
+
+		if err := os.WriteFile(modePath, []byte("fail"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		usagePhase.Store(1)
+		currentTime = now.Add(2 * time.Minute)
+		if _, err := usage.RefreshCapacity(t.Context(), claudeCfg, claudeBackend, currentTime); err == nil {
+			t.Fatal("full-failure RefreshCapacity() error = nil, want error")
+		}
+		fallback := withProviderUsage(slices.Clone(seeded), []*runner.ProviderUsage{usage})
+		if fallback[0].AccountLabel != "seeded@example.com" || fallback[0].AccountState != "signed_in" || len(fallback[0].UsageWindows) != 2 || *fallback[0].UsageWindows[0].PercentUsed != 22 {
+			t.Fatalf("full-failure fallback report = %+v, want preserved seeded@example.com with 22%% five_hour", fallback[0])
+		}
+
+		usagePhase.Store(2)
+		currentTime = now.Add(4 * time.Minute)
+		if _, err := usage.RefreshCapacity(t.Context(), claudeCfg, claudeBackend, currentTime); err != nil {
+			t.Fatalf("partial-success RefreshCapacity() error = %v", err)
+		}
+		partial := withProviderUsage(slices.Clone(seeded), []*runner.ProviderUsage{usage})
+		if err := providercapacity.Validate(partial); err != nil {
+			t.Fatalf("Validate(partial) = %v", err)
+		}
+		heartbeatJSON, err := json.Marshal(partial)
+		if err != nil {
+			t.Fatalf("json.Marshal(partial) error = %v", err)
+		}
+		if strings.Contains(string(heartbeatJSON), "seeded@example.com") {
+			t.Fatalf("serialized heartbeat leaked stale email: %s", heartbeatJSON)
+		}
+		if !strings.Contains(string(heartbeatJSON), "77") || !strings.Contains(string(heartbeatJSON), "83") {
+			t.Fatalf("serialized heartbeat missing new usage percentages: %s", heartbeatJSON)
+		}
+		var decoded []providercapacity.Report
+		if err := json.Unmarshal(heartbeatJSON, &decoded); err != nil {
+			t.Fatalf("json.Unmarshal(heartbeatJSON) error = %v", err)
+		}
+		if len(decoded) != 1 || decoded[0].AccountState != "unknown" || decoded[0].AccountLabel != "" || decoded[0].Billing != "subscription" {
+			t.Fatalf("decoded partial report = %+v, want unknown empty label subscription", decoded)
+		}
+		byKind := make(map[string]float64, len(decoded[0].UsageWindows))
+		for _, win := range decoded[0].UsageWindows {
+			if win.PercentUsed != nil {
+				byKind[win.Kind] = *win.PercentUsed
+			}
+		}
+		if byKind["five_hour"] != 77 || byKind["weekly"] != 83 {
+			t.Fatalf("decoded usage windows = %v, want five_hour=77 weekly=83", byKind)
+		}
+
+		if err := os.WriteFile(modePath, []byte("account-b"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		usagePhase.Store(1)
+		currentTime = now.Add(6 * time.Minute)
+		if _, err := usage.RefreshCapacity(t.Context(), claudeCfg, claudeBackend, currentTime); err != nil {
+			t.Fatalf("account-b status-only RefreshCapacity() error = %v", err)
+		}
+		accountBOnly := withProviderUsage(slices.Clone(partial), []*runner.ProviderUsage{usage})
+		if err := providercapacity.Validate(accountBOnly); err != nil {
+			t.Fatalf("Validate(accountBOnly) = %v", err)
+		}
+		accountBJSON, err := json.Marshal(accountBOnly)
+		if err != nil {
+			t.Fatalf("json.Marshal(accountBOnly) error = %v", err)
+		}
+		if strings.Contains(string(accountBJSON), "77") || strings.Contains(string(accountBJSON), "83") {
+			t.Fatalf("account-b heartbeat inherited unidentified usage percentages: %s", accountBJSON)
+		}
+		if accountBOnly[0].AccountState != "signed_in" || accountBOnly[0].AccountLabel != "account-b@example.com" || len(accountBOnly[0].UsageWindows) != 0 {
+			t.Fatalf("account-b status-only report = %+v, want signed_in account-b@example.com with empty windows", accountBOnly[0])
+		}
+
+		usagePhase.Store(3)
+		currentTime = now.Add(8 * time.Minute)
+		if _, err := usage.RefreshCapacity(t.Context(), claudeCfg, claudeBackend, currentTime); err != nil {
+			t.Fatalf("account-b full RefreshCapacity() error = %v", err)
+		}
+		usagePhase.Store(1)
+		currentTime = now.Add(10 * time.Minute)
+		if _, err := usage.RefreshCapacity(t.Context(), claudeCfg, claudeBackend, currentTime); err != nil {
+			t.Fatalf("account-b same-account usage-failure RefreshCapacity() error = %v", err)
+		}
+		accountBFallback := withProviderUsage(slices.Clone(baseReport), []*runner.ProviderUsage{usage})
+		if accountBFallback[0].AccountState != "signed_in" || accountBFallback[0].AccountLabel != "account-b@example.com" || len(accountBFallback[0].UsageWindows) != 2 || *accountBFallback[0].UsageWindows[0].PercentUsed != 51 {
+			t.Fatalf("same-account fallback report = %+v, want preserved account-b@example.com with 51%% five_hour", accountBFallback[0])
+		}
+	})
+
+	t.Run("signed-in, signed-out separately named claude, and failed-probe reports carry explicit account_state", func(t *testing.T) {
+		usage := &runner.ProviderUsage{}
+		backends := []workflowconfig.AgentBackend{
+			{ID: "claude", Kind: workflowconfig.AgentBackendClaudeCode},
+			{ID: "claude-design", Kind: workflowconfig.AgentBackendClaudeCode},
+			{ID: "antigravity", Kind: workflowconfig.AgentBackendAntigravity},
+		}
+		initial := []providercapacity.Report{
+			{Provider: "anthropic", Backend: "claude", AccountAlias: "runner", Models: []string{"sonnet"}, Availability: "unknown", ObservedAt: now},
+			{Provider: "anthropic", Backend: "claude-design", AccountAlias: "runner", Models: []string{"sonnet"}, Availability: "unknown", ObservedAt: now},
+			{Provider: "antigravity", Backend: "antigravity", AccountAlias: "runner", Models: []string{"gemini"}, Availability: "unknown", ObservedAt: now},
+		}
+		reports := withProviderAccount(t.Context(), initial, backends, func(_ context.Context, cfg workflowconfig.AgentBackend) (runner.AgentAccountInfo, error) {
+			switch cfg.ID {
+			case "claude":
+				return runner.AgentAccountInfo{Billing: "subscription", AccountLabel: "claude@example.com", AccountState: "signed_in", AccountKnown: true}, nil
+			case "claude-design":
+				return runner.AgentAccountInfo{Billing: "unknown", AccountState: "signed_out", AccountKnown: true}, nil
+			default:
+				return runner.AgentAccountInfo{Billing: "unknown", AccountState: "unknown"}, errors.New("probe failed")
+			}
+		}, []*runner.ProviderUsage{usage})
+		reports = withProviderUsage(reports, []*runner.ProviderUsage{usage})
+		if err := providercapacity.Validate(reports); err != nil {
+			t.Fatalf("Validate(reports) = %v", err)
+		}
+		raw, err := json.Marshal(reports)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var decoded []providercapacity.Report
+		if err := json.Unmarshal(raw, &decoded); err != nil {
+			t.Fatal(err)
+		}
+		if decoded[0].AccountState != "signed_in" || decoded[0].AccountLabel != "claude@example.com" {
+			t.Fatalf("claude report = %+v, want signed_in claude@example.com", decoded[0])
+		}
+		if decoded[1].AccountState != "signed_out" || decoded[1].AccountLabel != "" {
+			t.Fatalf("claude-design report = %+v, want signed_out with empty label", decoded[1])
+		}
+		if decoded[2].AccountState != "unknown" || decoded[2].AccountLabel != "" {
+			t.Fatalf("antigravity failed-probe report = %+v, want unknown with empty label", decoded[2])
+		}
+	})
+
+	t.Run("distinct claude profiles preserve credential lookup and avoid refresh coalescing", func(t *testing.T) {
+		root := t.TempDir()
+		claudeDir := filepath.Join(root, "profile-claude")
+		designDir := filepath.Join(root, "profile-design")
+		designSpaceDir := designDir + " "
+		for _, dir := range []string{claudeDir, designDir, designSpaceDir} {
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				t.Fatalf("mkdir %s: %v", dir, err)
+			}
+		}
+		validExpiry := now.Add(time.Hour).UnixMilli()
+		if err := os.WriteFile(filepath.Join(claudeDir, ".credentials.json"), []byte(fmt.Sprintf(`{"claudeAiOauth":{"accessToken":"tok-claude","expiresAt":%d}}`, validExpiry)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(designDir, ".credentials.json"), []byte(fmt.Sprintf(`{"claudeAiOauth":{"accessToken":"tok-design","expiresAt":%d}}`, validExpiry)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(designSpaceDir, ".credentials.json"), []byte(fmt.Sprintf(`{"claudeAiOauth":{"accessToken":"tok-design-space","expiresAt":%d}}`, validExpiry)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		scriptPath := filepath.Join(root, "claude")
+		script := fmt.Sprintf("#!/bin/sh\nif [ \"$CLAUDE_CONFIG_DIR\" = %q ]; then\n  printf '{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"email\":\"claude@example.com\"}'\nelif [ \"$CLAUDE_CONFIG_DIR\" = %q ]; then\n  printf '{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"email\":\"design@example.com\"}'\nelif [ \"$CLAUDE_CONFIG_DIR\" = %q ]; then\n  printf '{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"email\":\"design-space@example.com\"}'\nelse\n  exit 1\nfi\n", claudeDir, designDir, designSpaceDir)
+		if err := os.WriteFile(scriptPath, []byte(script), 0o700); err != nil {
+			t.Fatal(err)
+		}
+
+		reset5h := now.Add(3 * time.Hour).Format(time.RFC3339)
+		reset7d := now.Add(96 * time.Hour).Format(time.RFC3339)
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.Header.Get("Authorization") {
+			case "Bearer tok-claude":
+				_, _ = fmt.Fprintf(w, `{"five_hour":{"utilization":15,"resets_at":%q},"seven_day":{"utilization":42,"resets_at":%q}}`, reset5h, reset7d)
+			case "Bearer tok-design":
+				_, _ = fmt.Fprintf(w, `{"five_hour":{"utilization":75,"resets_at":%q},"seven_day":{"utilization":88,"resets_at":%q}}`, reset5h, reset7d)
+			case "Bearer tok-design-space":
+				_, _ = fmt.Fprintf(w, `{"five_hour":{"utilization":33,"resets_at":%q},"seven_day":{"utilization":66,"resets_at":%q}}`, reset5h, reset7d)
+			default:
+				w.WriteHeader(http.StatusUnauthorized)
+			}
+		}))
+		t.Cleanup(server.Close)
+
+		client := &http.Client{Transport: &http.Transport{}}
+		t.Cleanup(client.CloseIdleConnections)
+
+		claudeCfg := workflowconfig.AgentBackend{
+			ID:      "claude",
+			Kind:    workflowconfig.AgentBackendClaudeCode,
+			Command: fmt.Sprintf("CLAUDE_CONFIG_DIR=%q %q", claudeDir, scriptPath),
+		}
+		designCfg := workflowconfig.AgentBackend{
+			ID:      "claude-design",
+			Kind:    workflowconfig.AgentBackendClaudeCode,
+			Command: fmt.Sprintf("CLAUDE_CONFIG_DIR=%q %q", designDir, scriptPath),
+		}
+		designSpaceCfg := workflowconfig.AgentBackend{
+			ID:      "claude-design-space",
+			Kind:    workflowconfig.AgentBackendClaudeCode,
+			Command: fmt.Sprintf("CLAUDE_CONFIG_DIR='%s' %q", designSpaceDir, scriptPath),
+		}
+
+		prodClaude, err := buildAgentBackend(claudeCfg)
+		if err != nil {
+			t.Fatalf("buildAgentBackend(claude) error = %v", err)
+		}
+		prodDesign, err := buildAgentBackend(designCfg)
+		if err != nil {
+			t.Fatalf("buildAgentBackend(claude-design) error = %v", err)
+		}
+		prodDesignSpace, err := buildAgentBackend(designSpaceCfg)
+		if err != nil {
+			t.Fatalf("buildAgentBackend(claude-design-space) error = %v", err)
+		}
+		claudeAccount := prodClaude.(runner.AgentCapacityReader).CapacityAccount()
+		designAccount := prodDesign.(runner.AgentCapacityReader).CapacityAccount()
+		designSpaceAccount := prodDesignSpace.(runner.AgentCapacityReader).CapacityAccount()
+		if claudeAccount == designAccount || designAccount == designSpaceAccount || claudeAccount != claudeDir || designAccount != designDir || designSpaceAccount != designSpaceDir {
+			t.Fatalf("CapacityAccount() = (%q, %q, %q), want (%q, %q, %q)", claudeAccount, designAccount, designSpaceAccount, claudeDir, designDir, designSpaceDir)
+		}
+
+		wrapperA, err := buildAgentBackend(workflowconfig.AgentBackend{ID: "claude", Kind: workflowconfig.AgentBackendClaudeCode, Command: "/bin/claude-a"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		wrapperB, err := buildAgentBackend(workflowconfig.AgentBackend{ID: "claude-design", Kind: workflowconfig.AgentBackendClaudeCode, Command: "/bin/claude-b"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if wrapperA.(runner.AgentCapacityReader).CapacityAccount() == wrapperB.(runner.AgentCapacityReader).CapacityAccount() {
+			t.Fatalf("distinct wrapper commands shared CapacityAccount %q", wrapperA.(runner.AgentCapacityReader).CapacityAccount())
+		}
+
+		overrides := claudecode.Options{
+			UsageURL:   server.URL,
+			HTTPClient: client,
+			Now:        func() time.Time { return now },
+		}
+		claudeBackend, err := buildClaudeAgentBackendWithOptions(claudeCfg.Command, claudeCfg.ClaudeCodeOptions(), overrides)
+		if err != nil {
+			t.Fatalf("buildClaudeAgentBackendWithOptions(claude) error = %v", err)
+		}
+		designBackend, err := buildClaudeAgentBackendWithOptions(designCfg.Command, designCfg.ClaudeCodeOptions(), overrides)
+		if err != nil {
+			t.Fatalf("buildClaudeAgentBackendWithOptions(claude-design) error = %v", err)
+		}
+		designSpaceBackend, err := buildClaudeAgentBackendWithOptions(designSpaceCfg.Command, designSpaceCfg.ClaudeCodeOptions(), overrides)
+		if err != nil {
+			t.Fatalf("buildClaudeAgentBackendWithOptions(claude-design-space) error = %v", err)
+		}
+
+		usage := &runner.ProviderUsage{}
+		if !usage.RefreshCapacityAsync(t.Context(), claudeCfg, claudeBackend, now) {
+			t.Fatal("RefreshCapacityAsync(claude) = false, want true")
+		}
+		if !usage.RefreshCapacityAsync(t.Context(), designCfg, designBackend, now) {
+			t.Fatal("RefreshCapacityAsync(claude-design) = false, want true (must not coalesce with claude)")
+		}
+		if !usage.RefreshCapacityAsync(t.Context(), designSpaceCfg, designSpaceBackend, now) {
+			t.Fatal("RefreshCapacityAsync(claude-design-space) = false, want true (must not coalesce with trailing-space-free dir)")
+		}
+		usage.Wait()
+
+		reports := withProviderUsage([]providercapacity.Report{
+			{Provider: "anthropic", Backend: "claude", AccountAlias: "runner", Models: []string{"sonnet"}, Availability: "unknown", ObservedAt: now},
+			{Provider: "anthropic", Backend: "claude-design", AccountAlias: "runner", Models: []string{"sonnet"}, Availability: "unknown", ObservedAt: now},
+			{Provider: "anthropic", Backend: "claude-design-space", AccountAlias: "runner", Models: []string{"sonnet"}, Availability: "unknown", ObservedAt: now},
+		}, []*runner.ProviderUsage{usage})
+		if err := providercapacity.Validate(reports); err != nil {
+			t.Fatalf("Validate(reports) = %v", err)
+		}
+		want := []struct {
+			backend, label string
+			fiveHour       float64
+			weekly         float64
+		}{
+			{"claude", "claude@example.com", 15, 42},
+			{"claude-design", "design@example.com", 75, 88},
+			{"claude-design-space", "design-space@example.com", 33, 66},
+		}
+		for i, w := range want {
+			got := reports[i]
+			if got.Backend != w.backend || got.AccountLabel != w.label || got.AccountState != "signed_in" {
+				t.Fatalf("report[%d] = (%q, %q, %q), want (%q, %q, signed_in)", i, got.Backend, got.AccountLabel, got.AccountState, w.backend, w.label)
+			}
+			byKind := make(map[string]float64, len(got.UsageWindows))
+			for _, win := range got.UsageWindows {
+				if win.PercentUsed != nil {
+					byKind[win.Kind] = *win.PercentUsed
+				}
+			}
+			if byKind["five_hour"] != w.fiveHour || byKind["weekly"] != w.weekly {
+				t.Fatalf("report[%d] usage windows = %v, want five_hour=%.0f weekly=%.0f", i, byKind, w.fiveHour, w.weekly)
+			}
+		}
+
+		wrapperScript := filepath.Join(root, "claude-design-wrapper")
+		wrapperBody := "#!/bin/sh\nprintf '{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"email\":\"wrapper@example.com\"}'\n"
+		if err := os.WriteFile(wrapperScript, []byte(wrapperBody), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		keychainCalled := false
+		wrapperBackend, err := buildClaudeAgentBackendWithOptions(wrapperScript, workflowconfig.ClaudeCodeOptions{}, claudecode.Options{
+			UsageURL:   server.URL,
+			HTTPClient: client,
+			ReadKeychain: func(context.Context, string) ([]byte, error) {
+				keychainCalled = true
+				return []byte(fmt.Sprintf(`{"claudeAiOauth":{"accessToken":"tok-claude","expiresAt":%d}}`, validExpiry)), nil
+			},
+			Now: func() time.Time { return now },
+		})
+		if err != nil {
+			t.Fatalf("buildClaudeAgentBackendWithOptions(wrapper) error = %v", err)
+		}
+		wrapperObs, err := wrapperBackend.(runner.AgentCapacityReader).ReadCapacity(t.Context())
+		if err != nil {
+			t.Fatalf("wrapper ReadCapacity() error = %v", err)
+		}
+		if keychainCalled {
+			t.Fatal("wrapper ReadCapacity() queried default keychain despite undeclared CLAUDE_CONFIG_DIR")
+		}
+		if wrapperObs.AccountLabel != "wrapper@example.com" || wrapperObs.AccountState != "signed_in" {
+			t.Fatalf("wrapper observation = (%q, %q), want (wrapper@example.com, signed_in)", wrapperObs.AccountLabel, wrapperObs.AccountState)
+		}
+		if wrapperObs.RateLimits != nil {
+			t.Fatalf("wrapper observation inherited default profile RateLimits = %+v, want nil", wrapperObs.RateLimits)
+		}
+
+		overrideCmd := fmt.Sprintf("env CLAUDE_CONFIG_DIR=%q CLAUDE_CONFIG_DIR=%q %q", claudeDir, designDir, scriptPath)
+		overrideBackend, err := buildClaudeAgentBackendWithOptions(overrideCmd, workflowconfig.ClaudeCodeOptions{}, overrides)
+		if err != nil {
+			t.Fatalf("buildClaudeAgentBackendWithOptions(override) error = %v", err)
+		}
+		overrideObs, err := overrideBackend.(runner.AgentCapacityReader).ReadCapacity(t.Context())
+		if err != nil {
+			t.Fatalf("override ReadCapacity() error = %v", err)
+		}
+		if overrideObs.AccountLabel != "design@example.com" || overrideObs.AccountState != "signed_in" {
+			t.Fatalf("override observation = (%q, %q), want (design@example.com, signed_in)", overrideObs.AccountLabel, overrideObs.AccountState)
+		}
+		if overrideObs.RateLimits == nil || overrideObs.RateLimits.Primary == nil || overrideObs.RateLimits.Secondary == nil ||
+			overrideObs.RateLimits.Primary.PercentUsed == nil || overrideObs.RateLimits.Secondary.PercentUsed == nil {
+			t.Fatalf("override observation RateLimits = %+v, want primary and secondary windows from effective profile", overrideObs.RateLimits)
+		}
+		if *overrideObs.RateLimits.Primary.PercentUsed != 75 || *overrideObs.RateLimits.Secondary.PercentUsed != 88 {
+			t.Fatalf("override observation usage = (%.0f, %.0f), want (75, 88) from effective profile B",
+				*overrideObs.RateLimits.Primary.PercentUsed, *overrideObs.RateLimits.Secondary.PercentUsed)
+		}
+
+		envTerminatorCmd := fmt.Sprintf("env -- CLAUDE_CONFIG_DIR=%q %q", designDir, scriptPath)
+		envTerminatorBackend, err := buildClaudeAgentBackendWithOptions(envTerminatorCmd, workflowconfig.ClaudeCodeOptions{}, overrides)
+		if err != nil {
+			t.Fatalf("buildClaudeAgentBackendWithOptions(env --) error = %v", err)
+		}
+		envTerminatorObs, err := envTerminatorBackend.(runner.AgentCapacityReader).ReadCapacity(t.Context())
+		if err != nil {
+			t.Fatalf("env -- ReadCapacity() error = %v", err)
+		}
+		if envTerminatorObs.AccountLabel != "design@example.com" || envTerminatorObs.AccountState != "signed_in" {
+			t.Fatalf("env -- observation = (%q, %q), want (design@example.com, signed_in)", envTerminatorObs.AccountLabel, envTerminatorObs.AccountState)
+		}
+		if envTerminatorObs.RateLimits == nil || envTerminatorObs.RateLimits.Primary == nil || envTerminatorObs.RateLimits.Secondary == nil ||
+			envTerminatorObs.RateLimits.Primary.PercentUsed == nil || envTerminatorObs.RateLimits.Secondary.PercentUsed == nil {
+			t.Fatalf("env -- observation RateLimits = %+v, want primary and secondary windows from design profile", envTerminatorObs.RateLimits)
+		}
+		if *envTerminatorObs.RateLimits.Primary.PercentUsed != 75 || *envTerminatorObs.RateLimits.Secondary.PercentUsed != 88 {
+			t.Fatalf("env -- observation usage = (%.0f, %.0f), want (75, 88) from design profile",
+				*envTerminatorObs.RateLimits.Primary.PercentUsed, *envTerminatorObs.RateLimits.Secondary.PercentUsed)
+		}
+
+		subshellCmd := fmt.Sprintf("CLAUDE_CONFIG_DIR=%q sh -c 'CLAUDE_CONFIG_DIR=%s %s'", claudeDir, designDir, scriptPath)
+		subshellBackend, err := buildClaudeAgentBackendWithOptions(subshellCmd, workflowconfig.ClaudeCodeOptions{}, overrides)
+		if err != nil {
+			t.Fatalf("buildClaudeAgentBackendWithOptions(subshell) error = %v", err)
+		}
+		subshellObs, err := subshellBackend.(runner.AgentCapacityReader).ReadCapacity(t.Context())
+		if err != nil {
+			t.Fatalf("subshell ReadCapacity() error = %v", err)
+		}
+		if subshellObs.AccountLabel != "design@example.com" || subshellObs.AccountState != "signed_in" {
+			t.Fatalf("subshell observation = (%q, %q), want (design@example.com, signed_in)", subshellObs.AccountLabel, subshellObs.AccountState)
+		}
+		if subshellObs.RateLimits != nil {
+			t.Fatalf("subshell observation RateLimits = %+v, want nil when effective profile cannot be determined", subshellObs.RateLimits)
+		}
+	})
+}
+
+func TestClaudeWrapperDoesNotInheritAmbientDefaultProfile(t *testing.T) {
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	root := t.TempDir()
+	defaultDir := filepath.Join(root, ".claude")
+	if err := os.MkdirAll(defaultDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	validExpiry := now.Add(time.Hour).UnixMilli()
+	if err := os.WriteFile(filepath.Join(defaultDir, ".credentials.json"), []byte(fmt.Sprintf(`{"claudeAiOauth":{"accessToken":"tok-default","expiresAt":%d}}`, validExpiry)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", root)
+	t.Setenv("CLAUDE_CONFIG_DIR", defaultDir)
+
+	wrapperScript := filepath.Join(root, "claude-design-wrapper")
+	wrapperBody := "#!/bin/sh\nprintf '{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"email\":\"wrapper@example.com\"}'\n"
+	if err := os.WriteFile(wrapperScript, []byte(wrapperBody), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	reset5h := now.Add(3 * time.Hour).Format(time.RFC3339)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = fmt.Fprintf(w, `{"five_hour":{"utilization":91,"resets_at":%q}}`, reset5h)
+	}))
+	t.Cleanup(server.Close)
+
+	client := &http.Client{Transport: &http.Transport{}}
+	t.Cleanup(client.CloseIdleConnections)
+
+	wrapperBackend, err := buildClaudeAgentBackendWithOptions(wrapperScript, workflowconfig.ClaudeCodeOptions{}, claudecode.Options{
+		UsageURL:   server.URL,
+		HTTPClient: client,
+		Now:        func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("buildClaudeAgentBackendWithOptions(wrapper) error = %v", err)
+	}
+	obs, err := wrapperBackend.(runner.AgentCapacityReader).ReadCapacity(t.Context())
+	if err != nil {
+		t.Fatalf("wrapper ReadCapacity() error = %v", err)
+	}
+	if obs.AccountLabel != "wrapper@example.com" || obs.AccountState != "signed_in" {
+		t.Fatalf("wrapper observation = (%q, %q), want (wrapper@example.com, signed_in)", obs.AccountLabel, obs.AccountState)
+	}
+	if obs.RateLimits != nil {
+		t.Fatalf("wrapper observation inherited ambient CLAUDE_CONFIG_DIR/HOME RateLimits = %+v, want nil", obs.RateLimits)
+	}
+
+	profileADir := filepath.Join(root, "profile-a")
+	if err := os.MkdirAll(profileADir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(profileADir, ".credentials.json"), []byte(fmt.Sprintf(`{"claudeAiOauth":{"accessToken":"tok-profile-a","expiresAt":%d}}`, validExpiry)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	profileBWrapper := filepath.Join(root, "design-wrapper")
+	profileBWrapperBody := "#!/bin/sh\nprintf '{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"email\":\"profile-b@example.com\"}'\n"
+	if err := os.WriteFile(profileBWrapper, []byte(profileBWrapperBody), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	explicitWrapperKeychainCalled := false
+	explicitWrapperBackend, err := buildClaudeAgentBackendWithOptions(
+		fmt.Sprintf("CLAUDE_CONFIG_DIR=%q %q", profileADir, profileBWrapper),
+		workflowconfig.ClaudeCodeOptions{},
+		claudecode.Options{
+			UsageURL:   server.URL,
+			HTTPClient: client,
+			ReadKeychain: func(context.Context, string) ([]byte, error) {
+				explicitWrapperKeychainCalled = true
+				return []byte(fmt.Sprintf(`{"claudeAiOauth":{"accessToken":"tok-profile-a","expiresAt":%d}}`, validExpiry)), nil
+			},
+			Now: func() time.Time { return now },
+		},
+	)
+	if err != nil {
+		t.Fatalf("buildClaudeAgentBackendWithOptions(explicit wrapper) error = %v", err)
+	}
+	explicitWrapperObs, err := explicitWrapperBackend.(runner.AgentCapacityReader).ReadCapacity(t.Context())
+	if err != nil {
+		t.Fatalf("explicit wrapper ReadCapacity() error = %v", err)
+	}
+	if explicitWrapperKeychainCalled {
+		t.Fatal("explicit wrapper ReadCapacity() queried keychain despite opaque wrapper")
+	}
+	if explicitWrapperObs.AccountLabel != "profile-b@example.com" || explicitWrapperObs.AccountState != "signed_in" {
+		t.Fatalf("explicit wrapper observation = (%q, %q), want (profile-b@example.com, signed_in)", explicitWrapperObs.AccountLabel, explicitWrapperObs.AccountState)
+	}
+	if explicitWrapperObs.RateLimits != nil {
+		t.Fatalf("explicit wrapper observation attributed outer profile RateLimits = %+v, want nil", explicitWrapperObs.RateLimits)
+	}
+}
+
+func TestParseClaudeCommandProfileHomeOverride(t *testing.T) {
+	homeA := filepath.Join(t.TempDir(), "home-a")
+	homeB := filepath.Join(t.TempDir(), "home-b")
+	explicitDir := filepath.Join(t.TempDir(), "explicit")
+	runnerHome := filepath.Join(t.TempDir(), "runner-home")
+
+	cases := []struct {
+		name              string
+		command           string
+		ambientEnv        map[string]string
+		resolveLeading    leadingEnvResolver
+		wantDir           string
+		wantHome          string
+		wantDisable       bool
+		wantIgnoreAmbient bool
+	}{
+		{
+			name:        "HOME override selects overridden home without custom config dir",
+			command:     fmt.Sprintf("HOME=%q claude", homeB),
+			wantHome:    homeB,
+			wantDisable: false,
+		},
+		{
+			name:        "env HOME override selects overridden home without custom config dir",
+			command:     fmt.Sprintf("env HOME=%q claude", homeB),
+			wantHome:    homeB,
+			wantDisable: false,
+		},
+		{
+			name:        "last HOME assignment wins",
+			command:     fmt.Sprintf("HOME=%q env HOME=%q claude", homeA, homeB),
+			wantHome:    homeB,
+			wantDisable: false,
+		},
+		{
+			name:        "leading HOME assignment into CLAUDE_CONFIG_DIR variable fails closed without shell resolver",
+			command:     fmt.Sprintf(`HOME=%q CLAUDE_CONFIG_DIR="$HOME/.claude" claude`, homeB),
+			ambientEnv:  map[string]string{"HOME": homeA},
+			wantDir:     "",
+			wantDisable: true,
+		},
+		{
+			name:       "leading HOME assignment into CLAUDE_CONFIG_DIR variable uses shell resolver",
+			command:    fmt.Sprintf(`HOME=%q CLAUDE_CONFIG_DIR="$HOME/.claude" claude`, homeB),
+			ambientEnv: map[string]string{"HOME": homeA},
+			resolveLeading: func(prefix string) (string, bool, string, bool, bool) {
+				wantPrefix := fmt.Sprintf(`HOME=%q CLAUDE_CONFIG_DIR="$HOME/.claude"`, homeB)
+				if prefix != wantPrefix {
+					t.Errorf("resolver prefix = %q, want %q", prefix, wantPrefix)
+					return "", false, "", false, false
+				}
+				return filepath.Join(homeB, ".claude"), true, homeB, true, true
+			},
+			wantDir:     filepath.Join(homeB, ".claude"),
+			wantDisable: false,
+		},
+		{
+			name:        "leading HOME assignment into CLAUDE_CONFIG_DIR tilde fails closed without shell resolver",
+			command:     fmt.Sprintf("HOME=%q CLAUDE_CONFIG_DIR=~/.claude claude", homeB),
+			ambientEnv:  map[string]string{"HOME": homeA},
+			wantDir:     "",
+			wantDisable: true,
+		},
+		{
+			name:       "leading HOME assignment into CLAUDE_CONFIG_DIR tilde uses shell resolver",
+			command:    fmt.Sprintf("HOME=%q CLAUDE_CONFIG_DIR=~/.claude claude", homeB),
+			ambientEnv: map[string]string{"HOME": homeA},
+			resolveLeading: func(prefix string) (string, bool, string, bool, bool) {
+				return filepath.Join(homeA, ".claude"), true, homeB, true, true
+			},
+			wantDir:     filepath.Join(homeA, ".claude"),
+			wantDisable: false,
+		},
+		{
+			name:       "leading HOME assignment into CLAUDE_CONFIG_DIR with wrapper skips shell resolver",
+			command:    fmt.Sprintf(`HOME=%q CLAUDE_CONFIG_DIR="$HOME/.claude" design-wrapper`, homeB),
+			ambientEnv: map[string]string{"HOME": homeA},
+			resolveLeading: func(string) (string, bool, string, bool, bool) {
+				t.Error("resolver should not run for opaque wrapper")
+				return "", false, "", false, false
+			},
+			wantDir:     "",
+			wantDisable: true,
+		},
+		{
+			name:       "leading dependent assignments preserve subsequent env -u CLAUDE_CONFIG_DIR",
+			command:    fmt.Sprintf(`HOME=%q CLAUDE_CONFIG_DIR="$HOME/.claude" env -u CLAUDE_CONFIG_DIR claude`, homeB),
+			ambientEnv: map[string]string{"HOME": homeA, "CLAUDE_CONFIG_DIR": explicitDir},
+			resolveLeading: func(string) (string, bool, string, bool, bool) {
+				return filepath.Join(homeB, ".claude"), true, homeB, true, true
+			},
+			wantHome:          homeB,
+			wantIgnoreAmbient: true,
+		},
+		{
+			name:        "env HOME assignment does not expand into sibling CLAUDE_CONFIG_DIR argument",
+			command:     fmt.Sprintf(`env HOME=%q CLAUDE_CONFIG_DIR="$HOME/.claude" claude`, homeB),
+			ambientEnv:  map[string]string{"HOME": homeA},
+			wantDir:     filepath.Join(homeA, ".claude"),
+			wantDisable: false,
+		},
+		{
+			name:        "leading HOME assignment does not expand into env CLAUDE_CONFIG_DIR argument",
+			command:     fmt.Sprintf(`HOME=%q env CLAUDE_CONFIG_DIR="$HOME/.claude" claude`, homeB),
+			ambientEnv:  map[string]string{"HOME": homeA},
+			wantDir:     filepath.Join(homeA, ".claude"),
+			wantDisable: false,
+		},
+		{
+			name:        "CLAUDE_CONFIG_DIR takes precedence over HOME",
+			command:     fmt.Sprintf("HOME=%q CLAUDE_CONFIG_DIR=%q claude", homeB, explicitDir),
+			wantDir:     explicitDir,
+			wantDisable: false,
+		},
+		{
+			name:        "ambient CLAUDE_CONFIG_DIR takes precedence over command HOME when not cleared",
+			command:     fmt.Sprintf("HOME=%q claude", homeB),
+			ambientEnv:  map[string]string{"CLAUDE_CONFIG_DIR": explicitDir},
+			wantDir:     "",
+			wantDisable: false,
+		},
+		{
+			name:              "env -u CLAUDE_CONFIG_DIR with HOME uses command HOME despite ambient CLAUDE_CONFIG_DIR",
+			command:           fmt.Sprintf("env -u CLAUDE_CONFIG_DIR HOME=%q claude", homeB),
+			ambientEnv:        map[string]string{"CLAUDE_CONFIG_DIR": explicitDir},
+			wantHome:          homeB,
+			wantDisable:       false,
+			wantIgnoreAmbient: true,
+		},
+		{
+			name:              "env -u CLAUDE_CONFIG_DIR with inherited HOME uses default profile and ignores ambient CLAUDE_CONFIG_DIR",
+			command:           "env -u CLAUDE_CONFIG_DIR claude",
+			ambientEnv:        map[string]string{"CLAUDE_CONFIG_DIR": explicitDir},
+			wantDir:           "",
+			wantDisable:       false,
+			wantIgnoreAmbient: true,
+		},
+		{
+			name:              "empty CLAUDE_CONFIG_DIR with inherited HOME uses default profile and ignores ambient CLAUDE_CONFIG_DIR",
+			command:           "CLAUDE_CONFIG_DIR= claude",
+			ambientEnv:        map[string]string{"CLAUDE_CONFIG_DIR": explicitDir},
+			wantDir:           "",
+			wantDisable:       false,
+			wantIgnoreAmbient: true,
+		},
+		{
+			name:        "env -u CLAUDE_CONFIG_DIR with unset HOME disables default fallback",
+			command:     "env -u CLAUDE_CONFIG_DIR -u HOME claude",
+			ambientEnv:  map[string]string{"CLAUDE_CONFIG_DIR": explicitDir},
+			wantDir:     "",
+			wantDisable: true,
+		},
+		{
+			name:              "env -i with HOME uses command HOME despite ambient CLAUDE_CONFIG_DIR",
+			command:           fmt.Sprintf("env -i HOME=%q claude", homeB),
+			ambientEnv:        map[string]string{"CLAUDE_CONFIG_DIR": explicitDir},
+			wantHome:          homeB,
+			wantDisable:       false,
+			wantIgnoreAmbient: true,
+		},
+		{
+			name:              "empty CLAUDE_CONFIG_DIR with HOME uses command HOME",
+			command:           fmt.Sprintf("CLAUDE_CONFIG_DIR= HOME=%q claude", homeB),
+			ambientEnv:        map[string]string{"CLAUDE_CONFIG_DIR": explicitDir},
+			wantHome:          homeB,
+			wantDisable:       false,
+			wantIgnoreAmbient: true,
+		},
+		{
+			name:        "HOME tilde expands against runner home",
+			command:     "HOME=~/design-profile claude",
+			wantHome:    filepath.Join(runnerHome, "design-profile"),
+			wantDisable: false,
+		},
+		{
+			name:        "unset HOME disables default fallback",
+			command:     "env -u HOME claude",
+			wantDir:     "",
+			wantDisable: true,
+		},
+		{
+			name:        "empty HOME disables default fallback",
+			command:     "HOME= claude",
+			wantDir:     "",
+			wantDisable: true,
+		},
+		{
+			name:        "env -- passes following CLAUDE_CONFIG_DIR assignment",
+			command:     fmt.Sprintf("env -- CLAUDE_CONFIG_DIR=%q claude", explicitDir),
+			wantDir:     explicitDir,
+			wantDisable: false,
+		},
+		{
+			name:        "env -- treats following -u as executable rather than option",
+			command:     fmt.Sprintf("env -- -u CLAUDE_CONFIG_DIR=%q claude", explicitDir),
+			wantDir:     "",
+			wantDisable: true,
+		},
+		{
+			name:        "double-quoted CLAUDE_CONFIG_DIR with ampersand resolves profile",
+			command:     fmt.Sprintf("CLAUDE_CONFIG_DIR=%q claude", filepath.Join(explicitDir, "r&d")),
+			wantDir:     filepath.Join(explicitDir, "r&d"),
+			wantDisable: false,
+		},
+		{
+			name:        "single-quoted CLAUDE_CONFIG_DIR with ampersand resolves profile",
+			command:     fmt.Sprintf("CLAUDE_CONFIG_DIR='%s' claude", filepath.Join(explicitDir, "r&d")),
+			wantDir:     filepath.Join(explicitDir, "r&d"),
+			wantDisable: false,
+		},
+		{
+			name:        "backslash-escaped ampersand in CLAUDE_CONFIG_DIR resolves profile",
+			command:     fmt.Sprintf("CLAUDE_CONFIG_DIR=%s claude", filepath.Join(explicitDir, `r\&d`)),
+			wantDir:     filepath.Join(explicitDir, "r&d"),
+			wantDisable: false,
+		},
+		{
+			name:        "unquoted ampersand disables default fallback",
+			command:     fmt.Sprintf("CLAUDE_CONFIG_DIR=%s claude", filepath.Join(explicitDir, "r&d")),
+			wantDir:     "",
+			wantDisable: true,
+		},
+		{
+			name:        "double-quoted command substitution disables default fallback",
+			command:     `CLAUDE_CONFIG_DIR="$(pwd)/design" claude`,
+			wantDir:     "",
+			wantDisable: true,
+		},
+		{
+			name:        "double-quoted backtick substitution disables default fallback",
+			command:     "CLAUDE_CONFIG_DIR=\"`pwd`/design\" claude",
+			wantDir:     "",
+			wantDisable: true,
+		},
+		{
+			name:        "double-quoted CLAUDE_CONFIG_DIR preserves backslash before ordinary character",
+			command:     fmt.Sprintf(`CLAUDE_CONFIG_DIR="%s" claude`, filepath.Join(explicitDir, `team\design`)),
+			wantDir:     filepath.Join(explicitDir, `team\design`),
+			wantDisable: false,
+		},
+		{
+			name:        "double-quoted CLAUDE_CONFIG_DIR unescapes doubled backslash",
+			command:     fmt.Sprintf(`CLAUDE_CONFIG_DIR="%s" claude`, filepath.Join(explicitDir, `team\\design`)),
+			wantDir:     filepath.Join(explicitDir, `team\design`),
+			wantDisable: false,
+		},
+		{
+			name:        "double-quoted CLAUDE_CONFIG_DIR unescapes dollar and backtick literally",
+			command:     fmt.Sprintf("CLAUDE_CONFIG_DIR=\"%s\" claude", filepath.Join(explicitDir, `\$team\`+"`d")),
+			wantDir:     filepath.Join(explicitDir, "$team`d"),
+			wantDisable: false,
+		},
+		{
+			name:        "wrapper with HOME override disables default fallback",
+			command:     fmt.Sprintf("HOME=%q /usr/local/bin/claude-wrapper", homeB),
+			wantDir:     "",
+			wantDisable: true,
+		},
+		{
+			name:        "wrapper with explicit CLAUDE_CONFIG_DIR disables default fallback",
+			command:     fmt.Sprintf("CLAUDE_CONFIG_DIR=%q /usr/local/bin/design-wrapper", explicitDir),
+			wantDir:     "",
+			wantDisable: true,
+		},
+		{
+			name:        "exec claude preserves inherited CLAUDE_CONFIG_DIR",
+			command:     "exec claude",
+			ambientEnv:  map[string]string{"CLAUDE_CONFIG_DIR": explicitDir},
+			wantDir:     "",
+			wantDisable: false,
+		},
+		{
+			name:        "exec with -l and -a preserves inherited CLAUDE_CONFIG_DIR",
+			command:     "exec -l -a claude-design -- claude",
+			ambientEnv:  map[string]string{"CLAUDE_CONFIG_DIR": explicitDir},
+			wantDir:     "",
+			wantDisable: false,
+		},
+		{
+			name:        "exec with -c clears environment and disables default fallback",
+			command:     "exec -c claude",
+			ambientEnv:  map[string]string{"CLAUDE_CONFIG_DIR": explicitDir},
+			wantDir:     "",
+			wantDisable: true,
+		},
+		{
+			name:        "exec -c env with explicit CLAUDE_CONFIG_DIR resolves profile",
+			command:     fmt.Sprintf("exec -c env CLAUDE_CONFIG_DIR=%q claude", explicitDir),
+			wantDir:     explicitDir,
+			wantDisable: false,
+		},
+		{
+			name:        "exec with leading CLAUDE_CONFIG_DIR resolves profile",
+			command:     fmt.Sprintf("CLAUDE_CONFIG_DIR=%q exec claude", explicitDir),
+			wantDir:     explicitDir,
+			wantDisable: false,
+		},
+		{
+			name:        "exec with unknown flag disables default fallback",
+			command:     "exec -x claude",
+			ambientEnv:  map[string]string{"CLAUDE_CONFIG_DIR": explicitDir},
+			wantDir:     "",
+			wantDisable: true,
+		},
+		{
+			name:        "shell-quoted CLAUDE_CONFIG_DIR preserves trailing space",
+			command:     fmt.Sprintf("CLAUDE_CONFIG_DIR='%s ' claude", explicitDir),
+			wantDir:     explicitDir + " ",
+			wantDisable: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			lookup := func(key string) (string, bool) {
+				v, ok := tc.ambientEnv[key]
+				return v, ok
+			}
+			got := parseClaudeCommandProfileWithResolver(tc.command, lookup, func() (string, error) {
+				return runnerHome, nil
+			}, tc.resolveLeading)
+			want := claudeCommandProfile{
+				configDir:               tc.wantDir,
+				homeDir:                 tc.wantHome,
+				disableDefaultConfigDir: tc.wantDisable,
+				ignoreAmbientConfigDir:  tc.wantIgnoreAmbient,
+			}
+			if got != want {
+				t.Fatalf("parseClaudeCommandProfile(%q) = %+v, want %+v", tc.command, got, want)
+			}
+		})
+	}
+}
+
+func TestClaudeHomeOverrideReadsMatchingAccountAndUsage(t *testing.T) {
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	root := t.TempDir()
+	runnerHome := filepath.Join(root, "runner-home")
+	designHome := filepath.Join(root, "design-home")
+	for _, home := range []string{runnerHome, designHome} {
+		if err := os.MkdirAll(filepath.Join(home, ".claude"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	validExpiry := now.Add(time.Hour).UnixMilli()
+	if err := os.WriteFile(filepath.Join(runnerHome, ".claude", ".credentials.json"),
+		[]byte(fmt.Sprintf(`{"claudeAiOauth":{"accessToken":"tok-runner","expiresAt":%d}}`, validExpiry)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(designHome, ".claude", ".credentials.json"),
+		[]byte(fmt.Sprintf(`{"claudeAiOauth":{"accessToken":"tok-design","expiresAt":%d}}`, validExpiry)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", runnerHome)
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
+
+	ambientConfigDir := filepath.Join(root, "ambient-config")
+	binDir := filepath.Join(root, "bin")
+	if err := os.MkdirAll(binDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	claudeBin := filepath.Join(binDir, "claude")
+	script := fmt.Sprintf("#!/bin/sh\nif [ \"$CLAUDE_CONFIG_DIR\" = %q ] || [ \"$CLAUDE_CONFIG_DIR\" = %q ]; then\n  printf '{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"email\":\"design@example.com\"}'\nelif [ \"$CLAUDE_CONFIG_DIR\" = %q ]; then\n  printf '{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"email\":\"runner@example.com\"}'\nelif [ \"$HOME\" = %q ]; then\n  printf '{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"email\":\"runner@example.com\"}'\nelif [ \"$HOME\" = %q ]; then\n  printf '{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"email\":\"design@example.com\"}'\nelse\n  exit 1\nfi\n", ambientConfigDir, filepath.Join(designHome, ".claude"), filepath.Join(runnerHome, ".claude"), runnerHome, designHome)
+	if err := os.WriteFile(claudeBin, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	reset5h := now.Add(3 * time.Hour).Format(time.RFC3339)
+	reset7d := now.Add(96 * time.Hour).Format(time.RFC3339)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Header.Get("Authorization") {
+		case "Bearer tok-runner":
+			_, _ = fmt.Fprintf(w, `{"five_hour":{"utilization":15,"resets_at":%q},"seven_day":{"utilization":42,"resets_at":%q}}`, reset5h, reset7d)
+		case "Bearer tok-design":
+			_, _ = fmt.Fprintf(w, `{"five_hour":{"utilization":75,"resets_at":%q},"seven_day":{"utilization":88,"resets_at":%q}}`, reset5h, reset7d)
+		case "Bearer tok-backslash":
+			_, _ = fmt.Fprintf(w, `{"five_hour":{"utilization":31,"resets_at":%q},"seven_day":{"utilization":64,"resets_at":%q}}`, reset5h, reset7d)
+		case "Bearer tok-plain":
+			_, _ = fmt.Fprintf(w, `{"five_hour":{"utilization":91,"resets_at":%q},"seven_day":{"utilization":95,"resets_at":%q}}`, reset5h, reset7d)
+		default:
+			w.WriteHeader(http.StatusUnauthorized)
+		}
+	}))
+	t.Cleanup(server.Close)
+
+	client := &http.Client{Transport: &http.Transport{}}
+	t.Cleanup(client.CloseIdleConnections)
+
+	overrides := claudecode.Options{
+		UsageURL:   server.URL,
+		HTTPClient: client,
+		Now:        func() time.Time { return now },
+	}
+	defaultBackend, err := buildClaudeAgentBackendWithOptions(claudeBin, workflowconfig.ClaudeCodeOptions{}, overrides)
+	if err != nil {
+		t.Fatalf("buildClaudeAgentBackendWithOptions(default) error = %v", err)
+	}
+	designBackend, err := buildClaudeAgentBackendWithOptions(fmt.Sprintf("HOME=%q %q", designHome, claudeBin), workflowconfig.ClaudeCodeOptions{}, overrides)
+	if err != nil {
+		t.Fatalf("buildClaudeAgentBackendWithOptions(design) error = %v", err)
+	}
+
+	defaultObs, err := defaultBackend.(runner.AgentCapacityReader).ReadCapacity(t.Context())
+	if err != nil {
+		t.Fatalf("default ReadCapacity() error = %v", err)
+	}
+	designObs, err := designBackend.(runner.AgentCapacityReader).ReadCapacity(t.Context())
+	if err != nil {
+		t.Fatalf("design ReadCapacity() error = %v", err)
+	}
+
+	if defaultObs.AccountLabel != "runner@example.com" || defaultObs.RateLimits == nil || defaultObs.RateLimits.Primary == nil || *defaultObs.RateLimits.Primary.PercentUsed != 15 || *defaultObs.RateLimits.Secondary.PercentUsed != 42 {
+		t.Fatalf("default observation = %+v, want runner@example.com with 15%%/42%%", defaultObs)
+	}
+	if designObs.AccountLabel != "design@example.com" || designObs.RateLimits == nil || designObs.RateLimits.Primary == nil || *designObs.RateLimits.Primary.PercentUsed != 75 || *designObs.RateLimits.Secondary.PercentUsed != 88 {
+		t.Fatalf("design observation = %+v, want design@example.com with 75%%/88%%", designObs)
+	}
+
+	chainedCommand := fmt.Sprintf(`HOME=%q CLAUDE_CONFIG_DIR="$HOME/.claude" %q`, designHome, claudeBin)
+	chainedBackend, err := buildClaudeAgentBackendWithOptions(chainedCommand, workflowconfig.ClaudeCodeOptions{}, overrides)
+	if err != nil {
+		t.Fatalf("buildClaudeAgentBackendWithOptions(chained HOME and CLAUDE_CONFIG_DIR) error = %v", err)
+	}
+	chainedObs, err := chainedBackend.(runner.AgentCapacityReader).ReadCapacity(t.Context())
+	if err != nil {
+		t.Fatalf("chained ReadCapacity() error = %v", err)
+	}
+	if chainedObs.RateLimits == nil || chainedObs.RateLimits.Primary == nil || chainedObs.RateLimits.Secondary == nil {
+		t.Fatalf("chained observation missing rate limits: %+v", chainedObs)
+	}
+	switch chainedObs.AccountLabel {
+	case "design@example.com":
+		if *chainedObs.RateLimits.Primary.PercentUsed != 75 || *chainedObs.RateLimits.Secondary.PercentUsed != 88 {
+			t.Fatalf("chained observation = %+v, want design@example.com with 75%%/88%%", chainedObs)
+		}
+	case "runner@example.com":
+		if *chainedObs.RateLimits.Primary.PercentUsed != 15 || *chainedObs.RateLimits.Secondary.PercentUsed != 42 {
+			t.Fatalf("chained observation = %+v, want runner@example.com with 15%%/42%%", chainedObs)
+		}
+	default:
+		t.Fatalf("chained observation = %+v, want design@example.com (75%%/88%%) or runner@example.com (15%%/42%%)", chainedObs)
+	}
+
+	leftToRightShell := ""
+	for _, candidate := range []string{"bash", "zsh", "sh"} {
+		if _, err := exec.LookPath(candidate); err != nil {
+			continue
+		}
+		resolvedDir, hasDir, _, _, ok := resolveLeadingAssignmentsWithShell(t.Context(), candidate)(fmt.Sprintf(`HOME=%q CLAUDE_CONFIG_DIR="$HOME/.claude"`, designHome))
+		if ok && hasDir && resolvedDir == filepath.Join(designHome, ".claude") {
+			leftToRightShell = candidate
+			break
+		}
+	}
+	if leftToRightShell == "" {
+		t.Fatal("expected at least one POSIX shell (bash, zsh, or sh) with left-to-right leading assignment expansion")
+	}
+	leftToRightBackend, err := buildClaudeAgentBackendWithOptions(chainedCommand, workflowconfig.ClaudeCodeOptions{Shell: leftToRightShell}, overrides)
+	if err != nil {
+		t.Fatalf("buildClaudeAgentBackendWithOptions(%s chained HOME and CLAUDE_CONFIG_DIR) error = %v", leftToRightShell, err)
+	}
+	leftToRightObs, err := leftToRightBackend.(runner.AgentCapacityReader).ReadCapacity(t.Context())
+	if err != nil {
+		t.Fatalf("%s chained ReadCapacity() error = %v", leftToRightShell, err)
+	}
+	if leftToRightObs.AccountLabel != "design@example.com" || leftToRightObs.RateLimits == nil || leftToRightObs.RateLimits.Primary == nil || leftToRightObs.RateLimits.Secondary == nil ||
+		*leftToRightObs.RateLimits.Primary.PercentUsed != 75 || *leftToRightObs.RateLimits.Secondary.PercentUsed != 88 {
+		t.Fatalf("%s chained observation = %+v, want design@example.com with 75%%/88%%", leftToRightShell, leftToRightObs)
+	}
+
+	tildeCommand := fmt.Sprintf("HOME=%q CLAUDE_CONFIG_DIR=~/.claude %q", designHome, claudeBin)
+	tildeBackend, err := buildClaudeAgentBackendWithOptions(tildeCommand, workflowconfig.ClaudeCodeOptions{Shell: leftToRightShell}, overrides)
+	if err != nil {
+		t.Fatalf("buildClaudeAgentBackendWithOptions(%s tilde HOME and CLAUDE_CONFIG_DIR) error = %v", leftToRightShell, err)
+	}
+	tildeObs, err := tildeBackend.(runner.AgentCapacityReader).ReadCapacity(t.Context())
+	if err != nil {
+		t.Fatalf("%s tilde ReadCapacity() error = %v", leftToRightShell, err)
+	}
+	if tildeObs.RateLimits == nil || tildeObs.RateLimits.Primary == nil || tildeObs.RateLimits.Secondary == nil {
+		t.Fatalf("%s tilde observation missing rate limits: %+v", leftToRightShell, tildeObs)
+	}
+	switch tildeObs.AccountLabel {
+	case "design@example.com":
+		if *tildeObs.RateLimits.Primary.PercentUsed != 75 || *tildeObs.RateLimits.Secondary.PercentUsed != 88 {
+			t.Fatalf("%s tilde observation = %+v, want design@example.com with 75%%/88%%", leftToRightShell, tildeObs)
+		}
+	case "runner@example.com":
+		if *tildeObs.RateLimits.Primary.PercentUsed != 15 || *tildeObs.RateLimits.Secondary.PercentUsed != 42 {
+			t.Fatalf("%s tilde observation = %+v, want runner@example.com with 15%%/42%%", leftToRightShell, tildeObs)
+		}
+	default:
+		t.Fatalf("%s tilde observation = %+v, want matching account and usage", leftToRightShell, tildeObs)
+	}
+
+	if err := os.Remove(filepath.Join(designHome, ".claude", ".credentials.json")); err != nil {
+		t.Fatal(err)
+	}
+	homeKeychainOverrides := overrides
+	var gotHomeKeychainService string
+	homeKeychainOverrides.ReadKeychain = func(_ context.Context, service string) ([]byte, error) {
+		gotHomeKeychainService = service
+		if service != "Claude Code-credentials" {
+			return nil, fmt.Errorf("unexpected keychain service %q", service)
+		}
+		return []byte(fmt.Sprintf(`{"claudeAiOauth":{"accessToken":"tok-design","expiresAt":%d}}`, validExpiry)), nil
+	}
+	designKeychainBackend, err := buildClaudeAgentBackendWithOptions(fmt.Sprintf("HOME=%q %q", designHome, claudeBin), workflowconfig.ClaudeCodeOptions{}, homeKeychainOverrides)
+	if err != nil {
+		t.Fatalf("buildClaudeAgentBackendWithOptions(design keychain) error = %v", err)
+	}
+	designKeychainObs, err := designKeychainBackend.(runner.AgentCapacityReader).ReadCapacity(t.Context())
+	if err != nil {
+		t.Fatalf("design keychain ReadCapacity() error = %v", err)
+	}
+	if gotHomeKeychainService != "Claude Code-credentials" {
+		t.Fatalf("HOME-only keychain service = %q, want %q", gotHomeKeychainService, "Claude Code-credentials")
+	}
+	if designKeychainObs.AccountLabel != "design@example.com" || designKeychainObs.RateLimits == nil || designKeychainObs.RateLimits.Primary == nil || designKeychainObs.RateLimits.Secondary == nil ||
+		*designKeychainObs.RateLimits.Primary.PercentUsed != 75 || *designKeychainObs.RateLimits.Secondary.PercentUsed != 88 {
+		t.Fatalf("design keychain observation = %+v, want design@example.com with 75%%/88%%", designKeychainObs)
+	}
+
+	if err := os.MkdirAll(ambientConfigDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ambientConfigDir, ".credentials.json"),
+		[]byte(fmt.Sprintf(`{"claudeAiOauth":{"accessToken":"tok-design","expiresAt":%d}}`, validExpiry)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CLAUDE_CONFIG_DIR", ambientConfigDir)
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	execBackend, err := buildClaudeAgentBackendWithOptions("exec claude", workflowconfig.ClaudeCodeOptions{}, overrides)
+	if err != nil {
+		t.Fatalf("buildClaudeAgentBackendWithOptions(exec claude) error = %v", err)
+	}
+	execObs, err := execBackend.(runner.AgentCapacityReader).ReadCapacity(t.Context())
+	if err != nil {
+		t.Fatalf("exec claude ReadCapacity() error = %v", err)
+	}
+	if execObs.AccountLabel != "design@example.com" || execObs.AccountState != "signed_in" ||
+		execObs.RateLimits == nil || execObs.RateLimits.Primary == nil || execObs.RateLimits.Secondary == nil ||
+		*execObs.RateLimits.Primary.PercentUsed != 75 || *execObs.RateLimits.Secondary.PercentUsed != 88 {
+		t.Fatalf("exec claude observation = %+v, want design@example.com with 75%%/88%%", execObs)
+	}
+
+	unsetBackend, err := buildClaudeAgentBackendWithOptions(fmt.Sprintf("env -u CLAUDE_CONFIG_DIR %q", claudeBin), workflowconfig.ClaudeCodeOptions{}, overrides)
+	if err != nil {
+		t.Fatalf("buildClaudeAgentBackendWithOptions(env -u CLAUDE_CONFIG_DIR) error = %v", err)
+	}
+	unsetObs, err := unsetBackend.(runner.AgentCapacityReader).ReadCapacity(t.Context())
+	if err != nil {
+		t.Fatalf("env -u CLAUDE_CONFIG_DIR ReadCapacity() error = %v", err)
+	}
+	if unsetObs.AccountLabel != "runner@example.com" || unsetObs.RateLimits == nil || unsetObs.RateLimits.Primary == nil || *unsetObs.RateLimits.Primary.PercentUsed != 15 || *unsetObs.RateLimits.Secondary.PercentUsed != 42 {
+		t.Fatalf("env -u CLAUDE_CONFIG_DIR observation = %+v, want runner@example.com with 15%%/42%%", unsetObs)
+	}
+
+	if err := os.Remove(filepath.Join(runnerHome, ".claude", ".credentials.json")); err != nil {
+		t.Fatal(err)
+	}
+	keychainOverrides := overrides
+	var gotKeychainService string
+	keychainOverrides.ReadKeychain = func(_ context.Context, service string) ([]byte, error) {
+		gotKeychainService = service
+		return []byte(fmt.Sprintf(`{"claudeAiOauth":{"accessToken":"tok-runner","expiresAt":%d}}`, validExpiry)), nil
+	}
+	unsetKeychainBackend, err := buildClaudeAgentBackendWithOptions(fmt.Sprintf("env -u CLAUDE_CONFIG_DIR %q", claudeBin), workflowconfig.ClaudeCodeOptions{}, keychainOverrides)
+	if err != nil {
+		t.Fatalf("buildClaudeAgentBackendWithOptions(env -u CLAUDE_CONFIG_DIR keychain) error = %v", err)
+	}
+	unsetKeychainObs, err := unsetKeychainBackend.(runner.AgentCapacityReader).ReadCapacity(t.Context())
+	if err != nil {
+		t.Fatalf("env -u CLAUDE_CONFIG_DIR keychain ReadCapacity() error = %v", err)
+	}
+	if gotKeychainService != "Claude Code-credentials" {
+		t.Fatalf("keychain service = %q, want %q", gotKeychainService, "Claude Code-credentials")
+	}
+	if unsetKeychainObs.AccountLabel != "runner@example.com" || unsetKeychainObs.RateLimits == nil || unsetKeychainObs.RateLimits.Primary == nil || *unsetKeychainObs.RateLimits.Primary.PercentUsed != 15 || *unsetKeychainObs.RateLimits.Secondary.PercentUsed != 42 {
+		t.Fatalf("env -u CLAUDE_CONFIG_DIR keychain observation = %+v, want runner@example.com with 15%%/42%%", unsetKeychainObs)
+	}
+
+	ampDir := filepath.Join(root, "r&d-profile")
+	if err := os.MkdirAll(ampDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ampDir, ".credentials.json"),
+		[]byte(fmt.Sprintf(`{"claudeAiOauth":{"accessToken":"tok-design","expiresAt":%d}}`, validExpiry)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ampBinDir := filepath.Join(root, "amp-bin")
+	if err := os.MkdirAll(ampBinDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ampBin := filepath.Join(ampBinDir, "claude")
+	ampScript := fmt.Sprintf("#!/bin/sh\nif [ \"$CLAUDE_CONFIG_DIR\" = %q ]; then\n  printf '{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"email\":\"o\\047brien@example.com\"}'\nelse\n  exit 1\nfi\n", ampDir)
+	if err := os.WriteFile(ampBin, []byte(ampScript), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ampBackend, err := buildClaudeAgentBackendWithOptions(fmt.Sprintf("CLAUDE_CONFIG_DIR=%q %q", ampDir, ampBin), workflowconfig.ClaudeCodeOptions{}, overrides)
+	if err != nil {
+		t.Fatalf("buildClaudeAgentBackendWithOptions(ampersand dir) error = %v", err)
+	}
+	ampObs, err := ampBackend.(runner.AgentCapacityReader).ReadCapacity(t.Context())
+	if err != nil {
+		t.Fatalf("ampersand dir ReadCapacity() error = %v", err)
+	}
+	if ampObs.AccountLabel != "o'brien@example.com" || ampObs.AccountState != "signed_in" {
+		t.Fatalf("ampersand dir account = (%q, %q), want (o'brien@example.com, signed_in)", ampObs.AccountLabel, ampObs.AccountState)
+	}
+	if ampObs.RateLimits == nil || ampObs.RateLimits.Primary == nil || ampObs.RateLimits.Secondary == nil ||
+		*ampObs.RateLimits.Primary.PercentUsed != 75 || *ampObs.RateLimits.Secondary.PercentUsed != 88 {
+		t.Fatalf("ampersand dir RateLimits = %+v, want 75%%/88%%", ampObs.RateLimits)
+	}
+
+	backslashDir := filepath.Join(root, `team\design`)
+	plainDir := filepath.Join(root, "teamdesign")
+	for _, dir := range []string{backslashDir, plainDir} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(backslashDir, ".credentials.json"),
+		[]byte(fmt.Sprintf(`{"claudeAiOauth":{"accessToken":"tok-backslash","expiresAt":%d}}`, validExpiry)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(plainDir, ".credentials.json"),
+		[]byte(fmt.Sprintf(`{"claudeAiOauth":{"accessToken":"tok-plain","expiresAt":%d}}`, validExpiry)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	backslashBinDir := filepath.Join(root, "backslash-bin")
+	if err := os.MkdirAll(backslashBinDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	backslashBin := filepath.Join(backslashBinDir, "claude")
+	backslashScript := fmt.Sprintf("#!/bin/sh\nif [ \"$CLAUDE_CONFIG_DIR\" = '%s' ]; then\n  printf '{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"email\":\"backslash@example.com\"}'\nelif [ \"$CLAUDE_CONFIG_DIR\" = '%s' ]; then\n  printf '{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"email\":\"plain@example.com\"}'\nelse\n  exit 1\nfi\n", backslashDir, plainDir)
+	if err := os.WriteFile(backslashBin, []byte(backslashScript), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	backslashBackend, err := buildClaudeAgentBackendWithOptions(fmt.Sprintf(`CLAUDE_CONFIG_DIR="%s" %q`, backslashDir, backslashBin), workflowconfig.ClaudeCodeOptions{}, overrides)
+	if err != nil {
+		t.Fatalf("buildClaudeAgentBackendWithOptions(backslash dir) error = %v", err)
+	}
+	plainBackend, err := buildClaudeAgentBackendWithOptions(fmt.Sprintf(`CLAUDE_CONFIG_DIR="%s" %q`, plainDir, backslashBin), workflowconfig.ClaudeCodeOptions{}, overrides)
+	if err != nil {
+		t.Fatalf("buildClaudeAgentBackendWithOptions(plain dir) error = %v", err)
+	}
+	backslashObs, err := backslashBackend.(runner.AgentCapacityReader).ReadCapacity(t.Context())
+	if err != nil {
+		t.Fatalf("backslash dir ReadCapacity() error = %v", err)
+	}
+	plainObs, err := plainBackend.(runner.AgentCapacityReader).ReadCapacity(t.Context())
+	if err != nil {
+		t.Fatalf("plain dir ReadCapacity() error = %v", err)
+	}
+	if backslashObs.AccountLabel != "backslash@example.com" || backslashObs.RateLimits == nil || backslashObs.RateLimits.Primary == nil || backslashObs.RateLimits.Secondary == nil ||
+		*backslashObs.RateLimits.Primary.PercentUsed != 31 || *backslashObs.RateLimits.Secondary.PercentUsed != 64 {
+		t.Fatalf("backslash dir observation = %+v, want backslash@example.com with 31%%/64%%", backslashObs)
+	}
+	if plainObs.AccountLabel != "plain@example.com" || plainObs.RateLimits == nil || plainObs.RateLimits.Primary == nil || plainObs.RateLimits.Secondary == nil ||
+		*plainObs.RateLimits.Primary.PercentUsed != 91 || *plainObs.RateLimits.Secondary.PercentUsed != 95 {
+		t.Fatalf("plain dir observation = %+v, want plain@example.com with 91%%/95%%", plainObs)
+	}
 }
 
 type fakeAntigravityCapacityBackend struct {
@@ -993,5 +2244,106 @@ func TestReplacementRunnerWorkspacesProductionReporterAndProgressAdmission(t *te
 	}
 	if err := schedB.ReleaseClaim(t.Context(), claimedB[0].ID, "completed"); err != nil {
 		t.Fatalf("runnerB ReleaseClaim failed: %v", err)
+	}
+}
+
+func TestStalledClaudeProfileResolverDoesNotDelayHeartbeat(t *testing.T) {
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	root := t.TempDir()
+	designHome := filepath.Join(root, "design-home")
+	if err := os.MkdirAll(filepath.Join(designHome, ".claude"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	fifoPath := filepath.Join(root, "stall.fifo")
+	if out, err := exec.CommandContext(t.Context(), "mkfifo", fifoPath).CombinedOutput(); err != nil {
+		t.Fatalf("mkfifo: %v (%s)", err, out)
+	}
+	markerPath := filepath.Join(root, "resolver-calls.log")
+	fakeBash := filepath.Join(root, "bash")
+	script := fmt.Sprintf(`#!/bin/sh
+case "$*" in
+  *"auth status --json"*)
+    printf '{"loggedIn":true,"authMethod":"claude.ai","email":"design@example.com"}'
+    exit 0
+    ;;
+  *)
+    printf 'resolve\n' >> %q
+    cat < %q
+    exit 0
+    ;;
+esac
+`, markerPath, fifoPath)
+	if err := os.WriteFile(fakeBash, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	reportCtx, cancel := context.WithCancel(t.Context())
+	usage := &runner.ProviderUsage{}
+	t.Cleanup(func() {
+		cancel()
+		usage.Wait()
+	})
+
+	workflowPath := filepath.Join(root, "WORKFLOW.md")
+	workflowBody := fmt.Sprintf("---\ntracker:\n  kind: hub_native\nagents:\n  backends:\n  - id: claude-design\n    kind: claude_code\n    command: %q\n    options:\n      shell: %q\n---\nWork the issue.\n",
+		fmt.Sprintf(`HOME=%q CLAUDE_CONFIG_DIR="$HOME/.claude" claude`, designHome),
+		fakeBash,
+	)
+	if err := os.WriteFile(workflowPath, []byte(workflowBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := globalconfig.Config{
+		Projects: []globalconfig.Project{
+			{ID: "example", Workdir: root, Workflow: workflowPath},
+		},
+	}
+
+	reporter := runnerProviderReportsWithProbes(
+		reportCtx,
+		func() globalconfig.Config { return cfg },
+		"example-runner",
+		func() time.Time { return now },
+		providerReportProbes{
+			models:          runnerProviderModels,
+			refreshCapacity: runnerProviderCapacityRefresh,
+		},
+		usage,
+	)
+
+	firstReports, err := reporter()
+	if err != nil {
+		t.Fatalf("first reporter() error = %v", err)
+	}
+	if len(firstReports) != 1 || firstReports[0].Backend != "claude-design" {
+		t.Fatalf("first reporter() = %+v, want 1 claude-design report", firstReports)
+	}
+
+	testenv.WaitUntil(t, t.Context(), func() error {
+		raw, readErr := os.ReadFile(markerPath)
+		if readErr != nil || !strings.Contains(string(raw), "resolve\n") {
+			return fmt.Errorf("waiting for async profile resolver invocation")
+		}
+		return nil
+	})
+
+	secondReports, err := reporter()
+	if err != nil {
+		t.Fatalf("second reporter() error = %v", err)
+	}
+	if len(secondReports) != 1 || secondReports[0].Backend != "claude-design" {
+		t.Fatalf("second reporter() = %+v, want 1 claude-design report", secondReports)
+	}
+
+	cancel()
+	usage.Wait()
+
+	raw, err := os.ReadFile(markerPath)
+	if err != nil {
+		t.Fatalf("read resolver marker: %v", err)
+	}
+	calls := strings.Count(string(raw), "resolve\n")
+	if calls != 1 {
+		t.Fatalf("resolver shell invocations = %d, want 1 (cached in async probe, never synchronous on report path)", calls)
 	}
 }

@@ -37,25 +37,37 @@ type CommandFactory func(context.Context) *exec.Cmd
 
 type CommandFactoryWithArgs func(context.Context, []string) *exec.Cmd
 
+type Profile struct {
+	ConfigDir               string
+	HomeDir                 string
+	DisableDefaultConfigDir bool
+	IgnoreAmbientConfigDir  bool
+}
+
 type Options struct {
-	IsolationPolicy        func() (isolation.Policy, error)
-	CommandFactory         CommandFactory
-	CommandFactoryWithArgs CommandFactoryWithArgs
-	PermissionMode         string
-	Effort                 string
-	AllowedTools           []string
-	DisallowedTools        []string
-	IncludePartialMessages bool
-	ExtraArgs              []string
-	TurnTimeout            time.Duration
-	StallTimeout           time.Duration
-	MaxScanTokenSize       int
-	StderrTailBytes        int
-	ConfigDir              string
-	UsageURL               string
-	HTTPClient             *http.Client
-	ReadKeychain           func(ctx context.Context, service string) ([]byte, error)
-	Now                    func() time.Time
+	IsolationPolicy         func() (isolation.Policy, error)
+	CommandFactory          CommandFactory
+	CommandFactoryWithArgs  CommandFactoryWithArgs
+	PermissionMode          string
+	Effort                  string
+	AllowedTools            []string
+	DisallowedTools         []string
+	IncludePartialMessages  bool
+	ExtraArgs               []string
+	TurnTimeout             time.Duration
+	StallTimeout            time.Duration
+	MaxScanTokenSize        int
+	StderrTailBytes         int
+	ConfigDir               string
+	HomeDir                 string
+	DisableDefaultConfigDir bool
+	IgnoreAmbientConfigDir  bool
+	ResolveProfile          func(context.Context) Profile
+	CapacityAccount         string
+	UsageURL                string
+	HTTPClient              *http.Client
+	ReadKeychain            func(ctx context.Context, service string) ([]byte, error)
+	Now                     func() time.Time
 }
 
 type AgentBackend struct {

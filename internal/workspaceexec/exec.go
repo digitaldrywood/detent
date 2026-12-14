@@ -75,8 +75,9 @@ type Service struct {
 	// shell is the project's configured shell. It is the project's choice and
 	// not the runner's guess: a command an author wrote for bash must not be
 	// handed to cmd because the runner defaulted.
-	shell  string
-	logger *slog.Logger
+	shell   string
+	logger  *slog.Logger
+	wrapCmd func(*exec.Cmd) error
 }
 
 // New prepares a service for a worktree. It starts no process.
@@ -107,6 +108,8 @@ func (s *Service) Path() string { return s.worktree }
 
 // Shell reports the shell every run goes through.
 func (s *Service) Shell() string { return s.shell }
+
+func (s *Service) SetCommandWrapper(wrap func(*exec.Cmd) error) { s.wrapCmd = wrap }
 
 // Result is how one run ended.
 //
@@ -153,6 +156,11 @@ func (s *Service) Run(ctx context.Context, command string, emit func(workspacese
 	cmd := shell.Command(runCtx, trimmed, s.shell)
 	cmd.Dir = s.worktree
 	cmd.Env = scrubEnvironment(os.Environ(), s.worktree)
+	if s.wrapCmd != nil {
+		if err := s.wrapCmd(cmd); err != nil {
+			return Result{}, refuse(workspacesession.CodeForbidden, fmt.Errorf("confine action: %w", err))
+		}
+	}
 	// Stdin is left unset, which is the null device. An action runs with nobody
 	// watching (run-on-worktree-creation), so a command that decided to prompt
 	// must read EOF rather than wait for a person who is not there.

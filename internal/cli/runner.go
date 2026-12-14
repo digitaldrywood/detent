@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sort"
 	"strings"
@@ -35,6 +36,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/opencode"
 	"github.com/digitaldrywood/detent/internal/orchestrator"
 	"github.com/digitaldrywood/detent/internal/piagent"
+	"github.com/digitaldrywood/detent/internal/procgroup"
 	"github.com/digitaldrywood/detent/internal/project"
 	"github.com/digitaldrywood/detent/internal/projectcolor"
 	"github.com/digitaldrywood/detent/internal/providercapacity"
@@ -188,14 +190,14 @@ func withRunnerFactoryWithProjectTokens(
 		projectDeps := deps
 		run := projectDeps.Runner
 		if run == nil {
-			var buildCache *toolcache.Managed
+			var buildCache *runnerBuildCache
 			if resolveBuildCache != nil {
 				cache, err := resolveBuildCache(ctx, native)
 				if err != nil && !errors.Is(err, errNativeBuildCache) {
 					return nil, fmt.Errorf("configure project Go build cache: %w", err)
 				}
 				if cache != nil {
-					buildCache = cache.cache
+					buildCache = cache
 					projectDeps.HostCacheReport = cache.observe
 					projectDeps.TrimHostCache = cache.maintain
 				}
@@ -208,7 +210,7 @@ func withRunnerFactoryWithProjectTokens(
 			}); ok {
 				identity = reporter.CommitIdentity()
 			}
-			run, err = buildRunnerWithIdentity(ctx, workflow, cfg.ID, cfg.Workdir, cfg.EffectiveMemory(), hostGoBudget(cfg.GlobalCPU.GoBuildBudget, cfg.GlobalJobSlots), projectSessionStore, deps.Logger, projectServiceConnection, identity, buildCache, providerUsage, gotestreceipt.Config{}, projectRemoteCheckClient(deps.Scheduling, cfg.ID, isolationPolicy), isolationPolicy)
+			run, err = buildRunnerWithIdentity(ctx, workflow, cfg.ID, cfg.Workdir, cfg.EffectiveMemory(), cfg.GlobalHooks, hostGoBudget(cfg.GlobalCPU.GoBuildBudget, cfg.GlobalJobSlots), projectSessionStore, deps.Logger, projectServiceConnection, identity, buildCache, providerUsage, gotestreceipt.Config{}, projectRemoteCheckClient(deps.Scheduling, cfg.ID, isolationPolicy), isolationPolicy)
 			if local, ok := run.(*sshRunner); ok {
 				local.artifacts = artifacts
 			}
@@ -254,6 +256,10 @@ func withRunnerFactoryWithProjectTokens(
 				}
 				report, err := toolcache.TrimWithReport(ctx, paths.Build, policy, now)
 				hostCache.Store(&report)
+				if lintRoot := toolcache.ResolveLintCache(); lintRoot != "" && lintRoot != paths.Build {
+					_, lintErr := toolcache.TrimLintCache(ctx, lintRoot, policy, now)
+					err = errors.Join(err, lintErr)
+				}
 				return err
 			}
 		}
@@ -294,7 +300,7 @@ func buildRunner(
 	serviceConnection serviceapi.Connection,
 	isolationPolicies ...func() (isolation.Policy, error),
 ) (orchestrator.Runner, error) {
-	return buildRunnerWithIdentity(context.Background(), workflow, projectID, projectWorkdir, memory, goBudget, sessionStore, logger, serviceConnection, workspace.CommitIdentity{}, nil, nil, gotestreceipt.Config{}, nil, isolationPolicies...)
+	return buildRunnerWithIdentity(context.Background(), workflow, projectID, projectWorkdir, memory, globalconfig.Hooks{}, goBudget, sessionStore, logger, serviceConnection, workspace.CommitIdentity{}, nil, nil, gotestreceipt.Config{}, nil, isolationPolicies...)
 }
 
 func buildRunnerWithIdentity(
@@ -303,23 +309,27 @@ func buildRunnerWithIdentity(
 	projectID string,
 	projectWorkdir string,
 	memory globalconfig.Memory,
+	hostHooks globalconfig.Hooks,
 	goBudget gobudget.Budget,
 	sessionStore runnerpkg.SessionStore,
 	logger *slog.Logger,
 	serviceConnection serviceapi.Connection,
 	commitIdentity workspace.CommitIdentity,
-	buildCache *toolcache.Managed,
+	buildCache *runnerBuildCache,
 	providerUsage *runnerpkg.ProviderUsage,
 	goTestReceipts gotestreceipt.Config,
 	remoteCheckClient remotecheck.Client,
 	isolationPolicies ...func() (isolation.Policy, error),
 ) (orchestrator.Runner, error) {
-	deps, err := buildRunnerDependenciesWithIdentity(ctx, workflow, projectID, projectWorkdir, memory, sessionStore, logger, serviceConnection, commitIdentity, isolationPolicies...)
+	deps, err := buildRunnerDependenciesWithIdentity(ctx, workflow, projectID, projectWorkdir, memory, hostHooks, sessionStore, logger, serviceConnection, commitIdentity, isolationPolicies...)
 	if err != nil {
 		return nil, err
 	}
 	deps.GoBudget = goBudget
-	deps.BuildCache = buildCache
+	if buildCache != nil {
+		deps.BuildCache = buildCache.current()
+		deps.BuildCacheSource = buildCache.current
+	}
 	deps.ProviderUsage = providerUsage
 	deps.GoTestReceipts = goTestReceipts
 	deps.RemoteCheckClient = remoteCheckClient
@@ -327,7 +337,7 @@ func buildRunnerWithIdentity(
 	if err != nil {
 		return nil, fmt.Errorf("create runner: %w", err)
 	}
-	built := &sshRunner{Runner: run, commitIdentity: commitIdentity, buildCache: buildCache, workdir: projectWorkdir, projectID: projectID, memory: memory, goBuildSlots: goBudget.Slots, connection: serviceConnection, logger: logger, command: sshCommand}
+	built := &sshRunner{Runner: run, commitIdentity: commitIdentity, hostHooks: hostHooks, buildCache: buildCache.current(), managedCache: buildCache, workdir: projectWorkdir, projectID: projectID, memory: memory, goBuildSlots: goBudget.Slots, connection: serviceConnection, logger: logger, command: sshCommand}
 	built.goJobSlots.Store(int64(goBudget.Jobs))
 	return built, nil
 }
@@ -504,7 +514,7 @@ func buildRunnerDependencies(
 	serviceConnection serviceapi.Connection,
 	isolationPolicies ...func() (isolation.Policy, error),
 ) (runnerpkg.Dependencies, error) {
-	return buildRunnerDependenciesWithIdentity(context.Background(), workflow, projectID, projectWorkdir, memory, sessionStore, logger, serviceConnection, workspace.CommitIdentity{}, isolationPolicies...)
+	return buildRunnerDependenciesWithIdentity(context.Background(), workflow, projectID, projectWorkdir, memory, globalconfig.Hooks{}, sessionStore, logger, serviceConnection, workspace.CommitIdentity{}, isolationPolicies...)
 }
 
 func buildRunnerDependenciesWithIdentity(
@@ -513,6 +523,7 @@ func buildRunnerDependenciesWithIdentity(
 	projectID string,
 	projectWorkdir string,
 	memory globalconfig.Memory,
+	hostHooks globalconfig.Hooks,
 	sessionStore runnerpkg.SessionStore,
 	logger *slog.Logger,
 	serviceConnection serviceapi.Connection,
@@ -521,7 +532,7 @@ func buildRunnerDependenciesWithIdentity(
 ) (runnerpkg.Dependencies, error) {
 	cfg := workflow.Config
 
-	backend, err := buildWorkspaceBackendContext(ctx, cfg, projectWorkdir, logger, commitIdentity)
+	backend, err := buildWorkspaceBackendWithCurrentContext(ctx, cfg, projectWorkdir, logger, nil, commitIdentity, hostHooks)
 	if err != nil {
 		return runnerpkg.Dependencies{}, err
 	}
@@ -539,10 +550,10 @@ func buildRunnerDependenciesWithIdentity(
 		Workflow:  workflow,
 		Workspace: backend,
 		WorkspaceFactory: func(cfg workflowconfig.Config, current workspace.Backend) (workspace.Backend, error) {
-			return buildWorkspaceBackendWithCurrentContext(ctx, cfg, projectWorkdir, logger, current, commitIdentity)
+			return buildWorkspaceBackendWithCurrentContext(ctx, cfg, projectWorkdir, logger, current, commitIdentity, hostHooks)
 		},
 		AgentBackendFactory: runnerpkg.AgentBackendFactoryFunc(func(backend workflowconfig.AgentBackend) (runnerpkg.AgentBackend, error) {
-			return buildAgentBackendWithIsolation(backend, isolationPolicies...)
+			return buildAgentBackendWithIsolationContext(ctx, backend, isolationPolicies...)
 		}),
 		Store:              sessionStore,
 		Pricing:            pricing,
@@ -610,7 +621,7 @@ func buildWorkspaceBackend(cfg workflowconfig.Config, sourceRootFallback string,
 	if len(previous) != 0 {
 		current = previous[0]
 	}
-	return buildWorkspaceBackendWithCurrentContext(context.Background(), cfg, sourceRootFallback, logger, current, workspace.CommitIdentity{})
+	return buildWorkspaceBackendWithCurrentContext(context.Background(), cfg, sourceRootFallback, logger, current, workspace.CommitIdentity{}, globalconfig.Hooks{})
 }
 
 func buildWorkspaceBackendContext(ctx context.Context, cfg workflowconfig.Config, sourceRootFallback string, logger *slog.Logger, identities ...workspace.CommitIdentity) (workspace.Backend, error) {
@@ -618,10 +629,10 @@ func buildWorkspaceBackendContext(ctx context.Context, cfg workflowconfig.Config
 	if len(identities) > 0 {
 		identity = identities[0]
 	}
-	return buildWorkspaceBackendWithCurrentContext(ctx, cfg, sourceRootFallback, logger, nil, identity)
+	return buildWorkspaceBackendWithCurrentContext(ctx, cfg, sourceRootFallback, logger, nil, identity, globalconfig.Hooks{})
 }
 
-func buildWorkspaceBackendWithCurrentContext(ctx context.Context, cfg workflowconfig.Config, sourceRootFallback string, logger *slog.Logger, current workspace.Backend, identity workspace.CommitIdentity) (workspace.Backend, error) {
+func buildWorkspaceBackendWithCurrentContext(ctx context.Context, cfg workflowconfig.Config, sourceRootFallback string, logger *slog.Logger, current workspace.Backend, identity workspace.CommitIdentity, hostHooks globalconfig.Hooks) (workspace.Backend, error) {
 	root := strings.TrimSpace(cfg.Workspace.Root)
 	sourceRoot := strings.TrimSpace(cfg.Workspace.SourceRoot)
 	if sourceRoot == "" {
@@ -649,6 +660,7 @@ func buildWorkspaceBackendWithCurrentContext(ctx context.Context, cfg workflowco
 			AfterCreate:       cfg.Hooks.AfterCreate,
 			BeforeRun:         cfg.Hooks.BeforeRun,
 			AfterRun:          cfg.Hooks.AfterRun,
+			HostAfterRun:      hostHooks.AfterRun,
 			BeforeRemove:      cfg.Hooks.BeforeRemove,
 			Timeout:           durationFromMillis(cfg.Hooks.TimeoutMS),
 			StripGitHubTokens: cfg.Tracker.Kind == workflowconfig.TrackerHubNative,
@@ -679,10 +691,14 @@ func isInvalidConfiguredPath(err error) bool {
 }
 
 func buildAgentBackend(backend workflowconfig.AgentBackend) (runnerpkg.AgentBackend, error) {
-	return buildAgentBackendWithIsolation(backend)
+	return buildAgentBackendContext(context.Background(), backend)
 }
 
-func buildAgentBackendWithIsolation(backend workflowconfig.AgentBackend, policies ...func() (isolation.Policy, error)) (runnerpkg.AgentBackend, error) {
+func buildAgentBackendContext(ctx context.Context, backend workflowconfig.AgentBackend) (runnerpkg.AgentBackend, error) {
+	return buildAgentBackendWithIsolationContext(ctx, backend)
+}
+
+func buildAgentBackendWithIsolationContext(ctx context.Context, backend workflowconfig.AgentBackend, policies ...func() (isolation.Policy, error)) (runnerpkg.AgentBackend, error) {
 	switch backend.Kind {
 	case workflowconfig.AgentBackendOpenCode:
 		cfg := backend.OpenCodeOptions()
@@ -719,7 +735,7 @@ func buildAgentBackendWithIsolation(backend workflowconfig.AgentBackend, policie
 			TurnTimeout: durationFromMillis(cfg.TurnTimeoutMS), StallTimeout: durationFromMillis(cfg.StallTimeoutMS),
 		})
 	case workflowconfig.AgentBackendClaudeCode:
-		return buildClaudeAgentBackend(backend.Command, backend.ClaudeCodeOptions(), policies...)
+		return buildClaudeAgentBackend(ctx, backend.Command, backend.ClaudeCodeOptions(), policies...)
 	default:
 		return nil, fmt.Errorf("unsupported agent backend kind %q; supported kinds: %s, %s, %s, %s, %s",
 			backend.Kind,
@@ -732,10 +748,576 @@ func buildAgentBackendWithIsolation(backend workflowconfig.AgentBackend, policie
 	}
 }
 
-func buildClaudeAgentBackend(command string, cfg workflowconfig.ClaudeCodeOptions, policies ...func() (isolation.Policy, error)) (runnerpkg.AgentBackend, error) {
+type shellWord struct {
+	text         string
+	leadingTilde bool
+}
+
+type claudeCommandProfile struct {
+	configDir               string
+	homeDir                 string
+	disableDefaultConfigDir bool
+	ignoreAmbientConfigDir  bool
+}
+
+type leadingEnvResolver func(prefix string) (configDir string, hasConfigDir bool, homeDir string, hasHome bool, ok bool)
+
+type parsedShellCommand struct {
+	words                      []shellWord
+	leadingAssignmentEnd       int
+	dependentLeadingAssignment bool
+}
+
+func parseClaudeCommandProfileWithResolver(command string, lookupEnv func(string) (string, bool), userHomeDir func() (string, error), resolveLeading leadingEnvResolver) claudeCommandProfile {
+	profile, _ := parseClaudeCommandProfile(command, lookupEnv, userHomeDir, resolveLeading)
+	return profile
+}
+
+func parseClaudeCommandProfile(command string, lookupEnv func(string) (string, bool), userHomeDir func() (string, error), resolveLeading leadingEnvResolver) (claudeCommandProfile, bool) {
+	if lookupEnv == nil {
+		lookupEnv = os.LookupEnv
+	}
+	parsed, ok := splitSimpleShellWordsWithEnv(command, lookupEnv)
+	if !ok || len(parsed.words) == 0 {
+		return claudeCommandProfile{disableDefaultConfigDir: true}, false
+	}
+	words := parsed.words
+	var (
+		hasExplicitDir           bool
+		effectiveDir             string
+		expandDirTilde           bool
+		clearedConfigDir         bool
+		hasExplicitHome          bool
+		effectiveHome            string
+		expandHomeTilde          bool
+		clearedHome              bool
+		leadingAssignedConfigDir bool
+		leadingAssignedHome      bool
+		postTouchedConfigDir     bool
+		postTouchedHome          bool
+	)
+	recordAssignment := func(word shellWord, leading bool) {
+		name, value, found := strings.Cut(word.text, "=")
+		if !found {
+			return
+		}
+		switch name {
+		case "CLAUDE_CONFIG_DIR":
+			if leading {
+				leadingAssignedConfigDir = true
+			} else {
+				postTouchedConfigDir = true
+			}
+			hasExplicitDir = true
+			clearedConfigDir = false
+			effectiveDir = value
+			expandDirTilde = word.leadingTilde
+		case "HOME":
+			if leading {
+				leadingAssignedHome = true
+			} else {
+				postTouchedHome = true
+			}
+			hasExplicitHome = true
+			clearedHome = false
+			effectiveHome = value
+			expandHomeTilde = word.leadingTilde
+		}
+	}
+	clearVar := func(name string) {
+		switch name {
+		case "CLAUDE_CONFIG_DIR":
+			postTouchedConfigDir = true
+			clearedConfigDir = true
+			hasExplicitDir = false
+			effectiveDir = ""
+			expandDirTilde = false
+		case "HOME":
+			postTouchedHome = true
+			clearedHome = true
+			hasExplicitHome = false
+			effectiveHome = ""
+			expandHomeTilde = false
+		}
+	}
+	i := 0
+	for i < len(words) && isShellEnvAssignment(words[i].text) {
+		recordAssignment(words[i], true)
+		i++
+	}
+	if i < len(words) && words[i].text == "exec" {
+		i++
+		for i < len(words) {
+			tok := words[i].text
+			if tok == "--" {
+				i++
+				break
+			}
+			if !strings.HasPrefix(tok, "-") || len(tok) == 1 {
+				break
+			}
+			flagOK := true
+			consumedArg := false
+			for j := 1; j < len(tok); j++ {
+				switch tok[j] {
+				case 'c':
+					clearVar("CLAUDE_CONFIG_DIR")
+					clearVar("HOME")
+				case 'l':
+				case 'a':
+					if j+1 < len(tok) {
+						consumedArg = true
+						break
+					}
+					if i+1 >= len(words) {
+						return claudeCommandProfile{disableDefaultConfigDir: true}, false
+					}
+					i++
+					consumedArg = true
+				default:
+					flagOK = false
+				}
+				if !flagOK || consumedArg {
+					break
+				}
+			}
+			if !flagOK {
+				return claudeCommandProfile{disableDefaultConfigDir: true}, false
+			}
+			i++
+		}
+	}
+	for i < len(words) && isEnvCommand(words[i].text) {
+		i++
+		optionsEnded := false
+		for i < len(words) {
+			tok := words[i].text
+			if !optionsEnded {
+				if tok == "--" {
+					optionsEnded = true
+					i++
+					continue
+				}
+				if tok == "-i" || tok == "-" {
+					clearVar("CLAUDE_CONFIG_DIR")
+					clearVar("HOME")
+					i++
+					continue
+				}
+				if tok == "-u" {
+					if i+1 >= len(words) {
+						return claudeCommandProfile{disableDefaultConfigDir: true}, false
+					}
+					clearVar(words[i+1].text)
+					i += 2
+					continue
+				}
+				if strings.HasPrefix(tok, "-u") && len(tok) > 2 {
+					clearVar(strings.TrimPrefix(tok, "-u"))
+					i++
+					continue
+				}
+				if strings.HasPrefix(tok, "-") {
+					return claudeCommandProfile{disableDefaultConfigDir: true}, false
+				}
+			}
+			if isShellEnvAssignment(tok) {
+				recordAssignment(words[i], false)
+				i++
+				continue
+			}
+			break
+		}
+	}
+	if i >= len(words) {
+		return claudeCommandProfile{disableDefaultConfigDir: true}, false
+	}
+	executable := words[i].text
+	if !isDefaultClaudeExecutable(executable) {
+		return claudeCommandProfile{disableDefaultConfigDir: true}, false
+	}
+	if parsed.dependentLeadingAssignment &&
+		((leadingAssignedConfigDir && !postTouchedConfigDir) || (leadingAssignedHome && !postTouchedHome)) {
+		if resolveLeading == nil {
+			return claudeCommandProfile{disableDefaultConfigDir: true}, true
+		}
+		resolvedDir, hasResolvedDir, resolvedHome, hasResolvedHome, ok := resolveLeading(strings.TrimSpace(command[:parsed.leadingAssignmentEnd]))
+		if !ok {
+			return claudeCommandProfile{disableDefaultConfigDir: true}, false
+		}
+		if leadingAssignedConfigDir && !postTouchedConfigDir {
+			hasExplicitDir = hasResolvedDir
+			clearedConfigDir = !hasResolvedDir
+			effectiveDir = resolvedDir
+			expandDirTilde = false
+		}
+		if leadingAssignedHome && !postTouchedHome {
+			hasExplicitHome = hasResolvedHome
+			clearedHome = !hasResolvedHome
+			effectiveHome = resolvedHome
+			expandHomeTilde = false
+		}
+	}
+	resolveDir := func(raw string, expandTilde bool) (string, bool) {
+		dir := raw
+		if dir == "" {
+			return "", false
+		}
+		if expandTilde && (dir == "~" || strings.HasPrefix(dir, "~/")) {
+			home, ok := lookupEnv("HOME")
+			if !ok || home == "" {
+				if userHomeDir == nil {
+					userHomeDir = os.UserHomeDir
+				}
+				var err error
+				home, err = userHomeDir()
+				if err != nil || home == "" {
+					return "", false
+				}
+			}
+			dir = home + strings.TrimPrefix(dir, "~")
+		}
+		if abs, err := filepath.Abs(dir); err == nil {
+			return filepath.Clean(abs), true
+		}
+		return filepath.Clean(dir), true
+	}
+	if hasExplicitDir {
+		if effectiveDir != "" {
+			dir, ok := resolveDir(effectiveDir, expandDirTilde)
+			if !ok {
+				return claudeCommandProfile{disableDefaultConfigDir: true}, false
+			}
+			return claudeCommandProfile{configDir: dir}, false
+		}
+		clearedConfigDir = true
+	}
+	if !clearedConfigDir {
+		if ambientDir, ok := lookupEnv("CLAUDE_CONFIG_DIR"); ok && ambientDir != "" {
+			return claudeCommandProfile{}, false
+		}
+	}
+	if hasExplicitHome {
+		homeDir, ok := resolveDir(effectiveHome, expandHomeTilde)
+		if !ok {
+			return claudeCommandProfile{disableDefaultConfigDir: true}, false
+		}
+		return claudeCommandProfile{
+			homeDir:                homeDir,
+			ignoreAmbientConfigDir: clearedConfigDir,
+		}, false
+	}
+	if clearedHome {
+		return claudeCommandProfile{disableDefaultConfigDir: true}, false
+	}
+	if clearedConfigDir {
+		return claudeCommandProfile{ignoreAmbientConfigDir: true}, false
+	}
+	return claudeCommandProfile{}, false
+}
+
+func isEnvCommand(word string) bool {
+	base := strings.ToLower(filepath.Base(word))
+	return base == "env" || base == "env.exe"
+}
+
+func isDefaultClaudeExecutable(word string) bool {
+	base := strings.ToLower(filepath.Base(word))
+	return base == "claude" || base == "claude.exe"
+}
+
+func isShellEnvAssignment(word string) bool {
+	eq := strings.IndexByte(word, '=')
+	if eq <= 0 {
+		return false
+	}
+	for i := range eq {
+		ch := word[i]
+		if i == 0 {
+			if (ch < 'A' || ch > 'Z') && (ch < 'a' || ch > 'z') && ch != '_' {
+				return false
+			}
+			continue
+		}
+		if (ch < 'A' || ch > 'Z') && (ch < 'a' || ch > 'z') && (ch < '0' || ch > '9') && ch != '_' {
+			return false
+		}
+	}
+	return true
+}
+
+func resolveLeadingAssignmentsWithShell(ctx context.Context, shellName string) leadingEnvResolver {
+	return func(prefix string) (string, bool, string, bool, bool) {
+		prefix = strings.TrimSpace(prefix)
+		if prefix == "" {
+			return "", false, "", false, false
+		}
+		normalized := commandshell.NormalizeForOS(shellName, runtime.GOOS)
+		base := strings.ToLower(strings.TrimSuffix(filepath.Base(normalized), ".exe"))
+		switch base {
+		case "sh", "bash", "dash", "zsh", "ksh", "ash":
+		default:
+			return "", false, "", false, false
+		}
+		shCmd := "sh"
+		if shPath, err := exec.LookPath("sh"); err == nil && shPath != "" && !strings.Contains(shPath, "'") {
+			shCmd = "'" + shPath + "'"
+		}
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		probe := prefix + " " + shCmd + ` -c 'printf "%s\000%s\000%s\000%s" "${CLAUDE_CONFIG_DIR+1}" "$CLAUDE_CONFIG_DIR" "${HOME+1}" "$HOME"'`
+		cmd := commandshell.Command(probeCtx, probe, shellName)
+		procgroup.Configure(probeCtx, cmd)
+		out, err := commandshell.CommandOutput(probeCtx, cmd, false)
+		if err != nil {
+			return "", false, "", false, false
+		}
+		parts := strings.Split(string(out), "\x00")
+		if len(parts) != 4 {
+			return "", false, "", false, false
+		}
+		return parts[1], parts[0] == "1", parts[3], parts[2] == "1", true
+	}
+}
+
+func splitSimpleShellWordsWithEnv(command string, lookupEnv func(string) (string, bool)) (parsedShellCommand, bool) {
+	var parsed parsedShellCommand
+	var current strings.Builder
+	inToken := false
+	leadingTilde := false
+	afterEquals := false
+	sawEquals := false
+	inLeadingAssignments := true
+	canBeAssignment := true
+	seenAssignmentEq := false
+	leadingAssignmentNames := make(map[string]struct{})
+	var quote byte
+	flush := func(endIdx int) {
+		if !inToken {
+			return
+		}
+		text := current.String()
+		if inLeadingAssignments && seenAssignmentEq {
+			name, value, _ := strings.Cut(text, "=")
+			if leadingTilde && (value == "~" || strings.HasPrefix(value, "~/")) {
+				if _, ok := leadingAssignmentNames["HOME"]; ok {
+					parsed.dependentLeadingAssignment = true
+				}
+			}
+			leadingAssignmentNames[name] = struct{}{}
+			parsed.leadingAssignmentEnd = endIdx
+		} else {
+			inLeadingAssignments = false
+		}
+		parsed.words = append(parsed.words, shellWord{text: text, leadingTilde: leadingTilde})
+		current.Reset()
+		inToken = false
+		leadingTilde = false
+		afterEquals = false
+		sawEquals = false
+		canBeAssignment = inLeadingAssignments
+		seenAssignmentEq = false
+	}
+	for i := 0; i < len(command); i++ {
+		ch := command[i]
+		if quote != 0 {
+			if ch == quote {
+				quote = 0
+				continue
+			}
+			if quote == '"' && ch == '`' {
+				return parsedShellCommand{}, false
+			}
+			if quote == '"' && ch == '\\' && i+1 < len(command) {
+				next := command[i+1]
+				switch next {
+				case '$', '`', '"', '\\':
+					i++
+					current.WriteByte(next)
+				case '\n':
+					i++
+				default:
+					current.WriteByte(ch)
+				}
+				continue
+			}
+			if quote == '"' && ch == '$' {
+				expanded, name, next, ok := expandShellVar(command, i, lookupEnv)
+				if !ok {
+					return parsedShellCommand{}, false
+				}
+				if inLeadingAssignments && seenAssignmentEq && name != "" {
+					if _, ok := leadingAssignmentNames[name]; ok {
+						parsed.dependentLeadingAssignment = true
+					}
+				}
+				current.WriteString(expanded)
+				i = next
+				continue
+			}
+			current.WriteByte(ch)
+			continue
+		}
+		switch ch {
+		case ';', '|', '&', '`', '\n', '\r':
+			return parsedShellCommand{}, false
+		case '\'', '"':
+			if !seenAssignmentEq {
+				canBeAssignment = false
+			}
+			quote = ch
+			inToken = true
+			afterEquals = false
+		case '\\':
+			if !seenAssignmentEq {
+				canBeAssignment = false
+			}
+			if i+1 >= len(command) {
+				return parsedShellCommand{}, false
+			}
+			i++
+			current.WriteByte(command[i])
+			inToken = true
+			afterEquals = false
+		case '$':
+			if !seenAssignmentEq {
+				canBeAssignment = false
+			}
+			expanded, name, next, ok := expandShellVar(command, i, lookupEnv)
+			if !ok {
+				return parsedShellCommand{}, false
+			}
+			if inLeadingAssignments && seenAssignmentEq && name != "" {
+				if _, ok := leadingAssignmentNames[name]; ok {
+					parsed.dependentLeadingAssignment = true
+				}
+			}
+			current.WriteString(expanded)
+			i = next
+			inToken = true
+			afterEquals = false
+		case ' ', '\t':
+			flush(i)
+		default:
+			if afterEquals && ch == '~' {
+				leadingTilde = true
+			}
+			if !inToken && ch == '~' {
+				leadingTilde = true
+			}
+			afterEquals = false
+			if ch == '=' && !sawEquals && isShellEnvAssignment(current.String()+"=") {
+				sawEquals = true
+				afterEquals = true
+				if canBeAssignment {
+					seenAssignmentEq = true
+				}
+			}
+			current.WriteByte(ch)
+			inToken = true
+		}
+	}
+	if quote != 0 {
+		return parsedShellCommand{}, false
+	}
+	flush(len(command))
+	return parsed, true
+}
+
+func expandShellVar(command string, start int, lookupEnv func(string) (string, bool)) (string, string, int, bool) {
+	if start+1 >= len(command) {
+		return "$", "", start, true
+	}
+	next := command[start+1]
+	if next == '(' {
+		return "", "", start, false
+	}
+	if next == '{' {
+		end := strings.IndexByte(command[start+2:], '}')
+		if end < 0 {
+			return "", "", start, false
+		}
+		name := command[start+2 : start+2+end]
+		if !isShellVarName(name) {
+			return "", "", start, false
+		}
+		value, _ := lookupEnv(name)
+		return value, name, start + 2 + end, true
+	}
+	if (next < 'A' || next > 'Z') && (next < 'a' || next > 'z') && next != '_' {
+		return "$", "", start, true
+	}
+	end := start + 2
+	for end < len(command) {
+		c := command[end]
+		if (c < 'A' || c > 'Z') && (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '_' {
+			break
+		}
+		end++
+	}
+	name := command[start+1 : end]
+	value, _ := lookupEnv(name)
+	return value, name, end - 1, true
+}
+
+func isShellVarName(name string) bool {
+	if name == "" {
+		return false
+	}
+	for i := range len(name) {
+		c := name[i]
+		if i == 0 {
+			if (c < 'A' || c > 'Z') && (c < 'a' || c > 'z') && c != '_' {
+				return false
+			}
+			continue
+		}
+		if (c < 'A' || c > 'Z') && (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '_' {
+			return false
+		}
+	}
+	return true
+}
+
+func buildClaudeAgentBackend(ctx context.Context, command string, cfg workflowconfig.ClaudeCodeOptions, policies ...func() (isolation.Policy, error)) (runnerpkg.AgentBackend, error) {
+	return buildClaudeAgentBackendWithOptionsContext(ctx, command, cfg, claudecode.Options{}, policies...)
+}
+
+func buildClaudeAgentBackendWithOptions(command string, cfg workflowconfig.ClaudeCodeOptions, overrides claudecode.Options, policies ...func() (isolation.Policy, error)) (runnerpkg.AgentBackend, error) {
+	return buildClaudeAgentBackendWithOptionsContext(context.Background(), command, cfg, overrides, policies...)
+}
+
+func buildClaudeAgentBackendWithOptionsContext(ctx context.Context, command string, cfg workflowconfig.ClaudeCodeOptions, overrides claudecode.Options, policies ...func() (isolation.Policy, error)) (runnerpkg.AgentBackend, error) {
 	command = strings.TrimSpace(command)
 	if command == "" {
 		return nil, errors.New("claude command is required")
+	}
+	profile, needsLeadingResolution := parseClaudeCommandProfile(command, os.LookupEnv, os.UserHomeDir, nil)
+	resolveProfile := overrides.ResolveProfile
+	if resolveProfile == nil && needsLeadingResolution {
+		shellName := cfg.Shell
+		resolveProfile = func(resolveCtx context.Context) claudecode.Profile {
+			if resolveCtx == nil {
+				resolveCtx = ctx
+			}
+			resolved := parseClaudeCommandProfileWithResolver(command, os.LookupEnv, os.UserHomeDir, resolveLeadingAssignmentsWithShell(resolveCtx, shellName))
+			return claudecode.Profile{
+				ConfigDir:               resolved.configDir,
+				HomeDir:                 resolved.homeDir,
+				DisableDefaultConfigDir: resolved.disableDefaultConfigDir,
+				IgnoreAmbientConfigDir:  resolved.ignoreAmbientConfigDir,
+			}
+		}
+	}
+	capacityAccount := profile.configDir
+	if capacityAccount == "" && profile.homeDir != "" {
+		capacityAccount = filepath.Join(profile.homeDir, ".claude")
+	}
+	if capacityAccount == "" {
+		capacityAccount = command
 	}
 
 	backend, err := claudecode.NewAgentBackend(claudecode.Options{
@@ -743,14 +1325,24 @@ func buildClaudeAgentBackend(command string, cfg workflowconfig.ClaudeCodeOption
 		CommandFactoryWithArgs: func(ctx context.Context, args []string) *exec.Cmd {
 			return buildClaudeCommandFromConfig(ctx, command, cfg.Shell, args)
 		},
-		PermissionMode:         cfg.PermissionMode,
-		Effort:                 cfg.Effort,
-		AllowedTools:           cfg.AllowedTools,
-		DisallowedTools:        cfg.DisallowedTools,
-		IncludePartialMessages: cfg.IncludePartialMessages,
-		ExtraArgs:              cfg.ExtraArgs,
-		TurnTimeout:            durationFromMillis(cfg.TurnTimeoutMS),
-		StallTimeout:           durationFromMillis(cfg.StallTimeoutMS),
+		PermissionMode:          cfg.PermissionMode,
+		Effort:                  cfg.Effort,
+		AllowedTools:            cfg.AllowedTools,
+		DisallowedTools:         cfg.DisallowedTools,
+		IncludePartialMessages:  cfg.IncludePartialMessages,
+		ExtraArgs:               cfg.ExtraArgs,
+		TurnTimeout:             durationFromMillis(cfg.TurnTimeoutMS),
+		StallTimeout:            durationFromMillis(cfg.StallTimeoutMS),
+		ConfigDir:               profile.configDir,
+		HomeDir:                 profile.homeDir,
+		DisableDefaultConfigDir: profile.disableDefaultConfigDir,
+		IgnoreAmbientConfigDir:  profile.ignoreAmbientConfigDir,
+		ResolveProfile:          resolveProfile,
+		CapacityAccount:         capacityAccount,
+		UsageURL:                overrides.UsageURL,
+		HTTPClient:              overrides.HTTPClient,
+		ReadKeychain:            overrides.ReadKeychain,
+		Now:                     overrides.Now,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("create claude backend: %w", err)

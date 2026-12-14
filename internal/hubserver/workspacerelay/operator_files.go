@@ -54,12 +54,19 @@ func (w *HTTP) ReadOperatorFiles(ctx context.Context, scope hubscope.NativeScope
 	connection := &Connection{
 		ID: hubapi.NewID("relayperson"), WorkspaceID: record.ID,
 		PrincipalID: identity.PrincipalID, SessionID: identity.SessionID,
-		SessionHash: scope.Credential.SessionHash, HostedRole: scope.Credential.HostedRole,
-		Out: make(chan Outbound, WriteQueue), Done: make(chan struct{}),
+		CredentialID:   scope.Credential.ID,
+		CredentialHash: scope.Credential.Hash,
+		TokenScope:     scope.Credential.Scope,
+		Hosted:         scope.Credential.Hosted != nil,
+		HostedKeyScope: scope.Credential.HostedKeyScope,
+		SessionHash:    scope.Credential.SessionHash,
+		HostedRole:     scope.Credential.HostedRole,
+		Out:            make(chan Outbound, WriteQueue), Done: make(chan struct{}),
 	}
 	principal := Principal{Credential: scope.Credential, PrincipalID: identity.PrincipalID, SessionID: identity.SessionID, Subject: scope.Credential.Name}
 	if scope.Credential.Hosted != nil {
 		connection.Subject = scope.Credential.Hosted.Subject
+		connection.SupportReason = scope.Credential.Hosted.SupportReason
 		principal.Subject = connection.Subject
 		principal.SupportReason = scope.Credential.Hosted.SupportReason
 	}

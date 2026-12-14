@@ -25,10 +25,14 @@ import (
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/backendcapacity"
+	"github.com/digitaldrywood/detent/internal/config"
+	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/isolation"
 	"github.com/digitaldrywood/detent/internal/procgroup"
 	"github.com/digitaldrywood/detent/internal/runner"
+	"github.com/digitaldrywood/detent/internal/securityaudit"
 	"github.com/digitaldrywood/detent/internal/sessiontimeout"
+	"github.com/digitaldrywood/detent/internal/workspace"
 )
 
 func TestProviderKeepalivesDoNotExtendIdle(t *testing.T) {
@@ -66,6 +70,10 @@ func TestRunTurnStream(t *testing.T) {
 		capacity  bool
 	}{
 		{mode: "success"},
+		{mode: "read_only"},
+		{mode: "text_only"},
+		{mode: "result_response_fallback"},
+		{mode: "denied_actions_empty", wantError: "antigravity turn produced no output after denied actions: command", capacity: true},
 		{mode: "image_attachment"},
 		{mode: "tools"},
 		{mode: "tools_image"},
@@ -102,6 +110,10 @@ func TestRunTurnStream(t *testing.T) {
 			defer cancel()
 			req := runner.AgentTurnRequest{Workspace: dir, TempDir: dir, Model: "fixture-model", Prompt: "hello\u2028world", ToolInstructions: "use tools", MaxTurns: 3, Environment: procgroup.Environment{Variables: map[string]string{"DETENT_ANTIGRAVITY_MARKER": "propagated"}}}
 			switch test.mode {
+			case "read_only":
+				req.ReadOnly = true
+			case "text_only":
+				req.TextOnly = true
 			case "image_attachment":
 				req.Attachments = []runner.AgentAttachment{
 					{Name: "screen.png", MIME: "image/png", Content: []byte("png-bytes")},
@@ -286,11 +298,29 @@ func TestAntigravityProcess(t *testing.T) {
 		}
 		send(map[string]any{"event": "step_update", "step_update": update})
 	}
-	for _, arg := range []string{"--input-format", "--output-format", "stream-json", "--dangerously-skip-permissions", "--disable-slash-commands", "--model", "fixture-model", "--effort", "high", "--print="} {
+	requiredArgs := []string{"--input-format", "--output-format", "stream-json", "--dangerously-skip-permissions", "--disable-slash-commands", "--print="}
+	if mode != "security_audit" {
+		requiredArgs = append(requiredArgs, "--model", "fixture-model", "--effort", "high")
+	}
+	for _, arg := range requiredArgs {
 		if !slices.Contains(os.Args, arg) {
 			fmt.Fprintf(os.Stderr, "fixture missing argument %s\n", arg)
 			os.Exit(8)
 		}
+	}
+	if slices.Contains(os.Args, "--mode") {
+		fmt.Fprintf(os.Stderr, "fixture unexpectedly received --mode: %v\n", os.Args)
+		os.Exit(8)
+	}
+	settingsIndex := slices.Index(os.Args, "--settings")
+	if mode == "read_only" || mode == "text_only" || mode == "security_audit" {
+		if settingsIndex < 0 || settingsIndex+1 >= len(os.Args) || os.Args[settingsIndex+1] != readOnlySettings {
+			fmt.Fprintf(os.Stderr, "fixture missing read-only --settings: %v\n", os.Args)
+			os.Exit(8)
+		}
+	} else if settingsIndex >= 0 {
+		fmt.Fprintf(os.Stderr, "fixture unexpectedly received --settings: %v\n", os.Args)
+		os.Exit(8)
 	}
 	if mode == "unread_prompt" {
 		for {
@@ -311,7 +341,12 @@ func TestAntigravityProcess(t *testing.T) {
 	if err := json.Unmarshal(scanner.Bytes(), &input); err != nil || input.Event != "user" {
 		os.Exit(5)
 	}
-	if mode == "image_attachment" {
+	if mode == "security_audit" {
+		if strings.TrimSpace(input.Message.Content) == "" {
+			fmt.Fprintln(os.Stderr, "fixture received empty security audit prompt")
+			os.Exit(5)
+		}
+	} else if mode == "image_attachment" {
 		if !strings.HasPrefix(input.Message.Content, "hello\u2028world\n\nuse tools\n\nAttached image files (inspect directly with read_file):\n- ") {
 			fmt.Fprintf(os.Stderr, "unexpected attachment prompt: %q\n", input.Message.Content)
 			os.Exit(5)
@@ -323,7 +358,7 @@ func TestAntigravityProcess(t *testing.T) {
 		os.Exit(6)
 	}
 	cwd, err := os.Stat(".")
-	if err != nil || os.Getenv("DETENT_ANTIGRAVITY_MARKER") != "propagated" {
+	if err != nil || (mode != "security_audit" && os.Getenv("DETENT_ANTIGRAVITY_MARKER") != "propagated") {
 		os.Exit(7)
 	}
 	home, err := os.Stat(os.Getenv("HOME"))
@@ -351,18 +386,26 @@ func TestAntigravityProcess(t *testing.T) {
 			fmt.Fprintf(os.Stderr, "fixture second image mismatch: %q %v\n", string(second), err)
 			os.Exit(9)
 		}
-	} else if (mode == "tools" || mode == "tools_image" || mode == "tools_image_invalid" || mode == "empty_conversation_id_with_mcp") != (toolDirectory != "") {
+	} else if (mode == "tools" || mode == "tools_image" || mode == "tools_image_invalid" || mode == "empty_conversation_id_with_mcp" || mode == "security_audit") != (toolDirectory != "") {
 		fmt.Fprintln(os.Stderr, "fixture tool directory does not match the mode")
 		os.Exit(9)
 	}
-	for _, key := range []string{"TMPDIR", "TMP", "TEMP"} {
-		temp, err := os.Stat(os.Getenv(key))
-		if err != nil || !os.SameFile(cwd, temp) {
-			fmt.Fprintf(os.Stderr, "fixture %s does not name the working directory\n", key)
-			os.Exit(7)
+	if mode != "security_audit" {
+		for _, key := range []string{"TMPDIR", "TMP", "TEMP"} {
+			temp, err := os.Stat(os.Getenv(key))
+			if err != nil || !os.SameFile(cwd, temp) {
+				fmt.Fprintf(os.Stderr, "fixture %s does not name the working directory\n", key)
+				os.Exit(7)
+			}
 		}
 	}
 	switch mode {
+	case "security_audit":
+		auditReply := `{"verdict":"pass","summary":"audited cleanly","findings":[]}`
+		send(map[string]any{"event": "init", "conversation_id": "fixture-audit-conversation", "init": map[string]any{"permission_mode": "plan"}})
+		step(map[string]any{"conversation_id": "fixture-audit-conversation", "step_index": 0, "state": "DONE", "step_type": "agent_response", "text_delta": auditReply})
+		send(map[string]any{"event": "result", "result": map[string]any{"conversation_id": "fixture-audit-conversation", "status": "SUCCESS", "response": auditReply}})
+		os.Exit(0)
 	case "error_result":
 		send(map[string]any{"event": "result", "result": map[string]any{"conversation_id": "", "status": "ERROR", "error": "invalid model selection"}})
 		os.Exit(1)
@@ -446,8 +489,24 @@ func TestAntigravityProcess(t *testing.T) {
 	}
 	tool["output"] = "one two"
 	step(map[string]any{"step_index": 2, "state": "DONE", "step_type": "tool", "tool_name": "run_command", "tool_info": tool})
-	step(map[string]any{"step_index": 3, "state": "ACTIVE", "step_type": "agent_response", "text_delta": "hello\u2028world"})
-	step(map[string]any{"step_index": 3, "state": "DONE", "step_type": "agent_response", "text_delta": "\n", "usage": map[string]any{"input_tokens": 13, "output_tokens": 3, "thinking_tokens": 2, "cache_read_tokens": 4}})
+	if mode == "denied_actions_empty" {
+		send(map[string]any{
+			"event": "result",
+			"result": map[string]any{
+				"conversation_id": "fixture-conversation",
+				"status":          "SUCCESS",
+				"response":        "",
+				"denied_actions":  []map[string]any{{"action": "command", "display_name": "Bash"}},
+			},
+		})
+		os.Exit(0)
+	}
+	if mode == "result_response_fallback" {
+		step(map[string]any{"step_index": 3, "state": "DONE", "step_type": "agent_response", "usage": map[string]any{"input_tokens": 13, "output_tokens": 3, "thinking_tokens": 2, "cache_read_tokens": 4}})
+	} else {
+		step(map[string]any{"step_index": 3, "state": "ACTIVE", "step_type": "agent_response", "text_delta": "hello\u2028world"})
+		step(map[string]any{"step_index": 3, "state": "DONE", "step_type": "agent_response", "text_delta": "\n", "usage": map[string]any{"input_tokens": 13, "output_tokens": 3, "thinking_tokens": 2, "cache_read_tokens": 4}})
+	}
 	if mode == "no_result" {
 		os.Exit(0)
 	}
@@ -642,9 +701,8 @@ func TestRestrictedRequestsNeverLaunchAntigravity(t *testing.T) {
 		policy isolation.Policy
 		want   error
 	}{
-		{name: "read only", req: runner.AgentTurnRequest{ReadOnly: true}, want: runner.ErrReadOnlyUnsupported},
-		{name: "text only", req: runner.AgentTurnRequest{TextOnly: true}, want: runner.ErrReadOnlyUnsupported},
 		{name: "sandbox", policy: isolation.Policy{Tier: isolation.Sandbox}, want: isolation.ErrSandboxUnavailable},
+		{name: "read only sandbox", req: runner.AgentTurnRequest{ReadOnly: true}, policy: isolation.Policy{Tier: isolation.Sandbox}, want: isolation.ErrSandboxUnavailable},
 		{name: "resume session", req: runner.AgentTurnRequest{Resume: runner.AgentResume{SessionID: "session"}}, want: runner.ErrAgentResumeUnsupported},
 		{name: "resume thread", req: runner.AgentTurnRequest{Resume: runner.AgentResume{ThreadID: "thread"}}, want: runner.ErrAgentResumeUnsupported},
 		{name: "dynamic tools", req: runner.AgentTurnRequest{SupplementalTools: true}},
@@ -1264,5 +1322,166 @@ func TestRunTurnSharedHomeEmptyConversationID(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestBuildArgsReadOnlyAndTextOnly(t *testing.T) {
+	backend := newRestrictedBackend(t)
+	for _, tc := range []struct {
+		name             string
+		req              runner.AgentTurnRequest
+		wantDenySettings bool
+	}{
+		{
+			name:             "default writable uses dangerously-skip-permissions without deny settings",
+			req:              runner.AgentTurnRequest{Model: "gemini-4-neon-medium"},
+			wantDenySettings: false,
+		},
+		{
+			name:             "read only uses dangerously-skip-permissions with read-only deny settings",
+			req:              runner.AgentTurnRequest{Model: "gemini-4-neon-medium", ReadOnly: true},
+			wantDenySettings: true,
+		},
+		{
+			name:             "text only uses dangerously-skip-permissions with read-only deny settings",
+			req:              runner.AgentTurnRequest{Model: "gemini-4-neon-medium", TextOnly: true},
+			wantDenySettings: true,
+		},
+		{
+			name:             "read only with isolated tools uses dangerously-skip-permissions with read-only deny settings",
+			req:              runner.AgentTurnRequest{Model: "gemini-4-neon-medium", ReadOnly: true, TextOnly: true, IsolatedTools: true},
+			wantDenySettings: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			args, err := backend.argv(t.Context(), tc.req)
+			if err != nil {
+				t.Fatalf("argv() error = %v", err)
+			}
+			if !slices.Contains(args, "--dangerously-skip-permissions") {
+				t.Fatalf("argv() = %v, want --dangerously-skip-permissions", args)
+			}
+			if slices.Contains(args, "--mode") {
+				t.Fatalf("argv() = %v, must not include --mode", args)
+			}
+			settingsIdx := slices.Index(args, "--settings")
+			if tc.wantDenySettings {
+				if settingsIdx < 0 || settingsIdx+1 >= len(args) || args[settingsIdx+1] != readOnlySettings {
+					t.Fatalf("argv() = %v, want --settings %s", args, readOnlySettings)
+				}
+			} else if settingsIdx >= 0 {
+				t.Fatalf("argv() = %v, must not include --settings", args)
+			}
+		})
+	}
+}
+
+type noopWorkspaceBackend struct{}
+
+func (noopWorkspaceBackend) Create(context.Context, workspace.Issue) (workspace.Info, error) {
+	return workspace.Info{}, nil
+}
+func (noopWorkspaceBackend) Cleanup(context.Context, string) error { return nil }
+func (noopWorkspaceBackend) BeforeRun(context.Context, workspace.Info, workspace.Issue) error {
+	return nil
+}
+func (noopWorkspaceBackend) AfterRun(context.Context, workspace.Info, workspace.Issue) {}
+func (noopWorkspaceBackend) DiffStat(context.Context, workspace.Info, workspace.Issue) (workspace.DiffStat, error) {
+	return workspace.DiffStat{}, nil
+}
+
+func TestSecurityAuditWithAntigravityBackend(t *testing.T) {
+	repo := t.TempDir()
+	runGit := func(args ...string) string {
+		t.Helper()
+		cmd := exec.CommandContext(t.Context(), "git", append([]string{"-C", repo}, args...)...)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	runGit("init", "-b", "develop")
+	runGit("config", "user.email", "test@example.com")
+	runGit("config", "user.name", "Test")
+	if err := os.WriteFile(filepath.Join(repo, "handler.go"), []byte("package app\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "handler.go")
+	runGit("commit", "-m", "initial")
+	headSHA := runGit("rev-parse", "HEAD")
+
+	home := t.TempDir()
+	backend, err := NewAgentBackend(Options{
+		BackendID: "antigravity",
+		Home:      home,
+		Provider:  "google",
+		Effort:    "medium",
+		CommandFactory: func(ctx context.Context, args []string) *exec.Cmd {
+			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestAntigravityProcess$", "--")
+			cmd.Args = append(cmd.Args, args...)
+			cmd.Env = append(os.Environ(),
+				"DETENT_ANTIGRAVITY_FIXTURE=security_audit",
+				"DETENT_ANTIGRAVITY_EXPECTED_HOME="+home,
+				"GOCOVERDIR="+t.TempDir(),
+			)
+			return cmd
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.Default()
+	cfg.Agents.Backends = []config.AgentBackend{
+		{ID: "antigravity", Kind: config.AgentBackendAntigravity, Protocol: "stream-json", Command: "agy", Provider: "google"},
+	}
+	cfg.Agents.Routes = []config.AgentRoute{
+		{Name: "audit", Role: runner.RoleSecurityAudit, Backend: "antigravity", Model: "gemini-4-neon-medium", Default: true},
+	}
+	cfg.Agents.ModelSelection = config.ResolveModelSelection(config.ModelSelection{
+		Enabled: new(true),
+		Stages: map[string]config.ModelSelectionStage{
+			runner.RoleSecurityAudit: {Backend: new("antigravity"), Model: new("gemini-4-neon-medium")},
+		},
+	}, config.ModelSelection{})
+	cfg.Gate.SecurityAudit.Enabled = true
+
+	emptyProcesses := func(context.Context, string) ([]int, error) { return nil, nil }
+	r, err := runner.NewRunner(runner.Dependencies{
+		ProcessSource:     emptyProcesses,
+		ProjectID:         "prj_example",
+		Workflow:          config.Workflow{Config: cfg},
+		Workspace:         noopWorkspaceBackend{},
+		AgentBackends:     map[string]runner.AgentBackend{"antigravity": backend},
+		SecurityAuditRoot: t.TempDir(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	snap := securityaudit.Snapshot{
+		ProjectID:  "prj_example",
+		IssueID:    "wi_example",
+		Repository: "owner/repository",
+		BaseSHA:    "base",
+		HeadSHA:    headSHA,
+		Diff:       "diff --git a/handler.go b/handler.go\n+package app\n",
+		DiffBytes:  len("diff --git a/handler.go b/handler.go\n+package app\n"),
+	}
+	nativeTrusted := isolation.Policy{Tier: isolation.NativeTrusted}
+	execResult, err := r.Audit(workspace.WithProcessSource(t.Context(), emptyProcesses), runner.SecurityAuditRequest{
+		Issue:         connector.Issue{ID: "wi_example", IsolationPolicy: &nativeTrusted},
+		Snapshot:      snap,
+		WorkspacePath: repo,
+	})
+	if err != nil {
+		t.Fatalf("Audit() error = %v", err)
+	}
+	if execResult.Result.Verdict != securityaudit.VerdictPass {
+		t.Fatalf("Audit() verdict = %q, want %q", execResult.Result.Verdict, securityaudit.VerdictPass)
+	}
+	if execResult.RuntimeIdentity.BackendKind != config.AgentBackendAntigravity {
+		t.Fatalf("Audit() backend kind = %q, want %q", execResult.RuntimeIdentity.BackendKind, config.AgentBackendAntigravity)
 	}
 }

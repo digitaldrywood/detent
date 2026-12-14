@@ -101,6 +101,10 @@ type Backend interface {
 	DiffStat(context.Context, Info, Issue) (DiffStat, error)
 }
 
+type AfterRunReporter interface {
+	AfterRunReport(context.Context, Info, Issue) error
+}
+
 type RecoveryStateProvider interface {
 	RecoveryState(context.Context, Info, Issue) (RecoveryState, error)
 }
@@ -281,6 +285,7 @@ type Hooks struct {
 	AfterCreate       string
 	BeforeRun         string
 	AfterRun          string
+	HostAfterRun      string
 	BeforeRemove      string
 	Timeout           time.Duration
 	StripGitHubTokens bool
@@ -315,6 +320,9 @@ type LocalGit struct {
 	retentionCursorMu            sync.Mutex
 	attemptCheckoutCursor        string
 	attemptExecCursor            string
+	attemptLandingCursor         string
+	executionScratchCursors      executionScratchPruneCursors
+	gitMaintenance               gitMaintenanceState
 	reworkAfterResetHook         func(context.Context) error
 	reworkBeforeBranchUpdateHook func(context.Context) error
 	reworkAfterRebaseHook        func(context.Context) error
@@ -1253,14 +1261,27 @@ func (l *LocalGit) BeforeRun(ctx context.Context, info Info, issue Issue) error 
 }
 
 func (l *LocalGit) AfterRun(ctx context.Context, info Info, issue Issue) {
+	if err := l.AfterRunReport(ctx, info, issue); err != nil {
+		return
+	}
+}
+
+func (l *LocalGit) AfterRunReport(ctx context.Context, info Info, issue Issue) error {
 	normalized, err := l.normalizeInfo(info, issue)
 	if err != nil {
 		l.logger.Warn("workspace after_run path validation failed", slog.String("path", info.Path), slog.Any("error", err))
-		return
+		return fmt.Errorf("after_run path validation: %w", err)
 	}
-	if err := l.runHook(ctx, "after_run", l.hooks.AfterRun, normalized, issue); err != nil {
+	var errs []error
+	if err := l.executeHook(ctx, "after_run", l.hooks.AfterRun, normalized, issue); err != nil {
 		l.logger.Warn("workspace after_run hook failed", slog.String("path", normalized.Path), slog.Any("error", err))
+		errs = append(errs, err)
 	}
+	if err := l.executeHook(ctx, "host_after_run", l.hooks.HostAfterRun, normalized, issue); err != nil {
+		l.logger.Warn("workspace host_after_run hook failed", slog.String("path", normalized.Path), slog.Any("error", err))
+		errs = append(errs, err)
+	}
+	return errors.Join(errs...)
 }
 
 func (l *LocalGit) infoForIssue(issue Issue) (Info, error) {

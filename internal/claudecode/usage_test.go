@@ -2,6 +2,8 @@ package claudecode
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -22,8 +24,11 @@ func TestReadCapacityOAuthUsage(t *testing.T) {
 	expiredAt := now.Add(-time.Minute).UnixMilli()
 	validExpiry := now.Add(time.Hour).UnixMilli()
 
-	authStatusCmd := func(stdout string) CommandFactoryWithArgs {
+	authStatusCmd := func(stdout string, fail bool) CommandFactoryWithArgs {
 		return func(ctx context.Context, _ []string) *exec.Cmd {
+			if fail {
+				return exec.CommandContext(ctx, "sh", "-c", "exit 1")
+			}
 			return exec.CommandContext(ctx, "sh", "-c", "printf '%s' \"$1\"", "sh", stdout)
 		}
 	}
@@ -31,12 +36,16 @@ func TestReadCapacityOAuthUsage(t *testing.T) {
 	tests := []struct {
 		name           string
 		authStatusJSON string
+		authStatusFail bool
 		credsJSON      string
 		useKeychain    bool
+		useHomeDir     bool
 		usageStatus    int
 		usageBody      string
 		wantBilling    string
 		wantAccount    string
+		wantState      string
+		wantKnown      bool
 		want5h         *float64
 		wantWeekly     *float64
 		wantAvailable  bool
@@ -70,6 +79,21 @@ func TestReadCapacityOAuthUsage(t *testing.T) {
 			wantAPICalled:  true,
 		},
 		{
+			name:           "home override uses literal default keychain service when file absent",
+			authStatusJSON: `{"loggedIn":true,"authMethod":"claude.ai","email":"home-keychain@example.com"}`,
+			credsJSON:      `{"claudeAiOauth":{"accessToken":"tok-home-kc","expiresAt":` + jsonInt(validExpiry) + `}}`,
+			useKeychain:    true,
+			useHomeDir:     true,
+			usageStatus:    http.StatusOK,
+			usageBody:      `{"five_hour":{"utilization":25,"resets_at":"` + reset5h + `"},"seven_day":{"utilization":55,"resets_at":"` + reset7d + `"}}`,
+			wantBilling:    "subscription",
+			wantAccount:    "home-keychain@example.com",
+			want5h:         floatPtr(25),
+			wantWeekly:     floatPtr(55),
+			wantAvailable:  true,
+			wantAPICalled:  true,
+		},
+		{
 			name:           "expired oauth token preserves account info without calling usage endpoint",
 			authStatusJSON: `{"loggedIn":true,"authMethod":"claude.ai","email":"expired@example.com"}`,
 			credsJSON:      `{"claudeAiOauth":{"accessToken":"tok-old","expiresAt":` + jsonInt(expiredAt) + `}}`,
@@ -99,6 +123,23 @@ func TestReadCapacityOAuthUsage(t *testing.T) {
 			usageBody:      `{"error":"rate limited"}`,
 			wantBilling:    "subscription",
 			wantAccount:    "user@example.com",
+			wantState:      "signed_in",
+			wantKnown:      true,
+			wantAvailable:  true,
+			wantAPICalled:  true,
+		},
+		{
+			name:           "failed auth status with fresh oauth usage marks identity unknown",
+			authStatusFail: true,
+			credsJSON:      `{"claudeAiOauth":{"accessToken":"tok-file","expiresAt":` + jsonInt(validExpiry) + `}}`,
+			usageStatus:    http.StatusOK,
+			usageBody:      `{"five_hour":{"utilization":73.5,"resets_at":"` + reset5h + `"},"seven_day":{"utilization":81,"resets_at":"` + reset7d + `"}}`,
+			wantBilling:    "subscription",
+			wantAccount:    "",
+			wantState:      "unknown",
+			wantKnown:      false,
+			want5h:         floatPtr(73.5),
+			wantWeekly:     floatPtr(81),
 			wantAvailable:  true,
 			wantAPICalled:  true,
 		},
@@ -118,9 +159,22 @@ func TestReadCapacityOAuthUsage(t *testing.T) {
 			defer server.Close()
 
 			configDir := t.TempDir()
-			var readKeychain func(context.Context, string) ([]byte, error)
+			var (
+				optConfigDir string
+				optHomeDir   string
+				readKeychain func(context.Context, string) ([]byte, error)
+			)
+			if tt.useHomeDir {
+				optHomeDir = configDir
+			} else {
+				optConfigDir = configDir
+			}
 			if tt.useKeychain {
-				wantService := claudeKeychainServiceName(configDir, true)
+				wantService := "Claude Code-credentials"
+				if !tt.useHomeDir {
+					sum := sha256.Sum256([]byte(configDir))
+					wantService = "Claude Code-credentials-" + hex.EncodeToString(sum[:])[:8]
+				}
 				readKeychain = func(_ context.Context, service string) ([]byte, error) {
 					if service != wantService {
 						return nil, errors.New("unexpected keychain service")
@@ -140,8 +194,10 @@ func TestReadCapacityOAuthUsage(t *testing.T) {
 			t.Cleanup(client.CloseIdleConnections)
 
 			backend, err := NewAgentBackend(Options{
-				CommandFactoryWithArgs: authStatusCmd(tt.authStatusJSON),
-				ConfigDir:              configDir,
+				CommandFactoryWithArgs: authStatusCmd(tt.authStatusJSON, tt.authStatusFail),
+				ConfigDir:              optConfigDir,
+				HomeDir:                optHomeDir,
+				IgnoreAmbientConfigDir: tt.useHomeDir,
 				UsageURL:               server.URL,
 				HTTPClient:             client,
 				ReadKeychain:           readKeychain,
@@ -171,6 +227,9 @@ func TestReadCapacityOAuthUsage(t *testing.T) {
 			}
 			if obs.AccountLabel != tt.wantAccount {
 				t.Fatalf("AccountLabel = %q, want %q", obs.AccountLabel, tt.wantAccount)
+			}
+			if tt.wantState != "" && (obs.AccountState != tt.wantState || obs.AccountKnown != tt.wantKnown) {
+				t.Fatalf("AccountState/AccountKnown = (%q, %v), want (%q, %v)", obs.AccountState, obs.AccountKnown, tt.wantState, tt.wantKnown)
 			}
 			if obs.Status.Available != tt.wantAvailable {
 				t.Fatalf("Status.Available = %v, want %v", obs.Status.Available, tt.wantAvailable)

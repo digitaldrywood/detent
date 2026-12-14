@@ -15,6 +15,13 @@ import (
 	"github.com/digitaldrywood/detent/internal/workspace"
 )
 
+func (r *Runner) currentBuildCache() *toolcache.Managed {
+	if r.buildCacheSource != nil {
+		return r.buildCacheSource()
+	}
+	return r.buildCache
+}
+
 func (r *Runner) WorkerCommandContext(ctx context.Context, req RunRequest) context.Context {
 	ctx = bindSessionExecution(ctx, r.store, req.Execution)
 	ctx = workspace.WithAttemptWorkspace(ctx, req.AttemptWorkspace)
@@ -26,7 +33,7 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (result RunResult, err
 		ctx = context.Background()
 	}
 	ctx = gobudget.WithContext(ctx, r.currentGoBudget())
-	ctx = r.buildCache.WithContext(ctx)
+	ctx = r.currentBuildCache().WithContext(ctx)
 	ctx = r.WorkerCommandContext(ctx, req)
 	ctx = r.withCacheWaitObserver(ctx, req)
 	ctx = gotestreceipt.WithContext(ctx, r.goTestReceipts)
@@ -43,7 +50,7 @@ func (r *Runner) ReapWorkspace(ctx context.Context, issue connector.Issue) (resu
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	ctx = r.buildCache.WithContext(ctx)
+	ctx = r.currentBuildCache().WithContext(ctx)
 	ctx = r.withCacheWaitObserver(ctx, RunRequest{Issue: issue})
 	ctx = r.withValidationProcessOwner(ctx, issue, 0)
 	return r.reapWorkspace(ctx, issue)
@@ -53,7 +60,7 @@ func (r *Runner) ReconcileWorkspaces(ctx context.Context, activeIssues []connect
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	ctx = r.buildCache.WithContext(ctx)
+	ctx = r.currentBuildCache().WithContext(ctx)
 	ctx = r.withValidationProcessOwner(ctx, connector.Issue{}, 0)
 	return r.reconcileWorkspaces(ctx, activeIssues)
 }
@@ -79,7 +86,7 @@ func (r *Runner) Validate(ctx context.Context, req ValidatorRequest) (result gat
 	}
 	ctx = bindSessionExecution(ctx, r.store, req.usageExecution)
 	ctx = gobudget.WithContext(ctx, r.currentGoBudget())
-	ctx = r.buildCache.WithContext(ctx)
+	ctx = r.currentBuildCache().WithContext(ctx)
 	ctx = r.withCacheWaitObserver(ctx, RunRequest{Issue: req.Issue})
 	ctx = r.withValidationProcessOwner(ctx, req.Issue, 0)
 	ctx = gotestreceipt.WithContext(ctx, r.goTestReceipts)
@@ -92,7 +99,7 @@ func (r *Runner) Audit(ctx context.Context, req SecurityAuditRequest) (result Se
 	}
 	ctx = bindSessionExecution(ctx, r.store, req.usageExecution)
 	ctx = gobudget.WithContext(ctx, r.currentGoBudget())
-	ctx = r.buildCache.WithContext(ctx)
+	ctx = r.currentBuildCache().WithContext(ctx)
 	ctx = r.withCacheWaitObserver(ctx, RunRequest{Issue: req.Issue})
 	ctx = r.withValidationProcessOwner(ctx, req.Issue, 0)
 	return r.audit(ctx, req)

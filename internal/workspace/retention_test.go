@@ -1208,6 +1208,187 @@ func TestAttemptWorkspaceRetention(t *testing.T) {
 			t.Fatalf("stale worktree was not pruned by SweepRetention: %s", after)
 		}
 	})
+	t.Run("attempt-scoped landing worktrees and orphan dirs", func(t *testing.T) {
+		t.Parallel()
+		for _, test := range []struct {
+			name        string
+			kind        string
+			age         time.Duration
+			activeIssue bool
+			activePath  bool
+			liveProcess bool
+			otherOrg    bool
+			unscoped    bool
+			wantRemoved bool
+		}{
+			{name: "abandoned staging landing worktree removed", kind: "staging", age: 2 * time.Hour, wantRemoved: true},
+			{name: "abandoned audit landing worktree removed", kind: "audit", age: 2 * time.Hour, wantRemoved: true},
+			{name: "abandoned detached landing worktree removed", kind: "detached", age: 2 * time.Hour, wantRemoved: true},
+			{name: "abandoned orphan staging landing dir removed", kind: "orphan", age: 2 * time.Hour, wantRemoved: true},
+			{name: "orphan dir belonging to foreign git repo preserved", kind: "foreign-repo", age: 2 * time.Hour},
+			{name: "orphan dir belonging to foreign bare git repo preserved", kind: "foreign-bare", age: 2 * time.Hour},
+			{name: "orphan dir belonging to foreign git worktree preserved", kind: "foreign-worktree", age: 2 * time.Hour},
+			{name: "recent staging landing worktree preserved", kind: "staging", age: 30 * time.Minute},
+			{name: "active attempt issue preserves staging landing worktree", kind: "staging", age: 2 * time.Hour, activeIssue: true},
+			{name: "active attempt path preserves audit landing worktree", kind: "audit", age: 2 * time.Hour, activePath: true},
+			{name: "live process preserves staging landing worktree and permissions", kind: "staging", age: 2 * time.Hour, liveProcess: true},
+			{name: "other organization staging landing worktree preserved", kind: "staging", age: 2 * time.Hour, otherOrg: true},
+			{name: "unscoped request preserves staging landing worktree", kind: "staging", age: 2 * time.Hour, unscoped: true},
+		} {
+			t.Run(test.name, func(t *testing.T) {
+				t.Parallel()
+				backend := retentionBackend(t)
+				org := "org_first"
+				if test.otherOrg {
+					org = "org_second"
+				}
+				attempt := AttemptWorkspace{Organization: org, Project: "prj_example", Attempt: "attempt_55555555555555555555555555555555"}
+				issue := Issue{ProjectID: "prj_example", ID: "wi_land", Identifier: "prj_example#55", AttemptWorkspace: attempt}
+				key := workspaceIssueKey(issue)
+				var path string
+				switch test.kind {
+				case "staging":
+					path = filepath.Join(backend.root, "landing-"+key)
+				case "audit":
+					path = filepath.Join(backend.root, "landing-audit-"+key)
+				case "detached":
+					head := strings.TrimSpace(runGit(t, backend.sourceRoot, "rev-parse", "HEAD"))
+					path = filepath.Join(backend.root, ".detent", "landing", head, key)
+					if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+						t.Fatal(err)
+					}
+				case "orphan", "foreign-repo", "foreign-bare", "foreign-worktree":
+					path = filepath.Join(backend.root, "landing-"+key)
+				default:
+					t.Fatalf("unknown kind %q", test.kind)
+				}
+				switch test.kind {
+				case "orphan":
+					retentionFixture(t, filepath.Join(path, "residual.txt"), now.Add(-test.age))
+				case "foreign-repo":
+					if err := os.MkdirAll(path, 0o700); err != nil {
+						t.Fatal(err)
+					}
+					runGit(t, path, "init")
+					retentionFixture(t, filepath.Join(path, "foreign.txt"), now.Add(-test.age))
+				case "foreign-bare":
+					if err := os.MkdirAll(path, 0o700); err != nil {
+						t.Fatal(err)
+					}
+					runGit(t, path, "init", "--bare")
+				case "foreign-worktree":
+					foreignSource := initSourceRepo(t)
+					runGit(t, foreignSource, "worktree", "add", "--detach", path, "HEAD")
+				default:
+					runGit(t, backend.sourceRoot, "worktree", "add", "--detach", path, "HEAD")
+				}
+				var roDir, roFile string
+				if test.liveProcess {
+					roDir = filepath.Join(path, "ro-dir")
+					roFile = filepath.Join(roDir, "locked.txt")
+					if err := os.MkdirAll(roDir, 0o700); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(roFile, []byte("keep"), 0o400); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Chmod(roDir, 0o500); err != nil {
+						t.Fatal(err)
+					}
+					t.Cleanup(func() {
+						_ = os.Chmod(roDir, 0o700)
+						_ = os.Chmod(roFile, 0o600)
+					})
+				}
+				if err := os.Chtimes(path, now.Add(-test.age), now.Add(-test.age)); err != nil {
+					t.Fatal(err)
+				}
+				backend.scanWorkspacePaths = func(_ context.Context, scanned string) ([]int, error) {
+					if test.liveProcess && scanned == path {
+						return []int{4242}, nil
+					}
+					return nil, nil
+				}
+				request := RetentionRequest{Now: now}
+				if !test.unscoped {
+					request.Organization = "org_first"
+					request.Project = "prj_example"
+				}
+				if test.activeIssue {
+					request.Active = []Issue{issue}
+				}
+				if test.activePath {
+					request.ActivePaths = []string{path}
+				}
+				totals, err := backend.SweepRetention(t.Context(), request)
+				if err != nil {
+					t.Fatalf("SweepRetention() error = %v", err)
+				}
+				_, statErr := os.Stat(path)
+				if errors.Is(statErr, fs.ErrNotExist) != test.wantRemoved {
+					t.Fatalf("removed=%v statErr=%v wantRemoved=%v totals=%+v", errors.Is(statErr, fs.ErrNotExist), statErr, test.wantRemoved, totals)
+				}
+				if test.liveProcess {
+					dirInfo, err := os.Stat(roDir)
+					if err != nil {
+						t.Fatalf("stat roDir: %v", err)
+					}
+					if perm := dirInfo.Mode().Perm(); perm != 0o500 {
+						t.Fatalf("live worktree dir permissions mutated before process check: got %o, want 500", perm)
+					}
+					fileInfo, err := os.Stat(roFile)
+					if err != nil {
+						t.Fatalf("stat roFile: %v", err)
+					}
+					if perm := fileInfo.Mode().Perm(); perm != 0o400 {
+						t.Fatalf("live worktree file permissions mutated before process check: got %o, want 400", perm)
+					}
+				}
+				wantCount := 0
+				if test.wantRemoved {
+					wantCount = 1
+				}
+				if totals.Landing.Count != wantCount {
+					t.Fatalf("totals.Landing.Count = %d, want %d", totals.Landing.Count, wantCount)
+				}
+			})
+		}
+	})
+	t.Run("landing sweep bounds work per batch and advances cursor", func(t *testing.T) {
+		t.Parallel()
+		backend := retentionBackend(t)
+		var paths []string
+		for i := range 2 {
+			attempt := AttemptWorkspace{Organization: "org_first", Project: "prj_example", Attempt: fmt.Sprintf("attempt_%032x", 6000+i)}
+			issue := Issue{ProjectID: "prj_example", ID: fmt.Sprintf("wi_batch_%d", i), Identifier: fmt.Sprintf("prj_example#%d", 600+i), AttemptWorkspace: attempt}
+			path := filepath.Join(backend.root, "landing-"+workspaceIssueKey(issue))
+			runGit(t, backend.sourceRoot, "worktree", "add", "--detach", path, "HEAD")
+			if err := os.Chtimes(path, now.Add(-2*time.Hour), now.Add(-2*time.Hour)); err != nil {
+				t.Fatal(err)
+			}
+			paths = append(paths, path)
+		}
+		req := RetentionRequest{Now: now, Organization: "org_first", Project: "prj_example"}
+		totals1, err := backend.SweepRetention(WithCleanupBatch(t.Context(), 1), req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if totals1.Landing.Count != 1 {
+			t.Fatalf("first sweep Landing.Count = %d, want 1", totals1.Landing.Count)
+		}
+		totals2, err := backend.SweepRetention(WithCleanupBatch(t.Context(), 1), req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if totals2.Landing.Count != 1 {
+			t.Fatalf("second sweep Landing.Count = %d, want 1", totals2.Landing.Count)
+		}
+		for _, path := range paths {
+			if _, err := os.Stat(path); !errors.Is(err, fs.ErrNotExist) {
+				t.Fatalf("landing worktree %s remained after two bounded sweeps: %v", path, err)
+			}
+		}
+	})
 }
 func TestExecutionScratchSharesBoundaryAcrossProjects(t *testing.T) {
 	if os.Geteuid() < 0 {

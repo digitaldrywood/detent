@@ -15,6 +15,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/agentidentity"
 	"github.com/digitaldrywood/detent/internal/backendcapacity"
 	"github.com/digitaldrywood/detent/internal/procgroup"
+	"github.com/digitaldrywood/detent/internal/providercapacity"
 	"github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/sessiontimeout"
 )
@@ -304,6 +305,13 @@ func (a Account) BillingBasis() string {
 	default:
 		return "unknown"
 	}
+}
+
+func (a Account) AccountState() string {
+	if strings.TrimSpace(a.Email) != "" || strings.TrimSpace(a.Type) != "" {
+		return "signed_in"
+	}
+	return "signed_out"
 }
 
 type UpdateHandler func(Update) error
@@ -723,6 +731,7 @@ func (s *AppServer) ReadCapacity(ctx context.Context) (observation runner.Capaci
 	}
 	observation.Billing = account.BillingBasis()
 	observation.AccountLabel = account.Email
+	observation.AccountState = account.AccountState()
 	observation.AccountKnown = true
 	if !account.SubscriptionBased() {
 		return observation, runner.ErrCapacityReadUnsupported
@@ -783,7 +792,9 @@ func (s *AppServer) account(ctx context.Context, transport Transport) (account A
 	if response.Account != nil {
 		account.Type = strings.TrimSpace(response.Account.Type)
 		account.PlanType = strings.TrimSpace(response.Account.PlanType)
-		account.Email = strings.TrimSpace(response.Account.Email)
+		if email := strings.TrimSpace(response.Account.Email); providercapacity.ValidAccountEmail(email) {
+			account.Email = email
+		}
 	}
 	return account, nil
 }

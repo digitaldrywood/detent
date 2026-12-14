@@ -665,7 +665,7 @@ func (s *session) LeaseMutationReservation(ctx context.Context, id tracker.Lease
 		return claimstore.ProviderReservation{}, corestore.ErrNotFound
 	}
 	h := rows[0].ProviderReservation
-	report := providercapacity.Report{Provider: h.Provider, Backend: h.Backend, AccountAlias: h.AccountAlias, AccountLabel: h.AccountLabel, SharedAccountAlias: h.SharedAccountAlias, Billing: h.Billing, MaxConcurrent: int(h.MaxConcurrent), Availability: h.Availability, ObservedAt: h.ObservedAt, Models: []string{}, ModelDetails: []providercapacity.ModelDetail{}, UsageWindows: []providercapacity.UsageWindow{}}
+	report := providercapacity.Report{Provider: h.Provider, Backend: h.Backend, AccountAlias: h.AccountAlias, AccountLabel: h.AccountLabel, AccountState: h.AccountState, SharedAccountAlias: h.SharedAccountAlias, Billing: h.Billing, MaxConcurrent: int(h.MaxConcurrent), Availability: h.Availability, ObservedAt: h.ObservedAt, Models: []string{}, ModelDetails: []providercapacity.ModelDetail{}, UsageWindows: []providercapacity.UsageWindow{}}
 	if h.ResetAt != nil {
 		report.ResetAt = *h.ResetAt
 	}

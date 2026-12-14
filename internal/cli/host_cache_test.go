@@ -28,6 +28,7 @@ func TestProjectCacheStartupWaitsForPreviousRunner(t *testing.T) {
 		name             string
 		workers          []runnerauth.AttemptWorker
 		retiring         []runnerauth.AttemptTermination
+		ownedAttempts    map[string]struct{}
 		workerErr        error
 		providersStopped bool
 		wantError        bool
@@ -36,16 +37,19 @@ func TestProjectCacheStartupWaitsForPreviousRunner(t *testing.T) {
 		{name: "verified prior worker has exited", workers: []runnerauth.AttemptWorker{{AttemptID: "attempt_example"}}, providersStopped: true},
 		{name: "prior worker is still live", workers: []runnerauth.AttemptWorker{{AttemptID: "attempt_example"}}, workerErr: errors.New("worker still live"), wantError: true},
 		{name: "provider outlived its worker", retiring: []runnerauth.AttemptTermination{{AttemptID: "attempt_example"}}, wantError: true},
+		{name: "current runner native worker is skipped", workers: []runnerauth.AttemptWorker{{AttemptID: "attempt_current"}}, ownedAttempts: map[string]struct{}{"attempt_current": {}}, workerErr: errors.New("worker still live")},
+		{name: "prior worker still fails alongside current runner worker", workers: []runnerauth.AttemptWorker{{AttemptID: "attempt_current"}, {AttemptID: "attempt_example"}}, ownedAttempts: map[string]struct{}{"attempt_current": {}}, workerErr: errors.New("worker still live"), wantError: true},
+		{name: "pending termination is never skipped", retiring: []runnerauth.AttemptTermination{{AttemptID: "attempt_example"}}, ownedAttempts: map[string]struct{}{"attempt_example": {}}, wantError: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			err := verifyCacheWorkers(t.Context(), func(context.Context, string) (runnerauth.AttemptWorkerPage, error) {
+			err := verifyCacheWorkersWithOwned(t.Context(), func(context.Context, string) (runnerauth.AttemptWorkerPage, error) {
 				return runnerauth.AttemptWorkerPage{Workers: test.workers, PendingTerminations: test.retiring}, nil
 			}, func(_ context.Context, attempt string) (bool, error) {
 				if attempt != "attempt_example" {
 					t.Fatalf("unexpected provider attempt %q", attempt)
 				}
 				return test.providersStopped, nil
-			}, func(tracker.NativeAttemptWorker) error { return test.workerErr })
+			}, func(tracker.NativeAttemptWorker) error { return test.workerErr }, test.ownedAttempts)
 			if (err != nil) != test.wantError {
 				t.Fatalf("project cache startup = %v, want refusal=%t", err, test.wantError)
 			}
@@ -130,7 +134,7 @@ func TestRunnerPressureReclaimsInactiveCache(t *testing.T) {
 	}
 	var scan inactiveBuildCaches
 	t.Cleanup(func() { _ = scan.close() })
-	cache := &runnerBuildCache{cache: current, root: root, inactive: &scan}
+	cache := newRunnerBuildCache(current, root, &scan)
 	volume := func(string) (uint64, uint64, error) {
 		if _, err := os.Stat(retiredEntry); errors.Is(err, os.ErrNotExist) {
 			return 3000, 10000, nil
@@ -177,7 +181,7 @@ func TestRunnerPressureReclaimsCurrentCacheAfterRelease(t *testing.T) {
 	}
 	var scan inactiveBuildCaches
 	t.Cleanup(func() { _ = scan.close() })
-	cache := &runnerBuildCache{cache: managed, root: root, inactive: &scan}
+	cache := newRunnerBuildCache(managed, root, &scan)
 	volume := func(string) (uint64, uint64, error) {
 		_, err := os.Stat(entry)
 		if errors.Is(err, os.ErrNotExist) {
@@ -344,7 +348,7 @@ func TestRunnerBuildCacheMaintenanceResumesDispatch(t *testing.T) {
 				t.Fatalf("first dispatch: %t %v", acquired, err)
 			}
 			defer gate.Release(first)
-			managed := &runnerBuildCache{cache: cache, root: root}
+			managed := newRunnerBuildCache(cache, root, nil)
 			workspace := root
 			if tt.separateVolume {
 				workspace = filepath.Join(t.TempDir(), "workspace")
@@ -765,7 +769,7 @@ func TestRunnerBuildCacheSelection(t *testing.T) {
 			if err != nil || cache == nil || filepath.Dir(cache.root) != wantNamespace {
 				t.Fatalf("cache=%+v err=%v, want project directory under %s", cache, err, wantNamespace)
 			}
-			environment := toolcache.ManagedEnvironment(cache.cache.WithContext(t.Context()))
+			environment := toolcache.ManagedEnvironment(cache.current().WithContext(t.Context()))
 			if environment["GOCACHE"] != cache.root || !strings.Contains(environment["GOCACHEPROG"], toolcache.ProgramArgument) {
 				t.Fatalf("worker cache environment = %v", environment)
 			}
@@ -779,7 +783,7 @@ func TestRunnerBuildCacheSelection(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			secondEnvironment := toolcache.ManagedEnvironment(secondCache.cache.WithContext(t.Context()))
+			secondEnvironment := toolcache.ManagedEnvironment(secondCache.current().WithContext(t.Context()))
 			if secondEnvironment["GOCACHE"] == environment["GOCACHE"] {
 				t.Fatal("distinct Hub projects share a writable Go build cache")
 			}
@@ -811,7 +815,7 @@ func TestRunnerBuildCacheSelection(t *testing.T) {
 					if err != nil || participant == nil || participant.root != cache.root {
 						t.Fatalf("runner identity could not share cache: cache=%+v err=%v", participant, err)
 					}
-					environment := toolcache.ManagedEnvironment(participant.cache.WithContext(t.Context()))
+					environment := toolcache.ManagedEnvironment(participant.current().WithContext(t.Context()))
 					if environment["GOCACHE"] != cache.root || !strings.Contains(environment["GOCACHEPROG"], toolcache.ProgramArgument) {
 						t.Fatalf("participant cache program missing: %v", environment)
 					}
@@ -846,5 +850,335 @@ func TestRunnerBuildCacheSelection(t *testing.T) {
 				t.Fatalf("previous managed cache created: %v", err)
 			}
 		})
+	}
+}
+
+func TestRunnerBuildCacheRecoversAfterStartupRefusal(t *testing.T) {
+	if !managedProjectCacheSupported {
+		t.Skip("managed project caches require Unix ownership checks")
+	}
+	for _, tc := range []struct {
+		name               string
+		activeCurrentLease bool
+		activeCurrentRun   bool
+	}{
+		{name: "idle runner recovers after prior providers stop"},
+		{name: "busy runner recovers while holding its own native lease and attempt", activeCurrentLease: true, activeCurrentRun: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base := t.TempDir()
+			nativeRoot := filepath.Join(base, "native-go-build")
+			if err := os.MkdirAll(filepath.Join(nativeRoot, "00"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(nativeRoot, "README"), nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			nativeEntry := filepath.Join(nativeRoot, "00", strings.Repeat("b", 64)+"-d")
+			if err := os.WriteFile(nativeEntry, make([]byte, 2048), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			old := time.Now().Add(-26 * time.Hour)
+			if err := os.Chtimes(nativeEntry, old, old); err != nil {
+				t.Fatal(err)
+			}
+
+			namespace := filepath.Join(base, "project-go-cache")
+			inactiveRoot := filepath.Join(namespace, strings.Repeat("1", 64))
+			if _, err := toolcache.NewManaged(t.Context(), inactiveRoot, filepath.Join(base, "identity")); err != nil {
+				t.Fatal(err)
+			}
+			inactiveEntry := filepath.Join(inactiveRoot, "00", strings.Repeat("c", 64)+"-d")
+			if err := os.MkdirAll(filepath.Dir(inactiveEntry), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(inactiveEntry, make([]byte, 2048), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			projectOneRoot := filepath.Join(namespace, strings.Repeat("2", 64))
+			projectTwoRoot := filepath.Join(namespace, strings.Repeat("3", 64))
+
+			priorStopped := false
+			verifyCalls := 0
+			var seenOwnership cacheStartupOwnership
+			verifier := &cacheStartupVerifier{
+				verify: func(_ context.Context, ownership cacheStartupOwnership, _ *cacheStartupProgress, _ int) error {
+					verifyCalls++
+					seenOwnership = ownership
+					if !priorStopped {
+						return errors.New("prior cache rollout providers are still active or unverified")
+					}
+					if tc.activeCurrentLease {
+						if _, ok := ownership.leases["lease_current"]; !ok {
+							return errors.New("missing current runner lease ownership")
+						}
+					}
+					if tc.activeCurrentRun {
+						if _, ok := ownership.attempts["attempt_current"]; !ok {
+							return errors.New("missing current runner attempt ownership")
+						}
+					}
+					return nil
+				},
+				leases: func() map[tracker.LeaseID]struct{} {
+					if !tc.activeCurrentLease {
+						return nil
+					}
+					return map[tracker.LeaseID]struct{}{"lease_current": {}}
+				},
+			}
+
+			if verifier.tryVerify(t.Context(), true) {
+				t.Fatal("initial startup verification unexpectedly succeeded")
+			}
+			if verifier.verified.Load() {
+				t.Fatal("verifier latched verified after initial failure")
+			}
+
+			var scan inactiveBuildCaches
+			t.Cleanup(func() { _ = scan.close() })
+
+			makeProjectCache := func(root string) *runnerBuildCache {
+				return &runnerBuildCache{
+					inactive:          &scan,
+					inactiveNamespace: func() (string, error) { return namespace, nil },
+					startup:           verifier,
+					resolveNative:     func(context.Context) (toolcache.Paths, error) { return toolcache.Paths{Build: nativeRoot}, nil },
+					activate: func(ctx context.Context) (*toolcache.Managed, string, error) {
+						if !verifier.tryVerify(ctx, false) {
+							return nil, "", errNativeBuildCache
+						}
+						managed, err := toolcache.NewManaged(ctx, root, filepath.Join(base, "identity"))
+						if err != nil {
+							return nil, "", err
+						}
+						return managed, root, nil
+					},
+				}
+			}
+
+			projectOne := makeProjectCache(projectOneRoot)
+			projectTwo := makeProjectCache(projectTwoRoot)
+
+			releaseAttempt := func() {}
+			if tc.activeCurrentRun {
+				releaseAttempt = projectOne.trackAttempt("attempt_current")
+			}
+			defer releaseAttempt()
+
+			volume := func(string) (uint64, uint64, error) {
+				if _, err := os.Stat(inactiveEntry); errors.Is(err, os.ErrNotExist) {
+					return 3000, 10000, nil
+				}
+				return 500, 10000, nil
+			}
+			if err := projectOne.trimForVolume(t.Context(), toolcache.Policy{MaxBytes: 4000}, time.Now(), volume); err != nil {
+				t.Fatalf("native fallback trim failed: %v", err)
+			}
+			if projectOne.current() != nil {
+				t.Fatal("managed cache activated before prior providers stopped")
+			}
+			if _, err := os.Stat(nativeEntry); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("native fallback did not evict under disk pressure: %v", err)
+			}
+			if _, err := os.Stat(inactiveEntry); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("native fallback did not reclaim inactive managed cache under disk pressure: %v", err)
+			}
+			if report := projectOne.observe(); report == nil || report.SizeEvictedBytes != 2048 {
+				t.Fatalf("native fallback report = %+v, want 2048 evicted", report)
+			}
+
+			priorStopped = true
+			if err := projectOne.trimForVolume(t.Context(), toolcache.Policy{MaxBytes: 4000}, time.Now(), func(string) (uint64, uint64, error) { return 5000, 10000, nil }); err != nil {
+				t.Fatalf("recovery trim failed: %v", err)
+			}
+			if projectOne.current() == nil {
+				t.Fatal("project one did not activate managed cache after prior providers stopped")
+			}
+			if projectOne.root != projectOneRoot {
+				t.Fatalf("project one root = %q, want %q", projectOne.root, projectOneRoot)
+			}
+			if !verifier.verified.Load() {
+				t.Fatal("verifier did not latch verified after recovery")
+			}
+			callsAfterFirstRecovery := verifyCalls
+			if tc.activeCurrentLease {
+				if _, ok := seenOwnership.leases["lease_current"]; !ok {
+					t.Fatalf("ownership leases = %v, want lease_current", seenOwnership.leases)
+				}
+			}
+			if tc.activeCurrentRun {
+				if _, ok := seenOwnership.attempts["attempt_current"]; !ok {
+					t.Fatalf("ownership attempts = %v, want attempt_current", seenOwnership.attempts)
+				}
+			}
+
+			if err := projectTwo.trimForVolume(t.Context(), toolcache.Policy{MaxBytes: 4000}, time.Now(), func(string) (uint64, uint64, error) { return 5000, 10000, nil }); err != nil {
+				t.Fatalf("project two recovery trim failed: %v", err)
+			}
+			if projectTwo.current() == nil {
+				t.Fatal("project two did not activate managed cache after verifier latched")
+			}
+			if verifyCalls != callsAfterFirstRecovery {
+				t.Fatalf("verify called %d times after latch, want %d", verifyCalls, callsAfterFirstRecovery)
+			}
+		})
+	}
+}
+
+func TestCacheStartupVerificationResumesAcrossBoundedTicks(t *testing.T) {
+	t.Parallel()
+	pages := map[string]runnerauth.AttemptWorkerPage{
+		"": {
+			Workers: []runnerauth.AttemptWorker{
+				{AttemptID: "attempt_1"},
+				{AttemptID: "attempt_2"},
+				{AttemptID: "attempt_3"},
+			},
+			PendingTerminations: []runnerauth.AttemptTermination{
+				{AttemptID: "attempt_4"},
+			},
+			Next: "page_2",
+		},
+		"page_2": {
+			Workers: []runnerauth.AttemptWorker{
+				{AttemptID: "attempt_5"},
+				{AttemptID: "attempt_6"},
+			},
+		},
+	}
+
+	var providerChecks []string
+	var maxCallsPerTick int
+	verifier := &cacheStartupVerifier{
+		budget: 3,
+		verify: func(ctx context.Context, ownership cacheStartupOwnership, progress *cacheStartupProgress, budget int) error {
+			remaining := budget
+			callsThisTick := 0
+			inventory := func(_ context.Context, after string) (runnerauth.AttemptWorkerPage, error) {
+				callsThisTick++
+				return pages[after], nil
+			}
+			providersStopped := func(_ context.Context, attempt string) (bool, error) {
+				callsThisTick++
+				providerChecks = append(providerChecks, attempt)
+				return true, nil
+			}
+			err := verifyCacheWorkersBounded(ctx, inventory, providersStopped, func(tracker.NativeAttemptWorker) error { return nil }, ownership.attempts, progress, &remaining)
+			if callsThisTick > maxCallsPerTick {
+				maxCallsPerTick = callsThisTick
+			}
+			return err
+		},
+	}
+
+	ticks := 0
+	for !verifier.tryVerify(t.Context(), ticks == 0) {
+		ticks++
+		if ticks > 10 {
+			t.Fatalf("bounded startup verification did not converge after %d ticks", ticks)
+		}
+	}
+	ticks++
+
+	if ticks < 3 {
+		t.Fatalf("expected multi-tick bounded progress, completed in %d ticks", ticks)
+	}
+	if maxCallsPerTick > 3 {
+		t.Fatalf("tick exceeded RPC budget: max=%d want<=3", maxCallsPerTick)
+	}
+	wantChecks := []string{"attempt_1", "attempt_2", "attempt_3", "attempt_4", "attempt_5", "attempt_6"}
+	if len(providerChecks) != len(wantChecks) {
+		t.Fatalf("provider checks = %v, want %v", providerChecks, wantChecks)
+	}
+	for i, want := range wantChecks {
+		if providerChecks[i] != want {
+			t.Fatalf("provider check[%d] = %q, want %q (all=%v)", i, providerChecks[i], want, providerChecks)
+		}
+	}
+	if !verifier.verified.Load() {
+		t.Fatal("verifier did not latch verified after completing bounded ticks")
+	}
+	if len(verifier.progress.verifiedIDs) != 0 || verifier.progress.after != "" {
+		t.Fatalf("progress not reset after completion: %+v", verifier.progress)
+	}
+}
+
+func TestRunnerBuildCacheActivationDoesNotHoldLocksDuringNetwork(t *testing.T) {
+	if !managedProjectCacheSupported {
+		t.Skip("managed project caches require Unix ownership checks")
+	}
+	base := t.TempDir()
+	nativeRoot := filepath.Join(base, "native-go-build")
+	if err := os.MkdirAll(nativeRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(nativeRoot, "README"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	managedRoot := filepath.Join(base, "project-go-cache", strings.Repeat("4", 64))
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	t.Cleanup(func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	})
+
+	verifier := &cacheStartupVerifier{
+		verify: func(_ context.Context, _ cacheStartupOwnership, _ *cacheStartupProgress, _ int) error {
+			close(entered)
+			<-release
+			return nil
+		},
+	}
+
+	cache := &runnerBuildCache{
+		startup:       verifier,
+		resolveNative: func(context.Context) (toolcache.Paths, error) { return toolcache.Paths{Build: nativeRoot}, nil },
+		activate: func(ctx context.Context) (*toolcache.Managed, string, error) {
+			if !verifier.tryVerify(ctx, false) {
+				return nil, "", errNativeBuildCache
+			}
+			managed, err := toolcache.NewManaged(ctx, managedRoot, filepath.Join(base, "identity"))
+			if err != nil {
+				return nil, "", err
+			}
+			return managed, managedRoot, nil
+		},
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		done <- cache.trimForVolume(t.Context(), toolcache.Policy{MaxBytes: 4000}, time.Now(), func(string) (uint64, uint64, error) { return 5000, 10000, nil })
+	}()
+
+	<-entered
+
+	if verifier.tryVerify(t.Context(), false) {
+		t.Fatal("concurrent tryVerify succeeded while another verification was in flight")
+	}
+	if !cache.mu.TryLock() {
+		t.Fatal("cache.mu was held while activation network verification was in flight")
+	}
+	cache.mu.Unlock()
+
+	if err := cache.trimForVolume(t.Context(), toolcache.Policy{MaxBytes: 4000}, time.Now(), func(string) (uint64, uint64, error) { return 5000, 10000, nil }); err != nil {
+		t.Fatalf("concurrent native maintenance blocked or failed while activation was in flight: %v", err)
+	}
+	if cache.observe() == nil {
+		t.Fatal("concurrent native maintenance did not run while activation was in flight")
+	}
+
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatalf("activation trim failed: %v", err)
+	}
+	if cache.current() == nil {
+		t.Fatal("managed cache did not activate after verification unblocked")
 	}
 }

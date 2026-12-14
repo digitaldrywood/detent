@@ -374,6 +374,15 @@ func (s *Session) Run(ctx context.Context) (resultErr error) {
 		reason = workspacesession.ReasonWorktreeMissing
 		return fmt.Errorf("open workspace exec: %w", err)
 	}
+	if s.config.Support.TerminalIsolation() == workspacesession.IsolationSandbox &&
+		workspaceterminal.AvailableIsolation() == workspacesession.IsolationSandbox {
+		wrap, err := workspaceterminal.SandboxCommandWrapper(path)
+		if err != nil {
+			reason = workspacesession.ReasonCheckoutFailed
+			return fmt.Errorf("confine workspace exec: %w", err)
+		}
+		runner.SetCommandWrapper(wrap)
+	}
 	s.path, s.exec = path, runner
 
 	// The heartbeat starts before anything runs in the worktree, so a long

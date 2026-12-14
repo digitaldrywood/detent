@@ -132,15 +132,16 @@ export function deduplicateProviderCapacities(capacities: readonly ProviderCapac
     const aliasKey = (entry.shared_account_alias || entry.account_alias).trim().toLowerCase();
     const labelKey = entry.account_label?.trim().toLowerCase() ?? "";
     let identityKey: string;
-    if (labelKey) {
+    if (entry.account_state === "signed_out") {
+      identityKey = `${providerKey}::signed_out:${aliasKey}:${entry.backend.trim()}`;
+    } else if (labelKey) {
       identityKey = `${providerKey}::label:${labelKey}`;
+    } else if (entry.account_state === "unknown" || entry.account_state === "signed_in") {
+      identityKey = `${providerKey}::${entry.account_state}:${aliasKey}:${entry.backend.trim()}`;
     } else {
       const labels = labelsByProviderAlias.get(`${providerKey}::${aliasKey}`);
-      if (labels?.size === 1) {
-        const [onlyLabel] = labels;
-        identityKey = `${providerKey}::label:${onlyLabel}`;
-      } else if (labels && labels.size > 1) {
-        identityKey = `${providerKey}::ambiguous:${aliasKey}:${entry.backend.trim()}`;
+      if (labels && labels.size > 0) {
+        identityKey = `${providerKey}::unlabeled:${aliasKey}:${entry.backend.trim()}`;
       } else {
         identityKey = `${providerKey}::unlabeled:${aliasKey}`;
       }
@@ -173,6 +174,10 @@ export function deduplicateProviderCapacities(capacities: readonly ProviderCapac
     const primary = sorted[0]!;
     const aliases = [...new Set(sorted.map((item) => item.backend).filter((backend) => backend !== primary.backend))];
     const accountLabel = sorted.map((item) => item.account_label?.trim()).find((label): label is string => Boolean(label));
+    const accountState = accountLabel
+      ? "signed_in"
+      : sorted.map((item) => item.account_state).find((state) => state === "signed_out" || state === "signed_in")
+        ?? sorted.map((item) => item.account_state).find((state) => state !== undefined);
     const mergedWindows = new Map<string, UsageWindow>();
     for (const item of sorted) {
       for (const window of item.usage_windows ?? []) {
@@ -195,6 +200,7 @@ export function deduplicateProviderCapacities(capacities: readonly ProviderCapac
         billing,
         observed_at: latestObserved,
         ...(accountLabel ? { account_label: accountLabel } : {}),
+        ...(accountState ? { account_state: accountState } : {}),
         ...(usageWindows.length > 0 ? { usage_windows: usageWindows } : {}),
       },
       aliases,
@@ -408,8 +414,9 @@ export function ProviderCapacityCell({
   const windows = capacity.billing === "api_key" ? [] : capacity.usage_windows ?? [];
   const freshness = providerFreshnessInfo(capacity, current);
 
+  const accountText = accountDisplayText(capacity);
   const summaryParts = [billingLabel(capacity)];
-  if (capacity.account_label) summaryParts.push(capacity.account_label);
+  if (accountText) summaryParts.push(accountText);
   if (aliases.length > 0) summaryParts.push(`${aliases.length === 1 ? "Alias" : "Aliases"}: ${aliases.join(", ")}`);
   const cellAriaLabel = `${capacity.backend} · ${summaryParts.join(" · ")}`;
   const triggerClass = cn(
@@ -425,9 +432,9 @@ export function ProviderCapacityCell({
         </span>
         <span className="text-muted-foreground">{billingLabel(capacity)}</span>
       </div>
-      {capacity.account_label ? (
+      {accountText ? (
         <div className="text-muted-foreground">
-          Account: <span className="text-popover-foreground">{capacity.account_label}</span>
+          Account: <span className="text-popover-foreground">{accountText}</span>
         </div>
       ) : null}
       {aliases.length > 0 ? (
@@ -505,63 +512,103 @@ export function ProviderCapacityCell({
             <span className="max-w-32 truncate text-[11px] text-muted-foreground">{runnerName}</span>
           ) : null}
           {capacity.billing === "api_key" ? (
-            <Link
-              to="/usage"
-              onClick={(event) => event.stopPropagation()}
-              aria-label="View runner-reported API spend in Usage"
-              className="text-muted-foreground hover:underline"
-            >
-              API key
-            </Link>
+            <div className="flex flex-col gap-0.5">
+              {accountText ? (
+                <span
+                  data-provider-account=""
+                  className="max-w-44 truncate text-[11px] leading-tight text-muted-foreground"
+                >
+                  {accountText}
+                </span>
+              ) : null}
+              <Link
+                to="/usage"
+                onClick={(event) => event.stopPropagation()}
+                aria-label="View runner-reported API spend in Usage"
+                className="text-muted-foreground hover:underline"
+              >
+                API key
+              </Link>
+            </div>
           ) : windows.length > 0 ? (
-            <div className="grid grid-cols-[max-content_minmax(1.5rem,4.5rem)_2.25rem_2rem] gap-x-1.5 gap-y-1">
-              {windows.map((window) => {
-                const { stale, unknown, atRisk } = windowStatus(capacity, window, current);
-                const percent = window.percent_used;
-                const displayPercent = percent === undefined ? undefined : Math.round(percent);
-                const elapsed = windowElapsedPercent(window, current);
-                const dimmed = stale || unknown;
-                const tone = usageBarTone(percent, dimmed, elapsed);
-                const usage = `${window.kind.replaceAll("_", " ")} · ${displayPercent === undefined ? "Usage unknown" : `${displayPercent}% used`}${atRisk ? " · At risk" : stale ? " · Stale" : unknown ? " · Unknown" : ""}`;
-                return (
-                  <div
-                    key={window.kind}
-                    data-usage-window={window.kind}
-                    className="col-span-4 grid grid-cols-subgrid items-center text-[11px] leading-tight"
-                  >
-                    <span className="min-w-6 text-muted-foreground/80">{usageWindowShortLabel(window.kind)}</span>
-                    <UsageMeterBar
-                      percent={percent}
-                      displayPercent={displayPercent}
-                      elapsed={elapsed}
-                      tone={tone}
-                      dimmed={dimmed}
-                      usage={usage}
-                      widthClass="w-full"
-                    />
-                    <span className={cn("text-right tabular-nums", TEXT_TONE_CLASSES[tone])}>
-                      {displayPercent === undefined ? "?" : `${displayPercent}%`}
-                    </span>
-                    <span data-reset-countdown="" className="text-right text-muted-foreground/80 tabular-nums">
-                      {window.reset_at ? countdown(window.reset_at, current) : "–"}
-                    </span>
-                  </div>
-                );
-              })}
+            <div className="flex flex-col gap-1">
+              {accountText ? (
+                <span
+                  data-provider-account=""
+                  className="max-w-44 truncate text-[11px] leading-tight text-muted-foreground"
+                >
+                  {accountText}
+                </span>
+              ) : null}
+              <div className="grid grid-cols-[max-content_minmax(1.5rem,4.5rem)_2.25rem_2rem] gap-x-1.5 gap-y-1">
+                {windows.map((window) => {
+                  const { stale, unknown, atRisk } = windowStatus(capacity, window, current);
+                  const percent = window.percent_used;
+                  const displayPercent = percent === undefined ? undefined : Math.round(percent);
+                  const elapsed = windowElapsedPercent(window, current);
+                  const dimmed = stale || unknown;
+                  const tone = usageBarTone(percent, dimmed, elapsed);
+                  const usage = `${window.kind.replaceAll("_", " ")} · ${displayPercent === undefined ? "Usage unknown" : `${displayPercent}% used`}${atRisk ? " · At risk" : stale ? " · Stale" : unknown ? " · Unknown" : ""}`;
+                  return (
+                    <div
+                      key={window.kind}
+                      data-usage-window={window.kind}
+                      className="col-span-4 grid grid-cols-subgrid items-center text-[11px] leading-tight"
+                    >
+                      <span className="min-w-6 text-muted-foreground/80">{usageWindowShortLabel(window.kind)}</span>
+                      <UsageMeterBar
+                        percent={percent}
+                        displayPercent={displayPercent}
+                        elapsed={elapsed}
+                        tone={tone}
+                        dimmed={dimmed}
+                        usage={usage}
+                        widthClass="w-full"
+                      />
+                      <span className={cn("text-right tabular-nums", TEXT_TONE_CLASSES[tone])}>
+                        {displayPercent === undefined ? "?" : `${displayPercent}%`}
+                      </span>
+                      <span data-reset-countdown="" className="text-right text-muted-foreground/80 tabular-nums">
+                        {window.reset_at ? countdown(window.reset_at, current) : "–"}
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
             </div>
           ) : capacity.account_label ? (
-            <span className="max-w-28 truncate text-muted-foreground">{capacity.account_label}</span>
-          ) : (
-            <span className="inline-flex items-center gap-1.5 text-muted-foreground">
-              <span
-                aria-hidden="true"
-                className={cn(
-                  "size-1.5 shrink-0 rounded-full",
-                  capacity.state === "exhausted" || capacity.state === "cooldown" ? "bg-warning" : "bg-success",
-                )}
-              />
-              <span>{capacity.state === "exhausted" ? "Exhausted" : capacity.state === "cooldown" ? "Cooling down" : "Ready"}</span>
+            <span
+              data-provider-account=""
+              className="max-w-44 truncate text-[11px] leading-tight text-muted-foreground"
+            >
+              {capacity.account_label}
             </span>
+          ) : capacity.account_state === "signed_out" ? (
+            <span data-provider-account="" className="inline-flex items-center gap-1.5 text-muted-foreground">
+              <span aria-hidden="true" className="size-1.5 shrink-0 rounded-full bg-warning" />
+              <span>Not signed in</span>
+            </span>
+          ) : (
+            <div className="flex flex-col gap-0.5">
+              {accountText ? (
+                <span
+                  data-provider-account=""
+                  className="max-w-44 truncate text-[11px] leading-tight text-muted-foreground"
+                >
+                  {accountText}
+                </span>
+              ) : null}
+              <span className="inline-flex items-center gap-1.5 text-muted-foreground">
+                <span
+                  aria-hidden="true"
+                  className={cn(
+                    "size-1.5 shrink-0 rounded-full",
+                    capacity.state === "exhausted" || capacity.state === "cooldown" ? "bg-warning" : "bg-success",
+                  )}
+                />
+                <span>{capacity.state === "exhausted" ? "Exhausted" : capacity.state === "cooldown" ? "Cooling down" : "Ready"}</span>
+              </span>
+            </div>
           )}
         </TooltipTrigger>
         <TooltipPopup side="top" className={popupClass}>
@@ -596,6 +643,15 @@ export function ProviderUsage({ capacity, now }: { readonly capacity: ProviderCa
       </li>;
     })}
   </ul>;
+}
+
+export function accountDisplayText(capacity: ProviderCapacity): string | null {
+  const label = capacity.account_label?.trim();
+  if (label) return label;
+  if (capacity.account_state === "signed_out") return "Not signed in";
+  if (capacity.account_state === "unknown") return "Account unknown";
+  if (capacity.account_state === "signed_in") return "Signed in";
+  return null;
 }
 
 export function billingLabel(capacity: ProviderCapacity): string {
