@@ -107,6 +107,13 @@ func (r *Runner) auditSession(ctx context.Context, req SecurityAuditRequest, ver
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if verification && req.usageExecution != nil {
+		if obsErr := r.observeRuntimePhase(ctx, req.usageExecution, req.workAttemptID, req.generation, "security_audit", r.now()); errors.Is(obsErr, ErrExecutionAuthorityUnavailable) {
+			return execution, obsErr
+		} else if obsErr != nil && r.logger != nil {
+			r.logger.Warn("native runtime observation unavailable", "issue_id", req.Issue.ID, "error", obsErr)
+		}
+	}
 	workflow, agentRuntime, _, _ := r.runtimeSnapshot()
 	if req.Issue.IsolationPolicy != nil {
 		ctx = isolation.WithPolicy(ctx, *req.Issue.IsolationPolicy)

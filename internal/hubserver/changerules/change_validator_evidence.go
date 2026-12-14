@@ -231,6 +231,9 @@ func validLandingAuditRuntime(current tracker.NativeRunData) bool {
 	case "merging":
 		return true
 	case "security_audit", "finalizing":
+		if current.Runtime.LandingEntered {
+			return true
+		}
 		for _, phase := range current.Runtime.Phases {
 			if phase.Name == "merging" {
 				return true

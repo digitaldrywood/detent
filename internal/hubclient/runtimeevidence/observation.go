@@ -26,6 +26,9 @@ func Merge(previous *tracker.NativeRuntimeObservation, observation tracker.Nativ
 		}
 		observation.PhasesDropped = previous.PhasesDropped
 		observation.Phases = append([]tracker.NativePhase(nil), previous.Phases...)
+		if previous.LandingEntered || previous.Phase == "merging" {
+			observation.LandingEntered = true
+		}
 		if observation.Phase == "" {
 			observation.Phase = previous.Phase
 		}
@@ -71,6 +74,16 @@ func Merge(previous *tracker.NativeRuntimeObservation, observation tracker.Nativ
 			copy(observation.Phases, observation.Phases[1:])
 			observation.Phases[len(observation.Phases)-1] = next
 			observation.PhasesDropped++
+		}
+	}
+	if observation.Phase == "merging" {
+		observation.LandingEntered = true
+	} else if !observation.LandingEntered {
+		for _, phase := range observation.Phases {
+			if phase.Name == "merging" {
+				observation.LandingEntered = true
+				break
+			}
 		}
 	}
 	return observation

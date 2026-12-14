@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -28,23 +29,39 @@ import (
 
 type nativeSecurityAuditTestExecution struct {
 	attachmentValidatorExecution
-	audit          *tracker.SecurityAuditReview
-	versions       int
-	workspace      func() string
-	submitErr      error
-	publicationErr error
-	cleanWorkspace bool
-	evidence       []ValidationEvidence
-	diff           string
-	reservation    *providercapacity.Reservation
-	observedPhases []string
+	mu              sync.Mutex
+	audit           *tracker.SecurityAuditReview
+	versions        int
+	workspace       func() string
+	submitErr       error
+	publicationErr  error
+	cleanWorkspace  bool
+	evidence        []ValidationEvidence
+	diff            string
+	reservation     *providercapacity.Reservation
+	observedPhases  []string
+	lastObservation tracker.NativeRuntimeObservation
+	onObserve       func(tracker.NativeRuntimeObservation)
 }
 
 func (e *nativeSecurityAuditTestExecution) ObserveRuntime(_ context.Context, observation tracker.NativeRuntimeObservation) error {
+	e.mu.Lock()
+	e.lastObservation = observation
 	if observation.Phase != "" && (len(e.observedPhases) == 0 || e.observedPhases[len(e.observedPhases)-1] != observation.Phase) {
 		e.observedPhases = append(e.observedPhases, observation.Phase)
 	}
+	onObserve := e.onObserve
+	e.mu.Unlock()
+	if onObserve != nil {
+		onObserve(observation)
+	}
 	return nil
+}
+
+func (e *nativeSecurityAuditTestExecution) latestRuntimeObservation() tracker.NativeRuntimeObservation {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.lastObservation
 }
 
 func (e *nativeSecurityAuditTestExecution) ProviderCapacity() *providercapacity.Reservation {
@@ -451,11 +468,26 @@ func TestLandingAuditKeepsClaimProvider(t *testing.T) {
 	}
 }
 
-type verificationAuditSessionStore struct{ *fakeSessionStore }
+type verificationAuditSessionStore struct {
+	*fakeSessionStore
+	secondStartEntered chan struct{}
+	holdSecondStart    chan struct{}
+}
 
 func (s *verificationAuditSessionStore) StartSession(ctx context.Context, attrs store.SessionStart) (int64, error) {
 	id, err := s.fakeSessionStore.StartSession(ctx, attrs)
-	return id + int64(s.startCalls-1), err
+	if err != nil {
+		return 0, err
+	}
+	if s.startCalls == 2 && s.secondStartEntered != nil {
+		close(s.secondStartEntered)
+		select {
+		case <-s.holdSecondStart:
+		case <-ctx.Done():
+			return 0, ctx.Err()
+		}
+	}
+	return id + int64(s.startCalls-1), nil
 }
 
 type verificationAuditBackend struct {
@@ -523,14 +555,61 @@ func TestNativeSecurityAuditVerification(t *testing.T) {
 			cfg.Agents.Routes = []config.AgentRoute{{Name: "audit", Role: RoleSecurityAudit, Backend: "audit", Model: "audit-model", Default: true}}
 			initialModel := "audit-model"
 			sessions := &verificationAuditSessionStore{fakeSessionStore: &fakeSessionStore{sessionID: 73}}
+			baseTime := time.Date(2026, time.November, 3, 12, 0, 0, 0, time.UTC)
+			verifyEntryTime := baseTime.Add(5 * time.Minute)
+			var clockMu sync.Mutex
+			currentTime := baseTime
+			clock := func() time.Time {
+				clockMu.Lock()
+				defer clockMu.Unlock()
+				return currentTime
+			}
 			runner, err := NewRunner(Dependencies{ProcessSource: emptyProcessSource, ProjectID: "prj_example", Workflow: config.Workflow{Config: cfg}, Workspace: &fakeWorkspaceBackend{}, AgentBackends: map[string]AgentBackend{"audit": backend}, SecurityAuditRoot: t.TempDir(), Store: sessions})
 			if err != nil {
 				t.Fatal(err)
 			}
+			runner.now = clock
 			execution := &nativeSecurityAuditTestExecution{diff: "+change", workspace: func() string { return backend.requests[len(backend.requests)-1].Workspace }}
 			execution.recovery.Issue = tracker.NativeIssue{NativeReference: tracker.NativeReference{ProjectID: "prj_example", WorkItemID: "wi_example"}}
+			var releaseHold sync.Once
+			if tt.final != "" {
+				sessions.secondStartEntered = make(chan struct{})
+				sessions.holdSecondStart = make(chan struct{})
+				t.Cleanup(func() { releaseHold.Do(func() { close(sessions.holdSecondStart) }) })
+				execution.onObserve = func(observation tracker.NativeRuntimeObservation) {
+					if observation.Phase == "finalizing" {
+						clockMu.Lock()
+						if currentTime.Equal(baseTime) {
+							currentTime = verifyEntryTime
+						}
+						clockMu.Unlock()
+					}
+				}
+			}
 			var usage []int64
-			approved, err := runner.auditNativeChange(t.Context(), RunRequest{Execution: execution, Issue: connector.Issue{ID: "wi_example"}, OnUsageUpdate: func(update UsageUpdate) error { usage = append(usage, update.Tokens.TotalTokens); return nil }})
+			type auditResult struct {
+				approved bool
+				err      error
+			}
+			done := make(chan auditResult, 1)
+			go func() {
+				approved, runErr := runner.auditNativeChange(t.Context(), RunRequest{Execution: execution, Issue: connector.Issue{ID: "wi_example"}, OnUsageUpdate: func(update UsageUpdate) error { usage = append(usage, update.Tokens.TotalTokens); return nil }})
+				done <- auditResult{approved: approved, err: runErr}
+			}()
+			if tt.final != "" {
+				select {
+				case <-sessions.secondStartEntered:
+					obs := execution.latestRuntimeObservation()
+					releaseHold.Do(func() { close(sessions.holdSecondStart) })
+					if obs.Phase != "security_audit" || !obs.HeartbeatAt.Equal(verifyEntryTime) {
+						t.Errorf("verification start observation = {phase:%q heartbeat:%s}, want {phase:%q heartbeat:%s}", obs.Phase, obs.HeartbeatAt, "security_audit", verifyEntryTime)
+					}
+				case res := <-done:
+					t.Fatalf("audit exited before verification session start: approved=%v err=%v", res.approved, res.err)
+				}
+			}
+			res := <-done
+			approved, err := res.approved, res.err
 			if tt.failed {
 				if !errors.Is(err, ErrValidatorInfrastructure) || execution.audit != nil || approved {
 					t.Fatalf("verification failure became a result: %+v, %v", execution.audit, err)

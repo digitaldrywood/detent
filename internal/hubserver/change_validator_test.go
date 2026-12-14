@@ -215,6 +215,7 @@ func TestChangeValidatorSessionAuthority(t *testing.T) {
 		{"security audit landing after audit and finalizing phases", landingAudit, http.StatusOK, "reviewed", nil},
 		{"security audit landing on retained code lease after merge phase", landingAudit, http.StatusOK, "reviewed", nil},
 		{"security audit landing on retained code lease after full phase history", landingAudit, http.StatusOK, "reviewed", nil},
+		{"security audit landing on retained code lease after evicted merge phase", landingAudit, http.StatusOK, "reviewed", nil},
 		{"security audit landing rejects code finalizing without merge phase", landingAudit, http.StatusUnprocessableEntity, "reviewed", nil},
 		{"security audit landing incorporated unverified proof", func(r *tracker.ReviewChange) {
 			r.SecurityAudit.Landing = true
@@ -557,11 +558,24 @@ func TestChangeValidatorSessionAuthority(t *testing.T) {
 					source.IdempotencyKey = "source-audit"
 					requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path+"/versions/"+version.ID+"/reviews", worker, source), http.StatusOK)
 				}
-				if test.name == "security audit landing on retained code lease after merge phase" || test.name == "security audit landing on retained code lease after full phase history" || test.name == "security audit landing rejects code finalizing without merge phase" {
+				if test.name == "security audit landing on retained code lease after merge phase" || test.name == "security audit landing on retained code lease after full phase history" || test.name == "security audit landing on retained code lease after evicted merge phase" || test.name == "security audit landing rejects code finalizing without merge phase" {
 					now := f.service.config.Clock().UTC()
 					seq := event.Data.Sequence + 1
 					var runtime *tracker.NativeRuntimeObservation
-					if test.name == "security audit landing on retained code lease after full phase history" {
+					postObserved := func(key string) {
+						obs := event
+						obs.Type = "run.observed"
+						obs.IdempotencyKey = key
+						obs.Data.Sequence = seq
+						obsCopy := *runtime
+						obsCopy.Phases = append([]tracker.NativePhase(nil), runtime.Phases...)
+						obs.Data.Runtime = &obsCopy
+						requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/work-items/"+string(issue.WorkItemID)+"/events", worker, obs), http.StatusOK)
+						event = obs
+						seq++
+					}
+					switch test.name {
+					case "security audit landing on retained code lease after full phase history":
 						start := now.Add(-4 * time.Minute)
 						for i := range 128 {
 							phase := "implementation"
@@ -574,27 +588,46 @@ func TestChangeValidatorSessionAuthority(t *testing.T) {
 						}
 						merged := runtimeevidence.Merge(runtime, tracker.NativeRuntimeObservation{Phase: "merging", HeartbeatAt: now.Add(-time.Minute)})
 						runtime = &merged
-					} else {
+					case "security audit landing on retained code lease after evicted merge phase":
+						start := now.Add(-4 * time.Minute)
+						for _, phase := range []string{"implementation", "merging"} {
+							merged := runtimeevidence.Merge(runtime, tracker.NativeRuntimeObservation{Phase: phase, HeartbeatAt: start})
+							runtime = &merged
+							start = start.Add(time.Second)
+						}
+						postObserved("retained-landing-merging")
+						for i := range 128 {
+							phase := "security_audit"
+							if i%2 == 1 {
+								phase = "finalizing"
+							}
+							merged := runtimeevidence.Merge(runtime, tracker.NativeRuntimeObservation{Phase: phase, HeartbeatAt: start})
+							runtime = &merged
+							start = start.Add(time.Second)
+						}
+						if len(runtime.Phases) != 128 || runtime.PhasesDropped == 0 {
+							t.Fatalf("evicted merge history: len=%d dropped=%d", len(runtime.Phases), runtime.PhasesDropped)
+						}
+						for _, phase := range runtime.Phases {
+							if phase.Name == "merging" {
+								t.Fatalf("expected merging phase to be evicted from recent history: %+v", runtime.Phases)
+							}
+						}
+						postObserved("retained-landing-evicted")
+					default:
 						phases := []tracker.NativePhase{{Name: "implementation", StartedAt: now.Add(-3 * time.Minute), FinishedAt: now.Add(-2 * time.Minute)}}
 						if test.name == "security audit landing on retained code lease after merge phase" {
 							phases = append(phases, tracker.NativePhase{Name: "merging", StartedAt: now.Add(-2 * time.Minute), FinishedAt: now.Add(-time.Minute)})
 						}
 						runtime = &tracker.NativeRuntimeObservation{Phase: phases[len(phases)-1].Name, HeartbeatAt: now.Add(-time.Minute), Phases: phases}
 					}
-					for _, phase := range []string{"security_audit", "finalizing"} {
-						merged := runtimeevidence.Merge(runtime, tracker.NativeRuntimeObservation{Phase: phase, HeartbeatAt: now})
-						runtime = &merged
-						obs := event
-						obs.Type = "run.observed"
-						obs.IdempotencyKey = "retained-landing-" + phase
-						obs.Data.Sequence = seq
-						obsCopy := *runtime
-						obsCopy.Phases = append([]tracker.NativePhase(nil), runtime.Phases...)
-						obs.Data.Runtime = &obsCopy
-						requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/work-items/"+string(issue.WorkItemID)+"/events", worker, obs), http.StatusOK)
-						event = obs
-						seq++
-						now = now.Add(time.Second)
+					if test.name != "security audit landing on retained code lease after evicted merge phase" {
+						for _, phase := range []string{"security_audit", "finalizing"} {
+							merged := runtimeevidence.Merge(runtime, tracker.NativeRuntimeObservation{Phase: phase, HeartbeatAt: now})
+							runtime = &merged
+							postObserved("retained-landing-" + phase)
+							now = now.Add(time.Second)
+						}
 					}
 				} else {
 					requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/leases/"+string(lease.ID)+"/release", worker, tracker.NativeLeaseMutation{FencingToken: lease.FencingToken, Reason: "completed"}), http.StatusNoContent)

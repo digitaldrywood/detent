@@ -109,4 +109,27 @@ func TestMergeRetainsRecentPhasesWhenHistoryIsFull(t *testing.T) {
 	if tail[0].Name != "merging" || tail[0].FinishedAt.IsZero() || tail[1].Name != "security_audit" || tail[1].FinishedAt.IsZero() || tail[2].Name != "finalizing" || !tail[2].FinishedAt.IsZero() {
 		t.Fatalf("tail phases = %+v, want closed merging, closed security_audit, open finalizing", tail)
 	}
+	if !current.LandingEntered {
+		t.Fatal("LandingEntered = false after merging phase, want true")
+	}
+	for i := range 128 {
+		phase := "security_audit"
+		if i%2 == 1 {
+			phase = "finalizing"
+		}
+		merged := runtimeevidence.Merge(current, tracker.NativeRuntimeObservation{
+			Phase:       phase,
+			HeartbeatAt: at,
+		})
+		current = &merged
+		at = at.Add(time.Second)
+	}
+	if !current.LandingEntered {
+		t.Fatal("LandingEntered = false after merging phase was evicted, want true")
+	}
+	for _, phase := range current.Phases {
+		if phase.Name == "merging" {
+			t.Fatalf("expected merging to be evicted after 128 transitions: %+v", current.Phases)
+		}
+	}
 }
