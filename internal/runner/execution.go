@@ -991,8 +991,79 @@ func (r *Runner) finishExecution(ctx context.Context, req RunRequest, backend wo
 	}
 	afterCtx, cancel := context.WithTimeout(ctx, r.afterRunTimeout)
 	defer cancel()
-	backend.AfterRun(afterCtx, info, issue)
+	r.runAfterRun(afterCtx, req.Execution, backend, info, issue)
 	return nil
+}
+
+func (r *Runner) runAfterRun(ctx context.Context, execution Execution, backend workspace.Backend, info workspace.Info, issue workspace.Issue) {
+	reporter, ok := backend.(workspace.AfterRunReporter)
+	if !ok {
+		backend.AfterRun(ctx, info, issue)
+		return
+	}
+	err := reporter.AfterRunReport(ctx, info, issue)
+	if err == nil {
+		return
+	}
+	diagnostics, ok := execution.(HostDiagnosticsExecution)
+	if !ok {
+		return
+	}
+	now := r.currentTime()
+	for _, failure := range splitAfterRunErrors(err) {
+		diagnostics.HostOperation(afterRunDiagnosticOperation(failure), now, afterRunDiagnosticError(failure), false)
+	}
+}
+
+func splitAfterRunErrors(err error) []error {
+	if err == nil {
+		return nil
+	}
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		var hookParts []error
+		for _, part := range joined.Unwrap() {
+			var hookErr *workspace.HookError
+			if errors.As(part, &hookErr) {
+				hookParts = append(hookParts, part)
+			}
+		}
+		if len(hookParts) > 0 {
+			return hookParts
+		}
+	}
+	return []error{err}
+}
+
+func (r *Runner) currentTime() time.Time {
+	if r != nil && r.now != nil {
+		return r.now()
+	}
+	return time.Now()
+}
+
+func afterRunDiagnosticOperation(err error) string {
+	var hookErr *workspace.HookError
+	if errors.As(err, &hookErr) && hookErr.Hook == "host_after_run" {
+		return "workspace.host_after_run"
+	}
+	return "workspace.after_run"
+}
+
+func afterRunDiagnosticError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return context.DeadlineExceeded
+	}
+	if errors.Is(err, context.Canceled) {
+		return context.Canceled
+	}
+	var hookErr *workspace.HookError
+	if errors.As(err, &hookErr) {
+		return fmt.Errorf("%w: %s (exit status %d)", workspace.ErrHookFailed, hookErr.Hook, hookErr.ExitCode)
+	}
+	return workspace.ErrHookFailed
 }
 
 func (r *Runner) artifactCompletionContext(ctx context.Context, execution Execution) (context.Context, context.CancelFunc) {
@@ -1084,9 +1155,9 @@ func (r *Runner) prepareExecutionCompletion(ctx context.Context, req RunRequest,
 		return !req.retainCheckpoint, nil
 	}
 	if diagnostics, ok := req.Execution.(HostDiagnosticsExecution); ok {
-		diagnostics.HostOperation("workspace.finalize_native_work", r.now(), nil, true)
+		diagnostics.HostOperation("workspace.finalize_native_work", r.currentTime(), nil, true)
 		defer func() {
-			diagnostics.HostOperation("workspace.finalize_native_work", r.now(), resultErr, false)
+			diagnostics.HostOperation("workspace.finalize_native_work", r.currentTime(), resultErr, false)
 		}()
 	}
 	defer r.startRuntimeHeartbeat(ctx, req, nativeRuntimePhase(req))()

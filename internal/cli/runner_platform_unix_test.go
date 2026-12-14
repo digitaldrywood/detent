@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	workflowconfig "github.com/digitaldrywood/detent/internal/config"
+	globalconfig "github.com/digitaldrywood/detent/internal/config/global"
 	"github.com/digitaldrywood/detent/internal/workspace"
 )
 
@@ -72,5 +73,48 @@ func TestWorkspaceHookGitHubTokenInheritance(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestHostAfterRunHookRunsAlongsideProjectAfterRun(t *testing.T) {
+	t.Parallel()
+
+	source := initRunnerSourceRepo(t)
+	trace := filepath.Join(t.TempDir(), "after-run.trace")
+	globalYAML := `apiVersion: detent/v1
+kind: GlobalConfig
+hooks:
+  after_run: "printf 'host\\n' >> ` + trace + `"
+global:
+  max_concurrent_agents: 2
+  scheduling: weighted
+`
+	parsed, err := globalconfig.Parse([]byte(globalYAML), "global.yaml")
+	if err != nil {
+		t.Fatalf("globalconfig.Parse() error = %v", err)
+	}
+
+	cfg := workflowconfig.Default()
+	cfg.Workspace.Kind = workspace.KindLocalGit
+	cfg.Workspace.Root = filepath.Join(t.TempDir(), "workspaces")
+	cfg.Hooks.AfterRun = "printf 'project\\n' >> " + runnerShellQuote(trace)
+
+	backend, err := buildWorkspaceBackendWithCurrentContext(t.Context(), cfg, source, nil, nil, workspace.CommitIdentity{}, parsed.Hooks)
+	if err != nil {
+		t.Fatalf("buildWorkspaceBackendWithCurrentContext() error = %v", err)
+	}
+	issue := workspace.Issue{Identifier: "DD-HOST-HOOK"}
+	info, err := backend.Create(t.Context(), issue)
+	if err != nil {
+		t.Fatalf("Create() error = %v", err)
+	}
+	backend.AfterRun(t.Context(), info, issue)
+
+	data, err := os.ReadFile(trace)
+	if err != nil {
+		t.Fatalf("ReadFile() error = %v", err)
+	}
+	if got, want := string(data), "project\nhost\n"; got != want {
+		t.Fatalf("after_run trace = %q, want %q", got, want)
 	}
 }

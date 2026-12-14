@@ -305,7 +305,7 @@ func (r *sshRunner) runLocalWorkerLaunch(ctx context.Context, request runnerpkg.
 	if err != nil {
 		return result, err
 	}
-	boot := sshBootstrap{Local: true, CommitIdentity: r.commitIdentity, Version: runnerpkg.SSHProtocolVersion,
+	boot := sshBootstrap{Local: true, CommitIdentity: r.commitIdentity, HostHooks: r.hostHooks, Version: runnerpkg.SSHProtocolVersion,
 		CombinedSessionProtocol: runnerpkg.SSHProtocolVersion, Policy: workflow.Config.Policy,
 		ProjectID: r.projectID, Workdir: r.workdir, Home: home,
 		Memory: r.memory, GoBuildSlots: r.goBuildSlots, GoJobSlots: int(r.goJobSlots.Load()), Connection: r.connection,
