@@ -40,6 +40,10 @@ func (s *Service) tenantRequestBudget() time.Duration {
 	return entryauthority.DefaultTenantRequestBudget
 }
 
+func (s *Service) proxyResponseHeaderTimeout() time.Duration {
+	return max(s.tenantRequestBudget(), tracker.NativeLongPollRequestBudget)
+}
+
 func (s *Service) tenantTransport(organization Organization) (http.RoundTripper, error) {
 	if cached, ok := s.transports.Load(organization.Endpoint); ok {
 		if transport, ok := cached.(http.RoundTripper); ok {
@@ -50,7 +54,7 @@ func (s *Service) tenantTransport(organization Organization) (http.RoundTripper,
 		return nil, errors.New("tenant endpoint is invalid")
 	}
 	path := strings.TrimPrefix(organization.Endpoint, "unix:")
-	transport := &http.Transport{MaxIdleConnsPerHost: 16, IdleConnTimeout: time.Minute, ResponseHeaderTimeout: max(s.tenantRequestBudget(), tracker.NativeLongPollRequestBudget), DisableCompression: true,
+	transport := &http.Transport{MaxIdleConnsPerHost: 16, IdleConnTimeout: time.Minute, ResponseHeaderTimeout: s.proxyResponseHeaderTimeout(), DisableCompression: true,
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 			if err := socket.Verify(path); err != nil {
 				return nil, err

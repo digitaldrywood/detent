@@ -45,7 +45,9 @@ type ConversationConfig struct {
 	QuestionTimeout time.Duration
 	// ControlQueueSize bounds pending controls per conversation. Zero
 	// selects 64.
-	ControlQueueSize int
+	ControlQueueSize  int
+	DisableSettleLoop bool
+	RestartBefore     time.Time
 	// SettleWindow is how long a conversation whose execution has ended or
 	// never started may sit without activity before it settles. Zero selects
 	// defaultConversationSettleWindow.
@@ -124,6 +126,7 @@ type ConversationService struct {
 	StopSettleTicker        func()
 	lifecycleMu             sync.Mutex
 	lifecycleCursors        map[string]string
+	restartNormalized       bool
 	attachmentReclaimCursor conversationstore.AttachmentReclaimCursor
 	once                    sync.Once
 }
@@ -154,17 +157,17 @@ func NewConversationService(server *Server, cfg ConversationConfig) *Conversatio
 	if cfg.UsageSink == nil {
 		cfg.UsageSink = server.deps.UsageSink
 	}
+	if cfg.DisableSettleLoop && cfg.RestartBefore.IsZero() {
+		cfg.RestartBefore = server.config().Now().UTC()
+	}
 	settleContext, settleCancel := context.WithCancel(context.Background())
-	ticker := time.NewTicker(conversationSettleInterval)
 	service := &ConversationService{
-		Server:           server,
-		Store:            NewConversationStore(nil),
-		Broker:           server.deps.Broker,
-		Config:           cfg,
-		Logger:           server.deps.Logger.With("component", "conversation"),
-		SettleCancel:     settleCancel,
-		SettleTicks:      ticker.C,
-		StopSettleTicker: ticker.Stop,
+		Server:       server,
+		Store:        NewConversationStore(nil),
+		Broker:       server.deps.Broker,
+		Config:       cfg,
+		Logger:       server.deps.Logger.With("component", "conversation"),
+		SettleCancel: settleCancel,
 	}
 	service.Store.ResolveWorkItems = server.deps.ResolveWorkItems
 	service.Store.Register = server.registerConversationContent
@@ -173,7 +176,15 @@ func NewConversationService(server *Server, cfg ConversationConfig) *Conversatio
 	service.Controls = server.deps.NewControls(service)
 	service.Settle = make(chan struct{})
 	service.Settled = make(chan struct{})
-	go service.SettleLoop(settleContext)
+	if cfg.DisableSettleLoop {
+		settleCancel()
+		close(service.Settled)
+	} else {
+		ticker := time.NewTicker(conversationSettleInterval)
+		service.SettleTicks = ticker.C
+		service.StopSettleTicker = ticker.Stop
+		go service.SettleLoop(settleContext)
+	}
 	return service
 }
 

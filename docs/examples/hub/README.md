@@ -127,7 +127,6 @@ YAML, a bootstrap user, DNS or a public port.
 allocation:
   tenant_root: /var/lib/detent/tenants
   socket_root: /run/detent/tenants
-  max_tenants: 20
   max_concurrent_provisions: 1
   retry_limit: 5
   min_free_disk_bytes: 2147483648
@@ -144,12 +143,12 @@ organization slot; paid, complimentary and legacy pilot organizations do not
 consume it. When the slot is used, creation requires a configured paid plan and
 continues to hosted checkout. Until payment succeeds, the new organization has
 no project or AI execution allowance. Allocation YAML uses strict field
-validation, so older files containing the retired per-identity organization
-limit fail to load. `max_tenants` is the operator capacity ceiling.
+validation, so older files containing retired per-process fields (`max_tenants`
+or the per-identity organization limit) fail to load.
 
-`max_tenants` and the free-memory/disk floors are admission limits: a request that
-does not fit is stored as a retryable `capacity` failure before any provider or
-filesystem effect, and ready tenants are never disturbed. The memory floor reads
+The free-memory/disk floors and `max_concurrent_provisions` are admission limits:
+a request that does not fit is stored as a retryable `capacity` failure before
+any provider effect, and ready tenants are never disturbed. The memory floor reads
 Linux `MemAvailable`; where memory cannot be measured a nonzero floor refuses
 admission. `allowed_domains`/`allowed_emails` restrict sign-up; empty lists admit
 any verified account. `entitlements` is the tenant's
@@ -160,22 +159,17 @@ Left empty (`entitlements: {}`, an empty block, or no key at all), tenants have 
 plan allowances. Any key set inside the section makes it an explicit catalog that
 must be complete (`base`, `plans` and the window settings). `detent cloud serve`
 generates the tenant configuration for a synthetic organization at startup and
-runs the same validation a tenant Hub runs, so an incomplete catalog or
-inconsistent tenant billing stops the entry with an error instead of leaving
-every tenant unable to start.
+runs the same validation the shared Hub runs, so an incomplete catalog or
+inconsistent tenant billing stops the entry with an error.
 `entitlement_administrator` and `entitlement_admin_token_env` are optional; when set,
 each tenant accepts complimentary grants on `POST /api/v2/organizations/ORG/entitlements`
-with that token (at least 32 bytes, read from the entry's environment and passed to
-tenants as an environment variable, never written to `tenant.yaml`). Without them
+with that token (at least 32 bytes, read from the entry's environment). Without them
 complimentary access cannot be granted on the shared deployment.
 
-For each organization the entry creates `tenant_root/ORG/` (mode 0700) holding the
-generated `tenant.yaml` (no secrets), `hub.db` and a private per-tenant Hub admin
-token, and runs `detent hub serve --hosted-config ... --listen unix:socket_root/ORG.sock`
-as a supervised child (restarted with backoff; stopped when the entry stops).
-The same supervisor checks the authenticated tenant health endpoint every five
-seconds. A tenant that has not passed a check within 15 minutes of starting, or
-that fails checks for 30 seconds after serving, is interrupted and reaped before
+All organizations are served inside the single `detent cloud serve` process using
+one shared Hub runtime, one shared PostgreSQL connection pool pair, and one
+bounded cross-tenant maintenance scheduler. No per-organization process, database
+pool, timer, or `tenant.yaml` file is created.
 the existing restart backoff. The entry's `/health` returns 503 when its registry
 or authentication database is unavailable or any ready tenant fails its
 authenticated health check. Allocating, failed and deleted organizations are not

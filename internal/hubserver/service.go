@@ -36,6 +36,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/mcp"
 	"github.com/digitaldrywood/detent/internal/operatoradmin"
+	"github.com/digitaldrywood/detent/internal/pgtransport"
 	"github.com/digitaldrywood/detent/internal/releasenotes"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
@@ -47,6 +48,7 @@ const (
 
 type Service struct {
 	archiveEncoder             attachment.ArchiveEncoder
+	changeColumnMu             sync.Mutex
 	changeColumnAfter          any
 	dashboard                  *dashboardDelivery
 	releaseNotes               []releasenotes.Build
@@ -84,6 +86,8 @@ type Service struct {
 	secretRewrapOnce           sync.Once
 	secretRewrapReady          chan struct{}
 	secretRewrapDone           chan struct{}
+	secretRewrapMu             sync.Mutex
+	secretRewrapCursor         SecretCursor
 	workerCancel               context.CancelFunc
 	workerDone                 chan struct{}
 	boardRefresh               chan struct{}
@@ -186,6 +190,10 @@ func Open(ctx context.Context, cfg Config) (*Service, error) {
 }
 
 func openService(ctx context.Context, cfg Config, startup *startupHealth) (*Service, error) {
+	return openRuntimeService(ctx, cfg, startup, nil, "")
+}
+
+func openRuntimeService(ctx context.Context, cfg Config, startup *startupHealth, runtime *HostedRuntime, runtimeOrg tracker.OrganizationID) (*Service, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -204,7 +212,15 @@ func openService(ctx context.Context, cfg Config, startup *startupHealth) (*Serv
 	if cfg.Hosted != nil {
 		cfg.Logger = slog.New(hostedLogHandler{output: cfg.Logger.Handler()})
 	}
-	database, err := openDatabase(ctx, cfg)
+	var database *database
+	if runtime != nil {
+		database, err = runtime.tenantDatabase(runtimeOrg, cfg.Hosted.SharedEntry.Generation)
+		if err == nil {
+			database.billingAuditStore = cfg.RunDetails
+		}
+	} else {
+		database, err = openDatabase(ctx, cfg)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -285,7 +301,7 @@ func openService(ctx context.Context, cfg Config, startup *startupHealth) (*Serv
 		clientBuild:        conversationClientIdentity(staticFiles(cfg.StaticFS), cfg.Version, cfg.Clock()),
 		pullRequests:       newPullRequestCache(),
 	}
-	if database.postgres != nil && !cfg.CredentialMaintenance {
+	if database.postgres != nil && !cfg.CredentialMaintenance && runtime == nil {
 		service.maintenance, err = service.newReadModelMaintenance()
 		if err != nil {
 			workerCancel()
@@ -313,7 +329,14 @@ func openService(ctx context.Context, cfg Config, startup *startupHealth) (*Serv
 		}
 	}
 	if cfg.Conversation != nil && cfg.Conversation.Enabled && !cfg.CredentialMaintenance {
-		service.conversations = newConversationService(service, cfg.Conversation.Normalized())
+		convCfg := cfg.Conversation.Normalized()
+		if runtime != nil {
+			convCfg.DisableSettleLoop = true
+			if convCfg.RestartBefore.IsZero() {
+				convCfg.RestartBefore = runtime.startedAt
+			}
+		}
+		service.conversations = newConversationService(service, convCfg)
 	}
 	closeStartupDatabase := func(err error) error {
 		if service.conversations != nil {
@@ -327,14 +350,17 @@ func openService(ctx context.Context, cfg Config, startup *startupHealth) (*Serv
 			return nil, closeStartupDatabase(err)
 		}
 		service.workspaces = newWorkspaceService(service, *cfg.Workspace)
-		if err := service.workspaces.start(ctx); err != nil {
+		if runtime != nil {
+			service.workspaces.setRestartBefore(runtime.startedAt)
+			close(service.workspaces.stopped)
+		} else if err := service.workspaces.start(ctx); err != nil {
 			workerCancel()
 			return nil, closeStartupDatabase(err)
 		}
 	}
 	e.Use(service.measureRequests, service.policyCacheMiddleware, service.changeContentMiddleware, service.runDetailMiddleware, service.requestDeadline)
 	service.registerRoutes(e)
-	if service.conversations != nil {
+	if service.conversations != nil && runtime == nil {
 		if err := service.conversations.Start(ctx); err != nil {
 			workerCancel()
 			return nil, closeStartupDatabase(err)
@@ -353,6 +379,19 @@ func openService(ctx context.Context, cfg Config, startup *startupHealth) (*Serv
 			}
 			return nil, closeStartupDatabase(errors.Join(err, mcpErr))
 		}
+	}
+	if runtime != nil {
+		service.signalSecretRewrap()
+		close(service.secretRewrapDone)
+		close(service.workerDone)
+		service.initHostedBilling()
+		service.dashboard = newDashboardDelivery(service)
+		service.dashboard.lazy = true
+		service.ready.Store(true)
+		if startup != nil {
+			startup.auth.Store(service)
+		}
+		return service, nil
 	}
 	if cfg.SecretKeys != nil && !cfg.CredentialMaintenance {
 		go service.runSecretRewrap(workerContext)
@@ -631,6 +670,9 @@ func (s *Service) CloseContext(ctx context.Context) error {
 		var metricsErr error
 		if s.requestMetrics != nil {
 			metricsErr = errors.Join(s.requestMetrics.Drain(ctx, s.config.Clock()), s.requestMetrics.Close())
+			if errors.Is(metricsErr, pgtransport.ErrStaleGeneration) {
+				metricsErr = nil
+			}
 		}
 		s.closeErr = errors.Join(mcpErr, httpErr, webhookErr, metricsErr, s.database.Close())
 	})
@@ -687,6 +729,254 @@ func (s *Service) ReadModelMaintenanceFeatures() []hubmaintenance.Feature {
 		}},
 		s.boardFeature("board", BoardMaintenanceBytes, false),
 	}
+}
+
+func (s *Service) SharedMaintenanceFeatures() []hubmaintenance.Feature {
+	features := s.ReadModelMaintenanceFeatures()
+	features = append(features,
+		hubmaintenance.Feature{
+			Name:  "search-refresh",
+			Bytes: 4 << 20,
+			Step: func(ctx context.Context, selected hubmaintenance.Tenant, _ hubmaintenance.Budget) (hubmaintenance.Outcome, error) {
+				if err := hubmaintenance.RequireTenant(ctx, selected); err != nil {
+					return hubmaintenance.Outcome{}, err
+				}
+				if err := s.maintainTeamUnread(ctx); err != nil && !errors.Is(err, context.Canceled) {
+					s.config.Logger.ErrorContext(ctx, "refresh team unread summary", "error", err)
+				}
+				if _, err := s.populateChangeReviewColumns(ctx); err != nil && !errors.Is(err, context.Canceled) {
+					s.config.Logger.WarnContext(ctx, "populate PostgreSQL current Change reviews", "error", err)
+				}
+				s.maintainNativeSearch(ctx)
+				return hubmaintenance.Outcome{Progress: true, Items: 1}, ctx.Err()
+			},
+		},
+		hubmaintenance.Feature{
+			Name:  "checkpoint-backfill",
+			Bytes: 4 << 20,
+			Step: func(ctx context.Context, selected hubmaintenance.Tenant, _ hubmaintenance.Budget) (hubmaintenance.Outcome, error) {
+				if err := hubmaintenance.RequireTenant(ctx, selected); err != nil {
+					return hubmaintenance.Outcome{}, err
+				}
+				progressed, err := s.populateCheckpointColumns(ctx)
+				if err != nil {
+					return hubmaintenance.Outcome{}, err
+				}
+				items := 0
+				if progressed {
+					items = 1
+				}
+				return hubmaintenance.Outcome{Progress: progressed, Items: items}, ctx.Err()
+			},
+		},
+		hubmaintenance.Feature{
+			Name:  "native-housekeeping",
+			Bytes: 16 << 20,
+			Step: func(ctx context.Context, selected hubmaintenance.Tenant, budget hubmaintenance.Budget) (hubmaintenance.Outcome, error) {
+				if err := hubmaintenance.RequireTenant(ctx, selected); err != nil {
+					return hubmaintenance.Outcome{}, err
+				}
+				return s.maintainSharedHousekeeping(ctx, budget)
+			},
+		},
+		hubmaintenance.Feature{
+			Name:  "conversations",
+			Bytes: 16 << 20,
+			Step: func(ctx context.Context, selected hubmaintenance.Tenant, budget hubmaintenance.Budget) (hubmaintenance.Outcome, error) {
+				if err := hubmaintenance.RequireTenant(ctx, selected); err != nil {
+					return hubmaintenance.Outcome{}, err
+				}
+				if s.conversations == nil {
+					return hubmaintenance.Outcome{}, nil
+				}
+				items, progress, err := s.conversations.MaintainStep(ctx, budget.Items)
+				return hubmaintenance.Outcome{Progress: progress, Items: items}, err
+			},
+		},
+		hubmaintenance.Feature{
+			Name:  "hosted-billing",
+			Bytes: 4 << 20,
+			Step: func(ctx context.Context, selected hubmaintenance.Tenant, budget hubmaintenance.Budget) (hubmaintenance.Outcome, error) {
+				if err := hubmaintenance.RequireTenant(ctx, selected); err != nil {
+					return hubmaintenance.Outcome{}, err
+				}
+				if s.billing == nil || s.hostedBillingConfig() == nil {
+					return hubmaintenance.Outcome{}, nil
+				}
+				return s.billing.reconcileScheduled(ctx, budget.Items)
+			},
+		},
+		hubmaintenance.Feature{
+			Name:  "github-outbox",
+			Bytes: 4 << 20,
+			Step: func(ctx context.Context, selected hubmaintenance.Tenant, budget hubmaintenance.Budget) (hubmaintenance.Outcome, error) {
+				if err := hubmaintenance.RequireTenant(ctx, selected); err != nil {
+					return hubmaintenance.Outcome{}, err
+				}
+				if s.config.OutboxBackend == nil {
+					return hubmaintenance.Outcome{}, nil
+				}
+				limit := budget.Items
+				if limit <= 0 || limit > hubmaintenance.ItemLimit {
+					limit = hubmaintenance.ItemLimit
+				}
+				processed := 0
+				for processed < limit {
+					if err := ctx.Err(); err != nil {
+						return hubmaintenance.Outcome{Progress: processed > 0, Items: processed}, err
+					}
+					worked, err := s.ProcessOutbox(ctx)
+					if err != nil {
+						return hubmaintenance.Outcome{Progress: processed > 0, Items: processed}, err
+					}
+					if !worked {
+						break
+					}
+					processed++
+				}
+				return hubmaintenance.Outcome{Progress: processed > 0, Items: processed}, nil
+			},
+		},
+	)
+	return features
+}
+
+func (s *Service) maintainSharedHousekeeping(ctx context.Context, budget hubmaintenance.Budget) (hubmaintenance.Outcome, error) {
+	now := s.config.Clock()
+	limit := budget.Items
+	if limit <= 0 || limit > hubmaintenance.ItemLimit {
+		limit = hubmaintenance.ItemLimit
+	}
+	remaining := limit
+	totalItems := 0
+	var errs []error
+	prunedReceipts, err := s.expireGoTestReceiptsBudget(ctx, now, s.config.Clock, remaining)
+	if err != nil && !errors.Is(err, context.Canceled) {
+		errs = append(errs, err)
+	}
+	totalItems += prunedReceipts
+	remaining = max(0, remaining-prunedReceipts)
+	if remaining > 0 {
+		prunedMetrics, err := s.expireRequestMetricsBudget(ctx, now, remaining)
+		if err != nil && !errors.Is(err, context.Canceled) {
+			errs = append(errs, err)
+		}
+		totalItems += prunedMetrics
+		remaining = max(0, remaining-prunedMetrics)
+	}
+	if s.requestMetrics != nil {
+		if err := s.requestMetrics.Flush(ctx, s.config.Clock()); err != nil && !errors.Is(err, context.Canceled) {
+			errs = append(errs, err)
+		}
+	}
+	if remaining > 0 {
+		rewrapped, err := s.maintainSharedSecretRewrap(ctx, remaining)
+		if err != nil && !errors.Is(err, context.Canceled) {
+			errs = append(errs, err)
+		}
+		totalItems += rewrapped
+		remaining = max(0, remaining-rewrapped)
+	}
+	if remaining > 0 {
+		retained, err := s.maintainNativeRetentionBudget(ctx, now, remaining)
+		if err != nil && !errors.Is(err, context.Canceled) {
+			errs = append(errs, err)
+		}
+		totalItems += retained
+		remaining = max(0, remaining-retained)
+	}
+	if remaining > 0 && s.workspaces != nil {
+		swept := s.workspaces.sweepBudget(ctx, remaining)
+		totalItems += swept
+	}
+	items := min(totalItems, limit)
+	return hubmaintenance.Outcome{Progress: items > 0, Items: items}, errors.Join(errs...)
+}
+
+func (s *Service) maintainSharedSecretRewrap(ctx context.Context, limit int) (int, error) {
+	if s.config.SecretKeys == nil {
+		return 0, nil
+	}
+	if limit <= 0 {
+		limit = 1
+	}
+	organization := tracker.OrganizationID(s.appOrganizationID())
+	if organization == "" {
+		return 0, nil
+	}
+	s.secretRewrapMu.Lock()
+	cursor := s.secretRewrapCursor
+	s.secretRewrapMu.Unlock()
+	processed := 0
+	var errs []error
+	for processed < limit {
+		if err := ctx.Err(); err != nil {
+			break
+		}
+		next, more, err := s.MaintainSecret(ctx, organization, cursor)
+		cursor = next
+		if err != nil {
+			errs = append(errs, err)
+		}
+		if !more {
+			break
+		}
+		processed++
+	}
+	s.secretRewrapMu.Lock()
+	s.secretRewrapCursor = cursor
+	s.secretRewrapMu.Unlock()
+	return processed, errors.Join(errs...)
+}
+
+func (s *Service) RunSharedMaintenanceStep(ctx context.Context, selected hubmaintenance.Tenant, budget hubmaintenance.Budget, feature hubmaintenance.Feature) (hubmaintenance.Outcome, error) {
+	ctx = s.runDetailContext(ctx)
+	if s.database != nil && s.database.postgres != nil {
+		ctx = s.database.postgres.WithProjectWorkflows(ctx)
+	}
+	return feature.Step(ctx, selected, budget)
+}
+
+func HostedMaintenanceSchedule(step func(context.Context, hubmaintenance.Tenant, hubmaintenance.Budget, string) (hubmaintenance.Outcome, error)) []hubmaintenance.Feature {
+	type spec struct {
+		name  string
+		bytes int64
+		lead  bool
+	}
+	specs := []spec{
+		{name: "board-dirty", bytes: hubmaintenance.ByteLimit / hubmaintenance.TenantLimit, lead: true},
+		{name: "work-item-pages", bytes: hubmaintenance.ByteLimit},
+		{name: "integration-pages", bytes: 16 << 20},
+		{name: "onboarding-pages", bytes: 16 << 20},
+		{name: "health-pages", bytes: 16 << 20},
+		{name: "runner-updates", bytes: 16 << 20},
+		{name: "project-pages", bytes: 16 << 20},
+		{name: "usage", bytes: 16 << 20},
+		{name: "report-rollups", bytes: 32 << 20},
+		{name: "github-intake", bytes: 64 << 20},
+		{name: "github-reconciliation", bytes: 16 << 20},
+		{name: "github-webhooks", bytes: 4 << 20},
+		{name: "board", bytes: BoardMaintenanceBytes},
+		{name: "search-refresh", bytes: 4 << 20},
+		{name: "checkpoint-backfill", bytes: 4 << 20},
+		{name: "native-housekeeping", bytes: 16 << 20},
+		{name: "conversations", bytes: 16 << 20},
+		{name: "hosted-billing", bytes: 4 << 20},
+		{name: "github-outbox", bytes: 4 << 20},
+	}
+	features := make([]hubmaintenance.Feature, 0, len(specs))
+	for _, item := range specs {
+		name := item.name
+		features = append(features, hubmaintenance.Feature{
+			Name:  name,
+			Bytes: item.bytes,
+			Lead:  item.lead,
+			Step: func(ctx context.Context, tenant hubmaintenance.Tenant, budget hubmaintenance.Budget) (hubmaintenance.Outcome, error) {
+				return step(ctx, tenant, budget, name)
+			},
+		})
+	}
+	return features
 }
 
 func (s *Service) runPostgresMaintenance(ctx context.Context) {

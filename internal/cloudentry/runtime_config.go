@@ -95,29 +95,6 @@ func (s *Service) allocationPrices(ctx context.Context) []hostedplans.HostedBill
 	return s.config.Allocation.Prices
 }
 
-func (s *Service) configureRuntimeLauncher(ctx context.Context) {
-	if s.config.Allocation == nil {
-		return
-	}
-	launcher, ok := s.config.Allocation.Launcher.(*ExecLauncher)
-	if !ok {
-		return
-	}
-	initial := launcher.Configure
-	launcher.Configure = func(spec TenantSpec) ([]byte, error) {
-		lookup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-		state, err := s.loadRuntime(lookup)
-		cancel()
-		if err != nil {
-			return nil, err
-		}
-		if state != nil {
-			return state.Configure(spec)
-		}
-		return initial(spec)
-	}
-}
-
 func (s *Service) reloadConfiguration(ctx context.Context) error {
 	tenants, err := s.publishRuntimeConfiguration(ctx)
 	s.refreshPublishedTenants(ctx, tenants)

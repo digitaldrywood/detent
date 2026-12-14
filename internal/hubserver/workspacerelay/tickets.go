@@ -204,6 +204,15 @@ func (w *HTTP) MintWorkspaceRelayTicket(c echo.Context) error {
 // seconds, so the table is only ever a handful of rows; the sweep is here so
 // that stays true on a hub nobody restarts.
 func (w *HTTP) SweepRelayTickets(ctx context.Context, now time.Time) error {
+	_, err := w.SweepRelayTicketsBudget(ctx, now, hubmaintenance.ItemLimit)
+	return err
+}
+
+func (w *HTTP) SweepRelayTicketsBudget(ctx context.Context, now time.Time, limit int) (int, error) {
+	if limit <= 0 {
+		return 0, nil
+	}
+	pageLimit := min(limit, hubmaintenance.ItemLimit)
 	organization := tracker.OrganizationID(w.AppOrganizationID())
 	after := w.TicketCursor()
 	var page []postgres.RelayTicket
@@ -213,17 +222,18 @@ func (w *HTTP) SweepRelayTickets(ctx context.Context, now time.Time) error {
 			return hubapi.NativeWorkItemStorageUnavailable()
 		}
 		var err error
-		page, err = owner.RelayTicketPage(ctx, after, hubmaintenance.ItemLimit)
+		page, err = owner.RelayTicketPage(ctx, after, pageLimit)
 		return err
 	})
 	if err != nil {
-		return err
+		return 0, err
 	}
 	if len(page) == 0 {
 		w.SetTicketCursor("")
-		return nil
+		return 0, nil
 	}
 	cutoff := now.Add(-workspacesession.TicketLifetime)
+	deleted := 0
 	for _, ticket := range page {
 		if !ticket.ExpiresAt.After(now) || ticket.RedeemedAt != nil && !ticket.RedeemedAt.After(cutoff) {
 			if err := w.Repository().WriteTenant(ctx, organization, corestore.Background, func(writer tenantstore.Writer) error {
@@ -233,10 +243,11 @@ func (w *HTTP) SweepRelayTickets(ctx context.Context, now time.Time) error {
 				}
 				return owner.DeleteExpiredRelayTicket(ctx, ticket.Digest, now, cutoff)
 			}); err != nil {
-				return err
+				return deleted, err
 			}
+			deleted++
 		}
 		w.SetTicketCursor(ticket.Digest)
 	}
-	return nil
+	return deleted, nil
 }

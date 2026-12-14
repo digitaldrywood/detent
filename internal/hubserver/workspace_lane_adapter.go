@@ -277,6 +277,10 @@ func (w *workspaceService) sweepRelayTickets(ctx context.Context, now time.Time)
 	return w.relayHTTP().SweepRelayTickets(ctx, now)
 }
 
+func (w *workspaceService) sweepRelayTicketsBudget(ctx context.Context, now time.Time, limit int) (int, error) {
+	return w.relayHTTP().SweepRelayTicketsBudget(ctx, now, limit)
+}
+
 func (w *workspaceService) finishTerminalRecordings(ctx context.Context, states []*terminalStreamState) {
 	w.relayHTTP().FinishTerminalRecordings(ctx, states)
 }

@@ -213,6 +213,10 @@ func (s *Service) abandonHostedOperationRecord(ctx context.Context, c hostedComm
 func (s *Service) retainHostedOperationRecords(ctx context.Context, cutoff time.Time) error {
 	return hubapi.FromFeatureError(s.accessReceiptsService().Retain(ctx, cutoff))
 }
+func (s *Service) retainHostedOperationRecordsBudget(ctx context.Context, cutoff time.Time, limit int) (int, error) {
+	expired, err := s.accessReceiptsService().RetainBudget(ctx, cutoff, limit)
+	return expired, hubapi.FromFeatureError(err)
+}
 
 func (s *Service) accessMemberEmails(ctx context.Context) (map[string]string, error) {
 	return s.accessOps().MemberEmails(ctx)

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 
@@ -145,6 +146,112 @@ func TestResultsHideConnections(t *testing.T) {
 			reuse(t, pools)
 			if retained.Conn() != nil {
 				t.Error("retained result exposes a released connection")
+			}
+		})
+	}
+}
+
+func TestBoundPoolBeginBatchSurvivesDelayedResult(t *testing.T) {
+	admin, config := fixture(t)
+	admin.SetMaxOpenConns(2)
+	if _, err := admin.ExecContext(t.Context(), `CREATE FUNCTION public.hosted_write_authorized(expected_generation bigint) RETURNS boolean LANGUAGE sql AS $$ SELECT expected_generation = 1 $$`); err != nil {
+		t.Fatal(err)
+	}
+	pools := openPools(t, config, nil)
+	bound, err := pools.ForOrganization("first", 1, 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name     string
+		readOnly bool
+		lockKey  int64
+	}{
+		{name: "read_only", readOnly: true, lockKey: 225701},
+		{name: "read_write", readOnly: false, lockKey: 225702},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lockConn, err := admin.Conn(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer lockConn.Close()
+			if _, err := lockConn.ExecContext(t.Context(), `SELECT pg_advisory_lock($1)`, tc.lockKey); err != nil {
+				t.Fatal(err)
+			}
+			unlocked := false
+			unlock := func() {
+				if unlocked {
+					return
+				}
+				unlocked = true
+				_, _ = lockConn.ExecContext(context.WithoutCancel(t.Context()), `SELECT pg_advisory_unlock($1)`, tc.lockKey)
+			}
+			defer unlock()
+
+			work := &pgx.Batch{}
+			if !tc.readOnly {
+				work.Queue(`SELECT repeat('a', 32768)`)
+			}
+			work.Queue(`SELECT pg_advisory_lock_shared($1)`, tc.lockKey)
+			work.Queue(`SELECT tenant FROM protected WHERE id=$1`, "same")
+			tx, results, err := bound.BeginBatch(t.Context(), pgtransport.Scope{Organization: "first"}, pgtransport.Options{ReadOnly: tc.readOnly}, work)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tx.Rollback(t.Context())
+
+			type batchOutcome struct {
+				tenant string
+				err    error
+			}
+			done := make(chan batchOutcome, 1)
+			go func() {
+				if !tc.readOnly {
+					var pad string
+					if err := results.QueryRow().Scan(&pad); err != nil {
+						done <- batchOutcome{err: err}
+						return
+					}
+				}
+				if _, err := results.Exec(); err != nil {
+					done <- batchOutcome{err: err}
+					return
+				}
+				var got string
+				if err := results.QueryRow().Scan(&got); err != nil {
+					done <- batchOutcome{err: err}
+					return
+				}
+				done <- batchOutcome{tenant: got, err: results.Close()}
+			}()
+
+			testenv.WaitUntil(t, t.Context(), func() error {
+				select {
+				case out := <-done:
+					done <- out
+					return nil
+				default:
+				}
+				var blocked bool
+				if err := admin.QueryRowContext(t.Context(), `SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE wait_event_type='Lock' AND wait_event='advisory')`).Scan(&blocked); err != nil {
+					return err
+				}
+				if !blocked {
+					return errors.New("batch query has not reached advisory lock wait")
+				}
+				return nil
+			})
+			unlock()
+			out := <-done
+			if out.err != nil {
+				t.Fatalf("delayed batch result failed: %v", out.err)
+			}
+			if out.tenant != "first" {
+				t.Fatalf("tenant = %q, want first", out.tenant)
+			}
+			if err := tx.Commit(t.Context()); err != nil {
+				t.Fatal(err)
 			}
 		})
 	}

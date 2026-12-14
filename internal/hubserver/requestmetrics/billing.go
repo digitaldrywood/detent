@@ -102,3 +102,17 @@ func (o *BillingOwner) PruneUsage(ctx context.Context, plans *BillingPlan, now t
 		return w.PruneRequestBillingUsage(ctx, cutoff, billingstore.RequestBillingPruneBatch)
 	})
 }
+
+func (o *BillingOwner) PruneUsageBudget(ctx context.Context, plans *BillingPlan, now time.Time, limit int) (int, error) {
+	if limit <= 0 {
+		return 0, nil
+	}
+	cutoff := requestUsageCutoff(plans, now)
+	var pruned int
+	err := o.Repository.WriteTenant(ctx, o.Organization, corestore.Background, func(w tenantstore.Writer) error {
+		var err error
+		pruned, err = w.PruneRequestBillingUsageBudget(ctx, cutoff, min(limit, billingstore.RequestBillingPruneBatch))
+		return err
+	})
+	return pruned, err
+}

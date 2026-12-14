@@ -20,7 +20,11 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/digitaldrywood/detent/internal/buildinfo"
+	"github.com/digitaldrywood/detent/internal/hubgithub"
+	"github.com/digitaldrywood/detent/internal/hubsecrets"
+	"github.com/digitaldrywood/detent/internal/hubserver"
 	"github.com/digitaldrywood/detent/internal/hubserver/hostedplans"
+	"github.com/digitaldrywood/detent/internal/hubserver/postgres"
 
 	"github.com/digitaldrywood/detent/internal/attachment"
 	"github.com/digitaldrywood/detent/internal/auth"
@@ -85,7 +89,6 @@ type cloudAllocationFileConfig struct {
 	TenantRoot               string                         `yaml:"tenant_root"`
 	SocketRoot               string                         `yaml:"socket_root"`
 	Binary                   string                         `yaml:"binary"`
-	MaxTenants               int                            `yaml:"max_tenants"`
 	MaxConcurrentProvisions  int                            `yaml:"max_concurrent_provisions"`
 	RetryLimit               int                            `yaml:"retry_limit"`
 	MinFreeDiskBytes         uint64                         `yaml:"min_free_disk_bytes"`
@@ -98,40 +101,68 @@ type cloudAllocationFileConfig struct {
 	EntitlementAdminTokenEnv string                         `yaml:"entitlement_admin_token_env"`
 }
 
-func tenantEnvironment(config cloudFileConfig, lookupEnv func(string) string) []string {
-	names := []string{config.WorkOS.APIKeyEnv}
-	if config.TenantPostgres != nil {
-		names = append(names, config.TenantPostgres.PasswordEnv)
-	}
-	for _, name := range []string{"DETENT_HUB_GITHUB_APP_ID", "DETENT_HUB_GITHUB_APP_PRIVATE_KEY", "DETENT_HUB_GITHUB_WEBHOOK_SECRET"} {
-		if lookupEnv(name) != "" {
-			names = append(names, name)
+func sharedHubTenantConfig(lookupEnv func(string) string) func([]byte, cloudentry.TenantSpec) (hubserver.Config, error) {
+	return sharedHubTenantConfigWithGitHubApp(lookupEnv, nil)
+}
+
+func sharedHubTenantConfigWithGitHubApp(lookupEnv func(string) string, githubApp *connectorgithub.InstallationTokenConfig) func([]byte, cloudentry.TenantSpec) (hubserver.Config, error) {
+	return func(raw []byte, spec cloudentry.TenantSpec) (hubserver.Config, error) {
+		hosted, err := parseHostedConfig(bytes.NewReader(raw), lookupEnv)
+		if err != nil {
+			return hubserver.Config{}, err
 		}
-	}
-	if lookupEnv("OPENAI_API_KEY") != "" {
-		names = append(names, "OPENAI_API_KEY")
-	}
-	// Tenant Hubs encrypt project provider secrets with the operator's master
-	// keys; without them a hosted project cannot store a Sprites token.
-	if lookupEnv("DETENT_HUB_SECRET_KEYS") != "" {
-		names = append(names, "DETENT_HUB_SECRET_KEYS", "DETENT_HUB_SECRET_KEY_VERSION")
-	}
-	if tenantBilling := config.Allocation.Billing; tenantBilling != nil {
-		names = append(names, tenantBilling.APIKeyEnv, tenantBilling.WebhookSecretEnv)
-	}
-	if name := config.Allocation.EntitlementAdminTokenEnv; name != "" {
-		names = append(names, name)
-	}
-	var environment []string
-	for _, name := range names {
-		if validEnvName(name) && name != "DETENT_ATTACHMENTS_ACCESS_KEY_ID" && name != "DETENT_ATTACHMENTS_SECRET_ACCESS_KEY" {
-			environment = append(environment, name+"="+lookupEnv(name))
+		if err := hostedplans.ValidateHostedConfig(hosted); err != nil {
+			return hubserver.Config{}, err
 		}
+		keys, err := hubsecrets.FromEnvironment(lookupEnv)
+		if err != nil {
+			return hubserver.Config{}, err
+		}
+		if hosted.SharedEntry != nil {
+			hosted.SharedEntry.ResolveKey = spec.ResolveKey
+			hosted.SharedEntry.ReadArchive = spec.ReadArchive
+			hosted.SharedEntry.ArchiveContents = spec.ArchiveContents
+			hosted.SharedEntry.Content = spec.Content
+			hosted.SharedEntry.RunDetails = spec.RunDetails
+			hosted.SharedEntry.Icons = spec.Icons
+		}
+		var workspaces *hubserver.WorkspaceConfig
+		workspaceConfig, workspacesEnabled, err := parseHostedWorkspaceConfig(bytes.NewReader(raw))
+		if err != nil {
+			return hubserver.Config{}, err
+		}
+		if workspacesEnabled {
+			workspaces = &workspaceConfig
+		}
+		cfg := hubserver.Config{
+			Hosted:              hosted,
+			SecretKeys:          keys,
+			Logger:              slog.Default(),
+			Conversation:        &hubserver.ConversationConfig{Enabled: true, ArchiveContents: spec.ArchiveContents},
+			Workspace:           workspaces,
+			Content:             spec.Content,
+			RunDetails:          spec.RunDetails,
+			Icons:               spec.Icons,
+			ArchiveReader:       spec.ReadArchive,
+			GitHubWebhookSecret: []byte(strings.TrimSpace(lookupEnv("DETENT_HUB_GITHUB_WEBHOOK_SECRET"))),
+		}
+		var appConfig *connectorgithub.InstallationTokenConfig
+		if githubApp != nil {
+			copyCfg := *githubApp
+			appConfig = &copyCfg
+		} else if appID, privateKey := lookupEnv("DETENT_HUB_GITHUB_APP_ID"), lookupEnv("DETENT_HUB_GITHUB_APP_PRIVATE_KEY"); appID != "" && privateKey != "" {
+			appConfig = &connectorgithub.InstallationTokenConfig{AppID: appID, PrivateKey: privateKey, LookupEnv: lookupEnv}
+		}
+		if appConfig != nil {
+			transport := hubgithub.NewAppTransport(*appConfig)
+			cfg.GitHubAppInstallation = transport.AppInstallation
+			cfg.OutboxBackend = hubgithub.NewWriter(transport)
+			cfg.ReconcileBackend = hubgithub.NewReconciler(transport)
+			cfg.ImportBackend = hubgithub.NewImporter(transport)
+			cfg.GitHubRequestCounts = transport.Counts
+		}
+		return cfg, nil
 	}
-	if level := lookupEnv("LOG_LEVEL"); level != "" {
-		environment = append(environment, "LOG_LEVEL="+level)
-	}
-	return environment
 }
 
 func tenantConfiguration(config cloudFileConfig) func(cloudentry.TenantSpec) ([]byte, error) {
@@ -142,12 +173,16 @@ func tenantConfiguration(config cloudFileConfig) func(cloudentry.TenantSpec) ([]
 		}
 		tenant := hostedFileConfig{
 			OrganizationID: spec.Organization.ID, WorkOSOrganizationID: spec.Organization.ProviderID, PublicURL: spec.PublicURL,
-			Plans: config.Allocation.Entitlements, Billing: config.Allocation.Billing,
-			Conversation:             &hostedConversationFileConfig{Enabled: true},
-			Workspaces:               preserved.Workspaces,
-			EntitlementAdministrator: config.Allocation.EntitlementAdministrator, EntitlementAdminTokenEnv: config.Allocation.EntitlementAdminTokenEnv,
-			SharedEntry: &hostedSharedEntryFileConfig{Issuer: spec.Issuer, PublicKeys: []string{spec.PublicKey}, AllocationGeneration: spec.Organization.Generation},
-			Postgres:    config.TenantPostgres,
+			Conversation: &hostedConversationFileConfig{Enabled: true},
+			Workspaces:   preserved.Workspaces,
+			SharedEntry:  &hostedSharedEntryFileConfig{Issuer: spec.Issuer, PublicKeys: []string{spec.PublicKey}, AllocationGeneration: spec.Organization.Generation},
+			Postgres:     config.TenantPostgres,
+		}
+		if config.Allocation != nil {
+			tenant.Plans = config.Allocation.Entitlements
+			tenant.Billing = config.Allocation.Billing
+			tenant.EntitlementAdministrator = config.Allocation.EntitlementAdministrator
+			tenant.EntitlementAdminTokenEnv = config.Allocation.EntitlementAdminTokenEnv
 		}
 		if spec.Organization.CheckoutPrice != "" {
 			tenant.Plans = hostedplans.CheckoutHostedPlans(tenant.Plans)
@@ -194,12 +229,7 @@ func validateTenantConfiguration(config cloudFileConfig, key ed25519.PrivateKey,
 	if err != nil {
 		return fmt.Errorf("allocated tenant configuration cannot be generated: %w", err)
 	}
-	environment := make(map[string]string)
-	for _, entry := range tenantEnvironment(config, lookupEnv) {
-		name, value, _ := strings.Cut(entry, "=")
-		environment[name] = value
-	}
-	tenant, err := parseHostedConfig(bytes.NewReader(raw), func(name string) string { return environment[name] })
+	tenant, err := parseHostedConfig(bytes.NewReader(raw), lookupEnv)
 	if err == nil {
 		err = hostedplans.ValidateHostedConfig(tenant)
 	}
@@ -300,10 +330,13 @@ func readCloudConfig(path string, lookupEnv func(string) string) (cloudentry.Con
 	if config.Allocation != nil && config.Storage.Backend == "postgres" && config.TenantPostgres == nil {
 		return cloudentry.Config{}, errors.New("PostgreSQL tenant runtime is required when allocating PostgreSQL tenants")
 	}
+	var tenantPG *postgres.Config
 	if config.TenantPostgres != nil {
-		if _, err := config.TenantPostgres.runtime(lookupEnv); err != nil {
+		pg, err := config.TenantPostgres.runtime(lookupEnv)
+		if err != nil {
 			return cloudentry.Config{}, err
 		}
+		tenantPG = pg
 	}
 	result := cloudentry.Config{
 		Storage:                cloudentry.StorageConfig{Backend: config.Storage.Backend, PostgresDSN: lookupEnv(config.Storage.PostgresDSNEnv), Pool: platformstore.PoolConfig{MaxConnections: config.Storage.MaxConnections, ServingConnections: config.Storage.ServingConnections, BackgroundConnections: config.Storage.BackgroundConnections}},
@@ -328,12 +361,6 @@ func readCloudConfig(path string, lookupEnv func(string) string) (cloudentry.Con
 		result.Attachments = config.Attachments
 	}
 	if allocation := config.Allocation; allocation != nil {
-		binary := allocation.Binary
-		if binary == "" {
-			if binary, err = os.Executable(); err != nil {
-				return cloudentry.Config{}, err
-			}
-		}
 		if allocation.MaxConcurrentProvisions == 0 {
 			allocation.MaxConcurrentProvisions = 1
 		}
@@ -347,10 +374,9 @@ func readCloudConfig(path string, lookupEnv func(string) string) (cloudentry.Con
 			allocation.Entitlements = nil
 		}
 		result.Allocation = &cloudentry.AllocationConfig{
-			TenantRoot: allocation.TenantRoot, SocketRoot: allocation.SocketRoot, MaxTenants: allocation.MaxTenants, MaxConcurrent: allocation.MaxConcurrentProvisions,
+			TenantRoot: allocation.TenantRoot, SocketRoot: allocation.SocketRoot, MaxConcurrent: allocation.MaxConcurrentProvisions,
 			RetryLimit: allocation.RetryLimit, MinFreeDiskBytes: allocation.MinFreeDiskBytes, MinAvailableMemoryBytes: allocation.MinAvailableMemoryBytes,
 			AllowedEmails: allocation.AllowedEmails, AllowedDomains: allocation.AllowedDomains,
-			Launcher: &cloudentry.ExecLauncher{Binary: binary, Environment: tenantEnvironment(config, lookupEnv), Configure: tenantConfiguration(config), Logger: slog.Default(), RestartLimit: allocation.RetryLimit},
 		}
 		if name := allocation.EntitlementAdminTokenEnv; name != "" {
 			result.Allocation.EntitlementAdminToken = []byte(lookupEnv(name))
@@ -368,6 +394,18 @@ func readCloudConfig(path string, lookupEnv func(string) string) (cloudentry.Con
 		}
 		if err := validateTenantConfiguration(config, key, lookupEnv); err != nil {
 			return cloudentry.Config{}, err
+		}
+	}
+	if tenantPG != nil {
+		result.SharedHub = &cloudentry.SharedHubConfig{
+			Postgres:     *tenantPG,
+			Configure:    tenantConfiguration(config),
+			TenantConfig: sharedHubTenantConfigWithGitHubApp(lookupEnv, result.GitHubApp),
+		}
+		if config.Allocation == nil {
+			if err := validateTenantConfiguration(config, key, lookupEnv); err != nil {
+				return cloudentry.Config{}, err
+			}
 		}
 	}
 	if billingConfig := config.Billing; billingConfig != nil {

@@ -24,25 +24,35 @@ type ColumnDeps struct {
 	PopulateCheckpointSource func(context.Context, tracker.OrganizationID, string) (string, error)
 }
 
-func PopulateChangeColumns(ctx context.Context, cursor *ColumnCursor, deps ColumnDeps) error {
-	checkpointTurn := cursor.CheckpointTurn
-	cursor.CheckpointTurn = !cursor.CheckpointTurn
-	if checkpointTurn {
-		next, err := deps.PopulateCheckpointSource(ctx, deps.Organization(), cursor.Checkpoint)
-		if next != "" || err == nil {
-			cursor.Checkpoint = next
-		}
-		return err
-	}
+func PopulateChangeReviews(ctx context.Context, cursor *ColumnCursor, deps ColumnDeps) (bool, error) {
 	owner, ok := deps.Repository.(interface {
 		BackfillCurrentChangeReviewsAfter(context.Context, tracker.OrganizationID, *eventstore.Content, int, string) (int, string, error)
 	})
 	if !ok {
-		return hubapi.NativeWorkItemStorageUnavailable()
+		return false, hubapi.NativeWorkItemStorageUnavailable()
 	}
-	_, next, err := owner.BackfillCurrentChangeReviewsAfter(ctx, deps.Organization(), eventstore.NewContent(deps.RunDetailStore()), corestore.MaxPageSize, cursor.Review)
+	count, next, err := owner.BackfillCurrentChangeReviewsAfter(ctx, deps.Organization(), eventstore.NewContent(deps.RunDetailStore()), corestore.MaxPageSize, cursor.Review)
 	if next != "" || err == nil {
 		cursor.Review = next
 	}
+	return count > 0 || next != "", err
+}
+
+func PopulateCheckpointSource(ctx context.Context, cursor *ColumnCursor, deps ColumnDeps) (bool, error) {
+	next, err := deps.PopulateCheckpointSource(ctx, deps.Organization(), cursor.Checkpoint)
+	if next != "" || err == nil {
+		cursor.Checkpoint = next
+	}
+	return next != "", err
+}
+
+func PopulateChangeColumns(ctx context.Context, cursor *ColumnCursor, deps ColumnDeps) error {
+	checkpointTurn := cursor.CheckpointTurn
+	cursor.CheckpointTurn = !cursor.CheckpointTurn
+	if checkpointTurn {
+		_, err := PopulateCheckpointSource(ctx, cursor, deps)
+		return err
+	}
+	_, err := PopulateChangeReviews(ctx, cursor, deps)
 	return err
 }

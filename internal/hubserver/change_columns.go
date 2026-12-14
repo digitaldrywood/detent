@@ -9,7 +9,54 @@ import (
 
 type changeColumnCursor = changeapi.ColumnCursor
 
+func (s *Service) changeColumnDeps() changeapi.ColumnDeps {
+	return changeapi.ColumnDeps{
+		Repository:               s.config.TenantRepository,
+		Organization:             func() tracker.OrganizationID { return tracker.OrganizationID(s.appOrganizationID()) },
+		RunDetailStore:           s.RunDetailStore,
+		PopulateCheckpointSource: s.populateCheckpointSource,
+	}
+}
+
+func (s *Service) loadChangeColumnCursor() changeColumnCursor {
+	s.changeColumnMu.Lock()
+	defer s.changeColumnMu.Unlock()
+	return s.changeColumnCursorLocked()
+}
+
 func (s *Service) populateChangeColumns(ctx context.Context) error {
+	cursor := s.loadChangeColumnCursor()
+	defer func() {
+		s.changeColumnMu.Lock()
+		s.changeColumnAfter = cursor
+		s.changeColumnMu.Unlock()
+	}()
+	return changeapi.PopulateChangeColumns(ctx, &cursor, s.changeColumnDeps())
+}
+
+func (s *Service) populateChangeReviewColumns(ctx context.Context) (bool, error) {
+	cursor := s.loadChangeColumnCursor()
+	progressed, err := changeapi.PopulateChangeReviews(ctx, &cursor, s.changeColumnDeps())
+	s.changeColumnMu.Lock()
+	current := s.changeColumnCursorLocked()
+	current.Review = cursor.Review
+	s.changeColumnAfter = current
+	s.changeColumnMu.Unlock()
+	return progressed, err
+}
+
+func (s *Service) populateCheckpointColumns(ctx context.Context) (bool, error) {
+	cursor := s.loadChangeColumnCursor()
+	progressed, err := changeapi.PopulateCheckpointSource(ctx, &cursor, s.changeColumnDeps())
+	s.changeColumnMu.Lock()
+	current := s.changeColumnCursorLocked()
+	current.Checkpoint = cursor.Checkpoint
+	s.changeColumnAfter = current
+	s.changeColumnMu.Unlock()
+	return progressed, err
+}
+
+func (s *Service) changeColumnCursorLocked() changeColumnCursor {
 	var cursor changeColumnCursor
 	switch prior := s.changeColumnAfter.(type) {
 	case changeColumnCursor:
@@ -17,11 +64,5 @@ func (s *Service) populateChangeColumns(ctx context.Context) error {
 	case string:
 		cursor.Review = prior
 	}
-	defer func() { s.changeColumnAfter = cursor }()
-	return changeapi.PopulateChangeColumns(ctx, &cursor, changeapi.ColumnDeps{
-		Repository:               s.config.TenantRepository,
-		Organization:             func() tracker.OrganizationID { return tracker.OrganizationID(s.appOrganizationID()) },
-		RunDetailStore:           s.RunDetailStore,
-		PopulateCheckpointSource: s.populateCheckpointSource,
-	})
+	return cursor
 }

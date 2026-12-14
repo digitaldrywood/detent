@@ -140,7 +140,7 @@ func (s *session) ReplaceRunnerAdmissionObservation(ctx context.Context, runnerI
 	return runnerfleet.ReplaceRunnerAdmissionObservation(ctx, s.transactionHandle(), runnerID, project, row)
 }
 
-func (s *session) PruneRunnerHostMetrics(ctx context.Context, cutoff time.Time, limit int) error {
+func (s *session) PruneRunnerHostMetrics(ctx context.Context, cutoff time.Time, limit int) (int64, error) {
 	return runnerfleet.PruneRunnerHostMetrics(ctx, s.transactionHandle(), cutoff, limit)
 }
 
