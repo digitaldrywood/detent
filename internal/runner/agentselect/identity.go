@@ -191,7 +191,10 @@ func SelectBackendForRole[B any](set BackendSet[B], issue connector.Issue, ctx s
 		backendConfig config.AgentBackend
 		err           error
 	)
-	if s, b, cfg, ok := stageBackendSelection(set, role, effectiveRole); ok {
+	if s, b, cfg, ok, stageErr := stageBackendSelection(set, role, effectiveRole); stageErr != nil {
+		var zero B
+		return RouteSelection{}, zero, config.AgentBackend{}, stageErr
+	} else if ok {
 		selection, backend, backendConfig = s, b, cfg
 	} else {
 		if set.Router == nil {
@@ -231,39 +234,45 @@ func stageModelFor(modelSelection config.ModelSelection, requestedRole string, c
 	return ""
 }
 
-func stageBackendSelection[B any](set BackendSet[B], requestedRole, backendRole string) (RouteSelection, B, config.AgentBackend, bool) {
+func stageBackendSelection[B any](set BackendSet[B], requestedRole, backendRole string) (RouteSelection, B, config.AgentBackend, bool, error) {
 	var zero B
 	if !set.ModelSelection.Active() {
-		return RouteSelection{}, zero, config.AgentBackend{}, false
+		return RouteSelection{}, zero, config.AgentBackend{}, false, nil
 	}
 	normalizedBackendRole := normalizeRole(backendRole)
 	stage, ok := set.ModelSelection.Stages[normalizedBackendRole]
 	if !ok || stage.Backend == nil {
-		return RouteSelection{}, zero, config.AgentBackend{}, false
+		return RouteSelection{}, zero, config.AgentBackend{}, false, nil
 	}
 	target := strings.TrimSpace(*stage.Backend)
 	if target == "" {
-		return RouteSelection{}, zero, config.AgentBackend{}, false
+		return RouteSelection{}, zero, config.AgentBackend{}, false, nil
 	}
-	if backend, ok := set.Backends[target]; ok {
-		if cfg, ok := set.BackendConfigs[target]; ok {
-			return RouteSelection{BackendID: target, Model: stageModelFor(set.ModelSelection, requestedRole, cfg), RouteName: "model_selection." + normalizedBackendRole}, backend, cfg, true
+	if cfg, ok := set.BackendConfigs[target]; ok {
+		if backend, ok := set.Backends[target]; ok {
+			return RouteSelection{BackendID: target, Model: stageModelFor(set.ModelSelection, requestedRole, cfg), RouteName: "model_selection." + normalizedBackendRole}, backend, cfg, true, nil
 		}
+		return RouteSelection{}, zero, config.AgentBackend{}, false, fmt.Errorf("%w: stage %q requires backend %q which is unavailable on this runner", ErrMissingAgentBackend, normalizeRole(requestedRole), target)
 	}
 	ids := make([]string, 0, len(set.BackendConfigs))
 	for id := range set.BackendConfigs {
 		ids = append(ids, id)
 	}
 	slices.Sort(ids)
+	matchedConfig := false
 	for _, id := range ids {
 		cfg := set.BackendConfigs[id]
 		if strings.EqualFold(strings.TrimSpace(cfg.Kind), target) {
+			matchedConfig = true
 			if backend, ok := set.Backends[id]; ok {
-				return RouteSelection{BackendID: id, Model: stageModelFor(set.ModelSelection, requestedRole, cfg), RouteName: "model_selection." + normalizedBackendRole}, backend, cfg, true
+				return RouteSelection{BackendID: id, Model: stageModelFor(set.ModelSelection, requestedRole, cfg), RouteName: "model_selection." + normalizedBackendRole}, backend, cfg, true, nil
 			}
 		}
 	}
-	return RouteSelection{}, zero, config.AgentBackend{}, false
+	if matchedConfig {
+		return RouteSelection{}, zero, config.AgentBackend{}, false, fmt.Errorf("%w: stage %q requires backend %q which is unavailable on this runner", ErrMissingAgentBackend, normalizeRole(requestedRole), target)
+	}
+	return RouteSelection{}, zero, config.AgentBackend{}, false, fmt.Errorf("%w: stage %q requires backend %q which is not configured in detent.yaml", ErrMissingAgentBackend, normalizeRole(requestedRole), target)
 }
 
 func BackendForSelection[B any](set BackendSet[B], selection RouteSelection) (RouteSelection, B, config.AgentBackend, error) {

@@ -12,10 +12,13 @@ import (
 	"github.com/digitaldrywood/detent/internal/agentidentity"
 	"github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/connector"
+	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/providercapacity"
 	"github.com/digitaldrywood/detent/internal/runner/agentselect"
+	"github.com/digitaldrywood/detent/internal/securityaudit"
 	"github.com/digitaldrywood/detent/internal/selector"
 	"github.com/digitaldrywood/detent/internal/store"
+	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workspace"
 )
 
@@ -386,4 +389,205 @@ func TestModelSelectionOverridesAndRouting(t *testing.T) {
 	t.Run("issue_effort_uses_stage_ceiling", testIssueEffortUsesStageCeiling)
 	t.Run("override_fallback_reaches_agent", testOverrideFallbackReachesAgent)
 	t.Run("stage_backend_routing_and_non_catalog_backend", testStageBackendRoutingAndNonCatalogBackend)
+}
+
+type catalogValidatorBackend struct {
+	fakeCodexClient
+	models []AgentModel
+}
+
+func (b *catalogValidatorBackend) ListModels(context.Context, AgentProcessRequest) ([]AgentModel, error) {
+	return append([]AgentModel(nil), b.models...), nil
+}
+
+func TestStageModelSelectionFailClosedAndExecution(t *testing.T) {
+	t.Parallel()
+
+	const targetModel = "gpt-6.2-astra"
+	codexCatalog := []AgentModel{
+		{ID: targetModel, Model: targetModel, SupportedReasoningEfforts: []string{"low", "medium", "high"}},
+	}
+
+	for _, tt := range []struct {
+		name           string
+		stage          string
+		declareCodex   bool
+		codexCatalog   []AgentModel
+		wantErr        bool
+		wantErrIs      error
+		wantErrContain string
+		wantModel      string
+	}{
+		{
+			name:           "validator fails closed when codex omitted from detent.yaml",
+			stage:          RoleValidator,
+			declareCodex:   false,
+			wantErr:        true,
+			wantErrIs:      ErrMissingAgentBackend,
+			wantErrContain: "not configured in detent.yaml",
+		},
+		{
+			name:         "validator executes on codex and records resolved model when declared",
+			stage:        RoleValidator,
+			declareCodex: true,
+			codexCatalog: codexCatalog,
+			wantModel:    targetModel,
+		},
+		{
+			name:           "validator fails closed when configured model missing from codex catalog",
+			stage:          RoleValidator,
+			declareCodex:   true,
+			codexCatalog:   []AgentModel{{ID: "gpt-6.1-sol", Model: "gpt-6.1-sol", SupportedReasoningEfforts: []string{"high"}}},
+			wantErr:        true,
+			wantErrContain: "unavailable or retired",
+		},
+		{
+			name:           "review fails closed when codex omitted from detent.yaml",
+			stage:          RoleReview,
+			declareCodex:   false,
+			wantErr:        true,
+			wantErrIs:      ErrMissingAgentBackend,
+			wantErrContain: "not configured in detent.yaml",
+		},
+		{
+			name:           "security_audit fails closed when codex omitted from detent.yaml",
+			stage:          RoleSecurityAudit,
+			declareCodex:   false,
+			wantErr:        true,
+			wantErrIs:      ErrMissingAgentBackend,
+			wantErrContain: "not configured in detent.yaml",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			cfg := config.Default()
+			cfg.Gate.Validator.Enabled = true
+			cfg.Gate.SecurityAudit.Enabled = true
+			cfg.Agents.Backends = []config.AgentBackend{
+				{ID: "antigravity", Kind: config.AgentBackendAntigravity, Protocol: "stream-json", Command: "agy"},
+				{ID: "claude", Kind: config.AgentBackendClaudeCode, Protocol: "headless", Command: "claude"},
+			}
+			if tt.declareCodex {
+				cfg.Agents.Backends = append(cfg.Agents.Backends, config.AgentBackend{ID: "codex", Kind: config.AgentBackendCodex, Protocol: "app-server", Command: "codex app-server"})
+			}
+			cfg.Agents.Routes = []config.AgentRoute{
+				{Name: "default", Role: RoleCode, Backend: "antigravity", Model: "gemini-4-neon-medium", Default: true},
+			}
+			cfg.Agents.ModelSelection = config.ModelSelection{
+				Enabled: new(true),
+				Stages: map[string]config.ModelSelectionStage{
+					RoleCode:          {Backend: new(config.AgentBackendAntigravity), Model: new("gemini-4-neon-medium"), Effort: new("medium")},
+					RoleValidator:     {Backend: new(config.AgentBackendCodex), Model: new(targetModel), Effort: new("medium")},
+					RoleReview:        {Backend: new(config.AgentBackendCodex), Model: new(targetModel), Effort: new("medium")},
+					RoleSecurityAudit: {Backend: new(config.AgentBackendCodex), Model: new(targetModel), Effort: new("medium")},
+				},
+			}
+
+			agyBackend := &fakeCodexClient{}
+			claudeBackend := &fakeCodexClient{}
+			codexBackend := &catalogValidatorBackend{
+				models: tt.codexCatalog,
+				fakeCodexClient: fakeCodexClient{
+					updates: []AgentUpdate{
+						{Type: AgentUpdateTurnStarted, ThreadID: "thread-1", TurnID: "turn-1"},
+						{Type: AgentUpdateRuntimeIdentity, RuntimeIdentity: agentidentity.Identity{
+							BackendID:     "codex",
+							BackendKind:   config.AgentBackendCodex,
+							ResolvedModel: agentidentity.NewValue(targetModel, agentidentity.ProvenanceRuntime),
+						}},
+						{Type: AgentUpdateMessageDelta, ThreadID: "thread-1", Delta: `{"verdict":"pass","score":1,"summary":"verified"}`},
+						{Type: AgentUpdateTurnCompleted, ThreadID: "thread-1", TurnID: "turn-1"},
+					},
+					result: AgentTurnResult{ThreadID: "thread-1", TurnID: "turn-1"},
+				},
+			}
+			backends := map[string]AgentBackend{
+				"antigravity": agyBackend,
+				"claude":      claudeBackend,
+			}
+			if tt.declareCodex {
+				backends["codex"] = codexBackend
+			}
+
+			sessions := &fakeSessionStore{sessionID: 91}
+			ws := &implementationReviewWorkspace{attachmentValidatorWorkspace: attachmentValidatorWorkspace{reviewMutationWorkspace: reviewMutationWorkspace{
+				fakeWorkspaceBackend: &fakeWorkspaceBackend{info: workspace.Info{Path: t.TempDir(), Key: "stage-model-test"}},
+				heads:                []string{"head"},
+			}}}
+			r, err := NewRunner(Dependencies{
+				ProcessSource:     emptyProcessSource,
+				Workflow:          config.Workflow{Config: cfg, Prompt: "Complete the issue."},
+				Workspace:         ws,
+				AgentBackends:     backends,
+				Store:             sessions,
+				SecurityAuditRoot: t.TempDir(),
+			})
+			if err != nil {
+				t.Fatalf("NewRunner() error = %v", err)
+			}
+
+			issue := connector.Issue{ID: "wi_example", Identifier: "owner/repository#1"}
+			var runErr error
+			var valResult gate.ValidatorResult
+			switch tt.stage {
+			case RoleValidator:
+				valResult, runErr = r.Validate(t.Context(), testValidatorRequest(issue))
+			case RoleReview:
+				req := testValidatorRequest(issue)
+				req.implementationReview = true
+				req.retainedReview = &retainedReviewWorkspace{backend: ws, info: ws.info}
+				req.Diff = &connector.ValidationDiff{Repository: "owner/repository", BaseSHA: "base", HeadSHA: "head", Digest: "sha256:diff", Patch: "+change"}
+				req.NativeVersion = &tracker.ChangeVersion{ID: "ver_1", ChangeID: "chg_1", ChangeVersionInput: tracker.ChangeVersionInput{Repository: "owner/repository", BaseSHA: "base", HeadSHA: "head"}}
+				req.NativeVersion.Policy.Gates.AutomatedReview = gate.AutomatedReviewRequired
+				valResult, runErr = r.Validate(t.Context(), req)
+			case RoleSecurityAudit:
+				_, runErr = r.Audit(t.Context(), SecurityAuditRequest{
+					Issue: issue,
+					Snapshot: securityaudit.Snapshot{
+						ProjectID: "prj_example", IssueID: issue.ID, Repository: "owner/repository",
+						BaseSHA: "base", HeadSHA: "head", Diff: "+change",
+					},
+				})
+			}
+
+			if tt.wantErr {
+				if runErr == nil {
+					t.Fatalf("%s unexpectedly succeeded (result=%+v)", tt.stage, valResult)
+				}
+				if tt.wantErrIs != nil && !errors.Is(runErr, tt.wantErrIs) {
+					t.Fatalf("%s error = %v, want %v", tt.stage, runErr, tt.wantErrIs)
+				}
+				if tt.wantErrContain != "" && !strings.Contains(runErr.Error(), tt.wantErrContain) {
+					t.Fatalf("%s error = %v, want substring %q", tt.stage, runErr, tt.wantErrContain)
+				}
+				if agyBackend.calls != 0 || claudeBackend.calls != 0 || codexBackend.calls != 0 {
+					t.Fatalf("fallback backend invoked on error: agy=%d claude=%d codex=%d", agyBackend.calls, claudeBackend.calls, codexBackend.calls)
+				}
+				if sessions.startCalls != 0 {
+					t.Fatalf("session unexpectedly started on fail-closed error: startCalls=%d started=%+v", sessions.startCalls, sessions.started)
+				}
+				return
+			}
+
+			if runErr != nil {
+				t.Fatalf("%s error = %v", tt.stage, runErr)
+			}
+			if valResult.Verdict != gate.ValidatorVerdictPass {
+				t.Fatalf("validator verdict = %q, want pass", valResult.Verdict)
+			}
+			if codexBackend.calls != 1 || agyBackend.calls != 0 || claudeBackend.calls != 0 {
+				t.Fatalf("backend calls = codex:%d agy:%d claude:%d, want 1/0/0", codexBackend.calls, agyBackend.calls, claudeBackend.calls)
+			}
+			if codexBackend.request.Model != tt.wantModel {
+				t.Fatalf("codex request model = %q, want %q", codexBackend.request.Model, tt.wantModel)
+			}
+			if sessions.started.AgentBackendID != "codex" || sessions.started.RequestedModel != tt.wantModel {
+				t.Fatalf("session start = backend:%q requested:%q, want codex/%q", sessions.started.AgentBackendID, sessions.started.RequestedModel, tt.wantModel)
+			}
+			if sessions.finished.Model != tt.wantModel || sessions.finished.RuntimeIdentity.ResolvedModel.Value != tt.wantModel {
+				t.Fatalf("session finish = model:%q resolved:%q, want %q", sessions.finished.Model, sessions.finished.RuntimeIdentity.ResolvedModel.Value, tt.wantModel)
+			}
+		})
+	}
 }

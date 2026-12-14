@@ -10,6 +10,8 @@ import (
 	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/policy"
+	"github.com/digitaldrywood/detent/internal/runner/agentselect"
+	"github.com/digitaldrywood/detent/internal/runner/runworkspace"
 	"github.com/digitaldrywood/detent/internal/securityaudit"
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workspace"
@@ -59,7 +61,7 @@ func (r *Runner) auditNativeChange(ctx context.Context, req RunRequest) (approve
 		}
 	}()
 
-	workflow, _, _, _ := r.runtimeSnapshot()
+	workflow, runtime, _, _ := r.runtimeSnapshot()
 	cfg := gateSecurityAuditConfig(workflow.Config)
 	if !cfg.Enabled {
 		return true, nil
@@ -71,6 +73,9 @@ func (r *Runner) auditNativeChange(ctx context.Context, req RunRequest) (approve
 	input, err := execution.SecurityAuditVersion(ctx)
 	if err != nil || input.Version == nil {
 		return err == nil, err
+	}
+	if _, _, _, routeErr := agentselect.SelectBackendForRole(runtime.backendSet(), req.Issue, runworkspace.SelectorContext(req.SelectorContext, workflow), RoleSecurityAudit); routeErr != nil {
+		return false, routeErr
 	}
 	if input.Diff == nil || input.Version.BaseSHA != input.Diff.BaseSHA || input.Version.HeadSHA != input.Diff.HeadSHA || input.Version.Repository != input.Diff.Repository {
 		return false, errors.New("security audit diff differs from the immutable version")
