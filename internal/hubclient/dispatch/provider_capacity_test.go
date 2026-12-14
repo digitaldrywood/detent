@@ -35,6 +35,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
 	"github.com/digitaldrywood/detent/internal/selector"
+	"github.com/digitaldrywood/detent/internal/sessiontimeout"
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workspace"
 )
@@ -1308,6 +1309,33 @@ func TestHeartbeatProviderObservationFailureAndHubDeclarations(t *testing.T) {
 	if len(receivedProblems) != 0 {
 		t.Fatalf("partial timeout heartbeat problems = %+v, want none for transient deadline expiry", receivedProblems)
 	}
+
+	// 5. Empty reports with one broken backend and one timed-out backend still reports the broken backend while retrying on the deadline.
+	receivedReports = nil
+	receivedProblems = nil
+	mixedEmptyScheduler := &Scheduler{
+		client:            client,
+		now:               func() time.Time { return now },
+		heartbeatInterval: time.Minute,
+		nativeHeartbeats:  map[tracker.ProjectID]time.Time{"prj_test": now.Add(-2 * time.Minute)},
+		machine:           Machine{BackendIsolation: isolation.Report{"codex": {isolation.Sandbox}}, ID: machineID, Hostname: "host-1", DisplayName: "host-1", Capacity: 2, Version: "test"},
+		providerReports: func(context.Context) ([]providercapacity.Report, error) {
+			return nil, &providercapacity.PartialCatalogError{
+				Failures: []providercapacity.BackendCatalogFailure{
+					{Backend: "claude", Err: errors.New("binary missing")},
+					{Backend: "codex", Err: context.DeadlineExceeded},
+				},
+			}
+		},
+	}
+	mixedErr := mixedEmptyScheduler.heartbeatNativeMachine(t.Context(), source, nil, true)
+	var mixedPartial *providercapacity.PartialCatalogError
+	if !errors.Is(mixedErr, orchestrator.ErrSchedulingUnavailable) || !errors.Is(mixedErr, context.DeadlineExceeded) || !errors.As(mixedErr, &mixedPartial) {
+		t.Fatalf("mixed empty partial heartbeat err = %v, want ErrSchedulingUnavailable + PartialCatalogError + DeadlineExceeded", mixedErr)
+	}
+	if len(receivedProblems) != 1 || receivedProblems[0].Code != "backend_probe_failed" || receivedProblems[0].Subject != "provider_capacity/claude" || !strings.Contains(receivedProblems[0].ErrorOutput, "binary missing") {
+		t.Fatalf("mixed empty partial heartbeat problems = %+v, want only broken claude backend", receivedProblems)
+	}
 }
 
 func TestPreviewRefusalSkipsToNextCandidate(t *testing.T) {
@@ -1974,59 +2002,98 @@ func (e *startupRoundTestExecution) RecordRoundVerdict(_ context.Context, verdic
 
 func TestNativeImplementStalledCodexInitializeRoutesToInstanceOwner(t *testing.T) {
 	t.Parallel()
-	transport := &stalledInitializeTransport{}
-	server, err := codex.NewAppServer(transport, codex.WithReadTimeout(25*time.Millisecond))
-	if err != nil {
-		t.Fatalf("codex.NewAppServer() error = %v", err)
-	}
-	backend, err := codex.NewAgentBackend(server, codex.Options{StallTimeout: 30 * time.Second})
-	if err != nil {
-		t.Fatalf("codex.NewAgentBackend() error = %v", err)
-	}
-	workspaces, err := workspace.NewFilesystem(workspace.FilesystemOptions{Root: t.TempDir()})
-	if err != nil {
-		t.Fatalf("workspace.NewFilesystem() error = %v", err)
-	}
-	cfg := config.Default()
-	cfg.Tracker.Kind = config.TrackerHubNative
-	cfg.Codex.StallTimeoutMS = int((30 * time.Second) / time.Millisecond)
-	cfg.Agent.MaxTurnDurationMS = int((5 * time.Minute) / time.Millisecond)
-	localRunner, err := runner.NewRunner(runner.Dependencies{
-		ProcessSource: emptyProcessSource,
-		Workflow:      config.Workflow{Config: cfg, Prompt: "Complete the native issue"},
-		Workspace:     workspaces,
-		AgentBackend:  backend,
-	})
-	if err != nil {
-		t.Fatalf("runner.NewRunner() error = %v", err)
+	tests := []struct {
+		name          string
+		provider      string
+		readTimeout   time.Duration
+		stallTimeout  time.Duration
+		wantIdleError bool
+		wantHosted    bool
+	}{
+		{
+			name:         "default hosted provider read timeout",
+			readTimeout:  25 * time.Millisecond,
+			stallTimeout: 30 * time.Second,
+			wantHosted:   true,
+		},
+		{
+			name:          "local_ollama provider idle expiry",
+			provider:      "local_ollama",
+			stallTimeout:  25 * time.Millisecond,
+			wantIdleError: true,
+			wantHosted:    false,
+		},
 	}
 
-	execution := &startupRoundTestExecution{}
-	_, err = localRunner.Run(t.Context(), runner.RunRequest{
-		ProjectID: "local",
-		Mode:      runner.RunModeImplement,
-		Execution: execution,
-		Issue:     connector.Issue{ID: "wi_stalled_init", Identifier: "PRJ#1957", State: "Rework"},
-	})
-	if err == nil {
-		t.Fatal("Run() error = nil, want classified startup timeout")
-	}
-	capacityErr, ok := backendcapacity.As(err)
-	if !ok || capacityErr.Details.Type != backendcapacity.ErrorTypeTransientOverload || capacityErr.Details.Kind != backendcapacity.StartupTimeoutKind {
-		t.Fatalf("Run() error = %v (capacity=%+v, %v), want transient startup timeout", err, capacityErr, ok)
-	}
-	decision, attributed := runner.FailureDecision(err)
-	if !attributed || decision.Outcome != "instance" {
-		t.Fatalf("FailureDecision() = %+v, %v, want instance", decision, attributed)
-	}
-	if len(execution.verdicts) != 0 {
-		t.Fatalf("round verdicts recorded on stalled initialize: %+v", execution.verdicts)
-	}
-	if transport.starts != 1 {
-		t.Fatalf("transport starts = %d, want 1 (no round loop continuation or judge)", transport.starts)
-	}
-	if len(transport.methods) != 1 || transport.methods[0] != "initialize" {
-		t.Fatalf("transport methods = %v, want [initialize]", transport.methods)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			transport := &stalledInitializeTransport{}
+			var serverOpts []codex.AppServerOption
+			if tt.readTimeout > 0 {
+				serverOpts = append(serverOpts, codex.WithReadTimeout(tt.readTimeout))
+			}
+			server, err := codex.NewAppServer(transport, serverOpts...)
+			if err != nil {
+				t.Fatalf("codex.NewAppServer() error = %v", err)
+			}
+			backend, err := codex.NewAgentBackend(server, codex.Options{StallTimeout: tt.stallTimeout})
+			if err != nil {
+				t.Fatalf("codex.NewAgentBackend() error = %v", err)
+			}
+			workspaces, err := workspace.NewFilesystem(workspace.FilesystemOptions{Root: t.TempDir()})
+			if err != nil {
+				t.Fatalf("workspace.NewFilesystem() error = %v", err)
+			}
+			cfg := config.Default()
+			cfg.Tracker.Kind = config.TrackerHubNative
+			cfg.Codex.ModelProvider = tt.provider
+			cfg.Codex.StallTimeoutMS = int(tt.stallTimeout / time.Millisecond)
+			cfg.Agent.MaxTurnDurationMS = int((5 * time.Minute) / time.Millisecond)
+			localRunner, err := runner.NewRunner(runner.Dependencies{
+				ProcessSource: emptyProcessSource,
+				Workflow:      config.Workflow{Config: cfg, Prompt: "Complete the native issue"},
+				Workspace:     workspaces,
+				AgentBackend:  backend,
+			})
+			if err != nil {
+				t.Fatalf("runner.NewRunner() error = %v", err)
+			}
+
+			execution := &startupRoundTestExecution{}
+			_, err = localRunner.Run(t.Context(), runner.RunRequest{
+				ProjectID: "local",
+				Mode:      runner.RunModeImplement,
+				Execution: execution,
+				Issue:     connector.Issue{ID: "wi_stalled_init", Identifier: "PRJ#1957", State: "Rework"},
+			})
+			if err == nil {
+				t.Fatal("Run() error = nil, want classified startup timeout")
+			}
+			if tt.wantIdleError && !errors.Is(err, sessiontimeout.ErrIdle) {
+				t.Fatalf("Run() error = %v, want sessiontimeout.ErrIdle", err)
+			}
+			capacityErr, ok := backendcapacity.As(err)
+			if !ok || capacityErr.Details.Type != backendcapacity.ErrorTypeTransientOverload || capacityErr.Details.Kind != backendcapacity.StartupTimeoutKind {
+				t.Fatalf("Run() error = %v (capacity=%+v, %v), want transient startup timeout", err, capacityErr, ok)
+			}
+			if capacityErr.Scope.Hosted() != tt.wantHosted {
+				t.Fatalf("capacity scope Hosted() = %v (provider=%q), want %v", capacityErr.Scope.Hosted(), capacityErr.Scope.Provider, tt.wantHosted)
+			}
+			decision, attributed := runner.FailureDecision(err)
+			if !attributed || decision.Outcome != "instance" {
+				t.Fatalf("FailureDecision() = %+v, %v, want instance", decision, attributed)
+			}
+			if len(execution.verdicts) != 0 {
+				t.Fatalf("round verdicts recorded on stalled initialize: %+v", execution.verdicts)
+			}
+			if transport.starts != 1 {
+				t.Fatalf("transport starts = %d, want 1 (no round loop continuation or judge)", transport.starts)
+			}
+			if len(transport.methods) != 1 || transport.methods[0] != "initialize" {
+				t.Fatalf("transport methods = %v, want [initialize]", transport.methods)
+			}
+		})
 	}
 }
 

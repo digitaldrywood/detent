@@ -509,8 +509,12 @@ func (s *Scheduler) observeProviderReports(ctx context.Context) ([]providercapac
 	var problems []runnerauth.Problem
 	var reportErr error
 	var partial *providercapacity.PartialCatalogError
-	if errors.As(err, &partial) && len(reports) > 0 {
-		if validateErr := providercapacity.Validate(reports); validateErr != nil {
+	if errors.As(err, &partial) {
+		var validateErr error
+		if len(reports) > 0 {
+			validateErr = providercapacity.Validate(reports)
+		}
+		if validateErr != nil {
 			reports = nil
 			reportErr = errors.Join(orchestrator.ErrSchedulingUnavailable, validateErr)
 			problems = append(problems, providerCapacityProblem("provider_capacity", validateErr.Error(), s.now().UTC()))
@@ -527,7 +531,13 @@ func (s *Scheduler) observeProviderReports(ctx context.Context) ([]providercapac
 				}
 				problems = append(problems, providerCapacityProblem(subject, fmt.Sprintf("%s: %s", providercapacity.ErrCatalogUnavailable.Error(), failure.Error()), s.now().UTC()))
 			}
-			if hasTimeout {
+			if len(reports) == 0 {
+				reports = nil
+				reportErr = errors.Join(orchestrator.ErrSchedulingUnavailable, err)
+				if len(problems) == 0 && !hasTimeout && !errors.Is(err, context.DeadlineExceeded) {
+					problems = append(problems, providerCapacityProblem("provider_capacity", err.Error(), s.now().UTC()))
+				}
+			} else if hasTimeout {
 				reportErr = errors.Join(orchestrator.ErrSchedulingUnavailable, err)
 			}
 		}

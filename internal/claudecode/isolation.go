@@ -124,10 +124,11 @@ func sandboxHandshakeContextErr(ctx context.Context) error {
 	if ctx == nil || ctx.Err() == nil {
 		return nil
 	}
-	if cause := context.Cause(ctx); cause != nil {
-		return cause
+	ctxErr := ctx.Err()
+	if cause := context.Cause(ctx); cause != nil && cause != ctxErr {
+		return errors.Join(cause, ctxErr)
 	}
-	return ctx.Err()
+	return ctxErr
 }
 
 func verifySandboxProcess(ctx context.Context, input io.Writer, output io.Reader, settings map[string]any) (*bufio.Reader, error) {

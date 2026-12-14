@@ -235,6 +235,38 @@ func TestSandboxHandshakeSlowProcessDerivesFromCallerContext(t *testing.T) {
 		}
 	})
 
+	t.Run("custom timeout cause preserves DeadlineExceeded identity", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			inReader, inWriter := io.Pipe()
+			outReader, outWriter := io.Pipe()
+			defer inReader.Close()
+			defer inWriter.Close()
+			defer outReader.Close()
+			defer outWriter.Close()
+
+			go func() {
+				_, _ = io.Copy(io.Discard, inReader)
+			}()
+
+			cause := errors.New("provider turn limit elapsed")
+			ctx, cancel := context.WithTimeoutCause(t.Context(), time.Second, cause)
+			defer cancel()
+			go func() {
+				<-ctx.Done()
+				_ = outWriter.Close()
+			}()
+
+			_, err := verifySandboxProcess(ctx, inWriter, outReader, settings)
+			if !errors.Is(err, cause) || !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("verifySandboxProcess() error = %v, want both cause and context.DeadlineExceeded", err)
+			}
+			details, ok := ClassifyCapacityError(err, nil, time.Now())
+			if !ok || details.Type != backendcapacity.ErrorTypeTransientOverload || details.Kind != backendcapacity.StartupTimeoutKind {
+				t.Fatalf("ClassifyCapacityError() = %+v, %v, want transient startup timeout", details, ok)
+			}
+		})
+	})
+
 	t.Run("turn caller attributes stalled sandbox handshake expiry to instance", func(t *testing.T) {
 		workspace := t.TempDir()
 		backend := newTestBackend(t, Options{
