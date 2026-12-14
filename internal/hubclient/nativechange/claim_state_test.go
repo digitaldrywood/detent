@@ -20,6 +20,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/gate"
 	executioncontract "github.com/digitaldrywood/detent/internal/hubclient/execution"
+	"github.com/digitaldrywood/detent/internal/isolation"
 	"github.com/digitaldrywood/detent/internal/orchestrator"
 	"github.com/digitaldrywood/detent/internal/policy"
 	"github.com/digitaldrywood/detent/internal/procgroup"
@@ -2505,7 +2506,7 @@ func TestClaimStateFinalizationLocalGateOutputAndSilence(t *testing.T) {
 					t.Fatalf("NewLocalGit() error = %v", err)
 				}
 
-				ctx, cancel := context.WithCancelCause(t.Context())
+				ctx, cancel := context.WithCancelCause(isolation.WithPolicy(t.Context(), isolation.Policy{Tier: isolation.NativeTrusted}))
 				defer cancel(nil)
 				t.Cleanup(func() {
 					unblockPause()
@@ -2544,6 +2545,7 @@ func TestClaimStateFinalizationLocalGateOutputAndSilence(t *testing.T) {
 				}
 
 				var exitAtNanos atomic.Int64
+				var commandStarted atomic.Bool
 				gateCommand := "true"
 				if runtime.GOOS == "windows" {
 					gateCommand = "rem"
@@ -2575,6 +2577,7 @@ func TestClaimStateFinalizationLocalGateOutputAndSilence(t *testing.T) {
 							procCtx := workspace.WithValidationProcessOwner(cmdCtx, func(context.Context, workspace.Info, workspace.Issue, string) (workspace.ValidationProcess, error) {
 								return &gateCleanupBlockingProcess{
 									onStarted: func() {
+										commandStarted.Store(true)
 										if tc.recentStdout {
 											advanceClock(leaseTTL - 3*time.Second)
 										} else {
@@ -2582,7 +2585,7 @@ func TestClaimStateFinalizationLocalGateOutputAndSilence(t *testing.T) {
 										}
 									},
 									onFinished: func() {
-										if !tc.pauseRetirement {
+										if !tc.pauseRetirement && commandStarted.Load() {
 											close(pauseCh)
 											<-releaseCh
 										}

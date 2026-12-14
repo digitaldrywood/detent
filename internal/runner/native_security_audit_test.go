@@ -28,39 +28,26 @@ import (
 
 type nativeSecurityAuditTestExecution struct {
 	attachmentValidatorExecution
-	mu              sync.Mutex
-	audit           *tracker.SecurityAuditReview
-	versions        int
-	workspace       func() string
-	submitErr       error
-	publicationErr  error
-	cleanWorkspace  bool
-	evidence        []ValidationEvidence
-	diff            string
-	reservation     *providercapacity.Reservation
-	observedPhases  []string
-	lastObservation tracker.NativeRuntimeObservation
-	onObserve       func(tracker.NativeRuntimeObservation)
+	mu             sync.Mutex
+	audit          *tracker.SecurityAuditReview
+	versions       int
+	workspace      func() string
+	submitErr      error
+	publicationErr error
+	cleanWorkspace bool
+	evidence       []ValidationEvidence
+	diff           string
+	reservation    *providercapacity.Reservation
+	observedPhases []string
 }
 
 func (e *nativeSecurityAuditTestExecution) ObserveRuntime(_ context.Context, observation tracker.NativeRuntimeObservation) error {
 	e.mu.Lock()
-	e.lastObservation = observation
 	if observation.Phase != "" && (len(e.observedPhases) == 0 || e.observedPhases[len(e.observedPhases)-1] != observation.Phase) {
 		e.observedPhases = append(e.observedPhases, observation.Phase)
 	}
-	onObserve := e.onObserve
 	e.mu.Unlock()
-	if onObserve != nil {
-		onObserve(observation)
-	}
 	return nil
-}
-
-func (e *nativeSecurityAuditTestExecution) latestRuntimeObservation() tracker.NativeRuntimeObservation {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	return e.lastObservation
 }
 
 func (e *nativeSecurityAuditTestExecution) ProviderCapacity() *providercapacity.Reservation {
