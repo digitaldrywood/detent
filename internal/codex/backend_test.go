@@ -1070,3 +1070,60 @@ func TestIndependentModelProbeOwnership(t *testing.T) {
 		})
 	}
 }
+
+func TestAgentBackendDisableMCP(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name       string
+		disableMCP bool
+		readOnly   bool
+	}{
+		{name: "validator disables ambient MCP servers", disableMCP: true, readOnly: true},
+		{name: "read-only without DisableMCP preserves configured MCP servers", disableMCP: false, readOnly: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			messages := []Message{
+				responseMessage(t, 1, `{"userAgent":"codex-cli/0.159.2"}`),
+			}
+			if tc.disableMCP {
+				messages = append(messages, responseMessage(t, configReadRequestID, `{"config":{"mcp_servers":{"remote":{"url":"https://example.test/mcp"}}}}`))
+			}
+			messages = append(messages,
+				responseMessage(t, 2, `{"thread":{"id":"thread-1","model":"example-model"}}`),
+				responseMessage(t, 3, `{"turn":{"id":"turn-1"}}`),
+				notificationMessage(t, "turn/completed", `{"threadId":"thread-1","turn":{"id":"turn-1","status":"completed"}}`),
+			)
+			transport := newFakeAppServerTransport(messages)
+			server, err := NewAppServer(&workerTempCapturingTransportFactory{transport: transport}, WithReadTimeout(time.Second), WithTurnTimeout(time.Second))
+			if err != nil {
+				t.Fatal(err)
+			}
+			backend, err := NewAgentBackend(server, Options{ThreadSandbox: "workspace-write"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = backend.RunTurn(t.Context(), runner.AgentTurnRequest{
+				Workspace:  t.TempDir(),
+				Prompt:     "Inspect criteria.",
+				ReadOnly:   tc.readOnly,
+				DisableMCP: tc.disableMCP,
+			}, nil)
+			if err != nil {
+				t.Fatalf("RunTurn() error = %v", err)
+			}
+			sent := transport.sentMessages()
+			if tc.disableMCP {
+				if len(sent) != 5 || sent[2].Method != "config/read" {
+					t.Fatalf("sent messages = %d (sent[2]=%q), want 5 with config/read", len(sent), sent[2].Method)
+				}
+				assertJSONContains(t, sent[3].Params, "config.mcp_servers.remote.enabled", false)
+				return
+			}
+			if len(sent) != 4 {
+				t.Fatalf("sent messages = %d, want 4", len(sent))
+			}
+			assertJSONOmits(t, sent[2].Params, "config.mcp_servers")
+		})
+	}
+}
