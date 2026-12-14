@@ -438,7 +438,7 @@ func withProviderUsageAt(reports []providercapacity.Report, usage []*runner.Prov
 			accountDiffers := reports[i].AccountLabel != "" &&
 				((snap.AccountObserved && reports[i].AccountLabel != snap.AccountLabel) ||
 					(!snap.AccountObserved && snap.AccountLabel != "" && reports[i].AccountLabel != snap.AccountLabel))
-			if !(accountDiffers && fileTimestampNewer) {
+			if !accountDiffers || !fileTimestampNewer {
 				reports[i].Billing = snap.Billing
 				if snap.AccountObserved {
 					if snap.AccountLabel == "" {
