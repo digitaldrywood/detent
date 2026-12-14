@@ -870,7 +870,11 @@ func TestAttemptWorkspaceRetention(t *testing.T) {
 			if test.unrecorded {
 				wantOwnership = 0
 			}
-			if test.wantRemoved && test.wantExecRemove && (totals.Workspaces.Count != 1 || totals.Ownership.Count != wantOwnership || totals.Attempts.Count != 1) {
+			wantAttempts := 1
+			if test.readOnlyFiles {
+				wantAttempts = 3
+			}
+			if test.wantRemoved && test.wantExecRemove && (totals.Workspaces.Count != 1 || totals.Ownership.Count != wantOwnership || totals.Attempts.Count != wantAttempts) {
 				t.Fatalf("unexpected totals: %+v", totals)
 			}
 		})

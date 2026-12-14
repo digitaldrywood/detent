@@ -126,7 +126,7 @@ func (l *LocalGit) removeRecordedWorktreeCheckout(
 	request RetentionRequest,
 	scratchBudget *int,
 	total, attempts *RemovalTotal,
-) (bool, bool, error) {
+) (pendingOut, budgetOut bool, returnErr error) {
 	cleanFullPath := filepath.Clean(fullPath)
 	if filepath.Clean(record.Path) != cleanFullPath {
 		return false, false, fmt.Errorf("retire owned worktree %s: ownership path mismatch", cleanFullPath)
@@ -217,6 +217,13 @@ func (l *LocalGit) removeRecordedWorktreeCheckout(
 		releaseOnce()
 		return false, false, l.retireOwnedWorktreeAfterGitFailure(ctx, root, relativePath, sourceCommonDir, record, wsInfo, refCommit, size, nil, total)
 	}
+	unpinCheckout, pinErr := pinCheckoutDirForGitRemove(root, relativePath, wsInfo)
+	if pinErr != nil {
+		return false, false, fmt.Errorf("retire owned worktree %s: %w", cleanFullPath, pinErr)
+	}
+	defer func() {
+		returnErr = errors.Join(returnErr, unpinCheckout())
+	}()
 	_, initialGitErr := l.runGit(ctx, "worktree", "remove", "--force", cleanFullPath)
 	releaseOnce()
 	if initialGitErr != nil {
@@ -1289,7 +1296,7 @@ func removeOwnedWorktreeRegistrationLocked(sourceCommonDir, worktreeGitDir, expe
 	return nil
 }
 
-func (l *LocalGit) removeOwnedLandingWorktree(ctx context.Context, root *os.Root, relativePath, sourceCommonDir string, record cleanupOwnershipRecord, checkoutExists bool, request RetentionRequest, scratchBudget *int, attempts *RemovalTotal) (bool, bool, error) {
+func (l *LocalGit) removeOwnedLandingWorktree(ctx context.Context, root *os.Root, relativePath, sourceCommonDir string, record cleanupOwnershipRecord, checkoutExists bool, request RetentionRequest, scratchBudget *int, attempts *RemovalTotal) (pendingOut, budgetOut bool, returnErr error) {
 	fullPath := filepath.Clean(record.Path)
 	if err := l.uses.CheckWorkspaceSetupRemoval(l.root, fullPath); err != nil {
 		return false, false, err
@@ -1386,6 +1393,13 @@ func (l *LocalGit) removeOwnedLandingWorktree(ctx context.Context, root *os.Root
 		releaseOnce()
 		return false, false, l.retireOwnedLandingWorktreeAfterGitFailure(ctx, root, relativePath, sourceCommonDir, record, wsInfo, refCommit, nil)
 	}
+	unpinCheckout, pinErr := pinCheckoutDirForGitRemove(root, relativePath, wsInfo)
+	if pinErr != nil {
+		return false, false, fmt.Errorf("retire owned landing worktree %s: %w", fullPath, pinErr)
+	}
+	defer func() {
+		returnErr = errors.Join(returnErr, unpinCheckout())
+	}()
 	if _, gitErr := l.runGit(ctx, "worktree", "remove", "--force", fullPath); gitErr != nil {
 		releaseOnce()
 		l.logger.Warn("landing worktree not removed by git", "path", fullPath, "error", gitErr)
@@ -1701,6 +1715,13 @@ func (l *LocalGit) removeOwnedLandingWorktreeForHost(ctx context.Context, worksp
 	if strings.TrimSpace(gitRoot) == "" {
 		gitRoot = l.sourceRoot
 	}
+	unpinCheckout, pinErr := pinCheckoutDirForGitRemove(root, relativePath, checkoutInfo)
+	if pinErr != nil {
+		return fmt.Errorf("retire owned landing worktree %s: %w", fullPath, pinErr)
+	}
+	defer func() {
+		returnErr = errors.Join(returnErr, unpinCheckout())
+	}()
 	if _, gitErr := gitexec.Run(ctx, gitRoot, "worktree", "remove", "--force", fullPath); gitErr != nil {
 		releaseOnce()
 		l.logger.Warn("landing worktree not removed by git", "path", fullPath, "error", gitErr)

@@ -39,3 +39,7 @@ func checkoutDirIdentityFromFile(file *os.File) (string, error) {
 	}
 	return fmt.Sprintf("windows:%d:%d:%d", info.VolumeSerialNumber, info.FileIndexHigh, info.FileIndexLow), nil
 }
+
+func pinCheckoutDirForGitRemove(*os.Root, string, fs.FileInfo) (func() error, error) {
+	return func() error { return nil }, nil
+}
