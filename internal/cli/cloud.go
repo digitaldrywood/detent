@@ -148,7 +148,7 @@ func sharedHubTenantConfigWithGitHubApp(lookupEnv func(string) string, githubApp
 		}
 		if workspaces == nil && spec.Directory != "" {
 			legacySpec := spec
-			cfg.LegacyWorkspacePolicy = func() (*hubserver.WorkspaceConfig, error) {
+			cfg.LegacyWorkspacePolicy = func() (hubserver.WorkspaceConfig, bool, error) {
 				return legacyWorkspacePolicy(legacySpec)
 			}
 		}
@@ -193,19 +193,15 @@ func tenantConfiguration(config cloudFileConfig) func(cloudentry.TenantSpec) ([]
 	}
 }
 
-func legacyWorkspacePolicy(spec cloudentry.TenantSpec) (*hubserver.WorkspaceConfig, error) {
+func legacyWorkspacePolicy(spec cloudentry.TenantSpec) (hubserver.WorkspaceConfig, bool, error) {
 	preserved, err := preservedTenantConfiguration(spec)
 	if err != nil {
-		return nil, err
+		return hubserver.WorkspaceConfig{}, false, err
 	}
 	if preserved.Workspaces == nil {
-		return nil, nil
+		return hubserver.WorkspaceConfig{}, false, nil
 	}
-	ws, enabled, err := readWorkspaceConfig(preserved.Workspaces)
-	if err != nil || !enabled {
-		return nil, err
-	}
-	return &ws, nil
+	return readWorkspaceConfig(preserved.Workspaces)
 }
 
 func preservedTenantConfiguration(spec cloudentry.TenantSpec) (hostedFileConfig, error) {

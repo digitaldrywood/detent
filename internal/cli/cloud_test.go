@@ -293,7 +293,7 @@ func TestCloudAllocationGeneratesTenantConfiguration(t *testing.T) {
 				if built.LegacyWorkspacePolicy == nil {
 					t.Fatal("expected lazy LegacyWorkspacePolicy loader when tenant directory is set")
 				}
-				legacyWS, legacyErr := built.LegacyWorkspacePolicy()
+				legacyWS, legacyFound, legacyErr := built.LegacyWorkspacePolicy()
 				if test.wrongOrganization {
 					if legacyErr == nil {
 						t.Fatal("another organization's workspace policy was accepted")
@@ -308,11 +308,11 @@ func TestCloudAllocationGeneratesTenantConfiguration(t *testing.T) {
 					t.Fatal(err)
 				}
 				if !wantEnabled {
-					if legacyWS != nil {
-						t.Fatalf("legacy workspace policy = %+v, want nil", legacyWS)
+					if legacyFound {
+						t.Fatalf("legacy workspace policy = %+v (found=true), want not found", legacyWS)
 					}
-				} else if legacyWS == nil || !reflect.DeepEqual(*legacyWS, wantWS) {
-					t.Fatalf("legacy workspace policy = %+v, want %+v", legacyWS, wantWS)
+				} else if !legacyFound || !reflect.DeepEqual(legacyWS, wantWS) {
+					t.Fatalf("legacy workspace policy = %+v (found=%v), want %+v", legacyWS, legacyFound, wantWS)
 				}
 				savedWorkspaces := prior.Workspaces
 				prior.Workspaces = nil
@@ -335,9 +335,9 @@ func TestCloudAllocationGeneratesTenantConfiguration(t *testing.T) {
 				t.Fatal(err)
 			}
 			if otherBuilt.LegacyWorkspacePolicy != nil {
-				otherWS, err := otherBuilt.LegacyWorkspacePolicy()
-				if err != nil || otherWS != nil {
-					t.Fatalf("workspace policy propagated to another tenant: ws=%+v err=%v", otherWS, err)
+				otherWS, otherFound, err := otherBuilt.LegacyWorkspacePolicy()
+				if err != nil || otherFound {
+					t.Fatalf("workspace policy propagated to another tenant: ws=%+v found=%v err=%v", otherWS, otherFound, err)
 				}
 			}
 		})
@@ -676,12 +676,12 @@ func TestSharedHubTenantConfigWiresResolveKeyAndPreservedWorkspaces(t *testing.T
 	if built.LegacyWorkspacePolicy == nil {
 		t.Fatal("built.LegacyWorkspacePolicy was not wired for tenant directory")
 	}
-	legacyWS, err := built.LegacyWorkspacePolicy()
+	legacyWS, legacyFound, err := built.LegacyWorkspacePolicy()
 	if err != nil {
 		t.Fatalf("LegacyWorkspacePolicy: %v", err)
 	}
-	if legacyWS == nil || !legacyWS.Enabled || legacyWS.PersonMaxOpen != 3 || legacyWS.IdleTimeout != 15*time.Minute {
-		t.Fatalf("legacyWS = %+v, want enabled workspaces with person_max_open=3 idle_timeout=15m", legacyWS)
+	if !legacyFound || !legacyWS.Enabled || legacyWS.PersonMaxOpen != 3 || legacyWS.IdleTimeout != 15*time.Minute {
+		t.Fatalf("legacyWS = %+v (found=%v), want enabled workspaces with person_max_open=3 idle_timeout=15m", legacyWS, legacyFound)
 	}
 }
 

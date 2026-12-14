@@ -108,11 +108,11 @@ func (h *HostedRuntime) ProvisionTenant(ctx context.Context, organization tracke
 		return w.StoreAccessSecret(ctx, secret, audit)
 	})
 	if writeErr == nil && cfg.Workspace == nil && cfg.LegacyWorkspacePolicy != nil {
-		legacy, err := cfg.LegacyWorkspacePolicy()
+		legacy, found, err := cfg.LegacyWorkspacePolicy()
 		if err != nil {
 			writeErr = err
-		} else if legacy != nil {
-			cfg.Workspace = legacy
+		} else if found {
+			cfg.Workspace = &legacy
 		}
 	}
 	if writeErr == nil && cfg.Workspace != nil && cfg.Workspace.Enabled {
@@ -180,11 +180,11 @@ func (h *HostedRuntime) OpenTenant(ctx context.Context, organization tracker.Org
 			}
 		} else {
 			if cfg.Workspace == nil && cfg.LegacyWorkspacePolicy != nil {
-				legacy, err := cfg.LegacyWorkspacePolicy()
+				legacy, found, err := cfg.LegacyWorkspacePolicy()
 				if err != nil {
 					readErr = err
-				} else if legacy != nil {
-					cfg.Workspace = legacy
+				} else if found {
+					cfg.Workspace = &legacy
 				}
 			}
 			if readErr == nil && cfg.Workspace != nil && cfg.Workspace.Enabled {
