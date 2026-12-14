@@ -194,6 +194,7 @@ func startRemoteRunner(ctx context.Context, cfg BootConfig, newScheduling func(c
 		Scheduling: scheduling, Logger: logger, GlobalDispatchGate: gate, Events: projectEvents,
 		GitHubToken:      runtimeGlobalGitHubToken(cfg.Runtime.GitHubToken),
 		ConnectorFactory: cfg.ConnectorFactory, Runner: cfg.Runner,
+		OrchestratorFactory: cfg.remoteOrchestratorFactory,
 	}
 	var inactiveCaches inactiveBuildCaches
 	if runtime.GOOS != "windows" {

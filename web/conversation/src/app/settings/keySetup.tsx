@@ -1,8 +1,7 @@
 import React from "react";
-import { CheckIcon, CopyIcon } from "lucide-react";
+import { CopyButton } from "../../components/CopyButton.tsx";
 import { Button } from "../../components/ui/button.tsx";
 import { Input } from "../../components/ui/input.tsx";
-import { useCopyToClipboard } from "../../hooks/useCopyToClipboard.ts";
 import { ControlError } from "../account/controls.tsx";
 import {
   Dialog,
@@ -26,11 +25,6 @@ export function ConnectionValue({
   readonly inline?: boolean;
 }) {
   const [failed, setFailed] = React.useState(false);
-  const { copyToClipboard, isCopied } = useCopyToClipboard({
-    target: label,
-    onCopy: () => setFailed(false),
-    onError: () => setFailed(true),
-  });
   const input = (
     <Input
       size="sm"
@@ -40,32 +34,16 @@ export function ConnectionValue({
       className="min-w-0 font-mono"
     />
   );
-  const status = (
-    <span
-      role="status"
-      aria-label={`${label} copy status`}
-      className={failed ? undefined : "sr-only"}
-    >
-      {failed
-        ? "Could not copy. Select the text and copy it manually."
-        : isCopied
-          ? `${label} copied.`
-          : ""}
-    </span>
-  );
+  const status = failed ? (
+    <span role="alert">Select the text and copy it manually.</span>
+  ) : null;
   const control = (
-    <Button
-      size="icon-sm"
-      variant="ghost"
-      aria-label={`Copy ${label}`}
-      onClick={() => copyToClipboard(value)}
-    >
-      {isCopied ? (
-        <CheckIcon aria-hidden="true" />
-      ) : (
-        <CopyIcon aria-hidden="true" />
-      )}
-    </Button>
+    <CopyButton
+      value={value}
+      label={`Copy ${label}`}
+      onCopy={() => setFailed(false)}
+      onError={() => setFailed(true)}
+    />
   );
   return inline ? (
     <div className="min-w-0 flex-1 basis-full sm:basis-0">
@@ -100,12 +78,8 @@ export function SetupPromptControl({
 }) {
   const [open, setOpen] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
-  const { copyToClipboard, isCopied } = useCopyToClipboard({
-    target: label,
-    onCopy: () => setError(null),
-    onError: () =>
-      setError("Could not copy. Preview the prompt and copy it manually."),
-  });
+  const onCopy = () => setError(null);
+  const onError = () => setError("Could not copy. Preview the prompt and copy it manually.");
   return (
     <>
       {preview && !inlinePreview && (
@@ -118,19 +92,17 @@ export function SetupPromptControl({
           Preview
         </Button>
       )}
-      <Button
+      <CopyButton
+        key={copyLabel}
+        value={value}
+        label={copyLabel}
+        buttonText={preview && !inlinePreview ? "Copy" : copyLabel}
+        showIcon
         size={inlinePreview ? "sm-multiline" : preview ? "sm" : "default"}
         variant="outline"
-        aria-label={copyLabel}
-        onClick={() => copyToClipboard(value)}
-      >
-        {isCopied ? (
-          <CheckIcon aria-hidden="true" />
-        ) : (
-          <CopyIcon aria-hidden="true" />
-        )}
-        {isCopied ? "Copied" : preview && !inlinePreview ? "Copy" : copyLabel}
-      </Button>
+        onCopy={onCopy}
+        onError={onError}
+      />
       {inlinePreview && (
         <Button
           size="sm"
@@ -142,9 +114,6 @@ export function SetupPromptControl({
           {open ? "Hide prompt" : "Preview"}
         </Button>
       )}
-      <span role="status" className="sr-only">
-        {isCopied ? `${label} copied.` : ""}
-      </span>
       <ControlError message={error} />
       {inlinePreview && open && (
         <pre
@@ -174,9 +143,7 @@ export function SetupPromptControl({
           </DialogPanel>
           <DialogFooter>
             <DialogClose render={<Button variant="outline">Close</Button>} />
-            <Button onClick={() => copyToClipboard(value)}>
-              {isCopied ? "Copied" : copyLabel}
-            </Button>
+            <CopyButton value={value} label={copyLabel} buttonText={copyLabel} onCopy={onCopy} onError={onError} />
           </DialogFooter>
         </DialogPopup>
       </Dialog>

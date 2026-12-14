@@ -193,9 +193,9 @@ type ClientInfo struct {
 
 type RunTurnRequest struct {
 	FinalPrompt           func() string
-	TextOnly      bool
-	IsolatedTools bool
-	DisableMCP    bool
+	TextOnly              bool
+	IsolatedTools         bool
+	DisableMCP            bool
 	Permissions           string
 	RuntimeWorkspaceRoots []string
 	Config                map[string]any

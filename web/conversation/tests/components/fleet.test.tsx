@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { createMemoryHistory, createRootRoute, createRouter, RouterProvider } from "@tanstack/react-router";
 import { act, cleanup, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -18,12 +19,13 @@ import { AccountError, makeAccountApi } from "../../src/app/account/api.ts";
 import { ClientContext } from "../../src/app/client.ts";
 import { refreshRunnerNames, resetRunnerNamesForTests, runnerDisplay, useRunnerNames } from "../../src/app/work/lib/runnerNames.ts";
 import { parseRunnerWindow, serializeRunnerWindow } from "../../src/app/fleet/runnerSchedule.ts";
+import { ToastProvider } from "../../src/components/ui/toast";
 import emptyFixture from "../../src/contracts/fixtures/account-fleet-empty.json";
 import fleetFixture from "../../src/contracts/fixtures/account-fleet.json";
 import capacityFixture from "../../src/contracts/fixtures/account-runner-capacity.json";
 import bootstrapFixture from "../../src/contracts/fixtures/account-bootstrap.json";
 
-afterEach(() => { cleanup(); vi.useRealTimers(); vi.unstubAllGlobals(); resetRunnerNamesForTests(); window.history.replaceState(null, "", "/"); });
+afterEach(() => { cleanup(); vi.useRealTimers(); vi.restoreAllMocks(); vi.unstubAllGlobals(); resetRunnerNamesForTests(); window.history.replaceState(null, "", "/"); });
 
 const FLEET = fleetFixture as unknown as FleetResponse;
 const EMPTY = emptyFixture as unknown as FleetResponse;
@@ -1384,20 +1386,40 @@ describe("runner details", () => {
     await waitFor(() => expect(save).toHaveBeenLastCalledWith(fresh, fresh.routing));
   });
 
-  it("opens every problem from attention and cancels without saving", () => {
+  it("copies a fix command from Needs attention and cancels without saving", async () => {
     const save = vi.fn();
+    const writeText = vi.fn().mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error("Clipboard denied"));
+    vi.stubGlobal("navigator", { ...navigator, clipboard: { writeText } });
+    const command = "example-agent auth login";
     const problems = [
       { code: "sandbox", message: "Sandbox unavailable", fix_hint: "Repair sandbox", first_seen: "2026-09-10T12:00:00Z" },
-      { code: "provider", message: "Provider unavailable", fix_hint: "Sign in", first_seen: "2026-09-10T12:01:00Z" },
+      { code: "provider", message: "Provider unavailable", fix_command: command, fix_hint: "Sign in", first_seen: "2026-09-10T12:01:00Z" },
     ];
-    render(<RunnersSectionView fleet={{ ...FLEET, editable: true, runners: [{ ...RUNNER, health: "needs_attention", problems }] }} projects={PROJECTS} onSaveRouting={save} />);
+    const routeTree = createRootRoute({
+      component: () => (
+        <ToastProvider>
+          <RunnersSectionView fleet={{ ...FLEET, editable: true, runners: [{ ...RUNNER, health: "needs_attention", problems }] }} projects={PROJECTS} onSaveRouting={save} />
+        </ToastProvider>
+      ),
+    });
+    const router = createRouter({ routeTree, history: createMemoryHistory() });
+    await router.load();
+    render(<RouterProvider router={router} />);
     fireEvent.click(screen.getByRole("button", { name: "Manage Example laptop" }));
     const sheet = screen.getByRole("article");
     expect(within(sheet).getAllByRole("alert")).toHaveLength(2);
     expect(sheet.textContent).not.toContain("raw stack trace");
+    const row = within(within(sheet).getAllByRole("alert")[1]!);
+    const copy = row.getByRole("button", { name: "Copy fix command" });
+    await act(async () => { fireEvent.click(copy); });
+    expect(writeText).toHaveBeenCalledExactlyOnceWith(command);
+    expect(screen.getByText("Copied", { selector: "[data-slot=toast-title]" }).closest("[data-slot=toast-viewport-anchored]")).toBeTruthy();
+    await act(async () => { fireEvent.click(copy); });
+    expect(writeText.mock.calls).toEqual([[command], [command]]);
+    expect(screen.getByText("Copy failed", { selector: "[data-slot=toast-title]" }).closest("[data-slot=toast-viewport-anchored]")).toBeTruthy();
     fireEvent.click(within(sheet).getByRole("button", { name: "Back to Runners" }));
     expect(save).not.toHaveBeenCalled();
-    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.getByRole("button", { name: "Manage Example laptop" })).toBeTruthy();
   });
 
 
@@ -1412,12 +1434,12 @@ describe("runner details", () => {
 describe("runner problem reports", () => {
   it("shows each problem with its fix action and excludes raw diagnostics", () => {
     render(<RunnerProblems runner={{ ...RUNNER, problems: [
-      { code: "backend_missing", message: "raw error message", check: "raw probe", error_output: "raw stack trace", fix_command: "codex login --device-auth", fix_hint: "Sign in", first_seen: "2026-09-10T12:00:00Z", subject: "codex" },
+      { code: "backend_missing", message: "raw error message", check: "raw probe", error_output: "raw stack trace", fix_command: "example-agent auth login", fix_hint: "Sign in", first_seen: "2026-09-10T12:00:00Z", subject: "example-agent" },
       { code: "policy_mismatch", project_id: "prj_second", message: "raw policy digest", fix_hint: "Approve the project policy", first_seen: "2026-09-10T12:00:00Z" },
     ] }} />);
     expect(screen.getByText("Provider sign-in or setup needed")).toBeTruthy();
     expect(screen.getByText("Project policy needs approval")).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Copy codex login --device-auth" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Copy fix command" })).toBeTruthy();
     expect(screen.getByText("Approve the project policy")).toBeTruthy();
     expect(screen.queryByText(/raw/)).toBeNull();
   });
@@ -1606,9 +1628,9 @@ describe("Antigravity isolated home configuration", () => {
     const expectedCommand = `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 HOME=${home} agy`;
     expect(detail.getByText(expectedCommand)).toBeTruthy();
 
-    fireEvent.click(detail.getByRole("button", { name: "Copy Antigravity switch-account command" }));
+    fireEvent.click(detail.getByRole("button", { name: "Copy switch-account command" }));
     await waitFor(() => expect(writeText).toHaveBeenCalledWith(expectedCommand));
-    await waitFor(() => expect(detail.getByRole("button", { name: "Copied Antigravity switch-account command" })).toBeTruthy());
+    expect(detail.getByRole("button", { name: "Copy switch-account command" }).textContent).toBe("Copied");
   });
 
   it("omits Antigravity isolated home section when unset", () => {

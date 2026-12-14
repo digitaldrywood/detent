@@ -130,16 +130,19 @@ export async function readTextFromClipboard(target = "text"): Promise<string> {
 export function useCopyToClipboard<TContext = void>({
   timeout = 2000,
   target = "text",
+  resetKey,
   onCopy,
   onError,
 }: {
   timeout?: number;
   target?: string;
+  resetKey?: string;
   onCopy?: (ctx: TContext) => void;
   onError?: (error: Error, ctx: TContext) => void;
-} = {}): { copyToClipboard: (value: string, ctx: TContext) => void; isCopied: boolean } {
-  const [isCopied, setIsCopied] = React.useState(false);
-  const timeoutIdRef = React.useRef<NodeJS.Timeout | null>(null);
+} = {}): { copyToClipboard: (value: string, ctx: TContext) => void; status: "idle" | "copied" | "failed" } {
+  const [status, setStatus] = React.useState<"idle" | "copied" | "failed">("idle");
+  const attempt = React.useRef<Promise<boolean> | null>(null);
+  const timer = React.useRef<ReturnType<typeof setTimeout>>(undefined);
   const onCopyRef = React.useRef(onCopy);
   const onErrorRef = React.useRef(onError);
   const targetRef = React.useRef(target);
@@ -151,38 +154,37 @@ export function useCopyToClipboard<TContext = void>({
   timeoutRef.current = timeout;
 
   const copyToClipboard = React.useCallback((value: string, ctx: TContext): void => {
-    void writeTextToClipboard(value, targetRef.current).then(
+    clearTimeout(timer.current);
+    setStatus("idle");
+    const write = writeTextToClipboard(value, targetRef.current);
+    attempt.current = write;
+    const showResult = (result: "copied" | "failed") => {
+      setStatus(result);
+      if (timeoutRef.current !== 0) {
+        timer.current = setTimeout(() => setStatus("idle"), timeoutRef.current);
+      }
+    };
+    void write.then(
       (didCopy) => {
-        if (!didCopy) return;
-        if (timeoutIdRef.current) {
-          clearTimeout(timeoutIdRef.current);
-        }
-        setIsCopied(true);
-
+        if (attempt.current !== write || !didCopy) return;
+        showResult("copied");
         onCopyRef.current?.(ctx);
-
-        if (timeoutRef.current !== 0) {
-          timeoutIdRef.current = setTimeout(() => {
-            setIsCopied(false);
-            timeoutIdRef.current = null;
-          }, timeoutRef.current);
-        }
       },
       (error) => {
-        console.error(error);
+        if (attempt.current !== write) return;
+        showResult("failed");
         onErrorRef.current?.(error, ctx);
       },
     );
   }, []);
 
-  // Cleanup timeout on unmount
-  React.useEffect(() => {
-    return (): void => {
-      if (timeoutIdRef.current) {
-        clearTimeout(timeoutIdRef.current);
-      }
+  React.useLayoutEffect(() => {
+    setStatus("idle");
+    return () => {
+      attempt.current = null;
+      clearTimeout(timer.current);
     };
-  }, []);
+  }, [resetKey]);
 
-  return { copyToClipboard, isCopied };
+  return { copyToClipboard, status };
 }

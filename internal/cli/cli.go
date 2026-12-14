@@ -161,9 +161,10 @@ type BootConfig struct {
 	Scheduling       orchestrator.SchedulingSource
 	StartupRecovery  StartupRecovery
 
-	remoteHeartbeatTicker  remoterunner.Ticker
-	remoteWorkspaceSupport func() workspacerunner.Support
-	providerPollBackend    func(context.Context, workflowconfig.AgentBackend) (runner.AgentBackend, error)
+	remoteHeartbeatTicker     remoterunner.Ticker
+	remoteWorkspaceSupport    func() workspacerunner.Support
+	remoteOrchestratorFactory project.OrchestratorFactory
+	providerPollBackend       func(context.Context, workflowconfig.AgentBackend) (runner.AgentBackend, error)
 }
 
 type IsolatedRuntimeInfo struct {

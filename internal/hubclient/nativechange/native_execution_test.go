@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strconv"
@@ -20,6 +21,7 @@ import (
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/gate"
+	"github.com/digitaldrywood/detent/internal/hubclient/api"
 	executioncontract "github.com/digitaldrywood/detent/internal/hubclient/execution"
 	"github.com/digitaldrywood/detent/internal/hubclient/internal/testsupport"
 	"github.com/digitaldrywood/detent/internal/hubserver/leasestore"
@@ -28,6 +30,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/policy"
 	"github.com/digitaldrywood/detent/internal/procgroup"
 	"github.com/digitaldrywood/detent/internal/runner"
+	"github.com/digitaldrywood/detent/internal/runnerauth"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
@@ -700,6 +703,144 @@ func TestPreProviderCancellationRecordsReleaseReason(t *testing.T) {
 				}
 				if test.partialRuntime && (len(runtime.Phases) != 1 || runtime.Phases[0].Name != "implementation" || runtime.PhasesDropped != 1) {
 					t.Fatalf("cancellation lost recorded phase history: %+v", runtime)
+				}
+			}
+		})
+	}
+}
+
+func TestOrchestratorReleaseClosesAttemptAndReleasesLease(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name            string
+		reason          string
+		preparedOutcome string
+		wantOutcome     string
+		wantStage       string
+		wantReleased    bool
+	}{
+		{
+			name:         "orchestrator release without prepared outcome finishes and releases",
+			reason:       "orchestrator_release",
+			wantOutcome:  "cancelled",
+			wantStage:    "lease_release",
+			wantReleased: true,
+		},
+		{
+			name:            "orchestrator release after interrupted preparation releases lease",
+			reason:          "orchestrator_release",
+			preparedOutcome: "interrupted",
+			wantOutcome:     "interrupted",
+			wantReleased:    true,
+		},
+		{
+			name:         "operator stop without prepared outcome finishes and releases",
+			reason:       runner.FinalStateOperatorStopped,
+			wantOutcome:  "cancelled",
+			wantStage:    "lease_release",
+			wantReleased: true,
+		},
+		{
+			name:            "interrupted release retains lease for reconnect",
+			reason:          "interrupted",
+			preparedOutcome: "interrupted",
+			wantOutcome:     "interrupted",
+			wantReleased:    false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var events []tracker.NativeRunEvent
+			released := false
+			identityPath := filepath.Join(t.TempDir(), "private", "identity.json")
+			file, err := runnerauth.Initialize(identityPath, "https://hub.example.test")
+			if err != nil {
+				t.Fatal(err)
+			}
+			file.Identity.OrganizationID = "org_11111111111111111111111111111111"
+			file.Identity.RunnerID = "runner_11111111111111111111111111111111"
+			file.Identity.ExpiresAt = time.Now().Add(30 * 24 * time.Hour)
+			rawIdentity, err := json.Marshal(file)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(identityPath, rawIdentity, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			client, err := newTestClient(t, Config{
+				URL:         "https://hub.example.test",
+				Enrollment:  api.NewRunnerState(identityPath),
+				TokenSource: func() string { return "fixture-token" },
+				HTTPClient: &http.Client{Transport: executionRoundTrip(func(request *http.Request) (*http.Response, error) {
+					body := "{}"
+					switch {
+					case request.Method == http.MethodGet && request.URL.Path == "/api/v2/capabilities":
+						body = `{"features":["native_pre_provider_failure"]}`
+					case request.Method == http.MethodPost && strings.HasSuffix(request.URL.Path, "/events"):
+						var event tracker.NativeRunEvent
+						if err := json.NewDecoder(request.Body).Decode(&event); err != nil {
+							return nil, err
+						}
+						events = append(events, event)
+					case request.Method == http.MethodPost && strings.HasSuffix(request.URL.Path, "/release"):
+						released = true
+					default:
+						return nil, fmt.Errorf("unexpected request %s %s", request.Method, request.URL.Path)
+					}
+					return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: request}, nil
+				})},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !client.Enrolled() {
+				t.Fatal("fixture client is not enrolled")
+			}
+			native, err := client.Native("org_example", "prj_example")
+			if err != nil {
+				t.Fatal(err)
+			}
+			at := time.Date(2026, 12, 14, 1, 30, 0, 0, time.UTC)
+			lease := tracker.NativeLease{ID: "lease_example", WorkItemID: "wi_example", FencingToken: 7, PolicyID: "policy_example"}
+			scheduler, err := newTestScheduler(client, SchedulerConfig{
+				Machine:           Machine{ID: "machine", Hostname: "host", Version: "test", Capacity: 1},
+				Now:               func() time.Time { return at },
+				HeartbeatInterval: time.Second,
+				LeaseTTL:          time.Minute,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			claim := nativeClaim{source: fixtureConnector(native), lease: lease, deadline: at.Add(time.Minute)}
+			execution := &nativeExecution{
+				scheduler:       authority(scheduler),
+				claim:           claim,
+				preparedOutcome: tc.preparedOutcome,
+				data: tracker.NativeRunData{
+					AttemptID:    "attempt_example",
+					RunID:        "run_example",
+					LeaseID:      lease.ID,
+					FencingToken: lease.FencingToken,
+					PolicyID:     lease.PolicyID,
+					Sequence:     1,
+					Identity:     &tracker.NativeExecutionIdentity{Role: runner.RoleCode, Backend: "codex", Model: "test"},
+					Runtime:      &tracker.NativeRuntimeObservation{LocalAttemptID: 42, Generation: 1, Phase: "validation", HeartbeatAt: at},
+				},
+			}
+			claim.execution = execution
+			fixtureInstallClaim(t, scheduler, claim, policy.Descriptor{}, "project")
+			if err := scheduler.ReleaseClaim(t.Context(), string(lease.WorkItemID), tc.reason); err != nil {
+				t.Fatalf("ReleaseClaim(%q) error = %v", tc.reason, err)
+			}
+			if released != tc.wantReleased {
+				t.Fatalf("lease released = %t, want %t", released, tc.wantReleased)
+			}
+			if len(events) != 1 || events[0].Type != "run.finished" || events[0].Data.Outcome != tc.wantOutcome {
+				t.Fatalf("published events = %+v, want single run.finished outcome=%q", events, tc.wantOutcome)
+			}
+			if tc.wantStage != "" {
+				if events[0].Data.TerminalFailure == nil || events[0].Data.TerminalFailure.Stage != tc.wantStage || events[0].Data.TerminalFailure.ErrorClass != "lease_released" {
+					t.Fatalf("terminal failure = %+v, want stage=%q error_class=lease_released", events[0].Data.TerminalFailure, tc.wantStage)
 				}
 			}
 		})
