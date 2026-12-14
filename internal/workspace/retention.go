@@ -661,6 +661,27 @@ func (l *LocalGit) sweepLandingEntry(ctx context.Context, root *os.Root, request
 	return false, l.removeOwnershipRecord(path)
 }
 
+func looksLikeBareGitRepo(root *os.Root, name string) (bool, error) {
+	headInfo, err := root.Lstat(filepath.Join(name, "HEAD"))
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if headInfo.IsDir() {
+		return false, nil
+	}
+	objectsInfo, err := root.Lstat(filepath.Join(name, "objects"))
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return objectsInfo.IsDir(), nil
+}
+
 func (l *LocalGit) orphanLandingOwnedOrPlain(ctx context.Context, root *os.Root, name, fullPath string) (bool, error) {
 	owned, err := l.cleanupOwnershipRecorded(ctx, fullPath)
 	if err != nil {
@@ -671,7 +692,11 @@ func (l *LocalGit) orphanLandingOwnedOrPlain(ctx context.Context, root *os.Root,
 	}
 	gitInfo, err := root.Lstat(filepath.Join(name, ".git"))
 	if errors.Is(err, fs.ErrNotExist) {
-		return true, nil
+		bare, bareErr := looksLikeBareGitRepo(root, name)
+		if bareErr != nil {
+			return false, bareErr
+		}
+		return !bare, nil
 	}
 	if err != nil {
 		return false, err

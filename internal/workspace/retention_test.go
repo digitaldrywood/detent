@@ -1226,6 +1226,7 @@ func TestAttemptWorkspaceRetention(t *testing.T) {
 			{name: "abandoned detached landing worktree removed", kind: "detached", age: 2 * time.Hour, wantRemoved: true},
 			{name: "abandoned orphan staging landing dir removed", kind: "orphan", age: 2 * time.Hour, wantRemoved: true},
 			{name: "orphan dir belonging to foreign git repo preserved", kind: "foreign-repo", age: 2 * time.Hour},
+			{name: "orphan dir belonging to foreign bare git repo preserved", kind: "foreign-bare", age: 2 * time.Hour},
 			{name: "orphan dir belonging to foreign git worktree preserved", kind: "foreign-worktree", age: 2 * time.Hour},
 			{name: "recent staging landing worktree preserved", kind: "staging", age: 30 * time.Minute},
 			{name: "active attempt issue preserves staging landing worktree", kind: "staging", age: 2 * time.Hour, activeIssue: true},
@@ -1256,7 +1257,7 @@ func TestAttemptWorkspaceRetention(t *testing.T) {
 					if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 						t.Fatal(err)
 					}
-				case "orphan", "foreign-repo", "foreign-worktree":
+				case "orphan", "foreign-repo", "foreign-bare", "foreign-worktree":
 					path = filepath.Join(backend.root, "landing-"+key)
 				default:
 					t.Fatalf("unknown kind %q", test.kind)
@@ -1270,6 +1271,11 @@ func TestAttemptWorkspaceRetention(t *testing.T) {
 					}
 					runGit(t, path, "init")
 					retentionFixture(t, filepath.Join(path, "foreign.txt"), now.Add(-test.age))
+				case "foreign-bare":
+					if err := os.MkdirAll(path, 0o700); err != nil {
+						t.Fatal(err)
+					}
+					runGit(t, path, "init", "--bare")
 				case "foreign-worktree":
 					foreignSource := initSourceRepo(t)
 					runGit(t, foreignSource, "worktree", "add", "--detach", path, "HEAD")
