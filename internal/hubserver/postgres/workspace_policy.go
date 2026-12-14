@@ -28,10 +28,10 @@ type OrganizationWorkspacePolicy struct {
 	TerminalRecord    *bool
 }
 
-func (r *Repository) OrganizationWorkspacePolicy(ctx context.Context, organization tracker.OrganizationID) (OrganizationWorkspacePolicy, bool, error) {
+func (r *Repository) OrganizationWorkspacePolicy(ctx context.Context, organization tracker.OrganizationID, workload corestore.Workload) (OrganizationWorkspacePolicy, bool, error) {
 	var policy OrganizationWorkspacePolicy
 	var found bool
-	err := r.transaction(ctx, organization, corestore.Serving, true, func(s *session) error {
+	err := r.transaction(ctx, organization, workload, true, func(s *session) error {
 		row, err := s.queries.OrganizationWorkspacePolicy(ctx, organization)
 		if err != nil {
 			mapped := mapError(ctx, err)
@@ -65,7 +65,7 @@ func (r *Repository) OrganizationWorkspacePolicy(ctx context.Context, organizati
 	return policy, found, err
 }
 
-func (r *Repository) SaveOrganizationWorkspacePolicy(ctx context.Context, organization tracker.OrganizationID, policy OrganizationWorkspacePolicy) error {
+func (r *Repository) SaveOrganizationWorkspacePolicy(ctx context.Context, organization tracker.OrganizationID, workload corestore.Workload, policy OrganizationWorkspacePolicy) error {
 	var record pgtype.Bool
 	if policy.TerminalRecord != nil {
 		record = pgtype.Bool{Bool: *policy.TerminalRecord, Valid: true}
@@ -74,7 +74,7 @@ func (r *Repository) SaveOrganizationWorkspacePolicy(ctx context.Context, organi
 	if filesDeny == nil {
 		filesDeny = []string{}
 	}
-	return r.transaction(ctx, organization, corestore.Serving, false, func(s *session) error {
+	return r.transaction(ctx, organization, workload, false, func(s *session) error {
 		return mapError(ctx, s.queries.SaveOrganizationWorkspacePolicy(ctx, pgquery.SaveOrganizationWorkspacePolicyParams{
 			OrganizationID:    organization,
 			Enabled:           policy.Enabled,

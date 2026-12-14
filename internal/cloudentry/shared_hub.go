@@ -310,18 +310,23 @@ func (h *sharedHub) AdoptRuntime(ctx context.Context, org Organization, expected
 	return h.runtime.AdoptRuntime(ctx, hubmaintenance.Tenant{Organization: current.ID, Generation: current.Generation}, expected, update, spec.RunDetails)
 }
 
-func (h *sharedHub) adoptRuntimeStep(ctx context.Context, selected hubmaintenance.Tenant, _ hubmaintenance.Budget) (hubmaintenance.Outcome, error) {
+func (h *sharedHub) adoptRuntimeStep(ctx context.Context, selected hubmaintenance.Tenant, _ hubmaintenance.Budget) (outcome hubmaintenance.Outcome, err error) {
+	defer func() {
+		if recover() != nil {
+			err = &tenantStepPanicError{organization: selected.Organization, frames: callerFrames(3)}
+		}
+	}()
 	if err := hubmaintenance.RequireTenant(ctx, selected); err != nil {
-		return hubmaintenance.Outcome{}, err
+		return outcome, err
 	}
-	stepCtx, cancel := context.WithTimeout(entryBackground(ctx), 30*time.Second)
+	stepCtx, cancel := context.WithTimeout(corestore.WithWorkload(entryBackground(ctx), corestore.Background), 30*time.Second)
 	defer cancel()
-	err := h.entry.AdoptPublishedRuntime(stepCtx, selected)
+	err = h.entry.AdoptPublishedRuntime(stepCtx, selected)
 	if errors.Is(err, corestore.ErrNotFound) {
-		return hubmaintenance.Outcome{}, nil
+		return outcome, nil
 	}
 	if err != nil {
-		return hubmaintenance.Outcome{}, err
+		return outcome, err
 	}
 	return hubmaintenance.Outcome{Items: 1}, nil
 }
@@ -381,7 +386,7 @@ func (h *sharedHub) step(ctx context.Context, selected hubmaintenance.Tenant, bu
 	if err := hubmaintenance.RequireTenant(ctx, selected); err != nil {
 		return outcome, err
 	}
-	stepCtx, cancel := context.WithTimeout(entryBackground(ctx), 30*time.Second)
+	stepCtx, cancel := context.WithTimeout(corestore.WithWorkload(entryBackground(ctx), corestore.Background), 30*time.Second)
 	defer cancel()
 	org, err := h.entry.registry.Organization(stepCtx, selected.Organization)
 	if err != nil || org.State != "ready" || org.Generation != selected.Generation {

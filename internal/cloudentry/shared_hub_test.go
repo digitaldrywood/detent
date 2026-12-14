@@ -31,6 +31,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/hostedplans"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres"
 	"github.com/digitaldrywood/detent/internal/pgtransport"
+	"github.com/digitaldrywood/detent/internal/testenv"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
@@ -42,7 +43,7 @@ func sharedHubTestPlans() *hostedplans.HostedPlansConfig {
 		ConnectedSeconds:  90,
 		InvitationSeconds: 86400,
 		Plans: []hostedplans.HostedPlan{
-			{PlanReference: hostedplans.PlanReference{ID: "free", Version: 1}, Features: []string{"collaboration", "native_execution"}, Allowances: map[string]int64{"projects": 5, "api_mutations": 100}},
+			{PlanReference: hostedplans.PlanReference{ID: "free", Version: 1}, Features: []string{"collaboration", "native_execution"}, Allowances: map[string]int64{"projects": 5, "api_mutations": 100, "collaboration_bytes": 1 << 20, "unarchived_issues": 100, "history_records": 1000, "ingested_events": 1000}},
 		},
 	}
 }
@@ -515,15 +516,108 @@ func TestSharedHubSchedulerPagesWhileServingSlotsOccupied(t *testing.T) {
 		}
 	})
 
-	seedSharedOrganization(t, service, provider, service.sharedHub.runtime, keys, "org_page_a", "page-a", "Page A", "user_pa", "pa@example.test", "proj-a")
-	seedSharedOrganization(t, service, provider, service.sharedHub.runtime, keys, "org_page_b", "page-b", "Page B", "user_pb", "pb@example.test", "proj-b")
+	clientA := seedSharedOrganization(t, service, provider, service.sharedHub.runtime, keys, "org_page_a", "page-a", "Page A", "user_pa", "pa@example.test", "proj-a")
+	clientB := seedSharedOrganization(t, service, provider, service.sharedHub.runtime, keys, "org_page_b", "page-b", "Page B", "user_pb", "pb@example.test", "proj-b")
+
+	var projectA, projectB string
+	if err := admin.QueryRowContext(t.Context(), `SELECT id FROM public.projects WHERE organization_id = $1`, "org_page_a").Scan(&projectA); err != nil {
+		t.Fatalf("lookup org_page_a project: %v", err)
+	}
+	if err := admin.QueryRowContext(t.Context(), `SELECT id FROM public.projects WHERE organization_id = $1`, "org_page_b").Scan(&projectB); err != nil {
+		t.Fatalf("lookup org_page_b project: %v", err)
+	}
+	_, pageB := clientB.Get("/organizations/org_page_b/app/bootstrap")
+	createdB := attachmentRequest(t, clientB, http.MethodPost, "/api/v2/organizations/org_page_b/projects/"+projectB+"/work-items", harness.JSONBody(t, map[string]any{
+		"title":           "Uncached maintenance under saturation",
+		"body":            "Body",
+		"state":           "Backlog",
+		"idempotency_key": "sat-b-1",
+	}), map[string]string{
+		"Content-Type": "application/json",
+		"X-CSRF-Token": csrfFrom(t, pageB),
+	})
+	if createdB.Code != http.StatusOK && createdB.Code != http.StatusCreated {
+		t.Fatalf("create work item for org_page_b = %d: %s", createdB.Code, createdB.Body.String())
+	}
+	var projectedBefore int
+	if err := admin.QueryRowContext(t.Context(), `SELECT count(*) FROM public.native_board_items WHERE organization_id = $1`, "org_page_b").Scan(&projectedBefore); err != nil {
+		t.Fatalf("count org_page_b board items before maintenance: %v", err)
+	}
+	if projectedBefore != 0 {
+		t.Fatalf("org_page_b board items before maintenance = %d, want 0", projectedBefore)
+	}
+	if err := service.sharedHub.Stop("org_page_b"); err != nil {
+		t.Fatalf("evict org_page_b from sharedHub cache: %v", err)
+	}
+	service.sharedHub.mu.Lock()
+	_, stillCached := service.sharedHub.tenants["org_page_b"]
+	service.sharedHub.mu.Unlock()
+	if stillCached {
+		t.Fatal("org_page_b remained cached after Stop")
+	}
+
+	// Occupy the sole runtime serving slot by blocking a serving write for org_page_a on a row lock.
+	_, pageA := clientA.Get("/organizations/org_page_a/app/bootstrap")
+	csrfA := csrfFrom(t, pageA)
+	lockTx, err := admin.BeginTx(t.Context(), nil)
+	if err != nil {
+		t.Fatalf("begin admin lock tx: %v", err)
+	}
+	var lockedProject string
+	if err := lockTx.QueryRowContext(t.Context(), `SELECT id FROM public.projects WHERE organization_id = $1 AND id = $2 FOR UPDATE`, "org_page_a", projectA).Scan(&lockedProject); err != nil {
+		_ = lockTx.Rollback()
+		t.Fatalf("lock org_page_a project row: %v", err)
+	}
+	var releaseLockOnce sync.Once
+	blockedDone := make(chan *httptest.ResponseRecorder, 1)
+	releaseLock := func() {
+		releaseLockOnce.Do(func() {
+			_ = lockTx.Rollback()
+			<-blockedDone
+		})
+	}
+	t.Cleanup(releaseLock)
+	go func() {
+		blockedDone <- attachmentRequest(t, clientA, http.MethodPost, "/api/v2/organizations/org_page_a/projects/"+projectA+"/work-items", harness.JSONBody(t, map[string]any{
+			"title":           "Hold runtime serving slot",
+			"body":            "Body",
+			"state":           "Backlog",
+			"idempotency_key": "sat-a-hold",
+		}), map[string]string{
+			"Content-Type": "application/json",
+			"X-CSRF-Token": csrfA,
+		})
+	}()
+	waitLockCtx, cancelWaitLock := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancelWaitLock()
+	testenv.WaitUntil(t, waitLockCtx, func() error {
+		select {
+		case rec := <-blockedDone:
+			t.Fatalf("org_page_a write did not block on project row lock: status=%d body=%s", rec.Code, rec.Body.String())
+		default:
+		}
+		var waiting int
+		if err := lockTx.QueryRowContext(waitLockCtx, `SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND usename = $1 AND wait_event_type = 'Lock'`, runtimeConn.User).Scan(&waiting); err != nil {
+			return err
+		}
+		if waiting == 0 {
+			return errors.New("waiting for runtime serving slot to be occupied by blocked write")
+		}
+		return nil
+	})
 
 	// Occupy the sole serving slot on the platform registry pool with an open serving transaction.
 	tx, err := service.registry.store.db.BeginTx(t.Context(), nil)
 	if err != nil {
 		t.Fatalf("BeginTx serving slot: %v", err)
 	}
-	t.Cleanup(func() { _ = tx.Rollback(t.Context()) })
+	var releasePlatformOnce sync.Once
+	releasePlatform := func() {
+		releasePlatformOnce.Do(func() {
+			_ = tx.Rollback(t.Context())
+		})
+	}
+	t.Cleanup(releasePlatform)
 
 	// Page must use background admission so it succeeds even while all serving slots are occupied.
 	tenants, err := service.sharedHub.Page(t.Context(), "", 10)
@@ -533,6 +627,46 @@ func TestSharedHubSchedulerPagesWhileServingSlotsOccupied(t *testing.T) {
 	if len(tenants) != 2 || tenants[0].Organization != "org_page_a" || tenants[1].Organization != "org_page_b" {
 		t.Fatalf("sharedHub.Page = %+v, want [org_page_a, org_page_b]", tenants)
 	}
+
+	// Opening an uncached tenant for a scheduled step must also use background admission
+	// and complete observable maintenance while the runtime serving slot remains saturated.
+	stepCtx, cancelStep := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancelStep()
+	var stepItems int
+	boardScheduler, err := hubmaintenance.New(staticTenantPage{{Organization: "org_page_b", Generation: 1}}, []hubmaintenance.Feature{{
+		Name:  "board-dirty",
+		Bytes: hubmaintenance.ByteLimit / hubmaintenance.TenantLimit,
+		Step: func(ctx context.Context, tenant hubmaintenance.Tenant, budget hubmaintenance.Budget) (hubmaintenance.Outcome, error) {
+			outcome, err := service.sharedHub.step(ctx, tenant, budget, "board-dirty")
+			stepItems += outcome.Items
+			return outcome, err
+		},
+	}})
+	if err != nil {
+		t.Fatalf("new board scheduler: %v", err)
+	}
+	if err := boardScheduler.Tick(stepCtx); err != nil {
+		t.Fatalf("boardScheduler.Tick(board-dirty) for uncached org_page_b while runtime serving slot occupied: %v", err)
+	}
+	if stepItems == 0 {
+		t.Fatalf("sharedHub.step(board-dirty) outcome.Items = 0, want > 0")
+	}
+	var projectedAfter int
+	if err := lockTx.QueryRowContext(t.Context(), `SELECT count(*) FROM public.native_board_items WHERE organization_id = $1`, "org_page_b").Scan(&projectedAfter); err != nil {
+		t.Fatalf("count org_page_b board items after maintenance: %v", err)
+	}
+	if projectedAfter != 1 {
+		t.Fatalf("org_page_b board items after maintenance = %d, want 1", projectedAfter)
+	}
+
+	releasePlatform()
+	releaseLockOnce.Do(func() {
+		_ = lockTx.Rollback()
+		rec := <-blockedDone
+		if rec.Code != http.StatusOK && rec.Code != http.StatusCreated {
+			t.Errorf("unblocked org_page_a write status = %d: %s", rec.Code, rec.Body.String())
+		}
+	})
 }
 
 func TestSharedHubAttachmentSweepBoundedWithCursor(t *testing.T) {

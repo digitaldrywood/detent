@@ -4,6 +4,7 @@ package cloudentry
 
 import (
 	"bytes"
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -133,6 +134,59 @@ func TestSharedRuntimePublicationDoesNotVisitTenants(t *testing.T) {
 	if state, err := f.service.loadRuntime(t.Context()); err != nil || state.Update.Plans.WindowSeconds != 480 {
 		t.Fatalf("restart lost desired revision: %v", err)
 	}
+
+	// Verify runtime-adoption panic isolation: publish a new revision so both org_alpha and
+	// org_beta need adoption, install a panicking adopter for org_alpha, and confirm the
+	// scheduler recovers the panic into a tenantStepPanicError while org_beta still adopts.
+	plans.WindowSeconds = 540
+	if err := f.service.reloadConfiguration(t.Context()); err != nil {
+		t.Fatalf("publish revision for panic isolation: %v", err)
+	}
+	panicker := &panickingRuntimeAdopter{
+		Launcher: host,
+		delegate: host,
+		panicOrg: "org_alpha",
+	}
+	f.service.config.Allocation.Launcher = panicker
+	adoptionScheduler, err := hubmaintenance.New(host, []hubmaintenance.Feature{{
+		Name:  "runtime-adoption",
+		Bytes: 4 << 20,
+		Step:  host.adoptRuntimeStep,
+	}})
+	if err != nil {
+		t.Fatalf("new adoption scheduler: %v", err)
+	}
+	tickErr := adoptionScheduler.Tick(t.Context())
+	var panicErr *tenantStepPanicError
+	if !errors.As(tickErr, &panicErr) || panicErr.organization != "org_alpha" {
+		t.Fatalf("adoptionScheduler.Tick error = %v, want *tenantStepPanicError for org_alpha", tickErr)
+	}
+	orgBeta, err := f.service.registry.Organization(t.Context(), "org_beta")
+	if err != nil {
+		t.Fatal(err)
+	}
+	betaRepo := tenantPostgresRepository(t, f.fixtures["org_beta"])
+	betaSnapshots, err := hubserver.NewHostedRuntimeSnapshots(betaRepo, f.service.tenantSpec(orgBeta).RunDetails)
+	if err != nil {
+		t.Fatal(err)
+	}
+	betaUpdate, err := betaSnapshots.Load(t.Context(), tenants[1])
+	if err != nil || betaUpdate.Plans.WindowSeconds != 540 {
+		t.Fatalf("org_beta applied window after org_alpha panic = %+v error=%v, want 540", betaUpdate.Plans, err)
+	}
+}
+
+type panickingRuntimeAdopter struct {
+	Launcher
+	delegate RuntimeAdopter
+	panicOrg string
+}
+
+func (p *panickingRuntimeAdopter) AdoptRuntime(ctx context.Context, org Organization, expected string, update hostedplans.HostedRuntimeUpdate) error {
+	if org.ID == p.panicOrg {
+		panic("simulated runtime adoption panic for " + org.ID)
+	}
+	return p.delegate.AdoptRuntime(ctx, org, expected, update)
 }
 
 func runtimePublicationFixture(t *testing.T) (entryFixture, *sql.DB) {

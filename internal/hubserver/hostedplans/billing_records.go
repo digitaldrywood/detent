@@ -33,14 +33,14 @@ func (d *Service) ReadBillingTenant(ctx context.Context, run func(tenantstore.Re
 	if d.billingRepository == nil {
 		return errors.New("billing repository is unavailable")
 	}
-	return d.billingRepository.ReadTenant(ctx, d.hostedOrganization, corestore.Serving, run)
+	return d.billingRepository.ReadTenant(ctx, d.hostedOrganization, corestore.WorkloadOr(ctx, corestore.Serving), run)
 }
 
 func (d *Service) WriteBillingTenant(ctx context.Context, run func(tenantstore.Writer) error) error {
 	if d.billingRepository == nil {
 		return errors.New("billing repository is unavailable")
 	}
-	return d.billingRepository.WriteTenant(ctx, d.hostedOrganization, corestore.Serving, run)
+	return d.billingRepository.WriteTenant(ctx, d.hostedOrganization, corestore.WorkloadOr(ctx, corestore.Serving), run)
 }
 
 func (d *Service) ArchiveBillingReason(ctx context.Context, reason string) (billingstore.AuditReference, error) {

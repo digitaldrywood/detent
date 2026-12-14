@@ -395,6 +395,86 @@ func TestSharedHubTenantConfigRevalidatesWaitForChangesAndPreservesWorkspaces(t 
 		t.Fatalf("reopened list_workspaces status = %d body = %s, want 200 with workspaces after legacy tenant.yaml removal", reopenedRec.Code, reopenedRec.Body.String())
 	}
 
+	// Verify an organization whose legacy tenant.yaml has workspaces disabled persists
+	// that disabled state in PostgreSQL and survives a malformed legacy file on reopen.
+	const (
+		disabledOrgID      = "org_disabled_ws"
+		disabledProviderID = "workos_org_disabled_ws"
+	)
+	if _, err := admin.ExecContext(t.Context(),
+		`INSERT INTO platform.organizations(id,provider_id,name,state,endpoint,generation,created_at,updated_at) VALUES($1,$2,'disabled-ws','ready','shared:in-process',$3,$4,$4)`,
+		disabledOrgID, disabledProviderID, generation, now,
+	); err != nil {
+		t.Fatalf("register disabled organization: %v", err)
+	}
+	disabledTenantDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(disabledTenantDir, "tenant.yaml"), []byte("organization_id: org_disabled_ws\nworkos_organization_id: workos_org_disabled_ws\nworkspaces:\n  enabled: false\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	disabledSpec := cloudentry.TenantSpec{
+		Organization: cloudentry.Organization{
+			ID:         disabledOrgID,
+			Slug:       "disabled-ws",
+			ProviderID: disabledProviderID,
+			Name:       "Disabled WS",
+			State:      "ready",
+			Generation: generation,
+			Managed:    true,
+		},
+		Directory:  disabledTenantDir,
+		PublicURL:  cfgFile.PublicURL,
+		Issuer:     cfgFile.Assertion.Issuer,
+		PublicKey:  base64.StdEncoding.EncodeToString(pub),
+		RunDetails: &cliMemoryDetailStore{},
+	}
+	disabledRaw, err := tenantConfiguration(cfgFile)(disabledSpec)
+	if err != nil {
+		t.Fatalf("tenantConfiguration disabled org: %v", err)
+	}
+	disabledBuilt, err := sharedHubTenantConfig(func(name string) string { return envValues[name] })(disabledRaw, disabledSpec)
+	if err != nil {
+		t.Fatalf("sharedHubTenantConfig disabled org: %v", err)
+	}
+	if err := rt.ProvisionTenant(t.Context(), tracker.OrganizationID(disabledOrgID), "Disabled WS", "disabled-ws", disabledBuilt); err != nil {
+		t.Fatalf("ProvisionTenant disabled org: %v", err)
+	}
+	// Delete the row seeded by ProvisionTenant to also exercise OpenTenant's cold-open import path.
+	if _, err := admin.ExecContext(t.Context(), `DELETE FROM organization_workspace_policies WHERE organization_id=$1`, disabledOrgID); err != nil {
+		t.Fatalf("delete provisioned disabled policy row: %v", err)
+	}
+	disabledSvc, err := rt.OpenTenant(t.Context(), tracker.OrganizationID(disabledOrgID), disabledBuilt)
+	if err != nil {
+		t.Fatalf("OpenTenant disabled org: %v", err)
+	}
+	if err := disabledSvc.Close(); err != nil {
+		t.Fatalf("close disabled org service: %v", err)
+	}
+	var disabledStored bool
+	if err := admin.QueryRowContext(t.Context(), `SELECT enabled FROM organization_workspace_policies WHERE organization_id=$1`, disabledOrgID).Scan(&disabledStored); err != nil {
+		t.Fatalf("read persisted disabled workspace policy: %v", err)
+	}
+	if disabledStored {
+		t.Fatal("persisted disabled workspace policy enabled = true, want false")
+	}
+	if err := os.WriteFile(filepath.Join(disabledTenantDir, "tenant.yaml"), []byte(":::not valid yaml [[\n"), 0o600); err != nil {
+		t.Fatalf("corrupt disabled org tenant.yaml: %v", err)
+	}
+	disabledReopenRaw, err := tenantConfiguration(cfgFile)(disabledSpec)
+	if err != nil {
+		t.Fatalf("tenantConfiguration disabled org with malformed legacy file: %v", err)
+	}
+	disabledReopenBuilt, err := sharedHubTenantConfig(func(name string) string { return envValues[name] })(disabledReopenRaw, disabledSpec)
+	if err != nil {
+		t.Fatalf("sharedHubTenantConfig disabled org with malformed legacy file: %v", err)
+	}
+	disabledReopenSvc, err := rt.OpenTenant(t.Context(), tracker.OrganizationID(disabledOrgID), disabledReopenBuilt)
+	if err != nil {
+		t.Fatalf("OpenTenant disabled org with malformed legacy tenant.yaml after import: %v", err)
+	}
+	if err := disabledReopenSvc.Close(); err != nil {
+		t.Fatalf("close reopened disabled org service: %v", err)
+	}
+
 	bootstrapRec := signedRequest(http.MethodPost, "/internal/v1/keys/call", map[string]any{
 		"name":          operatortool.WaitForChanges,
 		"connection_id": "conn_example",

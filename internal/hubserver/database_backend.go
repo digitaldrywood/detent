@@ -115,11 +115,17 @@ func (h *HostedRuntime) ProvisionTenant(ctx context.Context, organization tracke
 			cfg.Workspace = &legacy
 		}
 	}
-	if writeErr == nil && cfg.Workspace != nil && cfg.Workspace.Enabled {
-		if err := cfg.Workspace.Normalized().Validate(); err != nil {
-			writeErr = err
-		} else {
-			writeErr = view.SaveOrganizationWorkspacePolicy(ctx, organization, workspacePolicyToPostgres(*cfg.Workspace))
+	if writeErr == nil {
+		var resolved WorkspaceConfig
+		if cfg.Workspace != nil && cfg.Workspace.Enabled {
+			if err := cfg.Workspace.Normalized().Validate(); err != nil {
+				writeErr = err
+			} else {
+				resolved = *cfg.Workspace
+			}
+		}
+		if writeErr == nil {
+			writeErr = view.SaveOrganizationWorkspacePolicy(ctx, organization, corestore.Background, workspacePolicyToPostgres(resolved))
 		}
 	}
 	return errors.Join(writeErr, view.Close())
@@ -169,7 +175,8 @@ func (h *HostedRuntime) OpenTenant(ctx context.Context, organization tracker.Org
 	if err != nil {
 		return nil, err
 	}
-	stored, found, readErr := view.OrganizationWorkspacePolicy(ctx, organization)
+	workload := corestore.WorkloadOr(ctx, corestore.Serving)
+	stored, found, readErr := view.OrganizationWorkspacePolicy(ctx, organization, workload)
 	if readErr == nil {
 		if found {
 			if stored.Enabled {
@@ -187,11 +194,19 @@ func (h *HostedRuntime) OpenTenant(ctx context.Context, organization tracker.Org
 					cfg.Workspace = &legacy
 				}
 			}
-			if readErr == nil && cfg.Workspace != nil && cfg.Workspace.Enabled {
-				if err := cfg.Workspace.Normalized().Validate(); err != nil {
-					readErr = err
+			if readErr == nil {
+				var resolved WorkspaceConfig
+				if cfg.Workspace != nil && cfg.Workspace.Enabled {
+					if err := cfg.Workspace.Normalized().Validate(); err != nil {
+						readErr = err
+					} else {
+						resolved = *cfg.Workspace
+					}
 				} else {
-					readErr = view.SaveOrganizationWorkspacePolicy(ctx, organization, workspacePolicyToPostgres(*cfg.Workspace))
+					cfg.Workspace = nil
+				}
+				if readErr == nil {
+					readErr = view.SaveOrganizationWorkspacePolicy(ctx, organization, workload, workspacePolicyToPostgres(resolved))
 				}
 			}
 		}
