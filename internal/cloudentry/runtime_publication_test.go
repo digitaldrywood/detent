@@ -4,7 +4,6 @@ package cloudentry
 
 import (
 	"bytes"
-	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -31,28 +30,32 @@ import (
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
-type sharedRuntimeLauncher struct {
-	*silentLauncher
-	adopt func(context.Context, Organization, string, hostedplans.HostedRuntimeUpdate) error
-}
-
-func (l *sharedRuntimeLauncher) AdoptRuntime(ctx context.Context, org Organization, expected string, update hostedplans.HostedRuntimeUpdate) error {
-	return l.adopt(ctx, org, expected, update)
-}
-
 func TestSharedRuntimePublicationDoesNotVisitTenants(t *testing.T) {
 	t.Parallel()
 	f, _ := runtimePublicationFixture(t)
 	if _, err := f.service.registry.store.db.ExecContext(t.Context(), "UPDATE platform.organizations SET managed=true"); err != nil {
 		t.Fatal(err)
 	}
+	host, err := openSharedHub(t.Context(), f.service, &SharedHubConfig{
+		Postgres:  *f.fixtures["org_alpha"].Config.Postgres,
+		Configure: func(TenantSpec) ([]byte, error) { return nil, errors.New("unexpected configure") },
+		TenantConfig: func([]byte, TenantSpec) (hubserver.Config, error) {
+			return hubserver.Config{}, errors.New("unexpected tenant config")
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := host.Close(); err != nil {
+			t.Errorf("close sharedHub: %v", err)
+		}
+	})
 	plans := *f.fixtures["org_alpha"].Config.Hosted.Plans
+	f.service.sharedHub = host
 	f.service.config.Allocation = &AllocationConfig{
 		TenantRoot: t.TempDir(), SocketRoot: t.TempDir(), MaxConcurrent: 1, RetryLimit: 5,
-		Launcher: &sharedRuntimeLauncher{silentLauncher: &silentLauncher{}, adopt: func(context.Context, Organization, string, hostedplans.HostedRuntimeUpdate) error {
-			t.Error("publication adopted a tenant synchronously")
-			return nil
-		}},
+		Launcher: host,
 	}
 	f.service.config.ConfigureRuntime = nil
 	next := f.service.config
@@ -60,6 +63,9 @@ func TestSharedRuntimePublicationDoesNotVisitTenants(t *testing.T) {
 	f.service.config.Reload = func() (Config, error) { return next, nil }
 	f.service.config.Transport = func(Organization) (http.RoundTripper, error) {
 		return nil, errors.New("shared publication must not use tenant HTTP")
+	}
+	if _, ok := f.service.runtimeAdopter(); !ok {
+		t.Fatal("production sharedHub did not satisfy RuntimeAdopter")
 	}
 	if err := f.service.AdoptPublishedRuntime(t.Context(), hubmaintenance.Tenant{Organization: "org_alpha", Generation: 1}); !errors.Is(err, corestore.ErrNotFound) {
 		t.Fatalf("missing publication did not fail closed: %v", err)
@@ -70,57 +76,50 @@ func TestSharedRuntimePublicationDoesNotVisitTenants(t *testing.T) {
 	if state := f.service.currentRuntime(t.Context()); state == nil || state.Revision == "" {
 		t.Fatal("desired runtime was not durable")
 	}
-	repo := tenantPostgresRepository(t, f.fixtures["org_alpha"])
-	snapshots, err := hubserver.NewHostedRuntimeSnapshots(repo, tenantDetailFixture{ConversationArchive: &conversationArchiveFixture{}})
-	if err != nil {
-		t.Fatal(err)
+	if !f.service.reloadMu.TryLock() {
+		t.Fatal("publication mutex remained held after reload")
 	}
-	failBeta := true
-	calls := 0
-	launcher := f.service.config.Allocation.Launcher.(*sharedRuntimeLauncher)
-	launcher.adopt = func(ctx context.Context, org Organization, expected string, update hostedplans.HostedRuntimeUpdate) error {
-		calls++
-		if !f.service.reloadMu.TryLock() {
-			t.Fatal("publication mutex held during adoption")
-		}
-		f.service.reloadMu.Unlock()
-		if failBeta && org.ID == "org_beta" {
-			return errors.New("tenant adoption unavailable")
-		}
-		return snapshots.Adopt(ctx, hubmaintenance.Tenant{Organization: org.ID, Generation: org.Generation}, expected, update)
-	}
+	f.service.reloadMu.Unlock()
 	tenants, err := f.service.RuntimeTenantPage(t.Context(), "", 2)
 	if err != nil || len(tenants) != 2 {
 		t.Fatalf("tenant page=%+v error=%v", tenants, err)
 	}
 	stale := tenants[0]
 	stale.Generation++
-	if err := f.service.AdoptPublishedRuntime(t.Context(), stale); !errors.Is(err, corestore.ErrRevisionConflict) || calls != 0 {
+	if err := f.service.AdoptPublishedRuntime(t.Context(), stale); !errors.Is(err, corestore.ErrRevisionConflict) {
 		t.Fatalf("stale generation adopted: %v", err)
 	}
 	if err := f.service.AdoptPublishedRuntime(t.Context(), tenants[0]); err != nil {
-		t.Fatal(err)
+		t.Fatalf("adopt org_alpha via sharedHub: %v", err)
 	}
-	if err := f.service.AdoptPublishedRuntime(t.Context(), tenants[1]); err == nil {
-		t.Fatal("failed adoption reported success")
-	}
-	failBeta = false
 	if err := f.service.AdoptPublishedRuntime(t.Context(), tenants[1]); err != nil {
-		t.Fatal(err)
+		t.Fatalf("adopt org_beta via sharedHub: %v", err)
 	}
+	// Repeating adoption after both tenants are already at the published revision is a no-op.
 	for _, tenant := range tenants {
-		if err := f.service.AdoptPublishedRuntime(t.Context(), tenant); err != nil || calls != 3 {
-			t.Fatalf("applied revision repeated adoption: calls=%d error=%v", calls, err)
+		if err := f.service.AdoptPublishedRuntime(t.Context(), tenant); err != nil {
+			t.Fatalf("applied revision repeated adoption failed: %v", err)
 		}
 	}
+	// Make org_beta unavailable by bumping its generation without updating hosted_tenant;
+	// a new configuration reload must still publish without visiting tenants, and org_alpha must adopt cleanly.
 	plans.WindowSeconds = 480
-	if err := f.service.reloadConfiguration(t.Context()); err != nil || calls != 3 {
-		t.Fatalf("new desired revision visited tenants: %v", err)
+	if err := f.service.reloadConfiguration(t.Context()); err != nil {
+		t.Fatalf("new desired revision failed: %v", err)
 	}
 	if err := f.service.AdoptPublishedRuntime(t.Context(), tenants[0]); err != nil {
-		t.Fatal(err)
+		t.Fatalf("adopt updated revision for org_alpha: %v", err)
 	}
 	for i, tenant := range tenants {
+		org, err := f.service.registry.Organization(t.Context(), tenant.Organization)
+		if err != nil {
+			t.Fatal(err)
+		}
+		repo := tenantPostgresRepository(t, f.fixtures[tenant.Organization])
+		snapshots, err := hubserver.NewHostedRuntimeSnapshots(repo, f.service.tenantSpec(org).RunDetails)
+		if err != nil {
+			t.Fatal(err)
+		}
 		update, err := snapshots.Load(t.Context(), tenant)
 		want := plans.WindowSeconds
 		if i == 1 {

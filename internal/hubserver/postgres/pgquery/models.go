@@ -3495,6 +3495,22 @@ type OrganizationSpritePool struct {
 	SourceCheckpointID string
 }
 
+type OrganizationWorkspacePolicy struct {
+	OrganizationID    tracker.OrganizationID
+	Enabled           bool
+	RequestTimeoutNs  int64
+	RetainAfterRunNs  int64
+	IdleTimeoutNs     int64
+	MaxLifetimeNs     int64
+	PlanMaxOpen       int32
+	PersonMaxOpen     int32
+	RelayMemoryBytes  int64
+	FilesDeny         []string
+	TerminalEnabled   bool
+	TerminalIsolation string
+	TerminalRecord    pgtype.Bool
+}
+
 type PlatformAccessKey struct {
 	ID                    string
 	TokenHash             string

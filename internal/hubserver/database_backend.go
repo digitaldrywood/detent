@@ -8,6 +8,8 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/digitaldrywood/detent/internal/attachment"
+	"github.com/digitaldrywood/detent/internal/hubmaintenance"
 	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hostedplans"
@@ -105,18 +107,97 @@ func (h *HostedRuntime) ProvisionTenant(ctx context.Context, organization tracke
 		}
 		return w.StoreAccessSecret(ctx, secret, audit)
 	})
+	if writeErr == nil && cfg.Workspace != nil && cfg.Workspace.Enabled {
+		if err := cfg.Workspace.Normalized().Validate(); err != nil {
+			writeErr = err
+		} else {
+			writeErr = view.SaveOrganizationWorkspacePolicy(ctx, organization, workspacePolicyToPostgres(*cfg.Workspace))
+		}
+	}
 	return errors.Join(writeErr, view.Close())
+}
+
+func workspacePolicyToPostgres(cfg WorkspaceConfig) postgres.OrganizationWorkspacePolicy {
+	return postgres.OrganizationWorkspacePolicy{
+		Enabled:           cfg.Enabled,
+		RequestTimeout:    cfg.RequestTimeout,
+		RetainAfterRun:    cfg.RetainAfterRun,
+		IdleTimeout:       cfg.IdleTimeout,
+		MaxLifetime:       cfg.MaxLifetime,
+		PlanMaxOpen:       cfg.PlanMaxOpen,
+		PersonMaxOpen:     cfg.PersonMaxOpen,
+		RelayMemoryBytes:  cfg.RelayMemoryBytes,
+		FilesDeny:         cfg.FilesDeny,
+		TerminalEnabled:   cfg.Terminal.Enabled,
+		TerminalIsolation: cfg.Terminal.Isolation,
+		TerminalRecord:    cfg.Terminal.Record,
+	}
+}
+
+func workspacePolicyFromPostgres(stored postgres.OrganizationWorkspacePolicy) WorkspaceConfig {
+	return WorkspaceConfig{
+		Enabled:          stored.Enabled,
+		RequestTimeout:   stored.RequestTimeout,
+		RetainAfterRun:   stored.RetainAfterRun,
+		IdleTimeout:      stored.IdleTimeout,
+		MaxLifetime:      stored.MaxLifetime,
+		PlanMaxOpen:      stored.PlanMaxOpen,
+		PersonMaxOpen:    stored.PersonMaxOpen,
+		RelayMemoryBytes: stored.RelayMemoryBytes,
+		FilesDeny:        stored.FilesDeny,
+		Terminal: WorkspaceTerminalConfig{
+			Enabled:   stored.TerminalEnabled,
+			Isolation: stored.TerminalIsolation,
+			Record:    stored.TerminalRecord,
+		},
+	}
 }
 
 func (h *HostedRuntime) OpenTenant(ctx context.Context, organization tracker.OrganizationID, cfg Config) (*Service, error) {
 	if !hostedBindsSharedOrganization(cfg.Hosted, string(organization)) {
 		return nil, ErrHostedDatabaseBinding
 	}
+	view, err := h.database.postgres.ForOrganization(organization, cfg.Hosted.SharedEntry.Generation, 0)
+	if err != nil {
+		return nil, err
+	}
+	stored, found, readErr := view.OrganizationWorkspacePolicy(ctx, organization)
+	if readErr == nil {
+		if found {
+			if stored.Enabled {
+				resolved := workspacePolicyFromPostgres(stored)
+				cfg.Workspace = &resolved
+			} else {
+				cfg.Workspace = nil
+			}
+		} else if cfg.Workspace != nil && cfg.Workspace.Enabled {
+			if err := cfg.Workspace.Normalized().Validate(); err != nil {
+				readErr = err
+			} else {
+				readErr = view.SaveOrganizationWorkspacePolicy(ctx, organization, workspacePolicyToPostgres(*cfg.Workspace))
+			}
+		}
+	}
+	if closeErr := view.Close(); readErr != nil || closeErr != nil {
+		return nil, errors.Join(readErr, closeErr)
+	}
 	hosted := *cfg.Hosted
 	cfg.Hosted = &hosted
 	cfg.DatabaseBackend = DatabasePostgres
 	cfg.Postgres = nil
 	return openRuntimeService(ctx, cfg, nil, h, organization)
+}
+
+func (h *HostedRuntime) AdoptRuntime(ctx context.Context, tenant hubmaintenance.Tenant, expected string, update hostedplans.HostedRuntimeUpdate, objects attachment.DetailStore) error {
+	view, err := h.database.postgres.ForOrganization(tracker.OrganizationID(tenant.Organization), tenant.Generation, 0)
+	if err != nil {
+		return err
+	}
+	snapshots, err := NewHostedRuntimeSnapshots(view, objects)
+	if err != nil {
+		return errors.Join(err, view.Close())
+	}
+	return errors.Join(snapshots.Adopt(ctx, tenant, expected, update), view.Close())
 }
 
 func (h *HostedRuntime) tenantDatabase(organization tracker.OrganizationID, generation int64) (*database, error) {

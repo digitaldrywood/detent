@@ -615,6 +615,9 @@ func (s *Service) sweepAttachments(ctx context.Context) {
 	}
 	remaining := workBudget
 	completedAll := true
+	if len(page) == 0 {
+		s.attachmentSweepState = attachmentSweepState{}
+	}
 	for _, organization := range page {
 		if ctx.Err() != nil || remaining <= 0 {
 			completedAll = false

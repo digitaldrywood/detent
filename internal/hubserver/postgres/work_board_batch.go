@@ -23,7 +23,7 @@ func (r *Repository) ReadBoardRequest(ctx context.Context, organization tracker.
 		}
 		return run(ctx)
 	}
-	release, err := r.acquire(ctx, corestore.Serving)
+	release, err := r.acquire(ctx, organization, corestore.Serving)
 	if err != nil {
 		return err
 	}

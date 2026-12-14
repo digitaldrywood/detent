@@ -389,7 +389,7 @@ func (s *Service) serve(ctx context.Context, listener net.Listener) error {
 	replayDone := make(chan struct{})
 	go func() {
 		defer close(replayDone)
-		since := s.githubReplaySince(entryBackground(replayCtx))
+		since := s.githubReplaySince(entryBackground(replayCtx), before)
 		s.replayGitHubDeliveries(replayCtx, since, before)
 	}()
 	defer func() {

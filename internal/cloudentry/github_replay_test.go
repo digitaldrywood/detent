@@ -79,6 +79,8 @@ func TestSharedEntryGitHubStartupReplay(t *testing.T) {
 			var releaseReceiptOnce sync.Once
 			t.Cleanup(func() { releaseReceiptOnce.Do(func() { close(releaseReceipt) }) })
 			var receiptIDs []string
+			var postStartupMu sync.Mutex
+			var postStartupDelivered *time.Time
 			cfg := Config{
 				Platform:  PlatformConfig{BootstrapAdminEmail: "bootstrap@example.test"},
 				PublicURL: testPublicURL, ListenAddress: "127.0.0.1:0", Issuer: "entry",
@@ -97,6 +99,14 @@ func TestSharedEntryGitHubStartupReplay(t *testing.T) {
 						if r.URL.Path != "/internal/v1/github/receipt" {
 							t.Errorf("unexpected tenant request %s", r.URL.Path)
 							w.WriteHeader(http.StatusNotFound)
+							return
+						}
+						var reqBody struct {
+							Before *time.Time `json:"before"`
+						}
+						if err := json.NewDecoder(r.Body).Decode(&reqBody); err != nil {
+							t.Errorf("decode tenant receipt request: %v", err)
+							w.WriteHeader(http.StatusBadRequest)
 							return
 						}
 						if test.delayedReceipt && organization.ID == "org_alpha" {
@@ -122,7 +132,21 @@ func TestSharedEntryGitHubStartupReplay(t *testing.T) {
 							if organization.ID == "org_beta" {
 								value = value.Add(-time.Hour)
 							}
-							received = &value
+							candidates := []time.Time{value}
+							postStartupMu.Lock()
+							if postStartupDelivered != nil {
+								candidates = append(candidates, *postStartupDelivered)
+							}
+							postStartupMu.Unlock()
+							for _, candidate := range candidates {
+								if reqBody.Before != nil && candidate.After(*reqBody.Before) {
+									continue
+								}
+								if received == nil || candidate.After(*received) {
+									ts := candidate
+									received = &ts
+								}
+							}
 						}
 						if err := json.NewEncoder(w).Encode(map[string]any{"received_at": received}); err != nil {
 							t.Error(err)
@@ -252,6 +276,13 @@ func TestSharedEntryGitHubStartupReplay(t *testing.T) {
 				if response.StatusCode != http.StatusOK {
 					t.Fatalf("entry status while tenant receipt delayed = %d, want 200", response.StatusCode)
 				}
+				// Simulate a successful post-startup webhook delivery arriving before the
+				// delayed watermark read completes; the startup cutoff must exclude it so
+				// pre-startup failed deliveries are still replayed.
+				postStartup := before.Add(time.Minute)
+				postStartupMu.Lock()
+				postStartupDelivered = &postStartup
+				postStartupMu.Unlock()
 				releaseReceiptOnce.Do(func() { close(releaseReceipt) })
 			}
 			record := <-done

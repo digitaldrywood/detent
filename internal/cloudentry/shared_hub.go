@@ -18,11 +18,15 @@ import (
 	"github.com/digitaldrywood/detent/internal/cloudentry/internal/keylock"
 	"github.com/digitaldrywood/detent/internal/hubmaintenance"
 	"github.com/digitaldrywood/detent/internal/hubserver"
+	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/hostedplans"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
 var errSharedHubCapacity = errors.New("shared Hub active tenant capacity reached")
+
+var _ RuntimeAdopter = (*sharedHub)(nil)
 
 type SharedHubConfig struct {
 	runMaintenance func(*hubmaintenance.Scheduler, context.Context, func(error)) error
@@ -255,7 +259,7 @@ func (h *sharedHub) tenantConfig(ctx context.Context, current Organization) (hub
 	config := h.entry.config.SharedHub
 	configure := config.Configure
 	state, err := h.entry.loadRuntime(ctx)
-	if err != nil {
+	if err != nil && !errors.Is(err, corestore.ErrNotFound) {
 		return hubserver.Config{}, err
 	}
 	if state != nil && state.Configure != nil {
@@ -279,8 +283,43 @@ func (h *sharedHub) Page(ctx context.Context, after string, limit int) ([]hubmai
 	return h.entry.registry.ReadyPage(pageCtx, after, limit)
 }
 
+func (h *sharedHub) AdoptRuntime(ctx context.Context, org Organization, expected string, update hostedplans.HostedRuntimeUpdate) error {
+	if h == nil || h.runtime == nil {
+		return errors.New("shared runtime adoption is unavailable")
+	}
+	current, err := h.entry.registry.Organization(ctx, org.ID)
+	if err != nil {
+		return err
+	}
+	if current.Generation != org.Generation {
+		return corestore.ErrRevisionConflict
+	}
+	spec := h.entry.tenantSpec(current)
+	return h.runtime.AdoptRuntime(ctx, hubmaintenance.Tenant{Organization: current.ID, Generation: current.Generation}, expected, update, spec.RunDetails)
+}
+
+func (h *sharedHub) adoptRuntimeStep(ctx context.Context, selected hubmaintenance.Tenant, _ hubmaintenance.Budget) (hubmaintenance.Outcome, error) {
+	if err := hubmaintenance.RequireTenant(ctx, selected); err != nil {
+		return hubmaintenance.Outcome{}, err
+	}
+	stepCtx, cancel := context.WithTimeout(entryBackground(ctx), 30*time.Second)
+	defer cancel()
+	err := h.entry.AdoptPublishedRuntime(stepCtx, selected)
+	if errors.Is(err, corestore.ErrNotFound) {
+		return hubmaintenance.Outcome{}, nil
+	}
+	if err != nil {
+		return hubmaintenance.Outcome{}, err
+	}
+	return hubmaintenance.Outcome{Items: 1}, nil
+}
+
 func (h *sharedHub) startScheduler(ctx context.Context) error {
-	features := hubserver.HostedMaintenanceSchedule(h.step)
+	features := append(hubserver.HostedMaintenanceSchedule(h.step), hubmaintenance.Feature{
+		Name:  "runtime-adoption",
+		Bytes: 4 << 20,
+		Step:  h.adoptRuntimeStep,
+	})
 	scheduler, err := hubmaintenance.New(h, features)
 	if err != nil {
 		return err

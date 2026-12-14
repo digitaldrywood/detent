@@ -799,6 +799,48 @@ func TestSharedHubAttachmentSweepBoundedWithCursor(t *testing.T) {
 	if listCalls < 3 {
 		t.Fatalf("S3 list calls = %d, want >= 3 across multiple pages", listCalls)
 	}
+
+	// Verify that when a tenant leaves the ready set while holding continuation state
+	// at the end of the page, an empty terminal page clears the obsolete continuation
+	// and the next sweep revisits earlier ready tenants.
+	if _, err := service.registry.store.db.ExecContext(t.Context(), `UPDATE platform.organizations SET state='failed' WHERE id IN ('org_sweep_03','org_sweep_04','org_sweep_05')`); err != nil {
+		t.Fatal(err)
+	}
+	objects.Mu.Lock()
+	for i := range 6 {
+		key := fmt.Sprintf("tenants/org_sweep_02/attachments/att_leave_%02d", i)
+		objects.Objects[key] = harness.SpacesObject{Content: []byte("orphan"), Created: expiredAt}
+	}
+	objects.Mu.Unlock()
+	service.attachmentSweepCursor = ""
+	service.attachmentSweepState = attachmentSweepState{}
+	service.diffSweepCursor = ""
+	service.config.attachmentSweepMaxOrgs = 5
+	service.config.attachmentSweepWorkBudget = 6
+	advance(2 * time.Hour)
+	takeVisited()
+
+	// Tick 1 finishes org_sweep_01 (cursor=org_sweep_01) and pauses mid-sweep on org_sweep_02.
+	service.sweepAttachments(t.Context())
+	if service.attachmentSweepCursor != "org_sweep_01" || service.attachmentSweepState.organizationID != "org_sweep_02" {
+		t.Fatalf("after partial sweep on org_sweep_02: cursor=%q state=%+v, want cursor=org_sweep_01 state.org=org_sweep_02", service.attachmentSweepCursor, service.attachmentSweepState)
+	}
+	// org_sweep_02 leaves the ready set with no ready tenant after org_sweep_01.
+	if _, err := service.registry.store.db.ExecContext(t.Context(), `UPDATE platform.organizations SET state='failed' WHERE id='org_sweep_02'`); err != nil {
+		t.Fatal(err)
+	}
+	takeVisited()
+	// Tick 2 observes an empty terminal page, clears the obsolete continuation, and resets the cursor.
+	service.sweepAttachments(t.Context())
+	if service.attachmentSweepCursor != "" || service.attachmentSweepState.organizationID != "" {
+		t.Fatalf("after empty terminal page: cursor=%q state=%+v, want both cleared", service.attachmentSweepCursor, service.attachmentSweepState)
+	}
+	// Advancing past the hourly interval revisits org_sweep_01 on the next sweep.
+	advance(2 * time.Hour)
+	service.sweepAttachments(t.Context())
+	if got := takeVisited(); !slices.Equal(got, []string{"org_sweep_01"}) {
+		t.Fatalf("next sweep after empty terminal page visited = %v, want [org_sweep_01]", got)
+	}
 }
 
 func TestSharedHubGitHubRouteDiscoveryDoesNotBlockServing(t *testing.T) {

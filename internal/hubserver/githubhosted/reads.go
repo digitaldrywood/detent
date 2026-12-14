@@ -2,7 +2,9 @@ package githubhosted
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"sort"
 	"strings"
@@ -73,6 +75,18 @@ func (s *Service) repositories(ctx context.Context, c echo.Context) error {
 
 func (s *Service) Receipt(c echo.Context) error {
 	ctx := c.Request().Context()
+	var request struct {
+		Before *time.Time `json:"before"`
+	}
+	if c.Request().Body != nil {
+		if err := json.NewDecoder(c.Request().Body).Decode(&request); err != nil && !errors.Is(err, io.EOF) {
+			return s.deps.Error(c, "invalid_request", "GitHub webhook receipt request is invalid", err)
+		}
+	}
+	var before time.Time
+	if request.Before != nil {
+		before = request.Before.UTC()
+	}
 	var result struct {
 		ReceivedAt *time.Time `json:"received_at"`
 	}
@@ -84,7 +98,7 @@ func (s *Service) Receipt(c echo.Context) error {
 		if !ok {
 			return s.deps.Unavailable
 		}
-		received, err := owner.LatestGitHubWebhookReceipt(ctx)
+		received, err := owner.LatestGitHubWebhookReceipt(ctx, before)
 		if errors.Is(err, corestore.ErrNotFound) {
 			return nil
 		}

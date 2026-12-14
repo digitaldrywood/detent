@@ -209,7 +209,7 @@ func TestSharedHubTenantConfigRevalidatesWaitForChangesAndPreservesWorkspaces(t 
 		t.Fatalf("seed hosted_member: %v", err)
 	}
 
-	signedRequest := func(method, path string, body any) *httptest.ResponseRecorder {
+	signedRequestOn := func(target *hubserver.Service, method, path string, body any) *httptest.ResponseRecorder {
 		t.Helper()
 		var rawBody []byte
 		if body != nil {
@@ -256,8 +256,11 @@ func TestSharedHubTenantConfigRevalidatesWaitForChangesAndPreservesWorkspaces(t 
 		}
 		req.Header.Set(cloudassert.Header, assertion)
 		rec := httptest.NewRecorder()
-		service.Handler().ServeHTTP(rec, req)
+		target.Handler().ServeHTTP(rec, req)
 		return rec
+	}
+	signedRequest := func(method, path string, body any) *httptest.ResponseRecorder {
+		return signedRequestOn(service, method, path, body)
 	}
 
 	createProjRec := signedRequest(http.MethodPost, "/internal/v1/keys/call", map[string]any{
@@ -312,6 +315,51 @@ func TestSharedHubTenantConfigRevalidatesWaitForChangesAndPreservesWorkspaces(t 
 	})
 	if wsRec.Code != http.StatusOK || !strings.Contains(wsRec.Body.String(), `"workspaces"`) {
 		t.Fatalf("list_workspaces status = %d body = %s, want 200 with workspaces (preserved workspaces config must stay enabled)", wsRec.Code, wsRec.Body.String())
+	}
+
+	// Remove the legacy tenant.yaml and reopen the tenant; PostgreSQL-persisted
+	// workspace policy must preserve the organization's workspace settings.
+	if err := os.Remove(filepath.Join(tenantDir, "tenant.yaml")); err != nil {
+		t.Fatalf("remove legacy tenant.yaml: %v", err)
+	}
+	reopenedRaw, err := tenantConfiguration(cfgFile)(spec)
+	if err != nil {
+		t.Fatalf("tenantConfiguration without legacy file: %v", err)
+	}
+	reopenedBuilt, err := sharedHubTenantConfig(func(name string) string { return envValues[name] })(reopenedRaw, spec)
+	if err != nil {
+		t.Fatalf("sharedHubTenantConfig without legacy file: %v", err)
+	}
+	if reopenedBuilt.Workspace != nil {
+		t.Fatalf("expected file-derived Workspace to be nil after removing tenant.yaml, got %+v", reopenedBuilt.Workspace)
+	}
+	reopenedService, err := rt.OpenTenant(t.Context(), tracker.OrganizationID(orgID), reopenedBuilt)
+	if err != nil {
+		t.Fatalf("OpenTenant after removing legacy tenant.yaml: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := reopenedService.Close(); err != nil {
+			t.Errorf("close reopened tenant service: %v", err)
+		}
+	})
+	var storedEnabled bool
+	var storedPersonMaxOpen int
+	var storedIdleTimeoutNS int64
+	if err := admin.QueryRowContext(t.Context(), `SELECT enabled, person_max_open, idle_timeout_ns FROM organization_workspace_policies WHERE organization_id=$1`, orgID).Scan(&storedEnabled, &storedPersonMaxOpen, &storedIdleTimeoutNS); err != nil {
+		t.Fatalf("read persisted workspace policy: %v", err)
+	}
+	if !storedEnabled || storedPersonMaxOpen != 3 || storedIdleTimeoutNS != int64(15*time.Minute) {
+		t.Fatalf("persisted workspace policy = enabled:%v person_max_open:%d idle_timeout_ns:%d, want true/3/%d", storedEnabled, storedPersonMaxOpen, storedIdleTimeoutNS, int64(15*time.Minute))
+	}
+	reopenedRec := signedRequestOn(reopenedService, http.MethodPost, "/internal/v1/keys/call", map[string]any{
+		"name":          "list_workspaces",
+		"connection_id": "conn_example",
+		"arguments": map[string]any{
+			"project_id": projectID,
+		},
+	})
+	if reopenedRec.Code != http.StatusOK || !strings.Contains(reopenedRec.Body.String(), `"workspaces"`) {
+		t.Fatalf("reopened list_workspaces status = %d body = %s, want 200 with workspaces after legacy tenant.yaml removal", reopenedRec.Code, reopenedRec.Body.String())
 	}
 
 	bootstrapRec := signedRequest(http.MethodPost, "/internal/v1/keys/call", map[string]any{
@@ -590,7 +638,7 @@ func TestSharedHubGitHubAppBackendsAdvanceQueuedIntake(t *testing.T) {
 		t.Fatalf("seed hosted_member: %v", err)
 	}
 
-	signedRequest := func(method, path string, body any) *httptest.ResponseRecorder {
+	signedRequestOn := func(target *hubserver.Service, method, path string, body any) *httptest.ResponseRecorder {
 		t.Helper()
 		var rawBody []byte
 		if body != nil {
@@ -637,8 +685,11 @@ func TestSharedHubGitHubAppBackendsAdvanceQueuedIntake(t *testing.T) {
 		}
 		req.Header.Set(cloudassert.Header, assertion)
 		rec := httptest.NewRecorder()
-		service.Handler().ServeHTTP(rec, req)
+		target.Handler().ServeHTTP(rec, req)
 		return rec
+	}
+	signedRequest := func(method, path string, body any) *httptest.ResponseRecorder {
+		return signedRequestOn(service, method, path, body)
 	}
 
 	createProjRec := signedRequest(http.MethodPost, "/internal/v1/keys/call", map[string]any{

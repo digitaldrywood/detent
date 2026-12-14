@@ -20,7 +20,7 @@ type githubDelivery struct {
 	Event       string    `json:"event"`
 }
 
-func (s *Service) githubReplaySince(ctx context.Context) time.Time {
+func (s *Service) githubReplaySince(ctx context.Context, before time.Time) time.Time {
 	if s.config.GitHubApp == nil || len(s.config.GitHubWebhookSecret) == 0 {
 		return time.Time{}
 	}
@@ -43,7 +43,10 @@ func (s *Service) githubReplaySince(ctx context.Context) time.Time {
 			if ctx.Err() != nil {
 				return time.Time{}
 			}
-			status, raw, err := s.serviceCall(ctx, organization, "/internal/v1/github/receipt", struct{}{}, nil)
+			cutoff := before.UTC()
+			status, raw, err := s.serviceCall(ctx, organization, "/internal/v1/github/receipt", struct {
+				Before *time.Time `json:"before,omitempty"`
+			}{Before: &cutoff}, nil)
 			if err == nil && status != http.StatusOK {
 				err = fmt.Errorf("tenant GitHub receipt returned %d", status)
 			}
