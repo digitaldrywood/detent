@@ -332,6 +332,30 @@ describe("the new project entry points", () => {
     expect(screen.queryByRole("dialog", { name: "New project" })).toBeNull();
   }, 30_000);
 
+  it("creates into a lane from its add button without offering Triage", async () => {
+    await mountShell("/work", { organization: "seeded" });
+    await screen.findByTestId("work-board", undefined, { timeout: 10_000 });
+    expect(screen.queryByRole("button", { name: "New issue in Triage" })).toBeNull();
+    const add = (await screen.findAllByRole("button", { name: /^New issue in / }))[0]!;
+    const lane = add.getAttribute("aria-label")!.replace("New issue in ", "");
+    fireEvent.click(add);
+    const dialog = await screen.findByRole("dialog", { name: "New issue" }, { timeout: 5_000 });
+    expect((within(dialog).getByLabelText("Lane") as HTMLSelectElement).value).toBe(lane);
+    expect(within(dialog).queryByRole("option", { name: "Triage" })).toBeNull();
+    const payloads: Array<{ state?: string; title?: string }> = [];
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.method === "POST" && String(input).endsWith("/work-items") && typeof init.body === "string") {
+        payloads.push(JSON.parse(init.body) as { state?: string; title?: string });
+      }
+      return sameRealmFetch(input, init);
+    });
+    fireEvent.change(within(dialog).getByLabelText("Title"), { target: { value: "Lane add issue" } });
+    fireEvent.change(within(dialog).getByLabelText("What needs doing"), { target: { value: "Created from the lane add button." } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Create issue" }));
+    await waitFor(() => expect(payloads).toHaveLength(1));
+    expect(payloads[0]).toMatchObject({ state: lane, title: "Lane add issue" });
+  }, 30_000);
+
   it("keeps the board and drops the checklist once there are issues", async () => {
     await mountShell("/work", { organization: "seeded" });
     await screen.findByTestId("work-board", undefined, { timeout: 10_000 });
@@ -510,5 +534,21 @@ describe("empty project import", () => {
     fireEvent.click(within(dialog).getByRole("button", { name: "Done" }));
     await screen.findByText("Imported task 12");
     expect(screen.queryByRole("dialog", { name: "Import issues" })).toBeNull();
+  }, 30_000);
+
+  it("keeps import on the board once the project has cards", async () => {
+    await mountShell("/work/p/proj_alpha", { organization: "seeded" });
+    const action = await screen.findByTestId("board-import-issues");
+    expect(screen.queryByRole("button", { name: "Import from GitHub" })).toBeNull();
+    await waitFor(() => expect((action as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.click(action);
+    const dialog = await screen.findByRole("dialog", { name: "Import issues" });
+    await within(dialog).findByRole("region", { name: "Import GitHub issues" });
+  }, 30_000);
+
+  it("leaves import off the all-projects board", async () => {
+    await mountShell("/work", { organization: "seeded" });
+    await screen.findByTestId("board-new-issue");
+    expect(screen.queryByTestId("board-import-issues")).toBeNull();
   }, 30_000);
 });

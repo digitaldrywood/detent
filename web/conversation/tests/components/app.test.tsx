@@ -164,7 +164,7 @@ describe("the conversation shell", () => {
       if (url.pathname === "/api/v2/organizations/org_mock/readable/alpha") {
         return Promise.resolve(Response.json({ project_id: "proj_alpha", work_item_id: "" }));
       }
-      const board = url.pathname.endsWith("/work-items") && url.searchParams.get("include") === "board";
+      const board = url.pathname.endsWith("/work-board");
       if (board) pendingBoardRequests++;
       try {
         const response = await sameRealmFetch(input, init);
@@ -207,10 +207,10 @@ describe("the conversation shell", () => {
     expect(screen.getAllByTestId("issue-card").length).toBeGreaterThan(0);
     const heading = () => screen.getByRole("heading", { level: 1 });
     expect(heading().textContent).toBe(path === "/work" ? "2 projects" : "alpha");
-    const boardRequests = () => requests.filter((url) => url.pathname.endsWith("/work-items") && url.searchParams.get("include") === "board").length;
+    const boardRequests = () => requests.filter((url) => url.pathname.endsWith("/work-board")).length;
     const initial = boardRequests();
     const boardControl = screen.getByTestId("board-new-issue");
-    expect(initial).toBeGreaterThan(0);
+    expect(initial).toBe(1);
     fireEvent.click(rows().getByRole("button", { name: "All" }));
     await waitFor(() => expect(heading().textContent).toBe("2 projects"));
     expect(router.state.location.pathname).toBe(path);
@@ -257,8 +257,8 @@ describe("the conversation shell", () => {
     fireEvent.click(await screen.findByRole("radio", { name: "Board" }));
     await waitFor(() => expect(screen.getAllByTestId("issue-card").length).toBeGreaterThan(0));
     await waitFor(() => expect(heading().textContent).toBe("beta"));
-    await waitFor(() => expect(boardRequests()).toBeGreaterThan(listRequests));
-    await waitFor(() => expect(pendingBoardRequests).toBe(0));
+    expect(boardRequests()).toBe(listRequests);
+    expect(pendingBoardRequests).toBe(0);
     const returnedRequests = boardRequests();
     const returnedControl = screen.getByTestId("board-new-issue");
     for (const name of ["All", "alpha", "beta"]) {
@@ -270,6 +270,197 @@ describe("the conversation shell", () => {
         expect(screen.queryByTestId(`attention-issue-wi_${project}`) !== null).toBe(name === "All" || name === project);
       }
     }
+  });
+
+  it("updates shipped windows, lane totals, terminal and live counts when filtering projects without extra requests", async () => {
+    const summaries = {
+      proj_alpha: {
+        lanes: [
+          { state: "Backlog", total: 4, running: 0 },
+          { state: "Todo", total: 3, running: 0 },
+          { state: "In Progress", total: 5, running: 3 },
+          { state: "Done", total: 12, running: 0 },
+        ],
+        shipped_windows: [
+          { window: "1h", shipped: 2, cancelled: 1 },
+          { window: "24h", shipped: 7, cancelled: 3 },
+          { window: "7d", shipped: 19, cancelled: 5 },
+        ],
+        completed: 7,
+        cancelled: 3,
+      },
+      proj_beta: {
+        lanes: [
+          { state: "Backlog", total: 6, running: 0 },
+          { state: "Todo", total: 2, running: 0 },
+          { state: "In Progress", total: 4, running: 2 },
+          { state: "Done", total: 8, running: 0 },
+        ],
+        shipped_windows: [
+          { window: "1h", shipped: 5, cancelled: 2 },
+          { window: "24h", shipped: 11, cancelled: 4 },
+          { window: "7d", shipped: 29, cancelled: 9 },
+        ],
+        completed: 11,
+        cancelled: 4,
+      },
+    } as const;
+    const requests: URL[] = [];
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input), "http://fixture.test");
+      requests.push(url);
+      const response = await sameRealmFetch(input, init);
+      if (!url.pathname.endsWith("/work-board")) return response;
+      const body = await response.json() as {
+        projects: { project: { project_id: string }; work?: Record<string, unknown> }[];
+      };
+      for (const entry of body.projects) {
+        const custom = summaries[entry.project.project_id as keyof typeof summaries];
+        if (custom === undefined) continue;
+        entry.work = {
+          ...(entry.work ?? {}),
+          items: [],
+          truncated: false,
+          as_of: "2026-11-17T12:00:00Z",
+          lanes: custom.lanes,
+          shipped_windows: custom.shipped_windows,
+          completed: custom.completed,
+          cancelled: custom.cancelled,
+        };
+      }
+      return Response.json(body);
+    });
+    const { client } = await mountApp({ path: "/work", bootstrap: (bootstrap) => {
+      const keys = bootstrap.projects.filter((project) => ["proj_alpha", "proj_beta"].includes(project.id)).map(sidebarProjectScopeKey);
+      useUiStateStore.setState({ sidebarProjectWorkingSetKeys: keys });
+      return bootstrap;
+    } });
+    const rows = () => within(screen.getByRole("list", { name: "Project working set" }));
+    const heading = () => screen.getByRole("heading", { level: 1 });
+    const boardRequests = () => requests.filter((url) => url.pathname.endsWith("/work-board")).length;
+    await waitFor(() => expect(screen.getByTestId("stat-completed").textContent).toBe("18 shipped · 24h"));
+    expect(boardRequests()).toBe(1);
+
+    const scopes = [
+      {
+        button: "All",
+        heading: "2 projects",
+        projectId: null as string | null,
+        running: 5,
+        lanes: { Backlog: 10, Todo: 5, "In Progress": 9 },
+        terminal: 20,
+        windows: {
+          "1h": { label: "1 hour", shipped: 7, cancelled: 3 },
+          "24h": { label: "24 hours", shipped: 18, cancelled: 7 },
+          "7d": { label: "7 days", shipped: 48, cancelled: 14 },
+        },
+      },
+      {
+        button: "alpha",
+        heading: "alpha",
+        projectId: "proj_alpha" as string | null,
+        running: 3,
+        lanes: { Backlog: 4, Todo: 3, "In Progress": 5 },
+        terminal: 12,
+        windows: {
+          "1h": { label: "1 hour", shipped: 2, cancelled: 1 },
+          "24h": { label: "24 hours", shipped: 7, cancelled: 3 },
+          "7d": { label: "7 days", shipped: 19, cancelled: 5 },
+        },
+      },
+      {
+        button: "beta",
+        heading: "beta",
+        projectId: "proj_beta" as string | null,
+        running: 2,
+        lanes: { Backlog: 6, Todo: 2, "In Progress": 4 },
+        terminal: 8,
+        windows: {
+          "1h": { label: "1 hour", shipped: 5, cancelled: 2 },
+          "24h": { label: "24 hours", shipped: 11, cancelled: 4 },
+          "7d": { label: "7 days", shipped: 29, cancelled: 9 },
+        },
+      },
+    ] as const;
+
+    const read = getBoardRead(client, workHttpFor(client), null, DEFAULT_VIEW_STATE, ["proj_alpha", "proj_beta"]);
+    for (const scope of scopes) {
+      fireEvent.click(rows().getByRole("button", { name: scope.button }));
+      await waitFor(() => expect(heading().textContent).toBe(scope.heading));
+      expect(screen.getByTestId("stat-live").textContent).toBe(`${scope.running} live`);
+      for (const [lane, count] of Object.entries(scope.lanes)) {
+        expect(screen.getByTestId(`lane-count-${lane}`).textContent).toBe(String(count));
+      }
+      const snapshot = read.projectSnapshot(scope.projectId);
+      expect(snapshot.totals).not.toBeNull();
+      expect(snapshot.totals!.running).toBe(scope.running);
+      expect(snapshot.totals!.total - snapshot.totals!.open).toBe(scope.terminal);
+      expect(snapshot.totals!.shippedWindows).toEqual({
+        "1h": { shipped: scope.windows["1h"].shipped, cancelled: scope.windows["1h"].cancelled },
+        "24h": { shipped: scope.windows["24h"].shipped, cancelled: scope.windows["24h"].cancelled },
+        "7d": { shipped: scope.windows["7d"].shipped, cancelled: scope.windows["7d"].cancelled },
+      });
+
+      for (const win of ["1h", "24h", "7d"] as const) {
+        fireEvent.click(screen.getByTestId("stat-completed"));
+        expect((await screen.findByTestId("shipped-count-1h")).textContent).toBe(String(scope.windows["1h"].shipped));
+        expect(screen.getByTestId("shipped-count-24h").textContent).toBe(String(scope.windows["24h"].shipped));
+        expect(screen.getByTestId("shipped-count-7d").textContent).toBe(String(scope.windows["7d"].shipped));
+        fireEvent.click(screen.getByRole("menuitemradio", { name: new RegExp(scope.windows[win].label) }));
+        await waitFor(() => expect(screen.getByTestId("stat-completed").textContent).toBe(`${scope.windows[win].shipped} shipped · ${win}`));
+        fireEvent.click(screen.getByTestId("stat-completed"));
+        expect((await screen.findByTestId("shipped-cancelled")).textContent).toBe(`Plus ${scope.windows[win].cancelled} cancelled in ${scope.windows[win].label}`);
+        fireEvent.keyDown(document, { key: "Escape" });
+      }
+      expect(boardRequests()).toBe(1);
+    }
+  });
+
+  it("opens a multi-project view with its focus and toolbar settings and switches focus without new loads", async () => {
+    const requests: URL[] = [];
+    const fetch = globalThis.fetch;
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      requests.push(new URL(String(input)));
+      return fetch(input, init);
+    });
+    const setup = { ...DEFAULT_VIEW_STATE, view: "list", tab: "all", sort: "title", completedWindow: "7d", lanes: ["Todo"], collapsed: ["Done"] };
+    const { router } = await mountApp({ path: "/work/views/view_1", seed: async (origin) => {
+      await fetch(`${origin}/api/v2/organizations/org_mock/work-views`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: "Team setup", project_ids: ["proj_alpha", "proj_beta"], project_id: "proj_beta", scope: "personal", favorite: true, state: setup }),
+      });
+    } });
+    const rows = () => within(screen.getByRole("list", { name: "Project working set" }));
+    await waitFor(() => expect(rows().getByRole("button", { name: "beta" }).getAttribute("aria-pressed")).toBe("true"));
+    expect(rows().getByRole("button", { name: "alpha" })).toBeTruthy();
+    expect(screen.getByLabelText("Filter threads by project").textContent).toContain("2 of");
+    expect(await screen.findByRole("table")).toBeTruthy();
+    expect(screen.getByRole("radio", { name: "List" }).getAttribute("aria-checked")).toBe("true");
+    expect(screen.getByRole("button", { name: /Sort Title/ })).toBeTruthy();
+    expect(screen.getAllByText("Team setup").length).toBeGreaterThan(1);
+    const boardRequests = () => requests.filter((url) => url.pathname.endsWith("/work-items") && url.searchParams.get("include") === "board").length;
+    const loaded = requests.filter((url) => url.pathname.endsWith("/work-board")).length;
+    expect(loaded).toBe(1);
+    const listReads = boardRequests();
+    expect(listReads).toBe(2);
+    const betaRows = within(screen.getByRole("table")).getAllByRole("row").length;
+    for (const name of ["All", "alpha", "beta"]) {
+      fireEvent.click(rows().getByRole("button", { name }));
+      await waitFor(() => expect(screen.getByRole("heading", { level: 1 }).textContent).toBe(name === "All" ? "2 projects" : name));
+      expect(router.state.location.pathname).toBe("/work/views/view_1");
+      expect(boardRequests()).toBe(listReads);
+      expect(requests.filter((url) => url.pathname.endsWith("/work-board")).length).toBe(loaded);
+      if (name === "All") expect(within(screen.getByRole("table")).getAllByRole("row").length).toBeGreaterThan(betaRows);
+    }
+    await act(async () => { await router.navigate({ to: "/chat" }); });
+    await act(async () => { await router.navigate({ to: "/work/views/view_1" }); });
+    expect(await screen.findByRole("table")).toBeTruthy();
+    expect(requests.filter((url) => url.pathname.endsWith("/work-board")).length).toBe(loaded);
+    fireEvent.click(within(screen.getByRole("region", { name: "Favorites" })).getByRole("button", { name: "Actions for Team setup" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Duplicate" }));
+    expect(screen.getByText("Opens on").nextElementSibling?.textContent).toBe("beta");
+    expect(screen.getByText("Layout").nextElementSibling?.textContent).toBe("List · Lanes Todo");
+    expect(screen.getByText("Collapsed").nextElementSibling?.textContent).toBe("Done");
   });
 
   it.each([false, true])("restores saved-view project scope throughout the shell (direct entry: %s)", async (direct) => {
@@ -288,7 +479,7 @@ describe("the conversation shell", () => {
         for (const [name, project_id] of [["Beta saved view", "proj_beta"], ["All saved view", null]]) {
           await fetch(`${base}/work-views`, {
             method: "POST", headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ name, project_id, scope: "personal", favorite: true, state: DEFAULT_VIEW_STATE }),
+            body: JSON.stringify({ name, project_id, project_ids: project_id === null ? [] : [project_id], scope: "personal", favorite: true, state: DEFAULT_VIEW_STATE }),
           });
         }
       },
@@ -337,6 +528,50 @@ describe("the conversation shell", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Clear" }));
     await waitFor(() => expect(router.state.location.search).toMatchObject({ project: "all", range: "30d", compare: "off" }));
     expect(await screen.findByText("Choose a project in the sidebar to view its reports.")).toBeTruthy();
+  });
+
+  it.each([
+    "/diagnostics",
+    "/activity",
+    "/threads",
+    "/usage",
+  ])("opens the all-projects Work board when selecting All from %s", async (path) => {
+    const { router } = await mountApp({ path, storedProject: "proj_beta" });
+    const working = within(await screen.findByRole("list", { name: "Project working set" }));
+    fireEvent.click(working.getByRole("button", { name: "All" }));
+    await waitFor(() => expect(router.state.location.pathname).toBe("/work"));
+    expect(await screen.findByTestId("board-new-issue")).toBeTruthy();
+    expect(screen.getByTestId("nav-work").getAttribute("aria-current")).toBe("page");
+    expect(working.getByRole("button", { name: "All" }).getAttribute("aria-pressed")).toBe("true");
+    fireEvent.click(screen.getByTestId("nav-chat"));
+    await waitFor(() => expect(router.state.location.pathname).toBe("/chat"));
+    expect(await screen.findByLabelText("Message")).toBeTruthy();
+  });
+
+  it("opens the all-projects Work board when clearing the working set from Diagnostics", async () => {
+    const { router } = await mountApp({ path: "/diagnostics", storedProject: "proj_beta" });
+    fireEvent.click(await screen.findByLabelText("Filter threads by project"));
+    fireEvent.click(await screen.findByRole("button", { name: "Clear" }));
+    await waitFor(() => expect(router.state.location.pathname).toBe("/work"));
+    await waitFor(() => expect(screen.getByRole("heading", { level: 1 }).textContent).toBe("All Mock organization projects"));
+    expect(screen.getByTestId("nav-work").getAttribute("aria-current")).toBe("page");
+  });
+
+  it("opens the selected project's Work board when selecting a project from Diagnostics", async () => {
+    const { router } = await mountApp({
+      path: "/diagnostics",
+      storedProject: "proj_beta",
+      bootstrap: (bootstrap) => {
+        const keys = bootstrap.projects.filter((project) => ["proj_alpha", "proj_beta"].includes(project.id)).map(sidebarProjectScopeKey);
+        useUiStateStore.setState({ sidebarProjectWorkingSetKeys: keys });
+        return bootstrap;
+      },
+    });
+    const working = within(await screen.findByRole("list", { name: "Project working set" }));
+    fireEvent.click(working.getByRole("button", { name: "alpha" }));
+    await waitFor(() => expect(router.state.location.pathname).toBe("/work/p/proj_alpha"));
+    await waitFor(() => expect(screen.getByRole("heading", { level: 1 }).textContent).toBe("alpha"));
+    expect(screen.getByTestId("nav-work").getAttribute("aria-current")).toBe("page");
   });
 
   it("copies an exact read-only conversation handoff without posting or dispatching", async () => {
@@ -502,9 +737,9 @@ describe("the conversation shell", () => {
       { id: "org_mock", name: "Mock organization", url: "/organizations/org_mock", current: true },
       { id: "org_second", name: "Second mock organization", url: "/organizations/org_second", current: false },
     ] : null, error: null, loading: false, refresh: async () => {}, set: () => {} });
-    const switches: unknown[] = [];
+    const switchRequests = vi.fn();
     vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) => {
-      if (String(input).endsWith("/switch")) switches.push(JSON.parse(String(init?.body)));
+      if (String(input).endsWith("/switch")) switchRequests(input, init);
       return sameRealmFetch(input, init);
     });
     await mountApp({ path: "/work" });
@@ -516,13 +751,12 @@ describe("the conversation shell", () => {
     fireEvent.click(trigger);
     fireEvent.click(await screen.findByRole("menuitem", { name: "Mock organization" }));
     expect(assign).not.toHaveBeenCalled();
-    expect(switches).toEqual([]);
+    expect(switchRequests).not.toHaveBeenCalled();
     await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
     fireEvent.click(trigger);
     fireEvent.click(await screen.findByRole("menuitem", { name: "Second mock organization" }));
-    await waitFor(() => expect(assign).toHaveBeenCalledWith(shared ? "/organizations/org_second" : "https://second.mock.test/auth/oidc/start"));
-    if (shared) expect(switches).toEqual([]);
-    else expect(switches).toEqual([{ organization: "org_second", idempotency_key: expect.any(String) }]);
+    await waitFor(() => expect(assign).toHaveBeenCalledExactlyOnceWith(shared ? "/organizations/org_second" : "/auth/oidc/start?organization=org_second"));
+    expect(switchRequests).not.toHaveBeenCalled();
   });
 
   it("keeps an open chat visible and reconnects after a server_error close", async () => {
@@ -763,6 +997,36 @@ describe("the conversation shell", () => {
     expect(await screen.findByTestId("hero-headline")).toBeDefined();
   }, 30_000);
 
+  it("sends the root path to the Work board", async () => {
+    const { router } = await mountApp({ path: "/" });
+    await waitFor(() => expect(router.state.location.pathname).toBe("/work"));
+  });
+
+  it("collapses and restores the sidebar from its keybinding and names the toggle", async () => {
+    await mountApp();
+    await screen.findByLabelText("Message");
+    const wrapper = document.querySelector("[data-slot='sidebar-wrapper']");
+    expect(screen.getByRole("button", { name: "Toggle main sidebar" })).toBeTruthy();
+    expect(wrapper?.getAttribute("data-sidebar-state")).toBe("expanded");
+    fireEvent.keyDown(window, { key: "b", code: "KeyB", ctrlKey: true });
+    await waitFor(() => expect(wrapper?.getAttribute("data-sidebar-state")).toBe("collapsed"));
+    fireEvent.keyDown(window, { key: "b", code: "KeyB", ctrlKey: true });
+    await waitFor(() => expect(wrapper?.getAttribute("data-sidebar-state")).toBe("expanded"));
+  });
+
+  it("opens the right panel launcher on a draft chat and says why a surface is unavailable", async () => {
+    await mountApp();
+    await screen.findByLabelText("Message");
+    const toggle = screen.getByLabelText(/^Toggle right panel/);
+    fireEvent.click(toggle);
+    expect(toggle.getAttribute("aria-pressed")).toBe("true");
+    const launcher = await screen.findByLabelText("Open a surface");
+    expect(within(launcher).getByText("Not available on Detent Cloud yet.")).toBeTruthy();
+    expect(within(launcher).getByText("Link an issue to get a worktree.")).toBeTruthy();
+    fireEvent.click(toggle);
+    expect(toggle.getAttribute("aria-pressed")).toBe("false");
+  });
+
   // A viewer reads the chat and is offered nothing that would write.
   it("gives a read-only viewer the transcript and none of the controls", async () => {
     let conversationId = "";
@@ -839,5 +1103,128 @@ describe("the conversation shell", () => {
     const error = await screen.findByTestId("snapshot-error", undefined, { timeout: 5_000 });
     expect(error.textContent).toContain("This conversation could not be opened.");
     expect(screen.getByRole("button", { name: "Try again" })).toBeTruthy();
+  }, 30_000);
+
+  it("scopes the board to a readable project slug when beforeLoad resolves after mount", async () => {
+    hub = await startMockHub({ deltaDelayMs: 0, heartbeatMs: 5_000, coordinator: "hub" });
+    const bootstrap = await loadBootstrap(hub.url);
+    const beta = bootstrap.projects.find((project) => project.id === "proj_beta");
+    expect(beta).toBeDefined();
+    let receiveReadable = () => {};
+    let releaseReadable = () => {};
+    const readableReceived = new Promise<void>((resolve) => { receiveReadable = resolve; });
+    const readableReleased = new Promise<void>((resolve) => { releaseReadable = resolve; });
+    onTestFinished(releaseReadable);
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input), "http://fixture.test");
+      if (url.pathname === "/api/v2/organizations/org_mock/readable/beta") {
+        receiveReadable();
+        await readableReleased;
+        return Response.json({ project_id: "proj_beta", work_item_id: "" });
+      }
+      return sameRealmFetch(input, init);
+    });
+    client = makeClient({
+      origin: hub.url,
+      bootstrap,
+      transport: fetchEventStreamTransport(sameRealmFetch),
+      heartbeatTimeoutMs: 20_000,
+    });
+    const router = makeRouter(createMemoryHistory({ initialEntries: ["/beta"] }));
+    render(
+      <RegistryProvider>
+        <ClientContext.Provider value={client}>
+          <RouterProvider router={router} />
+        </ClientContext.Provider>
+      </RegistryProvider>,
+    );
+    await readableReceived;
+    await act(async () => {
+      releaseReadable();
+    });
+    await waitFor(() => expect(screen.getByRole("heading", { level: 1 }).textContent).toBe("beta"));
+    expect(useUiStateStore.getState().sidebarProjectScopeKey).toBe(sidebarProjectScopeKey(beta!));
+  }, 30_000);
+
+  it("keeps the connection chip Live while the event stream is connected and the conversation-list request is pending", async () => {
+    class FakeEventSource extends EventTarget {
+      static instances: FakeEventSource[] = [];
+      readyState = 0;
+      close = vi.fn(() => { this.readyState = 2; });
+      constructor(readonly url: string) {
+        super();
+        FakeEventSource.instances.push(this);
+      }
+      open() {
+        this.readyState = 1;
+        this.dispatchEvent(new Event("open"));
+      }
+    }
+    vi.stubGlobal("EventSource", FakeEventSource);
+    const held = holdResponse("GET", "/api/v2/organizations/org_mock/conversations");
+    onTestFinished(held.release);
+
+    const { client: mountedClient } = await mountApp({ path: "/work" });
+    await held.received;
+    const expectedStreams = mountedClient.bootstrap.projects.length;
+    await waitFor(() => expect(FakeEventSource.instances.length).toBeGreaterThanOrEqual(expectedStreams), { timeout: 5_000 });
+    act(() => {
+      for (const source of FakeEventSource.instances) source.open();
+    });
+
+    await waitFor(() => {
+      const text = screen.getByTestId("connection-chip").textContent ?? "";
+      expect(text).not.toContain("Loading");
+    }, { timeout: 5_000 });
+
+    const chipText = screen.getByTestId("connection-chip").textContent ?? "";
+    expect(chipText).not.toContain("Reconnecting");
+    expect(chipText).toContain("Live");
+    held.release();
+  }, 30_000);
+
+  it("shows Reconnecting when the event stream disconnects and clears it when it reconnects", async () => {
+    class FakeEventSource extends EventTarget {
+      static instances: FakeEventSource[] = [];
+      readyState = 0;
+      close = vi.fn(() => { this.readyState = 2; });
+      constructor(readonly url: string) {
+        super();
+        FakeEventSource.instances.push(this);
+      }
+      open() {
+        this.readyState = 1;
+        this.dispatchEvent(new Event("open"));
+      }
+      error() {
+        this.dispatchEvent(new Event("error"));
+      }
+    }
+    vi.spyOn(Math, "random").mockReturnValue(0);
+    vi.stubGlobal("EventSource", FakeEventSource);
+
+    const { client: mountedClient } = await mountApp({ path: "/work" });
+    const expectedStreams = mountedClient.bootstrap.projects.length;
+    await waitFor(() => expect(FakeEventSource.instances.length).toBeGreaterThanOrEqual(expectedStreams), { timeout: 5_000 });
+    act(() => {
+      for (const source of FakeEventSource.instances) source.open();
+    });
+    await waitFor(() => expect(screen.getByTestId("connection-chip").textContent).toContain("Live"), { timeout: 5_000 });
+
+    const beforeReconnect = FakeEventSource.instances.length;
+    act(() => {
+      FakeEventSource.instances[0]!.error();
+    });
+    await waitFor(() => expect(screen.getByTestId("connection-chip").textContent).toContain("Reconnecting"), { timeout: 5_000 });
+
+    await waitFor(() => expect(FakeEventSource.instances.length).toBeGreaterThan(beforeReconnect), { timeout: 5_000 });
+    act(() => {
+      for (const source of FakeEventSource.instances.slice(beforeReconnect)) source.open();
+    });
+    await waitFor(() => {
+      const text = screen.getByTestId("connection-chip").textContent ?? "";
+      expect(text).not.toContain("Reconnecting");
+      expect(text).toContain("Live");
+    }, { timeout: 5_000 });
   }, 30_000);
 });

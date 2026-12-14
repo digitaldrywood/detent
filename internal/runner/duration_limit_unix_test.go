@@ -21,10 +21,6 @@ import (
 )
 
 func TestRunnerTerminalSessionReapsEscapedWorkspaceProcess(t *testing.T) {
-	if testing.Short() {
-		t.Skip("process lifecycle integration")
-	}
-
 	tests := []struct {
 		name         string
 		subdirectory string
@@ -58,7 +54,7 @@ func TestRunnerTerminalSessionReapsEscapedWorkspaceProcess(t *testing.T) {
 			var reaped int
 			var reapErr error
 
-			runner, err := NewRunner(Dependencies{
+			runner, err := NewRunner(Dependencies{ProcessSource: emptyProcessSource,
 				Workflow: config.Workflow{
 					Config: config.Config{Agent: config.Agent{MaxSessionDurationMS: 25}},
 					Prompt: "Work",
@@ -75,7 +71,12 @@ func TestRunnerTerminalSessionReapsEscapedWorkspaceProcess(t *testing.T) {
 						observer.command.Process.Pid, observer.command.Dir, observerLockPath)
 
 					reapStarted := time.Now()
-					reaped, reapErr = workspace.ReapProcesses(ctx, path, grace)
+					reaped, reapErr = workspace.ReapProcesses(workspace.WithProcessSource(ctx, func(context.Context, string) ([]int, error) {
+						if processWaitFinished(backend.waitDone) {
+							return nil, nil
+						}
+						return []int{backend.command.Process.Pid}, nil
+					}), path, grace)
 					t.Logf("workspace reap: elapsed=%s count=%d error=%v holder_exited=%t observer_exited=%t",
 						time.Since(reapStarted), reaped, reapErr, processWaitFinished(backend.waitDone), processWaitFinished(observer.waitDone))
 					return reaped, reapErr
@@ -174,7 +175,10 @@ func newOrphanLockAgentBackend(t *testing.T, workspacePath string, lockPath stri
 	return backend
 }
 
-func (b *orphanLockAgentBackend) RunTurn(ctx context.Context, _ AgentTurnRequest, onUpdate AgentUpdateHandler) (AgentTurnResult, error) {
+func (b *orphanLockAgentBackend) RunTurn(ctx context.Context, req AgentTurnRequest, onUpdate AgentUpdateHandler) (AgentTurnResult, error) {
+	if req.TempDir != "" {
+		procgroup.SetTempDir(b.command, req.TempDir)
+	}
 	if err := b.command.Start(); err != nil {
 		return AgentTurnResult{}, err
 	}

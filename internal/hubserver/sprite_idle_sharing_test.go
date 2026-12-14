@@ -2,13 +2,16 @@ package hubserver
 
 import (
 	"context"
-	"encoding/json"
 	"net/http"
 	"testing"
 
 	"github.com/labstack/echo/v4"
 
 	"github.com/digitaldrywood/detent/internal/budget"
+	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
+	"github.com/digitaldrywood/detent/internal/hubserver/runnerstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/operatortool"
 	"github.com/digitaldrywood/detent/internal/policy"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
@@ -16,14 +19,13 @@ import (
 )
 
 func TestSpriteIdleSharingCommands(t *testing.T) {
+	t.Parallel()
 	f := newDefaultNativeFixture(t, Config{})
-	if _, err := f.service.database.db.ExecContext(t.Context(), `INSERT INTO organizations(id,name,created_at) VALUES('org_other_sharing','Other organization',?)`, testTimestamp); err != nil {
-		t.Fatal(err)
-	}
+	seedPostgresHubAdmin(t, f.service.config.TenantRepository, f.service, nativeOrganization{ID: "org_other_sharing", Name: "Other organization", Slug: "other-organization"})
 	other := newNativeFixture(t, f.service, "org_other_sharing", "other-organization")
 	contexts := make(chan context.Context, 1)
 	f.service.echo.GET("/api/v2/organizations/:organization/sprite-sharing-context", func(c echo.Context) error {
-		contexts <- c.Request().Context()
+		contexts <- context.WithoutCancel(c.Request().Context())
 		return c.NoContent(http.StatusOK)
 	}, f.service.operatorAuthority)
 	for _, fixture := range []nativeFixture{f, other} {
@@ -115,7 +117,55 @@ func TestSpriteIdleSharingCommands(t *testing.T) {
 	}
 }
 
+func TestSpritePoolTemplateCommand(t *testing.T) {
+	t.Parallel()
+	f := newDefaultNativeFixture(t, Config{})
+	contexts := make(chan context.Context, 1)
+	f.service.echo.GET("/api/v2/organizations/:organization/sprite-template-context", func(c echo.Context) error {
+		contexts <- context.WithoutCancel(c.Request().Context())
+		return c.NoContent(http.StatusOK)
+	}, f.service.operatorAuthority)
+	requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodGet, "/api/v2/organizations/"+string(f.project.OrganizationID)+"/sprite-template-context", testHubAdminToken, nil), http.StatusOK)
+	ctx := <-contexts
+	executor := hubProjectExecutor{f.service}
+	for _, test := range []struct {
+		name           string
+		key            string
+		revision       int64
+		template       *string
+		checkpoint     *string
+		wantErr        bool
+		wantRevision   int64
+		wantTemplate   string
+		wantCheckpoint string
+	}{
+		{"reject checkpoint without template", "tpl-bad", 0, nil, new("cp-1"), true, 0, "", ""},
+		{"set template and checkpoint", "tpl-set", 0, new("golden-sprite"), new("cp-1"), false, 1, "golden-sprite", "cp-1"},
+		{"omit preserves template and checkpoint", "tpl-omit", 1, nil, nil, false, 2, "golden-sprite", "cp-1"},
+		{"update checkpoint only", "tpl-cp", 2, nil, new("cp-2"), false, 3, "golden-sprite", "cp-2"},
+		{"clear template clears checkpoint", "tpl-clear", 3, new(""), nil, false, 4, "", ""},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			call := projectCall(t, operatortool.UpdateSpritePool, string(f.project.ID), test.key, operatortool.SpritePoolInput{
+				TemplateSprite:     test.template,
+				SourceCheckpointID: test.checkpoint,
+				Revision:           test.revision,
+			})
+			_, err := executor.command(ctx, call, projectCommandExecute)
+			if (err != nil) != test.wantErr {
+				t.Fatalf("err=%v wantErr=%t", err, test.wantErr)
+			}
+			var saved spritePoolView
+			decodeHubResponse(t, performHubAPIRequest(t, f.service, http.MethodGet, f.base+"/sprite-pool", testHubAdminToken, nil), &saved)
+			if saved.Revision != test.wantRevision || saved.TemplateSprite != test.wantTemplate || saved.SourceCheckpointID != test.wantCheckpoint {
+				t.Fatalf("saved=%+v", saved)
+			}
+		})
+	}
+}
+
 func TestHostedSpriteIdleSharingCommand(t *testing.T) {
+	t.Parallel()
 	f := newBrowserHostedFixtureServing(t, true, "org_browser_preview", false)
 	for _, test := range []struct {
 		role   string
@@ -134,17 +184,14 @@ func TestHostedSpriteIdleSharingCommand(t *testing.T) {
 			browserHostedStatus(t, response, test.status)
 		})
 	}
-	var sharing bool
-	var revision int
-	if err := f.service.database.reader.QueryRowContext(t.Context(), `SELECT share_idle_capacity,revision FROM organization_sprite_pools WHERE organization_id='org_browser_preview'`).Scan(&sharing, &revision); err != nil {
-		t.Fatal(err)
-	}
-	if !sharing || revision != 1 {
-		t.Fatalf("sharing=%t revision=%d", sharing, revision)
+	pool := readSpritePoolFixture(t, f.service, "org_browser_preview")
+	if !pool.ShareIdleCapacity || pool.Revision != 1 {
+		t.Fatalf("sharing=%t revision=%d", pool.ShareIdleCapacity, pool.Revision)
 	}
 }
 
 func TestProjectSpriteIdleSharingClaims(t *testing.T) {
+	t.Parallel()
 	for _, test := range []struct {
 		name                                       string
 		sharing, ownReady, granted, ready, managed bool
@@ -155,19 +202,20 @@ func TestProjectSpriteIdleSharingClaims(t *testing.T) {
 		{"opted in shares", true, false, true, true, false, "", http.StatusOK},
 		{"highest ranked fallback", true, false, true, true, false, "", http.StatusConflict},
 		{"own ready work takes precedence", true, true, true, true, false, "", http.StatusConflict},
-		{"shared merging beats own todo", true, true, true, true, false, "", http.StatusOK},
+		{"own todo beats shared native merging", true, true, true, true, false, "", http.StatusConflict},
+		{"shared rework beats own todo", true, true, true, true, false, "", http.StatusOK},
 		{"own budget exhaustion permits sharing", true, true, true, true, false, "own monthly", http.StatusOK},
 		{"grants remain required", true, false, false, true, false, "", http.StatusNotFound},
 		{"target checkout remains required", true, false, true, false, false, "", http.StatusConflict},
 		{"sharing to another allocation", true, false, true, true, true, "", http.StatusOK},
-		{"provider exhaustion", true, false, true, true, false, "provider", http.StatusConflict},
+		{"subscription exhaustion permits sharing", true, false, true, true, false, "provider", http.StatusOK},
 		{"monthly exhaustion", true, false, true, true, false, "monthly", http.StatusConflict},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			f := newDefaultNativeFixture(t, Config{})
 			var other nativeFixture
 			var landing landingCapacityFixture
-			if test.name == "shared merging beats own todo" {
+			if test.name == "own todo beats shared native merging" {
 				landing = newLandingCapacityFixture(t, f.service, "other-landings", false)
 				other = landing.nativeFixture
 			} else {
@@ -175,6 +223,19 @@ func TestProjectSpriteIdleSharingClaims(t *testing.T) {
 			}
 			for _, project := range []nativeFixture{f, other} {
 				approveHubTestPolicy(t, f.service, project.base+"/policy", hubTestPolicy())
+			}
+			if test.name == "shared rework beats own todo" {
+				if err := f.service.config.TenantRepository.WriteTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(w tenantstore.Writer) error {
+					record, err := w.ProjectRecord(t.Context(), other.project.ID)
+					if err != nil {
+						return err
+					}
+					record.States = append(record.States, tracker.NativeState{Name: "Rework", Dispatchable: true, Transitions: []string{"In Progress"}})
+					_, err = w.UpdateProjectRecord(t.Context(), record)
+					return err
+				}); err != nil {
+					t.Fatal(err)
+				}
 			}
 			var ranked nativeFixture
 			if test.name == "highest ranked fallback" {
@@ -194,26 +255,13 @@ func TestProjectSpriteIdleSharingClaims(t *testing.T) {
 				}
 				requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPut, r.identityPath()+"/routing", testHubAdminToken, routing), http.StatusOK)
 			}
-			now := formatHubTime(f.service.config.now())
-			if _, err := f.service.database.db.ExecContext(t.Context(), `INSERT INTO organization_sprite_members(organization_id,allocation_project_id,name,provider_organization,enrollment_id,state,idle_since,created_at) VALUES(?,?,?,'test',?,'enrolled',?,?)`, f.project.OrganizationID, f.project.ID, r.redemption.Hostname, r.enrollment.ID, now, now); err != nil {
-				t.Fatal(err)
-			}
+			createSpriteMemberFixture(t, f, runnerstore.SpriteMembership{AllocationProjectID: f.project.ID, Name: r.redemption.Hostname, ProviderOrganization: "test", EnrollmentID: r.enrollment.ID, State: "enrolled"})
 			setSpriteMemberChecks(t, f, spriteMemberReady)
 			if test.ready {
-				raw, err := json.Marshal(spriteMemberReady)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if _, err := f.service.database.db.ExecContext(t.Context(), `UPDATE runner_identities SET local_checks_json=json_set(local_checks_json,?,json(?)) WHERE id=?`, "$."+jsonPathKey(string(other.project.ID)), string(raw), r.binding.RunnerID); err != nil {
-					t.Fatal(err)
-				}
+				setSpriteRunnerChecksFixture(t, f, r.binding.RunnerID, other.project.ID, spriteMemberReady)
 			}
-			if _, err := f.service.database.db.ExecContext(t.Context(), `UPDATE organization_sprite_pools SET share_idle_capacity=? WHERE organization_id=?`, test.sharing, f.project.OrganizationID); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := f.service.database.db.ExecContext(t.Context(), `UPDATE projects SET scheduling_rank=CASE WHEN id=? THEN 1 ELSE 10 END WHERE organization_id=?`, other.project.ID, f.project.OrganizationID); err != nil {
-				t.Fatal(err)
-			}
+			spriteFixtureExec(t, f, `UPDATE organization_sprite_pools SET share_idle_capacity=$1 WHERE organization_id=$2`, test.sharing, f.project.OrganizationID)
+			spriteFixtureExec(t, f, `UPDATE projects SET scheduling_rank=CASE WHEN id=$1 THEN 1 ELSE 10 END WHERE organization_id=$2`, other.project.ID, f.project.OrganizationID)
 			var own tracker.NativeIssue
 			if test.ownReady {
 				own = f.create(t, "own ready work")
@@ -223,23 +271,19 @@ func TestProjectSpriteIdleSharingClaims(t *testing.T) {
 				foreign = landing.ready(t, "reviewed shared landing")
 			} else {
 				foreign = other.create(t, "other ready work")
+				if test.name == "shared rework beats own todo" {
+					foreign = setSelectionFixtureState(t, other, foreign.WorkItemID, "Rework")
+				}
 			}
 			var rankedIssue tracker.NativeIssue
 			if ranked.service != nil {
 				rankedIssue = ranked.create(t, "highest ranked fallback")
-				raw, err := json.Marshal(spriteMemberReady)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if _, err := f.service.database.db.ExecContext(t.Context(), `UPDATE runner_identities SET local_checks_json=json_set(local_checks_json,?,json(?)) WHERE id=?`, "$."+jsonPathKey(string(ranked.project.ID)), string(raw), r.binding.RunnerID); err != nil {
-					t.Fatal(err)
-				}
-				if _, err := f.service.database.db.ExecContext(t.Context(), `UPDATE projects SET scheduling_rank=0 WHERE id=?`, ranked.project.ID); err != nil {
-					t.Fatal(err)
-				}
+				setSpriteRunnerChecksFixture(t, f, r.binding.RunnerID, ranked.project.ID, spriteMemberReady)
+				spriteFixtureExec(t, f, `UPDATE projects SET scheduling_rank=0 WHERE organization_id=$1 AND id=$2`, f.project.OrganizationID, ranked.project.ID)
 			}
 			if test.budget == "provider" {
-				report := capacityReport(f.service.config.now())
+				report := capacityReport(f.service.config.Clock())
+				report.Models = []string{"test-model", "gpt-6.1-sol"}
 				report.Availability = "exhausted"
 				publishCapacity(t, f, r, report)
 			}
@@ -270,18 +314,16 @@ func TestProjectSpriteIdleSharingClaims(t *testing.T) {
 			if ranked.service != nil {
 				requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, ranked.base+"/claims", r.redemption.Credential, providerClaim(r, rankedIssue, "ranked")), http.StatusOK)
 			}
-			if test.ownReady && test.budget != "own monthly" && landing.service == nil {
+			if test.ownReady && test.budget != "own monthly" && test.status != http.StatusOK {
 				requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/claims", r.redemption.Credential, providerClaim(r, own, "own")), http.StatusOK)
 			}
-			allocation, err := readProjectSpriteAllocation(t.Context(), f.service.database.reader, nativeScope{organization: f.project.OrganizationID, project: f.project.ID})
+			allocation, err := readSpriteAllocationFixture(t, f, hubscope.NativeScope{Organization: f.project.OrganizationID, Project: f.project.ID})
 			if err != nil || allocation.DesiredCount != 1 || allocation.AllocatedCount != 1 {
 				t.Fatalf("allocation changed: %+v %v", allocation, err)
 			}
-			if test.status == http.StatusOK && !test.managed && landing.service == nil {
-				if _, err := f.service.database.db.ExecContext(t.Context(), `UPDATE leases SET released_at=? WHERE machine_id=?`, now, r.binding.MachineID); err != nil {
-					t.Fatal(err)
-				}
-				placement, err := readOrganizationPlacementSnapshot(t.Context(), f.service.database.reader, nativeScope{organization: f.project.OrganizationID}, f.service.config.now())
+			if test.status == http.StatusOK && !test.managed && test.name != "shared rework beats own todo" {
+				spriteFixtureExec(t, f, `UPDATE leases SET released_at=$1 WHERE organization_id=$2 AND machine_id=$3`, f.service.config.Clock(), f.project.OrganizationID, r.binding.MachineID)
+				placement, err := f.service.ReadOrganizationPlacementSnapshot(t.Context(), hubscope.NativeScope{Organization: f.project.OrganizationID}, f.service.config.Clock())
 				if err != nil || placement.SpriteFree != 1 || placement.Provisionable != 0 {
 					t.Fatalf("idle sharing provisioned extra capacity: %+v %v", placement, err)
 				}

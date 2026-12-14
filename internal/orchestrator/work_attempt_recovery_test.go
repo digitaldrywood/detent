@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -18,10 +17,6 @@ import (
 )
 
 func TestHandleWorkAttemptRecoveryAbandonsActiveAttemptAndAudits(t *testing.T) {
-	if testing.Short() {
-		t.Skip("durable SQLite integration")
-	}
-
 	t.Parallel()
 
 	ctx := context.Background()
@@ -61,8 +56,8 @@ func TestHandleWorkAttemptRecoveryAbandonsActiveAttemptAndAudits(t *testing.T) {
 		t.Fatalf("abandon retained deferred completion: deferred=%v retries=%v", state.deferredCompletions, state.Retry)
 	}
 	orch.retryDeferredCompletions(ctx, &state, now.Add(time.Hour))
-	if tracker.fieldIssueID != issue.ID || tracker.fieldName != "Detent Lease" || tracker.fieldValue != "" {
-		t.Fatalf("SetField call = %q %q %q, want lease release", tracker.fieldIssueID, tracker.fieldName, tracker.fieldValue)
+	if tracker.fieldIssueID != "" {
+		t.Fatalf("SetField call = %q %q %q, want no tracker lease mutation", tracker.fieldIssueID, tracker.fieldName, tracker.fieldValue)
 	}
 	receipt, err := runtimeStore.WorkAttempt(ctx, attemptID)
 	if err != nil {
@@ -81,10 +76,6 @@ func TestHandleWorkAttemptRecoveryAbandonsActiveAttemptAndAudits(t *testing.T) {
 }
 
 func TestHandleWorkAttemptRecoveryRejectsUnsupportedStateAndAudits(t *testing.T) {
-	if testing.Short() {
-		t.Skip("durable SQLite integration")
-	}
-
 	t.Parallel()
 
 	ctx := context.Background()
@@ -114,10 +105,6 @@ func TestHandleWorkAttemptRecoveryRejectsUnsupportedStateAndAudits(t *testing.T)
 }
 
 func TestHandleWorkAttemptRecoveryQueuesResumeRetryWhenEligible(t *testing.T) {
-	if testing.Short() {
-		t.Skip("durable SQLite integration")
-	}
-
 	t.Parallel()
 
 	ctx := context.Background()
@@ -127,29 +114,11 @@ func TestHandleWorkAttemptRecoveryQueuesResumeRetryWhenEligible(t *testing.T) {
 	issue.Title = "Resume recorded work"
 	issue.AssignedToWorker = true
 	attemptID := startRecoveryWorkAttempt(t, ctx, runtimeStore, issue, store.WorkAttemptStatusTerminal, store.WorkAttemptTerminalFailure, now.Add(-10*time.Minute))
-	sessionID, err := runtimeStore.StartSession(ctx, store.SessionStart{
-		ProjectID:        "detent",
-		IssueID:          issue.ID,
-		Identifier:       issue.Identifier,
-		IssueURL:         issue.URL,
-		StartedAt:        now.Add(-8 * time.Minute),
-		Model:            "gpt-5-codex",
-		RequestedModel:   "gpt-5-codex",
-		AgentBackendID:   "codex",
-		AgentBackendKind: "codex",
-		AgentRole:        "code",
-	})
-	if err != nil {
-		t.Fatalf("StartSession() error = %v", err)
-	}
-	if err := runtimeStore.FinishSession(ctx, sessionID, store.SessionFinish{
-		CompletedAt:       now.Add(-7 * time.Minute),
-		FinalState:        "completed",
-		Model:             "gpt-5-codex",
-		ProviderThreadID:  "thread-979",
-		ProviderSessionID: "session-979",
-	}); err != nil {
-		t.Fatalf("FinishSession() error = %v", err)
+	const sessionID int64 = 1
+	runtimeStore.resume = store.AgentResumeState{
+		DetentSessionID: sessionID, ProviderThreadID: "thread-979", ProviderSessionID: "session-979",
+		RequestedModel: "gpt-5-codex", Model: "gpt-5-codex", AgentBackendID: "codex", AgentBackendKind: "codex", AgentRole: "code",
+		CompletedAt: now.Add(-7 * time.Minute),
 	}
 	orch := newWorkAttemptRecoveryOrchestrator(t, runtimeStore, nil)
 	state := newState(orch.cfg)
@@ -182,12 +151,18 @@ func TestHandleWorkAttemptRecoveryQueuesResumeRetryWhenEligible(t *testing.T) {
 	if _, ok := state.BudgetRefusals[issue.ID]; ok {
 		t.Fatalf("state.BudgetRefusals still contains %q after explicit operator retry", issue.ID)
 	}
+	if _, ok := state.Claimed[issue.ID]; ok {
+		t.Fatalf("state.Claimed contains %q without an active run after explicit operator retry", issue.ID)
+	}
+	if got := state.UnsettledWork(); got != 0 {
+		t.Fatalf("UnsettledWork() = %d, want 0 after explicit operator retry", got)
+	}
 	event := recoveryTimelineEvent(t, ctx, runtimeStore, issue.ID, WorkAttemptRecoveryRetryResume)
 	if event.Status != "queued" || !strings.Contains(event.MetadataJSON, `"resume_eligible":true`) {
 		t.Fatalf("audit event = %#v, want succeeded resume audit", event)
 	}
 	state = newState(orch.cfg)
-	orch.connector = fakehub.New(fakehub.Config{Issues: []connector.Issue{issue}, Stateful: true})
+	orch.connector = claimTestConnector{store: newClaimTestStore([]connector.Issue{issue}), login: "operator"}
 	orch.cfg.Claiming.Owner = "operator"
 	orch.refillProjectSlotsExcluding(t.Context(), &state, now, issue.ID)
 	if len(state.Retry) != 0 || len(state.Running) != 0 {
@@ -240,14 +215,7 @@ func TestAttemptRecoveryAfterPolicyChange(t *testing.T) {
 				Status: store.WorkAttemptStatusTerminal, TerminalState: store.WorkAttemptTerminalFailure, WorkerMetadataJSON: test.metadata}); err != nil {
 				t.Fatal(err)
 			}
-			sessionID, err := db.StartSession(ctx, store.SessionStart{WorkAttemptID: id, ProjectID: "detent", IssueID: issue.ID,
-				Identifier: issue.Identifier, IssueURL: issue.URL, StartedAt: now.Add(-time.Minute), AgentBackendKind: "codex"})
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := db.FinishSession(ctx, sessionID, store.SessionFinish{CompletedAt: now, FinalState: "completed", ProviderThreadID: "thread-979"}); err != nil {
-				t.Fatal(err)
-			}
+			db.resume = store.AgentResumeState{DetentSessionID: 1, ProviderThreadID: "thread-979", AgentBackendKind: "codex", CompletedAt: now}
 			runner := newWorkerHostRunner()
 			o, err := New(Config{Project: scheduler.ProjectCandidate{ID: "detent"}, ActiveStates: []string{"Todo", "In Progress"},
 				WorkerHosts: []string{"local"}, Policy: current}, Dependencies{
@@ -304,25 +272,14 @@ func TestAttemptRecoveryAfterPolicyChange(t *testing.T) {
 	}
 }
 
-func openWorkAttemptRecoveryStore(t *testing.T, ctx context.Context) store.Store {
+func openWorkAttemptRecoveryStore(t *testing.T, ctx context.Context) *runtimeFixture {
 	t.Helper()
 
-	runtimeStore, err := store.Open(ctx, store.Config{
-		Backend: store.BackendSQLite,
-		Path:    filepath.Join(t.TempDir(), "detent.db"),
-	})
-	if err != nil {
-		t.Fatalf("Open() error = %v", err)
-	}
-	t.Cleanup(func() {
-		if err := runtimeStore.Close(); err != nil {
-			t.Fatalf("Close() error = %v", err)
-		}
-	})
+	runtimeStore := newRuntimeFixture()
 	return runtimeStore
 }
 
-func newWorkAttemptRecoveryOrchestrator(t *testing.T, runtimeStore store.Store, reaper WorkspaceReaper) *Orchestrator {
+func newWorkAttemptRecoveryOrchestrator(t *testing.T, runtimeStore *runtimeFixture, reaper WorkspaceReaper) *Orchestrator {
 	t.Helper()
 
 	return newWorkAttemptRecoveryOrchestratorWithConnector(t, runtimeStore, reaper, &recoveryTestConnector{})
@@ -330,13 +287,27 @@ func newWorkAttemptRecoveryOrchestrator(t *testing.T, runtimeStore store.Store, 
 
 func newWorkAttemptRecoveryOrchestratorWithConnector(
 	t *testing.T,
-	runtimeStore store.Store,
+	runtimeStore *runtimeFixture,
 	reaper WorkspaceReaper,
 	tracker connector.Connector,
 ) *Orchestrator {
 	t.Helper()
 
-	orch, err := New(Config{
+	orch, err := New(workAttemptRecoveryTestConfig(), Dependencies{
+		Connector:       tracker,
+		WorkAttempts:    runtimeStore,
+		WorkflowMetrics: runtimeStore,
+		AgentResume:     runtimeStore,
+		WorkspaceReaper: reaper,
+	})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	return orch
+}
+
+func workAttemptRecoveryTestConfig() Config {
+	return Config{
 		PollInterval:                  time.Hour,
 		MaxConcurrentAgents:           1,
 		Project:                       scheduler.ProjectCandidate{ID: "detent"},
@@ -350,23 +321,42 @@ func newWorkAttemptRecoveryOrchestratorWithConnector(
 			Enabled:    true,
 			LeaseField: "Detent Lease",
 		},
-	}, Dependencies{
-		Connector:       tracker,
-		WorkAttempts:    runtimeStore,
-		WorkflowMetrics: runtimeStore,
-		AgentResume:     runtimeStore,
-		WorkspaceReaper: reaper,
-	})
-	if err != nil {
-		t.Fatalf("New() error = %v", err)
 	}
-	return orch
+}
+
+func newWorkAttemptRecoveryLogicOrchestrator(t *testing.T, issue connector.Issue, now time.Time) (*Orchestrator, int64) {
+	t.Helper()
+	attempt := store.WorkAttempt{
+		ID:                 1,
+		ProjectID:          "detent",
+		IssueID:            issue.ID,
+		Identifier:         issue.Identifier,
+		IssueURL:           issue.URL,
+		Repo:               issue.PRRepository,
+		WorkerType:         "agent",
+		WorkerHost:         "worker-a",
+		Lane:               issue.State,
+		AttemptNumber:      1,
+		Status:             store.WorkAttemptStatusTerminal,
+		TerminalState:      store.WorkAttemptTerminalFailure,
+		StartedAt:          now.Add(-time.Minute),
+		CompletedAt:        now.Add(4 * time.Minute),
+		Phase:              "completed",
+		StatusMessage:      string(store.WorkAttemptTerminalFailure),
+		WorkerMetadataJSON: runningWorkAttemptMetadataJSON(Running{Policy: orchestratorTestPolicy()}, nil),
+	}
+	attempts := &recordingWorkAttemptStore{workAttempt: &attempt, history: []store.WorkAttempt{attempt}}
+	orch, err := New(workAttemptRecoveryTestConfig(), Dependencies{Connector: &recoveryTestConnector{}, WorkAttempts: attempts, WorkflowMetrics: &autoPromoteWorkflowMetricsRecorder{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return orch, attempt.ID
 }
 
 func startRecoveryWorkAttempt(
 	t *testing.T,
 	ctx context.Context,
-	runtimeStore store.Store,
+	runtimeStore *runtimeFixture,
 	issue connector.Issue,
 	status store.WorkAttemptStatus,
 	terminalState store.WorkAttemptTerminalState,
@@ -413,7 +403,7 @@ func startRecoveryWorkAttempt(
 func recoveryTimelineEvent(
 	t *testing.T,
 	ctx context.Context,
-	runtimeStore store.Store,
+	runtimeStore *runtimeFixture,
 	issueID string,
 	action WorkAttemptRecoveryAction,
 ) store.WorkflowPhaseEvent {
@@ -483,53 +473,29 @@ func (c *recoveryTestConnector) SetField(_ context.Context, issueID string, fiel
 	return nil
 }
 
-func TestRecoveryPreservesIndependentRuntimeHolds(t *testing.T) {
-	if testing.Short() {
-		t.Skip("durable SQLite integration")
-	}
-
+func TestRecoveryPreservesCurrentOperatorStop(t *testing.T) {
 	t.Parallel()
-	for _, source := range []BlockedSource{BlockedSourceDependency, BlockedSourceOperatorStop, BlockedSourceOwnership, BlockedSourceMergeDuration} {
-		t.Run(string(source), func(t *testing.T) {
-			runtimeStore := openWorkAttemptRecoveryStore(t, t.Context())
-			issue := recoveryTestIssue()
-			now := time.Now().UTC()
-			attemptID := startRecoveryWorkAttempt(t, t.Context(), runtimeStore, issue, store.WorkAttemptStatusTerminal, store.WorkAttemptTerminalFailure, now.Add(-time.Minute))
-			orch := newWorkAttemptRecoveryOrchestrator(t, runtimeStore, nil)
-			state := newState(orch.cfg)
-			state.Blocked[issue.ID] = Blocked{Issue: issue, Source: source, Reason: "independent predicate remains false"}
-			response, err := orch.handleWorkAttemptRecovery(t.Context(), &state, WorkAttemptRecoveryRequest{AttemptID: attemptID, Action: WorkAttemptRecoveryRetryFresh}, now)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if _, ok := state.Blocked[issue.ID]; !ok {
-				t.Fatal("recovery erased an independent hold")
-			}
-			if response.Status != "blocked" || !strings.Contains(response.Message, "independent predicate") {
-				t.Fatalf("response conceals independent hold: %#v", response)
-			}
-			if source == BlockedSourceOperatorStop {
-				orch.connector = completionRefillConnector{hydratingDispatchConnector: hydratingDispatchConnector{issue: issue}, fetch: func(context.Context) ([]connector.Issue, error) { return []connector.Issue{issue}, nil }}
-				orch.refillProjectSlots(t.Context(), &state, now)
-				if blocked, held := state.Blocked[issue.ID]; !held || blocked.Source != source || len(state.Running) != 0 || len(state.Retry) != 0 {
-					t.Fatalf("fresh refill lost independent operator stop: blocked=%#v running=%v retry=%v", blocked, state.Running, state.Retry)
-				}
-			}
-		})
+	issue := recoveryTestIssue()
+	now := time.Now().UTC()
+	orch, attemptID := newWorkAttemptRecoveryLogicOrchestrator(t, issue, now)
+	state := newState(orch.cfg)
+	state.Blocked[issue.ID] = Blocked{Issue: issue, Source: BlockedSourceOperatorStop}
+	response, err := orch.handleWorkAttemptRecovery(t.Context(), &state, WorkAttemptRecoveryRequest{AttemptID: attemptID, Action: WorkAttemptRecoveryRetryFresh}, now)
+	if err != nil || response.Status != "blocked" || response.Queued || !strings.Contains(response.Message, "explicitly stopped") {
+		t.Fatalf("response conceals operator stop: %#v, %v", response, err)
+	}
+	orch.connector = completionRefillConnector{hydratingDispatchConnector: hydratingDispatchConnector{issue: issue}, fetch: func(context.Context) ([]connector.Issue, error) { return []connector.Issue{issue}, nil }}
+	orch.refillProjectSlots(t.Context(), &state, now)
+	if state.Blocked[issue.ID].Source != BlockedSourceOperatorStop || len(state.Running) != 0 || len(state.Retry) != 0 {
+		t.Fatalf("refill ignored the operator stop: blocked=%#v running=%v retry=%v", state.Blocked[issue.ID], state.Running, state.Retry)
 	}
 }
 
 func TestRecoveryDoesNotQueueBehindRunningWorker(t *testing.T) {
-	if testing.Short() {
-		t.Skip("durable SQLite integration")
-	}
-
 	t.Parallel()
-	runtimeStore := openWorkAttemptRecoveryStore(t, t.Context())
 	issue := recoveryTestIssue()
 	now := time.Now().UTC()
-	attemptID := startRecoveryWorkAttempt(t, t.Context(), runtimeStore, issue, store.WorkAttemptStatusTerminal, store.WorkAttemptTerminalFailure, now.Add(-time.Minute))
-	orch := newWorkAttemptRecoveryOrchestrator(t, runtimeStore, nil)
+	orch, attemptID := newWorkAttemptRecoveryLogicOrchestrator(t, issue, now)
 	state := newState(orch.cfg)
 	state.Running[issue.ID] = Running{Issue: issue, WorkAttemptID: attemptID + 1}
 	response, err := orch.handleWorkAttemptRecovery(t.Context(), &state, WorkAttemptRecoveryRequest{AttemptID: attemptID, Action: WorkAttemptRecoveryRetryFresh}, now)

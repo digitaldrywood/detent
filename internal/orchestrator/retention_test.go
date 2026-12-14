@@ -10,7 +10,6 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -18,7 +17,6 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/store"
-	"github.com/digitaldrywood/detent/internal/testutil/fakehub"
 	"github.com/digitaldrywood/detent/internal/workspace"
 )
 
@@ -85,60 +83,20 @@ func TestRetentionQuarantineWarningOncePerPath(t *testing.T) {
 	}
 }
 
-func TestRetentionUnremovableQuarantineWarnsOnce(t *testing.T) {
-	if testing.Short() {
-		t.Skip("real-time lifecycle and timeout integration")
-	}
-
-	t.Parallel()
-	if runtime.GOOS == "windows" {
-		t.Skip("chmod on Windows does not deny directory removal; warning deduplication is covered by TestRetentionQuarantineWarningOncePerPath")
-	}
-	root := filepath.Join(t.TempDir(), "workspaces")
-	backend, err := workspace.NewLocalGit(workspace.LocalGitOptions{Root: root, SourceRoot: e2eInitSourceRepo(t)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	now := time.Date(2026, 9, 14, 12, 0, 0, 0, time.UTC)
-	parent := filepath.Join(root, ".detent/quarantine")
-	quarantine := filepath.Join(parent, "workspace-20260910T120000.000000000Z")
-	if err := os.MkdirAll(quarantine, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(quarantine, "file"), []byte("content"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chmod(parent, 0o500); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		if err := os.Chmod(parent, 0o700); err != nil {
-			t.Error(err)
-		}
-	})
-	var logs bytes.Buffer
-	cfg := normalizeConfig(Config{WorkspaceCleanupSweepInterval: time.Hour})
-	o := &Orchestrator{cfg: cfg, connector: fakehub.New(fakehub.Config{}), reaper: &localRetentionReaper{LocalGit: backend}, logger: slog.New(slog.NewTextHandler(&logs, nil))}
-	state := newState(cfg)
-	for pass := range 3 {
-		o.startWorkspaceCleanup(t.Context(), &state, now.Add(time.Duration(pass)*time.Hour))
-		finishTestWorkspaceCleanup(t, o, &state)
-	}
-	if got := strings.Count(logs.String(), "workspace retention failed"); got != 1 {
-		t.Fatalf("warnings=%d want=1: %s", got, logs.String())
-	}
-	if !strings.Contains(logs.String(), filepath.Join(".detent/quarantine", filepath.Base(quarantine))) {
-		t.Fatalf("warning missing quarantine path: %s", logs.String())
-	}
-}
-
 type retentionTestReaper struct {
 	cleanupSweepReaper
 	completed map[string]time.Time
+	owned     []workspace.Issue
+	request   workspace.RetentionRequest
 }
 
 func (r *retentionTestReaper) SweepRetention(ctx context.Context, request workspace.RetentionRequest) (workspace.RetentionTotals, error) {
-	completed, err := request.Completed(ctx, []workspace.Issue{{ID: "issue"}})
+	r.request = request
+	owned := r.owned
+	if owned == nil {
+		owned = []workspace.Issue{{ID: "issue"}}
+	}
+	completed, err := request.Completed(ctx, owned)
 	r.completed = completed
 	return workspace.RetentionTotals{Workdir: "test", At: request.Now, HookLogs: workspace.RemovalTotal{Count: 2, Bytes: 32}}, err
 }
@@ -206,5 +164,139 @@ func TestRetentionCompletionClock(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+type cleanupLookupConnector struct {
+	*rateLimitConnector
+	batches int
+}
+
+func (c *cleanupLookupConnector) FetchIssueStatesByIDs(_ context.Context, ids []string) ([]connector.Issue, error) {
+	c.batches++
+	var found []connector.Issue
+	for _, issue := range c.issuesByID {
+		if slices.Contains(ids, issue.ID) {
+			found = append(found, issue)
+		}
+	}
+	return found, c.fetchByIDErr
+}
+
+func TestCleanupConsumersPreserveUnverifiedReferences(t *testing.T) {
+	for _, consumer := range []string{"reaper", "retention"} {
+		for _, failure := range []error{nil, errors.New("pagination invalidated twice"), context.Canceled} {
+			t.Run(fmt.Sprintf("%s/%v", consumer, failure), func(t *testing.T) {
+				now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+				ids := []string{"wi_terminal", "I_kwDO_example", "wi_active"}
+				cfg := normalizeConfig(Config{ActiveStates: []string{"Todo"}, TerminalStates: []string{"Done"}})
+				terminal := connector.Issue{ID: ids[0], Identifier: "prj_example#7", State: "Done", StageUpdatedAt: &now}
+				active := connector.Issue{ID: ids[2], Identifier: "prj_example#8", State: "Todo"}
+				tracker := &cleanupLookupConnector{rateLimitConnector: &rateLimitConnector{issuesByID: []connector.Issue{terminal, active}, fetchByIDErr: failure}}
+				ids = append(slices.Repeat([]string{"I_kwDO_example"}, 100), ids...)
+				reaper := &retentionTestReaper{}
+				for _, id := range ids {
+					reaper.owned = append(reaper.owned, workspace.Issue{ID: id})
+				}
+				o := newRateLimitTestOrchestrator(cfg, tracker)
+				o.reaper = reaper
+				state := newState(cfg)
+				if consumer == "reaper" {
+					o.reapWorkspaceIssueIDs(t.Context(), &state, ids, now)
+					want := 0
+					if failure == nil {
+						want = 1
+					}
+					if len(reaper.issues) != want || want == 1 && reaper.issues[0].ID != terminal.ID {
+						t.Fatalf("reaped=%+v", reaper.issues)
+					}
+				} else {
+					o.sweepRetention(t.Context(), &state, now)
+					want := 0
+					if failure == nil {
+						want = 1
+						if tracker.batches != 2 {
+							t.Fatalf("invalid first batch starved completion: %d reads", tracker.batches)
+						}
+					}
+					if len(reaper.completed) != want || want == 1 && !reaper.completed[terminal.ID].Equal(now) {
+						t.Fatalf("completion authority=%v", reaper.completed)
+					}
+				}
+			})
+		}
+	}
+}
+
+type scopedRetentionConnector struct {
+	*rateLimitConnector
+	org     string
+	project string
+}
+
+func (c *scopedRetentionConnector) NativeWorkspaceScope() (string, string) {
+	return c.org, c.project
+}
+
+func TestRetentionNativeScopeAndActivePaths(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 11, 27, 15, 0, 0, 0, time.UTC)
+	reaper := &retentionTestReaper{}
+	tracker := &scopedRetentionConnector{rateLimitConnector: &rateLimitConnector{}, org: "org_example", project: "prj_example"}
+	cfg := normalizeConfig(Config{ActiveStates: []string{"In Progress"}, TerminalStates: []string{"Done"}})
+	o := newRateLimitTestOrchestrator(cfg, tracker)
+	o.reaper = reaper
+	state := newState(cfg)
+	activePath := "/tmp/workspaces/attempt-abc-def--prj_example-1"
+	state.Running["wi_1"] = Running{Issue: connector.Issue{ID: "wi_1", Identifier: "prj_example#1"}, WorkspacePath: activePath}
+	o.sweepRetention(t.Context(), &state, now)
+	if reaper.request.Organization != "org_example" || reaper.request.Project != "prj_example" {
+		t.Fatalf("scope=(%q,%q), want (org_example,prj_example)", reaper.request.Organization, reaper.request.Project)
+	}
+	if !slices.Contains(reaper.request.ActivePaths, activePath) {
+		t.Fatalf("ActivePaths=%v, want %q", reaper.request.ActivePaths, activePath)
+	}
+}
+
+func TestRetentionSweepsSupersededAttemptForOpenIssue(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 11, 27, 15, 0, 0, 0, time.UTC)
+	root := t.TempDir()
+	backend, err := workspace.NewLocalGit(workspace.LocalGitOptions{Root: root, SourceRoot: e2eInitSourceRepo(t)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	superseded := workspace.AttemptWorkspace{Organization: "org_example", Project: "prj_example", Attempt: "attempt_11111111111111111111111111111111"}
+	active := workspace.AttemptWorkspace{Organization: "org_example", Project: "prj_example", Attempt: "attempt_22222222222222222222222222222222"}
+	oldInfo, err := backend.Create(t.Context(), workspace.Issue{ProjectID: "prj_example", ID: "wi_open", Identifier: "prj_example#1", AttemptWorkspace: superseded})
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldExec := filepath.Join(root, superseded.Key()+"-execution")
+	if err := os.MkdirAll(oldExec, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	activeInfo, err := backend.Create(t.Context(), workspace.Issue{ProjectID: "prj_example", ID: "wi_open", Identifier: "prj_example#1", AttemptWorkspace: active})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tracker := &scopedRetentionConnector{rateLimitConnector: &rateLimitConnector{}, org: "org_example", project: "prj_example"}
+	cfg := normalizeConfig(Config{ActiveStates: []string{"Todo", "Rework", "In Progress"}, TerminalStates: []string{"Done"}})
+	cfg.Project.ID = "prj_example"
+	o := newRateLimitTestOrchestrator(cfg, tracker)
+	o.reaper = &localRetentionReaper{LocalGit: backend}
+	state := newState(cfg)
+	state.Running["wi_open"] = Running{Issue: connector.Issue{ID: "wi_open", Identifier: "prj_example#1", State: "Rework"}, WorkspacePath: activeInfo.Path}
+
+	o.sweepRetention(t.Context(), &state, now)
+
+	if _, err := os.Stat(oldInfo.Path); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("superseded attempt workspace still exists: %v", err)
+	}
+	if _, err := os.Stat(oldExec); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("superseded execution dir still exists: %v", err)
+	}
+	if _, err := os.Stat(activeInfo.Path); err != nil {
+		t.Fatalf("active attempt workspace was removed: %v", err)
 	}
 }

@@ -5,6 +5,8 @@ import (
 	"time"
 )
 
+const ProviderCallTimeout = 45 * time.Second
+
 type Binding struct {
 	AccountID      string
 	CustomerID     string

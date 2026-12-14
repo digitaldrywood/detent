@@ -57,18 +57,19 @@ import {
   type RelatedCandidate,
   type RelatedEntry,
 } from "./components/IssueProperties.tsx";
+import { actorToMemberOption, memberToMemberOption } from "./lib/issuePickers.ts";
 import { IssueResources, type ResourceRow } from "./components/IssueResources.tsx";
 import { IssueDiagnostics, IssueDetailTabs } from "./components/IssueDiagnostics.tsx";
 import { SourceRecoveryControls } from "./components/SourceRecoveryControls.tsx";
 import { VerificationControls, type VerificationResult } from "./components/VerificationControls.tsx";
 import { mergeActivity, runnerLabel, type ActivityRow } from "./lib/activity.ts";
-import { toChangeView, toWorkItemView, transitionsFrom } from "./lib/fromWire.ts";
+import { retainOmittedRelations, toChangeView, toWorkItemView, transitionsFrom } from "./lib/fromWire.ts";
 import { elapsedLabel, issueNumber } from "./lib/format.ts";
 import type { WorkItemView } from "./lib/model.ts";
 import { useRunnerNames } from "./lib/runnerNames.ts";
 import { useNow, useWorkHttp } from "./lib/useWork.ts";
 import { newWorkKey, WorkApiError, type WorkHttp } from "./lib/workHttp.ts";
-import { invalidateQueries, scopeOf, setQueryData, useQuery } from "../lib/queryCache.ts";
+import { QuerySuperseded, invalidateQueries, scopeOf, setQueryData, useQuery } from "../lib/queryCache.ts";
 import { issueKey, issueProjectHint, hintIssueProject, readIssue, readOlderIssue, selectChangeId, type IssueData } from "./lib/issueQuery.ts";
 
 import { subscribeProjectQuery, eventNamesItem } from "./lib/projectEvents.ts";
@@ -103,13 +104,18 @@ export function useIssue(
   apply: React.Dispatch<React.SetStateAction<IssueData | null>>;
 } {
   const key = issueKey(http, workItemId, requestedChange);
-  const owner = React.useMemo(() => ({ active: true, projectChanged: false, stream: null as ReturnType<typeof subscribeProjectQuery> | null,
+  const owner = React.useMemo(() => ({ active: true, projectVersion: 0, projectReadVersion: 0, coreReady: false, stream: null as ReturnType<typeof subscribeProjectQuery> | null,
     controller: null as AbortController | null }), [http, workItemId, requestedChange]);
   React.useEffect(() => {
     owner.active = true;
     return () => { owner.active = false; owner.controller?.abort(); owner.stream?.close(); owner.stream = null; };
   }, [owner]);
   const query = useQuery<IssueData | null>(key, async (signal, partial) => {
+    const supersede = () => {
+      const controller = owner.controller;
+      invalidateQueries(["issue", workItemId]);
+      controller?.abort();
+    };
     if (typeof globalThis.EventSource === "function" && owner.stream === null) {
       let project = issueProjectHint(http, workItemId);
       if (project === undefined) {
@@ -119,28 +125,46 @@ export function useIssue(
       }
       if (!owner.active || signal.aborted) throw new Error("Issue read cancelled");
       owner.stream = subscribeProjectQuery(http, project, {
-        topics: ["work_item", "human_action", "board", "lane"],
-        accepts: (event) => event.type === "lane" || eventNamesItem(event, workItemId),
-        apply: (event) => { owner.projectChanged ||= event.type === "lane"; owner.stream?.refresh(); },
+        topics: ["work_item", "human_action", "board"],
+        accepts: (event) => eventNamesItem(event, workItemId),
+        connection: { lane: () => {
+          owner.projectVersion++;
+          if (owner.coreReady) supersede();
+          else invalidateQueries(["issue", workItemId]);
+        } },
+        apply: supersede,
         refresh: () => invalidateQueries(["issue", workItemId]),
-        restart: () => { owner.projectChanged = true; owner.controller?.abort(); invalidateQueries(["issue", workItemId]); },
+        restart: () => { owner.projectVersion++; supersede(); },
       });
     }
+    const projectVersion = owner.projectVersion;
+    owner.coreReady = false;
     const snapshot = owner.stream?.beginSnapshot();
     const controller = new AbortController();
     owner.controller = controller;
     const readSignal = AbortSignal.any([signal, controller.signal]);
     let cancel = () => {};
     const aborted = new Promise<never>((_resolve, reject) => {
-      cancel = () => reject(new Error("Issue snapshot superseded"));
+      cancel = () => reject(new QuerySuperseded("Issue snapshot superseded"));
       readSignal.addEventListener("abort", cancel, { once: true });
       if (readSignal.aborted) cancel();
     });
     try {
-      const result = await Promise.race([readIssue(http, workItemId, requestedChange, owner.projectChanged, owner.stream !== null)(readSignal,
-        (next) => { if (owner.active && !readSignal.aborted && snapshot?.current() !== false) partial(next); }), aborted]);
-      if (!owner.active || snapshot?.current() === false) throw new Error("Issue snapshot superseded");
-      owner.projectChanged = false;
+      const result = await Promise.race([readIssue(http, workItemId, requestedChange, projectVersion !== owner.projectReadVersion, owner.stream !== null)(readSignal,
+        (next) => {
+          if (!owner.active || readSignal.aborted || snapshot?.current() === false) return;
+          partial(next);
+          if (!owner.coreReady && next !== null) {
+            owner.coreReady = true;
+            owner.projectReadVersion = projectVersion;
+            snapshot?.complete(next.issue.change_sequence);
+            if (owner.projectVersion !== projectVersion) {
+              invalidateQueries(["issue", workItemId]);
+              controller.abort();
+            }
+          }
+        }), aborted]);
+      if (!owner.active || readSignal.aborted || snapshot?.current() === false) throw new QuerySuperseded("Issue snapshot superseded");
       setQueryData(key, result);
       snapshot?.complete(result?.issue.change_sequence);
       return result;
@@ -482,14 +506,14 @@ function IssueSurface({
     async (): Promise<readonly MemberOption[]> =>
       (await accountApi.members()).members
         .filter((member) => member.status === "active" && member.email.trim().length > 0)
-        .map((member) => ({ id: member.email, label: member.email })),
+        .map(memberToMemberOption),
     [accountApi],
   );
   const options = useIssueOptions(http, readMembers, projectId, optionsNonce);
-  const viewer = React.useMemo<MemberOption | null>(() => {
-    const email = account?.actor.email ?? "";
-    return email.trim().length === 0 ? null : { id: email, label: email };
-  }, [account?.actor.email]);
+  const viewer = React.useMemo<MemberOption | null>(
+    () => actorToMemberOption(account?.actor),
+    [account?.actor],
+  );
 
   const project =
     projectId === null
@@ -539,7 +563,7 @@ function IssueSurface({
       setSaving(true);
       try {
         const updated = await run(data.issue.revision);
-        apply((current) => (current === null ? current : { ...current, issue: updated }));
+        apply((current) => (current === null ? current : { ...current, issue: retainOmittedRelations(current.issue, updated) }));
         reload();
       } catch (cause) {
         apply(before);

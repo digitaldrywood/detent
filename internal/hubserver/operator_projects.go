@@ -2,24 +2,28 @@ package hubserver
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
-	"time"
 
 	"github.com/digitaldrywood/detent/internal/apikey"
 	chatpkg "github.com/digitaldrywood/detent/internal/chat"
 	workflowconfig "github.com/digitaldrywood/detent/internal/config"
+	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubrecords"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
+	"github.com/digitaldrywood/detent/internal/hubserver/projectstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/mutation"
 	"github.com/digitaldrywood/detent/internal/operatortool"
 	"github.com/digitaldrywood/detent/internal/policy"
 	"github.com/digitaldrywood/detent/internal/projecticon"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
-
-var errProjectServiceUnavailable = errors.New("project operation is unavailable")
 
 type hubProjectExecutor struct{ service *Service }
 
@@ -105,7 +109,7 @@ func (e hubProjectExecutor) Execute(ctx context.Context, call operatortool.Call)
 		}
 		if !d.Annotations.ReadOnly {
 			connection := operatortool.CurrentConnection(ctx)
-			metadata, err := (mutation.Metadata{PrincipalID: connection.Identity.PrincipalID, OrganizationID: connection.Identity.OrganizationID, ProjectID: r.ProjectID, Action: call.Name, Source: "mcp", CorrelationID: newNativeID("mcp"), Confirmation: "none"}).Bind(r.RequestID, call.Arguments)
+			metadata, err := (mutation.Metadata{PrincipalID: connection.Identity.PrincipalID, OrganizationID: connection.Identity.OrganizationID, ProjectID: r.ProjectID, Action: call.Name, Source: "mcp", CorrelationID: hubapi.NewID("mcp"), Confirmation: "none"}).Bind(r.RequestID, call.Arguments)
 			if err != nil {
 				return result, operatortool.ErrInvalidArguments
 			}
@@ -128,11 +132,14 @@ func (e hubProjectExecutor) Execute(ctx context.Context, call operatortool.Call)
 	if call.Name == "monthly_usage_costs" {
 		return e.monthlyUsageCosts(ctx, call.Arguments)
 	}
+	if call.Name == "sprite_usage_costs" {
+		return e.spriteUsageCosts(ctx, call.Arguments)
+	}
 	if d.Annotations.ReadOnly {
 		return e.read(ctx, call)
 	}
 	connection := operatortool.CurrentConnection(ctx)
-	m := mutation.Metadata{PrincipalID: connection.Identity.PrincipalID, OrganizationID: connection.Identity.OrganizationID, Action: call.Name, Source: "mcp", CorrelationID: newNativeID("mcp"), Confirmation: "none"}
+	m := mutation.Metadata{PrincipalID: connection.Identity.PrincipalID, OrganizationID: connection.Identity.OrganizationID, Action: call.Name, Source: "mcp", CorrelationID: hubapi.NewID("mcp"), Confirmation: "none"}
 	defer func() {
 		outcome := "submitted"
 		if resultErr != nil {
@@ -294,11 +301,14 @@ func projectToolError(err error) error {
 	if errors.Is(err, operatortool.ErrAccessDenied) || errors.Is(err, operatortool.ErrInvalidArguments) || errors.Is(err, mutation.ErrConflict) {
 		return err
 	}
-	var failure *nativeError
-	if errors.As(err, &failure) && (failure.status == 401 || failure.status == 403 || failure.status == 404) {
+	if errors.Is(err, accessstore.ErrDenied) {
 		return operatortool.ErrAccessDenied
 	}
-	if errors.As(err, &failure) && failure.Code == "invalid_request" && failure.publicMessage {
+	var failure *hubapi.NativeError
+	if errors.As(err, &failure) && (failure.Status == 401 || failure.Status == 403 || failure.Status == 404) {
+		return operatortool.ErrAccessDenied
+	}
+	if errors.As(err, &failure) && failure.Status == http.StatusUnprocessableEntity && failure.PublicMessage {
 		return &operatortool.RequestError{Code: failure.Code, Message: failure.Message}
 	}
 	if errors.As(err, &failure) && (failure.Code == "revision_conflict" || failure.Code == "idempotency_conflict") {
@@ -369,7 +379,7 @@ func (e hubProjectExecutor) connectionRead(ctx context.Context, call operatortoo
 	}
 	action, ok := e.service.operatorChat.Action(c.ID, request.ActionID)
 	if !ok {
-		return operatortool.Result{}, errProjectServiceUnavailable
+		return operatortool.Result{}, hubapi.ErrProjectServiceUnavailable
 	}
 	if _, err := operatortool.AuthorizeCurrent(ctx, operatortool.Requirement{Scope: projectToolScope(string(action.Kind), false), ProjectID: action.ProjectID}); err != nil {
 		return operatortool.Result{}, err
@@ -408,7 +418,6 @@ func (e hubProjectExecutor) command(ctx context.Context, call operatortool.Call,
 	if err != nil {
 		return nil, err
 	}
-	var operation func(context.Context, *sql.Tx, nativeScope, time.Time) (any, error)
 	var input any
 	var projectID, requestID, resourceID string
 	feature := "collaboration"
@@ -418,17 +427,17 @@ func (e hubProjectExecutor) command(ctx context.Context, call operatortool.Call,
 		if err != nil {
 			return nil, err
 		}
-		if !canManageProjectSecrets(scope.credential) {
+		if !hubscope.CanManageProjectSecrets(scope.Credential) {
 			return nil, operatortool.ErrAccessDenied
 		}
 		request := spriteUsageRequest{Mutation: tracker.Mutation{IdempotencyKey: r.RequestID}, Observations: r.Input.Observations}
-		if err := validateSpriteUsageRequest(&request, s.config.now()); err != nil {
+		if err := validateSpriteUsageRequest(&request, s.config.Clock()); err != nil {
 			return nil, operatortool.ErrInvalidArguments
 		}
 		if mode == projectCommandPreview {
 			return nil, nil
 		}
-		scope.project, scope.requireHostedAdmin = tracker.ProjectID(r.ProjectID), true
+		scope.Project, scope.RequireHostedAdmin = tracker.ProjectID(r.ProjectID), true
 		if mode == projectCommandReplay {
 			raw, _, err := s.nativeCommandReplay(ctx, scope, "sprite_usage.import", r.RequestID, request)
 			return raw, err
@@ -439,24 +448,28 @@ func (e hubProjectExecutor) command(ctx context.Context, call operatortool.Call,
 		if err != nil {
 			return nil, err
 		}
-		if !canManageProjectSecrets(scope.credential) {
+		if !hubscope.CanManageProjectSecrets(scope.Credential) {
 			return nil, operatortool.ErrAccessDenied
 		}
 		if mode == projectCommandPreview {
 			return nil, nil
 		}
-		scope.project = tracker.ProjectID(r.ProjectID)
+		scope.Project = tracker.ProjectID(r.ProjectID)
 		command := spritePoolCommand{
 			Mutation:           tracker.Mutation{IdempotencyKey: r.RequestID},
-			spritePoolSettings: spritePoolSettings{Placement: r.Input.Placement, MinRunners: r.Input.MinRunners, MaxRunners: r.Input.MaxRunners, IdleSeconds: r.Input.IdleSeconds, Revision: r.Input.Revision},
-			Bootstrap:          r.Input.Bootstrap, IsolationTier: r.Input.IsolationTier, ShareIdleCapacity: r.Input.ShareIdleCapacity,
+			PoolSettings:       spritePoolSettings{Placement: r.Input.Placement, MinRunners: r.Input.MinRunners, MaxRunners: r.Input.MaxRunners, IdleSeconds: r.Input.IdleSeconds, Revision: r.Input.Revision},
+			Bootstrap:          r.Input.Bootstrap,
+			IsolationTier:      r.Input.IsolationTier,
+			ShareIdleCapacity:  r.Input.ShareIdleCapacity,
+			TemplateSprite:     r.Input.TemplateSprite,
+			SourceCheckpointID: r.Input.SourceCheckpointID,
 		}
 		if mode == projectCommandReplay {
-			scope.project, scope.requireHostedAdmin = "", true
+			scope.Project, scope.RequireHostedAdmin = "", true
 			raw, _, err := s.nativeCommandReplay(ctx, scope, "set_sprite_pool", r.RequestID, command)
 			return raw, err
 		}
-		view, err := s.setSpritePoolCommand(ctx, scope, command)
+		view, err := s.projectSpriteOps().SetSpritePoolCommand(ctx, scope, command)
 		if err != nil {
 			return nil, err
 		}
@@ -466,43 +479,42 @@ func (e hubProjectExecutor) command(ctx context.Context, call operatortool.Call,
 		if err != nil {
 			return nil, err
 		}
-		if !canManageProjectSecrets(scope.credential) {
+		if !hubscope.CanManageProjectSecrets(scope.Credential) {
 			return nil, operatortool.ErrAccessDenied
 		}
 		if mode == projectCommandPreview {
 			return nil, nil
 		}
-		scope.project, scope.requireHostedAdmin = tracker.ProjectID(r.ProjectID), true
+		scope.Project, scope.RequireHostedAdmin = tracker.ProjectID(r.ProjectID), true
 		request := projectSpriteAllocationRequest{Mutation: tracker.Mutation{IdempotencyKey: r.RequestID}, ExpectedRevision: r.Input.ExpectedRevision, DesiredCount: r.Input.DesiredCount}
-		options := nativeCommandOptions{OperationID: projectOperationID(scope, "PUT", "/sprite-pool/allocation"), Feature: "collaboration"}
+		options := hubapi.NativeCommandOptions{OperationID: projectOperationID(scope, "PUT", "/sprite-pool/allocation"), Feature: "collaboration"}
 		if mode == projectCommandReplay {
 			raw, _, err := s.nativeCommandReplay(ctx, scope, options.OperationID, r.RequestID, request)
 			return raw, err
 		}
-		raw, err := s.executeNativeMutation(ctx, scope, options, request.Mutation, request, updateProjectSpriteAllocation(request))
+		raw, err := s.projectSpriteOps().SetProjectSpriteAllocationRecord(ctx, scope, options.OperationID, request)
 		if err != nil {
 			return nil, err
 		}
-		s.startSpritePoolForQueue(scope)
+		s.startSpritePoolForQueue(ctx, scope)
 		return raw, nil
 	case "create_native_project":
 		if s.config.Hosted != nil {
-			return nil, errProjectServiceUnavailable
+			return nil, hubapi.ErrProjectServiceUnavailable
 		}
 		r, err := projectCommandInput[operatortool.ProjectCreateInput](call.Arguments)
 		if err != nil {
 			return nil, err
 		}
 		projectID, requestID = r.ProjectID, r.RequestID
-		if strings.TrimSpace(r.Input.Name) == "" || len(r.Input.Name) > 200 || validateNativeStates(r.Input.States) != nil {
+		if strings.TrimSpace(r.Input.Name) == "" || len(r.Input.Name) > 200 || hubrecords.ValidateNativeStates(r.Input.States) != nil {
 			return nil, operatortool.ErrInvalidArguments
 		}
 		request := createNativeProjectRequest{Mutation: tracker.Mutation{IdempotencyKey: r.RequestID}, Name: r.Input.Name, States: r.Input.States, RequireDependencies: r.Input.RequireDependencies}
 		input = request
-		operation = s.createNativeProjectOperation(request)
 	case "create_hosted_project":
-		if s.config.Hosted == nil || scope.credential.Hosted == nil {
-			return nil, errProjectServiceUnavailable
+		if s.config.Hosted == nil || scope.Credential.Hosted == nil {
+			return nil, hubapi.ErrProjectServiceUnavailable
 		}
 		r, err := projectCommandInput[operatortool.HostedProjectCreateInput](call.Arguments)
 		if err != nil {
@@ -513,30 +525,27 @@ func (e hubProjectExecutor) command(ctx context.Context, call operatortool.Call,
 			return nil, operatortool.ErrInvalidArguments
 		}
 		input = r.Input
-		operation = func(ctx context.Context, tx *sql.Tx, scope nativeScope, now time.Time) (any, error) {
-			var states []tracker.NativeState
-			if r.Input.States != nil {
-				states = *r.Input.States
-			}
-			id, err := s.createHostedProjectInTx(ctx, tx, scope.credential, strings.TrimSpace(r.Input.Name), states)
-			if err != nil {
-				return nil, err
-			}
-			scope.project = tracker.ProjectID(id)
-			return readNativeProject(ctx, tx, scope)
-		}
+
 	case "save_onboarding":
 		r, err := projectCommandInput[operatortool.OnboardingInput](call.Arguments)
 		if err != nil {
 			return nil, err
 		}
-		projectID, requestID = r.ProjectID, r.RequestID
 		request := saveOnboardingRequest{Mutation: tracker.Mutation{IdempotencyKey: r.RequestID}, Progress: r.Input.Progress}
-		if request.Progress.Validate() != nil {
+		if request.Progress.Validate() != nil || request.Progress.Revision < 0 {
 			return nil, operatortool.ErrInvalidArguments
 		}
-		input = request
-		operation = s.saveOnboardingOperation(request)
+		if mode == projectCommandPreview {
+			return nil, nil
+		}
+		scope.Project = tracker.ProjectID(r.ProjectID)
+		scope.RequireHostedAdmin = projectToolScope(call.Name, false) == apikey.ScopeAdmin
+		operationID := projectOperationID(scope, "PUT", "/onboarding")
+		if mode == projectCommandReplay {
+			raw, _, err := s.nativeCommandReplay(ctx, scope, operationID, r.RequestID, request)
+			return raw, err
+		}
+		return s.saveOnboardingProgressCommand(ctx, scope, operationID, request)
 	case "rename_project":
 		r, err := projectCommandInput[operatortool.RenameProjectInput](call.Arguments)
 		if err != nil {
@@ -545,7 +554,6 @@ func (e hubProjectExecutor) command(ctx context.Context, call operatortool.Call,
 		projectID, requestID = r.ProjectID, r.RequestID
 		request := renameProjectRequest{Mutation: tracker.Mutation{IdempotencyKey: r.RequestID}, Name: r.Input.Name, ExpectedRevision: r.Input.ExpectedRevision}
 		input = request
-		operation = s.renameProjectOperation(request)
 	case "set_organization_logo":
 		if _, err := operatortool.AuthorizeCurrent(ctx, operatortool.Requirement{Scope: apikey.ScopeAdmin, OrganizationWide: true}); err != nil {
 			return nil, err
@@ -554,10 +562,10 @@ func (e hubProjectExecutor) command(ctx context.Context, call operatortool.Call,
 		if err != nil {
 			return nil, err
 		}
-		if r.ProjectID != "" || !canManageProjectSecrets(scope.credential) {
+		if r.ProjectID != "" || !hubscope.CanManageProjectSecrets(scope.Credential) {
 			return nil, operatortool.ErrAccessDenied
 		}
-		scope.project, scope.requireHostedAdmin = "", true
+		scope.Project, scope.RequireHostedAdmin = "", true
 		if mode == projectCommandPreview {
 			return nil, nil
 		}
@@ -576,8 +584,8 @@ func (e hubProjectExecutor) command(ctx context.Context, call operatortool.Call,
 		if mode == projectCommandPreview {
 			return nil, nil
 		}
-		scope.project = tracker.ProjectID(r.ProjectID)
-		scope.requireHostedAdmin = true
+		scope.Project = tracker.ProjectID(r.ProjectID)
+		scope.RequireHostedAdmin = true
 		request := setProjectIconRequest{Mutation: tracker.Mutation{IdempotencyKey: r.RequestID}, Icon: r.Input.Icon, Content: r.Input.Content, ExpectedRevision: r.Input.ExpectedRevision}
 		if mode == projectCommandReplay {
 			raw, _, err := s.nativeCommandReplay(ctx, scope, projectOperationID(scope, "PUT", "/icon"), r.RequestID, request)
@@ -594,7 +602,6 @@ func (e hubProjectExecutor) command(ctx context.Context, call operatortool.Call,
 		feature = "github_integration"
 		request := updateProjectIntegrationRequest{Mutation: tracker.Mutation{IdempotencyKey: r.RequestID}, ExpectedRevision: r.Input.ExpectedRevision, Intake: r.Input.Intake, Projection: r.Input.Projection, RepositoryEnabled: r.Input.RepositoryEnabled, DuplicateChallenge: r.Input.DuplicateChallenge, States: r.Input.States, WorkflowMarkdown: r.Input.WorkflowMarkdown}
 		input = request
-		operation = s.updateProjectIntegrationOperation(request)
 	case "start_git_hub_import":
 		r, err := projectCommandInput[operatortool.ImportStartInput](call.Arguments)
 		if err != nil {
@@ -604,7 +611,6 @@ func (e hubProjectExecutor) command(ctx context.Context, call operatortool.Call,
 		feature = "github_integration"
 		request := startGitHubImportRequest{Mutation: tracker.Mutation{IdempotencyKey: r.RequestID}, IssueNumber: r.Input.IssueNumber, Restart: r.Input.Restart, ExpectedRevision: r.Input.ExpectedRevision}
 		input = request
-		operation = s.startGitHubImportOperation(request)
 	case "cutover_project":
 		r, err := projectCommandInput[operatortool.CutoverInput](call.Arguments)
 		if err != nil {
@@ -614,7 +620,6 @@ func (e hubProjectExecutor) command(ctx context.Context, call operatortool.Call,
 		feature = "github_integration"
 		request := CutoverRequest{Mutation: tracker.Mutation{IdempotencyKey: r.RequestID}, ClosedState: r.Input.ClosedState, DryRun: r.Input.DryRun, Checkpoint: r.Input.Checkpoint, AcceptPartial: r.Input.AcceptPartial, CloseSource: r.Input.CloseSource, DestinationURL: r.Input.DestinationURL, States: r.Input.States, InitialState: r.Input.InitialState}
 		input = request
-		operation = s.cutoverProjectOperation(request)
 	case "command_git_hub_batch":
 		r, err := projectCommandInput[operatortool.GitHubBatchInput](call.Arguments)
 		if err != nil {
@@ -626,27 +631,62 @@ func (e hubProjectExecutor) command(ctx context.Context, call operatortool.Call,
 		projectID, requestID = r.ProjectID, r.RequestID
 		request := tracker.GitHubBatchCommand{Mutation: tracker.Mutation{IdempotencyKey: r.RequestID}, Revision: r.Input.Revision, Action: r.Input.Action, RunnerID: r.Input.RunnerID, Labels: r.Input.Labels, IncludeClosed: r.Input.IncludeClosed, Numbers: r.Input.Numbers, Destination: r.Input.Destination, AllowDispatch: r.Input.AllowDispatch, LabelLanes: r.Input.LabelLanes}
 		input = request
-		operation = s.commandGitHubBatchOperation(request)
 	case "approve_project_policy":
 		r, err := projectCommandInput[operatortool.PolicyApprovalInput](call.Arguments)
 		if err != nil {
 			return nil, err
 		}
-		projectID, requestID = r.ProjectID, r.RequestID
 		if r.Input.ObservedPolicyID == "" && r.Input.Policy.Validate() != nil {
 			return nil, &operatortool.RequestError{Code: "invalid_request", Message: "Policy descriptor is invalid or its identity digest does not match. Pass the entire local_project_configuration.selected_policy object unchanged as input.policy, including authored, profile, configuration, workflow and gates.human_review when returned"}
 		}
 		if r.Input.ObservedPolicyID == "" && workflowconfig.ValidateSharedPolicy(r.Input.Policy) != nil {
 			return nil, &operatortool.RequestError{Code: "invalid_request", Message: "Policy configuration is invalid or its digest does not match the descriptor"}
 		}
-		input = r.Input
-		operation = func(ctx context.Context, tx *sql.Tx, scope nativeScope, now time.Time) (any, error) {
-			policyScope, err := operatorPolicyScope(ctx, tx, scope, r.Input.RepositoryPolicy)
+		if s.config.TenantRepository == nil {
+			return nil, hubapi.NativeWorkItemStorageUnavailable()
+		}
+		scope.Project = tracker.ProjectID(r.ProjectID)
+		if mode == projectCommandPreview {
+			return nil, nil
+		}
+		change := policy.Change{ExpectedID: r.Input.ExpectedID, ObservedPolicyID: r.Input.ObservedPolicyID, Policy: r.Input.Policy}
+		hash, err := hubapi.CommandHash(struct {
+			Change           policy.Change
+			RepositoryPolicy bool
+		}{change, r.Input.RepositoryPolicy})
+		if err != nil {
+			return nil, err
+		}
+		operation := projectOperationID(scope, "PUT", "/policy")
+		raw, found, err := s.AuthorizedChangeRecordReceipt(ctx, scope, operation, r.RequestID, hash)
+		if err != nil || found {
+			return raw, err
+		}
+		if mode == projectCommandReplay {
+			return nil, nil
+		}
+		if r.Input.RepositoryPolicy {
+			var record projectstore.Metadata
+			err := s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(reader tenantstore.Reader) error {
+				if err := s.AuthorizeAccessScope(ctx, reader, scope, false); err != nil {
+					return err
+				}
+				var err error
+				record, err = reader.ProjectMetadata(ctx, scope.Project)
+				return err
+			})
 			if err != nil {
 				return nil, err
 			}
-			return s.database.approvePolicyInTx(ctx, tx, policyScope, scope.credential.ID, policy.Change{ExpectedID: r.Input.ExpectedID, ObservedPolicyID: r.Input.ObservedPolicyID, Policy: r.Input.Policy}, policyLanding{})
+			if record.Core.Profile != "native" || record.Settings.CheckoutRepository == "" {
+				return nil, &operatortool.RequestError{Code: "invalid_request", Message: "Project has no linked repository policy; use repository_policy:false for its project policy"}
+			}
 		}
+		approval, err := s.approveTenantProjectPolicyWithReceipt(ctx, scope, scope.Credential.ID, change, &tenantPolicyCommandReceipt{Operation: operation, Key: r.RequestID, Hash: hash})
+		if err != nil {
+			return nil, err
+		}
+		return json.Marshal(approval)
 	case "revoke_project_policy":
 		r, err := projectCommandInput[operatortool.PolicyRevokeInput](call.Arguments)
 		if err != nil {
@@ -654,13 +694,7 @@ func (e hubProjectExecutor) command(ctx context.Context, call operatortool.Call,
 		}
 		projectID, requestID = r.ProjectID, r.RequestID
 		input = r.Input
-		operation = func(ctx context.Context, tx *sql.Tx, scope nativeScope, now time.Time) (any, error) {
-			policyScope, err := operatorPolicyScope(ctx, tx, scope, r.Input.RepositoryPolicy)
-			if err != nil {
-				return nil, err
-			}
-			return revokeProjectPolicyInTx(ctx, tx, policyScope, scope.credential.ID, r.Input.ExpectedID, now)
-		}
+
 	case "remove_project_secret":
 		r, err := projectCommandInput[struct{}](call.Arguments)
 		if err != nil {
@@ -668,13 +702,10 @@ func (e hubProjectExecutor) command(ctx context.Context, call operatortool.Call,
 		}
 		projectID, requestID = r.ProjectID, r.RequestID
 		input = r.Input
-		if !canManageProjectSecrets(scope.credential) {
+		if !hubscope.CanManageProjectSecrets(scope.Credential) {
 			return nil, operatortool.ErrAccessDenied
 		}
-		operation = func(ctx context.Context, tx *sql.Tx, scope nativeScope, now time.Time) (any, error) {
-			err := removeProjectSecretInTx(ctx, tx, scope, now)
-			return projectSecretStatus{Kind: flySpritesToken}, err
-		}
+
 	case "project_native_summary":
 		r, err := projectCommandInput[operatortool.SummaryInput](call.Arguments)
 		if err != nil {
@@ -683,13 +714,15 @@ func (e hubProjectExecutor) command(ctx context.Context, call operatortool.Call,
 		projectID, requestID, resourceID = r.ProjectID, r.RequestID, r.Input.ItemID
 		request := projectNativeSummaryRequest{Mutation: tracker.Mutation{IdempotencyKey: r.RequestID}, Body: r.Input.Body}
 		input = request
-		operation = s.projectNativeSummaryOperation(request, resourceID)
 	case "bind_native_repository":
 		r, err := projectCommandInput[operatortool.RepositoryInput](call.Arguments)
 		if err != nil {
 			return nil, err
 		}
 		if !validCheckoutRepository(r.Input.Repository) {
+			if r.Input.Source == "runner_checkout" {
+				return nil, repositoryBindingRefusal("repository_invalid", "Repository must be owner/name")
+			}
 			return nil, operatortool.ErrInvalidArguments
 		}
 		if r.Input.Source != "" && r.Input.Source != "runner_checkout" {
@@ -698,19 +731,26 @@ func (e hubProjectExecutor) command(ctx context.Context, call operatortool.Call,
 		if mode == projectCommandPreview {
 			return nil, nil
 		}
-		scope.project = tracker.ProjectID(r.ProjectID)
-		scope.requireHostedAdmin = true
+		scope.Project = tracker.ProjectID(r.ProjectID)
+		scope.RequireHostedAdmin = true
 		request := bindNativeRepositoryRequest{Mutation: tracker.Mutation{IdempotencyKey: r.RequestID}, ExpectedRevision: r.Input.ExpectedRevision, Repository: r.Input.Repository, Source: r.Input.Source}
 		suffix, feature := "/integration/repository", "github_integration"
 		if r.Input.Source == "runner_checkout" {
 			suffix, feature = "/onboarding/repository", "collaboration"
 		}
-		options := nativeCommandOptions{OperationID: projectOperationID(scope, "POST", suffix), Feature: feature}
+		options := hubapi.NativeCommandOptions{OperationID: projectOperationID(scope, "POST", suffix), Feature: feature}
 		if mode == projectCommandReplay {
 			raw, _, err := s.nativeCommandReplay(ctx, scope, options.OperationID, r.RequestID, request)
 			return raw, err
 		}
-		return s.bindNativeRepositoryCommand(ctx, scope, options, request)
+		result, err := s.bindNativeRepositoryCommand(ctx, scope, options, request)
+		if request.Source == "runner_checkout" {
+			var refusal *hubapi.NativeError
+			if errors.As(err, &refusal) && refusal.Code == "revision_conflict" {
+				return nil, &operatortool.ConflictError{Code: refusal.Code, Message: "Repository binding changed; refresh project integration and retry with its current revision", CurrentRevision: int64(refusal.CurrentRevision)}
+			}
+		}
+		return result, err
 	case "advance_git_hub_import":
 		r, err := projectCommandInput[operatortool.ImportAdvanceInput](call.Arguments)
 		if err != nil {
@@ -722,7 +762,7 @@ func (e hubProjectExecutor) command(ctx context.Context, call operatortool.Call,
 		if mode == projectCommandPreview {
 			return nil, nil
 		}
-		scope.project = tracker.ProjectID(r.ProjectID)
+		scope.Project = tracker.ProjectID(r.ProjectID)
 		if mode == projectCommandReplay {
 			input := struct {
 				ExpectedRevision tracker.Revision `json:"expected_revision,string"`
@@ -730,15 +770,15 @@ func (e hubProjectExecutor) command(ctx context.Context, call operatortool.Call,
 			raw, _, err := s.nativeCommandReplay(ctx, scope, projectOperationID(scope, "POST", "/imports/"+r.Input.ImportID+"/advance"), r.RequestID, input)
 			return raw, err
 		}
-		return s.advanceGitHubImportCommand(ctx, scope, r.Input.ImportID, r.Input.ExpectedRevision, r.RequestID)
+		return s.githubImportService().AdvanceImportRecord(ctx, scope, r.Input.ImportID, r.Input.ExpectedRevision, r.RequestID)
 	default:
-		return nil, errProjectServiceUnavailable
+		return nil, hubapi.ErrProjectServiceUnavailable
 	}
 	if mode == projectCommandPreview {
 		return nil, nil
 	}
-	scope.project = tracker.ProjectID(projectID)
-	scope.requireHostedAdmin = projectToolScope(call.Name, false) == apikey.ScopeAdmin
+	scope.Project = tracker.ProjectID(projectID)
+	scope.RequireHostedAdmin = projectToolScope(call.Name, false) == apikey.ScopeAdmin
 	suffix := map[string]string{"command_git_hub_batch": "/onboarding/issue-intake", "create_native_project": "", "create_hosted_project": "", "save_onboarding": "/onboarding", "update_project_integration": "/integration", "start_git_hub_import": "/imports", "cutover_project": "/integration/cutover", "approve_project_policy": "/policy", "revoke_project_policy": "/policy", "remove_project_secret": "/secrets/" + flySpritesToken, "project_native_summary": "/work-items/" + resourceID + "/projection"}[call.Name]
 	method := "POST"
 	switch call.Name {
@@ -753,12 +793,31 @@ func (e hubProjectExecutor) command(ctx context.Context, call operatortool.Call,
 		raw, _, err := s.nativeCommandReplay(ctx, scope, projectOperationID(scope, method, suffix), requestID, input)
 		return raw, err
 	}
-	return s.executeNativeMutation(ctx, scope, nativeCommandOptions{OperationID: projectOperationID(scope, method, suffix), Feature: feature}, tracker.Mutation{IdempotencyKey: requestID}, input, operation)
+	operation := projectOperationID(scope, method, suffix)
+	if call.Name == "revoke_project_policy" {
+		if err := s.RecheckProjectRecordMutation(ctx, scope); err != nil {
+			return nil, err
+		}
+		return nil, &hubapi.NativeError{Code: "operation_retired", Message: "Repository configuration does not require execution approval; pause the runner or remove project access to stop work", Status: http.StatusGone, PublicMessage: true}
+	}
+	if call.Name == "remove_project_secret" {
+		return s.TenantReceiptMutation(ctx, scope, operation, tracker.Mutation{IdempotencyKey: requestID}, input, projectSecretStatus{Kind: flySpritesToken}, func(w tenantstore.Writer) error {
+			old, err := w.AccessSecret(ctx, scope.Project, flySpritesToken)
+			if errors.Is(err, corestore.ErrNotFound) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			return w.DeleteAccessSecret(ctx, scope.Project, flySpritesToken, s.accessSecretAudit(scope, "remove", old.Envelope.Version))
+		})
+	}
+	return s.executeNativeMutation(ctx, scope, hubapi.NativeCommandOptions{OperationID: operation, Feature: feature, Item: resourceID, RequireLease: call.Name == "project_native_summary"}, tracker.Mutation{IdempotencyKey: requestID}, input, nil)
 }
-func projectOperationID(scope nativeScope, method, suffix string) string {
-	path := "/api/v2/organizations/" + string(scope.organization) + "/projects"
-	if scope.project != "" {
-		path += "/" + string(scope.project)
+func projectOperationID(scope hubscope.NativeScope, method, suffix string) string {
+	path := "/api/v2/organizations/" + string(scope.Organization) + "/projects"
+	if scope.Project != "" {
+		path += "/" + string(scope.Project)
 	}
 	return method + " " + path + suffix
 }
@@ -767,7 +826,7 @@ func safeProjectCommandResult(name string, raw json.RawMessage) (json.RawMessage
 	if name == "approve_project_policy" {
 		var approval policy.Approval
 		if json.Unmarshal(raw, &approval) != nil {
-			return nil, errProjectServiceUnavailable
+			return nil, hubapi.ErrProjectServiceUnavailable
 		}
 		approval.History, approval.HistoryNext = nil, ""
 		return json.Marshal(approval)
@@ -775,7 +834,7 @@ func safeProjectCommandResult(name string, raw json.RawMessage) (json.RawMessage
 	if name == "command_git_hub_batch" {
 		var view githubBatchView
 		if json.Unmarshal(raw, &view) != nil {
-			return nil, errProjectServiceUnavailable
+			return nil, hubapi.ErrProjectServiceUnavailable
 		}
 		page, err := boundedProjectBatch(view, operatortool.ProjectReadRequest{Limit: 200})
 		if err != nil {
@@ -788,7 +847,7 @@ func safeProjectCommandResult(name string, raw json.RawMessage) (json.RawMessage
 	}
 	var job GitHubImport
 	if err := json.Unmarshal(raw, &job); err != nil {
-		return nil, errProjectServiceUnavailable
+		return nil, hubapi.ErrProjectServiceUnavailable
 	}
 	if job.LastError != "" {
 		job.LastError = "Import transport is unavailable"
@@ -802,20 +861,20 @@ func (e hubProjectExecutor) authorizeCreatedProjectResult(ctx context.Context, n
 	}
 	var project tracker.NativeProject
 	if json.Unmarshal(raw, &project) != nil || project.ID == "" {
-		return errProjectServiceUnavailable
+		return hubapi.ErrProjectServiceUnavailable
 	}
 	_, err := operatortool.AuthorizeCurrent(ctx, operatortool.Requirement{Scope: apikey.ScopeRead, ProjectID: string(project.ID)})
 	return err
 }
 
-func (e hubProjectExecutor) projectScope(ctx context.Context) (nativeScope, error) {
-	resolve, ok := ctx.Value(nativeOperatorScopeKey{}).(func(context.Context) (nativeScope, error))
+func (e hubProjectExecutor) projectScope(ctx context.Context) (hubscope.NativeScope, error) {
+	resolve, ok := ctx.Value(hubscope.NativeOperatorScopeKey{}).(func(context.Context) (hubscope.NativeScope, error))
 	if !ok {
-		return nativeScope{}, operatortool.ErrAccessDenied
+		return hubscope.NativeScope{}, operatortool.ErrAccessDenied
 	}
 	scope, err := resolve(ctx)
 	if err != nil {
-		return nativeScope{}, operatortool.ErrAccessDenied
+		return hubscope.NativeScope{}, operatortool.ErrAccessDenied
 	}
 	return scope, nil
 }

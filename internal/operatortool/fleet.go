@@ -16,7 +16,6 @@ const (
 	InstanceHealth           = "health"
 	AIDebugPrompt            = "ai_debug_prompt"
 	NativeCapabilities       = "native_capabilities"
-	OutboxHealth             = "outbox_health"
 	RunnerFleet              = "runner_fleet"
 	OperationsReport         = "operations_report"
 	Dashboard                = "dashboard"
@@ -30,7 +29,6 @@ const (
 	CapacityClear            = "capacity_clear"
 	TrackerAvailabilityClear = "tracker_availability_clear"
 	ForgeAvailabilityClear   = "forge_availability_clear"
-	FailureBreakerCanary     = "failure_breaker_canary"
 	UpdateApply              = "update_apply"
 	GetRunnerUpdate          = "get_runner_update"
 	GetUrgentRunnerUpdate    = "get_urgent_runner_update"
@@ -81,13 +79,12 @@ func FleetCatalog() []Definition {
 		add(name, description, `"limit":{"type":"integer","minimum":1,"maximum":200}`, "", true, false)
 	}
 	page := `"limit":{"type":"integer","minimum":1,"maximum":200},"offset":{"type":"integer","minimum":0,"maximum":100000}`
-	add(Activity, "Read all running attempts, bounded recent outcomes and typical stage durations within current project grants. Running work is independent of the recent window; typical durations use the Reports population and combine model and effort.", `"runner_id":`+boundedID+`,"limit":{"type":"integer","minimum":1,"maximum":200},"from":{"type":"string","maxLength":64},"to":{"type":"string","maxLength":64}`, "", true, false)
+	add(Activity, "Read all running attempts, bounded recent outcomes and typical stage durations within current project grants. Running work is independent of the recent window; typical durations use the Reports population and combine model and effort. Set view=issues to return issue-focused running_issues, finished_issues and issue_typical_durations without attempt-level lists or attempt typical durations. Set hourly=true with project_id, from and to for UTC attempt outcomes, verified landings and landing history in a half-open window of at most 24 hours. Landing history covers the primary work item since its previous landing receipt, including attempts before from. Partial history reports a lower bound. Limit controls the most recent drill-down IDs only.", `"hourly":{"type":"boolean"},"view":{"type":"string","maxLength":16,"enum":["full","issues"]},"runner_id":`+boundedID+`,"limit":{"type":"integer","minimum":1,"maximum":200},"from":{"type":"string","maxLength":64},"to":{"type":"string","maxLength":64}`, "", true, false)
 	add(AnalyticsDashboard, "Read dashboard analytics attempts and activity within current project grants.", page, "", true, false)
 	add(TimeSeries, "Read bounded bucketed project analytics with source and observation time. Use window for recent history (up to 24h), or explicit from and to RFC3339 timestamps for a historical interval (up to 90 days). Choose bucket so the interval contains at most 240 points; future end times are rejected. Organization administrators also receive route_latency: per-route request count, p50, p95 and max in buckets of at least one hour.", page+`,"window":{"type":"string","maxLength":64},"from":{"type":"string","maxLength":64},"to":{"type":"string","maxLength":64},"bucket":{"type":"string","maxLength":64}`, "", true, false)
-	add(Reports, "Read organization productivity with scope=organization (all readable projects, optional projects filter); range accepts 24h, 7d, 30d or 90d, or use from/to. Organization results include totals, prior window, project rows, bucket splits and provenance. Otherwise read scoped usage, digest, efficiency, rework and escape rates with cause attribution and bounded population. Continue a clipped population by passing its population_cursors entry as population_cursor; other populations remain on their first page. For pending escape classification, use a read-only agent to assess get_change_version landing_quality, quote the incident and frozen contract or criterion evidence, and return a proposed escape assessment; an authorized caller records it through discuss_change. Never infer causality from candidate scheduled comparisons.", page+`,"scope":{"type":"string","maxLength":12,"enum":["organization"]},"range":{"type":"string","maxLength":3,"enum":["24h","7d","30d","90d"]},"projects":{"type":"array","maxItems":32,"items":`+boundedID+`},"labels":{"type":"array","maxItems":32,"items":`+boundedID+`},"priorities":{"type":"array","maxItems":32,"items":{"type":"string","maxLength":1,"enum":["0","1","2","3"]}},"types":{"type":"array","maxItems":32,"items":{"type":"string","maxLength":14,"enum":["bug","change_request"]}},"filed_by":{"type":"array","maxItems":32,"items":`+boundedID+`},"runners":{"type":"array","maxItems":32,"items":`+boundedID+`}`+`,"population_cursor":{"type":"string","maxLength":128},"row_offset":{"type":"integer","minimum":0,"maximum":100000}`+`,"from":{"type":"string","maxLength":64},"to":{"type":"string","maxLength":64},"bucket":{"type":"string","maxLength":64},"tz":{"type":"string","maxLength":128}`, "", true, false)
+	add(Reports, "Read organization productivity with scope=organization (all readable projects, optional projects filter); range accepts 24h, 7d, 30d or 90d, or use from/to. Organization results include totals, prior window, project rows, bucket splits and provenance. Otherwise read scoped usage, digest, efficiency, rework and escape rates with cause attribution and bounded population. Continue a clipped population by passing its population_cursors entry as population_cursor; other populations remain on their first page. For pending escape classification, use a read-only agent to assess get_change_version landing_quality, quote the incident and frozen contract or criterion evidence, and return a proposed escape assessment; an authorized caller records it through discuss_change. Never infer causality from candidate scheduled comparisons.", page+`,"scope":{"type":"string","maxLength":12,"enum":["organization"]},"range":{"type":"string","maxLength":3,"enum":["24h","7d","30d","90d"]},"projects":{"type":"array","maxItems":32,"items":`+boundedID+`},"labels":{"type":"array","maxItems":32,"items":`+boundedID+`},"priorities":{"type":"array","maxItems":32,"items":{"type":"string","maxLength":1,"enum":["0","1","2","3"]}},"types":{"type":"array","maxItems":32,"items":{"type":"string","maxLength":14,"enum":["bug","change_request"]}},"filed_by":{"type":"array","maxItems":32,"items":`+boundedID+`},"runners":{"type":"array","maxItems":32,"items":`+boundedID+`}`+`,"population_cursor":{"type":"string","maxLength":4096},"row_offset":{"type":"integer","minimum":0,"maximum":100000}`+`,"from":{"type":"string","maxLength":64},"to":{"type":"string","maxLength":64},"bucket":{"type":"string","maxLength":64},"tz":{"type":"string","maxLength":128}`, "", true, false)
 	add(InstanceHealth, "Read the existing instance health and readiness report.", "", "", true, false)
 	add(NativeCapabilities, "Read the existing native protocol capabilities where the dashboard permits them.", "", "", true, false)
-	add(OutboxHealth, "Read the existing outbox health report and bounded operator actions.", `"limit":{"type":"integer","minimum":1,"maximum":200},"cursor":{"type":"string","maxLength":2048}`, "", true, false)
 	add(AIDebugPrompt, "Read the dashboard AI debug projection and prompt within current project grants.", `"scope":{"type":"string","enum":["fleet","project","issue"],"maxLength":256},"reference":`+boundedID, "", true, false)
 	add(OperationsReport, "Read the dashboard operations report for a bounded time range.", `"since":{"type":"string","maxLength":64}`, "", true, false)
 	add(RunnerFleet, "Read runner and host settings, health, capacity and optional project eligibility.", `"runner_id":`+boundedID+`,"limit":{"type":"integer","minimum":1,"maximum":200},"offset":{"type":"integer","minimum":0,"maximum":100000}`, "", true, false)
@@ -95,7 +92,6 @@ func FleetCatalog() []Definition {
 	add(CapacityClear, "Request the existing capacity outage clear; requires current authority.", `"scope":`+boundedID+`,"recovery":{"type":"string","maxLength":256,"enum":["ramping","immediate"]}`, "", false, true)
 	add(TrackerAvailabilityClear, "Clear existing tracker availability conditions; requires current authority.", "", "", false, true)
 	add(ForgeAvailabilityClear, "Clear existing forge availability conditions; requires current authority.", `"host":`+boundedID, "", false, true)
-	add(FailureBreakerCanary, "Request the existing breaker canary; requires current authority.", "", "", false, true)
 	update := `{"type":"object","required":["expected_revision","expected_build_revision","service","version"],"properties":{"expected_revision":{"type":"integer","minimum":1},"expected_build_revision":{"type":"string","pattern":"^[a-f0-9]{64}$","maxLength":64},"service":{"type":"string","minLength":6,"maxLength":6,"enum":["detent"]},"version":` + boundedID + `,"release":{"type":"boolean"},"from_release":{"type":"boolean"}},"additionalProperties":false}`
 	add(UpdateApply, "Apply through the installed updater and coordinated restart; Cloud requires runner_id and an observed change. Requires operator approval; acceptance is not running-build evidence.", `"release":{"type":"boolean"},"from_release":{"type":"boolean"},"runner_id":`+boundedID+`,"change":`+update, "", false, true)
 	add(GetRunnerUpdate, "Read enrolled runner update support, requested/applied state and observed running build provenance.", `"runner_id":`+boundedID, `"runner_id"`, true, false)
@@ -173,7 +169,7 @@ type fleetSchema struct {
 	Items                *fleetSchema           `json:"items"`
 	Enum                 []string               `json:"enum"`
 	MinLength            int                    `json:"minLength"`
-	MaxLength            int                    `json:"maxLength"`
+	MaxLength            *int                   `json:"maxLength"`
 	MinItems             int                    `json:"minItems"`
 	MaxItems             int                    `json:"maxItems"`
 	Minimum              *float64               `json:"minimum"`
@@ -216,7 +212,7 @@ func (s fleetSchema) accepts(value any) bool {
 		}
 	case "string":
 		v, ok := value.(string)
-		if !ok || len(v) < s.MinLength || len(v) > s.MaxLength || s.MinLength > 0 && strings.TrimSpace(v) == "" {
+		if !ok || len(v) < s.MinLength || s.MaxLength != nil && len(v) > *s.MaxLength || s.MinLength > 0 && strings.TrimSpace(v) == "" {
 			return false
 		}
 		if len(s.Enum) > 0 && !slices.Contains(s.Enum, v) {

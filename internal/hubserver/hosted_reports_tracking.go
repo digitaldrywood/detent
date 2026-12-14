@@ -1,64 +1,180 @@
 package hubserver
 
 import (
+	"cmp"
 	"context"
+	"errors"
+	"fmt"
+	"io/fs"
+	"slices"
+	"strings"
 
-	"github.com/digitaldrywood/detent/internal/issueorigin"
+	"github.com/digitaldrywood/detent/internal/artifact"
+	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
+	"github.com/digitaldrywood/detent/internal/hubserver/postgres"
+	"github.com/digitaldrywood/detent/internal/hubserver/reportstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
+	"github.com/digitaldrywood/detent/internal/operatortool"
+	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
-// reportsTrackingFingerprints maps the fingerprint a machine-filed issue would
-// carry for a failure to its class: the normalized signature, the signature's
-// digest, the class name and the class name's digest.
-func reportsTrackingFingerprints(failures []nativeFailure) map[string]string {
-	out := map[string]string{}
-	for _, f := range failures {
-		class := classifyFailure(f.example).Name
-		signature := normalizeFailureSignature(f.example)
-		for _, fingerprint := range []string{signature, issueorigin.Fingerprint(signature), class, issueorigin.Fingerprint(class)} {
-			if _, taken := out[fingerprint]; !taken && fingerprint != "" {
-				out[fingerprint] = class
-			}
-		}
+func (s *Service) reportsTrackingIssues(ctx context.Context, scope hubscope.NativeScope, classes []reportClassTotal, failures []nativeFailure) error {
+	if len(failures) > maxAnalyticsPopulation {
+		return hubapi.NativePublicInvalid("Report failure tracking population exceeds the read limit")
 	}
-	return out
-}
-
-// reportsTrackingIssues links each failure class to an open issue whose origin
-// fingerprint matches one of its signatures. A class with no match keeps no link.
-func (s *Service) reportsTrackingIssues(ctx context.Context, scope nativeScope, classes []reportClassTotal, failures []nativeFailure) error {
 	fingerprints := reportsTrackingFingerprints(failures)
 	if len(fingerprints) == 0 {
 		return nil
 	}
-	rows, err := s.database.reader.QueryContext(ctx, `SELECT i.native_id, i.body FROM issues i JOIN workflow_states ws ON ws.id = i.workflow_state_id
-WHERE i.organization_id = ? AND i.project_id = ? AND i.archived = 0 AND ws.terminal = 0
-AND (instr(i.body, 'detent-origin') > 0 OR instr(i.body, 'detent-audit-fp') > 0)
-ORDER BY i.number LIMIT ?`, scope.organization, scope.project, maxAnalyticsPopulation)
+	repository, ok := s.config.TenantRepository.(tenantstore.SnapshotRepository)
+	if !ok {
+		return hubapi.NativeWorkItemStorageUnavailable()
+	}
+	tracking := map[string]corestore.DoctorProposalIdentityResult{}
+	err := repository.ReadTenantSnapshot(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
+		if err := s.AuthorizeAccessScope(ctx, r, scope, false); err != nil {
+			return err
+		}
+		keys := make([]string, 0, len(fingerprints))
+		for fingerprint := range fingerprints {
+			keys = append(keys, fingerprint)
+		}
+		slices.Sort(keys)
+		for _, fingerprint := range keys {
+			class := fingerprints[fingerprint]
+			result, err := r.LookupDoctorProposalIdentity(ctx, corestore.DoctorProposalIdentitySelection{ProjectID: scope.Project, Identity: corestore.DoctorProposalIdentity{Kind: "fingerprint", Value: fingerprint}, OpenOnly: true, Earliest: true})
+			if err != nil {
+				return err
+			}
+			if result.WorkItemID == "" {
+				continue
+			}
+			current, found := tracking[class]
+			if !found || result.Number < current.Number || result.Number == current.Number && result.WorkItemID < current.WorkItemID {
+				tracking[class] = result
+			}
+		}
+		return nil
+	})
 	if err != nil {
 		return err
 	}
-	defer rows.Close()
-	tracking := map[string]string{}
-	for rows.Next() {
-		var id, body string
-		if err := rows.Scan(&id, &body); err != nil {
+	for i := range classes {
+		classes[i].TrackingWorkItemID = string(tracking[classes[i].Class].WorkItemID)
+	}
+	return nil
+}
+
+func (s *Service) populatePostgresReportTracking(ctx context.Context, credential hubapi.APICredential, projects []string, attempts []reportstore.AttemptFact, w operatortool.AnalyticsWindow, out *hostedReportsReport) (bool, error) {
+	selected := []reportstore.AttemptFact{}
+	for _, attempt := range attempts {
+		if attempt.Failed && !attempt.OutcomeAt.Before(w.From) && attempt.OutcomeAt.Before(w.To) {
+			selected = append(selected, attempt)
+		}
+	}
+	if len(selected) == 0 {
+		return false, nil
+	}
+	slices.SortFunc(selected, func(a, b reportstore.AttemptFact) int {
+		return cmp.Or(b.OutcomeAt.Compare(a.OutcomeAt), strings.Compare(a.AttemptID, b.AttemptID))
+	})
+	partial := len(selected) > maxAnalyticsPopulation
+	selected = selected[:min(len(selected), maxAnalyticsPopulation)]
+	events := make([]eventstore.Event, len(selected))
+	organization := tracker.OrganizationID(s.config.Hosted.OrganizationID)
+	err := s.config.TenantRepository.ReadTenant(ctx, organization, corestore.Serving, func(r tenantstore.Reader) error {
+		reader, ok := r.(eventstore.EventsByKeyReader)
+		if !ok {
+			return hubapi.NativeRunEventStorageUnavailable()
+		}
+		authorized := map[tracker.ProjectID]bool{}
+		keys := make([]eventstore.EventKey, 0, len(selected))
+		for _, attempt := range selected {
+			if !authorized[attempt.ProjectID] {
+				if !slices.Contains(projects, string(attempt.ProjectID)) {
+					return hubapi.NativeNotFound()
+				}
+				if err := s.AuthorizeAccessScope(ctx, r, hubscope.NativeScope{Organization: organization, Project: attempt.ProjectID, Credential: credential}, false); err != nil {
+					return err
+				}
+				authorized[attempt.ProjectID] = true
+			}
+			if attempt.ProjectionKnown && attempt.EventID != "" {
+				keys = append(keys, eventstore.EventKey{ProjectID: attempt.ProjectID, WorkItemID: attempt.WorkItemID, ID: attempt.EventID})
+			}
+		}
+		found, err := reader.EventsByKey(ctx, keys)
+		if err != nil {
 			return err
 		}
-		origin, ok := issueorigin.Parse(body)
-		if !ok {
+		for index, attempt := range selected {
+			if !attempt.ProjectionKnown || attempt.EventID == "" {
+				partial = true
+				continue
+			}
+			event, ok := found[attempt.EventID]
+			if !ok {
+				partial = true
+				continue
+			}
+			if event.AttemptID != attempt.AttemptID || event.ProjectID != attempt.ProjectID || event.WorkItemID != attempt.WorkItemID || event.OrganizationID != organization {
+				return artifact.ErrIntegrity
+			}
+			events[index] = event
+		}
+		return nil
+	})
+	if err != nil {
+		return false, fmt.Errorf("read tracking failure events: %w", err)
+	}
+	content := eventstore.NewContent(s.RunDetailStore())
+	values, readErrors := readDiagnosticObjects(events, func(event eventstore.Event) (tracker.CollaborationEvent, error) {
+		if event.ID == "" {
+			return tracker.CollaborationEvent{}, artifact.ErrMissing
+		}
+		return content.Event(ctx, event)
+	})
+	failures := map[tracker.ProjectID][]nativeFailure{}
+	for index, value := range values {
+		if err := readErrors[index]; errors.Is(err, fs.ErrNotExist) || errors.Is(err, artifact.ErrMissing) {
+			partial = true
+			continue
+		} else if err != nil {
+			return false, fmt.Errorf("read tracking failure object: %w", err)
+		}
+		attempt := selected[index]
+		if value.Data.Run == nil || value.Data.Run.AttemptID != attempt.AttemptID || value.AggregateID != attempt.WorkItemID || value.ProjectID != attempt.ProjectID || value.OrganizationID != organization {
+			return false, artifact.ErrIntegrity
+		}
+		example, class := failureFromAttempt(*value.Data.Run, attempt.Status)
+		if example == "" || classifyFailure(example).Name != attempt.FailureClass {
+			partial = true
 			continue
 		}
-		if class, match := fingerprints[origin.Fingerprint]; match {
-			if _, taken := tracking[class]; !taken {
-				tracking[class] = id
+		failures[attempt.ProjectID] = append(failures[attempt.ProjectID], nativeFailure{AttemptID: attempt.AttemptID, WorkItem: string(attempt.WorkItemID), At: attempt.OutcomeAt, Example: example, Class: class})
+	}
+	for _, project := range projects {
+		projectFailures := failures[tracker.ProjectID(project)]
+		if len(projectFailures) == 0 {
+			continue
+		}
+		classes := reportFailureClasses(projectFailures)
+		if err := s.reportsTrackingIssues(ctx, hubscope.NativeScope{Organization: organization, Project: tracker.ProjectID(project), Credential: credential}, classes, projectFailures); errors.Is(err, postgres.ErrDoctorProposalIdentitiesPending) {
+			partial = true
+			continue
+		} else if err != nil {
+			return false, err
+		}
+		for _, class := range classes {
+			for i := range out.Failures {
+				if out.Failures[i].Class == class.Class && out.Failures[i].TrackingWorkItemID == "" {
+					out.Failures[i].TrackingWorkItemID = class.TrackingWorkItemID
+				}
 			}
 		}
 	}
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	for i := range classes {
-		classes[i].TrackingWorkItemID = tracking[classes[i].Class]
-	}
-	return nil
+	return partial, nil
 }

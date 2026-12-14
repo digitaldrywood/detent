@@ -25,29 +25,37 @@ import (
 
 	"github.com/labstack/echo/v4"
 
+	"github.com/digitaldrywood/detent/internal/apikey"
 	"github.com/digitaldrywood/detent/internal/artifact"
 	"github.com/digitaldrywood/detent/internal/attachment"
 	workflowconfig "github.com/digitaldrywood/detent/internal/config"
-	"github.com/digitaldrywood/detent/internal/entryauthority"
 	"github.com/digitaldrywood/detent/internal/gate"
+	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/hostedplans"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
+	"github.com/digitaldrywood/detent/internal/hubserver/leasestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/policystore"
+	"github.com/digitaldrywood/detent/internal/hubserver/postgres"
+	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/issueorigin"
 	"github.com/digitaldrywood/detent/internal/logging"
 	"github.com/digitaldrywood/detent/internal/mutation"
 	"github.com/digitaldrywood/detent/internal/operatortool"
 	"github.com/digitaldrywood/detent/internal/policy"
-	"github.com/digitaldrywood/detent/internal/runnerauth"
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workspace"
 )
 
 func changeOperatorContext(t *testing.T, s *Service, token, organization string) context.Context {
 	t.Helper()
-	credential, _, err := s.authenticateAPIToken(t.Context(), token, "", "")
+	credential, _, err := s.authenticateTenantAPIHash(t.Context(), tracker.OrganizationID(organization), apikey.HashToken(token), "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	connection := operatortool.Connection{ID: "test-connection", Client: "test-client", Identity: operatorIdentity(credential, organization), Resolve: func(ctx context.Context) (operatortool.Authority, error) {
-		current, _, err := s.authenticateAPIToken(ctx, token, "", "")
+	connection := operatortool.Connection{ID: "test-connection", Client: "test-client", Identity: hubscope.OperatorIdentity(credential, organization), Resolve: func(ctx context.Context) (operatortool.Authority, error) {
+		current, _, err := s.authenticateTenantAPIHash(ctx, tracker.OrganizationID(organization), apikey.HashToken(token), "", "")
 		if err != nil {
 			return operatortool.Authority{}, err
 		}
@@ -61,6 +69,7 @@ func changeToolCall(name string, args operatortool.ChangeArguments) operatortool
 }
 
 func TestOperatorChangePublication(t *testing.T) {
+	t.Parallel()
 	for _, test := range []struct {
 		name           string
 		review, checks bool
@@ -75,21 +84,31 @@ func TestOperatorChangePublication(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			f := newChangeFixture(t, nil)
 			states := append(nativeFixtureStates(), tracker.NativeState{Name: "Human Review", Transitions: []string{"Merging"}}, tracker.NativeState{Name: "Merging", Dispatchable: true, Transitions: []string{"Done"}})
-			raw, err := json.Marshal(states)
+			setChangeFixtureStates(t, f.nativeFixture, states)
+			snapshot := f.issue
+			snapshot.State = "Human Review"
+			snapshot.Revision++
+			revision, err := eventstore.NewContent(f.service.RunDetailStore()).PrepareCollaborationVersion(t.Context(), eventstore.CollaborationVersion{OrganizationID: f.project.OrganizationID, ProjectID: f.project.ID, WorkItemID: f.issue.WorkItemID, RecordID: string(f.issue.WorkItemID), Revision: int64(snapshot.Revision)}, historyTestJSON(t, snapshot))
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := f.service.database.db.ExecContext(t.Context(), "UPDATE projects SET states_json=? WHERE id=?", raw, f.project.ID); err != nil {
-				t.Fatal(err)
-			}
-			for _, state := range states[3:] {
-				if _, err := f.service.database.db.ExecContext(t.Context(), "INSERT INTO workflow_states (project_id, source_name, detent_state, terminal, dispatchable, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)", f.project.ID, state.Name, state.Name, state.Terminal, state.Dispatchable, testTimestamp, testTimestamp); err != nil {
-					t.Fatal(err)
+			if err := f.service.config.TenantRepository.WriteTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(w tenantstore.Writer) error {
+				item, err := w.WorkItem(t.Context(), f.project.ID, f.issue.WorkItemID)
+				if err != nil {
+					return err
 				}
-			}
-			if _, err := f.service.database.db.ExecContext(t.Context(), "UPDATE issues SET workflow_state_id=(SELECT id FROM workflow_states WHERE project_id=? AND detent_state='Human Review') WHERE native_id=?", f.project.ID, f.issue.WorkItemID); err != nil {
+				item.WorkflowStateName = new("Human Review")
+				if _, err = w.UpdateWorkItem(t.Context(), item); err != nil {
+					return err
+				}
+				if _, err = w.CreateCollaborationVersion(t.Context(), revision); err != nil {
+					return err
+				}
+				return nil
+			}); err != nil {
 				t.Fatal(err)
 			}
+			f.issue = snapshot
 			rules := f.rules
 			rules.RequireReview = test.review
 			if !test.checks {
@@ -135,7 +154,8 @@ func TestOperatorChangePublication(t *testing.T) {
 					}
 				})
 			}
-			foreign := changeOperatorContext(t, f.service, f.token, "org_foreign")
+			foreignFixture := newNativeFixture(t, f.service, f.project.OrganizationID+"_second", "foreign organization")
+			foreign := changeOperatorContext(t, f.service, foreignFixture.token, string(foreignFixture.project.OrganizationID))
 			if _, err := executor.Execute(foreign, changeToolCall(operatortool.PublishChangeVersion, args)); !errors.Is(err, operatortool.ErrAccessDenied) {
 				t.Fatalf("foreign organization: %v", err)
 			}
@@ -237,9 +257,7 @@ func TestOperatorChangePublication(t *testing.T) {
 				}
 			}
 
-			if _, err := f.service.database.db.ExecContext(t.Context(), "DELETE FROM token_grants WHERE token_id=(SELECT id FROM api_tokens WHERE token_hash=?)", operatortool.ConnectionIdentity(ctx).CredentialID); err != nil {
-				t.Fatal(err)
-			}
+			operatorChangeRevokeGrant(t, f.nativeFixture)
 			if _, err := executor.Execute(ctx, call); !errors.Is(err, operatortool.ErrAccessDenied) {
 				t.Fatalf("lost authority replay: %v", err)
 			}
@@ -248,7 +266,8 @@ func TestOperatorChangePublication(t *testing.T) {
 }
 
 func TestOperatorMutationRefusalPrecedence(t *testing.T) {
-	limit := &hostedLimitError{Resource: "collaboration_bytes", Allowance: 10, Consumption: 11}
+	t.Parallel()
+	limit := &hostedplans.LimitError{Resource: "collaboration_bytes", Allowance: 10, Consumption: 11}
 	for _, projection := range []struct {
 		name    string
 		project func(error) error
@@ -264,8 +283,8 @@ func TestOperatorMutationRefusalPrecedence(t *testing.T) {
 		}{
 			{"uncertain outcome", errors.Join(mutation.ErrUncertain, limit), mutation.ErrUncertain},
 			{"access denied", errors.Join(operatortool.ErrAccessDenied, limit), operatortool.ErrAccessDenied},
-			{"native access denied", errors.Join(&nativeError{Code: "access_denied", status: http.StatusForbidden}, limit), operatortool.ErrAccessDenied},
-			{"denied revision", errors.Join(&nativeError{Code: "revision_conflict", status: http.StatusForbidden}, limit), operatortool.ErrAccessDenied},
+			{"native access denied", errors.Join(&hubapi.NativeError{Code: "access_denied", Status: http.StatusForbidden}, limit), operatortool.ErrAccessDenied},
+			{"denied revision", errors.Join(&hubapi.NativeError{Code: "revision_conflict", Status: http.StatusForbidden}, limit), operatortool.ErrAccessDenied},
 		} {
 			t.Run(projection.name+"/"+test.name, func(t *testing.T) {
 				projected := projection.project(test.err)
@@ -281,8 +300,12 @@ func TestOperatorMutationRefusalPrecedence(t *testing.T) {
 // Catches discovery bypass reaching foreign nested resources, stale review
 // identities, and replay repeating discussion effects after reconnect.
 func TestOperatorChangeCommands(t *testing.T) {
-	f := newChangeFixture(t, openTestService(t, Config{DatabasePath: filepath.Join(t.TempDir(), "hub.db")}))
-	version := f.publish(t, "v1", "")
+	t.Parallel()
+	service := newPostgresNativeService(t, Config{})
+	organization := tracker.OrganizationID(artifact.NewID("org"))
+	seedPostgresHubAdmin(t, service.config.TenantRepository, service, nativeOrganization{ID: organization, Name: string(organization), Slug: strings.ReplaceAll(string(organization), "_", "-")})
+	f := newChangeFixture(t, service, organization)
+	version := publishReviewVersion(t, f, "v1", "")
 	bundle := seedReviewBundle(t, f, version, time.Now().Add(time.Hour))
 	ctx := changeOperatorContext(t, f.service, f.token, string(f.project.OrganizationID))
 	executor := hubOperatorExecutor{f.service}
@@ -333,26 +356,8 @@ func TestOperatorChangeCommands(t *testing.T) {
 	scheduled := gate.ScheduledEvidence{Schema: 1, Repository: "example/repo", OccurrenceKey: strings.Repeat("f", 64), RunID: "123", RunAttempt: "2", JobID: "456", JobName: "Lint", RunURL: "https://github.com/example/repo/actions/runs/123/attempts/2", JobURL: "https://github.com/example/repo/actions/jobs/456", HeadSHA: scheduledCheck.HeadSHA, Conclusion: "failure", Checks: []gate.CheckObservation{scheduledCheck}}
 	report := f.create(t, "scheduled failure")
 	stamp := issueorigin.Stamp("Scheduled job failed"+scheduled.Stamp(), issueorigin.Origin{Kind: "doctor", Instance: "github-actions", Source: strings.TrimSuffix(scheduled.RunURL, "/attempts/2"), Fingerprint: strings.Repeat("a", 64)})
-	if _, err := f.service.database.db.ExecContext(t.Context(), "UPDATE issues SET body=? WHERE native_id=?", stamp, report.WorkItemID); err != nil {
-		t.Fatal(err)
-	}
-	report.Body = stamp
-	scope := nativeScope{organization: f.project.OrganizationID, project: f.project.ID}
-	registered := prepareRunner(t, f.nativeFixture, runnerauth.Read, runnerauth.Heartbeat, runnerauth.Claim)
-	registered.enroll(t)
-	tx, err := f.service.database.db.BeginTx(t.Context(), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	nativeRunID := newNativeID("run")
-	nativeAttempt := seedHealthRateAttempt(t, tx, scope, f.issue, string(registered.binding.MachineID), "succeeded", tracker.NativeRunData{Runtime: &tracker.NativeRuntimeObservation{LocalAttemptID: 168, Phase: "completed", HeartbeatAt: at}}, at, -1)
-	if _, err := tx.ExecContext(t.Context(), "UPDATE native_attempts SET run_id=?,data_json=json_set(data_json,'$.attempt_id',id,'$.run_id',?) WHERE id=?", nativeRunID, nativeRunID, nativeAttempt); err != nil {
-		t.Fatal(err)
-	}
-
-	if err := tx.Commit(); err != nil {
-		t.Fatal(err)
-	}
+	report = operatorChangeSetBody(t, f.nativeFixture, report, stamp)
+	scope := analyticsTestScope(t, f.nativeFixture)
 	for _, test := range []struct {
 		name, want  string
 		diagnostics []string
@@ -401,6 +406,16 @@ func TestOperatorChangeCommands(t *testing.T) {
 		{name: "earlier Change is only a candidate", want: "local_pass_scheduled_failure", edit: func(r *tracker.NativeLandingReceipt) { r.MergeSHA = strings.Repeat("9", 40) }},
 	} {
 		t.Run("validation audit "+test.name, func(t *testing.T) {
+			organization := tracker.OrganizationID(artifact.NewID("org"))
+			seedPostgresHubAdmin(t, f.service.config.TenantRepository, f.service, nativeOrganization{ID: organization, Name: string(organization), Slug: strings.ReplaceAll(string(organization), "_", "-")})
+			f := newChangeFixture(t, f.service, organization)
+			version := f.publish(t, "audit-version", "")
+			ctx := changeOperatorContext(t, f.service, f.token, string(f.project.OrganizationID))
+			executor := hubOperatorExecutor{f.service}
+			base := operatortool.ChangeArguments{ProjectID: string(f.project.ID), ItemID: string(f.issue.WorkItemID), ChangeID: f.change.ID}
+			report := f.create(t, "scheduled failure")
+			report = operatorChangeSetBody(t, f.nativeFixture, report, stamp)
+			scope := analyticsTestScope(t, f.nativeFixture)
 			receipt := tracker.NativeLandingReceipt{ChangeID: f.change.ID, VersionID: version.ID, HeadSHA: version.HeadSHA, MergeSHA: scheduled.HeadSHA, Landed: true, ObservedAt: at, Gate: &gate.CommandResult{Command: "make check-land", HeadSHA: checked.HeadSHA, TreeSHA: checked.TreeSHA, Output: "private prompt and credentials", Evidence: &gate.CommandEvidence{Environment: environment, Checks: []gate.CheckObservation{checked}}}}
 			if test.edit != nil {
 				test.edit(&receipt)
@@ -444,25 +459,9 @@ func TestOperatorChangeCommands(t *testing.T) {
 				public := tracker.PublicGateResult(*receipt.Gate)
 				receipt.Gate = &public
 			}
-			tx, err := f.service.database.db.BeginTx(t.Context(), nil)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := persistAttemptLanding(t.Context(), tx, nativeAttempt, receipt); err != nil {
-				t.Fatal(err)
-			}
-			if len(test.diagnostics) > 0 {
-				raw, err := json.Marshal(receipt.Gate)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if _, err := tx.ExecContext(t.Context(), "UPDATE native_attempts SET data_json=json_set(data_json, '$.runtime.validation', json(?)) WHERE id=?", raw, nativeAttempt); err != nil {
-					t.Fatal(err)
-				}
-			}
-			if err := tx.Commit(); err != nil {
-				t.Fatal(err)
-			}
+			receipt.BaseRef = "develop"
+			attempt, nativeRunID := operatorChangeLandingAttempt(t, f, version, receipt, at, len(test.diagnostics) > 0)
+			nativeAttempt := attempt.ID
 			result, err := executor.Execute(ctx, changeToolCall(operatortool.GetChange, base))
 			var value operatortool.ChangeResult
 			if err != nil || json.Unmarshal(result.Content, &value) != nil || value.ValidationAudit != nil {
@@ -474,7 +473,16 @@ func TestOperatorChangeCommands(t *testing.T) {
 				if len(value.Detail.Versions) != 1 || value.Detail.Versions[0].Landing == nil || !reflect.DeepEqual(value.Detail.Versions[0].Landing.Gate, &want) {
 					t.Fatal("landing receipt lost identity or explicit output excerpt")
 				}
-				stored, err := readVersionLanding(ctx, f.service.database.db, version.ID)
+				var storedRow eventstore.LandingReceipt
+				err := f.service.config.TenantRepository.ReadTenant(t.Context(), scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
+					var err error
+					storedRow, err = r.LandingReceipt(t.Context(), nativeAttempt)
+					return err
+				})
+				var stored tracker.NativeLandingReceipt
+				if err == nil {
+					stored, err = eventstore.NewContent(f.service.RunDetailStore()).LandingReceipt(t.Context(), storedRow)
+				}
 				if err != nil || !reflect.DeepEqual(stored.Gate, receipt.Gate) {
 					t.Fatalf("bounded landing read changed canonical output: %v", err)
 				}
@@ -493,7 +501,7 @@ func TestOperatorChangeCommands(t *testing.T) {
 					}
 				}
 			}
-			projectAudit, err := readValidationAudit(ctx, f.service.database.db, scope, "", "", f.change.ID, "")
+			projectAudit, err := f.service.readValidationAuditTenant(ctx, scope, "", "", f.change.ID, "")
 			if err != nil || len(projectAudit.Occurrences) != 1 {
 				t.Fatalf("audit=%+v %v", projectAudit, err)
 			}
@@ -537,12 +545,14 @@ func TestOperatorChangeCommands(t *testing.T) {
 					}
 				}
 			}
-			audit, err := readValidationAudit(t.Context(), f.service.database.db, scope, string(report.WorkItemID), "", "", "")
+			audit, err := f.service.readValidationAuditTenant(t.Context(), scope, string(report.WorkItemID), "", "", "")
 			if err != nil || len(audit.Occurrences) != 1 || audit.Occurrences[0].Comparisons[0].Outcome != test.want {
 				t.Fatalf("scheduled read=%+v %v", audit, err)
 			}
 		})
 	}
+	baseline := tracker.NativeLandingReceipt{ChangeID: f.change.ID, VersionID: version.ID, HeadSHA: version.HeadSHA, MergeSHA: strings.Repeat("9", 40), BaseRef: "develop", Landed: true, ObservedAt: at, Gate: &gate.CommandResult{Command: "make check-land", HeadSHA: checked.HeadSHA, TreeSHA: checked.TreeSHA, Evidence: &gate.CommandEvidence{Environment: environment, Checks: []gate.CheckObservation{checked}}}}
+	operatorChangeLandingAttempt(t, f, version, baseline, at, false)
 	t.Run("validation audit bounded observations", func(t *testing.T) {
 		large := scheduled
 		large.OccurrenceKey = strings.Repeat("1", 64)
@@ -558,7 +568,7 @@ func TestOperatorChangeCommands(t *testing.T) {
 		requireNativeStatus(t, response, http.StatusOK)
 		var comment tracker.NativeComment
 		decodeHubResponse(t, response, &comment)
-		audit, err := readValidationAudit(t.Context(), f.service.database.db, scope, string(report.WorkItemID), "", "", "")
+		audit, err := f.service.readValidationAuditTenant(t.Context(), scope, string(report.WorkItemID), "", "", "")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -567,9 +577,11 @@ func TestOperatorChangeCommands(t *testing.T) {
 			t.Fatalf("unbounded audit: bytes=%d partial=%v occurrences=%d %v", len(raw), audit.Partial, len(audit.Occurrences), err)
 		}
 	})
-	foreignScope := nativeScope{organization: scope.organization, project: "prj_foreign"}
-	foreignAudit, err := readValidationAudit(t.Context(), f.service.database.db, foreignScope, "", "", "", "")
-	if err != nil || len(foreignAudit.Occurrences) != 0 {
+	foreignScope := scope
+	foreignScope.Project = "prj_foreign"
+	foreignAudit, err := f.service.readValidationAuditTenant(t.Context(), foreignScope, "", "", "", "")
+	var foreignRefusal *hubapi.NativeError
+	if !errors.As(err, &foreignRefusal) || foreignRefusal.Code != "not_found" || foreignRefusal.Status != http.StatusNotFound || foreignAudit != nil {
 		t.Fatalf("foreign evidence=%+v %v", foreignAudit, err)
 	}
 	args := base
@@ -651,7 +663,7 @@ func TestOperatorChangeCommands(t *testing.T) {
 	if json.Unmarshal(created.Content, &createdResult) != nil || createdResult.ChangeID == "" || !strings.HasSuffix(createdResult.URL, "/changes/"+createdResult.ChangeID) {
 		t.Fatalf("unusable creation result: %s", created.Content)
 	}
-	changes, err := f.service.readChanges(t.Context(), nativeScope{organization: f.project.OrganizationID, project: f.project.ID}, string(linked.WorkItemID))
+	changes, err := f.service.readChanges(t.Context(), hubscope.NativeScope{Organization: f.project.OrganizationID, Project: f.project.ID}, string(linked.WorkItemID))
 	if err != nil || len(changes) != 1 || changes[0].ID != createdResult.ChangeID {
 		t.Fatalf("lost linked Change: %+v %v", changes, err)
 	}
@@ -668,28 +680,43 @@ func TestOperatorChangeCommands(t *testing.T) {
 		t.Fatal("cross-project Change linkage succeeded")
 	}
 	t.Run("hosted get_change failure logs once", func(t *testing.T) {
-		var snapshot, trigger string
-		if err := f.service.database.db.QueryRowContext(t.Context(), "SELECT record_json FROM change_versions WHERE id=?", version.ID).Scan(&snapshot); err != nil {
+		f := newChangeFixture(t, nil)
+		version := f.publish(t, "malformed-version-source", "")
+		ctx := changeOperatorContext(t, f.service, f.token, string(f.project.OrganizationID))
+		base := operatortool.ChangeArguments{ProjectID: string(f.project.ID), ItemID: string(f.issue.WorkItemID), ChangeID: f.change.ID}
+		content := eventstore.NewContent(f.service.RunDetailStore())
+		ref, err := content.PreparePayload(t.Context(), f.project.OrganizationID, []byte(`["tenant content sentinel"]`))
+		if err != nil {
 			t.Fatal(err)
 		}
-		if err := f.service.database.db.QueryRowContext(t.Context(), "SELECT sql FROM sqlite_master WHERE type='trigger' AND name='change_versions_immutable'").Scan(&trigger); err != nil {
+		var row eventstore.Version
+		if err := f.service.config.TenantRepository.ReadTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(r tenantstore.Reader) error {
+			var err error
+			row, err = r.Version(t.Context(), f.change.ID, version.ID)
+			return err
+		}); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := f.service.database.db.ExecContext(t.Context(), "DROP TRIGGER change_versions_immutable"); err != nil {
+		row.ID, row.Number = hubapi.NewID("version"), 2
+		row.PayloadObjectKey, row.PayloadSHA256, row.PayloadBytes, row.PayloadContentBytes = ref.Key, ref.SHA256, ref.CompressedSize, ref.UncompressedSize
+		change, err := f.service.readChangeRecord(t.Context(), analyticsTestScope(t, f.nativeFixture), string(f.issue.WorkItemID), f.change.ID)
+		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := f.service.database.db.ExecContext(t.Context(), "UPDATE change_versions SET record_json=? WHERE id=?", `["tenant content sentinel"]`, version.ID); err != nil {
+		change.CurrentVersion = row.ID
+		changed, err := content.PrepareChange(t.Context(), f.project.OrganizationID, historyTestJSON(t, change))
+		if err != nil {
 			t.Fatal(err)
 		}
-		cleanupCtx := context.WithoutCancel(t.Context())
-		t.Cleanup(func() {
-			if _, err := f.service.database.db.ExecContext(cleanupCtx, "UPDATE change_versions SET record_json=? WHERE id=?", snapshot, version.ID); err != nil {
-				t.Error(err)
+		if err := f.service.config.TenantRepository.WriteTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(w tenantstore.Writer) error {
+			if _, err := w.CreateVersion(t.Context(), row); err != nil {
+				return err
 			}
-			if _, err := f.service.database.db.ExecContext(cleanupCtx, trigger); err != nil {
-				t.Error(err)
-			}
-		})
+			_, err := w.UpdateChange(t.Context(), changed)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
 		var logs hostedLogBuffer
 		f.service.config.Logger = slog.New(hostedLogHandler{output: logging.NewHandler(&logs, slog.LevelInfo, false, logging.SourceSetting{})})
 		for _, transport := range []string{"stdio", "http"} {
@@ -705,11 +732,11 @@ func TestOperatorChangeCommands(t *testing.T) {
 				if err := json.Unmarshal([]byte(logged), &record); err != nil {
 					t.Fatal(err)
 				}
-				if record["msg"] != "operator tool failed" || record["tool"] != operatortool.GetChange || record["error_class"] != "*json.UnmarshalTypeError" || record["organization_id"] != string(f.project.OrganizationID) {
+				if record["msg"] != "operator tool failed" || record["tool"] != operatortool.GetChange || record["error_class"] != "*errors.errorString" || record["organization_id"] != string(f.project.OrganizationID) {
 					t.Fatal(logged)
 				}
 				trail, _ := record["error"].(string)
-				if !strings.Contains(trail, "get change:") || !strings.Contains(trail, "load detail: decode change version [redacted]: json: cannot unmarshal array") {
+				if !strings.Contains(trail, "get change:") || !strings.Contains(trail, "decode history payload:") || !strings.Contains(trail, artifact.ErrIntegrity.Error()) {
 					t.Fatal(logged)
 				}
 				source, ok := record["source"].(map[string]any)
@@ -766,15 +793,13 @@ func TestOperatorChangeCommands(t *testing.T) {
 			t.Fatalf("unrealistic policy bytes=%d: %v", len(policyBytes), err)
 		}
 		for i := range 3 {
-			unrelated := f.create(t, "unrelated scheduled failure")
+			unrelated := f.create(t, "unrelated scheduled failure "+strconv.Itoa(i))
 			record := scheduled
 			record.OccurrenceKey = policy.Digest([]byte(strconv.Itoa(i)))
 			record.RunID = strconv.Itoa(200 + i)
 			record.RunURL = "https://github.com/example-org/example-project/actions/runs/" + record.RunID
 			body := issueorigin.Stamp("Scheduled job failed"+record.Stamp(), issueorigin.Origin{Kind: "doctor", Instance: "github-actions", Source: record.RunURL, Fingerprint: record.OccurrenceKey})
-			if _, err := f.service.database.db.ExecContext(ctx, "UPDATE issues SET body=? WHERE native_id=?", body, unrelated.WorkItemID); err != nil {
-				t.Fatal(err)
-			}
+			operatorChangeSetBody(t, f.nativeFixture, unrelated, body)
 		}
 		for _, item := range []tracker.NativeIssue{f.issue, report} {
 			raw, err := json.Marshal(map[string]string{"project_id": string(f.project.ID), "reference": string(item.WorkItemID)})
@@ -798,11 +823,11 @@ func TestOperatorChangeCommands(t *testing.T) {
 		}
 		insert := func(ctx context.Context, kind, versionID string, record any) {
 			t.Helper()
-			raw, err := json.Marshal(record)
+			row, err := eventstore.NewContent(f.service.RunDetailStore()).PrepareEvidence(ctx, eventstore.Evidence{OrganizationID: f.project.OrganizationID, ChangeID: f.change.ID, Kind: kind, VersionID: new(versionID)}, historyTestJSON(t, record))
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := f.service.database.db.ExecContext(ctx, "INSERT INTO change_evidence (change_id,version_id,kind,record_json) VALUES (?,?,?,?)", f.change.ID, versionID, kind, raw); err != nil {
+			if err := f.service.config.TenantRepository.WriteTenant(ctx, f.project.OrganizationID, corestore.Serving, func(w tenantstore.Writer) error { _, err := w.AppendEvidence(ctx, row); return err }); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -1005,7 +1030,7 @@ func TestOperatorChangeCommands(t *testing.T) {
 		}
 		fragmentReviews := map[string][]byte{}
 		for _, size := range []int{operatortool.MaxResultBytes - 1, operatortool.MaxResultBytes, operatortool.MaxResultBytes + 1} {
-			review := tracker.ChangeReview{ID: "review_fragment_" + strconv.Itoa(size), VersionID: current.ID, Decision: "commented", Body: "Escaped <\"\n世界"}
+			review := tracker.ChangeReview{ID: "review_fragment_" + strconv.Itoa(size), VersionID: current.ID, Decision: "commented", Body: "Escaped <\"\n世界", Actor: actor, CreatedAt: at}
 			raw, err := json.Marshal(review)
 			if err != nil {
 				t.Fatal(err)
@@ -1125,7 +1150,7 @@ func TestOperatorChangeCommands(t *testing.T) {
 		if _, err := executor.Execute(ctx, changeToolCall(operatortool.ReviewChange, args)); !errors.Is(err, mutation.ErrConflict) {
 			t.Fatalf("stale approval accepted: %v", err)
 		}
-		insert(ctx, "discussion", current.ID, tracker.ChangeDiscussion{ID: "discussion_oversized", VersionID: current.ID, Body: strings.Repeat("customer-secret", operatortool.MaxResultBytes/7)})
+		insert(ctx, "discussion", current.ID, tracker.ChangeDiscussion{ID: "discussion_oversized", VersionID: current.ID, Body: strings.Repeat("customer-secret", operatortool.MaxResultBytes/7), Actor: actor, CreatedAt: at})
 		args = base
 		args.Section = "discussion"
 		for pages := range 20 {
@@ -1163,6 +1188,7 @@ func TestOperatorChangeCommands(t *testing.T) {
 		}
 		input := current.ChangeVersionInput
 		input.HeadSHA, input.Source, input.Validation = strings.Repeat("7", 40), nil, nil
+		input.AttemptID, input.RunID = "", ""
 		response = performHubAPIRequest(t, f.service, http.MethodPost, f.path+"/versions", f.token, tracker.PublishChangeVersion{Mutation: tracker.Mutation{IdempotencyKey: "advance-after-cursor"}, ExpectedVersionID: current.ID, ChangeVersionInput: input})
 		requireNativeStatus(t, response, http.StatusOK)
 		args = base
@@ -1178,9 +1204,7 @@ func TestOperatorChangeCommands(t *testing.T) {
 		requireNativeStatus(t, response, http.StatusConflict)
 	})
 
-	if _, err := f.service.database.db.ExecContext(t.Context(), "DELETE FROM token_grants WHERE token_id=(SELECT id FROM api_tokens WHERE token_hash=?)", operatortool.ConnectionIdentity(ctx).CredentialID); err != nil {
-		t.Fatal(err)
-	}
+	operatorChangeRevokeGrant(t, f.nativeFixture)
 	if _, err := executor.Execute(ctx, call); !errors.Is(err, operatortool.ErrAccessDenied) {
 		t.Fatalf("lost grant replay: %v", err)
 	}
@@ -1189,14 +1213,24 @@ func TestOperatorChangeCommands(t *testing.T) {
 // Catches forged artifact identity, token persistence/logging, permission loss
 // during replay, read grants incorrectly requiring write, and unusable URLs.
 func TestOperatorArtifactResults(t *testing.T) {
+	t.Parallel()
 	for _, scenario := range []string{"valid replay", "historical revision", "viewer", "forged hash", "foreign item", "missing service", "expired", "lost grant", "revoked session"} {
 		t.Run(scenario, func(t *testing.T) {
-			f := newHostedSecurityFixture(t)
+			f := newPostgresArtifactFixture(t)
 			deadline := time.Now().Add(time.Hour)
 			if scenario == "expired" {
 				deadline = time.Now().Add(-time.Minute)
 			}
-			ref, _, _ := seedHostedArtifact(t, f, deadline)
+			ref, _, _ := seedPostgresHostedArtifact(t, f)
+			org := tracker.OrganizationID(ref.OrganizationID)
+			if scenario == "expired" {
+				ref.Revision++
+				ref.ManifestID = artifact.NewID("manifest")
+				ref.ObservedAt, ref.ExpiresAt = deadline.Add(-time.Hour), deadline
+				if err := f.service.config.TenantRepository.WriteTenant(t.Context(), org, corestore.Serving, func(w tenantstore.Writer) error { _, err := w.AppendArtifactReference(t.Context(), ref); return err }); err != nil {
+					t.Fatal(err)
+				}
+			}
 			role, grant := "member", "write"
 			if scenario == "viewer" {
 				role, grant = "viewer", "read"
@@ -1206,7 +1240,7 @@ func TestOperatorArtifactResults(t *testing.T) {
 			f.service.config.Logger = slog.New(slog.NewJSONHandler(&logs, nil))
 			ctxs := make(chan context.Context, 1)
 			f.service.echo.GET("/capture-authority", func(c echo.Context) error {
-				ctxs <- operatortool.BindConnection(c.Request().Context(), "download-connection", "generic-client")
+				ctxs <- operatortool.BindConnection(context.WithoutCancel(c.Request().Context()), "download-connection", "generic-client")
 				return c.NoContent(http.StatusOK)
 			}, f.service.operatorAuthority)
 			requireNativeStatus(t, f.request(t, u, http.MethodGet, "/capture-authority", nil), http.StatusOK)
@@ -1215,8 +1249,7 @@ func TestOperatorArtifactResults(t *testing.T) {
 				next := ref
 				next.Revision++
 				next.ManifestID = artifact.NewID("manifest")
-				raw, _ := json.Marshal(next)
-				if _, err := f.service.database.db.ExecContext(t.Context(), `INSERT INTO artifact_references(organization_id,project_id,work_item_id,service_id,artifact_id,revision,manifest_id,reference_json) VALUES(?,?,?,?,?,?,?,?)`, next.OrganizationID, next.ProjectID, next.WorkItemID, next.ServiceID, next.ArtifactID, next.Revision, next.ManifestID, raw); err != nil {
+				if err := f.service.config.TenantRepository.WriteTenant(t.Context(), org, corestore.Serving, func(w tenantstore.Writer) error { _, err := w.AppendArtifactReference(t.Context(), next); return err }); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -1228,7 +1261,7 @@ func TestOperatorArtifactResults(t *testing.T) {
 			case "foreign item":
 				args.ItemID = "wi_foreign"
 			case "missing service":
-				if _, err := f.service.database.db.ExecContext(t.Context(), "UPDATE artifact_services SET binding_json='{}'"); err != nil {
+				if _, err := f.admin.ExecContext(t.Context(), "UPDATE artifact_services SET origin='' WHERE organization_id=$1 AND project_id=$2 AND id=$3", org, f.project, ref.ServiceID); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -1239,7 +1272,7 @@ func TestOperatorArtifactResults(t *testing.T) {
 					t.Fatal("invalid download succeeded")
 				}
 				var count int
-				if e := f.service.database.db.QueryRowContext(t.Context(), "SELECT count(*) FROM artifact_grants").Scan(&count); e != nil || count != 0 {
+				if e := f.admin.QueryRowContext(t.Context(), "SELECT count(*) FROM artifact_grants WHERE organization_id=$1 AND project_id=$2", org, f.project).Scan(&count); e != nil || count != 0 {
 					t.Fatalf("denied grant effect=%d: %v", count, e)
 				}
 				return
@@ -1258,10 +1291,16 @@ func TestOperatorArtifactResults(t *testing.T) {
 			if strings.Contains(logs.String(), token) || strings.Contains(string(value.Receipt), token) {
 				t.Fatal("secret in audit/receipt")
 			}
-			var receipt string
-			if err := f.service.database.db.QueryRowContext(t.Context(), "SELECT response_json FROM native_commands WHERE command_key='download'").Scan(&receipt); err != nil {
+			var receiptRow eventstore.Receipt
+			if err := f.admin.QueryRowContext(t.Context(), "SELECT payload_object_key,payload_sha256,payload_bytes,payload_content_bytes FROM native_commands WHERE organization_id=$1 AND command_key='download'", org).Scan(&receiptRow.PayloadObjectKey, &receiptRow.PayloadSHA256, &receiptRow.PayloadBytes, &receiptRow.PayloadContentBytes); err != nil {
 				t.Fatal(err)
 			}
+			receiptRow.OrganizationID = org
+			receiptBytes, err := eventstore.NewContent(f.service.RunDetailStore()).Receipt(t.Context(), receiptRow)
+			if err != nil {
+				t.Fatal(err)
+			}
+			receipt := string(receiptBytes)
 			if strings.Contains(receipt, token) {
 				t.Fatal("persisted token")
 			}
@@ -1269,10 +1308,18 @@ func TestOperatorArtifactResults(t *testing.T) {
 				t.Fatal("grant exceeded existing TTL")
 			}
 			if scenario == "lost grant" {
-				operatorSQL(t, f, "DELETE FROM hosted_project_grants WHERE user_id=?", u.identity.Subject)
+				if err := f.service.config.TenantRepository.WriteTenant(t.Context(), org, corestore.Serving, func(w tenantstore.Writer) error {
+					return w.DeleteAccessProjectGrant(t.Context(), u.identity.Subject, f.project)
+				}); err != nil {
+					t.Fatal(err)
+				}
 			}
 			if scenario == "revoked session" {
-				operatorSQL(t, f, "UPDATE hosted_sessions SET revoked_at=?", formatHubTime(time.Now()))
+				if err := f.service.config.TenantRepository.WriteTenant(t.Context(), org, corestore.Serving, func(w tenantstore.Writer) error {
+					return w.RevokeAccessSession(t.Context(), apikey.HashToken(u.token), f.service.config.Clock())
+				}); err != nil {
+					t.Fatal(err)
+				}
 			}
 			replay, err := ex.Execute(ctx, call)
 			if scenario == "lost grant" || scenario == "revoked session" {
@@ -1293,7 +1340,25 @@ func TestOperatorArtifactResults(t *testing.T) {
 }
 
 func TestOperatorArchivedChangeReads(t *testing.T) {
-	f := newChangeFixture(t, nil)
+	t.Parallel()
+	details := &memoryRunDetails{keyReads: map[string]int{}}
+	f := newChangeFixture(t, newPostgresNativeService(t, Config{RunDetails: details}))
+	if err := f.service.stopGitHubWebhookMaintenance(); err != nil {
+		t.Fatal(err)
+	}
+	if f.service.outbox != nil {
+		f.service.outbox.stop()
+	}
+	active := details
+	reads := func() map[string]int {
+		active.mu.Lock()
+		defer active.mu.Unlock()
+		result := make(map[string]int, len(active.keyReads))
+		for key, count := range active.keyReads {
+			result[key] = count
+		}
+		return result
+	}
 	first := f.publish(t, "first", "")
 	second := f.publish(t, "second", first.ID)
 	versionPath := f.path + "/versions/" + second.ID
@@ -1302,12 +1367,15 @@ func TestOperatorArchivedChangeReads(t *testing.T) {
 	for i := range 3 {
 		requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.path+"/discussion", f.token, tracker.DiscussChange{Mutation: tracker.Mutation{IdempotencyKey: fmt.Sprint("discussion-", i)}, VersionID: second.ID, Body: fmt.Sprint("Review discussion ", i)}), http.StatusOK)
 	}
-	at := f.service.config.now()
-	f.service.config.now = func() time.Time { return at }
+	at := f.service.config.Clock()
+	f.service.config.Clock = func() time.Time { return at }
 	ctx := changeOperatorContext(t, f.service, f.token, string(f.project.OrganizationID))
 	call := hostedContextProtocol(t, f.service, ctx, "stdio")
 	read := func(t *testing.T, name, section, version, cursor string) []byte {
 		t.Helper()
+		active.mu.Lock()
+		active.keyReads = map[string]int{}
+		active.mu.Unlock()
 		args := map[string]any{"project_id": string(f.project.ID), "work_item_id": string(f.issue.WorkItemID), "change_id": f.change.ID}
 		if name == operatortool.GetChange {
 			args["limit"] = 1
@@ -1339,17 +1407,19 @@ func TestOperatorArchivedChangeReads(t *testing.T) {
 	cases := []struct {
 		name, section, version, cursor string
 		hot                            []byte
+		objects                        map[string]int
 	}{
-		{operatortool.GetChange, "current", "", "", nil},
-		{operatortool.GetChange, "versions", "", "", nil},
-		{operatortool.GetChange, "reviews", "", "", nil},
-		{operatortool.GetChange, "checks", "", "", nil},
-		{operatortool.GetChange, "discussion", "", "", nil},
-		{operatortool.GetChangeVersion, "", first.ID, "", nil},
-		{operatortool.WorkItem, "", "", "", nil},
+		{operatortool.GetChange, "current", "", "", nil, nil},
+		{operatortool.GetChange, "versions", "", "", nil, nil},
+		{operatortool.GetChange, "reviews", "", "", nil, nil},
+		{operatortool.GetChange, "checks", "", "", nil, nil},
+		{operatortool.GetChange, "discussion", "", "", nil, nil},
+		{operatortool.GetChangeVersion, "", first.ID, "", nil, nil},
+		{operatortool.WorkItem, "", "", "", nil, nil},
 	}
 	for i := range cases {
 		cases[i].hot = read(t, cases[i].name, cases[i].section, cases[i].version, "")
+		cases[i].objects = reads()
 	}
 	var page operatortool.ChangeResult
 	if err := json.Unmarshal(cases[4].hot, &page); err != nil {
@@ -1362,33 +1432,181 @@ func TestOperatorArchivedChangeReads(t *testing.T) {
 	cases = append(cases, struct {
 		name, section, version, cursor string
 		hot                            []byte
-	}{operatortool.GetChange, "discussion", "", cursor, read(t, operatortool.GetChange, "discussion", "", cursor)})
-	ref, data := publishTestSection(t, f.nativeFixture, string(f.issue.WorkItemID), "change", f.change.ID, 0, 0,
-		archiveTestTable(t, f.service, "change_versions", "change_id=?", f.change.ID),
-		archiveTestTable(t, f.service, "change_evidence", "change_id=?", f.change.ID))
-	for _, table := range []string{"change_versions", "change_evidence"} {
-		if _, err := f.service.database.db.ExecContext(t.Context(), "DROP TRIGGER "+table+"_immutable"); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := f.service.database.db.ExecContext(t.Context(), "UPDATE "+table+" SET record_json='{}' WHERE change_id=?", f.change.ID); err != nil {
-			t.Fatal(err)
-		}
+		objects                        map[string]int
+	}{operatortool.GetChange, "discussion", "", cursor, read(t, operatortool.GetChange, "discussion", "", cursor), reads()})
+	retained := &memoryRunDetails{data: map[string][]byte{}, keyReads: map[string]int{}}
+	details.mu.Lock()
+	for key, data := range details.data {
+		retained.data[key] = bytes.Clone(data)
 	}
-	fetches := 0
-	f.service.config.ArchiveReader = func(_ context.Context, got attachment.ArchiveReference, _ bool) (entryauthority.ArchiveResponse, error) {
-		fetches++
-		if got != ref {
-			t.Fatal("wrong archive")
-		}
-		return entryauthority.ArchiveResponse{Data: data}, nil
-	}
+	details.mu.Unlock()
+	f.service.config.RunDetails = retained
+	active = retained
+	details.mu.Lock()
+	clear(details.data)
+	details.mu.Unlock()
 	for i, test := range cases {
 		t.Run(fmt.Sprint(i, "/", test.name, "/", test.section), func(t *testing.T) {
-			fetches = 0
 			assertArchiveGolden(t, test.hot, read(t, test.name, test.section, test.version, test.cursor))
-			if fetches != 1 {
-				t.Fatalf("fetches=%d", fetches)
+			got := reads()
+			if len(got) == 0 || !reflect.DeepEqual(got, test.objects) {
+				t.Fatalf("retained object reads=%v want selected references=%v", got, test.objects)
+			}
+			details.mu.Lock()
+			liveReads := len(details.data)
+			details.mu.Unlock()
+			if liveReads != 0 {
+				t.Fatal("read repopulated mutable live payload storage")
 			}
 		})
+	}
+}
+
+func operatorChangeRevokeGrant(t *testing.T, f nativeFixture) {
+	t.Helper()
+	scope := analyticsTestScope(t, f)
+	if err := f.service.config.TenantRepository.WriteTenant(t.Context(), scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
+		return w.DeleteAccessTokenGrant(t.Context(), scope.Credential.ID, scope.Project)
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func operatorChangeSetBody(t *testing.T, f nativeFixture, item tracker.NativeIssue, body string) tracker.NativeIssue {
+	t.Helper()
+	response := performHubAPIRequest(t, f.service, http.MethodPatch, f.base+"/work-items/"+string(item.WorkItemID), f.token, tracker.UpdateIssue{Mutation: tracker.Mutation{IdempotencyKey: hubapi.NewID("body")}, ExpectedRevision: item.Revision, Body: &body})
+	requireNativeStatus(t, response, http.StatusOK)
+	decodeHubResponse(t, response, &item)
+	return item
+}
+
+func operatorChangeLandingAttempt(t *testing.T, f changeFixture, version tracker.ChangeVersion, receipt tracker.NativeLandingReceipt, at time.Time, validation bool) (leasestore.Attempt, string) {
+	t.Helper()
+	leaseID := hubapi.NewID("lease")
+	lease := coordinatorActionLease(t, f.service, f.project.OrganizationID, f.issue.WorkItemID, leaseID)
+	data := tracker.NativeRunData{AttemptID: hubapi.NewID("attempt"), RunID: hubapi.NewID("run"), LeaseID: tracker.LeaseID(leaseID), FencingToken: tracker.FencingToken(lease.FencingToken), Sequence: 1, Outcome: "succeeded", PolicyID: version.PolicyID, Runtime: &tracker.NativeRuntimeObservation{LocalAttemptID: 168, Phase: "completed", HeartbeatAt: at, Landing: &receipt}}
+	if validation {
+		data.Runtime.Validation = receipt.Gate
+	}
+	content := eventstore.NewContent(f.service.RunDetailStore())
+	ref, err := content.PreparePayload(t.Context(), f.project.OrganizationID, historyTestJSON(t, data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	event, err := content.PrepareEvent(t.Context(), f.project.OrganizationID, historyTestJSON(t, tracker.CollaborationEvent{ID: hubapi.NewID("evt"), OrganizationID: f.project.OrganizationID, ProjectID: f.project.ID, AggregateType: "issue", AggregateID: f.issue.WorkItemID, Type: "run.finished", SchemaVersion: 1, Actor: tracker.Actor{Kind: "runner", PrincipalID: "example-runner"}, RecordedAt: at, Data: tracker.CollaborationData{Revision: f.issue.Revision, Run: &data}}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	landing, err := content.PrepareLandingReceipt(t.Context(), eventstore.LandingReceipt{OrganizationID: f.project.OrganizationID, AttemptID: data.AttemptID, VersionID: version.ID, Repository: version.Repository, BaseRef: receipt.BaseRef}, receipt)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var attempt leasestore.Attempt
+	if err := f.service.config.TenantRepository.WriteTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(w tenantstore.Writer) error {
+		if err := w.BindLeasePolicy(t.Context(), policystore.LeasePolicy{OrganizationID: f.project.OrganizationID, ProjectID: f.project.ID, LeaseID: tracker.LeaseID(leaseID), PolicyID: version.PolicyID, BoundAt: at}); err != nil {
+			return err
+		}
+		var err error
+		attempt, err = w.RecordAttempt(t.Context(), leasestore.AttemptEvent{ID: data.AttemptID, Fence: leasestore.Fence{LeaseID: leaseID, FencingToken: lease.FencingToken}, RunID: data.RunID, Sequence: 1, Status: "succeeded", LocalAttemptID: 168, StartedAt: at, PayloadObjectKey: ref.Key, PayloadReference: ref})
+		if err != nil {
+			return err
+		}
+		if _, err := w.AppendEvent(t.Context(), event); err != nil {
+			return err
+		}
+		if _, err := w.CreateLandingReceipt(t.Context(), landing); err != nil {
+			return err
+		}
+		_, err = w.Release(t.Context(), leasestore.Fence{LeaseID: leaseID, FencingToken: lease.FencingToken}, "released")
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return attempt, data.RunID
+}
+
+func TestQualityEscapeApplicationAndRead(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 10, 7, 12, 0, 0, 0, time.UTC)
+	details := &memoryRunDetails{}
+	f := newChangeFixture(t, newPostgresNativeService(t, Config{Clock: func() time.Time { return now }, RunDetails: details}))
+	scope := analyticsTestScope(t, f.nativeFixture)
+	version := f.publish(t, "v1", "")
+	landing := tracker.ChangeLanding{VersionID: version.ID, HeadSHA: version.HeadSHA, MergeSHA: strings.Repeat("d", 40), BaseRef: "develop", LandedAt: now.Add(-time.Hour), Quality: &tracker.LandingQualitySnapshot{IssueBody: "Must accept valid input", Criteria: []string{"Accept valid input"}, Evidence: []gate.CriterionEvidence{}}}
+	frozenRow, err := eventstore.NewContent(details).PrepareVersionLanding(t.Context(), eventstore.VersionLanding{OrganizationID: scope.Organization, ProjectID: scope.Project, WorkItemID: f.issue.WorkItemID, ChangeID: f.change.ID, VersionID: version.ID}, landing)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.service.config.TenantRepository.WriteTenant(t.Context(), scope.Organization, corestore.Serving, func(w tenantstore.Writer) error { return w.RecordVersionLanding(t.Context(), frozenRow) }); err != nil {
+		t.Fatal(err)
+	}
+	assessment := tracker.QualityEscape{OccurrenceID: strings.Repeat("e", 40), Kind: "revert", ObservedAt: now.Add(-30 * time.Minute), Cause: "missing_criterion", EvidenceReference: "revert_commit", EvidenceQuote: "This reverts commit " + landing.MergeSHA, BasisQuote: "Must accept valid input"}
+	for _, tt := range []struct {
+		name   string
+		mutate func(*tracker.QualityEscape)
+		status int
+	}{
+		{"valid", func(*tracker.QualityEscape) {}, http.StatusOK},
+		{"same occurrence", func(*tracker.QualityEscape) {}, http.StatusOK},
+		{"invalid cause", func(e *tracker.QualityEscape) { e.Cause = "unknown" }, http.StatusUnprocessableEntity},
+		{"fabricated basis", func(e *tracker.QualityEscape) { e.BasisQuote = "fake" }, http.StatusUnprocessableEntity},
+		{"missing instance", func(e *tracker.QualityEscape) { e.Cause = "infrastructure" }, http.StatusUnprocessableEntity},
+		{"fake human override", func(e *tracker.QualityEscape) { e.HumanOverride = true }, http.StatusUnprocessableEntity},
+		{"revert targets wrong change", func(e *tracker.QualityEscape) { e.EvidenceQuote = "reverted other commit" }, http.StatusUnprocessableEntity},
+		{"future", func(e *tracker.QualityEscape) { e.ObservedAt = now.Add(time.Hour) }, http.StatusUnprocessableEntity},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			escape := assessment
+			tt.mutate(&escape)
+			response := performHubAPIRequest(t, f.service, http.MethodPost, f.path+"/discussion", f.token, tracker.DiscussChange{Mutation: tracker.Mutation{IdempotencyKey: tt.name}, VersionID: version.ID, Body: "Read-only assessment", Escape: &escape})
+			requireNativeStatus(t, response, tt.status)
+		})
+	}
+
+	scheduled := gate.ScheduledEvidence{Schema: 1, Repository: "example/repo", OccurrenceKey: strings.Repeat("f", 64), RunID: "123", RunAttempt: "1", JobID: "456", JobName: "Lint", RunURL: "https://github.com/example/repo/actions/runs/123/attempts/1", JobURL: "https://github.com/example/repo/actions/jobs/456", HeadSHA: landing.MergeSHA, Conclusion: "failure", Checks: []gate.CheckObservation{}}
+	suiteEscape := tracker.QualityEscape{OccurrenceID: scheduled.OccurrenceKey, Kind: "scheduled_failure", ObservedAt: now.Add(-20 * time.Minute), Cause: "infrastructure", InstanceID: "github-actions", EvidenceReference: scheduled.RunURL, EvidenceQuote: "Backend startup failed", BasisQuote: "Backend startup failed"}
+	request := tracker.DiscussChange{Mutation: tracker.Mutation{IdempotencyKey: "unrecorded-scheduled"}, VersionID: version.ID, Body: "Infrastructure assessment", Escape: &suiteEscape}
+	requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.path+"/discussion", f.token, request), http.StatusUnprocessableEntity)
+	body := issueorigin.Stamp("Backend startup failed"+scheduled.Stamp(), issueorigin.Origin{Kind: "doctor", Instance: "github-actions", Source: strings.TrimSuffix(scheduled.RunURL, "/attempts/1"), Fingerprint: strings.Repeat("a", 64)})
+	replaceAnalyticsTestIssueBody(t, f.service, scope, f.issue.WorkItemID, body)
+	request.IdempotencyKey = "recorded-scheduled"
+	requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.path+"/discussion", f.token, request), http.StatusOK)
+	request.IdempotencyKey = "changed-scheduled-source"
+	injected := false
+	request.Body = "Source edit race"
+	details.afterStore = func(ref attachment.ArchiveReference) {
+		details.mu.Lock()
+		raw := append([]byte(nil), details.data[ref.Key]...)
+		details.mu.Unlock()
+		var discussion tracker.ChangeDiscussion
+		if json.Unmarshal(raw, &discussion) != nil || discussion.Body != request.Body || discussion.Escape == nil {
+			return
+		}
+		if held := f.service.config.TenantRepository.(*postgres.Repository).Stats().AcquiredConns(); held != 0 {
+			t.Fatalf("quality preparation retained %d PostgreSQL connections", held)
+		}
+		injected = true
+		details.afterStore = nil
+		replaceAnalyticsTestIssueBody(t, f.service, scope, f.issue.WorkItemID, "Evidence withdrawn")
+	}
+	defer func() { details.afterStore = nil }()
+	response := performHubAPIRequest(t, f.service, http.MethodPost, f.path+"/discussion", f.token, request)
+	requireNativeStatus(t, response, http.StatusConflict)
+	if !injected {
+		t.Fatal("scheduled evidence edit was not injected")
+	}
+	row, err := f.service.readChangeVersionRecord(t.Context(), scope.Organization, f.change.ID, version.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	frozen, err := f.service.hydrateChangeVersion(t.Context(), scope, f.issue.WorkItemID, row)
+	if err != nil || frozen.LandingQuality == nil || frozen.LandingQuality.IssueBody != landing.Quality.IssueBody {
+		t.Fatalf("later issue edits changed landing classification context: %+v, %v", frozen.LandingQuality, err)
+	}
+	w := operatortool.AnalyticsWindow{From: now.Add(-2 * time.Hour), To: now.Add(time.Second), Bucket: time.Hour}
+	got, err := f.service.analyticsService().ReadQuality(t.Context(), scope, operatortool.AnalyticsRequest{Limit: 10}, w)
+	if err != nil || got.Escapes != 2 || got.LandedVersions != 1 || got.Causes["infrastructure"] != 1 || got.Causes["missing_criterion"] != 1 || got.EscapePercent == nil || *got.EscapePercent != 100 {
+		t.Fatalf("quality read = %+v, error = %v", got, err)
 	}
 }

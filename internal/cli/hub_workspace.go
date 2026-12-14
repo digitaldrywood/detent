@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"crypto/rand"
 	"fmt"
 	"log/slog"
 	"os"
@@ -33,23 +34,18 @@ import (
 // capability in requires with a fresh heartbeat", and a request that names no
 // capability still gets `files` and `diff`. A runner that cannot serve files
 // would therefore be refused every claim it made, so it starts no lane and
-// never asks: the gate here is the same condition the heartbeat reports, so
-// the two can never disagree.
+// never asks.
 func workspaceLaneEnabled(capabilities workspacesession.Capabilities) bool {
 	return capabilities.Files
 }
 
-// workspaceLaneCapabilities is what this runner reports for workspace sessions
-// on its machine heartbeat, and the zero value when it runs no workspace lane.
-// The hub's claim gate reads the report from the enrolled runner's identity, so
-// a runner without an enrolled identity or without native projects could never
-// pass it: it reports nothing and starts no lane. The heartbeat report and the
-// lane start both read this, so the two can never disagree. Git is reported
-// only when every native project's worktree backend produces git worktrees,
-// because the report is one answer for the whole runner.
-func workspaceLaneCapabilities(ctx context.Context, cfg globalconfig.Config) workspacesession.Capabilities {
+// workspaceLaneCapabilities is what this runner can report once a workspace
+// lane is running. Git is reported only when every native project's worktree
+// backend produces git worktrees, because the report is one answer for the
+// whole runner.
+func workspaceLaneCapabilities(ctx context.Context, cfg globalconfig.Config, support workspacerunner.Support) workspacesession.Capabilities {
 	client := cfg.Client
-	capabilities := workspacerunner.Capabilities(workspacerunner.DefaultSupport())
+	capabilities := workspacerunner.Capabilities(support)
 	if strings.TrimSpace(client.IdentityFile) == "" || len(client.NativeProjects) == 0 || !workspaceLaneEnabled(capabilities) {
 		return workspacesession.Capabilities{}
 	}
@@ -91,10 +87,11 @@ type workspaceLaneScheduler interface {
 // holds a lease with that lease rather than a new one. Sharing the issue
 // lane's sessions would therefore hand the workspace lane a run's lease, so
 // the ids are both unique and visibly distinct.
-func workspaceSessionIDs(machineID tracker.MachineID, generation int64) func() (string, error) {
+func workspaceSessionIDs(machineID tracker.MachineID) func() (string, error) {
+	generation := rand.Text()
 	var counter atomic.Uint64
 	return func() (string, error) {
-		return fmt.Sprintf("%s-workspace-g%d-%d", machineID, generation, counter.Add(1)), nil
+		return fmt.Sprintf("%s-workspace-g%s-%d", machineID, generation, counter.Add(1)), nil
 	}
 }
 
@@ -104,11 +101,12 @@ func workspaceSessionIDs(machineID tracker.MachineID, generation int64) func() (
 // with a warning rather than failing the daemon: the workspace surfaces are an
 // addition to a runner whose real job is dispatch, and a misconfigured one
 // must not stop it from running.
-func newWorkspaceLanes(ctx context.Context, cfg globalconfig.Config, scheduling orchestrator.SchedulingSource, generation int64, logger *slog.Logger) []*workspacerunner.Lane {
+func newWorkspaceLanes(ctx context.Context, cfg globalconfig.Config, scheduling orchestrator.SchedulingSource, logger *slog.Logger, support workspacerunner.Support) []*workspacerunner.Lane {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	if !workspaceLaneEnabled(workspaceLaneCapabilities(ctx, cfg)) {
+	if strings.TrimSpace(cfg.Client.IdentityFile) == "" || len(cfg.Client.NativeProjects) == 0 ||
+		!workspaceLaneEnabled(workspacerunner.Capabilities(support)) {
 		return nil
 	}
 	scheduler, ok := scheduling.(workspaceLaneScheduler)
@@ -119,7 +117,7 @@ func newWorkspaceLanes(ctx context.Context, cfg globalconfig.Config, scheduling 
 	if machineID == "" {
 		return nil
 	}
-	sessionIDs := workspaceSessionIDs(machineID, generation)
+	sessionIDs := workspaceSessionIDs(machineID)
 	projects := project.ManagerConfigFromGlobal(cfg).Projects
 	lanes := make([]*workspacerunner.Lane, 0, len(cfg.Client.NativeProjects))
 	for name := range cfg.Client.NativeProjects {
@@ -128,7 +126,7 @@ func newWorkspaceLanes(ctx context.Context, cfg globalconfig.Config, scheduling 
 			logger.Warn("workspace.lane_skipped", "project_id", name, "reason", "no hub client for the project")
 			continue
 		}
-		lane, err := newWorkspaceLane(ctx, projects, name, native, machineID, sessionIDs, logger)
+		lane, err := newWorkspaceLane(ctx, projects, name, native, machineID, sessionIDs, logger, support)
 		if err != nil {
 			logger.Warn("workspace.lane_skipped", "project_id", name, "error", err)
 			continue
@@ -136,6 +134,12 @@ func newWorkspaceLanes(ctx context.Context, cfg globalconfig.Config, scheduling 
 		lanes = append(lanes, lane)
 	}
 	return lanes
+}
+
+func runWorkspaceLane(ctx context.Context, lane *workspacerunner.Lane, logger *slog.Logger) {
+	if err := lane.Run(ctx); err != nil && ctx.Err() == nil {
+		logger.Warn("workspace.lane_stopped", "error", err)
+	}
 }
 
 // newWorkspaceLane resolves one project's policy and worktree backend and
@@ -148,6 +152,7 @@ func newWorkspaceLane(
 	machineID tracker.MachineID,
 	sessionIDs func() (string, error),
 	logger *slog.Logger,
+	support workspacerunner.Support,
 ) (*workspacerunner.Lane, error) {
 	selected, found := workspaceLaneProject(projects, projectID)
 	if !found {
@@ -197,13 +202,13 @@ func newWorkspaceLane(
 	return workspacerunner.NewLane(workspacerunner.LaneConfig{
 		Claimer:  claimer,
 		Hub:      claimer.Native(),
-		Worktree: &workspacerunner.GitWorktree{Backend: backend, ProjectID: projectID, Resolve: claimer.RunIdentifier},
+		Worktree: &workspacerunner.GitWorktree{Backend: backend, ProjectID: projectID, NativeScope: workspace.AttemptWorkspace{Organization: string(native.OrganizationID()), Project: string(native.ProjectID())}, Resolve: claimer.RunIdentifier},
 		Logger:   logger,
 		Hostname: hostname,
 		// The same Support the heartbeat reports (hub_client.go), so the
 		// capability the hub gates a claim on and the one this lane's sessions
 		// bind with can never disagree.
-		Support: workspacerunner.DefaultSupport(),
+		Support: support,
 		Shell:   workflow.Config.Hooks.Shell,
 		// The reporter turns a run nobody watched into a row somebody can read.
 		Reporter: workspaceActionRunReporter{native: claimer.Native()},
@@ -232,14 +237,4 @@ func workspaceLaneProject(projects []globalconfig.Project, projectID string) (gl
 		}
 	}
 	return globalconfig.Project{}, false
-}
-
-// runWorkspaceLane runs one lane until ctx is cancelled. A lane that stops on
-// its own is a bug rather than a shutdown, so it is logged; the caller waits
-// for this to return before the process exits, which is what gives every open
-// workspace the chance to unbind instead of timing out unreachable.
-func runWorkspaceLane(ctx context.Context, lane *workspacerunner.Lane, logger *slog.Logger) {
-	if err := lane.Run(ctx); err != nil && ctx.Err() == nil {
-		logger.Warn("workspace.lane_stopped", "error", err)
-	}
 }

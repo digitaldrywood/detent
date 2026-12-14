@@ -22,6 +22,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/policy"
 	"github.com/digitaldrywood/detent/internal/project"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
+	commandshell "github.com/digitaldrywood/detent/internal/shell"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
@@ -85,6 +86,32 @@ func (p *runnerProjects) reportedProblems() []runnerauth.Problem {
 		problems = append(problems, problem)
 	}
 	return problems
+}
+
+func (p *runnerProjects) recordSetupProblem(name string, checks runnerauth.LocalChecks, err error) {
+	delete(p.problems, name)
+	if err == nil {
+		return
+	}
+	problem := runnerauth.NewProblem("settings_invalid")
+	problem.ProjectID = p.cfg.Client.NativeProjects[name]
+	problem.Subject = "checkout"
+	problem.ErrorOutput = err.Error()
+	problem.ReportedAt = time.Now()
+	if checks.CheckoutMessage != "" {
+		problem.Message, problem.FixHint = checks.CheckoutMessage, checks.CheckoutFix
+	}
+	if checks.ConfigurationMessage != "" {
+		problem.Message = checks.ConfigurationMessage
+	}
+	if checks.ConfigurationFix != "" {
+		problem.FixHint = checks.ConfigurationFix
+	}
+	if p.problems == nil {
+		p.problems = make(map[string]runnerauth.Problem)
+	}
+	p.problems[name] = runnerauth.SanitizeProblem(problem)
+	p.logger.Warn("prepare assigned runner project failed", "project", name, "attribution", "instance", "error", err)
 }
 
 func (p *runnerProjects) prepareConfiguration(ctx context.Context, cfg globalconfig.Config, name string) error {
@@ -248,7 +275,12 @@ func (p *runnerProjects) refresh(ctx context.Context, scheduler *hubclient.Sched
 	}
 	p.lastRefresh = time.Now()
 	if p.cfg.Client.IdentityFile == "" {
-		return nil
+		p.syncRuntimeLocked()
+		cfg := p.cfg
+		previous := maps.Clone(p.checks)
+		p.mu.Unlock()
+		locked = false
+		return p.refreshTokenProjectChecks(ctx, scheduler, cfg, previous)
 	}
 	for _, id := range p.cfg.Client.NativeProjects {
 		native, err := p.client.Native(tracker.OrganizationID(p.cfg.Client.OrganizationID), tracker.ProjectID(id))
@@ -343,7 +375,8 @@ func (p *runnerProjects) refresh(ctx context.Context, scheduler *hubclient.Sched
 			if previous.Setup == "passed" {
 				setup = "passed"
 			}
-			p.checks[selected.ID] = runnerauth.LocalChecks{Checkout: "running", Configuration: "pending", Setup: setup, Doctor: "pending", Provider: "pending"}
+			p.checks[selected.ID] = runnerauth.LocalChecks{Checkout: "running", Configuration: "pending", Setup: setup, Doctor: "pending", Provider: "pending",
+				BackendSignIn: previous.BackendSignIn, ProviderAt: previous.ProviderAt}
 			continue
 		}
 		select {
@@ -354,28 +387,22 @@ func (p *runnerProjects) refresh(ctx context.Context, scheduler *hubclient.Sched
 				p.observed = make(map[string]time.Time)
 			}
 			p.observed[selected.ID] = time.Now()
-			p.checks[selected.ID] = run.checks
-			delete(p.problems, selected.ID)
-			changed = changed || !reflect.DeepEqual(previous, run.checks)
-			if run.err != nil {
-				problem := runnerauth.NewProblem("settings_invalid")
-				problem.ProjectID = p.cfg.Client.NativeProjects[selected.ID]
-				problem.Subject = "checkout"
-				problem.ErrorOutput = run.err.Error()
-				problem.ReportedAt = time.Now()
-				if run.checks.CheckoutMessage != "" {
-					problem.Message, problem.FixHint = run.checks.CheckoutMessage, run.checks.CheckoutFix
-				}
-				if p.problems == nil {
-					p.problems = make(map[string]runnerauth.Problem)
-				}
-				p.problems[selected.ID] = runnerauth.SanitizeProblem(problem)
-				p.logger.Warn("prepare assigned runner project failed", "project", selected.ID, "attribution", "instance", "error", run.err)
+			checks := run.checks
+			if checks.ProviderAt.IsZero() {
+				checks.BackendSignIn = previous.BackendSignIn
+				checks.ProviderAt = previous.ProviderAt
 			}
+			p.checks[selected.ID] = checks
+			changed = changed || !reflect.DeepEqual(previous, checks)
+			p.recordSetupProblem(selected.ID, run.checks, run.err)
 		default:
 			run.mu.Lock()
 			if run.snapshot.Checkout != "" {
 				snapshot := run.snapshot
+				if snapshot.ProviderAt.IsZero() {
+					snapshot.BackendSignIn = previous.BackendSignIn
+					snapshot.ProviderAt = previous.ProviderAt
+				}
 				if previous.Setup == "passed" && snapshot.Setup == "pending" {
 					snapshot.Setup = "passed"
 				}
@@ -411,9 +438,40 @@ func (p *runnerProjects) refresh(ctx context.Context, scheduler *hubclient.Sched
 	}
 	p.mu.Unlock()
 	locked = false
+	if p.runtime != nil {
+		projectsChanged := len(registered.Projects) != len(current.Projects) || (len(current.Projects) > 0 && !reflect.DeepEqual(registered.Projects, current.Projects))
+		changed = projectsChanged || !maps.Equal(registered.Client.NativeProjects, current.Client.NativeProjects)
+	}
 	if changed && p.apply != nil {
 		return p.apply(ctx, current)
 	}
+	return nil
+}
+
+func (p *runnerProjects) refreshTokenProjectChecks(ctx context.Context, scheduler *hubclient.Scheduler, cfg globalconfig.Config, previous map[string]runnerauth.LocalChecks) error {
+	reports := make(map[string]runnerauth.LocalChecks, len(cfg.Client.NativeProjects))
+	projects := make(map[string]tracker.ProjectID, len(cfg.Client.NativeProjects))
+	for name, id := range cfg.Client.NativeProjects {
+		projects[name] = tracker.ProjectID(id)
+		checks, observed := previous[name]
+		if observed && checks.Configuration == "passed" {
+			if _, workflow, _, err := resolveRunnerProjectPolicy(ctx, cfg, name); err == nil {
+				collectRunnerProviderChecks(ctx, workflow.Config, probeRunnerProviderAuth, &checks)
+				reports[name] = checks
+				continue
+			}
+		}
+		setup := checks.Setup
+		checks = runnerProjectLocalChecks(ctx, cfg, name)
+		checks.Setup = setup
+		reports[name] = checks
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if err := scheduler.SetNativeProjects(tracker.OrganizationID(cfg.Client.OrganizationID), projects, reports); err != nil {
+		return err
+	}
+	p.checks = reports
 	return nil
 }
 
@@ -576,7 +634,7 @@ func runnerProjectsForIdentity(ctx context.Context, cfg globalconfig.Config, cli
 			name = retainedName
 			cfg.Client.NativeProjects[name] = string(id)
 		}
-		selected := globalconfig.Project{ID: name, Workflow: filepath.Join(workdir, "WORKFLOW.md"), WorkflowRef: "origin/HEAD", Workdir: workdir, Weight: 1, GlobalCache: cfg.Global.Cache.Normalized()}
+		selected := globalconfig.Project{ID: name, Paused: true, Workflow: filepath.Join(workdir, "WORKFLOW.md"), WorkflowRef: "origin/HEAD", Workdir: workdir, Weight: 1, GlobalCache: cfg.Global.Cache.Normalized()}
 		if configured, ok := configuredRunnerWorkflow(locations, name, workdir); ok {
 			selected.Workflow, selected.WorkflowRef = configured.Workflow, configured.WorkflowRef
 		}
@@ -588,6 +646,39 @@ func runnerProjectsForIdentity(ctx context.Context, cfg globalconfig.Config, cli
 			if err := prepareRunnerCheckout(ctx, selected, cloneURL); err != nil {
 				slog.Error("runner project setup failed", "runner_id", identity.RunnerID, "project_id", id, "attribution", "instance", "error", err)
 				continue
+			}
+		}
+		if client.Enrollment() != nil {
+			if desired := client.CurrentProjectConfiguration(id); desired != nil {
+				if !desired.Registered {
+					continue
+				}
+				selected.Paused = desired.Paused
+				preserved := false
+				if !desired.Applied {
+					for _, prev := range previous {
+						if prev.ID == selected.ID {
+							if prev.GlobalWorker.AllowLocalBinding != nil {
+								selected.GlobalWorker.AllowLocalBinding = new(*prev.GlobalWorker.AllowLocalBinding)
+							}
+							preserved = true
+							break
+						}
+					}
+				}
+				if !preserved && selected.GlobalWorker.AllowLocalBinding == nil {
+					selected.GlobalWorker.AllowLocalBinding = new(desired.AllowLocalBinding)
+				}
+			} else {
+				for _, prev := range previous {
+					if prev.ID == selected.ID {
+						selected.Paused = prev.Paused
+						if prev.GlobalWorker.AllowLocalBinding != nil {
+							selected.GlobalWorker.AllowLocalBinding = new(*prev.GlobalWorker.AllowLocalBinding)
+						}
+						break
+					}
+				}
 			}
 		}
 		cfg.Projects = append(cfg.Projects, selected)
@@ -636,7 +727,7 @@ func runnerProjectCheckout(ctx context.Context, root, name, repository string, r
 		}
 		cmd := exec.CommandContext(ctx, "git", "config", "--get", "remote.origin.url")
 		cmd.Dir = candidate
-		remote, err := cmd.Output()
+		remote, err := commandshell.CommandOutput(ctx, cmd, false)
 		if err != nil {
 			continue
 		}

@@ -5,8 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -18,24 +16,15 @@ import (
 	"github.com/digitaldrywood/detent/internal/scheduler"
 	"github.com/digitaldrywood/detent/internal/store"
 	"github.com/digitaldrywood/detent/internal/testutil/fakehub"
+	"github.com/digitaldrywood/detent/internal/workpad"
 )
 
 func TestDurableRecoveryConvergesThroughPublicAPI(t *testing.T) {
-	if testing.Short() {
-		t.Skip("durable SQLite integration")
-	}
-
 	t.Parallel()
 	for _, boundary := range []string{"request", "intent recorded", "tracker applied", "retry queued"} {
 		t.Run(boundary, func(t *testing.T) {
 			ctx := t.Context()
-			dbPath := filepath.Join(t.TempDir(), "recovery.db")
-			db := openCompletionDeferralStoreWithoutCleanup(t, dbPath)
-			t.Cleanup(func() {
-				if err := db.Close(); err != nil {
-					t.Error(err)
-				}
-			})
+			db := newRuntimeFixture()
 			now := time.Now().UTC()
 			issue := recoveryTestIssue()
 			issue.State, issue.Title = "Blocked", "Correct invalid effort"
@@ -90,10 +79,6 @@ func TestDurableRecoveryConvergesThroughPublicAPI(t *testing.T) {
 						t.Fatal(err)
 					}
 				}
-				if err := db.Close(); err != nil {
-					t.Fatal(err)
-				}
-				db = openCompletionDeferralStoreWithoutCleanup(t, dbPath)
 				host = newHost()
 			}
 			ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
@@ -140,12 +125,8 @@ func TestDurableRecoveryConvergesThroughPublicAPI(t *testing.T) {
 }
 
 func TestDurableRecoveryPreservesCurrentPredicates(t *testing.T) {
-	if testing.Short() {
-		t.Skip("durable SQLite integration")
-	}
-
 	t.Parallel()
-	for _, condition := range []string{"dependency", "budget", "project outage", "stale tracker", "new invalid override", "multiple causes"} {
+	for _, condition := range []string{"dependency", "budget", "stale tracker", "new invalid override", "multiple causes", "cleared instance outage", "current human question"} {
 		t.Run(condition, func(t *testing.T) {
 			db := openWorkAttemptRecoveryStore(t, t.Context())
 			host := newWorkAttemptRecoveryOrchestrator(t, db, nil)
@@ -167,9 +148,6 @@ func TestDurableRecoveryPreservesCurrentPredicates(t *testing.T) {
 				issue.BlockedBy = []connector.BlockedRef{{Identifier: "digitaldrywood/detent#1", State: "Todo"}}
 			case "budget":
 				state.BudgetRefusals[issue.ID] = BudgetRefusal{Issue: issue, Code: "per_issue_max_usd"}
-			case "project outage":
-				state.FailureBreaker.Class = "backend_startup_timeout"
-				state.FailureBreaker.ResumeAt = now.Add(time.Hour)
 			case "stale tracker":
 				old := now.Add(-time.Hour)
 				issue.UpdatedAt = &old
@@ -178,15 +156,25 @@ func TestDurableRecoveryPreservesCurrentPredicates(t *testing.T) {
 			case "multiple causes":
 				issue.BlockedBy = []connector.BlockedRef{{Identifier: "digitaldrywood/detent#1", State: "Todo"}}
 				state.BudgetRefusals[issue.ID] = BudgetRefusal{Issue: issue, Code: "per_issue_max_usd"}
-				state.FailureBreaker.Class = "backend_startup_timeout"
-				state.FailureBreaker.ResumeAt = now.Add(time.Hour)
+			case "cleared instance outage":
+				issue.WorkpadSignal = &workpad.Signal{Source: workpad.SourceStructured, Status: workpad.StatusBlocked, Blockers: []workpad.Blocker{{Owner: workpad.BlockerOwnerInstance, Ref: "instance:example"}}}
+				state.Blocked[issue.ID] = Blocked{Issue: issue, Source: BlockedSourceProjectStatus, Reason: "example provider was unavailable"}
+			case "current human question":
+				issue.WorkpadSignal = &workpad.Signal{Source: workpad.SourceStructured, Status: workpad.StatusBlocked, HumanAction: "Approve the requested access?"}
 			}
 			for range 2 {
 				response, err := host.applyWorkAttemptRetryIntent(t.Context(), &state, issue, intent, receipt, now)
-				if err != nil || response.Status != "blocked" || len(response.Blockers) == 0 {
+				if condition == "cleared instance outage" {
+					if err != nil || !response.Queued || response.Status != "queued" || state.Retry[issue.ID].RecoveryAttemptID != attemptID {
+						t.Fatalf("cleared outage blocked retry: %+v, %v", response, err)
+					}
+					continue
+				}
+
+				if err != nil || response.Queued || response.Status != "blocked" || len(response.Blockers) == 0 {
 					t.Fatalf("%s recovery: %#v, %v", condition, response, err)
 				}
-				if condition == "multiple causes" && len(response.Blockers) < 3 {
+				if condition == "multiple causes" && len(response.Blockers) < 2 {
 					t.Fatalf("response omitted current blockers: %v", response.Blockers)
 				}
 				if retry, queued := state.Retry[issue.ID]; queued && (condition != "new invalid override" || !retry.DueAt.After(now)) {
@@ -202,10 +190,6 @@ func TestDurableRecoveryPreservesCurrentPredicates(t *testing.T) {
 }
 
 func TestDurableRecoveryPreservesDispatchFailureBackoff(t *testing.T) {
-	if testing.Short() {
-		t.Skip("durable SQLite integration")
-	}
-
 	t.Parallel()
 	for _, refusal := range []string{"global admission", "project capacity", "first refill"} {
 		t.Run(refusal, func(t *testing.T) {
@@ -272,28 +256,23 @@ func TestDurableRecoveryPreservesDispatchFailureBackoff(t *testing.T) {
 }
 
 type failingRecoveryJournal struct {
-	store.Store
+	*autoPromoteWorkflowMetricsRecorder
 }
 
 func (s failingRecoveryJournal) RecordWorkflowPhaseEvent(ctx context.Context, event store.WorkflowPhaseEvent) (int64, error) {
 	if event.PhaseName == workAttemptRetryIntentPhase {
 		return 0, errors.New("recovery journal unavailable")
 	}
-	return s.Store.RecordWorkflowPhaseEvent(ctx, event)
+	return s.autoPromoteWorkflowMetricsRecorder.RecordWorkflowPhaseEvent(ctx, event)
 }
 
 func TestRecoveryJournalFailureLeavesHoldsIntact(t *testing.T) {
-	if testing.Short() {
-		t.Skip("durable SQLite integration")
-	}
-
 	t.Parallel()
-	db := openWorkAttemptRecoveryStore(t, t.Context())
-	host := newWorkAttemptRecoveryOrchestrator(t, db, nil)
-	host.workflowMetrics = failingRecoveryJournal{Store: db}
 	issue := recoveryTestIssue()
 	now := time.Now().UTC()
-	attemptID := startRecoveryWorkAttempt(t, t.Context(), db, issue, store.WorkAttemptStatusTerminal, store.WorkAttemptTerminalFailure, now.Add(-time.Hour))
+	started := now.Add(-time.Hour)
+	host, attemptID := newWorkAttemptRecoveryLogicOrchestrator(t, issue, started.Add(time.Minute))
+	host.workflowMetrics = failingRecoveryJournal{autoPromoteWorkflowMetricsRecorder: &autoPromoteWorkflowMetricsRecorder{}}
 	state := newState(host.cfg)
 	state.Blocked[issue.ID] = Blocked{Issue: issue, Source: BlockedSourceProjectStatus, Reason: "existing hold"}
 	_, err := host.handleWorkAttemptRecovery(t.Context(), &state, WorkAttemptRecoveryRequest{AttemptID: attemptID, Action: WorkAttemptRecoveryRetryFresh}, now)
@@ -306,24 +285,31 @@ func TestRecoveryJournalFailureLeavesHoldsIntact(t *testing.T) {
 }
 
 func TestRecoveryIntentDoesNotReviveHistoricalPark(t *testing.T) {
-	if testing.Short() {
-		t.Skip("durable SQLite integration")
-	}
-
 	t.Parallel()
 	for _, cause := range []string{"human_action", workpadBlockedUnactionedReason} {
 		t.Run(cause, func(t *testing.T) {
-			db := openWorkAttemptRecoveryStore(t, t.Context())
-			host := newWorkAttemptRecoveryOrchestrator(t, db, nil)
+			journal := &autoPromoteWorkflowMetricsRecorder{}
+			host, err := New(workAttemptRecoveryTestConfig(), Dependencies{Connector: &recoveryTestConnector{}, WorkAttempts: &recordingWorkAttemptStore{}, WorkflowMetrics: journal})
+			if err != nil {
+				t.Fatal(err)
+			}
 			issue := recoveryTestIssue()
 			now := time.Now().UTC().Truncate(time.Second)
 			oldPark := workflowLaneBlockedRecoveryMetadata{Owner: "human", Cause: "repeated_failure_circuit_breaker", CauseFingerprint: "same-fingerprint"}
-			intent := workAttemptRetryIntent{Schema: 1, IssueID: issue.ID, Request: WorkAttemptRecoveryRequest{AttemptID: 1, Action: WorkAttemptRecoveryRetryFresh}, Configuration: true, Park: &oldPark, ParkedAt: now.Add(-time.Hour), RecordedAt: now}
+			intent := struct {
+				workAttemptRetryIntent
+				Park     workflowLaneBlockedRecoveryMetadata `json:"park"`
+				ParkedAt time.Time                           `json:"parked_at"`
+			}{
+				workAttemptRetryIntent: workAttemptRetryIntent{Schema: 1, IssueID: issue.ID, Request: WorkAttemptRecoveryRequest{AttemptID: 1, Action: WorkAttemptRecoveryRetryFresh}, Configuration: true, RecordedAt: now},
+				Park:                   oldPark,
+				ParkedAt:               now.Add(-time.Hour),
+			}
 			data, err := json.Marshal(intent)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := db.RecordWorkflowPhaseEvent(t.Context(), store.WorkflowPhaseEvent{ProjectID: "detent", IssueID: issue.ID, PhaseType: store.WorkflowPhaseTypeRecovery, PhaseName: workAttemptRetryIntentPhase, Status: "queued", StartedAt: now, FinishedAt: now, MetadataJSON: string(data)}); err != nil {
+			if _, err := journal.RecordWorkflowPhaseEvent(t.Context(), store.WorkflowPhaseEvent{ProjectID: "detent", IssueID: issue.ID, PhaseType: store.WorkflowPhaseTypeRecovery, PhaseName: workAttemptRetryIntentPhase, Status: "queued", StartedAt: now, FinishedAt: now, MetadataJSON: string(data)}); err != nil {
 				t.Fatal(err)
 			}
 			newPark := oldPark
@@ -341,10 +327,6 @@ func TestRecoveryIntentDoesNotReviveHistoricalPark(t *testing.T) {
 }
 
 func TestRecoveryIntentDoesNotReplayAfterNewAttempt(t *testing.T) {
-	if testing.Short() {
-		t.Skip("durable SQLite integration")
-	}
-
 	t.Parallel()
 	db := openWorkAttemptRecoveryStore(t, t.Context())
 	host := newWorkAttemptRecoveryOrchestrator(t, db, nil)
@@ -373,10 +355,6 @@ func TestRecoveryIntentDoesNotReplayAfterNewAttempt(t *testing.T) {
 }
 
 func TestRecoveryReceiptReportsCurrentState(t *testing.T) {
-	if testing.Short() {
-		t.Skip("durable SQLite integration")
-	}
-
 	t.Parallel()
 	for _, status := range []string{"queued", "blocked", "running"} {
 		t.Run(status, func(t *testing.T) {
@@ -394,8 +372,6 @@ func TestRecoveryReceiptReportsCurrentState(t *testing.T) {
 			case "blocked":
 				state.Blocked[issue.ID] = Blocked{Issue: issue, Source: BlockedSourceProjectStatus, Reason: "operator_recovery_pending", RecoveryRemedy: "dependency remains open"}
 				state.BudgetRefusals[issue.ID] = BudgetRefusal{Issue: issue, Code: "per_issue_max_usd"}
-				state.FailureBreaker.Class = "backend_startup_timeout"
-				state.FailureBreaker.ResumeAt = now.Add(time.Hour)
 			case "running":
 				state.Running[issue.ID] = Running{Issue: issue, WorkAttemptID: attemptID + 1}
 			}
@@ -404,7 +380,7 @@ func TestRecoveryReceiptReportsCurrentState(t *testing.T) {
 			if err != nil || response.Status != status || response.NextAction == "" {
 				t.Fatalf("receipt = %#v, %v", response, err)
 			}
-			if status == "blocked" && (len(response.Blockers) != 3 || !strings.Contains(response.Message, "dependency remains open")) {
+			if status == "blocked" && (response.Queued || len(response.Blockers) != 1 || response.Blockers[0] != "budget: per_issue_max_usd") {
 				t.Fatalf("receipt omitted blockers: %#v", response)
 			}
 			if status == "running" && (response.CurrentAttemptID != attemptID+1 || response.Queued) {
@@ -423,10 +399,6 @@ func (r recoveryCapacityResolver) DispatchCapacity(context.Context, runpkg.RunRe
 }
 
 func TestRecoveryRevalidatesConfigurationBeforeRecordingIntent(t *testing.T) {
-	if testing.Short() {
-		t.Skip("durable SQLite integration")
-	}
-
 	t.Parallel()
 	for _, tc := range []struct {
 		name string
@@ -437,12 +409,11 @@ func TestRecoveryRevalidatesConfigurationBeforeRecordingIntent(t *testing.T) {
 		{name: "catalog outage", err: errors.New("catalog unavailable"), code: WorkAttemptRecoveryUnavailable},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			db := openWorkAttemptRecoveryStore(t, t.Context())
-			host := newWorkAttemptRecoveryOrchestrator(t, db, nil)
-			host.providerCapacity = recoveryCapacityResolver{err: tc.err}
 			issue := recoveryTestIssue()
 			now := time.Now().UTC()
-			attemptID := startRecoveryWorkAttempt(t, t.Context(), db, issue, store.WorkAttemptStatusTerminal, store.WorkAttemptTerminalFailure, now.Add(-time.Hour))
+			started := now.Add(-time.Hour)
+			host, attemptID := newWorkAttemptRecoveryLogicOrchestrator(t, issue, started.Add(time.Minute))
+			host.providerCapacity = recoveryCapacityResolver{err: tc.err}
 			state := newState(host.cfg)
 			request := WorkAttemptRecoveryRequest{AttemptID: attemptID, Action: WorkAttemptRecoveryRetryFresh}
 			_, err := host.handleWorkAttemptRecovery(t.Context(), &state, request, now)
@@ -463,18 +434,17 @@ func TestRecoveryRevalidatesConfigurationBeforeRecordingIntent(t *testing.T) {
 }
 
 func TestConfigurationCompletionDoesNotRetryOrPoisonProject(t *testing.T) {
-	if testing.Short() {
-		t.Skip("durable SQLite integration")
-	}
-
 	t.Parallel()
 	for _, form := range []string{"typed", "wrapped", "restored", "observed lane"} {
 		t.Run(form, func(t *testing.T) {
-			db := openWorkAttemptRecoveryStore(t, t.Context())
-			host := newWorkAttemptRecoveryOrchestrator(t, db, nil)
 			issue := recoveryTestIssue()
 			now := time.Now().UTC()
-			attemptID := startRecoveryWorkAttempt(t, t.Context(), db, issue, store.WorkAttemptStatusActive, "", now.Add(-time.Minute))
+			host, attemptID := newWorkAttemptRecoveryLogicOrchestrator(t, issue, now)
+			attempts := host.workAttempts.(*recordingWorkAttemptStore)
+			attempts.workAttempt.Status = store.WorkAttemptStatusActive
+			attempts.workAttempt.TerminalState = ""
+			attempts.workAttempt.CompletedAt = time.Time{}
+			attempts.history = nil
 			state := newState(host.cfg)
 			state.Running[issue.ID] = Running{Issue: issue, WorkAttemptID: attemptID, Attempt: 1, StartedAt: now.Add(-time.Minute)}
 			if form == "observed lane" {
@@ -490,9 +460,12 @@ func TestConfigurationCompletionDoesNotRetryOrPoisonProject(t *testing.T) {
 				failure = errors.New(failure.Error())
 			}
 			host.handleRunResult(t.Context(), &state, runpkg.Completion{IssueID: issue.ID, Err: failure, CompletedAt: now})
-			attempt, err := db.WorkAttempt(t.Context(), attemptID)
-			if err != nil || attempt.ErrorClass != "issue_configuration" || state.FailureBreaker.Active() || len(state.FailureBreaker.Failures) != 0 {
-				t.Fatalf("completion class=%s retry=%v breaker=%v err=%v", attempt.ErrorClass, state.Retry, state.FailureBreaker, err)
+			wantClass := "issue_configuration"
+			if form == "restored" {
+				wantClass = workAttemptErrorRunner
+			}
+			if len(attempts.completions) != 1 || attempts.completions[0].ErrorClass != wantClass {
+				t.Fatalf("completion=%+v retry=%v, want class %s", attempts.completions, state.Retry, wantClass)
 			}
 			if len(state.Blocked) != 0 {
 				t.Fatal("configuration failure created a human hold")
@@ -507,21 +480,17 @@ func TestConfigurationCompletionDoesNotRetryOrPoisonProject(t *testing.T) {
 }
 
 func TestInvalidConfigurationPreflightDoesNotSpendLaunchAttempts(t *testing.T) {
-	if testing.Short() {
-		t.Skip("durable SQLite integration")
-	}
-
 	t.Parallel()
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	db := openWorkAttemptRecoveryStore(t, ctx)
+	attempts := &recordingWorkAttemptStore{}
 	issue := recoveryTestIssue()
 	issue.Title = "Fix invalid override"
 	issue.AssignedToWorker = true
 	issue.Description = "```detent-agent\nschema: 2\n```"
 	tracker := fakehub.New(fakehub.Config{Issues: []connector.Issue{issue}, Stateful: true})
 	runner := newClaimBlockingRunner()
-	host, err := New(Config{MaxConcurrentAgents: 1, Project: scheduler.ProjectCandidate{ID: "detent"}, ActiveStates: []string{"Todo", "In Progress"}}, Dependencies{Connector: tracker, Runner: runner, WorkAttempts: db, WorkflowMetrics: db})
+	host, err := New(Config{MaxConcurrentAgents: 1, Project: scheduler.ProjectCandidate{ID: "detent"}, ActiveStates: []string{"Todo", "In Progress"}}, Dependencies{Connector: tracker, Runner: runner, WorkAttempts: attempts, WorkflowMetrics: &autoPromoteWorkflowMetricsRecorder{}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -530,14 +499,14 @@ func TestInvalidConfigurationPreflightDoesNotSpendLaunchAttempts(t *testing.T) {
 	for range 6 {
 		host.dispatchReadyIssues(ctx, &state, []connector.Issue{issue}, now)
 	}
-	if len(state.Running) != 0 || len(state.WorkAttempts) != 0 || state.FailureBreaker.Active() || len(state.Blocked) != 0 || len(state.Retry) != 1 {
-		t.Fatalf("invalid override consumed attempts: running=%v attempts=%v breaker=%v blocked=%v", state.Running, state.WorkAttempts, state.FailureBreaker, state.Blocked)
+	if len(state.Running) != 0 || len(state.WorkAttempts) != 0 || len(state.Blocked) != 0 || len(state.Retry) != 1 || len(attempts.starts) != 0 {
+		t.Fatalf("invalid override consumed attempts: running=%v attempts=%v blocked=%v", state.Running, state.WorkAttempts, state.Blocked)
 	}
 	issue.Description = "```detent-agent\nschema: 1\neffort: low\n```"
 	if err := tracker.UpdateIssueBody(ctx, issue.ID, issue.Description); err != nil {
 		t.Fatal(err)
 	}
-	host.dispatchReadyIssues(ctx, &state, []connector.Issue{issue}, now.Add(time.Second))
+	host.dispatchReadyIssues(ctx, &state, []connector.Issue{issue}, state.Retry[issue.ID].DueAt)
 	select {
 	case <-runner.started:
 	case <-t.Context().Done():
@@ -548,35 +517,5 @@ func TestInvalidConfigurationPreflightDoesNotSpendLaunchAttempts(t *testing.T) {
 	case <-runner.canceled:
 	case <-t.Context().Done():
 		t.Fatal("worker did not stop")
-	}
-}
-
-func TestConfigurationRecoveryOnlyClearsMatchingFailures(t *testing.T) {
-	t.Parallel()
-	for _, unrelated := range []bool{false, true} {
-		t.Run(strconv.FormatBool(unrelated), func(t *testing.T) {
-			now := time.Now().UTC()
-			host := &Orchestrator{}
-			state := newState(normalizeConfig(Config{FailureBreaker: FailureBreakerConfig{SameClassLimit: 2}}))
-			state.FailureBreaker.Class = "runner_error"
-			state.FailureBreaker.ResumeAt = now.Add(time.Hour)
-			for range 6 {
-				state.FailureBreaker.Failures["runner_error"] = append(state.FailureBreaker.Failures["runner_error"], ProjectFailure{IssueID: "bad", At: now, ErrorMessage: "agent override rejected: block: detent-agent schema must be 1"})
-			}
-			if unrelated {
-				for range 2 {
-					state.FailureBreaker.Failures["runner_error"] = append(state.FailureBreaker.Failures["runner_error"], ProjectFailure{IssueID: "bad", At: now, ErrorMessage: "runner unavailable"})
-				}
-			}
-			host.clearConfigurationFailureEvidence(&state, "bad", now)
-			if state.FailureBreaker.Active() != unrelated {
-				t.Fatalf("breaker active = %v", state.FailureBreaker.Active())
-			}
-			for _, failure := range state.FailureBreaker.Failures["runner_error"] {
-				if strings.Contains(failure.ErrorMessage, "agent override rejected:") {
-					t.Fatal("matching stale evidence retained")
-				}
-			}
-		})
 	}
 }

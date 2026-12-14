@@ -18,15 +18,43 @@ type localProcessSessions struct {
 	fakeSessionStore
 	processes map[int64]store.WorkerProcess
 	reaped    map[int64]int
+	roles     map[int64]string
 }
 
-func (s *localProcessSessions) StartSession(context.Context, store.SessionStart) (int64, error) {
+func (s *localProcessSessions) StartSession(_ context.Context, start store.SessionStart) (int64, error) {
 	s.sessionID++
+	if s.roles == nil {
+		s.roles = make(map[int64]string)
+	}
+	s.roles[s.sessionID] = start.AgentRole
+	if start.Worker != nil && (start.Worker.PID > 0 || (start.Worker.CleanupRoot != "" && start.Worker.CleanupPath != "")) {
+		if s.processes == nil {
+			s.processes = make(map[int64]store.WorkerProcess)
+		}
+		s.processes[s.sessionID] = store.WorkerProcess{
+			Role:                  start.AgentRole,
+			SessionID:             s.sessionID,
+			WorkerProcessIdentity: start.Worker.WorkerProcessIdentity,
+			CleanupRoot:           start.Worker.CleanupRoot,
+			CleanupPath:           start.Worker.CleanupPath,
+		}
+	}
 	return s.sessionID, nil
 }
 
+func (s *localProcessSessions) FinishSession(ctx context.Context, id int64, finish store.SessionFinish) error {
+	if finish.Reap != nil {
+		if s.reaped == nil {
+			s.reaped = make(map[int64]int)
+		}
+		s.reaped[id]++
+		delete(s.processes, id)
+	}
+	return s.fakeSessionStore.FinishSession(ctx, id, finish)
+}
+
 func (s *localProcessSessions) UpdateSessionWorkerProcess(_ context.Context, id int64, process store.WorkerProcessRegistration) error {
-	s.processes[id] = store.WorkerProcess{SessionID: id, WorkerProcessIdentity: process.WorkerProcessIdentity, CleanupRoot: process.CleanupRoot, CleanupPath: process.CleanupPath}
+	s.processes[id] = store.WorkerProcess{Role: s.roles[id], SessionID: id, WorkerProcessIdentity: process.WorkerProcessIdentity, CleanupRoot: process.CleanupRoot, CleanupPath: process.CleanupPath}
 	return nil
 }
 
@@ -40,6 +68,7 @@ func (s *localProcessSessions) ListActiveWorkerProcesses(context.Context) ([]sto
 
 func (s *localProcessSessions) MarkSessionWorkerProcessReaped(_ context.Context, id int64, _ store.WorkerProcessReap) error {
 	s.reaped[id]++
+	delete(s.processes, id)
 	return nil
 }
 
@@ -120,10 +149,10 @@ func TestLocalSessionProcessOwnership(t *testing.T) {
 	t.Setenv("TMP", controllerTemp)
 	t.Setenv("TEMP", controllerTemp)
 	recorded := sessions.processes[1]
-	if _, err := workspace.ReapWorkerArtifactProcesses(t.Context(), recorded.CleanupRoot, recorded.CleanupPath, time.Millisecond); err != nil {
+	if _, err := workspace.ReapWorkerArtifactProcesses(workspace.WithProcessSource(t.Context(), emptyProcessSource), recorded.CleanupRoot, recorded.CleanupPath, time.Millisecond); err != nil {
 		t.Fatalf("controller could not reap child scratch: %v", err)
 	}
-	if err := workspace.CleanupOwnedPath(recorded.CleanupRoot, recorded.CleanupPath); err != nil {
+	if err := workspace.CleanupOwnedPath(t.Context(), recorded.CleanupRoot, recorded.CleanupPath); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(scratch); !os.IsNotExist(err) {

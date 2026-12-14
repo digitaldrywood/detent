@@ -5,7 +5,10 @@ import (
 	"time"
 )
 
-const waitPollInterval = 5 * time.Millisecond
+const (
+	waitPollInterval = 5 * time.Millisecond
+	maxWaitDuration  = 2 * time.Minute
+)
 
 // TB is the part of testing.TB the wait helpers use; *testing.T and
 // *testing.B satisfy it.
@@ -19,9 +22,10 @@ type deadliner interface {
 	Deadline() (time.Time, bool)
 }
 
-// WaitContext returns ctx bounded by the go test -timeout deadline, ending
-// shortly before the binary's timeout panic so a waiting test can still report
-// its own failure message. It never adds a fixed wall-clock budget. A Cleanup
+// WaitContext returns ctx bounded by the go test -timeout deadline (capped at
+// maxWaitDuration so a wedged async condition fails fast instead of hanging for
+// the whole package timeout). Inside a testing/synctest bubble it returns ctx
+// unchanged so fake time and bubble deadlock detection govern. A Cleanup
 // function passes context.Background(), because t.Context() has already ended.
 func WaitContext(t TB, ctx context.Context) context.Context {
 	t.Helper()
@@ -29,7 +33,11 @@ func WaitContext(t TB, ctx context.Context) context.Context {
 	if !ok {
 		return ctx
 	}
-	deadline = deadline.Add(-time.Until(deadline) / 20)
+	remaining := time.Until(deadline)
+	deadline = deadline.Add(-remaining / 20)
+	if capDeadline := time.Now().Add(maxWaitDuration); capDeadline.Before(deadline) {
+		deadline = capDeadline
+	}
 	bounded, cancel := context.WithDeadline(ctx, deadline)
 	t.Cleanup(cancel)
 	return bounded

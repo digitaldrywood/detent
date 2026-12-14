@@ -5,9 +5,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/spf13/cobra"
+
+	"github.com/digitaldrywood/detent/internal/instancelock"
 	"github.com/digitaldrywood/detent/internal/update"
 )
 
@@ -68,15 +72,15 @@ func TestUpdateCommandYesAppliesWithoutPrompt(t *testing.T) {
 			Message:         "Updated Detent from 1.2.3 to 1.2.4.",
 		},
 	}
-	cmd := newUpdateCommand(context.Background(), func(context.Context) (updateRunner, error) {
+	root, cmd := updateCommandWithConfig(t, filepath.Join(t.TempDir(), "global.yaml"), func(context.Context) (updateRunner, error) {
 		return fake, nil
 	})
 	var stdout bytes.Buffer
 	cmd.SetOut(&stdout)
 	cmd.SetErr(&bytes.Buffer{})
-	cmd.SetArgs([]string{"--yes"})
+	root.SetArgs([]string{"update", "--yes"})
 
-	if err := cmd.ExecuteContext(context.Background()); err != nil {
+	if err := root.ExecuteContext(t.Context()); err != nil {
 		t.Fatalf("ExecuteContext() error = %v", err)
 	}
 	if !fake.applyCalled {
@@ -144,15 +148,15 @@ func TestUpdateCommandFromReleasePassesOptionWithoutPrompt(t *testing.T) {
 			Message:         "Updated Detent from 1.2.3 to 1.2.4.",
 		},
 	}
-	cmd := newUpdateCommand(context.Background(), func(context.Context) (updateRunner, error) {
+	root, cmd := updateCommandWithConfig(t, filepath.Join(t.TempDir(), "global.yaml"), func(context.Context) (updateRunner, error) {
 		return fake, nil
 	})
 	var stdout bytes.Buffer
 	cmd.SetOut(&stdout)
 	cmd.SetErr(&bytes.Buffer{})
-	cmd.SetArgs([]string{"--from-release"})
+	root.SetArgs([]string{"update", "--from-release"})
 
-	if err := cmd.ExecuteContext(context.Background()); err != nil {
+	if err := root.ExecuteContext(t.Context()); err != nil {
 		t.Fatalf("ExecuteContext() error = %v", err)
 	}
 	if !fake.applyCalled {
@@ -258,15 +262,15 @@ func TestUpdateCommandJSONWritesRefusalStatus(t *testing.T) {
 		},
 		applyErr: update.ErrRefused,
 	}
-	cmd := newUpdateCommand(context.Background(), func(context.Context) (updateRunner, error) {
+	root, cmd := updateCommandWithConfig(t, filepath.Join(t.TempDir(), "global.yaml"), func(context.Context) (updateRunner, error) {
 		return fake, nil
 	})
 	var stdout bytes.Buffer
 	cmd.SetOut(&stdout)
 	cmd.SetErr(&bytes.Buffer{})
-	cmd.SetArgs([]string{"--json"})
+	root.SetArgs([]string{"update", "--json"})
 
-	err := cmd.ExecuteContext(context.Background())
+	err := root.ExecuteContext(t.Context())
 	if !errors.Is(err, update.ErrRefused) {
 		t.Fatalf("ExecuteContext() error = %v, want %v", err, update.ErrRefused)
 	}
@@ -308,14 +312,14 @@ func TestUpdateCommandPreservesVersionOnError(t *testing.T) {
 	for _, tt := range []struct{ name, version string }{{"empty coordination status", ""}, {"server version", "v0.114.15"}} {
 		t.Run(tt.name, func(t *testing.T) {
 			failure := errors.New("dashboard API is unreachable")
-			cmd := newUpdateCommand(t.Context(), func(context.Context) (updateRunner, error) {
+			root, cmd := updateCommandWithConfig(t, filepath.Join(t.TempDir(), "global.yaml"), func(context.Context) (updateRunner, error) {
 				return &fakeUpdater{applyStatus: update.Status{CurrentVersion: tt.version}, applyErr: failure}, nil
 			})
 			var stdout bytes.Buffer
 			cmd.SetOut(&stdout)
 			cmd.SetErr(&bytes.Buffer{})
-			cmd.SetArgs([]string{"--yes", "--json"})
-			if err := cmd.ExecuteContext(t.Context()); !errors.Is(err, failure) {
+			root.SetArgs([]string{"update", "--yes", "--json"})
+			if err := root.ExecuteContext(t.Context()); !errors.Is(err, failure) {
 				t.Fatalf("error=%v", err)
 			}
 			var status update.Status
@@ -331,4 +335,59 @@ func TestUpdateCommandPreservesVersionOnError(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestUpdateSafetyRefusesRunningInstance(t *testing.T) {
+	for _, state := range []string{"absent", "held", "released"} {
+		t.Run(state, func(t *testing.T) {
+			t.Parallel()
+			configPath := filepath.Join(t.TempDir(), "global.yaml")
+			if state != "absent" {
+				lock, err := instancelock.Acquire(filepath.Join(filepath.Dir(configPath), "detent.db.lock"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() {
+					if err := lock.Close(); err != nil {
+						t.Error(err)
+					}
+				})
+				if state == "released" {
+					if err := lock.Close(); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			fake := &fakeUpdater{}
+			root, _ := updateCommandWithConfig(t, configPath, func(context.Context) (updateRunner, error) { return fake, nil })
+			root.SetOut(&bytes.Buffer{})
+			root.SetErr(&bytes.Buffer{})
+			root.SetArgs([]string{"update", "--yes"})
+			err := root.ExecuteContext(t.Context())
+			if state == "held" {
+				if err == nil || !strings.Contains(err.Error(), "stop the running Detent instance") {
+					t.Fatalf("running update error = %v", err)
+				}
+				if fake.applyCalled {
+					t.Fatal("offline apply was called with a running instance")
+				}
+				return
+			}
+			if err != nil || !fake.applyCalled {
+				t.Fatalf("offline update applied=%t, error=%v", fake.applyCalled, err)
+			}
+			if fake.applyOptions.Preflight == nil || fake.applyOptions.RecoveryStatePath != update.RecoveryStatePath(configPath) {
+				t.Fatalf("offline safety options = %+v", fake.applyOptions)
+			}
+		})
+	}
+}
+
+func updateCommandWithConfig(t *testing.T, configPath string, factory func(context.Context) (updateRunner, error)) (*cobra.Command, *cobra.Command) {
+	t.Helper()
+	root := &cobra.Command{Use: "detent"}
+	root.PersistentFlags().String("config", configPath, "")
+	cmd := newUpdateCommand(t.Context(), factory)
+	root.AddCommand(cmd)
+	return root, cmd
 }

@@ -4,10 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io/fs"
 	"log/slog"
-	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -16,21 +13,35 @@ import (
 	workflowconfig "github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/procgroup"
+	runpkg "github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/store"
 )
 
 const heartbeatOperationTimeout = 30 * time.Second
 
+type claimHeartbeatSource interface {
+	RenewClaimHeartbeat(context.Context, string, time.Time) (Claimed, error)
+}
+
+type claimHeartbeatClock interface {
+	ClaimHeartbeatDeadline(string) time.Time
+}
+
+type trackerClaimLeaseRenewer interface {
+	CompareAndRenewClaimLease(ctx context.Context, observed connector.Issue, ownerField, leaseField string, renewedAt, expiresAt time.Time) (bool, error)
+}
+
 type heartbeatManager struct {
-	mu           sync.Mutex
-	settings     heartbeatSettings
-	targets      map[string]heartbeatTarget
-	nextSequence uint64
-	wake         chan struct{}
-	results      chan heartbeatResult
-	running      atomic.Bool
-	now          func() time.Time
-	logger       *slog.Logger
+	mu                 sync.Mutex
+	settings           heartbeatSettings
+	targets            map[string]heartbeatTarget
+	pendingClaimLosses map[string]heartbeatResult
+	nextSequence       uint64
+	wake               chan struct{}
+	results            chan heartbeatResult
+	running            atomic.Bool
+	now                func() time.Time
+	logger             *slog.Logger
 }
 
 type heartbeatSettings struct {
@@ -46,14 +57,16 @@ type heartbeatTarget struct {
 	progress             *workerProgress
 	issueID              string
 	claimOwner           string
+	localLeaseDeadline   time.Time
+	claimLost            bool
+	completionCancel     context.CancelCauseFunc
+	attemptDeadline      time.Time
 	workAttemptHeartbeat store.WorkAttemptHeartbeat
 	workerProcess        procgroup.Identity
-	workspacePath        string
-	workspaceModifiedAt  time.Time
-	workspaceAdvanced    bool
 	workerAlive          bool
 	workerChecked        bool
 	livenessError        error
+	failures             int
 	sequence             uint64
 	nextDue              time.Time
 	inFlight             bool
@@ -61,22 +74,20 @@ type heartbeatTarget struct {
 }
 
 type heartbeatResult struct {
-	issueID             string
-	sequence            uint64
-	heartbeat           store.WorkAttemptHeartbeat
-	workAttemptRenewed  bool
-	claimRenewed        bool
-	claimIssue          connector.Issue
-	claim               Claimed
-	claimOwnerLost      bool
-	currentClaimOwner   string
-	workerAlive         bool
-	workerChecked       bool
-	workspaceModifiedAt time.Time
-	workspaceAdvanced   bool
-	livenessError       error
-	workAttemptError    error
-	claimError          error
+	issueID            string
+	sequence           uint64
+	heartbeat          store.WorkAttemptHeartbeat
+	workAttemptRenewed bool
+	claimRenewed       bool
+	claimIssue         connector.Issue
+	claim              Claimed
+	claimOwnerLost     bool
+	currentClaimOwner  string
+	workerAlive        bool
+	workerChecked      bool
+	livenessError      error
+	workAttemptError   error
+	claimError         error
 }
 
 func newHeartbeatManager(cfg Config, connectorBackend connector.Connector, workAttempts store.WorkAttemptStore, now func() time.Time, logger *slog.Logger, scheduling ...SchedulingSource) *heartbeatManager {
@@ -128,8 +139,9 @@ func (m *heartbeatManager) configure(cfg Config, connectorBackend connector.Conn
 	m.settings = settings
 	now := m.now()
 	for issueID, target := range m.targets {
-		if target.nextDue.IsZero() || target.nextDue.After(now.Add(settings.interval)) {
-			target.nextDue = now.Add(settings.interval)
+		due := now.Add(target.renewalDelay(now, settings.interval))
+		if target.nextDue.IsZero() || target.nextDue.After(due) {
+			target.nextDue = due
 			m.targets[issueID] = target
 		}
 	}
@@ -162,23 +174,120 @@ func (m *heartbeatManager) upsert(target heartbeatTarget) {
 	m.mu.Lock()
 	current, ok := m.targets[target.issueID]
 	if ok && current.workAttemptHeartbeat.AttemptID == target.workAttemptHeartbeat.AttemptID && current.progress == target.progress {
+		if current.localLeaseDeadline.After(target.localLeaseDeadline) {
+			target.localLeaseDeadline = current.localLeaseDeadline
+		}
+		target.claimLost = current.claimLost
+		target.completionCancel = current.completionCancel
+		if current.attemptDeadline.After(target.attemptDeadline) {
+			target.attemptDeadline = current.attemptDeadline
+		}
+		target.failures = current.failures
 		target.sequence = current.sequence
 		target.nextDue = current.nextDue
+		if current.localLeaseDeadline.After(target.localLeaseDeadline) {
+			target.localLeaseDeadline = current.localLeaseDeadline
+		}
 		target.inFlight = current.inFlight
 		target.flightDone = current.flightDone
-		target.workspaceModifiedAt = current.workspaceModifiedAt
-		target.workspaceAdvanced = current.workspaceAdvanced
 		target.workerAlive = current.workerAlive
 		target.workerChecked = current.workerChecked
 		target.livenessError = current.livenessError
 	} else {
+		delete(m.pendingClaimLosses, target.issueID)
+		if current.completionCancel != nil {
+			current.completionCancel(ErrSchedulingClaimLost)
+		}
 		m.nextSequence++
 		target.sequence = m.nextSequence
-		target.nextDue = m.now().Add(m.settings.interval)
+		now := m.now()
+		if target.workAttemptHeartbeat.AttemptID > 0 {
+			target.attemptDeadline = target.workAttemptHeartbeat.LeaseExpiresAt
+		}
+		target.nextDue = now.Add(target.renewalDelay(now, m.settings.interval))
 	}
 	m.targets[target.issueID] = target
 	m.mu.Unlock()
 	m.notify()
+}
+
+func (target heartbeatTarget) renewalDelay(now time.Time, interval time.Duration) time.Duration {
+	if !target.localLeaseDeadline.IsZero() {
+		interval = min(interval, max(0, target.localLeaseDeadline.Sub(now)/3))
+	}
+	if deadline := target.progress.leaseExpiry(target.attemptDeadline); deadline.After(now) {
+		interval = min(interval, deadline.Sub(now)/3)
+	}
+	return interval
+}
+
+func renewalBudget(now, deadline time.Time, maximum time.Duration) time.Duration {
+	if deadline.IsZero() {
+		return maximum
+	}
+	return min(maximum, deadline.Sub(now))
+}
+
+func claimRenewalDeadline(claim Claimed) time.Time {
+	if !claim.LocalLeaseDeadline.IsZero() {
+		return claim.LocalLeaseDeadline
+	}
+	return claim.LeaseExpiresAt
+}
+
+func (target heartbeatTarget) completionDeadline() time.Time {
+	attempt := target.progress.leaseExpiry(target.attemptDeadline)
+	if target.localLeaseDeadline.IsZero() || !attempt.IsZero() && attempt.Before(target.localLeaseDeadline) {
+		return attempt
+	}
+	return target.localLeaseDeadline
+}
+
+func (target heartbeatTarget) completionLeaseLost(now time.Time) bool {
+	deadline := target.completionDeadline()
+	return target.claimLost ||
+		!deadline.IsZero() && !now.Before(deadline)
+}
+
+func (m *heartbeatManager) completionActive(issueID string, attemptID int64) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	target, found := m.targets[issueID]
+	if !found || target.workAttemptHeartbeat.AttemptID != attemptID {
+		return false
+	}
+	lost := target.completionLeaseLost(m.now())
+	if target.completionCancel != nil && lost && !target.claimLost {
+		m.retireClaimLocked(target, heartbeatResult{})
+	}
+	return !lost
+}
+
+func (m *heartbeatManager) bindCompletion(ctx context.Context, issueID string, attemptID int64) (context.Context, func()) {
+	if m == nil {
+		return ctx, func() {}
+	}
+	ctx, cancel := context.WithCancelCause(ctx)
+	m.mu.Lock()
+	target, found := m.targets[issueID]
+	if !found || target.workAttemptHeartbeat.AttemptID != attemptID || target.completionLeaseLost(m.now()) {
+		m.mu.Unlock()
+		cancel(ErrSchedulingClaimLost)
+		return ctx, func() {}
+	}
+	target.completionCancel = cancel
+	m.targets[issueID] = target
+	m.mu.Unlock()
+	m.notify()
+	return ctx, func() {
+		m.mu.Lock()
+		if current, ok := m.targets[issueID]; ok && current.sequence == target.sequence {
+			current.completionCancel = nil
+			m.targets[issueID] = current
+		}
+		m.mu.Unlock()
+		cancel(nil)
+	}
 }
 
 func (m *heartbeatManager) remove(issueID string) {
@@ -186,8 +295,10 @@ func (m *heartbeatManager) remove(issueID string) {
 		return
 	}
 	m.mu.Lock()
-	target := m.targets[strings.TrimSpace(issueID)]
-	delete(m.targets, strings.TrimSpace(issueID))
+	issueID = strings.TrimSpace(issueID)
+	target := m.targets[issueID]
+	delete(m.targets, issueID)
+	delete(m.pendingClaimLosses, issueID)
 	m.mu.Unlock()
 	m.notify()
 	target.progress.close()
@@ -203,7 +314,7 @@ func (m *heartbeatManager) protects(issueID string) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	target, ok := m.targets[strings.TrimSpace(issueID)]
-	if !ok {
+	if !ok || target.claimLost {
 		return false
 	}
 	if !target.workerChecked || target.livenessError != nil {
@@ -259,10 +370,13 @@ func (m *heartbeatManager) nextDelay(now time.Time) time.Duration {
 	defer m.mu.Unlock()
 	var next time.Time
 	for _, target := range m.targets {
-		if target.inFlight {
+		if target.claimLost {
 			continue
 		}
-		if next.IsZero() || target.nextDue.Before(next) {
+		if deadline := target.completionDeadline(); target.completionCancel != nil && !deadline.IsZero() && (next.IsZero() || deadline.Before(next)) {
+			next = deadline
+		}
+		if !target.inFlight && (next.IsZero() || target.nextDue.Before(next)) {
 			next = target.nextDue
 		}
 	}
@@ -277,12 +391,18 @@ func (m *heartbeatManager) due(now time.Time) []heartbeatTarget {
 	defer m.mu.Unlock()
 	due := make([]heartbeatTarget, 0, len(m.targets))
 	for issueID, target := range m.targets {
+		if target.claimLost {
+			continue
+		}
+		if target.completionCancel != nil && target.completionLeaseLost(now) {
+			m.retireClaimLocked(target, heartbeatResult{})
+			continue
+		}
 		if target.inFlight || now.Before(target.nextDue) {
 			continue
 		}
 		target.inFlight = true
 		target.flightDone = make(chan struct{})
-		target.nextDue = now.Add(m.settings.interval)
 		m.targets[issueID] = target
 		due = append(due, target)
 	}
@@ -293,22 +413,32 @@ func (m *heartbeatManager) execute(ctx context.Context, target heartbeatTarget) 
 	if target.flightDone != nil {
 		defer close(target.flightDone)
 	}
-	operationCtx, cancel := context.WithTimeout(ctx, heartbeatOperationTimeout)
-	defer cancel()
 	settings := m.settingsSnapshot()
 	result := heartbeatResult{issueID: target.issueID, sequence: target.sequence}
-	if target.progress != nil {
-		running := target.progress.latest.Load()
-		target.workerProcess = running.WorkerProcess
-		target.workspacePath = running.WorkspacePath
-	}
-	result.workerAlive, result.workerChecked, result.livenessError = heartbeatWorkerLiveness(target.workerProcess)
-	result.workspaceModifiedAt, result.workspaceAdvanced = heartbeatWorkspaceActivity(target.workspacePath, target.workspaceModifiedAt)
 	now := m.now().UTC()
-	result.heartbeat, result.workAttemptError = m.persistHeartbeat(operationCtx, target, settings)
-	result.workAttemptRenewed = result.workAttemptError == nil && settings.workAttempts != nil && result.heartbeat.AttemptID > 0
+	if deadline := target.progress.leaseExpiry(target.attemptDeadline); !deadline.IsZero() && !now.Before(deadline) {
+		result.workAttemptError = store.ErrNotFound
+		m.finish(target, result)
+		return
+	}
+	if source, ok := settings.scheduling.(claimHeartbeatClock); ok {
+		target.localLeaseDeadline = source.ClaimHeartbeatDeadline(target.issueID)
+	}
 	if settings.scheduling != nil {
-		result.claim, result.claimError = settings.scheduling.RenewClaim(operationCtx, target.issueID, now)
+		budget := settings.leaseTTL
+		if !target.localLeaseDeadline.IsZero() {
+			budget = target.localLeaseDeadline.Sub(now)
+		}
+		if budget <= 0 {
+			budget = settings.interval
+		}
+		claimCtx, cancel := context.WithTimeout(ctx, budget)
+		if source, ok := settings.scheduling.(claimHeartbeatSource); ok {
+			result.claim, result.claimError = source.RenewClaimHeartbeat(claimCtx, target.issueID, now)
+		} else {
+			result.claim, result.claimError = settings.scheduling.RenewClaim(claimCtx, target.issueID, now)
+		}
+		cancel()
 		result.claimOwnerLost = errors.Is(result.claimError, ErrSchedulingClaimLost)
 		result.claimRenewed = result.claimError == nil
 		if result.claimRenewed {
@@ -316,9 +446,47 @@ func (m *heartbeatManager) execute(ctx context.Context, target heartbeatTarget) 
 			result.currentClaimOwner = result.claim.Owner
 		}
 	} else if settings.claiming.Enabled && strings.TrimSpace(settings.claiming.LeaseField) != "" && strings.TrimSpace(target.claimOwner) != "" {
-		result.claimIssue, result.currentClaimOwner, result.claimOwnerLost, result.claimError = renewTrackerClaim(operationCtx, settings, target, now)
-		result.claimRenewed = result.claimError == nil && !result.claimOwnerLost
+		budget := renewalBudget(now, target.localLeaseDeadline, settings.leaseTTL)
+		if budget <= 0 {
+			result.claimOwnerLost = true
+		} else {
+			claimCtx, cancel := context.WithTimeout(ctx, budget)
+			result.claimIssue, result.currentClaimOwner, result.claimOwnerLost, result.claimError = renewTrackerClaim(claimCtx, settings, target, now, m.now)
+			cancel()
+			result.claimRenewed = result.claimError == nil && !result.claimOwnerLost
+			if result.claimRenewed {
+				result.claim.LeaseExpiresAt = now.Add(settings.leaseTTL)
+			}
+		}
 	}
+	if result.claimRenewed {
+		if deadline := claimRenewalDeadline(result.claim); !deadline.IsZero() {
+			target.localLeaseDeadline = deadline
+			m.mu.Lock()
+			if current, ok := m.targets[target.issueID]; ok && current.sequence == target.sequence {
+				if current.claimLost {
+					result.claimRenewed = false
+					result.claimOwnerLost = true
+				} else {
+					current.localLeaseDeadline = deadline
+					m.targets[target.issueID] = current
+				}
+			}
+			m.mu.Unlock()
+			m.notify()
+		}
+	}
+	if result.claimOwnerLost || result.claimError != nil {
+		m.finish(target, result)
+		return
+	}
+	if target.progress != nil {
+		running := target.progress.latest.Load()
+		target.workerProcess = running.WorkerProcess
+	}
+	result.workerAlive, result.workerChecked, result.livenessError = heartbeatWorkerLiveness(target.workerProcess)
+	result.heartbeat, result.workAttemptError = m.persistHeartbeat(ctx, target, settings)
+	result.workAttemptRenewed = result.workAttemptError == nil && settings.workAttempts != nil && result.heartbeat.AttemptID > 0
 	m.finish(target, result)
 }
 
@@ -326,8 +494,8 @@ func (m *heartbeatManager) persistHeartbeat(ctx context.Context, target heartbea
 	if target.progress != nil {
 		target.progress.mu.Lock()
 		defer target.progress.mu.Unlock()
-		if target.progress.closed {
-			return target.workAttemptHeartbeat, context.Canceled
+		if target.progress.closeErr != nil {
+			return target.workAttemptHeartbeat, target.progress.closeErr
 		}
 	}
 	m.mu.Lock()
@@ -339,38 +507,39 @@ func (m *heartbeatManager) persistHeartbeat(ctx context.Context, target heartbea
 	heartbeat := target.workAttemptHeartbeat
 	heartbeat.HeartbeatAt = now
 	heartbeat.LeaseExpiresAt = now.Add(settings.leaseTTL)
+	var acknowledgedSource *Running
 	if target.progress != nil && heartbeat.Phase != deferredCompletionPhase {
-		heartbeat = target.progress.heartbeat(heartbeat, now)
+		running := target.progress.latest.Load()
+		if running.CompletionSourceStart.Captured && !running.CompletionSourceStart.Persisted {
+			snapshot := *running
+			snapshot.CompletionSourceStart.Persisted = true
+			acknowledgedSource = &snapshot
+			running = acknowledgedSource
+		}
+		heartbeat = target.progress.heartbeat(heartbeat, now, running)
 	}
 	if settings.workAttempts != nil && heartbeat.AttemptID > 0 {
-		err := recordWorkAttemptHeartbeat(ctx, settings.workAttempts, heartbeat)
-		if err != nil {
+		budget := renewalBudget(now, target.progress.leaseExpiry(target.attemptDeadline), settings.leaseTTL)
+		budget = renewalBudget(now, target.localLeaseDeadline, budget)
+		if budget <= 0 {
+			return heartbeat, store.ErrNotFound
+		}
+		writeCtx, cancel := context.WithTimeout(ctx, budget)
+		defer cancel()
+		if err := writeCtx.Err(); err != nil {
+			return heartbeat, err
+		}
+		if err := settings.workAttempts.RecordWorkAttemptHeartbeat(writeCtx, heartbeat); err != nil {
 			return heartbeat, err
 		}
 		if target.progress != nil {
 			target.progress.persisted.Store(&heartbeat)
+			if acknowledgedSource != nil {
+				target.progress.latest.Store(acknowledgedSource)
+			}
 		}
 	}
 	return heartbeat, nil
-}
-
-// Each write gets its own budget inside the caller's operation. A blocked write
-// can exhaust that budget without consuming the context needed by its retry.
-// Caller cancellation and retirement remain authoritative.
-func recordWorkAttemptHeartbeat(ctx context.Context, attempts store.WorkAttemptStore, heartbeat store.WorkAttemptHeartbeat) error {
-	var err error
-	for range 2 {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		writeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		err = attempts.RecordWorkAttemptHeartbeat(writeCtx, heartbeat)
-		cancel()
-		if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, store.ErrNotFound) {
-			return err
-		}
-	}
-	return err
 }
 
 func (m *heartbeatManager) settingsSnapshot() heartbeatSettings {
@@ -386,20 +555,52 @@ func (m *heartbeatManager) finish(target heartbeatTarget, result heartbeatResult
 		m.mu.Unlock()
 		return
 	}
-	current.inFlight = false
-	current.workerAlive = result.workerAlive
-	current.workerChecked = result.workerChecked
-	current.livenessError = result.livenessError
-	if !result.workspaceModifiedAt.IsZero() {
-		current.workspaceModifiedAt = result.workspaceModifiedAt
+	if current.claimLost || result.claimOwnerLost || workAttemptHeartbeatRetired(result.workAttemptError) {
+		current.inFlight = false
+		m.retireClaimLocked(current, result)
+		m.mu.Unlock()
+		return
 	}
-	current.workspaceAdvanced = result.workspaceAdvanced
+	if result.claimRenewed && !current.claimLost {
+		if deadline := claimRenewalDeadline(result.claim); !deadline.IsZero() && deadline.After(current.localLeaseDeadline) {
+			current.localLeaseDeadline = deadline
+		}
+	}
+	if result.workAttemptRenewed {
+		current.attemptDeadline = result.heartbeat.LeaseExpiresAt
+	}
+	now := m.now()
+	delay := m.settings.interval
+	awaitingDelivery := errors.Is(result.claimError, ErrSchedulingClaimAwaitingDelivery)
+	retry := result.claimError != nil && !awaitingDelivery || result.workAttemptError != nil &&
+		!errors.Is(result.workAttemptError, context.Canceled)
+	if retry {
+		current.failures++
+		delay = min(delay, schedulingBackoffInterval(time.Second, current.failures-1))
+	}
+	if awaitingDelivery && target.localLeaseDeadline.After(now) {
+		delay = target.localLeaseDeadline.Sub(now)
+	} else if remaining := current.renewalDelay(now, delay); remaining > 0 {
+		delay = remaining
+	}
+	if retry {
+		delay = runpkg.JitteredFailureRetryDelay(delay)
+	} else {
+		current.failures = 0
+	}
+	current.nextDue = now.Add(delay)
+	current.inFlight = false
+	if result.claimError == nil {
+		current.workerAlive = result.workerAlive
+		current.workerChecked = result.workerChecked
+		current.livenessError = result.livenessError
+	}
 	m.targets[target.issueID] = current
 	m.mu.Unlock()
-	if result.workAttemptError != nil && !errors.Is(result.workAttemptError, store.ErrNotFound) {
+	if result.workAttemptError != nil {
 		m.logger.Warn("dedicated work attempt heartbeat failed", "attempt_id", result.heartbeat.AttemptID, "issue_id", result.issueID, "error", result.workAttemptError)
 	}
-	if result.claimError != nil {
+	if result.claimError != nil && !awaitingDelivery {
 		m.logger.Warn("dedicated claim heartbeat failed", "issue_id", result.issueID, "error", result.claimError)
 	}
 	if result.livenessError != nil {
@@ -410,6 +611,42 @@ func (m *heartbeatManager) finish(target heartbeatTarget, result heartbeatResult
 	default:
 	}
 	m.notify()
+}
+
+func (m *heartbeatManager) retireClaimLocked(target heartbeatTarget, result heartbeatResult) {
+	target.claimLost = true
+	m.targets[target.issueID] = target
+	if target.completionCancel != nil {
+		target.completionCancel(ErrSchedulingClaimLost)
+	}
+	m.notify()
+	if target.inFlight {
+		return
+	}
+	result.issueID = target.issueID
+	result.sequence = target.sequence
+	result.claimOwnerLost = true
+	result.claimRenewed = false
+	select {
+	case m.results <- result:
+	default:
+		if m.pendingClaimLosses == nil {
+			m.pendingClaimLosses = make(map[string]heartbeatResult)
+		}
+		m.pendingClaimLosses[target.issueID] = result
+	}
+}
+
+func (m *heartbeatManager) takePendingClaimLosses() map[string]heartbeatResult {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	pending := m.pendingClaimLosses
+	m.pendingClaimLosses = nil
+	return pending
+}
+
+func workAttemptHeartbeatRetired(err error) bool {
+	return errors.Is(err, store.ErrNotFound) || errors.Is(err, store.ErrWorkAttemptTerminal)
 }
 
 func (m *heartbeatManager) notify() {
@@ -437,42 +674,10 @@ func heartbeatWorkerLiveness(identity procgroup.Identity) (bool, bool, error) {
 	return alive, true, err
 }
 
-func heartbeatWorkspaceActivity(path string, previous time.Time) (time.Time, bool) {
-	modifiedAt, err := latestHeartbeatWorkspaceModification(path)
-	if err != nil {
-		return time.Time{}, false
-	}
-	return modifiedAt, !previous.IsZero() && modifiedAt.After(previous)
-}
-
-func latestHeartbeatWorkspaceModification(path string) (time.Time, error) {
-	path = strings.TrimSpace(path)
-	if path == "" {
-		return time.Time{}, nil
-	}
-	info, err := os.Stat(path)
-	if err != nil {
-		return time.Time{}, err
-	}
-	latest := info.ModTime().UTC()
-	for _, candidate := range []string{filepath.Join(path, ".detent"), filepath.Join(path, ".detent", "tmp")} {
-		info, err := os.Stat(candidate)
-		if errors.Is(err, fs.ErrNotExist) {
-			continue
-		}
-		if err != nil {
-			return time.Time{}, err
-		}
-		if modifiedAt := info.ModTime().UTC(); modifiedAt.After(latest) {
-			latest = modifiedAt
-		}
-	}
-	return latest, nil
-}
-
-func renewTrackerClaim(ctx context.Context, settings heartbeatSettings, target heartbeatTarget, now time.Time) (connector.Issue, string, bool, error) {
-	if settings.connector == nil {
-		return connector.Issue{}, "", false, errors.New("connector is unavailable")
+func renewTrackerClaim(ctx context.Context, settings heartbeatSettings, target heartbeatTarget, now time.Time, clock func() time.Time) (connector.Issue, string, bool, error) {
+	renewer, ok := settings.connector.(trackerClaimLeaseRenewer)
+	if !ok {
+		return connector.Issue{}, "", true, nil
 	}
 	issues, err := settings.connector.FetchIssueStatesByIDs(ctx, []string{target.issueID})
 	if err != nil {
@@ -486,8 +691,21 @@ func renewTrackerClaim(ctx context.Context, settings heartbeatSettings, target h
 		if !sameClaimOwner(owner, target.claimOwner) {
 			return cloneIssue(issue), owner, true, nil
 		}
-		if err := settings.connector.SetField(ctx, target.issueID, settings.claiming.LeaseField, formatClaimTime(now)); err != nil {
-			return connector.Issue{}, owner, false, err
+		lease, ok := parseClaimTime(issue.Fields[settings.claiming.LeaseField])
+		expiresAt := lease.Add(settings.leaseTTL)
+		remaining := expiresAt.Sub(clock())
+		if !ok || remaining <= 0 || !target.localLeaseDeadline.IsZero() && !target.localLeaseDeadline.Equal(expiresAt) {
+			return cloneIssue(issue), owner, true, nil
+		}
+		ownerField := ""
+		if settings.claiming.OwnershipMode == workflowconfig.IdentityOwnershipField {
+			ownerField = settings.claiming.OwnerField
+		}
+		writeCtx, cancel := context.WithTimeout(ctx, remaining)
+		defer cancel()
+		renewed, err := renewer.CompareAndRenewClaimLease(writeCtx, issue, ownerField, settings.claiming.LeaseField, now, expiresAt)
+		if err != nil || !renewed {
+			return cloneIssue(issue), owner, err == nil, err
 		}
 		return issueWithLeaseField(issue, settings.claiming.LeaseField, now), owner, false, nil
 	}
@@ -578,14 +796,24 @@ func (o *Orchestrator) trackRunningHeartbeat(state *State, running Running, clai
 		progress:             running.progress,
 		issueID:              running.Issue.ID,
 		claimOwner:           owner,
+		localLeaseDeadline:   claimRenewalDeadline(claimed),
 		workAttemptHeartbeat: o.runningWorkAttemptHeartbeat(state, running, now),
 		workerProcess:        running.WorkerProcess,
-		workspacePath:        running.WorkspacePath,
 	})
 }
 
 func (o *Orchestrator) handleHeartbeatResult(state *State, result heartbeatResult) {
-	if o == nil || state == nil || o.heartbeats == nil || !o.heartbeats.current(result.issueID, result.sequence) {
+	if o == nil || state == nil || o.heartbeats == nil {
+		return
+	}
+	for _, loss := range o.heartbeats.takePendingClaimLosses() {
+		o.applyHeartbeatResult(state, loss)
+	}
+	o.applyHeartbeatResult(state, result)
+}
+
+func (o *Orchestrator) applyHeartbeatResult(state *State, result heartbeatResult) {
+	if !o.heartbeats.current(result.issueID, result.sequence) {
 		return
 	}
 	running, active := state.Running[result.issueID]
@@ -623,8 +851,8 @@ func (o *Orchestrator) handleHeartbeatResult(state *State, result heartbeatResul
 	}
 	if result.claim.LeaseRenewedAt.IsZero() {
 		claimed.Owner = result.currentClaimOwner
-		claimed.LeaseRenewedAt = result.heartbeat.HeartbeatAt
-		claimed.LeaseExpiresAt = o.leaseExpiresAt(result.heartbeat.HeartbeatAt)
+		claimed.LeaseRenewedAt, _ = parseClaimTime(result.claimIssue.Fields[o.cfg.Claiming.LeaseField])
+		claimed.LeaseExpiresAt = result.claim.LeaseExpiresAt
 		claimed.Issue = mergeIssueTrackerFields(claimed.Issue, result.claimIssue)
 	} else {
 		renewed := result.claim

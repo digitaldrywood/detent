@@ -35,7 +35,7 @@ func TestCodexProviderOutagePausesAndRecoversWithoutParking(t *testing.T) {
 			controller := backendCapacityTestController{scope: scope, hasStatus: true, status: runpkg.CapacityStatus{Available: true}}
 			attempts := &terminalRetryWorkAttemptStore{}
 			tracker := &terminalRetryConnector{issues: map[string]connector.Issue{}}
-			cfg := normalizeConfig(Config{ActiveStates: []string{"Todo", "In Progress"}, FailureBreaker: FailureBreakerConfig{SameClassLimit: 2, Window: time.Hour, Cooldown: time.Hour}})
+			cfg := normalizeConfig(Config{ActiveStates: []string{"Todo", "In Progress"}})
 			orch := &Orchestrator{cfg: cfg, connector: tracker, workAttempts: attempts, capacityController: controller, capacityStatus: controller}
 			state := newState(cfg)
 			providerErr := &codex.TurnFailedError{Status: "failed", Body: fmt.Sprintf(`{"message":"unexpected status %d from responses endpoint"}`, status)}
@@ -51,8 +51,8 @@ func TestCodexProviderOutagePausesAndRecoversWithoutParking(t *testing.T) {
 				orch.upsertWorkAttemptSnapshot(&state, telemetry.WorkAttempt{AttemptID: int64(attempt), IssueID: issue.ID, Status: string(store.WorkAttemptStatusActive), StartedAt: now.Add(-time.Second)})
 				orch.handleRunResult(t.Context(), &state, runpkg.Completion{IssueID: issue.ID, Err: backendcapacity.NewError(scope, details, providerErr), CompletedAt: now})
 			}
-			if len(state.BackendOutages) != 1 || len(state.Retry) != 5 || len(state.Blocked) != 0 || state.FailureBreaker.Active() || len(state.FailureBreaker.Failures) != 0 {
-				t.Fatalf("unexpected state after completion: retry=%+v blocked=%+v breaker=%+v", state.Retry, state.Blocked, state.FailureBreaker)
+			if len(state.BackendOutages) != 1 || len(state.Retry) != 5 || len(state.Blocked) != 0 {
+				t.Fatalf("unexpected state after completion: retry=%+v blocked=%+v", state.Retry, state.Blocked)
 			}
 			if len(attempts.completions) != 30 {
 				t.Fatalf("completed attempts = %d, want 30", len(attempts.completions))
@@ -89,8 +89,8 @@ func TestCodexProviderOutagePausesAndRecoversWithoutParking(t *testing.T) {
 			}
 			recoveredAt := outage.NextProbeAt
 			orch.recoverBackendCapacity(&state, Running{CapacityScope: scope, CapacityProbe: true}, recoveredAt)
-			if len(state.BackendOutages) != 0 || len(state.Blocked) != 0 || state.FailureBreaker.Active() {
-				t.Fatal("successful probe left the provider or cards parked")
+			if len(state.BackendOutages) != 0 || len(state.Blocked) != 0 || len(state.DispatchRecoveries) != 0 {
+				t.Fatal("successful probe left a dispatch restriction")
 			}
 			if _, _, paused := orch.backendCapacityDispatch(&state, request, recoveredAt); paused {
 				t.Fatal("dispatch remained paused after recovery")
@@ -104,15 +104,14 @@ func TestCodexProviderOutagePausesAndRecoversWithoutParking(t *testing.T) {
 	}
 }
 
-func TestProductionClaudeSessionLimitRecordsOneCapacityOutage(t *testing.T) {
+func TestMeteredClaudeSessionLimitRecordsOneCapacityOutage(t *testing.T) {
 	t.Parallel()
 
 	now := time.Date(2026, 8, 15, 20, 47, 49, 0, time.UTC)
 	scope := backendcapacity.Scope{BackendID: "claude-video", BackendKind: "claude_code", Provider: "anthropic"}
-	cfg := normalizeConfig(Config{
+	cfg := normalizeConfig(Config{BillingMode: "metered",
 		ActiveStates:   []string{"In Progress"},
 		TerminalStates: []string{"Done"},
-		FailureBreaker: FailureBreakerConfig{SameClassLimit: 5, Window: time.Hour, Cooldown: time.Hour},
 	})
 	orch := &Orchestrator{cfg: cfg}
 	state := newState(cfg)
@@ -138,12 +137,9 @@ func TestProductionClaudeSessionLimitRecordsOneCapacityOutage(t *testing.T) {
 	if len(state.BackendOutages) != 1 {
 		t.Fatalf("BackendOutages = %#v, want one scoped outage", state.BackendOutages)
 	}
-	if state.FailureBreaker.Active() || len(state.FailureBreaker.Failures) != 0 {
-		t.Fatalf("FailureBreaker = %#v, want no capacity strikes", state.FailureBreaker)
-	}
 }
 
-func TestSubscriptionStatusArmsOutageBeforeCompletion(t *testing.T) {
+func TestMeteredStatusArmsOutageBeforeCompletion(t *testing.T) {
 	t.Parallel()
 
 	now := time.Date(2026, 8, 19, 16, 30, 43, 0, time.UTC)
@@ -163,8 +159,8 @@ func TestSubscriptionStatusArmsOutageBeforeCompletion(t *testing.T) {
 		},
 		hasStatus: true,
 	}
-	orch := &Orchestrator{capacityController: controller, capacityStatus: controller, now: func() time.Time { return now }}
-	state := newState(normalizeConfig(Config{}))
+	orch := &Orchestrator{cfg: normalizeConfig(Config{BillingMode: "metered"}), capacityController: controller, capacityStatus: controller, now: func() time.Time { return now }}
+	state := newState(normalizeConfig(Config{BillingMode: "metered"}))
 	issue := connector.Issue{ID: "issue-live-exhaustion", State: "In Progress"}
 	state.Running[issue.ID] = Running{Issue: issue, CapacityScope: scope, StartedAt: now.Add(-time.Minute)}
 
@@ -206,14 +202,14 @@ func TestSubscriptionStatusArmsOutageBeforeCompletion(t *testing.T) {
 	}
 }
 
-func TestSlippedSubscriptionAttemptsFinishAsCapacityBeforeSessionBrakes(t *testing.T) {
+func TestSlippedMeteredAttemptsFinishAsCapacityBeforeSessionBrakes(t *testing.T) {
 	t.Parallel()
 
 	now := time.Date(2026, 8, 19, 20, 0, 0, 0, time.UTC)
 	resetAt := now.Add(12 * time.Hour)
 	scope := backendcapacity.Scope{BackendID: "claude-video", BackendKind: "claude_code", Provider: "anthropic"}
 	attempts := &recordingWorkAttemptStore{}
-	cfg := normalizeConfig(Config{ActiveStates: []string{"In Progress", "Rework"}, TerminalStates: []string{"Done"}})
+	cfg := normalizeConfig(Config{BillingMode: "metered", ActiveStates: []string{"In Progress", "Rework"}, TerminalStates: []string{"Done"}})
 	orch := &Orchestrator{cfg: cfg, workAttempts: attempts}
 	state := newState(cfg)
 	issue := connector.Issue{ID: "issue-slipped-capacity", State: "In Progress"}
@@ -250,8 +246,8 @@ func TestSlippedSubscriptionAttemptsFinishAsCapacityBeforeSessionBrakes(t *testi
 	if len(attempts.completions) != 1 || attempts.completions[0].TerminalState != store.WorkAttemptTerminalCapacity || attempts.completions[0].ErrorClass != backendcapacity.ErrorClass {
 		t.Fatalf("work attempt completions = %#v, want backend capacity", attempts.completions)
 	}
-	if len(state.Blocked) != 0 || state.FailureBreaker.Active() {
-		t.Fatalf("unexpected state after completion: retry=%+v blocked=%+v breaker=%+v", state.Retry, state.Blocked, state.FailureBreaker)
+	if len(state.Blocked) != 0 {
+		t.Fatalf("unexpected state after completion: retry=%+v blocked=%+v", state.Retry, state.Blocked)
 	}
 	if retry, ok := state.Retry[issue.ID]; !ok || !retry.CapacityScope.Matches(scope) || retry.Attempt != 3 {
 		t.Fatalf("Retry[%q] = %#v, want same-attempt capacity wait", issue.ID, retry)
@@ -298,8 +294,8 @@ func TestBackendCapacityPollsStatusWithoutWorkClaims(t *testing.T) {
 				reads++
 				return runpkg.CapacityObservation{Status: status}, readErr
 			}}
-			orch := &Orchestrator{capacityController: controller, capacityReader: controller, validatorCapacity: controller}
-			state := newState(normalizeConfig(Config{}))
+			orch := &Orchestrator{cfg: normalizeConfig(Config{BillingMode: "metered"}), capacityController: controller, capacityReader: controller, validatorCapacity: controller}
+			state := newState(normalizeConfig(Config{BillingMode: "metered"}))
 			outage := orch.registerBackendOutage(&state, &backendcapacity.Error{Scope: scope, Details: backendcapacity.Details{Type: backendcapacity.ErrorTypeUsageLimit, Kind: "usageLimitExceeded", ResetAt: &resetAt}}, now, false)
 			state.BackendOutages[other.Key()] = BackendOutage{Scope: other, NextProbeAt: resetAt.Add(24 * time.Hour)}
 			trackerHold := BackendOutage{Scope: githubRESTCapacityScope, Kind: githubRESTCapacityKind, NextProbeAt: now, ResumeAt: resetAt}
@@ -316,7 +312,7 @@ func TestBackendCapacityPollsStatusWithoutWorkClaims(t *testing.T) {
 			if _, key, paused := orch.backendCapacityDispatch(&state, request, due); !paused || key != "" {
 				t.Fatal("quota polling selected a work-item canary")
 			}
-			if _, key, paused := (&Orchestrator{validatorCapacity: controller}).validatorCapacityDispatch(&state, request.Issue, due); !paused || key != "" {
+			if _, key, paused := (&Orchestrator{cfg: orch.cfg, validatorCapacity: controller}).validatorCapacityDispatch(&state, request.Issue, due); !paused || key != "" {
 				t.Fatal("quota polling selected a validator canary")
 			}
 			orch.refreshBackendCapacity(t.Context(), &state, due)
@@ -491,11 +487,6 @@ func TestHandleRunResultRetriesStartupTimeoutWithoutProjectBreaker(t *testing.T)
 		OverloadRetryDelay: 45 * time.Second,
 		ActiveStates:       []string{"In Progress"},
 		TerminalStates:     []string{"Done"},
-		FailureBreaker: FailureBreakerConfig{
-			SameClassLimit: 2,
-			Window:         time.Hour,
-			Cooldown:       5 * time.Minute,
-		},
 	})
 	attempts := &recordingWorkAttemptStore{}
 	orch := &Orchestrator{cfg: cfg, workAttempts: attempts}
@@ -536,9 +527,6 @@ func TestHandleRunResultRetriesStartupTimeoutWithoutProjectBreaker(t *testing.T)
 	if _, retried := state.Retry[issue.ID]; !retried {
 		t.Fatal("startup failure did not retry the issue")
 	}
-	if len(state.FailureBreaker.Failures) != 0 || state.FailureBreaker.Active() {
-		t.Fatalf("FailureBreaker = %#v, want instance startup failure kept out of the project breaker", state.FailureBreaker)
-	}
 	if len(attempts.completions) != 1 {
 		t.Fatalf("work attempt completions = %#v, want one", attempts.completions)
 	}
@@ -565,11 +553,6 @@ func TestHandleRunResultRetriesStartupExitWithoutProjectBreaker(t *testing.T) {
 	cfg := normalizeConfig(Config{
 		OverloadRetryDelay: 45 * time.Second,
 		TerminalStates:     []string{"Done"},
-		FailureBreaker: FailureBreakerConfig{
-			SameClassLimit: 2,
-			Window:         time.Hour,
-			Cooldown:       5 * time.Minute,
-		},
 	})
 	attempts := &recordingWorkAttemptStore{}
 	orch := &Orchestrator{cfg: cfg, workAttempts: attempts}
@@ -594,8 +577,8 @@ func TestHandleRunResultRetriesStartupExitWithoutProjectBreaker(t *testing.T) {
 		})
 	}
 
-	if state.FailureBreaker.Active() || len(state.FailureBreaker.Failures) != 0 || len(state.Retry) != 3 {
-		t.Fatalf("FailureBreaker = %#v retries=%d, want three issue retries and no project pause", state.FailureBreaker, len(state.Retry))
+	if len(state.Retry) != 3 {
+		t.Fatalf("retries=%d, want three issue retries and no project pause", len(state.Retry))
 	}
 	if len(attempts.completions) != 3 {
 		t.Fatalf("work attempt completions = %#v, want three", attempts.completions)
@@ -604,48 +587,6 @@ func TestHandleRunResultRetriesStartupExitWithoutProjectBreaker(t *testing.T) {
 		if completion.ErrorClass != backendcapacity.StartupFailureErrorClass || !strings.Contains(completion.ErrorMessage, "stderr") {
 			t.Fatalf("completion = %#v, want startup class with stderr diagnostics", completion)
 		}
-	}
-}
-
-func TestHandleRunResultTransientOverloadDefersFailureBreakerCanary(t *testing.T) {
-	t.Parallel()
-
-	now := time.Date(2026, 7, 15, 20, 0, 0, 0, time.UTC)
-	scope := backendcapacity.Scope{BackendID: "codex", BackendKind: "codex", Provider: "openai"}
-	cfg := normalizeConfig(Config{OverloadRetryDelay: 45 * time.Second, TerminalStates: []string{"Done"}})
-	orch := &Orchestrator{cfg: cfg}
-	state := newState(cfg)
-	issue := connector.Issue{ID: "issue-overload-canary", State: "In Progress"}
-	state.Running[issue.ID] = Running{Issue: issue, Attempt: 2, StartedAt: now.Add(-time.Minute)}
-	state.Claimed[issue.ID] = Claimed{Issue: issue, ClaimedAt: now.Add(-time.Minute)}
-	state.FailureBreaker.Class = "runner_error:systemic"
-	state.FailureBreaker.CanaryIssueID = issue.ID
-	state.FailureBreaker.ResumeAt = now
-	overloadErr := backendcapacity.NewError(scope, backendcapacity.Details{
-		Type:   backendcapacity.ErrorTypeTransientOverload,
-		Kind:   "serverOverloaded",
-		Reason: string(backendcapacity.ErrorTypeTransientOverload),
-	}, errors.New("selected model is at capacity"))
-
-	orch.handleRunResult(t.Context(), &state, runpkg.Completion{
-		IssueID:      issue.ID,
-		Err:          overloadErr,
-		CompletedAt:  now,
-		RetryAttempt: 2,
-		RetryDelay:   45 * time.Second,
-	})
-
-	if !state.FailureBreaker.Active() || state.FailureBreaker.CanaryIssueID != "" || !state.FailureBreaker.ResumeAt.Equal(now.Add(45*time.Second)) {
-		t.Fatalf("FailureBreaker = %#v, want active breaker with bounded canary backoff", state.FailureBreaker)
-	}
-	if projectFailureBreakerAllowsDispatch(&state, now.Add(44*time.Second)) {
-		t.Fatal("failure breaker admitted another canary before transient backoff elapsed")
-	}
-	if !projectFailureBreakerAllowsDispatch(&state, now.Add(45*time.Second)) {
-		t.Fatal("failure breaker did not admit a new canary after transient backoff")
-	}
-	if retry := state.Retry[issue.ID]; !retry.DueAt.Equal(now.Add(45*time.Second)) || retry.Error != backendcapacity.TransientOverloadErrorClass {
-		t.Fatalf("Retry[%q] = %#v, want transient overload canary retry", issue.ID, retry)
 	}
 }
 
@@ -739,9 +680,6 @@ func TestHandleOperatorStopCompletionDefersCapacityProbe(t *testing.T) {
 		Limit:      1,
 		Admissions: map[string]bool{issue.ID: false},
 	}
-	state.FailureBreaker.Class = "runner_error:systemic"
-	state.FailureBreaker.CanaryIssueID = issue.ID
-	state.FailureBreaker.ResumeAt = now
 	running := Running{Issue: issue, Attempt: 1, CapacityScope: scope, CapacityProbe: true}
 	state.Running[issue.ID] = running
 	orch.pendingStops[issue.ID] = &pendingStopRun{
@@ -770,9 +708,6 @@ func TestHandleOperatorStopCompletionDefersCapacityProbe(t *testing.T) {
 	if recovery := state.DispatchRecoveries[dispatchRecoveryBackendCapacity]; len(recovery.Admissions) != 0 {
 		t.Fatalf("dispatch recovery = %#v, want operator-stopped admission released", recovery)
 	}
-	if !state.FailureBreaker.Active() || state.FailureBreaker.CanaryIssueID != "" {
-		t.Fatalf("failure breaker = %#v, want active breaker with canary released", state.FailureBreaker)
-	}
 }
 
 func TestBackendCapacityStatusProbeRecoversOutageEarly(t *testing.T) {
@@ -785,8 +720,8 @@ func TestBackendCapacityStatusProbeRecoversOutageEarly(t *testing.T) {
 		status:    runpkg.CapacityStatus{Available: true, Detail: "live provider status reports 20% capacity remaining"},
 		hasStatus: true,
 	}
-	orch := &Orchestrator{capacityStatus: controller}
-	state := newState(normalizeConfig(Config{}))
+	orch := &Orchestrator{cfg: normalizeConfig(Config{BillingMode: "metered"}), capacityStatus: controller}
+	state := newState(normalizeConfig(Config{BillingMode: "metered"}))
 	state.BackendOutages[scope.Key()] = BackendOutage{
 		Scope:       scope,
 		DetectedAt:  now.Add(-time.Hour),
@@ -830,8 +765,8 @@ func TestBackendCapacityStatusProbeKeepsExhaustedOutage(t *testing.T) {
 		status:    runpkg.CapacityStatus{Detail: "live provider status reports 0% capacity remaining"},
 		hasStatus: true,
 	}
-	orch := &Orchestrator{capacityStatus: controller, now: func() time.Time { return now }}
-	state := newState(normalizeConfig(Config{}))
+	orch := &Orchestrator{cfg: normalizeConfig(Config{BillingMode: "metered"}), capacityStatus: controller, now: func() time.Time { return now }}
+	state := newState(normalizeConfig(Config{BillingMode: "metered"}))
 	state.BackendOutages[scope.Key()] = BackendOutage{
 		Scope:       scope,
 		DetectedAt:  now.Add(-time.Hour),
@@ -999,18 +934,13 @@ func TestRequestBackendCapacityClearWhileRefreshIsBusy(t *testing.T) {
 	go func() { done <- orch.Run(ctx) }()
 	t.Cleanup(func() {
 		cancel()
-		select {
-		case err := <-done:
-			if err != nil && !errors.Is(err, context.Canceled) {
-				t.Errorf("Run() error = %v", err)
-			}
-		case <-time.After(5 * time.Second):
-			t.Error("orchestrator did not stop")
+		if err := <-done; err != nil && !errors.Is(err, context.Canceled) {
+			t.Errorf("Run() error = %v", err)
 		}
 	})
 	select {
 	case <-tracker.entered:
-	case <-time.After(5 * time.Second):
+	case <-t.Context().Done():
 		t.Fatal("refresh did not enter the tracker")
 	}
 	requestCtx, requestCancel := context.WithTimeout(t.Context(), 5*time.Second)
@@ -1097,8 +1027,8 @@ func TestBackendCapacityFailureRefreshesProviderWindow(t *testing.T) {
 	freshResetAt := now.Add(2 * time.Hour)
 	scope := backendcapacity.Scope{BackendID: "codex", BackendKind: "codex", Provider: "openai"}
 	controller := backendCapacityTestController{scope: scope}
-	orch := &Orchestrator{capacityController: controller}
-	state := newState(normalizeConfig(Config{}))
+	orch := &Orchestrator{cfg: normalizeConfig(Config{BillingMode: "metered"}), capacityController: controller}
+	state := newState(normalizeConfig(Config{BillingMode: "metered"}))
 	state.BackendOutages[scope.Key()] = BackendOutage{
 		Scope:         scope,
 		DetectedAt:    now.Add(-time.Hour),
@@ -1274,7 +1204,7 @@ func TestValidatorCapacityPausesWithoutFailureBackoff(t *testing.T) {
 	}
 	controller := backendCapacityTestController{scope: scope}
 	orch := &Orchestrator{
-		cfg:                     normalizeConfig(Config{}),
+		cfg:                     normalizeConfig(Config{BillingMode: "metered"}),
 		validator:               validator,
 		validatorCapacity:       controller,
 		validatorRuns:           map[string]Running{},
@@ -1296,13 +1226,13 @@ func TestValidatorCapacityPausesWithoutFailureBackoff(t *testing.T) {
 	orch.startValidatorStage(t.Context(), &state, issue, now)
 	select {
 	case <-validator.requests:
-	case <-time.After(time.Second):
+	case <-t.Context().Done():
 		t.Fatal("validator did not run")
 	}
 	var event validatorCapacityEvent
 	select {
 	case event = <-orch.validatorCapacityEvents:
-	case <-time.After(time.Second):
+	case <-t.Context().Done():
 		t.Fatal("validator capacity event was not published")
 	}
 	orch.handleValidatorCapacityEvent(&state, event)
@@ -1364,7 +1294,7 @@ func TestValidatorTransientOverloadReleasesCapacityProbe(t *testing.T) {
 	orch.startValidatorStage(t.Context(), &state, issue, now)
 	select {
 	case <-validator.requests:
-	case <-time.After(time.Second):
+	case <-t.Context().Done():
 		t.Fatal("validator did not run")
 	}
 	identity := validatorStageIdentityForIssue(issue)
@@ -1389,7 +1319,7 @@ func TestValidatorTransientOverloadReleasesCapacityProbe(t *testing.T) {
 	var capacityEvent validatorCapacityEvent
 	select {
 	case capacityEvent = <-orch.validatorCapacityEvents:
-	case <-time.After(time.Second):
+	case <-t.Context().Done():
 		t.Fatal("validator overload probe release event was not published")
 	}
 	orch.handleValidatorCapacityEvent(&state, capacityEvent)
@@ -1446,7 +1376,7 @@ func TestValidatorCapacityProbeFailureKeepsOutage(t *testing.T) {
 			orch.startValidatorStage(t.Context(), &state, issue, now)
 			select {
 			case <-validator.requests:
-			case <-time.After(time.Second):
+			case <-t.Context().Done():
 				t.Fatal("validator did not run")
 			}
 			orch.validatorWG.Wait()
@@ -1469,11 +1399,9 @@ func TestValidatorCapacityProbeFailureKeepsOutage(t *testing.T) {
 			if want := now.Add(backendCapacityProbeDelayForAttempt(1)); !outage.NextProbeAt.Equal(want) {
 				t.Fatalf("NextProbeAt = %s, want %s", outage.NextProbeAt, want)
 			}
-			if got := len(orch.validatorFailures); got != 1 && !errors.Is(tt.err, runpkg.ErrValidatorInfrastructure) {
-				t.Fatalf("validator failures = %#v, want one", orch.validatorFailures)
-			}
-			if got := len(orch.validatorFailures); got != 0 && errors.Is(tt.err, runpkg.ErrValidatorInfrastructure) {
-				t.Fatalf("validator failures = %#v, want none for infrastructure failure", orch.validatorFailures)
+			failure, found := orch.validatorFailures[validatorStageIdentityForIssue(issue).Key]
+			if !found || failure.Attempt != 1 || !failure.NextRetryAt.After(now) {
+				t.Fatalf("validator failure = %#v, want an infrastructure retry deadline", failure)
 			}
 		})
 	}
@@ -1597,7 +1525,7 @@ func TestOperatorCapacityRecoveryModes(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			now := time.Date(2026, 9, 9, 0, 0, 0, 0, time.UTC)
-			cfg := normalizeConfig(Config{MaxConcurrentAgents: 10})
+			cfg := normalizeConfig(Config{BillingMode: "metered", MaxConcurrentAgents: 10})
 			orch := &Orchestrator{cfg: cfg}
 			state := newState(cfg)
 			scope := backendcapacity.Scope{BackendID: "codex", BackendKind: "codex", Provider: "openai"}
@@ -1648,16 +1576,100 @@ func TestOperatorCapacityRecoveryModes(t *testing.T) {
 			orch.completeBackendCapacityRecovery(&state, scope.Key(), renewed, now.Add(time.Hour), "live_status")
 			_, first, _ := tryReserveDispatchRecovery(&state, "new-one", now.Add(time.Hour))
 			_, second, _ := tryReserveDispatchRecovery(&state, "new-two", now.Add(time.Hour))
-			if !first || second {
-				t.Fatal("automatic recovery did not restore cautious ramp")
+			if !first || !second {
+				t.Fatal("automatic recovery left a second capacity limit")
 			}
 		})
 	}
 }
 
+func TestBackendCanaryDoesNotBlockUnrelatedProvider(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+	cfg := normalizeConfig(Config{MaxConcurrentAgents: 4})
+	orch := &Orchestrator{cfg: cfg}
+	state := newState(cfg)
+	codex := backendcapacity.Scope{BackendID: "codex", BackendKind: "codex", Provider: "openai"}
+	claude := backendcapacity.Scope{BackendID: "claude", BackendKind: "claude", Provider: "anthropic"}
+	orch.activateBackendDispatchRecovery(&state, BackendOutage{Scope: codex}, now)
+
+	_, codexFirst, _ := tryReserveDispatchRecoveryForScope(&state, "codex-1", codex, now)
+	_, codexSecond, codexReason := tryReserveDispatchRecoveryForScope(&state, "codex-2", codex, now)
+	if !codexFirst || codexSecond || codexReason != dispatchRecoveryBackendCapacity+"_recovery" {
+		t.Fatalf("same provider canary did not throttle: first=%v second=%v reason=%q", codexFirst, codexSecond, codexReason)
+	}
+	if reason := dispatchRecoveryBlockReasonForScope(&state, claude, now); reason != "" {
+		t.Fatalf("codex canary blocked unrelated claude provider: %q", reason)
+	}
+	for i := range 3 {
+		if _, allowed, reason := tryReserveDispatchRecoveryForScope(&state, "claude-"+strconv.Itoa(i), claude, now); !allowed {
+			t.Fatalf("claude admission %d blocked by codex canary: %q", i, reason)
+		}
+	}
+}
+
+type modeScopedCapacityController struct {
+	code  backendcapacity.Scope
+	merge backendcapacity.Scope
+}
+
+func (c modeScopedCapacityController) CapacityScope(req runpkg.RunRequest) (backendcapacity.Scope, bool) {
+	if req.Mode == runpkg.RunModeMerge {
+		return c.merge, true
+	}
+	return c.code, true
+}
+
+func (c modeScopedCapacityController) ClassifyCapacityError(runpkg.RunRequest, error, *telemetry.RateLimits, time.Time) (*backendcapacity.Error, bool) {
+	return nil, false
+}
+
+type nativeModeStubConnector struct {
+	connector.Connector
+}
+
+func (nativeModeStubConnector) WorkflowStates(context.Context) ([]connector.WorkflowState, error) {
+	return nil, nil
+}
+
+func TestDispatchPlannerAndReservationShareDispatchModeForBackendCanary(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+	cfg := normalizeConfig(Config{MaxConcurrentAgents: 4, ActiveStates: []string{"Todo", "In Progress", "Merging"}})
+	codeScope := backendcapacity.Scope{BackendID: "claude", BackendKind: "claude", Provider: "anthropic"}
+	mergeScope := backendcapacity.Scope{BackendID: "codex", BackendKind: "codex", Provider: "openai"}
+	orch := &Orchestrator{
+		cfg:                cfg,
+		connector:          nativeModeStubConnector{},
+		capacityController: modeScopedCapacityController{code: codeScope, merge: mergeScope},
+	}
+	state := newState(cfg)
+	orch.activateBackendDispatchRecovery(&state, BackendOutage{Scope: mergeScope}, now)
+	if _, allowed, _ := tryReserveDispatchRecoveryForScope(&state, "merge-canary", mergeScope, now); !allowed {
+		t.Fatal("failed to saturate merge backend canary")
+	}
+
+	planner := orch.dispatchPlanner()
+	implementingInMerging := connector.Issue{ID: "iss-impl", State: "Merging"}
+	if got := planner.issueCapacityScope(&state, implementingInMerging); got != codeScope {
+		t.Fatalf("planner scope without landing head = %+v, want %+v", got, codeScope)
+	}
+	if reason := dispatchRecoveryBlockReasonForScope(&state, planner.issueCapacityScope(&state, implementingInMerging), now); reason != "" {
+		t.Fatalf("saturated merge canary blocked native Merging issue without landing head: %q", reason)
+	}
+
+	landingInMerging := connector.Issue{ID: "iss-land", State: "Merging", NativeLandingHeadSHA: strings.Repeat("a", 40)}
+	if got := planner.issueCapacityScope(&state, landingInMerging); got != mergeScope {
+		t.Fatalf("planner scope with landing head = %+v, want %+v", got, mergeScope)
+	}
+	if reason := dispatchRecoveryBlockReasonForScope(&state, planner.issueCapacityScope(&state, landingInMerging), now); reason != dispatchRecoveryBackendCapacity+"_recovery" {
+		t.Fatalf("saturated merge canary did not block native landing issue: %q", reason)
+	}
+}
+
 func TestImmediateCapacityClearPreservesOtherHolds(t *testing.T) {
 	t.Parallel()
-	for _, kind := range []string{dispatchRecoveryGitHubREST, dispatchRecoveryTrackerUnavailable, dispatchRecoveryProjectFailureBreaker, dispatchRecoveryBackendCapacity} {
+	for _, kind := range []string{dispatchRecoveryGitHubREST, dispatchRecoveryTrackerUnavailable, dispatchRecoveryBackendCapacity} {
 		t.Run(kind, func(t *testing.T) {
 			now := time.Date(2026, 9, 9, 0, 0, 0, 0, time.UTC)
 			cfg := normalizeConfig(Config{MaxConcurrentAgents: 10})
@@ -1672,9 +1684,8 @@ func TestImmediateCapacityClearPreservesOtherHolds(t *testing.T) {
 			} else {
 				orch.activateDispatchRecovery(&state, kind, "unrelated hold", now, "")
 			}
-			state.FailureBreaker.Class = "human hold"
 			orch.clearBackendCapacity(&state, "codex", now, true)
-			if len(state.DispatchRecoveries) != 1 || len(state.BackendOutages) != 1 || state.FailureBreaker.Class != "human hold" {
+			if len(state.DispatchRecoveries) != 1 || len(state.BackendOutages) != 1 {
 				t.Fatalf("unrelated holds changed: %#v", state.DispatchRecoveries)
 			}
 			_, first, _ := tryReserveDispatchRecovery(&state, "one", now)
@@ -1766,8 +1777,8 @@ func TestBackendCapacityProviderResetWindow(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			scope := backendcapacity.Scope{BackendID: "codex", BackendKind: "codex", Provider: "openai"}
-			orch := &Orchestrator{capacityController: backendCapacityTestController{scope: scope}}
-			state := newState(normalizeConfig(Config{}))
+			orch := &Orchestrator{cfg: normalizeConfig(Config{BillingMode: "metered"}), capacityController: backendCapacityTestController{scope: scope}}
+			state := newState(normalizeConfig(Config{BillingMode: "metered"}))
 			err := &codex.TurnFailedError{Status: "failed", Body: `{"message":"You've hit your usage limit. Try again at Sep 22nd, 2026 11:27 AM.","codexErrorInfo":"usageLimitExceeded"}`}
 			details, ok := codex.ClassifyCapacityError(err, nil, now)
 			if !ok || details.ResetAt == nil || !details.ResetAt.Equal(reset) {
@@ -1784,6 +1795,96 @@ func TestBackendCapacityProviderResetWindow(t *testing.T) {
 			_, _, paused := orch.backendCapacityDispatch(&state, runpkg.RunRequest{}, tt.at)
 			if paused != tt.paused {
 				t.Errorf("paused = %v, want %v", paused, tt.paused)
+			}
+		})
+	}
+}
+
+func TestSubscriptionCapacityIgnoresUsageAndLegacyOutages(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 10, 29, 12, 0, 0, 0, time.UTC)
+	for _, tt := range []struct {
+		name            string
+		kind            string
+		legacy          bool
+		paused          bool
+		tracker         bool
+		recovered       bool
+		lookup          bool
+		trackerRecovery bool
+	}{
+		{name: "100 percent weekly usage"},
+		{name: "legacy subscription window", kind: "subscription_window_exhausted", legacy: true},
+		{name: "legacy quota error", kind: "usageLimitExceeded", legacy: true},
+		{name: "HTTP outage remains authoritative", kind: "http_503", legacy: true, paused: true},
+		{name: "GitHub lookup hold remains authoritative", kind: githubLookupBackoffKind, legacy: true, paused: true, tracker: true},
+		{name: "legacy quota recovery ramp", kind: "usageLimitExceeded", recovered: true},
+		{name: "legacy quota derived lookup hold", kind: "usageLimitExceeded", legacy: true, lookup: true},
+		{name: "independent tracker recovery remains", kind: "usageLimitExceeded", legacy: true, trackerRecovery: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			scope := backendcapacity.Scope{BackendID: "codex", BackendKind: "codex", Provider: "openai"}
+			if tt.tracker {
+				scope = backendcapacity.Scope{BackendID: "github-lookups", BackendKind: "tracker", Provider: "github"}
+			}
+			controller := backendCapacityTestController{scope: scope, hasStatus: true, status: runpkg.CapacityStatus{Exhausted: true}, read: func(context.Context, backendcapacity.Scope, time.Time) (runpkg.CapacityObservation, error) {
+				t.Fatal("subscription scheduling read quota")
+				return runpkg.CapacityObservation{}, nil
+			}}
+			cfg := normalizeConfig(Config{MaxConcurrentAgents: 3, ActiveStates: []string{"Todo"}})
+			orch := &Orchestrator{cfg: cfg, capacityController: controller, capacityStatus: controller, capacityReader: controller, validatorCapacity: controller}
+			state := newState(cfg)
+			reset := now.Add(7 * 24 * time.Hour)
+			if tt.legacy {
+				state.BackendOutages[scope.Key()] = BackendOutage{Scope: scope, Kind: tt.kind, ResumeAt: reset, NextProbeAt: reset}
+				state.Retry["retry"] = Retry{Issue: dispatchTestIssue("retry", "Todo"), Attempt: 4, CapacityScope: scope, DueAt: reset}
+			}
+			if tt.trackerRecovery {
+				state.DispatchRecoveries[dispatchRecoveryGitHubLookup] = DispatchRecovery{Kind: dispatchRecoveryGitHubLookup, Reason: "GitHub REST exhausted", Limit: 1, Status: dispatchRecoveryStatusRamping}
+			}
+			if tt.lookup {
+				state.BackendOutages[githubLookupBackoffScope.Key()] = BackendOutage{Scope: githubLookupBackoffScope, Kind: githubLookupBackoffKind, Trigger: githubLookupTriggerProvider, NextProbeAt: reset}
+				state.DispatchRecoveries[dispatchRecoveryGitHubLookup] = DispatchRecovery{Kind: dispatchRecoveryGitHubLookup, Limit: 1, Status: dispatchRecoveryStatusRamping}
+			}
+			if tt.recovered {
+				outage := BackendOutage{Scope: scope, Kind: tt.kind}
+				state.BackendRecoveries[scope.Key()] = BackendRecovery{Outage: outage}
+				orch.activateBackendDispatchRecovery(&state, outage, now)
+			}
+			limits := &telemetry.RateLimits{ReachedType: "weekly", Secondary: &telemetry.RateLimitBucket{Limit: 100, Remaining: 0, Status: telemetry.RateLimitStatusExhausted, ResetAt: &reset, ObservedAt: &now}}
+			orch.recoverBackendCapacityFromStatus(&state, Running{CapacityScope: scope}, limits, now)
+			if _, _, paused := orch.backendCapacityDispatch(&state, runpkg.RunRequest{}, now); paused != tt.paused {
+				t.Fatalf("worker paused = %t, want %t", paused, tt.paused)
+			}
+			if _, _, paused := orch.validatorCapacityDispatch(&state, connector.Issue{}, now); paused != tt.paused {
+				t.Fatalf("validator paused = %t, want %t", paused, tt.paused)
+			}
+			orch.refreshBackendCapacity(t.Context(), &state, now)
+			if got := len(state.BackendOutages) > 0; got != tt.paused {
+				t.Fatalf("outage retained = %t, want %t", got, tt.paused)
+			}
+			if tt.trackerRecovery {
+				if recovery, ok := state.DispatchRecoveries[dispatchRecoveryGitHubLookup]; !ok || recovery.Limit != 1 {
+					t.Fatalf("quota cleanup changed independent tracker recovery: %#v", state.DispatchRecoveries)
+				}
+			}
+			if !tt.paused && !tt.trackerRecovery {
+				if len(state.DispatchRecoveries) != 0 || len(state.BackendRecoveries) != 0 {
+					t.Fatalf("quota retained a recovery ramp: %#v", state.DispatchRecoveries)
+				}
+				state.RateLimits = limits
+				plan := PlanDispatch(cfg, state, []connector.Issue{dispatchTestIssue("first", "Todo"), dispatchTestIssue("second", "Todo"), dispatchTestIssue("third", "Todo"), dispatchTestIssue("fourth", "Todo")}, now)
+				if len(plan.Dispatches) != cfg.MaxConcurrentAgents {
+					t.Fatalf("dispatches = %d, want declared concurrency %d", len(plan.Dispatches), cfg.MaxConcurrentAgents)
+				}
+			}
+			if tt.legacy && !tt.paused {
+				if retry := state.Retry["retry"]; retry.DueAt.After(now) || retry.Attempt != 4 {
+					t.Fatalf("legacy quota retry = %#v, want immediate retry with unchanged attempt", retry)
+				}
+			}
+			if outage := orch.registerBackendOutage(&state, &backendcapacity.Error{Scope: scope, Details: backendcapacity.Details{Type: backendcapacity.ErrorTypeUsageLimit, ResetAt: &reset}}, now, false); outage.Scope.BackendID != "" {
+				t.Fatalf("quota registered an outage: %#v", outage)
 			}
 		})
 	}

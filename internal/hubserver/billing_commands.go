@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/billing"
+	"github.com/digitaldrywood/detent/internal/hubserver/hostedplans"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/mutation"
 )
 
@@ -18,10 +20,10 @@ type billingDestination struct {
 	ExpiresAt time.Time `json:"expires_at,omitzero"`
 }
 
-type billingAuthorization func(context.Context) (apiCredential, error)
+type billingAuthorization func(context.Context) (hubapi.APICredential, error)
 
 func billingFailure(status int, message string) error {
-	return &nativeError{Code: "billing_unavailable", Message: message, status: status}
+	return &hubapi.NativeError{Code: "billing_unavailable", Message: message, Status: status}
 }
 
 func checkoutProviderFailure(message string, err error) error {
@@ -61,7 +63,7 @@ func (s *Service) checkoutBilling(ctx context.Context, authorize billingAuthoriz
 	if !approved {
 		return billingDestination{}, billingFailure(http.StatusBadRequest, "Choose an approved subscription plan")
 	}
-	command := hostedCommand{actor: credential.ID, operation: "billing.checkout", key: key, input: struct{ Price, Account, Mode, ReturnURL string }{price, cfg.AccountID, cfg.mode(), s.hostedBillingReturn(true)}}
+	command := hostedCommand{actor: credential.ID, operation: "billing.checkout", key: key, input: struct{ Price, Account, Mode, ReturnURL string }{price, cfg.AccountID, cfg.CreditMode(), s.hostedBillingReturn(true)}}
 	if key != "" {
 		_, response, err := s.claimHostedOperation(ctx, command)
 		if err != nil && !errors.Is(err, mutation.ErrUncertain) {
@@ -73,8 +75,6 @@ func (s *Service) checkoutBilling(ctx context.Context, authorize billingAuthoriz
 			return result, err
 		}
 	}
-	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
-	defer cancel()
 	binding, err := s.ensureHostedCustomer(ctx, credential.Hosted.Subject)
 	if errors.Is(err, billing.ErrCustomerConflict) {
 		return billingDestination{}, billingFailure(http.StatusConflict, "Billing needs operator repair before a purchase")
@@ -85,7 +85,7 @@ func (s *Service) checkoutBilling(ctx context.Context, authorize billingAuthoriz
 	if err := w.reconcile(ctx); err != nil {
 		return billingDestination{}, checkoutProviderFailure("Billing is temporarily unavailable", fmt.Errorf("reconcile billing: %w", err))
 	}
-	state, err := s.database.readHostedBilling(ctx)
+	state, err := hubapi.FeatureResult(s.database.plansService().ReadBilling(ctx))
 	if err != nil {
 		return billingDestination{}, err
 	}
@@ -97,7 +97,9 @@ func (s *Service) checkoutBilling(ctx context.Context, authorize billingAuthoriz
 		return billingDestination{}, billingFailure(http.StatusConflict, "A different checkout is pending")
 	}
 	if checkout.Session.URL == "" {
-		session, err := cfg.Provider.Checkout(ctx, billing.CheckoutRequest{Binding: binding, PriceID: checkout.PriceID, IdempotencyKey: checkout.Key, ExpiresAt: checkout.ExpiresAt, ReturnURL: s.hostedBillingReturn(true)})
+		providerCtx, cancel := context.WithTimeout(ctx, billing.ProviderCallTimeout)
+		session, err := cfg.Provider.Checkout(providerCtx, billing.CheckoutRequest{Binding: binding, PriceID: checkout.PriceID, IdempotencyKey: checkout.Key, ExpiresAt: checkout.ExpiresAt, ReturnURL: s.hostedBillingReturn(true)})
+		cancel()
 		if err != nil {
 			var stripeErr *billing.StripeError
 			if errors.As(err, &stripeErr) && stripeErr.StatusCode >= 400 && stripeErr.StatusCode < 500 && stripeErr.Method == http.MethodPost && stripeErr.Path == "checkout/sessions" {
@@ -133,10 +135,8 @@ func (s *Service) portalBilling(ctx context.Context, authorize billingAuthorizat
 	if err != nil {
 		return billingDestination{}, err
 	}
-	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
-	defer cancel()
-	binding, err := s.database.hostedBillingBinding(ctx, cfg)
-	if errors.Is(err, errHostedBillingUnbound) {
+	binding, err := hubapi.FeatureResult(s.database.plansService().BillingBinding(ctx, cfg))
+	if errors.Is(err, hostedplans.ErrBillingUnbound) {
 		return billingDestination{}, billingFailure(http.StatusConflict, "There is no subscription to manage")
 	}
 	if err != nil {
@@ -145,7 +145,7 @@ func (s *Service) portalBilling(ctx context.Context, authorize billingAuthorizat
 	command := hostedCommand{actor: credential.ID, operation: "billing.portal", key: key, input: struct {
 		Configuration, ReturnURL, Mode string
 		Binding                        billing.Binding
-	}{cfg.PortalConfigurationID, s.hostedBillingReturn(true), cfg.mode(), binding}}
+	}{cfg.PortalConfigurationID, s.hostedBillingReturn(true), cfg.CreditMode(), binding}}
 	if key != "" {
 		_, response, err := s.claimHostedOperation(ctx, command)
 		if err != nil {
@@ -163,7 +163,9 @@ func (s *Service) portalBilling(ctx context.Context, authorize billingAuthorizat
 	if err := s.recordBillingAction(ctx, credential.Hosted.Subject, "portal_requested"); err != nil {
 		return billingDestination{}, err
 	}
-	session, err := cfg.Provider.Portal(ctx, binding, cfg.PortalConfigurationID, s.hostedBillingReturn(true))
+	providerCtx, cancel := context.WithTimeout(ctx, billing.ProviderCallTimeout)
+	session, err := cfg.Provider.Portal(providerCtx, binding, cfg.PortalConfigurationID, s.hostedBillingReturn(true))
+	cancel()
 	if err != nil {
 		return billingDestination{}, errors.Join(billingFailure(http.StatusServiceUnavailable, "Billing portal is temporarily unavailable"), fmt.Errorf("create billing portal: %w", err))
 	}

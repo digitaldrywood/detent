@@ -1,0 +1,363 @@
+package nativechange
+
+import (
+	"context"
+	"errors"
+	"time"
+
+	executioncontract "github.com/digitaldrywood/detent/internal/hubclient/execution"
+	"github.com/digitaldrywood/detent/internal/orchestrator"
+	"github.com/digitaldrywood/detent/internal/procgroup"
+	"github.com/digitaldrywood/detent/internal/runner"
+	"github.com/digitaldrywood/detent/internal/tracker"
+)
+
+const (
+	deadWorkerSilentWindow = 5 * time.Minute
+	deadWorkerExitGrace    = 30 * time.Second
+)
+
+var observeAttemptWorkers = procgroup.Observe
+
+func (e *nativeExecution) silentWindow() time.Duration {
+	window := deadWorkerSilentWindow
+	if e.scheduler.leaseTTL > 0 && e.scheduler.leaseTTL < window {
+		window = e.scheduler.leaseTTL
+	}
+	return window
+}
+
+func (e *nativeExecution) exitGrace() time.Duration {
+	grace := deadWorkerExitGrace
+	if e.scheduler.leaseTTL > 0 && e.scheduler.leaseTTL < grace {
+		grace = e.scheduler.leaseTTL
+	}
+	return grace
+}
+
+type finalizationDeadlineSnapshot struct {
+	deadline   time.Time
+	outage     bool
+	liveReview bool
+	finalizing bool
+}
+
+func (e *nativeExecution) syncDeadlineSnapshotLocked() {
+	var observation *tracker.NativeRuntimeObservation
+	if e.data.Runtime != nil {
+		runtime := *e.data.Runtime
+		observation = &runtime
+	}
+	outage := !e.completionOutageDeadline.IsZero()
+	pending := e.pending != nil || e.data.Outcome != ""
+	prepared := e.preparedOutcome != ""
+	liveReview := e.settled && e.change != nil && e.change.VersionID != "" && e.data.Outcome == ""
+	completed := observation != nil && observation.Phase == "completed"
+	finalizing := pending || prepared || liveReview || completed || outage
+	deadline := e.completionDeadline(observation)
+	e.deadlineSnapshot.Store(&finalizationDeadlineSnapshot{
+		deadline:   deadline,
+		outage:     outage,
+		liveReview: liveReview,
+		finalizing: finalizing,
+	})
+}
+
+func (e *nativeExecution) completionDeadline(observation *tracker.NativeRuntimeObservation) time.Time {
+	if !e.completionOutageDeadline.IsZero() {
+		return e.completionOutageDeadline
+	}
+	if observation != nil && !observation.HeartbeatAt.IsZero() {
+		return observation.HeartbeatAt.Add(e.scheduler.leaseTTL)
+	}
+	if !e.preparedAt.IsZero() {
+		return e.preparedAt.Add(e.scheduler.leaseTTL)
+	}
+	if !e.claim.lease.ExpiresAt.IsZero() {
+		return e.claim.lease.ExpiresAt
+	}
+	return time.Time{}
+}
+
+func (e *nativeExecution) expireCompletedRuntimeLocked(ctx context.Context, outage bool) (error, bool) {
+	e.RetainCompletion()
+	e.preparedOutcome = "failed"
+	e.preparedDisposition = nil
+	e.preparedFailure = e.finalizationFailure(errors.New("completed worker runtime expired before finalization"))
+	if outage {
+		e.preparedFailure.ErrorClass = "publication"
+		e.preparedFailure.Error = "Hub unavailable during completion finalization"
+		e.preparedFailure.Decision = &tracker.FailureAttribution{Outcome: "instance", Reason: "Hub transport outage observed during completion finalization"}
+		failure := e.preparedFailure.Public()
+		e.preparedFailure = &failure
+	}
+	err := e.finish(ctx, "failed")
+	return err, e.data.Outcome != ""
+}
+
+type executionLifecycle int
+
+const (
+	executionLifecycleRunning executionLifecycle = iota
+	executionLifecycleExited
+	executionLifecycleFinalizing
+)
+
+func (e *nativeExecution) classifyLifecycle(lost, pending, prepared, liveReview, completedOwner bool) executionLifecycle {
+	if lost {
+		return executionLifecycleExited
+	}
+	if pending || prepared || liveReview || completedOwner {
+		return executionLifecycleFinalizing
+	}
+	return executionLifecycleRunning
+}
+
+func (e *nativeExecution) activeWorkerDead(now time.Time, observation *tracker.NativeRuntimeObservation, localWorker bool) (*tracker.NativeAttemptWorker, bool, error) {
+	e.workerLaunchMu.Lock()
+	var worker *tracker.NativeAttemptWorker
+	workerExited := e.workerExited
+	if e.worker != nil {
+		copyWorker := *e.worker
+		worker = &copyWorker
+	}
+	e.workerLaunchMu.Unlock()
+	if worker == nil {
+		if localWorker {
+			return nil, false, nil
+		}
+		if observation != nil && !observation.HeartbeatAt.IsZero() && !now.Before(observation.HeartbeatAt.Add(e.silentWindow())) {
+			return nil, true, errors.New("attempt execution silent with no active worker")
+		}
+		return nil, false, nil
+	}
+	lastHeartbeat := worker.StartedAt
+	if observation != nil && !observation.HeartbeatAt.IsZero() {
+		lastHeartbeat = observation.HeartbeatAt
+	}
+	if workerExited {
+		if lastHeartbeat.IsZero() || !now.Before(lastHeartbeat.Add(e.exitGrace())) {
+			return worker, true, errors.New("attempt worker process exited")
+		}
+		return nil, false, nil
+	}
+	observed, err := observeAttemptWorkers([]procgroup.Identity{{
+		PID:       int(worker.PID),
+		GroupID:   int(worker.PGID),
+		StartedAt: worker.StartedAt,
+	}})
+	if err != nil || len(observed) != 1 {
+		return nil, false, nil
+	}
+	o := observed[0]
+	if o.Stale || !o.Alive {
+		if lastHeartbeat.IsZero() || !now.Before(lastHeartbeat.Add(e.exitGrace())) {
+			return worker, true, errors.New("attempt worker process exited")
+		}
+		return nil, false, nil
+	}
+	return nil, false, nil
+}
+
+func (e *nativeExecution) confirmActiveWorkerStillLive(worker *tracker.NativeAttemptWorker, now time.Time) bool {
+	e.workerLaunchMu.Lock()
+	var sameWorker bool
+	if worker == nil {
+		sameWorker = e.worker == nil
+	} else {
+		sameWorker = e.worker != nil && *e.worker == *worker
+	}
+	e.workerLaunchMu.Unlock()
+	if !sameWorker {
+		return false
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.pending != nil || e.data.Outcome != "" || e.preparedOutcome != "" {
+		return false
+	}
+	if e.data.Runtime != nil && e.data.Runtime.Phase == "completed" {
+		return false
+	}
+	if worker == nil && (e.data.Runtime == nil || e.data.Runtime.HeartbeatAt.IsZero() || now.Before(e.data.Runtime.HeartbeatAt.Add(e.silentWindow()))) {
+		return false
+	}
+	return true
+}
+
+func (e *nativeExecution) ClaimState(ctx context.Context) (executioncontract.ExecutionState, error) {
+	var observation *tracker.NativeRuntimeObservation
+	localWorker := e.hasWorkers()
+	e.cancelMu.Lock()
+	if e.unretiredProvider {
+		e.cancelMu.Unlock()
+		return executioncontract.ExecutionState{}, runner.ErrProviderSessionUnretired
+	}
+	controller := e.supervisorCause != nil
+	lost := e.authorityLoss != nil || e.supervisionLost || controller && supervisorLost(e.supervisorCause())
+	select {
+	case <-e.reviewDone:
+		e.reviewDone = nil
+	default:
+	}
+	reviewing := e.reviewDone != nil
+	e.cancelMu.Unlock()
+	if e.classifyLifecycle(lost, false, false, false, false) == executionLifecycleExited {
+		return executioncontract.ExecutionState{Override: -1}, nil
+	}
+	now := e.scheduler.now()
+	e.diagnosticMu.Lock()
+	opPending := e.diagnostic.OperationPending
+	opStartedAt := e.diagnostic.OperationStartedAt
+	if opStartedAt.IsZero() {
+		opStartedAt = e.diagnostic.OperationObservedAt
+	}
+	e.diagnosticMu.Unlock()
+	e.workerLaunchMu.Lock()
+	workerExited := e.workerExited
+	e.workerLaunchMu.Unlock()
+	opActive := opPending && !workerExited && !opStartedAt.IsZero() && now.Before(opStartedAt.Add(e.silentWindow()))
+	if !e.mu.TryLock() {
+		if !controller && !localWorker && !reviewing && !opActive {
+			if e.completionOwner.Load() || e.preparedPublisher.Load() {
+				return executioncontract.ExecutionState{Override: -1}, orchestrator.ErrSchedulingClaimAwaitingDelivery
+			}
+			return executioncontract.ExecutionState{Override: -1}, nil
+		}
+		if snap := e.deadlineSnapshot.Load(); snap != nil && snap.finalizing && !snap.deadline.IsZero() && !now.Before(snap.deadline) {
+			if controller {
+				e.cancelExecution(errors.Join(runner.ErrWorkerProcessReap, errors.New("finalization deadline expired")))
+			}
+			return executioncontract.ExecutionState{Override: -1}, nil
+		}
+		return executioncontract.ExecutionState{Override: 1}, nil
+	}
+	e.syncDeadlineSnapshotLocked()
+	pending := e.pending != nil || e.data.Outcome != ""
+	prepared := e.preparedOutcome != ""
+	landed := e.landed
+	if e.data.Runtime != nil {
+		runtime := *e.data.Runtime
+		observation = &runtime
+	}
+	outage := !e.completionOutageDeadline.IsZero()
+	liveReview := reviewing && e.settled && e.change != nil && e.change.VersionID != "" && e.data.Outcome == ""
+	completedOwner := (controller || localWorker) && observation != nil && observation.Phase == "completed"
+	lifecycle := e.classifyLifecycle(lost, pending, prepared, liveReview, completedOwner)
+	if lifecycle == executionLifecycleRunning {
+		if opActive {
+			e.mu.Unlock()
+			return executioncontract.ExecutionState{Override: 1}, nil
+		}
+		if controller {
+			e.mu.Unlock()
+			if worker, dead, reason := e.activeWorkerDead(now, observation, localWorker); dead && e.confirmActiveWorkerStillLive(worker, now) {
+				e.cancelExecution(errors.Join(runner.ErrWorkerProcessReap, reason))
+				return executioncontract.ExecutionState{Override: -1}, nil
+			}
+			return executioncontract.ExecutionState{Override: 1}, nil
+		}
+	}
+	if liveReview {
+		deadline := e.completionDeadline(observation)
+		if !deadline.IsZero() && !now.Before(deadline) {
+			var err error
+			if !pending && prepared && observation != nil && observation.Phase == "completed" {
+				err, _ = e.expireCompletedRuntimeLocked(ctx, outage)
+			}
+			e.mu.Unlock()
+			if controller {
+				e.cancelExecution(errors.Join(runner.ErrWorkerProcessReap, errors.New("review finalization deadline expired")))
+			}
+			return executioncontract.ExecutionState{Override: -1}, err
+		}
+		e.mu.Unlock()
+		if !outage && controller {
+			if _, dead, reason := e.activeWorkerDead(now, observation, localWorker); dead {
+				e.cancelExecution(errors.Join(runner.ErrWorkerProcessReap, reason))
+				return executioncontract.ExecutionState{Override: -1}, nil
+			}
+		}
+		return executioncontract.ExecutionState{Override: 1}, nil
+	}
+	if pending || prepared {
+		deadline := e.completionDeadline(observation)
+		if (controller || localWorker) && !deadline.IsZero() && now.Before(deadline) {
+			e.mu.Unlock()
+			return executioncontract.ExecutionState{Override: 1}, nil
+		}
+		if !controller && !localWorker && (e.completionOwner.Load() || pending || !deadline.IsZero() && now.Before(deadline)) {
+			e.mu.Unlock()
+			return executioncontract.ExecutionState{Override: -1}, orchestrator.ErrSchedulingClaimAwaitingDelivery
+		}
+		var err error
+		if !pending && observation != nil && observation.Phase == "completed" {
+			err, _ = e.expireCompletedRuntimeLocked(ctx, outage)
+		}
+		e.mu.Unlock()
+		if controller {
+			e.cancelExecution(errors.Join(runner.ErrWorkerProcessReap, errors.New("completion finalization deadline expired")))
+		}
+		return executioncontract.ExecutionState{Override: -1}, err
+	}
+	if completedOwner {
+		deadline := e.completionDeadline(observation)
+		if !outage && !deadline.IsZero() && now.Before(deadline) {
+			e.mu.Unlock()
+			return executioncontract.ExecutionState{Override: 1}, nil
+		}
+	}
+	if observation != nil && observation.Phase == "completed" {
+		deadline := e.completionDeadline(observation)
+		if deadline.IsZero() || !now.Before(deadline) {
+			err, _ := e.expireCompletedRuntimeLocked(ctx, outage)
+			e.mu.Unlock()
+			if controller {
+				e.cancelExecution(errors.Join(runner.ErrWorkerProcessReap, errors.New("completed worker runtime expired before finalization")))
+			}
+			return executioncontract.ExecutionState{Override: -1}, err
+		}
+	}
+	e.mu.Unlock()
+
+	return executioncontract.ExecutionState{LocalWorker: localWorker, Landed: landed, Observation: observation}, nil
+}
+func (e *nativeExecution) CompletionData() tracker.NativeRunData {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.data
+}
+func (e *nativeExecution) FinishPrepared(ctx context.Context, reason string) error {
+	e.cancelMu.Lock()
+	unretired := e.unretiredProvider
+	e.cancelMu.Unlock()
+	if unretired {
+		return runner.ErrProviderSessionUnretired
+	}
+	return e.finishPrepared(ctx, reason)
+}
+func (e *nativeExecution) Cancel(cause error) {
+	if runner.UnretiredProviderSession(cause) {
+		e.cancelMu.Lock()
+		defer e.cancelMu.Unlock()
+		e.unretiredProvider = true
+		if e.cancel != nil {
+			e.cancel(cause)
+		}
+		return
+	}
+	e.cancelExecution(cause)
+}
+func (e *nativeExecution) OwnsWork() bool {
+	pending := e.hasWorkers() || e.completionOwner.Load() || e.preparedPublisher.Load()
+	e.cancelMu.Lock()
+	defer e.cancelMu.Unlock()
+	return pending || e.cancel != nil || e.unretiredProvider
+}
+func (e *nativeExecution) LandedStatus() (bool, bool) {
+	if !e.mu.TryLock() {
+		return false, false
+	}
+	defer e.mu.Unlock()
+	return e.landed, true
+}

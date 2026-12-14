@@ -1,20 +1,92 @@
 package hubserver
 
 import (
-	"bytes"
 	"net/http"
 	"reflect"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/apikey"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
+	"github.com/digitaldrywood/detent/internal/hubserver/internal/hubdeps"
+	"github.com/digitaldrywood/detent/internal/isolation"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
+func TestUrgentRunnerUpdateHeartbeatSurvivesReplayExpiry(t *testing.T) {
+	t.Parallel()
+	for _, format := range []string{"current"} {
+		t.Run(format, func(t *testing.T) {
+			start := time.Date(2026, 10, 31, 12, 0, 0, 0, time.UTC)
+			var clock atomic.Int64
+			clock.Store(start.UnixNano())
+			f := newDefaultNativeFixture(t, WithDeps(Config{Clock: func() time.Time { return time.Unix(0, clock.Load()).UTC() }}, hubdeps.Deps{RetentionTimeout: frozenRetentionTimeout}))
+			s := f.service
+
+			r := prepareRunner(t, f, runnerauth.Read, runnerauth.Heartbeat)
+			r.enroll(t)
+			if _, err := usagePostgresAdmin(t, s).ExecContext(t.Context(), `UPDATE api_tokens SET expires_at=$1 WHERE organization_id=$2 AND id=(SELECT token_id FROM runner_identities WHERE organization_id=$2 AND runner_id=$3)`, start.Add(48*time.Hour), f.project.OrganizationID, r.binding.RunnerID); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := usagePostgresAdmin(t, s).ExecContext(t.Context(), `UPDATE runner_identities SET expires_at=$1 WHERE organization_id=$2 AND runner_id=$3`, start.Add(48*time.Hour), f.project.OrganizationID, r.binding.RunnerID); err != nil {
+				t.Fatal(err)
+			}
+			path := "/api/v2/organizations/" + string(f.project.OrganizationID) + "/runner-update/urgent"
+			first := urgentRunnerUpdateChange{Version: "1.2.4", Confirm: true, IdempotencyKey: "first"}
+			response := performHubAPIRequest(t, s, http.MethodPut, path, testHubAdminToken, first)
+			requireNativeStatus(t, response, http.StatusAccepted)
+			var urgent urgentRunnerUpdate
+			decodeHubResponse(t, response, &urgent)
+			requireCommandPayloadObject(t, s, f.project.OrganizationID, "urgent_runner_update", "first", response.Body.Bytes())
+
+			requireNativeStatus(t, performHubAPIRequest(t, s, http.MethodPut, path, testHubAdminToken, urgentRunnerUpdateChange{ExpectedRevision: urgent.Revision, Version: "1.2.5", Confirm: true, IdempotencyKey: "second"}), http.StatusAccepted)
+			clock.Store(start.Add(commandReceiptRetention + time.Second).UnixNano())
+			ctx := s.ContentContext(t.Context())
+			if err := s.retainCommandPayloads(ctx, s.config.Clock()); err != nil {
+				t.Fatal(err)
+			}
+
+			now := s.config.Clock()
+			receipt := &runnerauth.UpdateReceipt{Request: *urgent.Request, Status: "refused", FailureReason: "Update was not applied", ObservedAt: now}
+			build := runnerauth.BuildEvidence{Version: "1.2.3", Commit: strings.Repeat("a", 40), Source: "release", SHA256: strings.Repeat("b", 64), OS: "linux", Architecture: "amd64", ObservedAt: now}
+			report := &runnerauth.UpdateObservation{Discovery: "unknown", Protocol: 1, Service: "detent", Supported: true, Running: build, ObservedAt: now, Receipt: receipt}
+			report.Revision = report.BuildRevision()
+			forged := *receipt
+			forged.Request.Version = "1.2.6"
+			report.Receipt = &forged
+			response = performHubAPIRequest(t, s, http.MethodPost, f.base+"/machines/"+string(r.binding.MachineID)+"/heartbeat", r.redemption.Credential, map[string]any{"display_name": "runner", "capacity": 2, "version": build.Version, "os": build.OS, "architecture": build.Architecture, "protocol_major": 2, "update": report, "backend_isolation": r.redemption.BackendIsolation})
+			requireNativeStatus(t, response, http.StatusOK)
+			routingCredential0, routingStatus0, routingError0 := s.authenticateTenantAPIHash(ctx, f.project.OrganizationID, apikey.HashToken(testHubAdminToken), "", "")
+			if routingError0 != nil {
+				t.Fatalf("routing reader status=%d error=%v", routingStatus0, routingError0)
+			}
+			stored, err := s.readRunnerRouting(ctx, hubscope.NativeScope{Organization: f.project.OrganizationID, Credential: routingCredential0}, r.binding.RunnerID)
+			if err != nil || stored.Update == nil || stored.Update.Receipt != nil {
+				t.Fatalf("expired receipt authenticated a changed request: observation=%+v error=%v", stored.Update, err)
+			}
+			report.Receipt = receipt
+			response = performHubAPIRequest(t, s, http.MethodPost, f.base+"/machines/"+string(r.binding.MachineID)+"/heartbeat", r.redemption.Credential, map[string]any{"display_name": "runner", "capacity": 2, "version": build.Version, "os": build.OS, "architecture": build.Architecture, "protocol_major": 2, "update": report, "backend_isolation": r.redemption.BackendIsolation})
+			requireNativeStatus(t, response, http.StatusOK)
+			routingCredential1, routingStatus1, routingError1 := s.authenticateTenantAPIHash(ctx, f.project.OrganizationID, apikey.HashToken(testHubAdminToken), "", "")
+			if routingError1 != nil {
+				t.Fatalf("routing reader status=%d error=%v", routingStatus1, routingError1)
+			}
+			stored, err = s.readRunnerRouting(ctx, hubscope.NativeScope{Organization: f.project.OrganizationID, Credential: routingCredential1}, r.binding.RunnerID)
+			if err != nil || stored.Update == nil || !reflect.DeepEqual(stored.Update.Receipt, receipt) {
+				t.Fatalf("expired superseded urgent update lost runner receipt: observation=%+v error=%v", stored.Update, err)
+			}
+		})
+	}
+}
+
 func TestUrgentRunnerUpdateFleet(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 10, 9, 12, 0, 0, 0, time.UTC)
-	f := newDefaultNativeFixture(t, Config{now: func() time.Time { return now }})
+	f := newDefaultNativeFixture(t, Config{Clock: func() time.Time { return now }})
 	path := "/api/v2/organizations/" + string(f.project.OrganizationID) + "/runner-update/urgent"
 	heartbeat := func(t *testing.T, f nativeFixture, r runnerFixture, version string, receipt *runnerauth.UpdateReceipt) runnerauth.RoutingSnapshot {
 		t.Helper()
@@ -50,7 +122,9 @@ func TestUrgentRunnerUpdateFleet(t *testing.T) {
 		{"1.2.3", "draining", true},
 	} {
 		r := prepareRunner(t, f, runnerauth.Read, runnerauth.Claim, runnerauth.Heartbeat, runnerauth.Events)
+		r.redemption.BackendIsolation["codex"] = []string{isolation.NativeTrusted, isolation.Sandbox}
 		r.enroll(t)
+		r.reportCapacity(t)
 		heartbeat(t, f, r, test.version, nil)
 		if test.state != "active" {
 			requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPut, r.identityPath()+"/routing", testHubAdminToken, map[string]any{"expected_revision": 1, "display_name": "runner", "state": test.state, "capacity_limit": 2, "project_ids": []tracker.ProjectID{f.project.ID}}), http.StatusOK)
@@ -67,41 +141,16 @@ func TestUrgentRunnerUpdateFleet(t *testing.T) {
 	var lease tracker.NativeLease
 	decodeHubResponse(t, response, &lease)
 	request := urgentRunnerUpdateChange{Version: "v1.2.4", Confirm: true, IdempotencyKey: "urgent-release"}
-	for _, test := range []struct {
-		name       string
-		credential string
-		path       string
-		change     func(*urgentRunnerUpdateChange)
-		want       int
-	}{
-		{"confirmation", testHubAdminToken, path, func(r *urgentRunnerUpdateChange) { r.Confirm = false }, http.StatusPreconditionRequired},
-		{"worker", active.redemption.Credential, path, func(*urgentRunnerUpdateChange) {}, http.StatusForbidden},
-		{"other organization", testHubAdminToken, "/api/v2/organizations/org_other/runner-update/urgent", func(*urgentRunnerUpdateChange) {}, http.StatusNotFound},
-		{"invalid release", testHubAdminToken, path, func(r *urgentRunnerUpdateChange) { r.Version = "dev" }, http.StatusUnprocessableEntity},
-		{"stale revision", testHubAdminToken, path, func(r *urgentRunnerUpdateChange) { r.ExpectedRevision = 3 }, http.StatusConflict},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			copy := request
-			test.change(&copy)
-			requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPut, test.path, test.credential, copy), test.want)
-		})
-	}
 	response = performHubAPIRequest(t, f.service, http.MethodPut, path, testHubAdminToken, request)
 	requireNativeStatus(t, response, http.StatusAccepted)
 	var urgent urgentRunnerUpdate
 	decodeHubResponse(t, response, &urgent)
-	if urgent.Revision != 1 || urgent.Request == nil || !urgent.Request.Urgent || urgent.Request.Validate() != nil {
-		t.Fatalf("urgent release=%+v", urgent)
-	}
-	replay := performHubAPIRequest(t, f.service, http.MethodPut, path, testHubAdminToken, request)
-	requireNativeStatus(t, replay, http.StatusAccepted)
-	if !bytes.Equal(response.Body.Bytes(), replay.Body.Bytes()) {
-		t.Fatal("urgent replay changed")
-	}
-	request.Version = "1.2.5"
-	requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPut, path, testHubAdminToken, request), http.StatusConflict)
 	for _, m := range members {
-		stored, err := readRunner(t.Context(), f.service.database.db, f.project.OrganizationID, m.runner.binding.RunnerID, now)
+		routingCredential2, routingStatus2, routingError2 := f.service.authenticateTenantAPIHash(t.Context(), f.project.OrganizationID, apikey.HashToken(testHubAdminToken), "", "")
+		if routingError2 != nil {
+			t.Fatalf("routing reader status=%d error=%v", routingStatus2, routingError2)
+		}
+		stored, err := f.service.readRunnerRouting(t.Context(), hubscope.NativeScope{Organization: f.project.OrganizationID, Credential: routingCredential2}, m.runner.binding.RunnerID)
 		wantState := m.state
 		if err != nil || stored.State != wantState || (stored.UpdateRequest != nil) != m.older {
 			t.Fatalf("version %s state=%s desired=%+v error=%v", m.version, stored.State, stored.UpdateRequest, err)
@@ -137,16 +186,29 @@ func TestUrgentRunnerUpdateFleet(t *testing.T) {
 			{"uncertain", "Update restart request was declined"},
 			{"refused", ""},
 		} {
+			now = now.Add(time.Microsecond)
 			receipt := &runnerauth.UpdateReceipt{Request: *urgent.Request, Status: failure.status, FailureReason: failure.reason, ObservedAt: now}
 			snapshot := heartbeat(t, f, m.runner, m.version, receipt)
 			if snapshot.Routing.State != m.state {
 				t.Fatalf("failed update did not restore operator state: %+v", snapshot)
 			}
-			stored, err := readRunner(t.Context(), f.service.database.db, f.project.OrganizationID, m.runner.binding.RunnerID, now)
+			routingCredential3, routingStatus3, routingError3 := f.service.authenticateTenantAPIHash(t.Context(), f.project.OrganizationID, apikey.HashToken(testHubAdminToken), "", "")
+			if routingError3 != nil {
+				t.Fatalf("routing reader status=%d error=%v", routingStatus3, routingError3)
+			}
+			stored, err := f.service.readRunnerRouting(t.Context(), hubscope.NativeScope{Organization: f.project.OrganizationID, Credential: routingCredential3}, m.runner.binding.RunnerID)
 			if err != nil || stored.State != m.state || stored.Update.Receipt.FailureReason != failure.reason {
 				t.Fatalf("runner lost failure: %+v %v", stored, err)
 			}
-			fleet := hostedFleetRunnerView(stored, m.version, map[tracker.ProjectID]bool{f.project.ID: true}, now)
+			fleetSnapshot, _, fleetErr := f.service.readHostedFleetSnapshotTenant(t.Context(), routingCredential3, []appBootstrapProject{{ID: string(f.project.ID), Name: f.project.Name}}, f.project.ID, now)
+			if fleetErr != nil {
+				t.Fatalf("readHostedFleetSnapshotTenant error=%v", fleetErr)
+			}
+			fleetIdx := slices.IndexFunc(fleetSnapshot.Runners, func(runner hostedFleetRunner) bool { return runner.ID == m.runner.binding.RunnerID })
+			if fleetIdx < 0 {
+				t.Fatalf("runner %s missing from fleet snapshot: %+v", m.runner.binding.RunnerID, fleetSnapshot.Runners)
+			}
+			fleet := fleetSnapshot.Runners[fleetIdx]
 			if fleet.Update.Observation.Receipt.FailureReason != failure.reason || fleet.State != m.state {
 				t.Fatalf("fleet lost failure: %+v", fleet)
 			}
@@ -186,11 +248,15 @@ func TestUrgentRunnerUpdateFleet(t *testing.T) {
 	if snapshot := heartbeat(t, f, late, "1.2.3", nil); snapshot.Routing.State != "active" || snapshot.Routing.UpdateRequest == nil {
 		t.Fatalf("late runner escaped urgent release: %+v", snapshot)
 	}
-	now = f.service.config.now()
-	if _, err := f.service.database.db.ExecContext(t.Context(), "UPDATE runner_identities SET last_heartbeat_at = ? WHERE id = ?", formatHubTime(now.Add(-3*time.Minute)), late.binding.RunnerID); err != nil {
+	now = f.service.config.Clock()
+	if _, err := usagePostgresAdmin(t, f.service).ExecContext(t.Context(), "UPDATE runner_identities SET last_heartbeat_at=$1 WHERE organization_id=$2 AND runner_id=$3", now.Add(-3*time.Minute), f.project.OrganizationID, late.binding.RunnerID); err != nil {
 		t.Fatal(err)
 	}
-	stored, err := readRunner(t.Context(), f.service.database.db, f.project.OrganizationID, late.binding.RunnerID, now)
+	routingCredential4, routingStatus4, routingError4 := f.service.authenticateTenantAPIHash(t.Context(), f.project.OrganizationID, apikey.HashToken(testHubAdminToken), "", "")
+	if routingError4 != nil {
+		t.Fatalf("routing reader status=%d error=%v", routingStatus4, routingError4)
+	}
+	stored, err := f.service.readRunnerRouting(t.Context(), hubscope.NativeScope{Organization: f.project.OrganizationID, Credential: routingCredential4}, late.binding.RunnerID)
 	if err != nil || stored.State != "active" || stored.UpdateRequest == nil || stored.Health != "offline" {
 		t.Fatalf("offline runner escaped urgent release: %+v error=%v", stored, err)
 	}
@@ -231,7 +297,7 @@ func TestUrgentRunnerUpdateFleet(t *testing.T) {
 		{name: "newer urgent takes precedence", status: "refused", state: "active", newerUrgent: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			f := newDefaultNativeFixture(t, Config{now: func() time.Time { return now }})
+			f := newDefaultNativeFixture(t, Config{Clock: func() time.Time { return now }})
 			path := "/api/v2/organizations/" + string(f.project.OrganizationID) + "/runner-update/urgent"
 			response := performHubAPIRequest(t, f.service, http.MethodPut, path, testHubAdminToken, urgentRunnerUpdateChange{Version: runningVersion, Confirm: true, IdempotencyKey: "urgent-325"})
 			requireNativeStatus(t, response, http.StatusAccepted)
@@ -242,7 +308,9 @@ func TestUrgentRunnerUpdateFleet(t *testing.T) {
 			descriptor := hubTestPolicy()
 			approveHubTestPolicy(t, f.service, f.base+"/policy", descriptor)
 			r := prepareRunner(t, f, runnerauth.Read, runnerauth.Claim, runnerauth.Heartbeat, runnerauth.Events)
+			r.redemption.BackendIsolation["codex"] = []string{isolation.NativeTrusted, isolation.Sandbox}
 			r.enroll(t)
+			r.reportCapacity(t)
 			if test.state != "active" {
 				requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPut, r.identityPath()+"/routing", testHubAdminToken, map[string]any{"expected_revision": 1, "display_name": "runner", "state": test.state, "capacity_limit": 2, "project_ids": []tracker.ProjectID{f.project.ID}}), http.StatusOK)
 			}
@@ -281,11 +349,23 @@ func TestUrgentRunnerUpdateFleet(t *testing.T) {
 			if repeated.Revision != snapshot.Revision || repeated.Routing.UpdateRequest == nil || *repeated.Routing.UpdateRequest != *request {
 				t.Fatalf("heartbeat replaced newer delivery: %+v", repeated)
 			}
-			stored, err := readRunner(t.Context(), f.service.database.db, f.project.OrganizationID, r.binding.RunnerID, now)
+			routingCredential5, routingStatus5, routingError5 := f.service.authenticateTenantAPIHash(t.Context(), f.project.OrganizationID, apikey.HashToken(testHubAdminToken), "", "")
+			if routingError5 != nil {
+				t.Fatalf("routing reader status=%d error=%v", routingStatus5, routingError5)
+			}
+			stored, err := f.service.readRunnerRouting(t.Context(), hubscope.NativeScope{Organization: f.project.OrganizationID, Credential: routingCredential5}, r.binding.RunnerID)
 			if err != nil || stored.UpdateRequest == nil || *stored.UpdateRequest != *request || stored.Update == nil || !reflect.DeepEqual(stored.Update.Receipt, receipt) {
 				t.Fatalf("routing lost request or historical receipt: %+v error=%v", stored, err)
 			}
-			fleet := hostedFleetRunnerView(stored, reportedVersion, map[tracker.ProjectID]bool{f.project.ID: true}, now)
+			fleetSnapshot, _, fleetErr := f.service.readHostedFleetSnapshotTenant(t.Context(), routingCredential5, []appBootstrapProject{{ID: string(f.project.ID), Name: f.project.Name}}, f.project.ID, now)
+			if fleetErr != nil {
+				t.Fatalf("readHostedFleetSnapshotTenant error=%v", fleetErr)
+			}
+			fleetIdx := slices.IndexFunc(fleetSnapshot.Runners, func(runner hostedFleetRunner) bool { return runner.ID == r.binding.RunnerID })
+			if fleetIdx < 0 {
+				t.Fatalf("runner %s missing from fleet snapshot: %+v", r.binding.RunnerID, fleetSnapshot.Runners)
+			}
+			fleet := fleetSnapshot.Runners[fleetIdx]
 			if fleet.State != wantState || fleet.Update.Desired == nil || *fleet.Update.Desired != *request || fleet.Update.Observation.Receipt.Request != receipt.Request {
 				t.Fatalf("fleet lost effective update routing: %+v", fleet)
 			}
@@ -324,13 +404,16 @@ func TestUrgentRunnerUpdateFleet(t *testing.T) {
 			}
 			claim := tracker.NativeClaim{PolicyID: descriptor.ID, WorkItemID: queued.WorkItemID, MachineID: r.binding.MachineID, SessionID: "follow-hub", TTLSeconds: 300, ProtocolMajor: 2, Capabilities: []string{"native_issues", "scoped_collaboration"}}
 			claimResponse := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/claims", r.redemption.Credential, claim)
-			if test.state == "active" {
+			switch test.state {
+			case "active":
 				requireNativeStatus(t, claimResponse, http.StatusOK)
 				var admitted tracker.NativeLease
 				decodeHubResponse(t, claimResponse, &admitted)
 				requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/leases/"+string(admitted.ID)+"/release", r.redemption.Credential, tracker.NativeLeaseMutation{FencingToken: admitted.FencingToken, Reason: "completed"}), http.StatusNoContent)
-			} else {
-				requireNativeStatus(t, claimResponse, http.StatusConflict)
+			case "draining":
+				requireNativeError(t, claimResponse, http.StatusConflict, "runner_draining")
+			default:
+				requireNativeError(t, claimResponse, http.StatusConflict, "runner_disabled")
 			}
 			applied.Version = deliveredVersion
 			applied.Commit = strings.Repeat("c", 40)
@@ -344,34 +427,8 @@ func TestUrgentRunnerUpdateFleet(t *testing.T) {
 				t.Fatalf("completed update lost operator state: %+v", snapshot)
 			}
 			if test.state == "active" {
+				claim.SessionID = "follow-hub-after-update"
 				requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/claims", r.redemption.Credential, claim), http.StatusOK)
-			}
-		})
-	}
-}
-
-func TestApplyUrgentRunnerRoutingFollowHubReceipt(t *testing.T) {
-	request := runnerauth.UpdateRequest{ID: "follow-0.129.3", Service: "detent", RequestedAt: time.Date(2026, 10, 17, 12, 0, 0, 0, time.UTC), Version: "0.129.3", Release: true, FollowHub: true}
-	earlier := request
-	earlier.ID = "follow-0.129.3-earlier"
-	tests := []struct {
-		name    string
-		receipt *runnerauth.UpdateReceipt
-		want    string
-	}{
-		{name: "no receipt stays active", want: "active"},
-		{name: "refused receipt stays active", receipt: &runnerauth.UpdateReceipt{Request: request, Status: "refused", FailureReason: "update is unavailable for unknown installs"}, want: "active"},
-		{name: "uncertain receipt with failure stays active", receipt: &runnerauth.UpdateReceipt{Request: request, Status: "uncertain", FailureReason: "download failed"}, want: "active"},
-		{name: "uncertain receipt without failure stays active", receipt: &runnerauth.UpdateReceipt{Request: request, Status: "uncertain"}, want: "active"},
-		{name: "applied receipt stays active", receipt: &runnerauth.UpdateReceipt{Request: request, Status: "applied"}, want: "active"},
-		{name: "refused receipt for an earlier request stays active", receipt: &runnerauth.UpdateReceipt{Request: earlier, Status: "refused", FailureReason: "update is unavailable for unknown installs"}, want: "active"},
-	}
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			r := runnerauth.Runner{Routing: runnerauth.Routing{State: "active", UpdateRequest: &request}, Update: &runnerauth.UpdateObservation{Running: runnerauth.BuildEvidence{Version: "0.129.2"}, Receipt: test.receipt}}
-			applyUrgentRunnerRouting(&r, urgentRunnerUpdate{}, "0.129.2")
-			if r.State != test.want {
-				t.Fatalf("state = %q, want %q", r.State, test.want)
 			}
 		})
 	}

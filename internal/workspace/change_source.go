@@ -1,210 +1,81 @@
 package workspace
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
-	"time"
 
-	"github.com/digitaldrywood/detent/internal/procgroup"
 	"github.com/digitaldrywood/detent/internal/tracker"
+	"github.com/digitaldrywood/detent/internal/workspace/changesource"
+	"github.com/digitaldrywood/detent/internal/workspace/gitexec"
 )
 
-type ChangeSource struct {
-	Version       tracker.ChangeVersion `json:"version"`
-	Bundle        []byte                `json:"bundle,omitempty"`
-	PreviousHeads []string              `json:"previous_heads,omitempty"`
-	Transferred   bool                  `json:"transferred,omitempty"`
-}
+var ErrChangeSourceUnavailable = errors.New("exact Change source is unavailable")
 
-func changeSourceScratch() (string, error) {
-	for _, key := range []string{"TMPDIR", "TMP", "TEMP"} {
-		if root := os.Getenv(key); root != "" {
-			return os.MkdirTemp(root, "detent-change-source-*")
-		}
+func (l *LocalGit) AdvanceDiffBase(ctx context.Context, info Info, issue Issue, base, head string) string {
+	targetBranch := strings.TrimSpace(issue.ProgressBaseRef)
+	if issue.ReleaseDelivery != nil && strings.TrimSpace(issue.ReleaseDelivery.BaseRef) != "" {
+		targetBranch = strings.TrimSpace(issue.ReleaseDelivery.BaseRef)
 	}
-	return os.MkdirTemp("", "detent-change-source-*")
-}
-
-func changeSourceDiff(ctx context.Context, directory, base, head string) (string, error) {
-	diff, err := runGitAt(ctx, directory, "diff", "--raw", "--no-abbrev", "--no-renames", "--no-ext-diff", "--no-textconv", "-z", base, head, "--")
-	return tracker.ChangeSourceDigest([]byte(diff)), err
-}
-
-func CaptureChangeSource(ctx context.Context, directory, base, head string) (capture tracker.ChangeSourceCapture, err error) {
-	if !validLandingHead(base) || !validLandingHead(head) || base == head {
-		return capture, errors.New("change source capture requires immutable base and head")
-	}
-	observed, err := runGitAt(ctx, directory, "rev-parse", "HEAD")
-	if err != nil || strings.TrimSpace(observed) != head {
-		return capture, errors.Join(errors.New("change source capture differs from the finalized head"), err)
-	}
-	git := func(ctx context.Context, args ...string) (string, error) { return runGitAt(ctx, directory, args...) }
-	commits, err := git(ctx, "rev-list", base+".."+head)
-	if err != nil {
-		return capture, err
-	}
-	var paths []string
-	for _, commit := range strings.Fields(commits) {
-		changed, err := git(ctx, "diff-tree", "--root", "--no-commit-id", "--name-only", "--no-renames", "-r", "-m", "-z", commit)
+	return advanceDiffBase(ctx, info.Path, base, targetBranch, head, func(fetchCtx context.Context, remoteHead string) error {
+		release, err := l.acquireSourceOperation(fetchCtx)
 		if err != nil {
-			return capture, err
+			return err
 		}
-		for _, path := range strings.Split(strings.TrimSuffix(changed, "\x00"), "\x00") {
-			if path != "" {
-				paths = append(paths, path)
-			}
-		}
-	}
-	slices.Sort(paths)
-	paths = slices.Compact(paths)
-	for _, path := range paths {
-		if !checkpointPathAllowed(path) || strings.HasPrefix(strings.ToLower(path), ".detent/") {
-			return capture, fmt.Errorf("%w: excluded source path %q", ErrCheckpointUnsafe, path)
-		}
-	}
-	if err := checkpointHistory(ctx, git, base, head, paths); err != nil {
-		return capture, err
-	}
-	objects, err := changeSourceObjects(ctx, directory, base, head)
-	if err != nil {
-		return capture, err
-	}
-	scratch, err := changeSourceScratch()
-	if err != nil {
-		return capture, err
-	}
-	defer func() { err = errors.Join(err, os.RemoveAll(scratch)) }()
-	prefix := filepath.Join(scratch, "source")
-	packHash, err := runGitAtWithInput(ctx, directory, nil, false, objects,
-		"pack-objects", "--delta-base-offset", "--max-pack-size=0", prefix)
-	if err != nil {
-		return capture, err
-	}
-	packPath := prefix + "-" + strings.TrimSpace(packHash) + ".pack"
-	header := fmt.Sprintf("# v2 git bundle\n-%s base\n%s HEAD\n\n", base, head)
-	info, err := os.Stat(packPath)
-	if err != nil {
-		return capture, err
-	}
-	if info.Size()+int64(len(header)) > tracker.MaxChangeSourceBytes {
-		return capture, errors.New("change source bundle exceeds the native publication limit")
-	}
-	pack, err := os.ReadFile(packPath)
-	if err != nil {
-		return capture, err
-	}
-	capture.Bundle = append([]byte(header), pack...)
-	path := filepath.Join(scratch, "source.bundle")
-	if err := os.WriteFile(path, capture.Bundle, 0o600); err != nil {
-		return capture, err
-	}
-	patch, truncated, err := gitDiffArgsWithinLimit(ctx, directory, nil, tracker.MaxChangeDiffBytes,
-		"diff", "--no-ext-diff", "--no-textconv", "--find-renames", base, head, "--")
-	if err != nil {
-		return capture, err
-	}
-	if !truncated {
-		capture.Patch = patch
-	}
-	digest, err := changeSourceDiff(ctx, directory, base, head)
-	if err != nil {
-		return capture, err
-	}
-	capture.Source = tracker.ChangeSource{Format: "git-bundle", BaseSHA: base, HeadSHA: head, BundleSHA256: tracker.ChangeSourceDigest(capture.Bundle), DiffSHA256: digest, Bytes: int64(len(capture.Bundle))}
-	if err := verifyChangeBundle(ctx, directory, path); err != nil {
-		return capture, err
-	}
-	return capture, capture.Source.Validate(base, head, capture.Bundle)
+		defer release()
+		_, err = l.runGit(fetchCtx, "fetch", "--no-tags", "--no-write-fetch-head", defaultGitRemote, remoteHead)
+		return err
+	})
 }
 
-func changeSourceObjects(ctx context.Context, directory, base, head string) (string, error) {
-	objects, err := runGitAt(ctx, directory, "rev-list", "--objects", "--no-object-names", head, "^"+base)
-	if err != nil {
-		return "", err
+func (l *LocalGit) CaptureRecoveryChangeSource(ctx context.Context, issue Issue, base, head string) (tracker.ChangeSourceCapture, error) {
+	if issue.AttemptWorkspace.Key() == "" {
+		return tracker.ChangeSourceCapture{}, ErrMissingWorkspace
 	}
-	types, err := runGitAtWithInput(ctx, directory, nil, false, objects, "cat-file", "--batch-check=%(objectname) %(objecttype)")
+	info, err := l.Existing(issue)
 	if err != nil {
-		return "", err
+		return tracker.ChangeSourceCapture{}, err
 	}
-	var retained strings.Builder
-	retained.WriteString(objects)
-	git := func(ctx context.Context, args ...string) (string, error) { return runGitAt(ctx, directory, args...) }
-	for line := range strings.SplitSeq(strings.TrimSpace(types), "\n") {
-		tree, kind, ok := strings.Cut(line, " ")
-		if !ok || kind != "tree" {
-			continue
-		}
-		attributes, err := git(ctx, "ls-tree", "--format=%(objectname)", tree, "--", ".gitattributes")
+	if !l.isSourceWorktree(ctx, info.Path) {
+		return tracker.ChangeSourceCapture{}, ErrLocalCheckpointChanged
+	}
+	return CaptureChangeSource(ctx, info.Path, base, head)
+}
+
+func (l *LocalGit) importWorkspaceChangeSource(ctx context.Context, issue Issue) error {
+	source := issue.Source
+	if source.PushedPhase == nil {
+		release, err := l.acquireSourceOperation(ctx)
 		if err != nil {
-			return "", err
+			return err
 		}
-		if attributes == "" {
-			continue
-		}
-		if err := checkpointBlob(ctx, git, tree+":", ".gitattributes"); err != nil {
-			return "", err
-		}
-		retained.WriteString(attributes)
+		defer release()
+		return l.importChangeSource(ctx, source)
 	}
-	return retained.String(), nil
-}
-
-func verifyChangeBundle(ctx context.Context, directory, path string) error {
-	_, err := runGitAt(ctx, directory, "bundle", "verify", path)
-	return err
-}
-
-func VerifyChangeSource(ctx context.Context, source tracker.ChangeSource, bundle []byte) (err error) {
-	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
-	if err := ctx.Err(); err != nil {
-		return err
+	version := source.Version
+	if !validLandingHead(version.BaseSHA) || version.HeadSHA != source.PushedPhase.HeadSHA || version.PolicyID != source.PushedPhase.PolicyID || version.Repository != RepositoryURL(ctx, l.sourceRoot) {
+		return refuse(LandRefusalMissingHead, "the pushed phase does not match the selected Change source")
 	}
-	if !validLandingHead(source.BaseSHA) || !validLandingHead(source.HeadSHA) {
-		return errors.New("change source verification requires immutable base and head")
-	}
-	if err := source.Validate(source.BaseSHA, source.HeadSHA, bundle); err != nil {
-		return err
-	}
-	_, pack, _ := bytes.Cut(bundle, []byte("\n\n"))
-	if err := changeSourcePackBudget(ctx, pack); err != nil {
-		return err
-	}
-	scratch, err := changeSourceScratch()
+	itemIssue := issue
+	itemIssue.Landing = nil
+	itemIssue.ReviewVersionID = ""
+	itemInfo, err := l.infoForIssue(itemIssue)
 	if err != nil {
 		return err
 	}
-	defer func() { err = errors.Join(err, os.RemoveAll(scratch)) }()
-	git := func(input []byte, args ...string) error {
-		command := exec.CommandContext(ctx, "git")
-		command.Args = append([]string{"git"}, args...)
-		command.Dir = scratch
-		for _, value := range os.Environ() {
-			if !strings.HasPrefix(value, "GIT_") {
-				command.Env = append(command.Env, value)
-			}
-		}
-		command.Env = append(command.Env, "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_NO_REPLACE_OBJECTS=1")
-		command.Stdin = bytes.NewReader(input)
-		command.WaitDelay = workspaceCommandWaitDelay
-		procgroup.Configure(ctx, command)
-		return command.Run()
-	}
-	if err := git(nil, "init", "--bare", "--object-format=sha1", "--template="); err != nil {
+	phase := source.PushedPhase
+	if err := l.fetchItemPhase(ctx, itemInfo, itemIssue, PhaseSource{Branch: phase.Branch, HeadSHA: phase.HeadSHA, TreeSHA: phase.TreeSHA}); err != nil {
 		return err
 	}
-	if err := git(pack, "-c", "pack.threads=1", "-c", "core.deltaBaseCacheLimit=16m", "index-pack", "--stdin", "--fsck-objects"); err != nil {
-		return errors.Join(ctx.Err(), errors.New("source bundle pack is invalid; recreate it with git bundle create <path> HEAD ^<base>"))
-	}
-	if err := git(nil, "cat-file", "-e", source.HeadSHA+"^{commit}"); err != nil {
-		return errors.Join(ctx.Err(), errors.New("source bundle pack lacks the reviewed commit; recreate it with git bundle create <path> HEAD ^<base>"))
+	if version.Source != nil {
+		digest, err := changeSourceDiff(ctx, l.sourceRoot, version.BaseSHA, version.HeadSHA)
+		if err != nil || digest != version.Source.DiffSHA256 {
+			return errors.Join(errors.New("pushed Change source diff differs from the immutable version"), err)
+		}
 	}
 	return nil
 }
@@ -214,11 +85,39 @@ func (l *LocalGit) importChangeSource(ctx context.Context, source *ChangeSource)
 	if !validLandingHead(version.HeadSHA) || !validLandingHead(version.BaseSHA) || version.Repository == "" || RepositoryURL(ctx, l.sourceRoot) != version.Repository {
 		return refuse(LandRefusalMissingHead, "the retained Change source does not match the authorized repository")
 	}
-	if version.Source == nil {
-		if _, err := l.runGit(ctx, "cat-file", "-e", version.HeadSHA+"^{commit}"); err != nil {
-			return refuse(LandRefusalMissingHead, "this legacy Change has no retained source; resume on the source-owning runner and republish the exact head with source capture")
+	if len(source.Bundle) == 0 {
+		for _, sha := range []string{version.HeadSHA, version.BaseSHA} {
+			if _, err := l.runGit(ctx, "cat-file", "-e", sha+"^{commit}"); err == nil {
+				continue
+			}
+			remote, err := gitexec.RunRemoteFetch(ctx, l.sourceRoot, "remote", "get-url", defaultGitRemote)
+			if err != nil {
+				return fmt.Errorf("resolve Change source remote: %w", err)
+			}
+			if err := gitexec.VerifyRemoteFetchDestination(ctx, l.sourceRoot, strings.TrimSuffix(remote, "\n")); err != nil {
+				return err
+			}
+			if _, err := gitexec.RunRemoteFetch(ctx, l.sourceRoot, remoteGitArgs("-c", "fetch.fsckObjects=true", "fetch", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules", defaultGitRemote, sha)...); err != nil {
+				if gitexec.RemoteObjectMissing(err) {
+					return ErrChangeSourceUnavailable
+				}
+				return fmt.Errorf("fetch exact Change source: %w", err)
+			}
+			if _, err := l.runGit(ctx, "cat-file", "-e", sha+"^{commit}"); err != nil {
+				return errors.Join(ErrChangeSourceUnavailable, fmt.Errorf("verify exact Change source: %w", err))
+			}
 		}
+		if version.Source != nil {
+			digest, err := changeSourceDiff(ctx, l.sourceRoot, version.BaseSHA, version.HeadSHA)
+			if err != nil || digest != version.Source.DiffSHA256 {
+				return errors.Join(errors.New("recovered Change source diff differs from the immutable version"), err)
+			}
+		}
+		source.VerifiedGit = true
 		return nil
+	}
+	if version.Source == nil {
+		return errors.New("the retained Change bundle has no immutable source metadata")
 	}
 	if err := version.Source.Validate(version.BaseSHA, version.HeadSHA, source.Bundle); err != nil {
 		return err
@@ -254,29 +153,34 @@ func (l *LocalGit) prepareChangeSourceWorktree(ctx context.Context, info Info, i
 	if issue.Source == nil || issue.Landing != nil {
 		return false, nil
 	}
-	l.createMu.Lock()
-	defer l.createMu.Unlock()
-	release, err := l.acquireSourceOperation(ctx)
+	normalized, err := l.normalizeInfo(info, issue)
 	if err != nil {
 		return false, err
 	}
-	defer release()
-	paused, err := l.verifyReworkBranch(ctx, info, issue)
+	paused, err := l.verifyReworkBranch(ctx, normalized, issue)
 	if err == nil && paused && issue.Source.Transferred {
 		return false, refuse(LandRefusalHeadMoved, "the transferred version has unresolved paused-rebase custody; preserve and reconcile the assigned worktree through source recovery before retrying transfer")
 	}
 	if err != nil || paused {
 		return false, err
 	}
-	state, err := l.RecoveryState(ctx, info, issue)
+	progressBase, excludedRemoteRefs, extraPublished, verifiedRemote, baseErr := l.localProgressBaseWithSource(ctx, normalized.Path, issue)
+	if baseErr != nil {
+		return false, fmt.Errorf("resolve recovery base: %w", baseErr)
+	}
+	indexBefore, err := gitIndexChecksum(ctx, normalized.Path)
 	if err != nil {
 		return false, err
 	}
-	if issue.Source.Transferred && issue.Source.Version.Source == nil {
-		return false, refuse(LandRefusalMissingHead, "the transferred version has no retained bundle; republish the exact head with source capture before retrying transfer")
+	state, err := l.recoveryStateWithBase(ctx, normalized, issue, progressBase, excludedRemoteRefs, extraPublished, verifiedRemote)
+	if err != nil {
+		return false, err
 	}
-	transferred := issue.Source.Transferred
-	if !transferred {
+	restore := issue.Source.Transferred || !issue.NativeRework && issue.Source.PushedPhase != nil && issue.PullRequestHeadSHA == issue.Source.Version.HeadSHA
+	if restore && state.HeadSHA == issue.Source.Version.HeadSHA && len(state.TrackedPaths) == 0 && len(state.UntrackedPaths) == 0 {
+		return false, nil
+	}
+	if !restore {
 		if state.HeadSHA == issue.Source.Version.HeadSHA || len(state.TrackedPaths) != 0 || len(state.UntrackedPaths) != 0 {
 			return false, nil
 		}
@@ -284,13 +188,63 @@ func (l *LocalGit) prepareChangeSourceWorktree(ctx context.Context, info Info, i
 		if state.UnpushedCommits > 0 && !previous {
 			return false, nil
 		}
-		if state.HeadSHA != issue.Source.Version.BaseSHA && !previous && !l.headIntegrated(ctx, info.Path, issue, state.HeadSHA) {
-			return false, refuse(LandRefusalHeadMoved, fmt.Sprintf("the existing clean worktree head %s differs from the recorded source base and head of version %s; preserve its current head and reconcile the Change before recovery", state.HeadSHA, issue.Source.Version.ID))
+		if state.HeadSHA != issue.Source.Version.BaseSHA && !previous {
+			if !headIntegratedWithBase(ctx, normalized.Path, progressBase, state.HeadSHA) {
+				return false, refuse(LandRefusalHeadMoved, fmt.Sprintf("the existing clean worktree head %s differs from the recorded source base and head of version %s; preserve its current head and reconcile the Change before recovery", state.HeadSHA, issue.Source.Version.ID))
+			}
+			if gitexec.ValidHead(issue.Source.Version.HeadSHA) && gitexec.ValidHead(state.HeadSHA) {
+				isAncestor, ancErr := gitexec.VerifyPublicationAncestryComplete(ctx, normalized.Path, issue.Source.Version.HeadSHA, state.HeadSHA)
+				if ancErr != nil {
+					return false, fmt.Errorf("verify retained change source ancestry: %w", ancErr)
+				}
+				if isAncestor {
+					return false, nil
+				}
+			}
 		}
 	}
-	if transferred || state.HeadSHA != issue.Source.Version.BaseSHA {
-		if _, err := l.quarantineWorktree(ctx, info.Path); err != nil {
-			if transferred {
+	releaseWorktree, err := acquireWorktreeOperation(ctx, normalized.Path)
+	if err != nil {
+		return false, err
+	}
+	defer releaseWorktree()
+	l.createMu.Lock()
+	defer l.createMu.Unlock()
+	release, err := l.acquireSourceOperation(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer release()
+	pausedNow, err := l.verifyReworkBranch(ctx, normalized, issue)
+	if err == nil && pausedNow && issue.Source.Transferred {
+		return false, refuse(LandRefusalHeadMoved, "the transferred version has unresolved paused-rebase custody; preserve and reconcile the assigned worktree through source recovery before retrying transfer")
+	}
+	if err != nil || pausedNow {
+		return false, err
+	}
+	headNow, err := readGitAt(ctx, normalized.Path, "rev-parse", "--verify", "HEAD")
+	if err != nil {
+		return false, err
+	}
+	indexNow, err := gitIndexChecksum(ctx, normalized.Path)
+	if err != nil {
+		return false, err
+	}
+	if strings.TrimSpace(headNow) != state.HeadSHA || indexNow != indexBefore {
+		return false, refuse(LandRefusalHeadMoved, fmt.Sprintf("the worktree head or index changed during source recovery for version %s; preserve its current state and retry recovery", issue.Source.Version.ID))
+	}
+	if len(state.TrackedPaths) == 0 && len(state.UntrackedPaths) == 0 {
+		dirtyNow, dirtyErr := reworkWorktreeDirty(ctx, normalized.Path)
+		if dirtyErr != nil {
+			return false, dirtyErr
+		}
+		if dirtyNow {
+			return false, refuse(LandRefusalHeadMoved, fmt.Sprintf("the worktree became dirty during source recovery for version %s; preserve its current state and retry recovery", issue.Source.Version.ID))
+		}
+	}
+	if restore || state.HeadSHA != issue.Source.Version.BaseSHA {
+		if err := l.removeWorktreeForce(ctx, info.Path); err != nil {
+			if issue.Source.Transferred {
 				return false, refuse(LandRefusalHeadMoved, fmt.Sprintf("transferred version %s has unresolved local source custody; reconcile the assigned worktree through source recovery before retrying transfer: %v", issue.Source.Version.ID, err))
 			}
 			return false, err
@@ -307,15 +261,43 @@ func (l *LocalGit) prepareChangeSourceWorktree(ctx context.Context, info Info, i
 		}
 		return created, nil
 	}
-	_, err = runGitAt(ctx, info.Path, "-c", "core.hooksPath="+os.DevNull, "reset", "--hard", issue.Source.Version.HeadSHA)
+	_, err = runGitAt(ctx, info.Path, "-c", "core.hooksPath="+os.DevNull, "reset", "--merge", issue.Source.Version.HeadSHA)
 	return false, err
 }
 
-func (l *LocalGit) headIntegrated(ctx context.Context, path string, issue Issue, head string) bool {
-	base, err := l.localProgressBase(ctx, path, issue)
-	if err != nil || !validLandingHead(base) {
+func headIntegratedWithBase(ctx context.Context, path, base, head string) bool {
+	if !validLandingHead(base) {
 		return false
 	}
-	_, err = runGitAt(ctx, path, "merge-base", "--is-ancestor", head, base)
+	_, err := runGitAt(ctx, path, "merge-base", "--is-ancestor", head, base)
 	return err == nil
+}
+
+type ChangeSource = changesource.Source
+
+func changeSourceDiff(ctx context.Context, dir, base, head string) (string, error) {
+	return changesource.Diff(ctx, dir, base, head)
+}
+func CaptureChangeSource(ctx context.Context, dir, base, head string) (tracker.ChangeSourceCapture, error) {
+	git := func(ctx context.Context, args ...string) (string, error) {
+		return gitexec.Run(ctx, dir, args...)
+	}
+	git = withBlobRecovery(git, dir, nil, func(ctx context.Context) (func(), error) {
+		common, err := gitCommonDir(ctx, dir)
+		if err != nil {
+			return nil, fmt.Errorf("locate object store: %w", err)
+		}
+		release, err := sourceOperationLockFor(common).acquire(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("lock object store: %w", err)
+		}
+		return release, nil
+	})
+	return changesource.CaptureWithGit(ctx, dir, base, head, git)
+}
+func VerifyChangeSource(ctx context.Context, source tracker.ChangeSource, bundle []byte) error {
+	return changesource.Verify(ctx, source, bundle)
+}
+func verifyChangeBundle(ctx context.Context, dir, path string) error {
+	return changesource.VerifyBundle(ctx, dir, path)
 }

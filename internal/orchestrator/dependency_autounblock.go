@@ -3,14 +3,12 @@ package orchestrator
 import (
 	"context"
 	"fmt"
-	"regexp"
 	"slices"
 	"strings"
 	"time"
 
 	workflowconfig "github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/connector"
-	"github.com/digitaldrywood/detent/internal/dependencyline"
 	"github.com/digitaldrywood/detent/internal/store"
 	"github.com/digitaldrywood/detent/internal/telemetry"
 	"github.com/digitaldrywood/detent/internal/workpad"
@@ -40,11 +38,6 @@ type dependencyBlocker struct {
 	Issue    connector.Issue
 	Resolved bool
 }
-
-var (
-	dependencyIssueRefPattern = regexp.MustCompile(`(?:([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+))?#(\d+)`)
-	dependencyIssueURLPattern = regexp.MustCompile(`https?://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/issues/(\d+)`)
-)
 
 func normalizeDependencySource(source string) string {
 	switch strings.ToLower(strings.TrimSpace(source)) {
@@ -124,17 +117,8 @@ func (o *Orchestrator) autoUnblockDependencyIssues(
 			o.recordDependencyAutoUnblockError(state, issue, err, now)
 			continue
 		}
-		hydrated, workpadRefs, workpadCurrent := o.issueWithCurrentWorkpadDependencyRefs(ctx, hydrated)
-		if dependencyAutoUnblockWorkpadHold(hydrated, workpadCurrent) {
-			o.logDependencyAutoUnblockDecision(hydrated, "hold", "workpad_status_not_blocked", nil, "")
-			continue
-		}
-		if reason := o.blockedCauseHoldReason(hydrated, state, nil, cfg, workpadCurrent); reason != "" {
-			o.logDependencyAutoUnblockDecision(hydrated, "hold", reason, nil, "")
-			continue
-		}
-		if o.currentBlockedOperatorStop(ctx, state, hydrated) {
-			o.logDependencyAutoUnblockDecision(hydrated, "hold", "operator_stop", nil, "")
+		if o.currentBlockedOperatorStop(ctx, state, hydrated) || o.currentBlockedHumanIntent(ctx, state, hydrated) {
+			o.logDependencyAutoUnblockDecision(hydrated, "hold", "human_intent", nil, "")
 			continue
 		}
 		if len(hydrated.BlockedBy) == 0 {
@@ -148,11 +132,6 @@ func (o *Orchestrator) autoUnblockDependencyIssues(
 		}
 		if slices.ContainsFunc(blockers, func(blocker dependencyBlocker) bool { return !blocker.Resolved }) {
 			o.logDependencyAutoUnblockDecision(hydrated, "hold", "blockers_not_ready", blockers, "")
-			continue
-		}
-		workpadBlockers := dependencyBlockersMatchingRefs(blockers, workpadRefs)
-		if reason := o.blockedCauseHoldReason(hydrated, state, workpadBlockers, cfg, workpadCurrent); reason != "" {
-			o.logDependencyAutoUnblockDecision(hydrated, "hold", reason, blockers, "")
 			continue
 		}
 		if !dependencyBlockersReady(blockers, cfg, o.cfg.TerminalStates) {
@@ -203,12 +182,6 @@ func dependencyAutoUnblockOrder(issues []connector.Issue, sourceStates []string,
 		return ordered
 	}
 	return append(append([]connector.Issue(nil), ordered[index:]...), ordered[:index]...)
-}
-
-func dependencyAutoUnblockWorkpadHold(issue connector.Issue, current bool) bool {
-	signal := issue.WorkpadSignal
-	return current && signal != nil && signal.Invalid == nil && signal.Source == workpad.SourceStructured &&
-		strings.TrimSpace(signal.Status) != "" && strings.TrimSpace(signal.Status) != workpad.StatusBlocked
 }
 
 func (o *Orchestrator) autoPromoteBlockerIssues(
@@ -433,78 +406,16 @@ func (o *Orchestrator) refreshDependencyAutoUnblockComments(ctx context.Context,
 		return connector.Issue{}, err
 	}
 	issue.Comments = comments
-	if issue.Metadata["hub_disposition_attempt_id"] == "" {
+	if issue.Metadata["hub_profile"] != "native" && issue.Metadata["hub_disposition_attempt_id"] == "" {
 		issue.WorkpadSignal = nil
 		issue.BlockerReason = ""
 	}
-	issue.WorkpadSignal, _ = rawIssueWorkpadSignal(issue)
 	return o.issueWithDependencyRefs(issue), nil
 }
 
 func (o *Orchestrator) issueWithDependencyRefs(issue connector.Issue) connector.Issue {
 	issue = issue.WithNativeWorkpadAuthority()
-	if normalizeDependencySource(o.cfg.DependencySource) == workflowconfig.DependencySourceNativeOnly {
-		issue.BlockedBy = dependencyBlockedRefsWithoutSelf(issue.BlockedBy, issue.Identifier)
-		return issue
-	}
-	return issueWithTextDependencyRefs(issue)
-}
-
-func (o *Orchestrator) issueWithCurrentWorkpadDependencyRefs(
-	ctx context.Context,
-	issue connector.Issue,
-) (connector.Issue, []connector.BlockedRef, bool) {
-	issue = issue.WithNativeWorkpadAuthority()
-	current := o.workpadSignalMatchesCurrentBlockedEntry(ctx, issue)
-	if !current || issue.WorkpadSignal == nil || strings.TrimSpace(issue.WorkpadSignal.Status) != workpad.StatusBlocked ||
-		len(issue.WorkpadSignal.Blockers) == 0 {
-		return issue, nil, current
-	}
-	refs := workpadDependencyRefs(issue)
-	if issue.DependencySource != connector.BlockedRefSourceNative {
-		issue.BlockedBy = mergeDependencyBlockedRefs(issue.BlockedBy, refs)
-	}
-	issue.BlockedBy = dependencyBlockedRefsWithoutSelf(issue.BlockedBy, issue.Identifier)
-	refs = dependencyBlockedRefsWithoutSelf(refs, issue.Identifier)
-	return issue, refs, true
-}
-
-func (o *Orchestrator) workpadSignalMatchesCurrentBlockedEntry(ctx context.Context, issue connector.Issue) bool {
-	signal := issue.WorkpadSignal
-	if signal == nil || signal.Invalid != nil || signal.Source != workpad.SourceStructured {
-		return false
-	}
-	commentAt, ok := workpadSignalCommentTime(issue, signal)
-	if !ok {
-		return true
-	}
-	timeline, ok := o.issueWorkflowTimeline(ctx, issue)
-	if !ok {
-		return true
-	}
-	currentIndex := -1
-	for index := len(timeline.Events) - 1; index >= 0; index-- {
-		event := timeline.Events[index]
-		if event.PhaseType != store.WorkflowPhaseTypeLane || !strings.EqualFold(strings.TrimSpace(event.Status), "entered") {
-			continue
-		}
-		if normalizeState(event.PhaseName) != normalizeState(blockedStatusState) || !workflowLaneEntryMatchesCurrent(issue, event) {
-			return false
-		}
-		currentIndex = index
-		break
-	}
-	if currentIndex < 0 {
-		return true
-	}
-	for index := currentIndex - 1; index >= 0; index-- {
-		event := timeline.Events[index]
-		if event.PhaseType != store.WorkflowPhaseTypeLane || !strings.EqualFold(strings.TrimSpace(event.Status), "entered") {
-			continue
-		}
-		return !commentAt.Before(event.StartedAt.Add(-reworkBreakerStageUpdateSkew))
-	}
-	return true
+	return issueWithoutSelfDependencies(issue)
 }
 
 func workpadSignalCommentTime(issue connector.Issue, signal *workpad.Signal) (time.Time, bool) {
@@ -537,44 +448,7 @@ func workpadSignalCommentTime(issue connector.Issue, signal *workpad.Signal) (ti
 	return time.Time{}, false
 }
 
-func workpadDependencyRefs(issue connector.Issue) []connector.BlockedRef {
-	signal := issue.WorkpadSignal
-	if signal == nil {
-		return nil
-	}
-	repo := dependencyIssueRepo(issue.Identifier)
-	refs := make([]connector.BlockedRef, 0, len(signal.Blockers))
-	for _, blocker := range signal.Blockers {
-		if blocker.Predicate != nil {
-			if blocker.Predicate.Type != workpad.PredicateIssueState ||
-				(len(blocker.Predicate.States) > 0 && !stateIn("open", blocker.Predicate.States)) {
-				continue
-			}
-		}
-		identifier := strings.TrimSpace(blocker.Identifier)
-		if identifier == "" && blocker.Predicate != nil {
-			identifier = strings.TrimSpace(blocker.Predicate.Identifier)
-		}
-		if identifier == "" {
-			parsed, err := workpad.ParseRef(blocker.Ref, repo)
-			if err != nil {
-				continue
-			}
-			identifier = parsed
-		}
-		refs = append(refs, connector.BlockedRef{
-			Identifier: identifier,
-			Source:     connector.BlockedRefSourceWorkpad,
-		})
-	}
-	return refs
-}
-
-func issueWithTextDependencyRefs(issue connector.Issue) connector.Issue {
-	// A hydrated connector owns dependency selection, including an empty list.
-	if issue.DependencySource == "" {
-		issue.BlockedBy = mergeDependencyBlockedRefs(issue.BlockedBy, dependencyRefsFromIssueText(issue))
-	}
+func issueWithoutSelfDependencies(issue connector.Issue) connector.Issue {
 	issue.BlockedBy = dependencyBlockedRefsWithoutSelf(issue.BlockedBy, issue.Identifier)
 	return issue
 }
@@ -627,105 +501,6 @@ func dependencyBlockedRefsWithoutSelf(refs []connector.BlockedRef, identifier st
 	return filtered
 }
 
-func dependencyRefsFromIssueText(issue connector.Issue) []connector.BlockedRef {
-	repo := dependencyIssueRepo(issue.Identifier)
-	refs := []connector.BlockedRef{}
-	seen := map[string]struct{}{}
-	appendRefs := func(incoming []connector.BlockedRef) {
-		for _, ref := range incoming {
-			key := strings.ToLower(strings.TrimSpace(ref.Identifier))
-			if key == "" {
-				continue
-			}
-			if _, ok := seen[key]; ok {
-				continue
-			}
-			seen[key] = struct{}{}
-			refs = append(refs, ref)
-		}
-	}
-	appendRefs(dependencyLineRefs(issue.Description, repo))
-	appendRefs(dependencyRefsInText(dependencyMarkdownSectionText(issue.Description, "Blockers"), repo))
-	appendRefs(dependencyReasonRefs(issue.BlockerReason, repo))
-	return refs
-}
-
-func dependencyLineRefs(body string, repo string) []connector.BlockedRef {
-	refs := []connector.BlockedRef{}
-	// Read declarations preceding unfinished examples, just like the connector.
-	declarations, _ := dependencyline.Declarations(body)
-	for _, text := range declarations {
-		refs = append(refs, dependencyRefsInText(text, repo)...)
-	}
-	return refs
-}
-
-func dependencyRefsInText(text string, repo string) []connector.BlockedRef {
-	refs := []connector.BlockedRef{}
-	for _, identifier := range dependencyIssueIdentifiersInText(text, repo) {
-		refs = append(refs, connector.BlockedRef{Identifier: identifier, Source: connector.BlockedRefSourceProse})
-	}
-	return refs
-}
-
-func dependencyReasonRefs(reason string, repo string) []connector.BlockedRef {
-	lines, _ := dependencyline.LinesOutsideFences(reason)
-	reason = strings.Join(lines, "\n")
-	refs := dependencyLineRefs(reason, repo)
-	if len(refs) > 0 {
-		return refs
-	}
-	if !dependencyReasonMentionsWaiting(reason) {
-		return nil
-	}
-	return dependencyRefsInText(reason, repo)
-}
-
-func dependencyReasonMentionsWaiting(reason string) bool {
-	reason = strings.ToLower(strings.Join(strings.Fields(reason), " "))
-	for _, phrase := range []string{
-		"waiting on",
-		"waited on",
-		"blocked by",
-		"depends on",
-		"dependency",
-		"blocker",
-	} {
-		if strings.Contains(reason, phrase) {
-			return true
-		}
-	}
-	return false
-}
-
-func dependencyIssueIdentifiersInText(text string, repo string) []string {
-	refs := []string{}
-	seen := map[string]struct{}{}
-	add := func(refRepo string, number string) {
-		identifier := dependencyBlockerIdentifier(refRepo, number, repo)
-		if identifier == "" {
-			return
-		}
-		key := strings.ToLower(identifier)
-		if _, ok := seen[key]; ok {
-			return
-		}
-		seen[key] = struct{}{}
-		refs = append(refs, identifier)
-	}
-	for _, matches := range dependencyIssueURLPattern.FindAllStringSubmatch(text, -1) {
-		if len(matches) == 3 {
-			add(matches[1], matches[2])
-		}
-	}
-	for _, matches := range dependencyIssueRefPattern.FindAllStringSubmatch(text, -1) {
-		if len(matches) == 3 {
-			add(matches[1], matches[2])
-		}
-	}
-	return refs
-}
-
 func dependencyIssueRepo(identifier string) string {
 	identifier = strings.TrimSpace(identifier)
 	index := strings.LastIndex(identifier, "#")
@@ -733,63 +508,6 @@ func dependencyIssueRepo(identifier string) string {
 		return ""
 	}
 	return strings.TrimSpace(identifier[:index])
-}
-
-func dependencyBlockerIdentifier(refRepo string, number string, repo string) string {
-	if strings.TrimSpace(number) == "" {
-		return ""
-	}
-	refRepo = strings.TrimSpace(refRepo)
-	if refRepo == "" {
-		if repo == "" {
-			return "#" + strings.TrimSpace(number)
-		}
-		refRepo = repo
-	}
-	return refRepo + "#" + strings.TrimSpace(number)
-}
-
-func dependencyMarkdownSectionText(body string, title string) string {
-	want := dependencyNormalizeSectionTitle(title)
-	inSection := false
-	lines := []string{}
-	prose, _ := dependencyline.LinesOutsideFences(body)
-	for _, line := range prose {
-		heading, ok := dependencyMarkdownHeadingTitle(line)
-		if ok {
-			if inSection {
-				break
-			}
-			inSection = dependencyNormalizeSectionTitle(heading) == want
-			continue
-		}
-		if inSection {
-			lines = append(lines, line)
-		}
-	}
-	return strings.Join(lines, "\n")
-}
-
-func dependencyMarkdownHeadingTitle(line string) (string, bool) {
-	line = strings.TrimSpace(line)
-	if line == "" || line[0] != '#' {
-		return "", false
-	}
-	index := 0
-	for index < len(line) && line[index] == '#' {
-		index++
-	}
-	if index > 6 || index == len(line) {
-		return "", false
-	}
-	if line[index] != ' ' && line[index] != '\t' {
-		return "", false
-	}
-	return strings.Trim(strings.TrimSpace(line[index:]), "# \t"), true
-}
-
-func dependencyNormalizeSectionTitle(title string) string {
-	return strings.ToLower(strings.Join(strings.Fields(title), " "))
 }
 
 func sameIssueIdentity(left connector.Issue, right connector.Issue) bool {
@@ -898,24 +616,6 @@ func dependencyBlockersReady(blockers []dependencyBlocker, cfg DependencyAutoUnb
 		}
 	}
 	return true
-}
-
-func dependencyBlockersMatchingRefs(blockers []dependencyBlocker, refs []connector.BlockedRef) []dependencyBlocker {
-	wanted := make(map[string]struct{}, len(refs))
-	for _, ref := range refs {
-		key := strings.ToLower(strings.TrimSpace(firstNonBlank(ref.Identifier, ref.ID)))
-		if key != "" {
-			wanted[key] = struct{}{}
-		}
-	}
-	filtered := make([]dependencyBlocker, 0, len(wanted))
-	for _, blocker := range blockers {
-		key := dependencyAutoUnblockBlockerKey(blocker)
-		if _, ok := wanted[key]; ok {
-			filtered = append(filtered, blocker)
-		}
-	}
-	return filtered
 }
 
 func dependencyBlockersTerminal(blockers []dependencyBlocker, terminalStates []string) bool {
@@ -1142,18 +842,6 @@ type workflowTimelineMetadataMatch struct {
 	Metadata workflowLaneMetadata
 }
 
-func (o *Orchestrator) workflowTimelineLaneActionSignature(
-	ctx context.Context,
-	issue connector.Issue,
-	reason string,
-	action string,
-	signature string,
-) (workflowTimelineMetadataMatch, bool) {
-	return o.workflowTimelineLaneMetadataMatch(ctx, issue, reason, func(metadata workflowLaneMetadata) bool {
-		return workflowLaneMetadataHasActionSignature(metadata, action, signature)
-	})
-}
-
 func (o *Orchestrator) latestWorkflowLaneEntry(
 	ctx context.Context,
 	issue connector.Issue,
@@ -1172,38 +860,6 @@ func (o *Orchestrator) latestWorkflowLaneEntry(
 		}
 		metadata, _ := workflowLaneMetadataFromJSON(event.MetadataJSON)
 		return workflowTimelineMetadataMatch{Event: event, Metadata: metadata}, true
-	}
-	return workflowTimelineMetadataMatch{}, false
-}
-
-func (o *Orchestrator) workflowTimelineLaneMetadataMatch(
-	ctx context.Context,
-	issue connector.Issue,
-	reason string,
-	matches func(workflowLaneMetadata) bool,
-) (workflowTimelineMetadataMatch, bool) {
-	timeline, ok := o.issueWorkflowTimeline(ctx, issue)
-	if !ok {
-		return workflowTimelineMetadataMatch{}, false
-	}
-	reason = strings.TrimSpace(reason)
-	for _, event := range timeline.Events {
-		if event.PhaseType != store.WorkflowPhaseTypeLane {
-			continue
-		}
-		if !strings.EqualFold(strings.TrimSpace(event.Status), "entered") {
-			continue
-		}
-		if reason != "" && !strings.EqualFold(strings.TrimSpace(event.Reason), reason) {
-			continue
-		}
-		metadata, ok := workflowLaneMetadataFromJSON(event.MetadataJSON)
-		if !ok {
-			continue
-		}
-		if matches(metadata) {
-			return workflowTimelineMetadataMatch{Event: event, Metadata: metadata}, true
-		}
 	}
 	return workflowTimelineMetadataMatch{}, false
 }

@@ -40,6 +40,25 @@ func Configure(ctx context.Context, cmd *exec.Cmd) {
 	}
 }
 
+func WaitOwned(ctx context.Context, cmd *exec.Cmd, identity Identity) (error, error) {
+	return waitOwned(ctx, cmd, identity, Terminate)
+}
+
+func waitOwned(ctx context.Context, cmd *exec.Cmd, identity Identity, terminate func(context.Context, Identity, time.Duration) (TerminationOutcome, error)) (error, error) {
+	waitErr := Wait(cmd)
+	outcome, cleanupErr := terminate(context.WithoutCancel(ctx), identity, DefaultTerminationGrace)
+	if identity.PID == identity.GroupID {
+		cleanupErr = ReapedGroupSignalError(cmd.ProcessState, identity.GroupID, cleanupErr)
+	}
+	if cleanupErr != nil {
+		return waitErr, fmt.Errorf("retire owned process group: %w", cleanupErr)
+	}
+	if outcome == TerminationOutcomeStaleIdentity {
+		return waitErr, errors.New("owned process group identity changed before retirement")
+	}
+	return waitErr, nil
+}
+
 func GroupID(cmd *exec.Cmd) int {
 	if cmd == nil || cmd.Process == nil {
 		return 0
@@ -178,36 +197,6 @@ type processGroupMember struct {
 	command string
 }
 
-func inspectProcessGroup(processGroupID int) ([]processGroupMember, error) {
-	path, err := exec.LookPath("ps")
-	if err != nil {
-		return nil, fmt.Errorf("locate ps: %w", err)
-	}
-	cmd := &exec.Cmd{
-		Path: path,
-		Args: []string{"ps", "-axo", "pid=,ppid=,pgid=,stat=,comm="},
-		Env:  append(os.Environ(), "LC_ALL=C"),
-	}
-	output, err := cmd.Output()
-	if err != nil {
-		return nil, fmt.Errorf("inspect process group: %w", err)
-	}
-	members := make([]processGroupMember, 0)
-	for line := range strings.Lines(string(output)) {
-		fields := strings.Fields(line)
-		if len(fields) < 5 || fields[2] != strconv.Itoa(processGroupID) {
-			continue
-		}
-		members = append(members, processGroupMember{
-			pid:     fields[0],
-			ppid:    fields[1],
-			state:   fields[3],
-			command: strings.Join(fields[4:], " "),
-		})
-	}
-	return members, nil
-}
-
 func processGroupExited(members []processGroupMember) bool {
 	if len(members) == 0 {
 		return true
@@ -241,6 +230,13 @@ func describeProcessGroup(members []processGroupMember, err error) string {
 }
 
 func Terminate(ctx context.Context, identity Identity, grace time.Duration) (TerminationOutcome, error) {
+	return terminate(ctx, identity, grace, inspectProcess, processTargetAlive, signalProcessTarget, waitForProcessTargetExit, inspectProcessGroup)
+}
+
+func terminate(ctx context.Context, identity Identity, grace time.Duration, inspect func(int) (Identity, error),
+	alive func(int, int) bool, signal func(int, int, syscall.Signal) error,
+	wait func(context.Context, int, int, time.Duration) bool, inspectGroup func(int) ([]processGroupMember, error),
+) (TerminationOutcome, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -251,119 +247,105 @@ func Terminate(ctx context.Context, identity Identity, grace time.Duration) (Ter
 		return TerminationOutcomeStaleIdentity, nil
 	}
 
-	current, err := inspectProcess(identity.PID)
+	if outcome, err := checkTerminationIdentity(identity, inspect); err != nil || outcome != "" {
+		return outcome, err
+	}
+	groupID := identity.GroupID
+	if !alive(identity.PID, groupID) {
+		return TerminationOutcomeAlreadyExited, nil
+	}
+	if err := signal(identity.PID, groupID, syscall.SIGTERM); err != nil {
+		if errors.Is(err, syscall.ESRCH) ||
+			errors.Is(err, syscall.EPERM) && confirmProcessTargetExit(identity.PID, groupID, signal, inspectGroup) {
+			return TerminationOutcomeAlreadyExited, nil
+		}
+		return "", err
+	}
+	if wait(ctx, identity.PID, groupID, grace) ||
+		confirmProcessTargetExit(identity.PID, groupID, signal, inspectGroup) {
+		return TerminationOutcomeTerminated, nil
+	}
+	if outcome, err := checkTerminationIdentity(identity, inspect); err != nil || outcome != "" {
+		return outcome, err
+	}
+	if err := signal(identity.PID, groupID, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
+		if !errors.Is(err, syscall.EPERM) ||
+			!confirmProcessTargetExit(identity.PID, groupID, signal, inspectGroup) {
+			return "", err
+		}
+		return TerminationOutcomeKilled, nil
+	}
+	if !wait(context.Background(), identity.PID, groupID, grace) &&
+		!confirmProcessTargetExit(identity.PID, groupID, signal, inspectGroup) {
+		return "", fmt.Errorf("process group %d remained alive after SIGKILL", groupID)
+	}
+	return TerminationOutcomeKilled, nil
+}
+
+func checkTerminationIdentity(identity Identity, inspect func(int) (Identity, error)) (TerminationOutcome, error) {
+	current, err := inspect(identity.PID)
 	if err != nil && !errors.Is(err, ErrProcessNotRunning) {
 		return "", err
 	}
 	if err == nil && !sameIdentity(current, identity) {
 		return TerminationOutcomeStaleIdentity, nil
 	}
-	groupID := identity.GroupID
-	if !processTargetAlive(identity.PID, groupID) {
-		return TerminationOutcomeAlreadyExited, nil
-	}
-	if err := signalProcessTarget(identity.PID, groupID, syscall.SIGTERM); err != nil {
-		if errors.Is(err, syscall.ESRCH) {
-			return TerminationOutcomeAlreadyExited, nil
-		}
-		return "", err
-	}
-	if waitForProcessTargetExit(ctx, identity.PID, groupID, grace) ||
-		confirmProcessTargetExit(identity.PID, groupID, signalProcessTarget, inspectProcessGroup) {
-		return TerminationOutcomeTerminated, nil
-	}
-	if err := signalProcessTarget(identity.PID, groupID, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
-		if !errors.Is(err, syscall.EPERM) ||
-			!confirmProcessTargetExit(identity.PID, groupID, signalProcessTarget, inspectProcessGroup) {
-			return "", err
-		}
-		return TerminationOutcomeKilled, nil
-	}
-	if !waitForProcessTargetExit(context.Background(), identity.PID, groupID, grace) &&
-		!confirmProcessTargetExit(identity.PID, groupID, signalProcessTarget, inspectProcessGroup) {
-		return "", fmt.Errorf("process group %d remained alive after SIGKILL", groupID)
-	}
-	return TerminationOutcomeKilled, nil
-}
-
-func inspectProcess(pid int) (Identity, error) {
-	if pid <= 0 {
-		return Identity{}, ErrProcessNotRunning
-	}
-	path, err := exec.LookPath("ps")
-	if err != nil {
-		return Identity{}, fmt.Errorf("locate ps: %w", err)
-	}
-	cmd := &exec.Cmd{
-		Path: path,
-		Args: []string{"ps", "-p", strconv.Itoa(pid), "-o", "pgid=", "-o", "lstart="},
-		Env:  append(os.Environ(), "LC_ALL=C"),
-	}
-	output, err := cmd.Output()
-	if err != nil {
-		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) {
-			return Identity{}, ErrProcessNotRunning
-		}
-		return Identity{}, fmt.Errorf("inspect process %d: %w", pid, err)
-	}
-	fields := strings.Fields(string(output))
-	if len(fields) != 6 {
-		return Identity{}, fmt.Errorf("inspect process %d: unexpected ps output %q", pid, strings.TrimSpace(string(output)))
-	}
-	groupID, err := strconv.Atoi(fields[0])
-	if err != nil {
-		return Identity{}, fmt.Errorf("inspect process %d group: %w", pid, err)
-	}
-	startedAt, err := time.ParseInLocation("Mon Jan 2 15:04:05 2006", strings.Join(fields[1:], " "), time.Local)
-	if err != nil {
-		return Identity{}, fmt.Errorf("inspect process %d start time: %w", pid, err)
-	}
-	return Identity{PID: pid, GroupID: groupID, StartedAt: startedAt.UTC()}, nil
+	return "", nil
 }
 
 type observedProcess struct {
-	identity Identity
+	pid      int
 	rssBytes int64
 	zombie   bool
 }
 
-func observeProcesses(identities []Identity) ([]Observation, error) {
+func psCommand(args ...string) (*exec.Cmd, error) {
 	path, err := exec.LookPath("ps")
 	if err != nil {
 		return nil, fmt.Errorf("locate ps: %w", err)
 	}
-	cmd := &exec.Cmd{
+	return &exec.Cmd{
 		Path: path,
-		Args: []string{"ps", "-axo", "pid=,pgid=,rss=,stat=,lstart="},
+		Args: append([]string{"ps"}, args...),
 		Env:  append(os.Environ(), "LC_ALL=C"),
+	}, nil
+}
+
+func observeProcesses(identities []Identity) ([]Observation, error) {
+	cmd, err := psCommand("-axo", "pid=,ppid=,pgid=,rss=,stat=")
+	if err != nil {
+		return nil, err
 	}
 	output, err := cmd.Output()
 	if err != nil {
 		return nil, fmt.Errorf("inspect worker processes: %w", err)
 	}
 
-	byPID := make(map[int]observedProcess)
+	leaders := make(map[int]struct{})
 	byGroup := make(map[int][]observedProcess)
+	byParent := make(map[int][]int)
 	for line := range strings.Lines(string(output)) {
 		fields := strings.Fields(line)
-		if len(fields) != 9 {
+		if len(fields) != 5 {
 			continue
 		}
 		pid, pidErr := strconv.Atoi(fields[0])
-		groupID, groupErr := strconv.Atoi(fields[1])
-		rssKB, rssErr := strconv.ParseInt(fields[2], 10, 64)
-		startedAt, startedErr := time.ParseInLocation("Mon Jan 2 15:04:05 2006", strings.Join(fields[4:], " "), time.Local)
-		if pidErr != nil || groupErr != nil || rssErr != nil || startedErr != nil {
+		ppid, ppidErr := strconv.Atoi(fields[1])
+		groupID, groupErr := strconv.Atoi(fields[2])
+		rssKB, rssErr := strconv.ParseInt(fields[3], 10, 64)
+		if pidErr != nil || ppidErr != nil || groupErr != nil || rssErr != nil {
 			continue
 		}
 		process := observedProcess{
-			identity: Identity{PID: pid, GroupID: groupID, StartedAt: startedAt.UTC()},
+			pid:      pid,
 			rssBytes: max(rssKB, 0) * 1024,
-			zombie:   strings.HasPrefix(fields[3], "Z"),
+			zombie:   strings.HasPrefix(fields[4], "Z"),
 		}
-		byPID[pid] = process
+		leaders[pid] = struct{}{}
 		byGroup[groupID] = append(byGroup[groupID], process)
+		if !process.zombie && ppid > 0 && pid != ppid {
+			byParent[ppid] = append(byParent[ppid], pid)
+		}
 	}
 
 	observations := make([]Observation, 0, len(identities))
@@ -373,15 +355,24 @@ func observeProcesses(identities []Identity) ([]Observation, error) {
 			observations = append(observations, observation)
 			continue
 		}
-		leader, leaderFound := byPID[identity.PID]
-		if leaderFound && !sameIdentity(leader.identity, identity) {
-			observation.Stale = true
-			observations = append(observations, observation)
-			continue
+		if _, present := leaders[identity.PID]; present {
+			outcome, err := checkTerminationIdentity(identity, inspectProcess)
+			if err != nil {
+				return nil, err
+			}
+			if outcome == TerminationOutcomeStaleIdentity {
+				observation.Stale = true
+				observations = append(observations, observation)
+				continue
+			}
 		}
 		groupID := identity.GroupID
 		if groupID <= 0 {
 			groupID = identity.PID
+		}
+		children := make(map[int]struct{})
+		for _, childPID := range byParent[identity.PID] {
+			children[childPID] = struct{}{}
 		}
 		for _, process := range byGroup[groupID] {
 			if process.zombie {
@@ -389,7 +380,11 @@ func observeProcesses(identities []Identity) ([]Observation, error) {
 			}
 			observation.ProcessCount++
 			observation.RSSBytes += process.rssBytes
+			if process.pid != identity.PID {
+				children[process.pid] = struct{}{}
+			}
 		}
+		observation.ChildCount = len(children)
 		observation.Alive = observation.ProcessCount > 0
 		observations = append(observations, observation)
 	}
@@ -443,4 +438,62 @@ func waitForProcessTargetExit(ctx context.Context, pid int, groupID int, grace t
 		case <-ticker.C:
 		}
 	}
+}
+
+func startAcknowledged(cmd *exec.Cmd, acknowledge func(Identity) error) error {
+	if cmd.Err != nil {
+		return cmd.Err
+	}
+	extraFiles := cmd.ExtraFiles
+	fd := 3 + len(extraFiles)
+	if fd > 9 {
+		return errors.New("no descriptor available for worker acknowledgement")
+	}
+	input, release, err := os.Pipe()
+	if err != nil {
+		return fmt.Errorf("open worker acknowledgement pipe: %w", err)
+	}
+	defer func() {
+		if closeErr := release.Close(); closeErr != nil && !errors.Is(closeErr, os.ErrClosed) {
+			_ = closeErr
+		}
+	}()
+	cmd.ExtraFiles = append(cmd.ExtraFiles, input)
+	defer func() { cmd.ExtraFiles = extraFiles }()
+	script := fmt.Sprintf(`IFS= read -r permission <&%d && [ "$permission" = go ] || exit 1; exec %d<&-; exec "$@"`, fd, fd)
+	args := []string{"sh", "-c", script, "sh", cmd.Path}
+	if len(cmd.Args) > 0 {
+		args = append(args, cmd.Args[1:]...)
+	}
+	cmd.Args = args
+	cmd.Path = "/bin/sh"
+	if err := Start(cmd); err != nil {
+		return errors.Join(err, input.Close())
+	}
+	group := GroupID(cmd)
+	if err := input.Close(); err != nil {
+		return errors.Join(err, release.Close(), TerminateTree(cmd, group), Wait(cmd))
+	}
+	identity, err := Inspect(cmd)
+	if err == nil {
+		err = acknowledge(identity)
+	}
+	if err != nil {
+		launchErr := fmt.Errorf("acknowledge worker launch: %w", err)
+		closeErr := release.Close()
+		waitErr := Wait(cmd)
+		if closeErr != nil {
+			return launchRollbackError{launch: launchErr, cleanup: errors.Join(closeErr, waitErr)}
+		}
+		return launchErr
+	}
+	if _, err := release.WriteString("go\n"); err != nil {
+		cleanupErr := errors.Join(release.Close(), TerminateTree(cmd, group))
+		waitErr := Wait(cmd)
+		if cleanupErr != nil {
+			return launchRollbackError{launch: err, cleanup: errors.Join(cleanupErr, waitErr)}
+		}
+		return err
+	}
+	return nil
 }

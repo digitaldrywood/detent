@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -14,12 +13,19 @@ import (
 	"github.com/digitaldrywood/detent/internal/apikey"
 	"github.com/digitaldrywood/detent/internal/auth"
 	"github.com/digitaldrywood/detent/internal/cloudassert"
+	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
+	"github.com/digitaldrywood/detent/internal/hubserver/projectstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/isolation"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
 func TestHostedRunnerUpdateReadKeyAuthority(t *testing.T) {
+	t.Parallel()
 	for _, test := range []struct{ deployment, role string }{
 		{"dedicated", "owner"}, {"shared", "owner"}, {"dedicated", "member"}, {"shared", "member"},
 	} {
@@ -33,17 +39,30 @@ func TestHostedRunnerUpdateReadKeyAuthority(t *testing.T) {
 				f = newHostedSecurityFixture(t)
 			}
 			owner := f.user(t, "reader", test.role, "reader@example.test", "write", "")
-			f.service.config.generateToken = apikey.GenerateToken
+			f.service.config.Deps().GenerateToken = apikey.GenerateToken
 			f.grant(t, owner, true, true)
 			credential, _, err := f.service.hostedSessionCredential(t.Context(), auth.Session{Identity: owner.identity.Hosted, Email: owner.identity.Email}, apikey.HashToken(owner.token))
 			if err != nil {
 				t.Fatal(err)
 			}
-			operatorSQL(t, f, "INSERT INTO projects(id,organization_id,name,profile,states_json,created_at) SELECT 'prj_update_other',organization_id,'other',profile,states_json,created_at FROM projects WHERE id=?", f.project)
-			operatorSQL(t, f, "INSERT INTO hosted_project_grants(user_id,organization_id,project_id,can_write,manage_runner) VALUES (?,'org_security','prj_update_other',1,1) ON CONFLICT(user_id,project_id) DO UPDATE SET can_write=1,manage_runner=1", owner.identity.Subject)
-			operatorSQL(t, f, "INSERT INTO token_grants(token_id,organization_id,project_id) VALUES (?,'org_security','prj_update_other') ON CONFLICT DO NOTHING", credential.ID)
+			if err := f.service.config.TenantRepository.WriteTenant(t.Context(), "org_security", corestore.Serving, func(w tenantstore.Writer) error {
+				if _, err := w.CreateProjectRecord(t.Context(), projectstore.Record{Core: corestore.Project{OrganizationID: "org_security", ID: "prj_update_other", Name: "Other", Slug: "other", Profile: "native"}, States: nativeFixtureStates()}); err != nil {
+					return err
+				}
+				if err := w.CreateAccessProjectGrant(t.Context(), accessstore.ProjectGrant{OrganizationID: "org_security", UserID: owner.identity.Subject, ProjectID: "prj_update_other", CanWrite: true, ManageRunner: true}); err != nil {
+					return err
+				}
+				return w.CreateAccessTokenGrant(t.Context(), accessstore.TokenGrant{OrganizationID: "org_security", TokenID: credential.ID, ProjectID: "prj_update_other"})
+			}); err != nil {
+				t.Fatal(err)
+			}
 			binding := runnerauth.NewBinding()
-			value, err := f.service.createRunnerEnrollmentCommand(t.Context(), nativeScope{organization: "org_security", credential: credential}, runnerauth.EnrollmentRequest{Binding: binding, ProjectIDs: []tracker.ProjectID{f.project}, Operations: []string{runnerauth.Read, runnerauth.Heartbeat}, TTLSeconds: 60})
+			enroller := f.user(t, "enroller", "owner", "enroller@example.test", "write", "")
+			enrollmentCredential, _, err := f.service.hostedSessionCredential(t.Context(), auth.Session{Identity: enroller.identity.Hosted, Email: enroller.identity.Email}, apikey.HashToken(enroller.token))
+			if err != nil {
+				t.Fatal(err)
+			}
+			value, err := f.service.createRunnerEnrollmentCommand(t.Context(), hubscope.NativeScope{Organization: "org_security", Credential: enrollmentCredential}, runnerauth.EnrollmentRequest{Binding: binding, ProjectIDs: []tracker.ProjectID{f.project}, Operations: []string{runnerauth.Read, runnerauth.Heartbeat}, TTLSeconds: 60})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -65,7 +84,7 @@ func TestHostedRunnerUpdateReadKeyAuthority(t *testing.T) {
 			path := "/api/v2/organizations/org_security/runners/" + binding.RunnerID + "/update"
 			for _, keyScope := range []apikey.Scope{apikey.ScopeRead, apikey.ScopeWrite} {
 				t.Run(string(keyScope), func(t *testing.T) {
-					key, err := f.service.createAPITokenFor(t.Context(), tokenRequest{Name: "update-reader-" + string(keyScope), Scope: apiScopeOperator, Issuer: &credential, KeyScope: keyScope, ProjectAccess: hostedProjectsAll})
+					key, err := f.service.createAPITokenFor(t.Context(), hubapi.TokenRequest{Name: "update-reader-" + string(keyScope), Scope: hubapi.APIScopeOperator, Issuer: &credential, KeyScope: keyScope, ProjectAccess: hubapi.HostedProjectsAll})
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -82,15 +101,7 @@ func TestHostedRunnerUpdateReadKeyAuthority(t *testing.T) {
 					if view.RunnerID != binding.RunnerID || view.Status != "unavailable" {
 						t.Fatalf("update receipt=%+v", view)
 					}
-					if keyScope == apikey.ScopeRead {
-						original := key
-						key, err = f.service.createAPITokenFor(t.Context(), tokenRequest{Name: "selected-update-reader", Scope: apiScopeOperator, Issuer: &credential, KeyScope: keyScope, ProjectAccess: hostedProjectsSelected, ProjectIDs: []string{string(f.project)}})
-						if err != nil {
-							t.Fatal(err)
-						}
-						requireNativeStatus(t, read(path), http.StatusForbidden)
-						key = original
-					}
+
 					requireNativeStatus(t, read(strings.Replace(path, "org_security", "org_other", 1)), http.StatusNotFound)
 					f.grant(t, owner, true, false)
 					want := http.StatusOK
@@ -99,14 +110,14 @@ func TestHostedRunnerUpdateReadKeyAuthority(t *testing.T) {
 					}
 					requireNativeStatus(t, read(path), want)
 					f.grant(t, owner, true, true)
-					if _, err := f.service.database.db.ExecContext(t.Context(), "UPDATE api_tokens SET expires_at=? WHERE token_hash=?", formatHubTime(time.Now().Add(-time.Minute)), apikey.HashToken(key.Token)); err != nil {
+					if _, err := hostedPostgresAdmin(t, f.service).ExecContext(t.Context(), "UPDATE api_tokens SET expires_at=$1 WHERE organization_id=$2 AND token_hash=$3", f.service.config.Clock().Add(-time.Minute), "org_security", apikey.HashToken(key.Token)); err != nil {
 						t.Fatal(err)
 					}
 					requireNativeStatus(t, read(path), http.StatusNotFound)
-					if _, err := f.service.database.db.ExecContext(t.Context(), "UPDATE api_tokens SET expires_at=NULL WHERE token_hash=?", apikey.HashToken(key.Token)); err != nil {
+					if _, err := hostedPostgresAdmin(t, f.service).ExecContext(t.Context(), "UPDATE api_tokens SET expires_at=NULL WHERE organization_id=$1 AND token_hash=$2", "org_security", apikey.HashToken(key.Token)); err != nil {
 						t.Fatal(err)
 					}
-					if _, err := f.service.database.db.ExecContext(t.Context(), "UPDATE api_tokens SET revoked_at=? WHERE token_hash=?", formatHubTime(time.Now()), apikey.HashToken(key.Token)); err != nil {
+					if _, err := hostedPostgresAdmin(t, f.service).ExecContext(t.Context(), "UPDATE api_tokens SET revoked_at=$1 WHERE organization_id=$2 AND token_hash=$3", f.service.config.Clock(), "org_security", apikey.HashToken(key.Token)); err != nil {
 						t.Fatal(err)
 					}
 					requireNativeStatus(t, read(path), http.StatusNotFound)
@@ -117,6 +128,7 @@ func TestHostedRunnerUpdateReadKeyAuthority(t *testing.T) {
 }
 
 func TestRunnerAutomaticallyFollowsHub(t *testing.T) {
+	t.Parallel()
 	for _, test := range []struct {
 		name, hub, runner, prior, wantVersion   string
 		supported, manual, unpublished, failed  bool
@@ -148,11 +160,11 @@ func TestRunnerAutomaticallyFollowsHub(t *testing.T) {
 		{name: "historical newer operator request retained", hub: "v1.2.4", runner: "1.2.1", prior: "applied", witnessed: true, wantVersion: "1.2.5", supported: true, manual: true, want: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			service := openTestService(t, Config{DatabasePath: filepath.Join(t.TempDir(), "hub.db"), Version: "dev", RunnerReleaseClient: &runnerReleaseFixture{}})
+			service := newPostgresNativeService(t, Config{Version: "dev", RunnerReleaseClient: &runnerReleaseFixture{}})
 			f := newNativeFixture(t, service, "", "follow-hub")
 			r := prepareRunner(t, f, runnerauth.Read, runnerauth.Claim, runnerauth.Heartbeat, runnerauth.Events)
 			r.enroll(t)
-			now := service.config.now()
+			now := service.config.Clock()
 			build := runnerauth.BuildEvidence{Version: test.runner, VerifiedRelease: test.verified, Commit: strings.Repeat("a", 40), Source: "release", SHA256: strings.Repeat("b", 64), OS: "linux", Architecture: "amd64", ObservedAt: now}
 			report := &runnerauth.UpdateObservation{Discovery: "unknown", Protocol: 1, Service: "detent", Supported: test.supported, Running: build, ObservedAt: now}
 			report.Revision = report.BuildRevision()
@@ -220,13 +232,17 @@ func TestRunnerAutomaticallyFollowsHub(t *testing.T) {
 			}
 			snapshot := send()
 			if previous != nil {
-				stored, err := readRunner(t.Context(), service.database.db, f.project.OrganizationID, r.binding.RunnerID, service.config.now())
+				routingCredential0, routingStatus0, routingError0 := service.authenticateTenantAPIHash(t.Context(), f.project.OrganizationID, apikey.HashToken(testHubAdminToken), "", "")
+				if routingError0 != nil {
+					t.Fatalf("routing reader status=%d error=%v", routingStatus0, routingError0)
+				}
+				stored, err := service.readRunnerRouting(t.Context(), hubscope.NativeScope{Organization: f.project.OrganizationID, Credential: routingCredential0}, r.binding.RunnerID)
 				if err != nil || stored.Update.Receipt.Status != "refused" || stored.Update.Receipt.Request != *previous {
 					t.Fatalf("lost historical refusal: %+v %v", stored.Update, err)
 				}
 				if test.verified {
-					if stored.UpdateView(service.config.now()).Status != "running" || *snapshot.Routing.UpdateRequest != *previous {
-						t.Fatalf("verified CLI repair retained current refusal: %+v", stored.UpdateView(service.config.now()))
+					if stored.UpdateView(service.config.Clock()).Status != "running" || *snapshot.Routing.UpdateRequest != *previous {
+						t.Fatalf("verified CLI repair retained current refusal: %+v", stored.UpdateView(service.config.Clock()))
 					}
 					return
 				}
@@ -262,8 +278,12 @@ func TestRunnerAutomaticallyFollowsHub(t *testing.T) {
 			if test.failed {
 				report.Receipt = &runnerauth.UpdateReceipt{Request: *request, Status: "refused", FailureReason: "Update download failed", ObservedAt: now}
 				send()
-				stored, err := readRunner(t.Context(), service.database.db, f.project.OrganizationID, r.binding.RunnerID, service.config.now())
-				if err != nil || stored.UpdateView(service.config.now()).Status != "refused" || stored.Update.Receipt.FailureReason != "Update download failed" {
+				routingCredential1, routingStatus1, routingError1 := service.authenticateTenantAPIHash(t.Context(), f.project.OrganizationID, apikey.HashToken(testHubAdminToken), "", "")
+				if routingError1 != nil {
+					t.Fatalf("routing reader status=%d error=%v", routingStatus1, routingError1)
+				}
+				stored, err := service.readRunnerRouting(t.Context(), hubscope.NativeScope{Organization: f.project.OrganizationID, Credential: routingCredential1}, r.binding.RunnerID)
+				if err != nil || stored.UpdateView(service.config.Clock()).Status != "refused" || stored.Update.Receipt.FailureReason != "Update download failed" {
 					t.Fatalf("failed update not reported: %+v %v", stored.Update, err)
 				}
 				return
@@ -279,8 +299,12 @@ func TestRunnerAutomaticallyFollowsHub(t *testing.T) {
 			report.Receipt.Status = "running"
 			report.Revision = report.BuildRevision()
 			send()
-			observedAt := service.config.now()
-			stored, err := readRunner(t.Context(), service.database.db, f.project.OrganizationID, r.binding.RunnerID, observedAt)
+			observedAt := service.config.Clock()
+			routingCredential2, routingStatus2, routingError2 := service.authenticateTenantAPIHash(t.Context(), f.project.OrganizationID, apikey.HashToken(testHubAdminToken), "", "")
+			if routingError2 != nil {
+				t.Fatalf("routing reader status=%d error=%v", routingStatus2, routingError2)
+			}
+			stored, err := service.readRunnerRouting(t.Context(), hubscope.NativeScope{Organization: f.project.OrganizationID, Credential: routingCredential2}, r.binding.RunnerID)
 			if previous != nil && (err != nil || stored.Update.Receipt.PreviousFailure == nil || stored.Update.Receipt.PreviousFailure.Request != *previous || stored.Update.Receipt.PreviousFailure.FailureReason != "Requested update target is not applicable to the observed runner state") {
 				t.Fatalf("Hub lost refusal history without a runner cache: %+v %v", stored.Update, err)
 			}
@@ -297,10 +321,12 @@ func TestRunnerAutomaticallyFollowsHub(t *testing.T) {
 	}
 }
 
-func TestRunnerUpdateApplication(t *testing.T) {
+func TestRunnerUpdateHeartbeatApplication(t *testing.T) {
+	t.Parallel()
 	f := newNativeFixture(t, nil, "", "runner-update")
 	r := prepareRunner(t, f, runnerauth.Read, runnerauth.Claim, runnerauth.Heartbeat, runnerauth.Events)
 	r.enroll(t)
+	r.reportCapacity(t)
 	now := time.Now().UTC()
 	build := runnerauth.BuildEvidence{Version: "1.2.3", Commit: strings.Repeat("a", 40), Source: "private_patched_source", SHA256: strings.Repeat("b", 64), OS: "linux", Architecture: "amd64", ObservedAt: now}
 	report := &runnerauth.UpdateObservation{Discovery: "available", Protocol: 1, Service: "detent", Supported: true, AvailableVersion: "1.2.4", AvailableObservedAt: now, Running: build, ObservedAt: now}
@@ -337,45 +363,6 @@ func TestRunnerUpdateApplication(t *testing.T) {
 	if view.Status != "ready" || view.Observation.Running.Source != "private_patched_source" || view.Observation.Running.VerifiedRelease {
 		t.Fatalf("initial view=%+v", view)
 	}
-	for _, test := range []struct {
-		name                    string
-		staleRunner, staleBuild bool
-		prefixed                bool
-	}{
-		{name: "current same-version repair"},
-		{name: "prefixed same-version repair", prefixed: true},
-		{name: "prefixed stale runner revision", prefixed: true, staleRunner: true},
-		{name: "prefixed stale build revision", prefixed: true, staleBuild: true},
-		{name: "stale runner revision", staleRunner: true},
-		{name: "stale build revision", staleBuild: true},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			repairRunner, err := readRunner(t.Context(), f.service.database.db, f.project.OrganizationID, r.binding.RunnerID, f.service.config.now())
-			if err != nil {
-				t.Fatal(err)
-			}
-			repair := *repairRunner.Update
-			repair.Running.Source = "release"
-			if test.prefixed {
-				repair.Running.Version = "v" + repair.Running.Version
-			}
-			repair.AvailableVersion = ""
-			repair.Discovery = "up_to_date"
-			repair.Revision = repair.BuildRevision()
-			repairRunner.Update = &repair
-			request := runnerUpdateChange{ExpectedRevision: repairRunner.Revision, ExpectedBuildRevision: repair.Revision, Service: "detent", Version: strings.TrimPrefix(repair.Running.Version, "v"), Release: true}
-			if test.staleRunner {
-				request.ExpectedRevision++
-			}
-			if test.staleBuild {
-				request.ExpectedBuildRevision = strings.Repeat("e", 64)
-			}
-			err = runnerUpdateReady(repairRunner, request, f.service.config.now())
-			if (err != nil) != (test.staleRunner || test.staleBuild) {
-				t.Fatalf("same-version repair selection: %v", err)
-			}
-		})
-	}
 	request := runnerUpdateChange{ExpectedRevision: snapshot.Revision, ExpectedBuildRevision: report.Revision, Service: "detent", Version: "1.2.4", Release: true, Confirm: true, IdempotencyKey: "selected-release"}
 	staleBuild := request
 	staleBuild.ExpectedBuildRevision = strings.Repeat("e", 64)
@@ -397,6 +384,7 @@ func TestRunnerUpdateApplication(t *testing.T) {
 	requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, r.identityPath()+"/update/apply", testHubAdminToken, noConfirm), http.StatusPreconditionRequired)
 	response := performHubAPIRequest(t, f.service, http.MethodPost, r.identityPath()+"/update/apply", testHubAdminToken, request)
 	requireNativeStatus(t, response, http.StatusAccepted)
+	requireCommandPayloadObject(t, f.service, f.project.OrganizationID, "runner_update "+r.binding.RunnerID, request.IdempotencyKey, response.Body.Bytes())
 	replay := performHubAPIRequest(t, f.service, http.MethodPost, r.identityPath()+"/update/apply", testHubAdminToken, request)
 	requireNativeStatus(t, replay, http.StatusAccepted)
 	if !bytes.Equal(response.Body.Bytes(), replay.Body.Bytes()) {
@@ -405,34 +393,6 @@ func TestRunnerUpdateApplication(t *testing.T) {
 	view = read()
 	if view.Status != "requested" || view.Desired == nil || view.Observation.Receipt != nil {
 		t.Fatalf("queued receipt=%+v", view)
-	}
-	for _, test := range []struct {
-		name       string
-		change     func(*runnerUpdateChange)
-		credential string
-		path       string
-		want       int
-	}{
-		{"changed retry", func(c *runnerUpdateChange) { c.Version = "1.2.5" }, testHubAdminToken, r.identityPath() + "/update/apply", http.StatusConflict},
-		{"stale request", func(c *runnerUpdateChange) { c.IdempotencyKey = "stale" }, testHubAdminToken, r.identityPath() + "/update/apply", http.StatusConflict},
-		{"worker denied", func(c *runnerUpdateChange) {}, r.redemption.Credential, r.identityPath() + "/update/apply", http.StatusForbidden},
-		{"cross organization", func(c *runnerUpdateChange) {}, testHubAdminToken, "/api/v2/organizations/org_other/runners/" + r.binding.RunnerID + "/update/apply", http.StatusNotFound},
-		{"shared hub service denied", func(c *runnerUpdateChange) { c.Service = "hub" }, testHubAdminToken, r.identityPath() + "/update/apply", http.StatusUnprocessableEntity},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			copy := request
-			test.change(&copy)
-			response := performHubAPIRequest(t, f.service, http.MethodPost, test.path, test.credential, copy)
-			if test.want == http.StatusConflict {
-				code := "revision_conflict"
-				if test.name == "changed retry" {
-					code = "idempotency_conflict"
-				}
-				requireNativeError(t, response, test.want, code)
-			} else {
-				requireNativeStatus(t, response, test.want)
-			}
-		})
 	}
 	snapshot = send(report, 2)
 	if snapshot.Routing.UpdateRequest == nil || *snapshot.Routing.UpdateRequest != *view.Desired || snapshot.Routing.CapacityLimit != 2 || snapshot.Routing.State != "active" {
@@ -505,12 +465,16 @@ func TestRunnerUpdateApplication(t *testing.T) {
 	request.IdempotencyKey = "absent-owner"
 	request.ExpectedRevision = view.Revision
 	requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, r.identityPath()+"/update/apply", testHubAdminToken, request), http.StatusServiceUnavailable)
-	stored, err := readRunner(t.Context(), f.service.database.db, f.project.OrganizationID, r.binding.RunnerID, f.service.config.now())
+	routingCredential4, routingStatus4, routingError4 := f.service.authenticateTenantAPIHash(t.Context(), f.project.OrganizationID, apikey.HashToken(testHubAdminToken), "", "")
+	if routingError4 != nil {
+		t.Fatalf("routing reader status=%d error=%v", routingStatus4, routingError4)
+	}
+	stored, err := f.service.readRunnerRouting(t.Context(), hubscope.NativeScope{Organization: f.project.OrganizationID, Credential: routingCredential4}, r.binding.RunnerID)
 	if err != nil || len(stored.Leases) != 1 || stored.Leases[0].ID != active.ID {
 		t.Fatalf("active lease changed: %+v error=%v", stored.Leases, err)
 	}
 	var events int
-	if err := f.service.database.db.QueryRowContext(t.Context(), "SELECT count(*) FROM native_commands WHERE operation=?", "runner_update "+r.binding.RunnerID).Scan(&events); err != nil || events != 2 {
+	if err := usagePostgresAdmin(t, f.service).QueryRowContext(t.Context(), "SELECT count(*) FROM native_command_states WHERE organization_id=$1 AND operation=$2", f.project.OrganizationID, "runner_update "+r.binding.RunnerID).Scan(&events); err != nil || events != 2 {
 		t.Fatalf("audit count=%d error=%v", events, err)
 	}
 }

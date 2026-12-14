@@ -7,6 +7,7 @@ const topics = ["work_item", "board", "lane", "activity", "human_action", "healt
 
 interface ProjectStream {
   source: EventSource | null;
+  status: "connecting" | "live" | "reconnecting";
   cursor: bigint | null;
   generation: number;
   attempts: number;
@@ -21,7 +22,58 @@ interface ProjectStream {
   visibility: () => void;
 }
 
+export type ProjectStreamStatus = "live" | "synchronizing" | "empty" | null;
+
 const streams = new WeakMap<object, Map<string, ProjectStream>>();
+const statusListeners = new WeakMap<object, Set<() => void>>();
+
+function notifyStatus(http: EventHttp): void {
+  for (const listener of [...(statusListeners.get(http) ?? [])]) listener();
+}
+
+export function projectStreamCursor(http: EventHttp, projectId: string): bigint | null {
+  const stream = streams.get(http)?.get(projectId);
+  return stream === undefined ? null : (stream.cursor ?? stream.resetCursor);
+}
+
+export function projectStreamStatus(http: EventHttp): ProjectStreamStatus {
+  const projects = streams.get(http);
+  if (projects === undefined || projects.size === 0) return null;
+  let allLive = true;
+  for (const stream of projects.values()) {
+    if (stream.status === "reconnecting") return "synchronizing";
+    if (stream.status !== "live") allLive = false;
+  }
+  return allLive ? "live" : "empty";
+}
+
+export function subscribeProjectStreamStatus(http: EventHttp, listener: () => void): () => void {
+  let observers = statusListeners.get(http);
+  if (observers === undefined) {
+    observers = new Set();
+    statusListeners.set(http, observers);
+  }
+  observers.add(listener);
+  return () => {
+    observers.delete(listener);
+  };
+}
+
+export function retryProjectStreams(http: EventHttp): void {
+  const projects = streams.get(http);
+  if (projects === undefined) return;
+  for (const stream of projects.values()) {
+    if (stream.subscribers === 0) continue;
+    if (stream.status === "reconnecting" || stream.source === null) {
+      stream.attempts = 0;
+      stream.connect();
+    }
+  }
+}
+
+function retryDelay(attempt: number): number {
+  return Math.min(30_000, 1000 * 2 ** Math.min(attempt, 5)) * (0.5 + Math.random() * 0.5);
+}
 
 function sequence(value: unknown): bigint | null {
   if (typeof value !== "string" && typeof value !== "number" && typeof value !== "bigint") return null;
@@ -41,8 +93,13 @@ export function eventNamesItem(event: Event, itemId: string): boolean {
 }
 
 function createStream(http: EventHttp, projectId: string): ProjectStream {
-  const stream: ProjectStream = { source: null, cursor: null, generation: 0, attempts: 0, resetCursor: null, resetting: false, queries: new Map(), resume: () => {}, listeners: new Map(), subscribers: 0,
+  const stream: ProjectStream = { source: null, status: "connecting", cursor: null, generation: 0, attempts: 0, resetCursor: null, resetting: false, queries: new Map(), resume: () => {}, listeners: new Map(), subscribers: 0,
     connect: () => {}, visibility: () => {} };
+  const setStatus = (next: ProjectStream["status"]) => {
+    if (stream.status === next) return;
+    stream.status = next;
+    notifyStatus(http);
+  };
   const publish = (type: string, event: Event) => {
     for (const listener of stream.listeners.get(type) ?? []) listener(event);
   };
@@ -52,12 +109,12 @@ function createStream(http: EventHttp, projectId: string): ProjectStream {
     stream.source = null;
     clearTimeout(stream.timer);
     stream.timer = undefined;
+    if (stream.status === "live") setStatus("reconnecting");
   };
   const reconnect = () => {
     disconnect();
     if (stream.subscribers === 0 || document.visibilityState === "hidden") return;
-    const ceiling = Math.min(30_000, 1000 * 2 ** Math.min(stream.attempts++, 5));
-    stream.timer = setTimeout(stream.connect, ceiling * (0.5 + Math.random() * 0.5));
+    stream.timer = setTimeout(stream.connect, retryDelay(stream.attempts++));
   };
   stream.connect = () => {
     disconnect();
@@ -74,9 +131,14 @@ function createStream(http: EventHttp, projectId: string): ProjectStream {
     const source = new globalThis.EventSource(target, { withCredentials: true });
     stream.source = source;
     const current = () => stream.generation === generation && stream.source === source;
-    source.addEventListener("open", (event) => { if (current()) publish("open", event); });
+    source.addEventListener("open", (event) => {
+      if (!current()) return;
+      setStatus("live");
+      publish("open", event);
+    });
     source.addEventListener("error", (event) => {
       if (!current()) return;
+      setStatus("reconnecting");
       publish("error", event);
       reconnect();
     });
@@ -84,6 +146,7 @@ function createStream(http: EventHttp, projectId: string): ProjectStream {
       if (!current()) return;
       const next = sequence((event as MessageEvent).lastEventId);
       if (type === "reset") {
+        setStatus("reconnecting");
         stream.cursor = null;
         stream.resetCursor = next;
         stream.resetting = true;
@@ -132,7 +195,10 @@ export function subscribeProjectEvents(
   if (first) {
     document.addEventListener("visibilitychange", current.visibility);
     current.connect();
-  } else if (current.source?.readyState === 1) listeners.open?.(new Event("open"));
+    notifyStatus(http);
+  } else if (current.source !== null && (current.source.readyState === 1 || (current.status === "live" && current.source.readyState !== 2))) {
+    listeners.open?.(new Event("open"));
+  }
   let stopped = false;
   return () => {
     if (stopped) return;
@@ -144,6 +210,7 @@ export function subscribeProjectEvents(
     clearTimeout(current.timer);
     document.removeEventListener("visibilitychange", current.visibility);
     projects.delete(projectId);
+    notifyStatus(http);
   };
 }
 
@@ -163,18 +230,27 @@ export function subscribeProjectQuery(http: EventHttp, projectId: string, option
   let watermark: bigint | null = null;
   let frames: Event[] = [];
   const revisions = new Map<string, bigint>();
-  let scheduled = false;
+  let failures = 0;
+  let scheduled: { timer?: ReturnType<typeof setTimeout> } | undefined;
   let restarting = false;
+  const cancelRefresh = () => {
+    clearTimeout(scheduled?.timer);
+    scheduled = undefined;
+  };
   const refresh = (restart = false) => {
     restarting ||= restart;
-    if (scheduled || !active) return;
-    scheduled = true;
-    queueMicrotask(() => {
-      scheduled = false;
+    if (scheduled !== undefined || !active) return;
+    const current: { timer?: ReturnType<typeof setTimeout> } = {};
+    scheduled = current;
+    const run = () => {
+      if (scheduled !== current) return;
+      scheduled = undefined;
       const run = restarting ? options.restart ?? options.refresh : options.refresh;
       restarting = false;
       if (active) run();
-    });
+    };
+    if (failures === 0) queueMicrotask(run);
+    else current.timer = setTimeout(run, retryDelay(failures - 1));
   };
   const apply = (event: Event) => {
     const cursor = sequence((event as MessageEvent).lastEventId);
@@ -212,27 +288,31 @@ export function subscribeProjectQuery(http: EventHttp, projectId: string, option
   return {
     refresh: () => refresh(),
     beginSnapshot() {
+      if (!restarting) cancelRefresh();
       const version = ++generation;
       loading = true;
       frames = [];
       let completed = false;
+      const complete = (value?: number | string | bigint, failed = false) => {
+        if (!active || version !== generation || completed) return;
+        completed = true;
+        failures = failed ? failures + 1 : 0;
+        watermark = sequence(value);
+        queryState.watermark = watermark;
+        queryState.pending = false;
+        stream?.resume();
+        loading = false;
+        const buffered = frames;
+        frames = [];
+        for (const frame of buffered) apply(frame);
+      };
       return {
         current: () => active && version === generation,
-        complete(value?: number | string | bigint) {
-          if (!active || version !== generation || completed) return;
-          completed = true;
-          watermark = sequence(value);
-          queryState.watermark = watermark;
-          queryState.pending = false;
-          stream?.resume();
-          loading = false;
-          const buffered = frames;
-          frames = [];
-          for (const frame of buffered) apply(frame);
-        },
+        complete: (value?: number | string | bigint) => complete(value),
+        fail: () => complete(undefined, true),
       };
     },
-    close() { active = false; generation++; frames = []; stream?.queries.delete(token); closeStream(); stream?.resume(); },
+    close() { active = false; generation++; cancelRefresh(); frames = []; stream?.queries.delete(token); closeStream(); stream?.resume(); },
   };
 }
 
@@ -260,7 +340,7 @@ export function observeProjectQuery<T>(http: EventHttp, projectId: string, optio
       options.apply(result.value);
       snapshot.complete(result.watermark);
     } catch (cause) {
-      if (snapshot.current()) { options.error?.(cause); snapshot.complete(); }
+      if (snapshot.current()) { options.error?.(cause); snapshot.fail(); }
     }
   };
   void load();

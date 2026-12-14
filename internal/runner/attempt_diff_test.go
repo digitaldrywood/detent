@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"context"
 	"io"
 	"log/slog"
 	"os"
@@ -17,7 +18,7 @@ import (
 // warning rather than a failed run.
 
 func attemptDiffRunner() *Runner {
-	return &Runner{logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	return &Runner{logger: slog.New(slog.NewTextHandler(io.Discard, nil)), finalizationContext: context.WithTimeoutCause}
 }
 
 func attemptDiffFile(t *testing.T, dir, name, content string) {
@@ -43,14 +44,10 @@ func attemptDiffFind(files []tracker.AttemptDiffFile, path string) (tracker.Atte
 // The source reports the base it diffed against, the worktree head, and every
 // changed file with its status, counts and patch.
 func TestAttemptDiffSourceComputesWorktreeDiff(t *testing.T) {
-	if testing.Short() {
-		t.Skip("git subprocess integration")
-	}
-
 	isolateAttemptDiffGitConfig(t)
 	source := initRunnerSourceRepo(t)
 	base := strings.TrimSpace(runRunnerGit(t, source, "rev-parse", "HEAD"))
-	backend, err := workspace.NewBackend(workspace.KindLocalGit, workspace.LocalGitOptions{
+	backend, err := workspace.NewBackend(workspace.KindLocalGit, workspace.LocalGitOptions{ProcessSource: emptyProcessSource,
 		Root: filepath.Join(t.TempDir(), "workspaces"), SourceRoot: source, AutoBranch: true,
 	})
 	if err != nil {
@@ -126,14 +123,10 @@ func TestAttemptDiffSourceReportsNothingWhenUnreadable(t *testing.T) {
 // A diff whose patch output exceeds the bound keeps its counts and loses every
 // patch, rather than posting a patch set that stops partway through.
 func TestAttemptDiffSourceStripsPatchesWhenTruncated(t *testing.T) {
-	if testing.Short() {
-		t.Skip("git subprocess integration")
-	}
-
 	t.Parallel()
 	source := initRunnerSourceRepo(t)
 	base := strings.TrimSpace(runRunnerGit(t, source, "rev-parse", "HEAD"))
-	backend, err := workspace.NewBackend(workspace.KindLocalGit, workspace.LocalGitOptions{
+	backend, err := workspace.NewBackend(workspace.KindLocalGit, workspace.LocalGitOptions{ProcessSource: emptyProcessSource,
 		Root: filepath.Join(t.TempDir(), "workspaces"), SourceRoot: source, AutoBranch: true,
 	})
 	if err != nil {
@@ -175,14 +168,10 @@ func isolateAttemptDiffGitConfig(t *testing.T) {
 // A native run has no pull request base. Its committed work is the change, so
 // the diff is taken against the commit the run started from, not HEAD.
 func TestAttemptDiffSourceWithoutBaseRefKeepsCommittedWork(t *testing.T) {
-	if testing.Short() {
-		t.Skip("git subprocess integration")
-	}
-
 	isolateAttemptDiffGitConfig(t)
 	source := initRunnerSourceRepo(t)
 	start := strings.TrimSpace(runRunnerGit(t, source, "rev-parse", "HEAD"))
-	backend, err := workspace.NewBackend(workspace.KindLocalGit, workspace.LocalGitOptions{
+	backend, err := workspace.NewBackend(workspace.KindLocalGit, workspace.LocalGitOptions{ProcessSource: emptyProcessSource,
 		Root: filepath.Join(t.TempDir(), "workspaces"), SourceRoot: source, AutoBranch: true,
 	})
 	if err != nil {

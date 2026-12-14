@@ -1,3 +1,4 @@
+import { Equal } from "effect";
 import { projectSettingsPath } from "../settings/projectSettings.ts";
 import { hubPath } from "../../runtime/basePath.ts";
 import { billingLabel, ProviderUsage } from "./ProviderUsage.tsx";
@@ -8,12 +9,13 @@ import { Radio, RadioGroup } from "../../components/ui/radio-group.tsx";
 import { Badge } from "../../components/ui/badge.tsx";
 import { RunnerStatusDot } from "../../components/RunnerStatusDot.tsx";
 import { RunnerRemoval } from "./RunnerRemoval.tsx";
-import { runnerUpdateFailed } from "./runnerPresentation.ts";
+import { antigravitySwitchAccountCommand, runnerUpdateFailed } from "./runnerPresentation.ts";
 import type { FleetRunner, RunnerRouting, SuggestedLimit } from "../../contracts/account.ts";
 import { HostLoad, type LoadHostHistory } from "./HostLoad.tsx";
 import { SuggestedLimitBox } from "./SuggestedLimit.tsx";
 import { cn } from "../../lib/utils.ts";
 import { NativeSelect } from "../account/controls.tsx";
+import { CopyButton } from "../../components/CopyButton.tsx";
 import { PathValue } from "../account/controls.tsx";
 import { RUNNER_UPGRADE_COMMAND } from "../lib/detentUpdates.ts";
 import { AccountError } from "../account/api.ts";
@@ -21,6 +23,8 @@ import { RunnerProblems } from "./RunnerProblems.tsx";
 import { formatRelativeTime } from "./format.ts";
 import { parseRunnerWindow, serializeRunnerWindow, type RunnerHours } from "./runnerSchedule.ts";
 import { reportsSandbox, runnerAccessOptions, spriteSandboxUnavailableReason } from "./runnerAccess.ts";
+import { trimRunnerName } from "./EnrollRunner.tsx";
+import { RunnerNameField, runnerNameError } from "./RunnerNameField.tsx";
 import { RunnerCapacity } from "./RunnerCapacity.tsx";
 
 export interface RunnerProject {
@@ -54,7 +58,7 @@ export function RunnerDetailPage({ runner, projects, editable, now, onClose, onS
   readonly editable: boolean;
   readonly now?: number;
   readonly onClose: () => void;
-  readonly onSave?: (runner: FleetRunner, routing: RunnerRouting) => Promise<void>;
+  readonly onSave?: (runner: FleetRunner, routing: Partial<RunnerRouting>) => Promise<void>;
   readonly onReload?: () => Promise<void>;
   readonly suggestion?: SuggestedLimit;
   readonly loadHostHistory?: LoadHostHistory;
@@ -75,13 +79,18 @@ export function RunnerDetailPage({ runner, projects, editable, now, onClose, onS
   const [tag, setTag] = React.useState("");
   const [saving, setSaving] = React.useState(false);
   const [error, setError] = React.useState("");
+  const antigravityHome = runner.antigravity_home?.trim() ?? "";
+  const antigravitySwitchCommand = antigravitySwitchAccountCommand(antigravityHome);
   const spriteSandboxBlocked = Boolean(runner.sprite) && !reportsSandbox(runner.backend_isolation);
   const knownIds = new Set(projects.map((project) => project.id));
   const unknownIds = [...new Set([...savedRouting.project_ids, ...draft.project_ids])].filter((id) => !knownIds.has(id));
   const choices = [...projects, ...unknownIds.map((id) => ({ id, name: "Unavailable project" }))];
   const timezoneOptions = React.useMemo(() => [...new Set(["", "UTC", draft.availability.timezone, ...Intl.supportedValuesOf("timeZone")])], [draft.availability.timezone]);
 
+  const [nameError, setNameError] = React.useState("");
+
   function resetDraft(): void {
+    setNameError("");
     const next = runnerRouting(runner);
     setEditingRunner(runner);
     setDraft(next);
@@ -121,6 +130,15 @@ export function RunnerDetailPage({ runner, projects, editable, now, onClose, onS
       setError("This runner changed while you were editing. Review the latest settings before saving.");
       return;
     }
+    const original = runnerRouting(editingRunner);
+    const nameChanged = draft.display_name !== original.display_name;
+    const invalidName = nameChanged ? runnerNameError(draft.display_name) : "";
+    setNameError(invalidName);
+    if (invalidName) {
+      setError("");
+      setSaved(false);
+      return;
+    }
     const valid = (value: string) => /^\d+$/.test(value) && Number(value) <= 10000;
     const allowedLimits = Object.entries(projectLimits).filter(([id]) => draft.scope === "organization" || draft.project_ids.includes(id));
     if (!valid(total) || allowedLimits.some(([, value]) => value !== "" && !valid(value))) {
@@ -131,17 +149,18 @@ export function RunnerDetailPage({ runner, projects, editable, now, onClose, onS
     const savedLimits = draft.project_capacity_limits ?? {};
     const limitsChanged = Object.keys(limits).length !== Object.keys(savedLimits).length || Object.entries(limits).some(([id, value]) => savedLimits[id] !== value);
     const next: RunnerRouting = {
-      ...draft, isolation_tier: isolationTier, tags: addTags(), host_services: draft.host_services.map((value) => value.trim()).filter(Boolean),
+      ...draft, display_name: nameChanged ? trimRunnerName(draft.display_name) : draft.display_name, isolation_tier: isolationTier, tags: addTags(), host_services: draft.host_services.map((value) => value.trim()).filter(Boolean),
       capacity_limit: Number(total),
       ...(limitsChanged ? { project_capacity_limits: limits } : {}),
       availability: { ...draft.availability, windows: scheduled ? hours.map(serializeRunnerWindow) : [], hard_deadline: scheduled ? draft.availability.hard_deadline : "" },
     };
+    const nameOnly = nameChanged && Equal.equals(original, { ...next, display_name: original.display_name });
     setSaving(true);
     setSaved(false);
     setError("");
     try {
       reloading.current = true;
-      await onSave(editingRunner, next);
+      await onSave(editingRunner, nameOnly ? { display_name: next.display_name } : next);
       setSaved(true);
     } catch (cause) {
       reloading.current = false;
@@ -185,7 +204,7 @@ export function RunnerDetailPage({ runner, projects, editable, now, onClose, onS
         <div className="min-w-0 space-y-7 text-sm">
             {runner.claim_refusal_reason || runnerUpdateFailed(runner) || runner.sprite?.wake_failed || (runner.sprite && !runner.sprite.can_wake) || runner.problems?.length ? <Section title="Needs attention">
             {runner.claim_refusal_reason || runnerUpdateFailed(runner) ? <div role="alert" data-testid="host-update" className="space-y-2 rounded-lg border border-warning/30 bg-warning/8 p-3">
-              <p>Runner update needed</p><PathValue value={RUNNER_UPGRADE_COMMAND} />
+              <p>Runner update needed</p><PathValue value={RUNNER_UPGRADE_COMMAND} label="Copy runner update command" chip />
             </div> : null}
             {runner.sprite?.wake_failed || (runner.sprite && !runner.sprite.can_wake) ? <p role="alert" className="text-warning-foreground">{runner.sprite.wake_failed ? "The Hub could not wake this Sprite. Check the Sprite and its project’s Sprites token." : "No Sprites token is set for an accessible project; the Hub cannot wake this Sprite."}</p> : null}
             <RunnerProblems runner={runner} projects={projects} alert />
@@ -195,6 +214,7 @@ export function RunnerDetailPage({ runner, projects, editable, now, onClose, onS
             </Section> : null}
             {!canEdit ? <p role="status" className="text-sm text-muted-foreground">{runner.edit_refusal_reason || "Runner changes need manage_runner on every allowed project and every project with running work; ask an owner or admin."}</p> : null}
             <fieldset disabled={saving} className="min-w-0 space-y-7">
+              {canEdit ? <div className="max-w-sm"><RunnerNameField value={draft.display_name} onChange={(display_name) => { update({ display_name }); setNameError(""); }} error={nameError} /></div> : null}
               <div className="grid min-w-0 gap-6 lg:grid-cols-2">
               <Section title="Taking work">
                 {canEdit ? (
@@ -255,7 +275,7 @@ export function RunnerDetailPage({ runner, projects, editable, now, onClose, onS
                       {runner.project_checkouts?.[project.id] ? <div className="space-y-1 text-xs text-muted-foreground">
                         <p>{({ ready: "Checkout ready", missing: "Checkout unavailable", setup_failed: "Checkout setup failed", preparing: "Preparing checkout" } as Record<string, string>)[runner.project_checkouts[project.id]!.status] ?? "Preparing checkout"}</p>
 
-                        {runner.project_checkouts[project.id]!.fix_command ? <PathValue value={runner.project_checkouts[project.id]!.fix_command!} /> : null}
+                        {runner.project_checkouts[project.id]!.fix_command ? <PathValue value={runner.project_checkouts[project.id]!.fix_command!} label="Copy checkout fix command" /> : null}
                         {runner.project_checkouts[project.id]!.status === "missing" ? <p>The runner retries automatically after repository access is fixed.</p> : null}
                       </div> : null}
                     </div>
@@ -263,7 +283,28 @@ export function RunnerDetailPage({ runner, projects, editable, now, onClose, onS
                 </div>
                 {!canEdit && runner.routing === undefined ? <p className="text-xs text-muted-foreground">Project access is not reported.</p> : null}
               </Section>
-            <Section title="Provider accounts"><ul className="space-y-2 text-xs text-muted-foreground">{runner.provider_capacity.map((capacity) => <li key={`${capacity.backend}-${capacity.account_alias}`} className="min-w-0 space-y-2 rounded-lg border border-border/60 bg-card/40 p-3">{capacity.provider} · {capacity.backend} · {billingLabel(capacity)} · {capacity.account_alias} · {capacity.availability} · {capacity.state} · {capacity.used} of {capacity.max_concurrent}<ProviderUsage capacity={capacity} now={now} /></li>)}</ul></Section>
+            <Section title="Provider accounts">
+              <ul className="space-y-2 text-xs text-muted-foreground">{runner.provider_capacity.map((capacity) => <li key={`${capacity.backend}-${capacity.account_alias}`} className="min-w-0 space-y-2 rounded-lg border border-border/60 bg-card/40 p-3">{capacity.provider} · {capacity.backend} · {billingLabel(capacity)} · {capacity.account_alias} · {capacity.availability} · {capacity.state} · {capacity.used} of {capacity.max_concurrent}<ProviderUsage capacity={capacity} now={now} /></li>)}</ul>
+              {antigravityHome ? (
+                <div className="min-w-0 space-y-2 rounded-lg border border-border/60 bg-card/40 p-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="min-w-0 space-y-0.5">
+                      <p className="text-xs font-medium text-foreground">Antigravity isolated home</p>
+                      <p className="whitespace-pre-wrap break-all font-mono text-xs text-muted-foreground">{antigravityHome}</p>
+                    </div>
+                    <CopyButton
+                      key={`${runner.id}:${antigravityHome}`}
+                      value={antigravitySwitchCommand}
+                      label="Copy switch-account command"
+                      buttonText="Copy switch-account command"
+                      size="xs"
+                      variant="outline"
+                    />
+                  </div>
+                  <code className="block whitespace-pre-wrap break-all rounded-md border border-border/60 bg-muted px-2.5 py-1.5 font-mono text-xs text-foreground">{antigravitySwitchCommand}</code>
+                </div>
+              ) : null}
+            </Section>
               <div className="grid min-w-0 gap-6 lg:grid-cols-2">
               <Section title="Agent access">
                 {canEdit ? <RadioGroup className="grid sm:grid-cols-2" aria-label="Agent access" value={draft.isolation_tier} onValueChange={(value) => update({ isolation_tier: String(value) })}>{runnerAccessOptions.map(({ tier, label, hint }) => (

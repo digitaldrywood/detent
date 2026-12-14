@@ -13,6 +13,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/backendcapacity"
 	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/gate"
+	"github.com/digitaldrywood/detent/internal/orchestrator/dispatchplan"
 	runpkg "github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/scheduler"
 	"github.com/digitaldrywood/detent/internal/securityaudit"
@@ -36,10 +37,10 @@ const (
 	mergeBaseRefreshRequiredChecksPending = "required_checks_pending"
 	mergeBaseRefreshLaneUnavailable       = "merge_lane_capacity_unavailable"
 	mergeBaseRefreshGlobalUnavailable     = "global_capacity_unavailable"
-	mergeSelectionReasonStickyAged        = "sticky_aged_head"
-	mergeSelectionReasonAged              = "aged_head"
-	mergeSelectionReasonClean             = "clean_head"
-	mergeSelectionReasonQueue             = "queue_order"
+	mergeSelectionReasonStickyAged        = dispatchplan.SelectionReasonStickyAged
+	mergeSelectionReasonAged              = dispatchplan.SelectionReasonAged
+	mergeSelectionReasonClean             = dispatchplan.SelectionReasonClean
+	mergeSelectionReasonQueue             = dispatchplan.SelectionReasonQueue
 )
 
 type completionGateWaitRecord struct {
@@ -90,14 +91,6 @@ func (o *Orchestrator) autoPromoteHumanReviewIssues(
 		issueID := strings.TrimSpace(issue.ID)
 		if issueID == "" {
 			continue
-		}
-		if _, operational := operationalCompletionFromIssue(issue); !operational {
-			if handled, transitioned := o.parkRepeatedMergeRevocations(ctx, state, issue, now); handled {
-				if transitioned {
-					result.transitioned[issueID] = struct{}{}
-				}
-				continue
-			}
 		}
 		// Unfinished ready PRs need the existing repair lane before a worker can
 		// publish corrections. They do not gain eligibility for promotion.
@@ -179,7 +172,6 @@ func (o *Orchestrator) autoPromoteHumanReviewIssues(
 			decision = autoPromoteDecision(autoPromoteActionFromGate(auditDecision.Action), autoPromoteReasonFromGate(auditDecision.Reason))
 			decision.Findings = autoPromoteFindingsFromGate(auditDecision.Findings)
 		} else {
-			summary.NativeQueueEligibleHeadSHA = o.nativeMergeQueuePromotionHead(ctx, state, issue, now)
 			decision = EvaluateAutoPromote(issue, summary, cfg, now)
 			if repairOnly && (decision.Action != AutoPromoteActionRework ||
 				(decision.Reason != AutoPromoteReasonUnresolvedReviewThreads && decision.Reason != AutoPromoteReasonCINotGreen)) {
@@ -200,13 +192,6 @@ func (o *Orchestrator) autoPromoteHumanReviewIssues(
 		var validatorReady bool
 		decision, validatorReady = o.applyValidatorStage(ctx, state, issue, &summary, decision, cfg, now)
 		if !validatorReady {
-			recordAutoPromoteSnapshotDecision(state, issueID, decision)
-			o.logAutoPromoteDecision(issue, decision, "")
-			continue
-		}
-		if decision.Reason == AutoPromoteReasonCINotGreen &&
-			o.retryTransientPullRequestChecks(ctx, state, issue, now, string(AutoPromoteReasonCINotGreen)) {
-			decision := autoPromoteDecision(AutoPromoteActionSkip, AutoPromoteReasonCINotGreen)
 			recordAutoPromoteSnapshotDecision(state, issueID, decision)
 			o.logAutoPromoteDecision(issue, decision, "")
 			continue
@@ -1182,16 +1167,12 @@ func autoPromoteWorkpadBlockerRefs(issue connector.Issue, structuredOnly bool) [
 		}
 		return refs
 	}
-	reason := workpad.Reason(signal)
-	if reason == "" {
-		return nil
-	}
-	return dependencyRefsInText(reason, dependencyIssueRepo(issue.Identifier))
+	return nil
 }
 
 func autoPromoteBlockedRefFromIssue(issue connector.Issue, terminalStates []string) connector.BlockedRef {
 	state := strings.TrimSpace(issue.State)
-	if issue.Closed || autoPromotePullRequestMerged(issue.PullRequest) {
+	if issue.Closed {
 		state = doneStateName(terminalStates)
 	}
 	return connector.BlockedRef{
@@ -1518,7 +1499,7 @@ func mergeWorkerSlotDecisionAttrs(
 }
 
 func mergeWorkerIssue(issue connector.Issue) bool {
-	return normalizeState(issue.State) == normalizeState(autoPromoteMergingState) || issue.NativeLandingHeadSHA != ""
+	return dispatchplan.MergeWorkerIssue(issue, autoPromoteMergingState)
 }
 
 func mergeWorkerLogAttrs(issue connector.Issue, attrs ...any) []any {
@@ -1584,47 +1565,6 @@ func staleMergingQueueIssues(issues []connector.Issue, cfg Config, state *State,
 	return queue
 }
 
-func activeMergeWorkerRepositories(state *State) map[string]struct{} {
-	if state == nil {
-		return nil
-	}
-	repositories := map[string]struct{}{}
-	for _, running := range state.Running {
-		repositories = consumeActiveMergeWorkerRepository(repositories, running.Issue)
-	}
-	if len(repositories) == 0 {
-		return nil
-	}
-	return repositories
-}
-
-func consumeActiveMergeWorkerRepository(repositories map[string]struct{}, issue connector.Issue) map[string]struct{} {
-	if !mergeWorkerIssue(issue) {
-		return repositories
-	}
-	return consumeMergeWorkerRepository(repositories, nativeMergeQueueRepositoryKey(issue))
-}
-
-func consumeMergeWorkerRepository(repositories map[string]struct{}, repository string) map[string]struct{} {
-	repository = strings.TrimSpace(repository)
-	if repository == "" {
-		return repositories
-	}
-	if repositories == nil {
-		repositories = map[string]struct{}{}
-	}
-	repositories[repository] = struct{}{}
-	return repositories
-}
-
-func mergeWorkerRepositoryConsumed(repositories map[string]struct{}, repository string) bool {
-	if repository == "" || len(repositories) == 0 {
-		return false
-	}
-	_, ok := repositories[repository]
-	return ok
-}
-
 func mergeWorkerRepositoryKey(issue connector.Issue) string {
 	return strings.ToLower(strings.TrimSpace(pullRequestRepository(issue)))
 }
@@ -1633,7 +1573,6 @@ func (o *Orchestrator) mergeWorkerDispatchCandidates(state *State, issues []conn
 	if o.dispatchQuiesced() {
 		return nil
 	}
-	o.logMergeWorkerQueueCycle(state, issues, now)
 	candidates := o.staleMergingQueueDispatchCandidates(state, issues, now)
 	if len(candidates) == 0 {
 		return nil
@@ -1641,17 +1580,11 @@ func (o *Orchestrator) mergeWorkerDispatchCandidates(state *State, issues []conn
 	out := make([]connector.Issue, 0, len(candidates))
 	selectedByState := map[string]int{}
 	for _, issue := range candidates {
-		if nativeMergeQueueOwnsIssue(state, issue, o.cfg) {
-			continue
-		}
 		issueID := strings.TrimSpace(issue.ID)
 		if issueID == "" {
 			continue
 		}
 		if staleMergingPullRequestDispatchActive(state, issueID) {
-			continue
-		}
-		if _, deferred := state.nativeMergeQueueDeferred[issueID]; deferred {
 			continue
 		}
 		stateKey := normalizeState(issue.State)
@@ -1687,171 +1620,8 @@ func (o *Orchestrator) mergeWorkerDispatchCandidates(state *State, issues []conn
 	return out
 }
 
-func (o *Orchestrator) logMergeWorkerQueueCycle(state *State, issues []connector.Issue, now time.Time) {
-	if o.logger == nil {
-		return
-	}
-	queueDepth := 0
-	readyCount := 0
-	agedCount := 0
-	oldestLaneAge := time.Duration(0)
-	queueIssueIDs := map[string]struct{}{}
-	for _, issue := range issues {
-		if !mergeWorkerIssue(issue) {
-			continue
-		}
-		queueDepth++
-		queueIssueIDs[strings.TrimSpace(issue.ID)] = struct{}{}
-		if mergeWorkerHeadReady(issue, o.cfg) {
-			readyCount++
-		}
-		laneAge := mergeWorkerIssueLaneAge(issue, now)
-		if laneAge > oldestLaneAge {
-			oldestLaneAge = laneAge
-		}
-		if mergeWorkerIssueAged(issue, now, o.cfg.MergeFairnessAge) {
-			agedCount++
-		}
-	}
-	projectStats := o.projectStateSlotStats(connector.Issue{State: autoPromoteMergingState}, state)
-	occupant, occupantCount := mergeWorkerLaneOccupant(state)
-	queuedBehind := queueDepth
-	for issueID := range queueIssueIDs {
-		if staleMergingPullRequestDispatchActive(state, issueID) {
-			queuedBehind--
-		}
-	}
-	if queuedBehind < 0 {
-		queuedBehind = 0
-	}
-	attrs := []any{
-		"queue_depth", queueDepth,
-		"ready_count", readyCount,
-		"aged_count", agedCount,
-		"oldest_lane_age_seconds", int64(oldestLaneAge / time.Second),
-		"fairness_age_seconds", int64(o.cfg.MergeFairnessAge / time.Second),
-		"lane_occupied", occupantCount > 0,
-		"lane_saturated", projectStats.available <= 0,
-		"lane_occupant_count", occupantCount,
-		"queued_behind", queuedBehind,
-	}
-	if occupantCount > 0 {
-		occupancySeconds := int64(0)
-		if !occupant.StartedAt.IsZero() && !now.Before(occupant.StartedAt) {
-			occupancySeconds = int64(now.Sub(occupant.StartedAt) / time.Second)
-		}
-		attrs = append(attrs,
-			"occupying_issue_id", strings.TrimSpace(occupant.Issue.ID),
-			"occupying_issue_identifier", strings.TrimSpace(occupant.Issue.Identifier),
-			"occupying_issue_number", issueNumberFromIdentifier(occupant.Issue.Identifier),
-			"occupancy_seconds", occupancySeconds,
-		)
-	}
-	if stickyIssueID := stickyMergingIssueID(state, issues, now, o.cfg.MergeFairnessAge); stickyIssueID != "" {
-		attrs = append(attrs, "sticky_issue_id", stickyIssueID)
-	}
-	o.logger.Info("merge_worker_queue_cycle", attrs...)
-}
-
-func mergeWorkerLaneOccupant(state *State) (Running, int) {
-	if state == nil {
-		return Running{}, 0
-	}
-	var occupant Running
-	count := 0
-	for _, running := range state.Running {
-		if !mergeWorkerIssue(running.Issue) {
-			continue
-		}
-		count++
-		if occupant.Issue.ID == "" ||
-			(!running.StartedAt.IsZero() && (occupant.StartedAt.IsZero() || running.StartedAt.Before(occupant.StartedAt))) {
-			occupant = running
-		}
-	}
-	return occupant, count
-}
-
 func prioritizeReadyMergingIssues(issues []connector.Issue, state *State, now time.Time, cfg Config) mergingIssuePriority {
-	fairnessAge := cfg.MergeFairnessAge
-	priority := mergingIssuePriority{
-		reasons:       map[string]string{},
-		stickyIssueID: stickyMergingIssueID(state, issues, now, fairnessAge),
-	}
-	ordered := make([]connector.Issue, 0, len(issues))
-	appended := make([]bool, len(issues))
-	repositoryHeads := make(map[string]int)
-	for index, issue := range issues {
-		if !mergeWorkerIssue(issue) {
-			continue
-		}
-		repository := mergeWorkerRepositoryKey(issue)
-		if repository == "" {
-			continue
-		}
-		if _, seen := repositoryHeads[repository]; !seen {
-			repositoryHeads[repository] = index
-		}
-	}
-	appendMatching := func(reason string, matches func(int, connector.Issue) bool) {
-		for index, issue := range issues {
-			if appended[index] || !mergeWorkerIssue(issue) || !matches(index, issue) {
-				continue
-			}
-			appended[index] = true
-			ordered = append(ordered, issue)
-			if issueID := strings.TrimSpace(issue.ID); issueID != "" {
-				priority.reasons[issueID] = reason
-			}
-		}
-	}
-	appendMatching(mergeSelectionReasonStickyAged, func(_ int, issue connector.Issue) bool {
-		return strings.TrimSpace(issue.ID) == priority.stickyIssueID
-	})
-	agedIssues := make([]connector.Issue, 0, len(issues))
-	for index, issue := range issues {
-		if !appended[index] && mergeWorkerIssueAged(issue, now, fairnessAge) {
-			appended[index] = true
-			agedIssues = append(agedIssues, issue)
-		}
-	}
-	slices.SortStableFunc(agedIssues, func(leftIssue connector.Issue, rightIssue connector.Issue) int {
-		left := mergeQueueEnteredAt(leftIssue, time.Time{})
-		right := mergeQueueEnteredAt(rightIssue, time.Time{})
-		if left.Before(right) {
-			return -1
-		}
-		if left.After(right) {
-			return 1
-		}
-		return 0
-	})
-	for _, issue := range agedIssues {
-		ordered = append(ordered, issue)
-		if issueID := strings.TrimSpace(issue.ID); issueID != "" {
-			priority.reasons[issueID] = mergeSelectionReasonAged
-		}
-	}
-	appendMatching(mergeSelectionReasonClean, func(index int, issue connector.Issue) bool {
-		repository := mergeWorkerRepositoryKey(issue)
-		if repository != "" && repositoryHeads[repository] != index {
-			return false
-		}
-		return mergeWorkerHeadReady(issue, cfg)
-	})
-	appendMatching(mergeSelectionReasonQueue, func(_ int, _ connector.Issue) bool { return true })
-	if len(ordered) == 0 {
-		return priority
-	}
-	next := 0
-	for index := range issues {
-		if !mergeWorkerIssue(issues[index]) {
-			continue
-		}
-		issues[index] = ordered[next]
-		next++
-	}
-	return priority
+	return dispatchMergePriority(dispatchplan.PrioritizeReadyMergingIssues(issues, dispatchMergeOrder(state, issues, now, cfg)))
 }
 
 func stickyMergingIssueID(state *State, issues []connector.Issue, now time.Time, fairnessAge time.Duration) string {
@@ -1957,17 +1727,11 @@ func staleMergingIssueReadyForDispatch(issue connector.Issue, cfg Config) bool {
 	if strings.TrimSpace(issue.ID) == "" || issue.Closed || issue.PullRequest == nil {
 		return false
 	}
-	if _, revoked := mergeApprovalLabelRevoked(issue, cfg); revoked {
-		return false
-	}
 	pullRequest := issue.PullRequest
 	if pullRequest.MergeQueueEntry != nil && strings.TrimSpace(pullRequest.MergeQueueEntry.ID) != "" {
 		return false
 	}
 	if pullRequestHydrationBlocksProgress(pullRequest) {
-		return false
-	}
-	if _, revoked := mergeCITriggerLabelRevoked(issue, cfg); revoked {
 		return false
 	}
 	if normalizePullRequestState(pullRequest.State) != "open" {
@@ -2372,31 +2136,6 @@ func (o *Orchestrator) startValidatorStage(ctx context.Context, state *State, is
 		}
 		return
 	}
-	validatorConfig := gate.Effective(o.cfg.AutoPromote.Gate).Validator
-	if o.validator == nil {
-		failureErr := errors.New("validator runner unavailable")
-		result := validatorFailureResult(failureErr, validatorConfig.MaxAttempts, validatorConfig.MaxAttempts)
-		result.Summary = "validator review production could not start: " + failureErr.Error()
-		result.Findings[0].Body = result.Summary
-		o.validatorMu.Lock()
-		if o.validatorResults == nil {
-			o.validatorResults = map[string]validatorStageResult{}
-		}
-		o.validatorResults[identity.Key] = validatorStageResult{Result: result}
-		o.validatorMu.Unlock()
-		o.recordValidatorStageOutcome(ctx, issue, identity, result, validatorConfig.MaxAttempts, nil, now.UTC())
-		if o.logger != nil {
-			o.logger.Error(
-				"validator stage unavailable",
-				"issue_id", identity.IssueID,
-				"identifier", issue.Identifier,
-				"pull_request", pullRequestNumber(issue),
-				"head_sha", identity.HeadSHA,
-				"error", failureErr,
-			)
-		}
-		return
-	}
 	if _, _, ok := o.validatorStageResultForInput(ctx, issue); ok {
 		return
 	}
@@ -2437,6 +2176,14 @@ func (o *Orchestrator) startValidatorStage(ctx context.Context, state *State, is
 		}
 		return
 	}
+	validator := o.validator
+	retryConfig := Config{MaxRetryBackoff: o.cfg.MaxRetryBackoff, FailureRetryBaseDelay: o.cfg.FailureRetryBaseDelay}
+	if validator == nil {
+		failure := o.nextValidatorStageFailure(identity.Key, now, retryConfig, errors.New("validator runner unavailable"))
+		o.validatorMu.Unlock()
+		o.recordValidatorStageFailure(ctx, issue, identity, failure, now)
+		return
+	}
 	running := Running{Issue: cloneIssue(issue), StartedAt: now.UTC(), WorkerHost: "local"}
 	progress := newWorkerProgress(running, store.WorkAttemptHeartbeat{}, nil, o.cfg.OutputTruncationMaxBytes)
 	running.progress = progress
@@ -2448,10 +2195,8 @@ func (o *Orchestrator) startValidatorStage(ctx context.Context, state *State, is
 	o.validatorMu.Unlock()
 
 	selectorContext := o.cfg.SelectorContext
-	retryConfig := Config{
-		MaxRetryBackoff:       o.cfg.MaxRetryBackoff,
-		FailureRetryBaseDelay: o.cfg.FailureRetryBaseDelay,
-	}
+	validatorConfig := o.cfg.AutoPromote.Gate.Validator
+	overloadRetryDelay := o.cfg.OverloadRetryDelay
 	go func() {
 		defer o.validatorWG.Done()
 		defer progress.close()
@@ -2471,7 +2216,7 @@ func (o *Orchestrator) startValidatorStage(ctx context.Context, state *State, is
 			err = fmt.Errorf("%w: %w", runpkg.ErrValidatorInfrastructure, diffErr)
 		}
 		if err == nil {
-			result, err = o.validator.Validate(ctx, ValidatorRequest{
+			result, err = validator.Validate(ctx, ValidatorRequest{
 				Issue:            issue,
 				Diff:             diff,
 				StartedAt:        now.UTC(),
@@ -2484,30 +2229,22 @@ func (o *Orchestrator) startValidatorStage(ctx context.Context, state *State, is
 			}
 		}
 
+		if err == nil {
+			decision, pending := gate.EvaluateValidator(validatorConfig, result)
+			if !result.Submitted || pending && decision.Action == gate.ActionWait {
+				err = fmt.Errorf("validator review evidence is incomplete: %s", decision.Reason)
+			}
+		}
+
 		completedAt := o.clockNow().UTC()
 		o.validatorMu.Lock()
 		if err != nil {
 			o.validatorTokenTotals = addTokenTotals(o.validatorTokenTotals, o.validatorRuns[identity.Key].withProgress().Tokens)
 			delete(o.validatorRuns, identity.Key)
-			if errors.Is(err, runpkg.ErrValidatorInfrastructure) {
-				o.validatorMu.Unlock()
-				if capacityProbeKey != "" {
-					o.publishValidatorCapacityEvent(ctx, validatorCapacityEvent{
-						Scope:         capacityScope,
-						ProbeErr:      err,
-						CapacityProbe: true,
-						CompletedAt:   completedAt,
-					})
-				}
-				if o.logger != nil {
-					o.logger.Error("validator infrastructure failure", "issue_id", identity.IssueID, "head_sha", identity.HeadSHA, "error", err)
-				}
-				return
-			}
 			if capacityErr, ok := backendcapacity.As(err); ok {
 				if capacityErr.Details.Type == backendcapacity.ErrorTypeTransientOverload {
 					failure := o.validatorFailures[identity.Key]
-					failure.NextRetryAt = completedAt.Add(o.cfg.OverloadRetryDelay)
+					failure.NextRetryAt = completedAt.Add(overloadRetryDelay)
 					failure.Error = string(backendcapacity.ErrorTypeTransientOverload)
 					o.validatorFailures[identity.Key] = failure
 					o.validatorMu.Unlock()
@@ -2537,49 +2274,9 @@ func (o *Orchestrator) startValidatorStage(ctx context.Context, state *State, is
 				})
 				return
 			}
-			attempt := o.validatorFailures[identity.Key].Attempt + 1
-			retryAt := completedAt.Add(validatorStageRetryDelay(retryConfig, attempt))
-			failure := validatorStageFailure{Attempt: attempt, NextRetryAt: retryAt, Error: err.Error()}
-			retryableInput := connector.IsRetryable(err)
-			exhausted := attempt >= validatorConfig.MaxAttempts && !retryableInput
-			maxAttempts := validatorConfig.MaxAttempts
-			if retryableInput && maxAttempts <= attempt {
-				maxAttempts = attempt + 1
-			}
-			failureResult := validatorFailureResult(err, attempt, maxAttempts)
-			if exhausted {
-				delete(o.validatorFailures, identity.Key)
-				o.validatorResults[identity.Key] = validatorStageResult{Result: failureResult}
-			} else {
-				o.validatorFailures[identity.Key] = failure
-			}
+			failure := o.nextValidatorStageFailure(identity.Key, completedAt, retryConfig, err)
 			o.validatorMu.Unlock()
-			var nextRetryAt *time.Time
-			if !exhausted {
-				nextRetryAt = &retryAt
-			}
-			recordedAttempts := attempt
-			if retryableInput && recordedAttempts >= validatorConfig.MaxAttempts {
-				recordedAttempts = max(validatorConfig.MaxAttempts-1, 0)
-			}
-			o.recordValidatorStageOutcome(ctx, issue, identity, failureResult, recordedAttempts, nextRetryAt, completedAt)
-			if o.logger != nil {
-				attrs := []any{
-					"issue_id", strings.TrimSpace(issue.ID),
-					"identifier", issue.Identifier,
-					"pull_request", pullRequestNumber(issue),
-					"head_sha", identity.HeadSHA,
-					"attempt", attempt,
-					"max_attempts", validatorConfig.MaxAttempts,
-					"error", err,
-				}
-				if exhausted {
-					o.logger.Error("validator stage retries exhausted", attrs...)
-				} else {
-					attrs = append(attrs, "retry_at", failure.NextRetryAt)
-					o.logger.Warn("validator stage failed; retry scheduled", attrs...)
-				}
-			}
+			o.recordValidatorStageFailure(ctx, issue, identity, failure, completedAt)
 			if capacityProbeKey != "" {
 				o.publishValidatorCapacityEvent(ctx, validatorCapacityEvent{
 					Scope:         capacityScope,
@@ -2876,8 +2573,10 @@ func (o *Orchestrator) loadValidatorVerdict(ctx context.Context, issue connector
 	if verdict.ContextDigest == "" || verdict.ContextDigest != identity.ContextDigest || verdict.Repository == "" || verdict.Repository != identity.Repository || verdict.PRNumber == nil || *verdict.PRNumber != int64(identity.PRNumber) || verdict.BaseSHA == "" || verdict.BaseSHA != identity.BaseSHA || verdict.HeadSHA != identity.HeadSHA || (verdict.Submitted && verdict.DiffDigest == "") {
 		return validatorStageResult{}, false
 	}
-	validatorConfig := gate.Effective(o.cfg.AutoPromote.Gate).Validator
-	if !verdict.Submitted && strings.EqualFold(strings.TrimSpace(verdict.Verdict), gate.ValidatorVerdictError) && verdict.FailureAttempts < validatorConfig.MaxAttempts {
+	if !verdict.Submitted {
+		if !strings.EqualFold(strings.TrimSpace(verdict.Verdict), gate.ValidatorVerdictError) {
+			return validatorStageResult{}, false
+		}
 		nextRetryAt := o.clockNow().UTC()
 		if verdict.NextRetryAt != nil {
 			nextRetryAt = verdict.NextRetryAt.UTC()
@@ -2973,24 +2672,28 @@ func (o *Orchestrator) recordValidatorStageOutcome(
 	}
 }
 
-func validatorFailureResult(err error, attempt int, maxAttempts int) gate.ValidatorResult {
-	if attempt < 1 {
-		attempt = 1
-	}
-	if maxAttempts < 1 {
-		maxAttempts = gate.DefaultValidatorMaxAttempts
-	}
-	summary := fmt.Sprintf("validator review production attempt %d/%d failed: %v", attempt, maxAttempts, err)
-	if attempt >= maxAttempts {
-		summary = fmt.Sprintf("validator review production failed after %d attempts: %v", attempt, err)
-	}
-	return gate.ValidatorResult{
+func (o *Orchestrator) nextValidatorStageFailure(key string, now time.Time, retryConfig Config, err error) validatorStageFailure {
+	attempt := o.validatorFailures[key].Attempt + 1
+	failure := validatorStageFailure{Attempt: attempt, NextRetryAt: now.Add(validatorStageRetryDelay(retryConfig, attempt)), Error: err.Error()}
+	o.validatorFailures[key] = failure
+	return failure
+}
+
+func (o *Orchestrator) recordValidatorStageFailure(ctx context.Context, issue connector.Issue, identity validatorStageIdentity, failure validatorStageFailure, now time.Time) {
+	o.recordValidatorStageOutcome(ctx, issue, identity, gate.ValidatorResult{
 		Verdict: gate.ValidatorVerdictError,
-		Summary: summary,
-		Findings: []gate.Finding{{
-			Severity: "p1",
-			Body:     summary,
-		}},
+		Summary: failure.Error,
+	}, failure.Attempt, &failure.NextRetryAt, now)
+	if o.logger != nil {
+		o.logger.Warn("validator stage failed; retry scheduled",
+			"issue_id", identity.IssueID,
+			"identifier", issue.Identifier,
+			"pull_request", identity.PRNumber,
+			"head_sha", identity.HeadSHA,
+			"attempt", failure.Attempt,
+			"retry_at", failure.NextRetryAt,
+			"error", failure.Error,
+		)
 	}
 }
 
@@ -3698,4 +3401,19 @@ func (o *Orchestrator) completedIssueClosureComment(body string, issue connector
 		}
 	}
 	return body
+}
+
+func appendPullRequestReviewDisagreementAttrs(attrs []any, pullRequest *connector.PullRequest) []any {
+	if pullRequest == nil {
+		return attrs
+	}
+	apiState := strings.ToUpper(strings.TrimSpace(pullRequest.CodexReviewAPIState))
+	bodySeverity := strings.ToUpper(strings.TrimSpace(pullRequest.CodexReviewBodySeverity))
+	if apiState == "" || bodySeverity == "" || apiState == bodySeverity {
+		return attrs
+	}
+	return append(attrs,
+		"review_api_state", apiState,
+		"review_body_severity", bodySeverity,
+	)
 }

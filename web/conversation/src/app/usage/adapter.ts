@@ -3,6 +3,7 @@ import React from "react";
 import {
   decodeUsageReport,
   isUsageRange,
+  type SpriteSpendReport,
   type UsageRange,
   type UsageReport,
 } from "../../contracts/usage.ts";
@@ -81,6 +82,7 @@ export interface MergedUsage {
   readonly models: readonly ModelTotals[];
   readonly runners: readonly RunnerTotals[];
   readonly limits: readonly AllowanceTotals[];
+  readonly spriteSpend?: SpriteSpendReport | null;
   /** The window the hub resolved, which is what the header labels. */
   readonly from: string;
   readonly to: string;
@@ -102,6 +104,7 @@ export const EMPTY_USAGE: MergedUsage = {
   models: [],
   runners: [],
   limits: [],
+  spriteSpend: null,
   from: "",
   to: "",
   currency: "USD",
@@ -188,6 +191,7 @@ export function toMergedUsage(report: UsageReport): MergedUsage {
         overLimit: allowance.used > allowance.limit,
       }))
       .toSorted((left, right) => left.name.localeCompare(right.name)),
+    spriteSpend: report.sprite_spend ?? null,
     from: report.range.from,
     to: report.range.to,
     currency: report.currency ?? "USD",

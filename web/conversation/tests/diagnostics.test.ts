@@ -130,6 +130,24 @@ describe("diagnostics read", () => {
     expect(await api.healthFindings(["prj_fixture"])).toEqual({ items: [], last_tick_at: tick });
   });
 
+  it("keeps ticked project findings when another project has last_tick_at null", async () => {
+    const api = makeAccountApi({
+      origin: "",
+      apiBase: "/api/v2/organizations/org_fixture",
+      csrfToken: "",
+      fetch: async (input) => {
+        const url = String(input);
+        if (url.includes("/projects/prj_ticked/")) {
+          return Response.json({ items: [healthFixture.items[0]], last_tick_at: healthFixture.last_tick_at });
+        }
+        return Response.json({ items: [healthFixture.items[1]], last_tick_at: null });
+      },
+    });
+    const read = await api.healthFindings(["prj_ticked", "prj_unticked"]);
+    expect(read.last_tick_at).toBe(healthFixture.last_tick_at);
+    expect(read.items.map((item) => item.id)).toEqual([healthFixture.items[0]!.id]);
+  });
+
   it("orders attention before newer watch findings and links to each subject", () => {
     const findings = orderedFindings(
       findingsFromRead(decodeHealthFindings(healthFixture)),

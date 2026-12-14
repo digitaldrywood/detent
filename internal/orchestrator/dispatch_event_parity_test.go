@@ -82,7 +82,7 @@ func TestQueuedCompletionsReleaseCapacityBeforeRefill(t *testing.T) {
 			defer func() { release(); <-finished }()
 			select {
 			case <-entered:
-			case <-time.After(time.Second):
+			case <-t.Context().Done():
 				t.Fatal("completion cohort did not reach refill")
 			}
 			ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
@@ -107,7 +107,7 @@ func TestQueuedCompletionsReleaseCapacityBeforeRefill(t *testing.T) {
 			release()
 			select {
 			case <-finished:
-			case <-time.After(time.Second):
+			case <-t.Context().Done():
 				t.Fatal("completion cohort did not finish")
 			}
 			if fetches != 1 {
@@ -171,7 +171,7 @@ func TestEventAndTickDispatchEligibilityParity(t *testing.T) {
 		{name: "retry deferral", prepare: func(_ *Config, state *State, issue *connector.Issue) {
 			state.Retry[issue.ID] = Retry{Issue: *issue, DueAt: now.Add(time.Hour)}
 		}},
-		{name: "current head checks", prepare: func(cfg *Config, _ *State, issue *connector.Issue) {
+		{name: "current head checks allow repair", wantRunning: true, prepare: func(cfg *Config, _ *State, issue *connector.Issue) {
 			cfg.AutoPromote.ReworkState = "Rework"
 			issue.State = "Rework"
 			issue.PullRequest = &connector.PullRequest{Number: 10, State: "open", CIStatus: "pending"}
@@ -181,10 +181,6 @@ func TestEventAndTickDispatchEligibilityParity(t *testing.T) {
 		}},
 		{name: "recovery park", wantRunning: true, prepare: func(_ *Config, state *State, issue *connector.Issue) {
 			state.Blocked[issue.ID] = Blocked{Issue: *issue, Reason: "recovery pending", Source: BlockedSourceProjectStatus}
-		}},
-		{name: "failure breaker", prepare: func(_ *Config, state *State, _ *connector.Issue) {
-			state.FailureBreaker.Class = "runner_error"
-			state.FailureBreaker.ResumeAt = now.Add(time.Hour)
 		}},
 		{name: "instance tracker outage", prepare: func(_ *Config, state *State, _ *connector.Issue) {
 			state.TrackerUnavailable = &TrackerCondition{}

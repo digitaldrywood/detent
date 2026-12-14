@@ -2,48 +2,56 @@ package hubserver
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"strings"
-	"time"
 
 	"github.com/digitaldrywood/detent/internal/artifact"
+	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubcontent"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubrecords"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
+	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/operatortool"
-	"github.com/digitaldrywood/detent/internal/runnerauth"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
 type hubChangeApplication struct {
 	service *Service
-	scope   nativeScope
+	scope   hubscope.NativeScope
 }
 
-func (a hubChangeApplication) authorized(ctx context.Context, args operatortool.ChangeArguments, write bool) (nativeScope, error) {
+func (a hubChangeApplication) authorized(ctx context.Context, args operatortool.ChangeArguments, write bool) (hubscope.NativeScope, error) {
 	scope := a.scope
-	scope.project = tracker.ProjectID(args.ProjectID)
-	if scope.credential.Scope != apiScopeOperator && scope.credential.Scope != apiScopeAdmin || scope.credential.Runner.RunnerID != "" {
+	scope.Project = tracker.ProjectID(args.ProjectID)
+	if a.service.config.TenantRepository == nil || a.service.config.AccessRepository == nil {
+		return scope, operatortool.ErrServiceUnavailable
+	}
+	if scope.Credential.Scope != hubapi.APIScopeOperator && scope.Credential.Scope != hubapi.APIScopeAdmin || scope.Credential.Runner.RunnerID != "" {
 		return scope, operatortool.ErrAccessDenied
 	}
-	if err := a.service.requireHostedProject(ctx, a.service.database.reader, scope, write); err != nil {
+	if err := a.service.requireHostedProject(ctx, nil, scope, write); err != nil {
 		return scope, operatortool.ErrAccessDenied
 	}
-	if err := a.service.database.authorizeNativeProject(ctx, scope); err != nil {
+	if err := a.service.requestAuth().RequireActiveProject(ctx, a.service.authInput(scope)); err != nil {
 		return scope, operatortool.ErrAccessDenied
 	}
 	if args.ItemID != "" {
-		if _, _, err := readNativeIssue(ctx, a.service.database.reader, scope, args.ItemID); err != nil {
+		if _, _, err := a.service.ReadWorkItemRecord(ctx, scope, args.ItemID); err != nil {
 			return scope, operatortool.ErrAccessDenied
 		}
 	}
 	return scope, nil
 }
 
-func (a hubChangeApplication) result(scope nativeScope, args operatortool.ChangeArguments) operatortool.ChangeResult {
-	result := operatortool.ChangeResult{OrganizationID: string(scope.organization), ProjectID: args.ProjectID, WorkItemID: args.ItemID, ChangeID: args.ChangeID, GeneratedAt: a.service.config.now().UTC(), Freshness: "live"}
-	result.URL = "/api/v2/organizations/" + url.PathEscape(string(scope.organization)) + "/projects/" + url.PathEscape(args.ProjectID)
+func (a hubChangeApplication) result(scope hubscope.NativeScope, args operatortool.ChangeArguments) operatortool.ChangeResult {
+	result := operatortool.ChangeResult{OrganizationID: string(scope.Organization), ProjectID: args.ProjectID, WorkItemID: args.ItemID, ChangeID: args.ChangeID, GeneratedAt: a.service.config.Clock().UTC(), Freshness: "live"}
+	result.URL = "/api/v2/organizations/" + url.PathEscape(string(scope.Organization)) + "/projects/" + url.PathEscape(args.ProjectID)
 	if args.ItemID != "" {
 		result.URL += "/work-items/" + url.PathEscape(args.ItemID)
 	}
@@ -54,126 +62,111 @@ func (a hubChangeApplication) result(scope nativeScope, args operatortool.Change
 }
 
 func (a hubChangeApplication) ReadChange(ctx context.Context, name string, args operatortool.ChangeArguments) (value operatortool.ChangeResult, resultErr error) {
-	ctx = a.service.contentContext(ctx)
-	ctx, cancel := context.WithTimeout(ctx, hubReadTimeout)
-	defer cancel()
+	ctx = a.service.ContentContext(ctx)
 	defer func() {
 		if resultErr != nil {
-			if archive := nativeArchiveReadError(resultErr); archive != nil {
+			if archive := hubapi.NativeArchiveReadError(resultErr); archive != nil {
 				resultErr = archive
 			}
 			resultErr = fmt.Errorf("%s: %w", strings.ReplaceAll(name, "_", " "), resultErr)
 		}
 	}()
-	scope, err := a.authorized(ctx, args, false)
-	if err != nil {
-		return operatortool.ChangeResult{}, err
+	if a.service.config.TenantRepository == nil {
+		return operatortool.ChangeResult{}, operatortool.ErrServiceUnavailable
 	}
-	s := a.service
-	ctx = s.archiveContext(ctx, scope, args.ArchiveURL)
-	defer func() { value.Archive = nativeArchiveDescriptor(ctx) }()
-	result := a.result(scope, args)
 	switch name {
-	case operatortool.ArtifactLibrary:
-		return result, operatortool.ErrServiceUnavailable
 	case operatortool.ListChanges:
-		rows, err := changeRows[tracker.ChangeRequest](ctx, s.database.db, `SELECT c.record_json FROM change_requests c JOIN change_issue_links l ON l.change_id=c.id WHERE c.organization_id=? AND c.project_id=? AND l.work_item_id=? ORDER BY c.rowid LIMIT ? OFFSET ?`, scope.organization, scope.project, args.ItemID, changeLimit(args)+1, args.Offset)
-		if len(rows) > changeLimit(args) {
-			next := args.Offset + changeLimit(args)
-			result.NextOffset = &next
-			rows = rows[:changeLimit(args)]
-		}
-		result.Changes = rows
-		return result, err
-	case operatortool.GetAttemptDiff, operatortool.GetWorkItemDiff:
-		source := args.Source
-		if source == "" {
-			source = tracker.DiffSourceAttempt
-		}
-		var diff *tracker.AttemptDiff
-		if name == operatortool.GetAttemptDiff {
-			value, readErr := s.readAttemptDiff(ctx, scope, args.ItemID, args.AttemptID, source, args.Sequence)
-			diff, err = &value, readErr
-		} else {
-			value, readErr := s.readWorkItemDiff(ctx, scope, args.ItemID, source)
-			diff, err = value.Diff, readErr
-		}
-		result.Diff, result.NextOffset = operatortool.ChangeDiffPage(diff, args)
-		return result, err
-	case operatortool.ListWorkItemPullRequests:
-		rows, readErr := s.readWorkItemPullRequests(ctx, scope, args.ItemID, "")
-		result.PullRequests, result.NextOffset = operatortool.ChangePage(rows, args)
-		return result, readErr
-	case operatortool.GetNativeRun:
-		attempt, readErr := s.readNativeAttempt(ctx, scope, args.ItemID, args.AttemptID)
-		if readErr != nil {
-			return result, readErr
-		}
-		result.Attempt = &attempt
-		changes, readErr := s.readChanges(ctx, scope, args.ItemID)
-		if readErr != nil {
-			return result, readErr
-		}
-		result.Changes = changes
-		refs, readErr := s.readArtifactReferences(ctx, scope, args.ItemID)
-		for _, ref := range refs {
-			if ref.AttemptID == args.AttemptID {
-				result.Artifacts = append(result.Artifacts, ref)
-			}
-		}
-		return result, readErr
-	case operatortool.GetChange, operatortool.GetChangeVersion:
-		tx, err := s.database.reader.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+		return a.readChangeListRecords(ctx, args)
+	case operatortool.GetAttemptDiff, operatortool.GetWorkItemDiff, operatortool.GetNativeRun, operatortool.ChangeViewedFiles, operatortool.ListWorkItemPullRequests, operatortool.GetChangeReviewPolicy, operatortool.ArtifactServices, operatortool.ArtifactReferences, operatortool.GetArtifactReference:
+		scope, err := a.authorized(ctx, args, false)
 		if err != nil {
-			return result, fmt.Errorf("begin snapshot: %w", err)
+			return operatortool.ChangeResult{}, err
 		}
-		defer tx.Rollback()
-		if name == operatortool.GetChange {
-			result, err = readBoundedChange(ctx, tx, scope, args, result)
-		} else {
-			if _, err = readChange(ctx, tx, scope, args.ItemID, args.ChangeID); err == nil {
-				var version tracker.ChangeVersion
-				var query nativeQueryer
-				query, err = archiveQuery(ctx, tx, args.ItemID, "change", args.ChangeID, 0)
+		value = a.result(scope, args)
+		switch name {
+		case operatortool.GetAttemptDiff, operatortool.GetWorkItemDiff:
+			source := args.Source
+			if source == "" {
+				source = tracker.DiffSourceAttempt
+			}
+			var diff *tracker.AttemptDiff
+			if name == operatortool.GetAttemptDiff {
+				var stored tracker.AttemptDiff
+				stored, err = a.service.readAttemptDiff(ctx, scope, args.ItemID, args.AttemptID, source, args.Sequence)
 				if err == nil {
-					version, err = readChangeVersion(ctx, query, args.ChangeID, args.VersionID)
+					diff = &stored
 				}
-				result.Version = &version
+			} else {
+				var stored tracker.WorkItemDiff
+				stored, err = a.service.readWorkItemDiff(ctx, scope, args.ItemID, source)
+				diff = stored.Diff
+			}
+			if err != nil {
+				err = hubapi.ProjectRecordError(err)
+			}
+			value.Diff, value.NextOffset = operatortool.ChangeDiffPage(diff, args)
+		case operatortool.GetNativeRun:
+			var attempt tracker.NativeAttempt
+			attempt, err = a.service.readNativeAttempt(ctx, scope, args.ItemID, args.AttemptID)
+			if err == nil {
+				value.Attempt = &attempt
+			}
+		case operatortool.ChangeViewedFiles:
+			value.Viewed, err = a.service.readChangeViewedFileRecords(ctx, scope, args.ItemID, args.ChangeID, args.VersionID)
+			value.Viewed, value.NextOffset = operatortool.ChangePage(value.Viewed, args)
+		case operatortool.ListWorkItemPullRequests:
+			value.PullRequests, err = a.service.readWorkItemPullRequests(ctx, scope, args.ItemID, "")
+		case operatortool.GetChangeReviewPolicy:
+			var rules tracker.ChangeReviewPolicy
+			rules, err = a.service.changeReviewPolicyRecord(ctx, scope)
+			if err == nil {
+				value.Policy = &rules
+			}
+			if errors.Is(err, hubrecords.ErrNoApprovedRepositoryPolicy) {
+				err = &operatortool.RequestError{Code: "not_found", Message: "No approved Change review policy exists for this project"}
+			}
+		case operatortool.ArtifactServices:
+			value.Services, err = a.service.artifactServicesCommand(ctx, scope)
+		case operatortool.ArtifactReferences:
+			value.Artifacts, err = a.service.readArtifactReferences(ctx, scope, args.ItemID, "")
+		case operatortool.GetArtifactReference:
+			var reference artifact.Reference
+			reference, err = a.service.artifactReferenceCommand(ctx, scope, args.ItemID, args.ArtifactID, args.Revision, a.service.config.Clock())
+			if err == nil {
+				value.Artifacts = []artifact.Reference{reference}
 			}
 		}
 		if err != nil {
-			return result, fmt.Errorf("load detail: %w", err)
+			return operatortool.ChangeResult{}, hubSafeChangeError(err)
 		}
-		if err := tx.Commit(); err != nil {
-			return result, fmt.Errorf("finish snapshot: %w", err)
+		return value, nil
+	case operatortool.GetChange, operatortool.GetChangeVersion:
+		scope, err := a.authorized(ctx, args, false)
+		if err != nil {
+			return operatortool.ChangeResult{}, err
 		}
-		return result, nil
-	case operatortool.GetChangeReviewPolicy:
-		policy, err := readChangePolicy(ctx, s.database.reader, scope)
-		if errors.Is(err, sql.ErrNoRows) {
-			err = &operatortool.RequestError{Code: "not_found", Message: "No approved Change review policy exists for this project"}
+		scope.Action = name
+		ctx = a.service.archiveContext(ctx, scope, args.ArchiveURL)
+		defer func() { value.Archive = nativeArchiveDescriptor(ctx) }()
+		value = a.result(scope, args)
+		if name == operatortool.GetChange {
+			value, err = a.service.readBoundedChangeRecord(ctx, scope, args, value)
+		} else {
+			var version tracker.ChangeVersion
+			version, err = a.service.readExactChangeVersionRecord(ctx, scope, args.ItemID, args.ChangeID, args.VersionID)
+			if err == nil {
+				value.Version = &version
+			}
 		}
-		result.Policy = &policy
-		return result, err
-	case operatortool.ChangeViewedFiles:
-		rows, err := s.changeViewedFilesCommand(ctx, scope, args.ItemID, args.ChangeID, args.VersionID)
-		result.Viewed, result.NextOffset = operatortool.ChangePage(rows, args)
-		return result, err
-	case operatortool.GetArtifactReference:
-		ref, err := s.artifactReferenceCommand(ctx, s.database.db, scope, args.ItemID, args.ArtifactID, args.Revision, s.config.now())
-		result.Artifacts = []artifact.Reference{ref}
-		return result, err
-	case operatortool.ArtifactServices:
-		result.Services, err = s.artifactServicesCommand(ctx, scope)
-		return result, err
-	case operatortool.ArtifactReferences:
-		rows, err := s.readArtifactReferences(ctx, scope, args.ItemID)
-		result.Artifacts, result.NextOffset = operatortool.ChangePage(rows, args)
-		return result, err
+		if err != nil && errors.Is(hubscope.OperatorAuthorizationError(err), operatortool.ErrAccessDenied) {
+			return operatortool.ChangeResult{}, operatortool.ErrAccessDenied
+		}
+		return value, err
 	default:
-		return result, operatortool.ErrUnknownTool
+		return operatortool.ChangeResult{}, operatortool.ErrServiceUnavailable
 	}
 }
+
 func changeLimit(args operatortool.ChangeArguments) int {
 	if args.Limit == 0 {
 		return 100
@@ -182,9 +175,9 @@ func changeLimit(args operatortool.ChangeArguments) int {
 }
 
 func (a hubChangeApplication) MutateChange(ctx context.Context, name string, args operatortool.ChangeArguments) (operatortool.ChangeResult, error) {
-	ctx = a.service.contentContext(ctx)
-	if content, ok := ctx.Value(changeContentKey{}).(*changeContent); ok {
-		ctx = context.WithValue(ctx, changeContentKey{}, &changeContent{call: content.call, register: content.register})
+	ctx = a.service.ContentContext(ctx)
+	if content, ok := ctx.Value(hubcontent.ChangeContentKey{}).(*hubcontent.ChangeContent); ok {
+		ctx = context.WithValue(ctx, hubcontent.ChangeContentKey{}, &hubcontent.ChangeContent{Encoder: content.Encoder, Call: content.Call, Store: content.Store, Register: content.Register, ReadOrganization: content.ReadOrganization, ReadReference: content.ReadReference, Query: content.Query})
 	}
 	scope, err := a.authorized(ctx, args, name != operatortool.ArtifactAccess)
 	if err != nil {
@@ -193,208 +186,200 @@ func (a hubChangeApplication) MutateChange(ctx context.Context, name string, arg
 	s := a.service
 	result := a.result(scope, args)
 	command := tracker.Mutation{IdempotencyKey: args.RequestID}
-	var input any
-	var op func(context.Context, *sql.Tx, nativeScope, time.Time) (any, error)
-	path := result.URL
-	method := "POST"
+	scope.Action = name
+	ctx = hubcontent.IsolateContentContext(s.runDetailContext(ctx))
 	switch name {
-	case operatortool.PublishReleasePick:
-		if args.ReleasePick == nil {
-			return result, operatortool.ErrInvalidArguments
-		}
-		request := tracker.PublishReleasePick{Mutation: command, ReleasePickInput: *args.ReleasePick, ExpectedRevision: tracker.Revision(args.ExpectedRevision)}
-		publication, err := s.prepareReleasePublication(ctx, scope, args.ItemID, request)
-		if err != nil {
-			return result, err
-		}
-		input = request
-		path += "/release-pick/publication"
-		op = func(context.Context, *sql.Tx, nativeScope, time.Time) (any, error) { return publication, nil }
-	case operatortool.AssociateReleasePick:
-		if args.ReleasePick == nil {
-			return result, operatortool.ErrInvalidArguments
-		}
-		request := tracker.AssociateReleasePick{Mutation: command, ReleasePickInput: *args.ReleasePick, ExpectedRevision: tracker.Revision(args.ExpectedRevision)}
-		if err := s.prepareReleasePick(ctx, scope, args.ItemID, request); err != nil {
-			return result, err
-		}
-		input = request
-		path += "/release-pick"
-		op = func(ctx context.Context, tx *sql.Tx, scope nativeScope, now time.Time) (any, error) {
-			return s.associateReleasePickCommand(ctx, tx, scope, args.ItemID, request, now)
-		}
-	case operatortool.PublishChangeVersion:
-		if args.ExpectedVersionID == nil || args.Code == nil {
-			return result, operatortool.ErrInvalidArguments
-		}
-		request := tracker.PublishChangeVersion{Mutation: command, ExpectedVersionID: *args.ExpectedVersionID, ChangeVersionInput: tracker.ChangeVersionInput{BaseSHA: args.BaseSHA, HeadSHA: args.HeadSHA, MergeBaseSHA: args.MergeBaseSHA, Repository: args.Repository, Code: *args.Code, Source: args.SourceCapture, Artifacts: args.Artifacts, PolicyID: args.PolicyID, External: args.External}, SourceBundle: args.SourceBundle}
-		input = request
-		path += "/versions"
-		if err := s.prepareChangeSource(ctx, scope, args.ItemID, args.ChangeID, method+" "+path, request); err != nil {
-			var failure *nativeError
-			if errors.As(err, &failure) && failure.Code == "invalid_request" {
-				message := failure.Message
-				if rejection, ok := failure.Details["rejection"].(runnerauth.PublicationRejection); ok && rejection.Field == "source" && (rejection.Category == "version_validation" || rejection.Category == "source_verification") {
-					message = "Source bundle metadata or pack is invalid or exceeds the verification budget; split large changes or recreate it with git bundle create <path> HEAD ^<base>"
-				}
-				return result, &operatortool.RequestError{Code: failure.Code, Message: message}
-			}
-			return result, err
-		}
-		if _, ok := ctx.Value(changeContentKey{}).(*changeContent); ok && len(request.SourceBundle) > 0 {
-			if _, err := prepareChangeContent(ctx, string(scope.organization), request.SourceBundle); err != nil {
-				return result, err
-			}
-		}
-		op = func(ctx context.Context, tx *sql.Tx, scope nativeScope, now time.Time) (any, error) {
-			return s.publishChangeVersionCommand(ctx, tx, scope, args.ItemID, args.ChangeID, request, now)
-		}
-	case operatortool.CreateChange:
-		request := tracker.CreateChange{Mutation: command, Title: args.Title, Body: args.Body, LinkedIssues: args.LinkedIssues}
-		input = request
-		path += "/changes"
-		op = func(ctx context.Context, tx *sql.Tx, scope nativeScope, now time.Time) (any, error) {
-			return s.createChangeCommand(ctx, tx, scope, args.ItemID, request, now)
-		}
-	case operatortool.DiscussChange:
-		request := tracker.DiscussChange{Mutation: command, VersionID: args.VersionID, Body: args.Body, Escape: args.Escape}
-		input = request
-		path += "/discussion"
-		op = func(ctx context.Context, tx *sql.Tx, scope nativeScope, now time.Time) (any, error) {
-			return s.discussChangeCommand(ctx, tx, scope, args.ItemID, args.ChangeID, request, now)
-		}
-	case operatortool.ReviewChange:
-		if scope.credential.Hosted != nil {
-			scope.requireHostedAdmin = true
-		}
-		request := tracker.ReviewChange{Mutation: command, ExpectedRevision: tracker.Revision(args.ExpectedRevision), ExpectedVersionID: args.VersionID, Decision: args.Decision, Body: args.Body, Bundle: args.Bundle}
-		input = request
-		path += "/versions/" + args.VersionID + "/reviews"
-		op = func(ctx context.Context, tx *sql.Tx, scope nativeScope, now time.Time) (any, error) {
-			return s.reviewChangeCommand(ctx, tx, scope, args.ItemID, args.ChangeID, args.VersionID, request, now)
-		}
 	case operatortool.ViewChangeFile:
 		if args.Bundle == nil {
 			return result, operatortool.ErrInvalidArguments
 		}
 		request := tracker.ViewChangeFile{Mutation: command, Bundle: *args.Bundle, FileSHA256: args.FileSHA256, Viewed: args.Viewed}
-		input = request
-		path += "/versions/" + args.VersionID + "/viewed-files"
-		op = func(ctx context.Context, tx *sql.Tx, scope nativeScope, now time.Time) (any, error) {
-			return s.viewChangeFileCommand(ctx, tx, scope, args.ItemID, args.ChangeID, args.VersionID, request, now)
+		result.Receipt, err = s.viewChangeFileRecordCommand(ctx, scope, args.ItemID, args.ChangeID, args.VersionID, http.MethodPost+" "+result.URL+"/versions/"+url.PathEscape(args.VersionID)+"/viewed-files", request)
+		if err != nil {
+			return result, err
 		}
 	case operatortool.ApproveChangeReviewPolicy:
-		if args.Policy == nil || scope.credential.Hosted == nil && scope.credential.Scope != apiScopeAdmin {
-			return result, operatortool.ErrAccessDenied
+		if args.Policy == nil {
+			return result, operatortool.ErrInvalidArguments
 		}
-		scope.requireHostedAdmin = true
+		if scope.Credential.Hosted != nil {
+			scope.RequireHostedAdmin = true
+		}
 		request := tracker.ApproveChangeReviewPolicy{Mutation: command, ExpectedID: args.ExpectedPolicyID, Policy: *args.Policy}
-		input = request
-		path += "/change-review-policy"
-		method = "PUT"
-		op = func(ctx context.Context, tx *sql.Tx, scope nativeScope, now time.Time) (any, error) {
-			return s.approveChangeReviewPolicyCommand(ctx, tx, scope, request)
+		result.Receipt, err = s.approveChangeReviewPolicyRecordCommand(ctx, scope, http.MethodPut+" "+result.URL+"/change-review-policy", request)
+		if err != nil {
+			return result, err
+		}
+	case operatortool.AssociateReleasePick:
+		if args.ReleasePick == nil {
+			return result, operatortool.ErrInvalidArguments
+		}
+		request := tracker.AssociateReleasePick{Mutation: command, ExpectedRevision: tracker.Revision(args.ExpectedRevision), ReleasePickInput: *args.ReleasePick}
+		result.Receipt, err = s.associateReleasePickTenant(ctx, scope, args.ItemID, http.MethodPost+" "+result.URL+"/release-pick", request)
+	case operatortool.PublishReleasePick:
+		if args.ReleasePick == nil {
+			return result, operatortool.ErrInvalidArguments
+		}
+		request := tracker.PublishReleasePick{Mutation: command, ExpectedRevision: tracker.Revision(args.ExpectedRevision), ReleasePickInput: *args.ReleasePick}
+		var publication tracker.ReleasePickPublication
+		publication, err = s.prepareReleasePublication(ctx, scope, args.ItemID, request)
+		if err == nil {
+			result.Receipt, err = s.recordReleasePublicationCommand(ctx, scope, args.ItemID, request, publication)
 		}
 	case operatortool.BindArtifactService:
-		if args.Binding == nil || scope.credential.Hosted == nil && scope.credential.Scope != apiScopeAdmin {
-			return result, operatortool.ErrAccessDenied
+		if args.Binding == nil {
+			return result, operatortool.ErrInvalidArguments
 		}
-		scope.requireHostedAdmin = true
-		request := struct {
-			artifact.Binding
-			tracker.Mutation
-		}{*args.Binding, command}
-		input = request
-		path += "/artifact-services/" + args.Binding.ServiceID
-		method = "PUT"
-		op = func(ctx context.Context, tx *sql.Tx, scope nativeScope, now time.Time) (any, error) {
-			return s.bindArtifactServiceCommand(ctx, tx, scope, args.Binding.ServiceID, *args.Binding)
+		request := bindArtifactServiceRequest{Mutation: command, Binding: *args.Binding}
+		options := hubapi.NativeCommandOptions{OperationID: http.MethodPut + " " + result.URL + "/artifact-services/" + url.PathEscape(args.Binding.ServiceID)}
+		result.Receipt, err = s.executeProjectRecordMutation(ctx, scope, options, command, request)
+	case operatortool.CreateChange:
+		request := tracker.CreateChange{Mutation: command, Title: args.Title, Body: args.Body, LinkedIssues: args.LinkedIssues}
+		result.Receipt, err = s.createChangeRecordCommand(ctx, scope, args.ItemID, http.MethodPost+" "+result.URL+"/changes", request)
+		if err != nil {
+			return result, err
 		}
-	case operatortool.ArtifactAccess:
-		// The retry receipt pins only safe immutable identity. A replay still checks
-		// current access and mints a new short-lived token; tokens are never durable.
-		input = args
-		path += "/artifacts/" + args.ArtifactID + "/access"
-		op = func(ctx context.Context, tx *sql.Tx, scope nativeScope, now time.Time) (any, error) {
-			var raw []byte
-			if err := tx.QueryRowContext(ctx, `SELECT reference_json FROM artifact_references WHERE organization_id=? AND project_id=? AND work_item_id=? AND artifact_id=? AND revision=?`, scope.organization, scope.project, args.ItemID, args.ArtifactID, args.Revision).Scan(&raw); err != nil {
-				return nil, err
-			}
-			var ref artifact.Reference
-			if err := json.Unmarshal(raw, &ref); err != nil {
-				return nil, err
-			}
-			if ref.SHA256 != args.SHA256 || !now.Before(ref.ExpiresAt) || ref.Availability != "available" {
-				return nil, operatortool.ErrAccessDenied
-			}
-			return struct {
-				ArtifactID string `json:"artifact_id"`
-				Revision   int64  `json:"revision"`
-				SHA256     string `json:"sha256"`
-			}{args.ArtifactID, args.Revision, args.SHA256}, nil
+		var change tracker.ChangeRequest
+		if err := json.Unmarshal(result.Receipt, &change); err != nil {
+			return result, err
 		}
-	default:
-		return result, operatortool.ErrUnknownTool
-	}
-	result.Receipt, err = s.executeNativeMutation(ctx, scope, nativeCommandOptions{OperationID: method + " " + path, Item: args.ItemID, ChangeID: args.ChangeID, VersionID: args.VersionID, Feature: "collaboration", ArtifactRead: name == operatortool.ArtifactAccess}, command, input, op)
-	if err != nil {
-		return result, err
-	}
-	if name == operatortool.AssociateReleasePick {
-		s.pullRequests.invalidate(pullRequestCacheKey(scope, args.ItemID))
-	}
-	if name == operatortool.PublishChangeVersion {
+		args.ChangeID, result.ChangeID = change.ID, change.ID
+		result.URL = a.result(scope, args).URL
+	case operatortool.PublishChangeVersion:
+		if args.ExpectedVersionID == nil || args.Code == nil {
+			return result, operatortool.ErrInvalidArguments
+		}
+		request := tracker.PublishChangeVersion{Mutation: command, ExpectedVersionID: *args.ExpectedVersionID, ChangeVersionInput: tracker.ChangeVersionInput{BaseSHA: args.BaseSHA, HeadSHA: args.HeadSHA, MergeBaseSHA: args.MergeBaseSHA, Repository: args.Repository, Code: *args.Code, Source: args.SourceCapture, Artifacts: args.Artifacts, PolicyID: args.PolicyID, External: args.External}, SourceBundle: args.SourceBundle}
+		result.Receipt, err = s.publishChangeVersionRecordCommand(ctx, scope, args.ItemID, args.ChangeID, http.MethodPost+" "+result.URL+"/versions", request)
+		if err != nil {
+			return result, err
+		}
 		var version tracker.ChangeVersion
 		if err := json.Unmarshal(result.Receipt, &version); err != nil {
 			return result, err
 		}
 		result.Version = &version
-		readCtx, cancelRead := context.WithTimeout(ctx, hubReadTimeout)
-		defer cancelRead()
-		tx, err := s.database.reader.BeginTx(readCtx, &sql.TxOptions{ReadOnly: true})
+		item, _, err := s.ReadWorkItemRecord(ctx, scope, args.ItemID)
 		if err != nil {
 			return result, err
 		}
-		defer tx.Rollback()
-		change, err := readChange(ctx, tx, scope, args.ItemID, args.ChangeID)
+		result.WorkItemState = hubapi.StringValue(item.WorkflowStateName)
+		result, err = s.readBoundedChangeRecord(ctx, scope, args, result)
 		if err != nil {
 			return result, err
 		}
-		detail, err := readCurrentChangeDetail(ctx, tx, scope, change, s.config.now())
+	case operatortool.DiscussChange:
+		request := tracker.DiscussChange{Mutation: command, VersionID: args.VersionID, Body: args.Body, Escape: args.Escape}
+		result.Receipt, err = s.changeRecordEvidenceCommand(ctx, scope, args.ItemID, args.ChangeID, http.MethodPost+" "+result.URL+"/discussion", "discussion", args.VersionID, "", request)
 		if err != nil {
 			return result, err
 		}
-		issue, _, err := readNativeIssue(ctx, tx, scope, args.ItemID)
+	case operatortool.ArtifactAccess:
+		result.Receipt, err = a.artifactAccessReceipt(ctx, scope, args)
 		if err != nil {
 			return result, err
 		}
-		result.Detail, result.WorkItemState = &detail, issue.State
-		return result, tx.Commit()
-	}
-	if name == operatortool.CreateChange {
-		var change tracker.ChangeRequest
-		if err := json.Unmarshal(result.Receipt, &change); err != nil {
-			return result, err
-		}
-		args.ChangeID = change.ID
-		result.ChangeID = change.ID
-		result.URL = a.result(scope, args).URL
-	}
-	if name == operatortool.ArtifactAccess {
-		ref, err := s.artifactReferenceCommand(ctx, s.database.db, scope, args.ItemID, args.ArtifactID, args.Revision, s.config.now())
-		if err != nil {
-			return result, err
-		}
-		if ref.SHA256 != args.SHA256 {
-			return result, operatortool.ErrAccessDenied
-		}
-		grant, err := s.artifactReadGrantCommand(ctx, scope, args.ItemID, args.ArtifactID, args.Revision, s.config.now())
+		grant, err := s.artifactReadGrantCommand(ctx, scope, args.ItemID, args.ArtifactID, args.Revision, s.config.Clock())
 		if err != nil {
 			return result, err
 		}
 		access, err := operatortool.DownloadResult(grant)
+		if err != nil {
+			return result, err
+		}
 		result.Access = &access
-		return result, err
+	case operatortool.ReviewChange:
+		if scope.Actor().Kind != "human" {
+			return result, operatortool.ErrServiceUnavailable
+		}
+		if scope.Credential.Hosted != nil {
+			scope.RequireHostedAdmin = true
+		}
+		request := tracker.ReviewChange{Mutation: command, ExpectedRevision: tracker.Revision(args.ExpectedRevision), ExpectedVersionID: args.VersionID, Decision: args.Decision, Body: args.Body, Bundle: args.Bundle}
+		result.Receipt, err = s.reviewChangeRecordCommand(ctx, scope, args.ItemID, args.ChangeID, args.VersionID, http.MethodPost+" "+result.URL+"/versions/"+url.PathEscape(args.VersionID)+"/reviews", request)
+		if err != nil {
+			return result, err
+		}
+	default:
+		return result, operatortool.ErrServiceUnavailable
 	}
-	return result, nil
+	return result, err
+}
+
+func (a hubChangeApplication) artifactAccessReceipt(ctx context.Context, scope hubscope.NativeScope, args operatortool.ChangeArguments) (json.RawMessage, error) {
+	s := a.service
+	if strings.TrimSpace(args.RequestID) == "" || len(args.RequestID) > 128 {
+		return nil, operatortool.ErrInvalidArguments
+	}
+	reference, err := s.artifactReferenceCommand(ctx, scope, args.ItemID, args.ArtifactID, args.Revision, s.config.Clock())
+	if err != nil {
+		return nil, err
+	}
+	if reference.SHA256 != args.SHA256 {
+		return nil, operatortool.ErrAccessDenied
+	}
+	if reference.Availability != "available" {
+		return nil, artifact.ErrExpired
+	}
+	hash, err := hubapi.CommandHash(args)
+	if err != nil {
+		return nil, err
+	}
+	operation := "operator artifact access/" + args.ProjectID + "/" + args.ItemID + "/" + args.ArtifactID
+	if raw, found, err := s.changeRecordReceipt(ctx, scope, operation, args.RequestID, hash); err != nil || found {
+		return raw, err
+	}
+	raw, err := json.Marshal(reference)
+	if err != nil {
+		return nil, err
+	}
+	receipt, err := eventstore.NewContent(s.RunDetailStore()).PrepareReceipt(ctx, eventstore.Receipt{OrganizationID: scope.Organization, ActorID: scope.Credential.ID, Operation: operation, CommandKey: args.RequestID, RequestHash: hash, CreatedAt: s.config.Clock()}, raw)
+	if err != nil {
+		return nil, err
+	}
+	err = s.config.TenantRepository.WriteTenant(ctx, scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
+		if err := s.AuthorizeAccessScope(ctx, w, scope, false); err != nil {
+			return err
+		}
+		item, err := w.WorkItem(ctx, scope.Project, tracker.NativeWorkItemID(args.ItemID))
+		if err != nil {
+			return err
+		}
+		if !scope.ReporterOwns(tracker.Actor{PrincipalID: hubapi.StringValue(item.ActorPrincipalID)}) {
+			return hubapi.NativeNotFound()
+		}
+		current, err := w.ArtifactReference(ctx, scope.Project, item.NativeID, args.ArtifactID, args.Revision)
+		if err != nil {
+			return err
+		}
+		if current != reference {
+			return corestore.ErrRevisionConflict
+		}
+		binding, err := w.ArtifactService(ctx, scope.Project, reference.ServiceID)
+		if err != nil {
+			return err
+		}
+		if !artifact.ValidOrigin(binding.Origin) {
+			return artifact.ErrMissing
+		}
+		if !s.config.Clock().Before(reference.ExpiresAt) {
+			return artifact.ErrExpired
+		}
+		existing, err := w.Receipt(ctx, scope.Credential.ID, operation, args.RequestID)
+		if err == nil {
+			if existing.RequestHash != hash {
+				return hubapi.NativeConflict(0)
+			}
+			return nil
+		}
+		if !errors.Is(err, corestore.ErrNotFound) {
+			return err
+		}
+		_, err = w.PutReceipt(ctx, receipt)
+		return err
+	})
+	if err != nil {
+		return nil, hubapi.ProjectRecordError(err)
+	}
+	return raw, nil
 }

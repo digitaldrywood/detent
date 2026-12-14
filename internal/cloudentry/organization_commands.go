@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"net/http"
 	"strings"
 	"time"
 
@@ -22,7 +23,7 @@ func (s *Service) createOrganizationFor(ctx context.Context, session accountSess
 	if name == "" || len(name) > 120 || len(key) < 16 || len(key) > 128 || !safeID(key) {
 		return "", operatortool.ErrInvalidArguments
 	}
-	if price != "" && !s.creationPriceAllowed(price) {
+	if price != "" && !s.creationPriceAllowed(ctx, price) {
 		return "", operatortool.ErrInvalidArguments
 	}
 	intent := name
@@ -40,16 +41,28 @@ func (s *Service) createOrganizationFor(ctx context.Context, session accountSess
 
 func (s *Service) ownerOrganizationFor(ctx context.Context, session accountSession, id string) (Organization, error) {
 	organization, err := s.readyOrganization(ctx, id)
-	if err != nil || !organization.Managed {
+	if err != nil {
+		return Organization{}, err
+	}
+	if !organization.Managed {
 		return Organization{}, ErrOrganizationNotFound
 	}
 	authorized, err := s.auth.authorization(ctx, session, id)
-	if err != nil || authorized.Support {
-		return Organization{}, errNoSession
+	if err != nil {
+		return Organization{}, err
+	}
+	if authorized.Support {
+		return Organization{}, ErrNoSession
 	}
 	current, err := s.config.Provider.CurrentSession(ctx, authorized.Identity)
-	if err != nil || current.Subject != session.Subject || current.OrganizationID != organization.ProviderID || !current.ExpiresAt.After(s.config.now()) {
-		return Organization{}, errNoSession
+	if err != nil {
+		if entryAuthStatus(err, http.StatusUnauthorized) != http.StatusServiceUnavailable {
+			return Organization{}, ErrNoSession
+		}
+		return Organization{}, err
+	}
+	if current.Subject != session.Subject || current.OrganizationID != organization.ProviderID || !current.ExpiresAt.After(s.config.Now()) {
+		return Organization{}, ErrNoSession
 	}
 	memberships, err := s.config.Provider.Memberships(ctx, session.Subject, organization.ProviderID)
 	if err != nil {
@@ -60,7 +73,7 @@ func (s *Service) ownerOrganizationFor(ctx context.Context, session accountSessi
 			return organization, nil
 		}
 	}
-	return Organization{}, errNoSession
+	return Organization{}, ErrNoSession
 }
 
 func (s *Service) deleteOrganizationFor(ctx context.Context, session accountSession, organization Organization, confirm string) error {
@@ -71,10 +84,10 @@ func (s *Service) deleteOrganizationFor(ctx context.Context, session accountSess
 	if err != nil {
 		return err
 	}
-	if billingBlocksDeletion(state, s.config.now()) {
-		return errNoSession
+	if billingBlocksDeletion(state, s.config.Now()) {
+		return ErrNoSession
 	}
-	if _, err := s.registry.store.db.ExecContext(ctx, "UPDATE organizations SET state='deleting',updated_at=? WHERE id=? AND state='ready'", formatTime(s.config.now()), organization.ID); err != nil {
+	if _, err := s.registry.store.db.ExecContext(ctx, "UPDATE platform.organizations SET state='deleting',updated_at=$1 WHERE id=$2 AND state='ready'", formatTime(s.config.Now()), organization.ID); err != nil {
 		return err
 	}
 	detached, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
@@ -89,11 +102,20 @@ func (s *Service) deleteOrganizationFor(ctx context.Context, session accountSess
 // it is never a generic URL or HTTP forwarding operation.
 func (s *Service) joinOrganizationFor(ctx context.Context, session accountSession, reference string) (Organization, error) {
 	invitation, err := auth.LookupInvitationID(ctx, s.config.Provider, reference)
-	if err != nil || !strings.EqualFold(invitation.Email, session.Email) || !invitation.ExpiresAt.After(s.config.now()) || session.Identity.SupportActor != "" {
+	if err != nil {
+		if entryAuthStatus(err, http.StatusForbidden) != http.StatusServiceUnavailable {
+			return Organization{}, operatortool.ErrAccessDenied
+		}
+		return Organization{}, err
+	}
+	if !strings.EqualFold(invitation.Email, session.Email) || !invitation.ExpiresAt.After(s.config.Now()) || session.Identity.SupportActor != "" {
 		return Organization{}, operatortool.ErrAccessDenied
 	}
 	organization, err := s.registry.ByProvider(ctx, invitation.OrganizationID)
-	if err != nil || organization.State != "ready" {
+	if err != nil {
+		return Organization{}, err
+	}
+	if organization.State != "ready" {
 		return Organization{}, ErrOrganizationNotFound
 	}
 	if err := s.acceptInvitationID(ctx, organization, session.Subject, session.Email, session.Identity.SessionID, reference); err != nil {

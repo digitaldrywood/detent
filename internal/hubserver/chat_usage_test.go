@@ -8,45 +8,24 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/digitaldrywood/detent/internal/billing"
 	"github.com/digitaldrywood/detent/internal/conversation"
 	"github.com/digitaldrywood/detent/internal/genkitbackend"
+	"github.com/digitaldrywood/detent/internal/hubserver/billingstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/testenv"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
-func TestChatUsageCost(t *testing.T) {
-	t.Parallel()
-	price := UsagePrice{Input: .10, CachedInput: .01, Output: .50, Currency: "USD"}
-	for _, test := range []struct {
-		name   string
-		tokens runner.AgentTokenCounts
-		want   float64
-	}{
-		{"uncached", runner.AgentTokenCounts{InputTokens: 1_000_000}, .10},
-		{"cached", runner.AgentTokenCounts{InputTokens: 1_000_000, CachedInputTokens: 1_000_000}, .01},
-		{"mixed with reasoning included in output", runner.AgentTokenCounts{InputTokens: 1_000_000, CachedInputTokens: 400_000, OutputTokens: 100_000, ReasoningOutputTokens: 30_000}, .114},
-		{"tiny turn", runner.AgentTokenCounts{InputTokens: 10, OutputTokens: 10}, .000006},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			got := chatUsageCost(price, test.tokens)
-			if math.Abs(got-test.want) > 1e-12 {
-				t.Fatalf("cost = %.12f, want %.12f", got, test.want)
-			}
-		})
-	}
-}
-
 func TestConversationCoordinatorPersistsUsage(t *testing.T) {
 	t.Parallel()
 	f := newCoordinatorFixture(t, "persist-usage")
-	f.conversations.config.Model = "gpt-6-luna"
+	f.conversations.Config.Model = "gpt-6-luna"
 	f.backend.setRun(func(_ context.Context, _ int, _ runner.AgentToolHandler, update runner.AgentUpdateHandler) (runner.AgentTurnResult, error) {
 		err := update(runner.AgentUpdate{Type: runner.AgentUpdateTokenUsage, Tokens: runner.AgentTokenUsage{InputTokens: 20, CachedInputTokens: 5, OutputTokens: 10, ReasoningOutputTokens: 3, TotalTokens: 30}})
 		return runner.AgentTurnResult{}, err
@@ -55,8 +34,11 @@ func TestConversationCoordinatorPersistsUsage(t *testing.T) {
 	f.say(t, &record, "Hello")
 	assistant := f.waitAssistant(t, record.ID, conversation.DeliveryCompleted)
 	testenv.WaitUntil(t, t.Context(), func() error {
-		var input, cached, output, reasoning int64
-		err := f.service.database.db.QueryRowContext(t.Context(), "SELECT input, cached_input, output, reasoning_output FROM conversation_usage WHERE turn_id=? AND organization_id=? AND conversation_id=?", assistant.ID, f.organization, record.ID).Scan(&input, &cached, &output, &reasoning)
+		usage, err := readCoordinatorUsage(t, f.service, f.organization, assistant.ID)
+		input, cached, output, reasoning := usage.Input, usage.CachedInput, usage.Output, usage.ReasoningOutput
+		if err == nil && usage.ConversationID != record.ID {
+			t.Fatalf("usage conversation=%s", usage.ConversationID)
+		}
 		if err != nil {
 			return fmt.Errorf("durable usage missing: %w", err)
 		}
@@ -74,13 +56,19 @@ func TestChatUsagePriceVersionsAndPeriods(t *testing.T) {
 	start := time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC)
 	next := start.AddDate(0, 1, 0)
 	change := start.AddDate(0, 0, 15)
-	_, err := f.service.database.db.ExecContext(t.Context(), "INSERT INTO conversation_prices(provider,model,effective_at,input,cached_input,output) VALUES('openai','gpt-6-luna',?,.20,.02,1)", change.UnixMicro())
-	if err != nil {
-		t.Fatal(err)
-	}
+	f.write(t, func(w tenantstore.Writer) error {
+		return w.CreateConversationPrice(t.Context(), billingstore.ConversationPrice{OrganizationID: f.organization, ID: 2, Provider: "openai", Model: "gpt-6-luna", EffectiveAt: change, Input: .2, CachedInput: .02, Output: 1})
+	})
 	for i, at := range []time.Time{start.Add(-time.Microsecond), start, change.Add(-time.Microsecond), change, next} {
 		usage := ConversationUsage{OrganizationID: f.organization, ProjectID: f.project.ID, ConversationID: record.ID, TurnID: fmt.Sprintf("turn-%d", i), Provider: "openai", Model: "gpt-6-luna", OccurredAt: at, Tokens: runner.AgentTokenCounts{InputTokens: 1_000_000, CachedInputTokens: 400_000, OutputTokens: 100_000, ReasoningOutputTokens: 30_000}, Outcome: conversation.DeliveryCompleted}
 		for range 2 {
+			if i == 1 {
+				f.write(t, func(w tenantstore.Writer) error {
+					_, err := w.RecordConversationUsage(t.Context(), billingstore.ConversationUsage{OrganizationID: f.organization, ProjectID: f.project.ID, ConversationID: record.ID, TurnID: usage.TurnID, Provider: usage.Provider, Model: usage.Model, OccurredAt: usage.OccurredAt, Input: 1000000, CachedInput: 400000, Output: 100000, ReasoningOutput: 30000, Outcome: string(usage.Outcome), PriceID: new(int64(1)), CostUSD: new(.114), CacheSavingsUSD: new(.036)})
+					return err
+				})
+				continue
+			}
 			if err := f.service.database.RecordConversationUsage(t.Context(), usage); err != nil {
 				t.Fatal(err)
 			}
@@ -112,12 +100,12 @@ func TestChatUsagePriceVersionsAndPeriods(t *testing.T) {
 
 	period := usageWindow{From: start, To: next}
 	infrastructure := costTestObservation("cpu", start, next)
-	if _, err := recordTestCost(t, f.service.database.db, string(f.organization), string(f.project.ID), infrastructure, next); err != nil {
+	if _, err := recordPostgresTestCost(t, f.service.database, string(f.organization), string(f.project.ID), infrastructure, next); err != nil {
 		t.Fatal(err)
 	}
 	paid, quantity := int64(70_000), 100.0
 	runnerCost := costObservation{Provider: "codex", ProviderAccount: "runner", ResourceID: "attempt", AttemptID: "attempt", WorkItemID: "issue", Model: "gpt-6-sol", BillingMode: "metered", UsageKind: "cumulative", Bucket: runnerCostBucket, Metric: "gpt-6-sol", SourceID: "runner-source", Revision: 1, From: start, To: next, Quantity: &quantity, Unit: "token", QuantityBasis: "provider_reported", AmountMicros: &paid, ReportedAmountMicros: &paid, Currency: "USD", Basis: "runner_reported", EvidenceSource: "runner_report", ObservedAt: next, FreshUntil: next, Coverage: "complete"}
-	if _, err := recordTestCost(t, f.service.database.db, string(f.organization), string(f.project.ID), runnerCost, next); err != nil {
+	if _, err := recordPostgresTestCost(t, f.service.database, string(f.organization), string(f.project.ID), runnerCost, next); err != nil {
 		t.Fatal(err)
 	}
 	report, err := f.service.database.monthlyCosts(t.Context(), string(f.organization), "organization", nil, period, next)
@@ -131,31 +119,10 @@ func TestChatUsagePriceVersionsAndPeriods(t *testing.T) {
 		}
 	}
 	if amounts[lunaCostBucket] != 456_000 || amounts[runnerCostBucket] != 70_000 || amounts[spriteCostBucket] != 20_000 {
-		t.Fatalf("distinct charges combined incorrectly: %+v", report.Totals)
+		t.Fatalf("distinct charges combined incorrectly: amounts=%v totals=%+v", amounts, report.Totals)
 	}
 	if len(report.ByProject) != 1 || len(report.ByProject[0].Totals) != 3 {
 		t.Fatalf("project breakdown: %+v", report.ByProject)
-	}
-}
-
-func TestChatBillingWindow(t *testing.T) {
-	t.Parallel()
-	now := time.Date(2026, 9, 29, 10, 0, 0, 0, time.UTC)
-	for _, test := range []struct {
-		name         string
-		subscription billing.Snapshot
-		from, to     time.Time
-	}{
-		{"free", billing.Snapshot{}, time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC), time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)},
-		{"paid", billing.Snapshot{PeriodStart: now.AddDate(0, 0, -15), PeriodEnd: now.AddDate(0, 0, 15)}, now.AddDate(0, 0, -15), now.AddDate(0, 0, 15)},
-		{"expired", billing.Snapshot{PeriodStart: now.AddDate(0, 0, -30), PeriodEnd: now}, time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC), time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			got := chatBillingWindow(now, test.subscription)
-			if !got.From.Equal(test.from) || !got.To.Equal(test.to) {
-				t.Fatalf("window = %+v", got)
-			}
-		})
 	}
 }
 
@@ -206,6 +173,11 @@ func TestHostedChatUsageReports(t *testing.T) {
 	t.Parallel()
 	f := newBrowserHostedOrganizationFixture(t, true, "org_browser_preview", browserPreviewConfig)
 	f.seedPreview(t)
+	if err := f.service.config.TenantRepository.WriteTenant(t.Context(), "org_browser_preview", corestore.Serving, func(w tenantstore.Writer) error {
+		return w.CreateConversationPrice(t.Context(), billingstore.ConversationPrice{OrganizationID: "org_browser_preview", ID: 1, Provider: "openai", Model: "gpt-6-luna", EffectiveAt: time.Unix(0, 0).UTC(), Input: .1, CachedInput: .01, Output: .5})
+	}); err != nil {
+		t.Fatal(err)
+	}
 	usage := ConversationUsage{OrganizationID: "org_browser_preview", ProjectID: tracker.ProjectID(f.project), ConversationID: f.conversation, TurnID: "report-chat", Provider: "openai", Model: "gpt-6-luna", Tokens: runner.AgentTokenCounts{InputTokens: 1_000_000, CachedInputTokens: 400_000, OutputTokens: 100_000, ReasoningOutputTokens: 30_000}}
 	if err := f.service.database.RecordConversationUsage(t.Context(), usage); err != nil {
 		t.Fatal(err)
@@ -244,10 +216,6 @@ func (f chatUsageTransport) RoundTrip(request *http.Request) (*http.Response, er
 }
 
 func TestGenkitCoordinatorPersistsPricedUsage(t *testing.T) {
-	if testing.Short() {
-		t.Skip("loopback network listener integration")
-	}
-
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		_, _ = io.WriteString(w, `data: {"type":"response.completed","response":{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"Done."}]}],"usage":{"input_tokens":1000000,"output_tokens":100000,"total_tokens":1100000,"input_tokens_details":{"cached_tokens":400000},"output_tokens_details":{"reasoning_tokens":30000}}}}
@@ -268,31 +236,34 @@ func TestGenkitCoordinatorPersistsPricedUsage(t *testing.T) {
 		t.Fatal(err)
 	}
 	f := newCoordinatorFixture(t, "genkit-usage")
-	f.conversations.config.Backend = backend
-	f.conversations.config.Model = genkitbackend.Model
+	f.conversations.Config.Backend = backend
+	f.conversations.Config.Model = genkitbackend.Model
 	record := f.seed(t, "Usage", nil)
 	f.say(t, &record, "Hello")
 	assistant := f.waitAssistant(t, record.ID, conversation.DeliveryCompleted)
 	testenv.WaitUntil(t, t.Context(), func() error {
-		var cost float64
-		var provider string
-		err := f.service.database.db.QueryRowContext(t.Context(), "SELECT provider,cost_usd FROM conversation_usage WHERE turn_id=?", assistant.ID).Scan(&provider, &cost)
+		usage, err := readCoordinatorUsage(t, f.service, f.organization, assistant.ID)
 		if err != nil {
 			return fmt.Errorf("usage not persisted: %w", err)
 		}
-		if provider != "openai" || math.Abs(cost-.114) > 1e-12 {
-			t.Fatalf("provider=%s cost=%v", provider, cost)
+		if usage.Provider != "openai" || usage.CostUSD == nil || math.Abs(*usage.CostUSD-.114) > 1e-12 {
+			t.Fatalf("persisted usage=%+v", usage)
 		}
 		return nil
 	})
-	databasePath := f.service.config.DatabasePath
+	admin := usagePostgresAdmin(t, f.service)
+	reopenConfig := f.service.config
+	defaults := startupConfig(startupConnection(t, admin, "detent_runtime_v2", ""))
+	reopenConfig.Postgres = defaults.Postgres
+	reopenConfig.Hosted = defaults.Hosted
+	reopenConfig.TenantRepository, reopenConfig.AccessRepository, reopenConfig.BillingRepository = nil, nil, nil
 	if err := f.service.Close(); err != nil {
 		t.Fatal(err)
 	}
-	reopened := openTestService(t, Config{DatabasePath: filepath.Clean(databasePath)})
-	var cost float64
-	if err := reopened.database.db.QueryRowContext(t.Context(), "SELECT cost_usd FROM conversation_usage WHERE turn_id=?", assistant.ID).Scan(&cost); err != nil || math.Abs(cost-.114) > 1e-12 {
-		t.Fatalf("reopened cost=%v error=%v", cost, err)
+	reopened := openTestService(t, reopenConfig)
+	usage, err := readCoordinatorUsage(t, reopened, f.organization, assistant.ID)
+	if err != nil || usage.CostUSD == nil || math.Abs(*usage.CostUSD-.114) > 1e-12 {
+		t.Fatalf("reopened usage=%+v error=%v", usage, err)
 	}
 }
 
@@ -308,7 +279,7 @@ func TestConversationCoordinatorMetersFailedAndInterruptedTurns(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			f := newCoordinatorFixture(t, "usage-"+test.name)
-			f.conversations.config.Model = genkitbackend.Model
+			f.conversations.Config.Model = genkitbackend.Model
 			record := f.seed(t, "Usage", nil)
 			reported := make(chan struct{})
 			f.backend.setRun(func(ctx context.Context, _ int, _ runner.AgentToolHandler, update runner.AgentUpdateHandler) (runner.AgentTurnResult, error) {
@@ -335,9 +306,8 @@ func TestConversationCoordinatorMetersFailedAndInterruptedTurns(t *testing.T) {
 			}
 			assistant := f.waitAssistant(t, record.ID, test.outcome)
 			testenv.WaitUntil(t, t.Context(), func() error {
-				var outcome string
-				var input, output int64
-				err := f.service.database.db.QueryRowContext(t.Context(), "SELECT outcome,input,output FROM conversation_usage WHERE turn_id=?", assistant.ID).Scan(&outcome, &input, &output)
+				usage, err := readCoordinatorUsage(t, f.service, f.organization, assistant.ID)
+				outcome, input, output := usage.Outcome, usage.Input, usage.Output
 				if err != nil {
 					return fmt.Errorf("usage missing: %w", err)
 				}
@@ -366,19 +336,32 @@ func TestConversationCoordinatorMetersResumedUsageAndResolvedModel(t *testing.T)
 	record := f.seed(t, "Usage", nil)
 	for turn := 1; turn <= 2; turn++ {
 		f.say(t, &record, "Hello")
+		f.waitAssistant(t, record.ID, conversation.DeliveryCompleted)
 		waitUntil(t, "metered turn", func() bool {
-			var count int
-			err := f.service.database.db.QueryRowContext(t.Context(), "SELECT count(*) FROM conversation_usage WHERE conversation_id=? AND model='example-resolved'", record.ID).Scan(&count)
-			return err == nil && count == turn
+			summary, err := f.service.database.chatUsageSummary(t.Context(), f.organization, usageWindow{From: time.Unix(0, 0).UTC(), To: time.Now().Add(time.Hour)}, nil)
+			return err == nil && summary.Turns == int64(turn)
 		})
 	}
 	if f.backend.request(t, 1).Resume.ThreadID != "resumed-thread" {
 		t.Fatal("thread was not resumed")
 	}
-	var input, cached, output, reasoning int64
-	if err := f.service.database.db.QueryRowContext(t.Context(), "SELECT sum(input),sum(cached_input),sum(output),sum(reasoning_output) FROM conversation_usage WHERE conversation_id=?", record.ID).Scan(&input, &cached, &output, &reasoning); err != nil {
+	var totals billingstore.ConversationUsageSummary
+	if err := f.service.config.TenantRepository.ReadTenant(t.Context(), f.organization, corestore.Serving, func(r tenantstore.Reader) error {
+		rows, err := r.ConversationUsageBuckets(t.Context(), time.Unix(0, 0).UTC(), time.Now().Add(time.Hour), nil, false)
+		if err != nil {
+			return err
+		}
+		for _, row := range rows {
+			if row.Model != "example-resolved" {
+				t.Fatalf("usage model=%q", row.Model)
+			}
+		}
+		totals, err = r.ConversationUsageSummary(t.Context(), time.Unix(0, 0).UTC(), time.Now().Add(time.Hour), nil)
+		return err
+	}); err != nil {
 		t.Fatal(err)
 	}
+	input, cached, output, reasoning := totals.Input, totals.CachedInput, totals.Output, totals.ReasoningOutput
 	if input != 120 || cached != 60 || output != 30 || reasoning != 7 {
 		t.Fatalf("totals = %d %d %d %d", input, cached, output, reasoning)
 	}
@@ -399,38 +382,13 @@ func TestChatCacheSavingsCurrency(t *testing.T) {
 	}
 }
 
-func TestConversationUsageCommitsWithCompletion(t *testing.T) {
-	t.Parallel()
-	for _, test := range []struct {
-		name, trigger string
-		want          conversation.Delivery
-		wantRows      int
-	}{
-		{"completion sees usage", `CREATE TRIGGER completion_requires_usage BEFORE UPDATE OF delivery ON conversation_messages WHEN NEW.role='assistant' AND NEW.delivery='completed' AND NOT EXISTS(SELECT 1 FROM conversation_usage WHERE turn_id=NEW.id) BEGIN SELECT RAISE(ABORT,'completion must include usage'); END`, conversation.DeliveryCompleted, 1},
-		{"usage failure rolls back completion", `CREATE TRIGGER fail_usage BEFORE INSERT ON conversation_usage BEGIN SELECT RAISE(ABORT,'example usage write failure'); END`, conversation.DeliveryResponding, 0},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			f := newCoordinatorFixture(t, "atomic-usage")
-			f.conversations.config.Model = "example-model"
-			if _, err := f.service.database.db.ExecContext(t.Context(), test.trigger); err != nil {
-				t.Fatal(err)
-			}
-			f.backend.setRun(func(_ context.Context, _ int, _ runner.AgentToolHandler, update runner.AgentUpdateHandler) (runner.AgentTurnResult, error) {
-				return runner.AgentTurnResult{}, update(runner.AgentUpdate{Type: runner.AgentUpdateTokenUsage, Tokens: runner.AgentTokenUsage{InputTokens: 10, OutputTokens: 5}})
-			})
-			record := f.seed(t, "Usage", nil)
-			f.say(t, &record, "Hello")
-			f.backend.waitStarted(t)
-			coordinator := f.coordinator().(*conversationTurnCoordinator)
-			waitUntil(t, "turn finished", func() bool { coordinator.mu.Lock(); defer coordinator.mu.Unlock(); return len(coordinator.turns) == 0 })
-			assistant, ok := lastReply(f.messages(t, record.ID))
-			if !ok || assistant.Delivery != test.want {
-				t.Fatalf("assistant = %+v, want %s", assistant, test.want)
-			}
-			var rows int
-			if err := f.service.database.db.QueryRowContext(t.Context(), "SELECT count(*) FROM conversation_usage WHERE turn_id=?", assistant.ID).Scan(&rows); err != nil || rows != test.wantRows {
-				t.Fatalf("usage rows = %d, %v", rows, err)
-			}
-		})
-	}
+func readCoordinatorUsage(t *testing.T, service *Service, organization tracker.OrganizationID, turn string) (billingstore.ConversationUsage, error) {
+	t.Helper()
+	var row billingstore.ConversationUsage
+	err := service.config.TenantRepository.ReadTenant(t.Context(), organization, corestore.Serving, func(r tenantstore.Reader) error {
+		var err error
+		row, err = r.ConversationUsage(t.Context(), turn)
+		return err
+	})
+	return row, err
 }

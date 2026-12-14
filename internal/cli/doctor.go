@@ -2,7 +2,6 @@ package cli
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,7 +19,8 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
-	_ "modernc.org/sqlite"
+
+	"github.com/digitaldrywood/detent/internal/cli/doctor"
 
 	"github.com/digitaldrywood/detent/internal/buildinfo"
 	"github.com/digitaldrywood/detent/internal/codex"
@@ -42,7 +42,7 @@ const (
 	doctorCheckTimeout   = 30 * time.Second
 )
 
-type doctorStatus string
+type doctorStatus = doctor.Status
 
 const (
 	doctorOK   doctorStatus = "OK"
@@ -56,17 +56,13 @@ type doctorCheck struct {
 	Status                     doctorStatus                               `json:"status"`
 	Detail                     string                                     `json:"detail"`
 	Hint                       string                                     `json:"hint,omitempty"`
+	IdiomFindings              []doctor.IdiomFinding                      `json:"idiom_findings,omitempty"`
 	BinaryResolution           *doctorBinaryResolution                    `json:"binary_resolution,omitempty"`
 	WorkflowSkillSuggestions   []doctorWorkflowSkillSuggestion            `json:"workflow_skill_suggestions,omitempty"`
 	AutoPromoteCandidates      []doctorAutoPromoteCandidateDiagnostic     `json:"auto_promote_candidates,omitempty"`
 	BlockedRecoveryCandidates  []doctorBlockedRecoveryCandidateDiagnostic `json:"blocked_recovery_candidates,omitempty"`
 	PermanentlyHeldRecoveries  []doctorBlockedRecoveryCandidateDiagnostic `json:"permanently_held_recoveries,omitempty"`
-	BlockedWithoutRecovery     []doctorBlockedRecoveryCandidateDiagnostic `json:"blocked_without_recovery,omitempty"`
-	BackendCapacity            []doctorBackendCapacityDiagnostic          `json:"backend_capacity,omitempty"`
-	ArtifactGateConvergence    []doctorArtifactGateConvergenceDiagnostic  `json:"artifact_gate_convergence,omitempty"`
-	ValidatorFailures          []doctorValidatorFailureDiagnostic         `json:"validator_failures,omitempty"`
 	BacklogAdmission           *doctorAdmissionDiagnostic                 `json:"backlog_admission,omitempty"`
-	OverloadRetriesLastHour    int                                        `json:"overload_retries_last_hour,omitempty"`
 	DependencyCapabilities     []connector.DependencyCapability           `json:"dependency_capabilities,omitempty"`
 	LaneSignalWarnings         []telemetry.LaneSignalWarning              `json:"lane_signal_warnings,omitempty"`
 	StalenessWarnings          []telemetry.StalenessWarning               `json:"staleness_warnings,omitempty"`
@@ -78,12 +74,9 @@ type doctorCheck struct {
 	ClosedActiveIssues         []doctorStatusDriftIssueDiagnostic         `json:"closed_active_issues,omitempty"`
 	AuthorizationAttention     []doctorAuthorizationAttentionDiagnostic   `json:"authorization_attention,omitempty"`
 	OwnershipAttention         []doctorOwnershipAttentionDiagnostic       `json:"ownership_attention,omitempty"`
-	OrphanedAgentProcesses     *telemetry.OrphanedAgentProcesses          `json:"orphaned_agent_processes,omitempty"`
 	ProjectDefinition          *doctorProjectDefinitionDiagnostic         `json:"project_definition,omitempty"`
 	Capabilities               *doctorCapabilityReport                    `json:"capabilities,omitempty"`
 	WorkflowOptimization       doctorWorkflowOptimizationReport           `json:"-"`
-	ConcurrencyHistory         []doctorConcurrencyDiagnostic              `json:"concurrency_history,omitempty"`
-	RecompletionSources        []doctorRedispatchDiagnostic               `json:"redispatch_loops,omitempty"`
 }
 
 type doctorProjectDefinitionDiagnostic struct {
@@ -219,28 +212,17 @@ func (p *doctorCheckProgress) Updates() <-chan struct{} {
 }
 
 type doctorConfig struct {
-	ConfigPath                string
-	Host                      string
-	ProjectID                 string
-	Flags                     runtimeFlags
-	Output                    io.Writer
-	CheckTimeout              time.Duration
-	Build                     buildinfo.Info
-	AllowWriteProbes          bool
-	WorkflowDiff              bool
-	WorkflowTokenThreshold    int
-	WorkflowProposalThreshold int
-	WorkflowProposeIssues     bool
-}
-
-type doctorStore interface {
-	Close() error
-}
-
-type doctorTelemetryStore interface {
-	doctorStore
-	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
-	QueryRowContext(context.Context, string, ...any) *sql.Row
+	ConfigPath             string
+	Host                   string
+	ProjectID              string
+	Flags                  runtimeFlags
+	Output                 io.Writer
+	CheckTimeout           time.Duration
+	Build                  buildinfo.Info
+	AllowWriteProbes       bool
+	WorkflowDiff           bool
+	WorkflowTokenThreshold int
+	AIAudit                bool
 }
 
 type doctorDeps struct {
@@ -249,7 +231,7 @@ type doctorDeps struct {
 	cacheCapacityBytes   func(string) (uint64, error)
 	inspectCaches        func(context.Context) toolcache.Report
 	githubWorkflows      func(context.Context, workflowconfig.Config, string) (map[string]string, error)
-	codexStorage         func(context.Context, string, workflowconfig.Config, func(string) string) []doctorCheck
+	aiHarnessAudit       func(context.Context, string, string) (string, error)
 	loadWorkflow         func(string) (workflowconfig.Workflow, error)
 	lookupEnv            func(string) string
 	resolveCommandOnPath func(string, string) (string, error)
@@ -267,18 +249,14 @@ type doctorDeps struct {
 	ghAuthToken          func(context.Context) (string, error)
 	ghAuthStatus         func(context.Context) (string, error)
 	listen               func(string, string) (net.Listener, error)
-	openSQLite           func(context.Context, string) (doctorStore, error)
-	openSQLiteReadOnly   func(context.Context, string) (doctorTelemetryStore, error)
 	gitWorkTree          func(context.Context, string) error
 	gitWorktrees         func(context.Context, string) ([]doctorGitWorktree, error)
 	gitRemoteURL         func(context.Context, string) (string, error)
 	gitLandingCredential func(context.Context, string) error
 	gitTracked           func(context.Context, string) (bool, error)
 	workflowSourcePolicy doctorWorkflowSourcePolicyFunc
-	scheduleOwnership    doctorScheduleOwnershipProbe
 	autoPromoteConnector func(workflowconfig.Config) (doctorAutoPromoteConnector, error)
 	proposalConnector    func(globalconfig.Config, string, workflowconfig.Config) (doctorWorkflowProposalConnector, error)
-	proposalLaneWriter   func(context.Context, string, workflowconfig.Config, connector.Connector, connector.Issue, string) error
 	modelProbe           func(context.Context, doctorRouteModelProbeRequest) error
 	modelCatalogProbe    func(context.Context, workflowconfig.AgentBackend) (int, error)
 	executable           func() (string, error)
@@ -298,11 +276,10 @@ func newDoctorCommandWithDeps(configPath *string, env *string, logLevel *string,
 	allowWriteProbes := false
 	workflowDiff := false
 	workflowWrite := false
-	workflowProposeIssues := false
 	workflowTokenThreshold := doctorWorkflowDefaultTokenThreshold
-	workflowProposalThreshold := doctorWorkflowProposalDefaultThreshold
 	strict := false
 	startupPreflight := false
+	aiAudit := false
 	projectID := ""
 	cmd := &cobra.Command{
 		Use:          "doctor",
@@ -323,17 +300,16 @@ func newDoctorCommandWithDeps(configPath *string, env *string, logLevel *string,
 				progressOut = cmd.ErrOrStderr()
 			}
 			config := doctorConfig{
-				ConfigPath:                derefString(configPath),
-				Host:                      derefString(host),
-				ProjectID:                 projectID,
-				Output:                    progressOut,
-				CheckTimeout:              timeout,
-				Build:                     opts.build,
-				AllowWriteProbes:          allowWriteProbes,
-				WorkflowDiff:              workflowDiff || workflowWrite,
-				WorkflowTokenThreshold:    workflowTokenThreshold,
-				WorkflowProposalThreshold: workflowProposalThreshold,
-				WorkflowProposeIssues:     workflowProposeIssues,
+				ConfigPath:             derefString(configPath),
+				Host:                   derefString(host),
+				ProjectID:              projectID,
+				Output:                 progressOut,
+				CheckTimeout:           timeout,
+				Build:                  opts.build,
+				AllowWriteProbes:       allowWriteProbes,
+				WorkflowDiff:           workflowDiff || workflowWrite,
+				WorkflowTokenThreshold: workflowTokenThreshold,
+				AIAudit:                aiAudit,
 				Flags: runtimeFlags{
 					Env:      runtimeStringFlag{Value: derefString(env), Set: flagChanged(cmd, "env")},
 					LogLevel: runtimeStringFlag{Value: derefString(logLevel), Set: flagChanged(cmd, "log-level")},
@@ -373,10 +349,9 @@ func newDoctorCommandWithDeps(configPath *string, env *string, logLevel *string,
 	cmd.Flags().BoolVar(&workflowDiff, "diff", false, "print proposed WORKFLOW.md frontmatter changes for workflow optimization findings")
 	cmd.Flags().BoolVar(&workflowWrite, "write", false, "apply proposed WORKFLOW.md frontmatter changes after confirmation")
 	cmd.Flags().IntVar(&workflowTokenThreshold, "workflow-token-threshold", doctorWorkflowDefaultTokenThreshold, "warn when a WORKFLOW.md prompt body exceeds this estimated token count")
-	cmd.Flags().IntVar(&workflowProposalThreshold, "proposal-threshold", doctorWorkflowProposalDefaultThreshold, "minimum repeated signal count before emitting a governed self-improvement proposal")
-	cmd.Flags().BoolVar(&workflowProposeIssues, "propose-issues", false, "create governed backlog issue proposals for repeated workflow optimization signals")
 	cmd.Flags().BoolVar(&strict, "strict", false, "fail when checks warn or workflow optimization findings exist")
 	cmd.Flags().BoolVar(&startupPreflight, "startup-preflight", false, "limit checks to candidate startup compatibility")
+	cmd.Flags().BoolVar(&aiAudit, "ai", false, "run AI-assisted audit of AGENTS.md, WORKFLOW.md, and model/backend configs")
 	cmd.Flags().StringVar(&projectID, "project", "", "limit project checks to the selected project id")
 	cmd.SetContext(withCommandOutputOptions(context.Background(), commandOutputOptions{
 		lookupEnv: opts.lookupEnv,
@@ -392,6 +367,9 @@ func runDoctor(ctx context.Context, cfg doctorConfig, opts options, deps doctorD
 	}
 	opts = doctorOptions(opts)
 	deps = deps.withDefaults()
+	if cfg.AIAudit && deps.aiHarnessAudit == nil {
+		deps.aiHarnessAudit = defaultDoctorAIHarnessAudit(deps)
+	}
 	timeout := doctorNormalizedTimeout(cfg.CheckTimeout)
 	progressOut := cfg.Output
 
@@ -547,23 +525,6 @@ func runDoctor(ctx context.Context, cfg doctorConfig, opts options, deps doctorD
 				return checkDoctorMeteredBillingAuth(jobCtx, globalConfig, deps, binaryEnvironment)
 			},
 		})
-		jobs = append(jobs, doctorCheckJob{
-			Name: "Lessons",
-			Run: func(jobCtx context.Context) []doctorCheck {
-				return checkDoctorLessonCaptures(jobCtx, globalConfig, deps)
-			},
-		})
-		jobs = append(jobs, doctorCheckJob{
-			Name: "Workflow optimization",
-			Run: func(jobCtx context.Context) []doctorCheck {
-				return []doctorCheck{checkDoctorWorkflowOptimization(jobCtx, resolution, globalConfig, deps, githubToken, doctorWorkflowOptimizationOptions{
-					IncludeDiff:       cfg.WorkflowDiff,
-					ProposalThreshold: cfg.WorkflowProposalThreshold,
-					ProposeIssues:     cfg.WorkflowProposeIssues,
-				})}
-			},
-		})
-
 	}
 	jobs = append(jobs,
 		doctorCheckJob{
@@ -585,39 +546,15 @@ func runDoctor(ctx context.Context, cfg doctorConfig, opts options, deps doctorD
 			},
 		},
 		doctorCheckJob{
-			Name: "SQLite database",
-			Run: func(jobCtx context.Context) []doctorCheck {
-				return []doctorCheck{checkDoctorSQLite(jobCtx, resolution, deps)}
-			},
-		},
-		doctorCheckJob{
-			Name: "Daily budget attribution",
-			Run: func(jobCtx context.Context) []doctorCheck {
-				return []doctorCheck{checkDoctorDailyBudgetAccuracy(jobCtx, resolution, deps, time.Now())}
-			},
-		},
-		doctorCheckJob{
 			Name: "Budget overrides",
 			Run: func(jobCtx context.Context) []doctorCheck {
 				return []doctorCheck{checkDoctorBudgetOverrides(jobCtx, resolution, cfg.ProjectID, time.Now().UTC(), deps)}
 			},
 		},
 		doctorCheckJob{
-			Name: "Backend capacity",
-			Run: func(jobCtx context.Context) []doctorCheck {
-				return []doctorCheck{checkDoctorBackendCapacity(jobCtx, resolution, boot, cfg.ProjectID, deps, time.Now())}
-			},
-		},
-		doctorCheckJob{
 			Name: "Ignored lane signals",
 			Run: func(jobCtx context.Context) []doctorCheck {
 				return []doctorCheck{checkDoctorLaneSignals(jobCtx, boot, cfg.ProjectID, deps)}
-			},
-		},
-		doctorCheckJob{
-			Name: "Fleet staleness",
-			Run: func(jobCtx context.Context) []doctorCheck {
-				return []doctorCheck{checkDoctorFleetStaleness(jobCtx, boot, cfg.ProjectID, deps)}
 			},
 		},
 		doctorCheckJob{
@@ -642,12 +579,6 @@ func runDoctor(ctx context.Context, cfg doctorConfig, opts options, deps doctorD
 			Name: "Dispatch stalls",
 			Run: func(jobCtx context.Context) []doctorCheck {
 				return []doctorCheck{checkDoctorDispatchStalls(jobCtx, boot, cfg.ProjectID, deps)}
-			},
-		},
-		doctorCheckJob{
-			Name: "Artifact gate convergence",
-			Run: func(jobCtx context.Context) []doctorCheck {
-				return []doctorCheck{checkDoctorArtifactGateConvergence(jobCtx, resolution, cfg.ProjectID, deps)}
 			},
 		},
 	)
@@ -897,7 +828,7 @@ func doctorTimeoutDetail(name string, current string, timeout time.Duration, err
 }
 
 func doctorTimeoutHint() string {
-	return "Rerun detent doctor --timeout 30s --port 0; if this repeats, check network access, GitHub availability, local subprocesses, and SQLite locks."
+	return "Rerun detent doctor --timeout 30s --port 0; if this repeats, check network access, GitHub availability and local subprocesses."
 }
 
 func doctorNormalizedTimeout(timeout time.Duration) time.Duration {
@@ -1234,9 +1165,6 @@ func (d doctorDeps) withDefaults() doctorDeps {
 	if d.inspectCaches == nil {
 		d.inspectCaches = defaultInspectCaches
 	}
-	if d.codexStorage == nil {
-		d.codexStorage = defaults.codexStorage
-	}
 	if d.loadWorkflow == nil {
 		d.loadWorkflow = defaults.loadWorkflow
 	}
@@ -1291,12 +1219,6 @@ func (d doctorDeps) withDefaults() doctorDeps {
 	if d.listen == nil {
 		d.listen = defaults.listen
 	}
-	if d.openSQLite == nil {
-		d.openSQLite = defaults.openSQLite
-	}
-	if d.openSQLiteReadOnly == nil {
-		d.openSQLiteReadOnly = defaults.openSQLiteReadOnly
-	}
 	if d.gitWorkTree == nil {
 		d.gitWorkTree = defaults.gitWorkTree
 	}
@@ -1314,9 +1236,6 @@ func (d doctorDeps) withDefaults() doctorDeps {
 	}
 	if d.workflowSourcePolicy == nil {
 		d.workflowSourcePolicy = defaults.workflowSourcePolicy
-	}
-	if d.scheduleOwnership == nil {
-		d.scheduleOwnership = defaults.scheduleOwnership
 	}
 	if d.autoPromoteConnector == nil {
 		d.autoPromoteConnector = defaults.autoPromoteConnector
@@ -1353,7 +1272,6 @@ func defaultDoctorDeps() doctorDeps {
 		resolveCommandInDir:  resolveDoctorCommandInDir,
 		runCommandInDir:      runDoctorCommandInDir,
 		codexInitialize:      probeDoctorCodexInitialize,
-		codexStorage:         checkDoctorCodexStorage,
 		codexAccount:         probeDoctorCodexAccount,
 		httpDo:               defaultDoctorHTTPDo,
 		githubScopes:         defaultGitHubScopes,
@@ -1366,15 +1284,12 @@ func defaultDoctorDeps() doctorDeps {
 		ghAuthToken:          defaultGHAuthToken,
 		ghAuthStatus:         func(ctx context.Context) (string, error) { return defaultCommandRunner(ctx, "gh", "auth", "status") },
 		listen:               net.Listen,
-		openSQLite:           openDoctorSQLite,
-		openSQLiteReadOnly:   openDoctorSQLiteReadOnly,
 		gitWorkTree:          defaultGitWorkTree,
 		gitWorktrees:         defaultDoctorGitWorktrees,
 		gitRemoteURL:         defaultGitRemoteURL,
 		gitLandingCredential: defaultDoctorLandingCredential,
 		gitTracked:           defaultGitTracked,
 		workflowSourcePolicy: defaultDoctorWorkflowSourcePolicy,
-		scheduleOwnership:    defaultDoctorScheduleOwnership,
 		autoPromoteConnector: defaultDoctorAutoPromoteConnector,
 		modelProbe:           defaultDoctorRouteModelProbe,
 		modelCatalogProbe:    defaultDoctorBackendModelCatalogProbe,
@@ -1387,33 +1302,6 @@ func defaultDoctorDeps() doctorDeps {
 func defaultDoctorHTTPDo(req *http.Request) (*http.Response, error) {
 	client := http.Client{Timeout: doctorCommandTimeout}
 	return client.Do(req)
-}
-
-func openDoctorSQLite(ctx context.Context, path string) (doctorStore, error) {
-	if strings.TrimSpace(path) == "" {
-		return nil, errors.New("sqlite path is required")
-	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return nil, fmt.Errorf("create sqlite directory: %w", err)
-	}
-
-	db, err := sql.Open("sqlite", path)
-	if err != nil {
-		return nil, fmt.Errorf("open sqlite database: %w", err)
-	}
-	db.SetMaxOpenConns(1)
-
-	if err := db.PingContext(ctx); err != nil {
-		return nil, doctorSQLitePingError(err, db.Close())
-	}
-	return db, nil
-}
-
-func doctorSQLitePingError(err, closeErr error) error {
-	if closeErr != nil {
-		return fmt.Errorf("ping sqlite database: %w; close sqlite database: %w", err, closeErr)
-	}
-	return fmt.Errorf("ping sqlite database: %w", err)
 }
 
 func resolveDoctorCommandOnPath(pathValue string, executable string) (string, error) {
@@ -1545,65 +1433,6 @@ func runDoctorCommandInDir(ctx context.Context, dir string, environment []string
 	return err
 }
 
-func doctorCommandEnvironment(base []string, overrides []string) []string {
-	return doctorCommandEnvironmentForOS(base, overrides, runtime.GOOS)
-}
-
-func doctorCommandEnvironmentForOS(base []string, overrides []string, goos string) []string {
-	environment := append([]string(nil), base...)
-	for _, override := range overrides {
-		name, _, ok := strings.Cut(override, "=")
-		if !ok {
-			continue
-		}
-		values := doctorEnvironmentValues(environment)
-		if goos == "windows" {
-			values = doctorEnvironmentValuesFolded(environment)
-		}
-		override = name + "=" + os.Expand(strings.TrimPrefix(override, name+"="), func(key string) string {
-			if goos == "windows" {
-				key = strings.ToUpper(key)
-			}
-			return values[key]
-		})
-		filtered := environment[:0]
-		for _, entry := range environment {
-			candidate, _, candidateOK := strings.Cut(entry, "=")
-			matches := candidateOK && candidate == name
-			if goos == "windows" {
-				matches = candidateOK && strings.EqualFold(candidate, name)
-			}
-			if !matches {
-				filtered = append(filtered, entry)
-			}
-		}
-		environment = append(filtered, override)
-	}
-	return environment
-}
-
-func doctorEnvironmentValuesFolded(environment []string) map[string]string {
-	values := make(map[string]string, len(environment))
-	for _, entry := range environment {
-		name, value, ok := strings.Cut(entry, "=")
-		if ok {
-			values[strings.ToUpper(name)] = value
-		}
-	}
-	return values
-}
-
-func doctorEnvironmentValues(environment []string) map[string]string {
-	values := make(map[string]string, len(environment))
-	for _, entry := range environment {
-		name, value, ok := strings.Cut(entry, "=")
-		if ok {
-			values[name] = value
-		}
-	}
-	return values
-}
-
 func doctorEnvironmentValue(environment []string, name string, caseInsensitive bool) string {
 	value := ""
 	for _, entry := range environment {
@@ -1670,18 +1499,15 @@ func defaultGitRemoteURL(ctx context.Context, path string) (string, error) {
 func defaultGitTracked(ctx context.Context, path string) (bool, error) {
 	commandCtx, cancel := context.WithTimeout(ctx, doctorCommandTimeout)
 	defer cancel()
-
-	cmd := exec.CommandContext(commandCtx, "git", "-C", filepath.Dir(path), "ls-files", "--error-unmatch", "--", filepath.Base(path)) // #nosec G204 -- the local workflow path is passed as a git argument, not shell input.
+	cmd := exec.CommandContext(commandCtx, "git")
+	cmd.Args = []string{"git", "-C", filepath.Dir(path), "ls-files", "--error-unmatch", "--", filepath.Base(path)}
 	output, err := cmd.CombinedOutput()
 	if commandCtx.Err() != nil {
 		return false, commandCtx.Err()
 	}
-	if err == nil {
-		return true, nil
-	}
 	var exitErr *exec.ExitError
-	if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
-		return false, nil
+	if err == nil || (errors.As(err, &exitErr) && exitErr.ExitCode() == 1) {
+		return err == nil, nil
 	}
 	if detail := strings.TrimSpace(string(output)); detail != "" {
 		return false, fmt.Errorf("check tracked file: %w: %s", err, detail)

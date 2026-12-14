@@ -1,7 +1,6 @@
 package hubserver
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -14,9 +13,12 @@ import (
 	"testing"
 
 	"github.com/digitaldrywood/detent/internal/billing"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
+	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 )
 
 func TestHostedBillingCheckoutFailures(t *testing.T) {
+	t.Parallel()
 	for _, test := range []struct {
 		name, path string
 		status     int
@@ -120,11 +122,14 @@ func TestHostedBillingCheckoutFailures(t *testing.T) {
 				}
 				var before, after hostedCheckout
 				readIntent := func(intent *hostedCheckout) {
-					var raw string
-					if err := f.service.database.db.QueryRowContext(t.Context(), "SELECT checkout_json FROM hosted_billing_accounts WHERE organization_id=?", "org_browser_preview").Scan(&raw); err != nil {
-						t.Fatal(err)
-					}
-					if err := json.Unmarshal([]byte(raw), intent); err != nil {
+					if err := hubapi.FromFeatureError(f.service.database.plansService().ReadBillingTenant(t.Context(), func(r tenantstore.Reader) error {
+						account, err := r.BillingAccount(t.Context())
+						if err != nil {
+							return err
+						}
+						*intent = hostedCheckout{Key: account.Checkout.Key, PriceID: account.Checkout.PriceID, ExpiresAt: account.Checkout.ExpiresAt, Session: account.Checkout.Session}
+						return nil
+					})); err != nil {
 						t.Fatal(err)
 					}
 				}

@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/digitaldrywood/detent/internal/cli/codexprofile"
 	workflowconfig "github.com/digitaldrywood/detent/internal/config"
 )
 
@@ -21,7 +22,7 @@ func checkDoctorCodexInstructions(id string, cfg workflowconfig.Config, lookupEn
 		if lookupEnv != nil {
 			lookup = func(key string) (string, bool) { value := lookupEnv(key); return value, value != "" }
 		}
-		credential, err := codexCredentialPath(backend.Command, lookup, os.UserHomeDir)
+		credential, err := codexprofile.CredentialPath(backend.Command, lookup, os.UserHomeDir)
 		if err != nil {
 			check.Status = doctorWarn
 			check.Detail = "cannot resolve Codex instruction home: " + err.Error()

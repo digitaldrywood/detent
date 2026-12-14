@@ -12,6 +12,7 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/connector"
+	"github.com/digitaldrywood/detent/internal/runner/workergithub"
 	"github.com/digitaldrywood/detent/internal/securityaudit"
 	"github.com/digitaldrywood/detent/internal/store"
 	"github.com/digitaldrywood/detent/internal/toolcache"
@@ -25,7 +26,7 @@ func TestPreflightCleanupFailurePrecedence(t *testing.T) {
 			t.Fatal("native external fallback created an unrecoverable workspace reservation")
 			return nil, errors.New("unreachable")
 		})
-		process, cleanup, err := prepareAgentProcessRequest(ctx, AgentProcessRequest{Workspace: filepath.Join(t.TempDir(), "missing")}, workerGitHubPolicy{})
+		process, cleanup, err := prepareAgentProcessRequest(ctx, AgentProcessRequest{Workspace: filepath.Join(t.TempDir(), "missing")}, workergithub.Policy{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -45,11 +46,7 @@ func TestPreflightCleanupFailurePrecedence(t *testing.T) {
 			t.Run(name, func(t *testing.T) {
 				t.Parallel()
 				var logs bytes.Buffer
-				journal, err := store.Open(t.Context(), store.Config{Path: filepath.Join(t.TempDir(), "runtime.db")})
-				if err != nil {
-					t.Fatal(err)
-				}
-				t.Cleanup(func() { _ = journal.Close() })
+				journal := &localProcessSessions{processes: make(map[int64]store.WorkerProcess), reaped: make(map[int64]int)}
 				cacheRoot := t.TempDir()
 				cache, err := toolcache.NewManaged(t.Context(), cacheRoot, filepath.Join(cacheRoot, "runtime.db"))
 				if err != nil {
@@ -57,11 +54,18 @@ func TestPreflightCleanupFailurePrecedence(t *testing.T) {
 				}
 				backend := &cleanupFailureBackend{t: t, failCleanup: failCleanup, journal: journal}
 				cfg := config.Default()
-				cfg.Agents.ModelSelection.Preset = new("sol_first")
+				cfg.Agents.ModelSelection = config.ModelSelection{
+					Enabled: new(true),
+					Stages: map[string]config.ModelSelectionStage{
+						RoleCode:          {Model: new("gpt-5.6-sol"), Effort: new("medium")},
+						RoleValidator:     {Model: new("gpt-5.6-sol"), Effort: new("medium")},
+						RoleSecurityAudit: {Effort: new("medium")},
+					},
+				}
 				cfg.Agents.Routes = []config.AgentRoute{{Name: "default", Role: RoleCode, Backend: "codex", Model: "absent", Default: true}}
 				cfg.Gate.Validator.Model = "absent"
 				cfg.Gate.SecurityAudit.Model = "absent"
-				runner, err := NewRunner(Dependencies{
+				runner, err := NewRunner(Dependencies{ProcessSource: emptyProcessSource,
 					BuildCache:        cache,
 					Store:             journal,
 					Workflow:          config.Workflow{Config: cfg},
@@ -79,11 +83,11 @@ func TestPreflightCleanupFailurePrecedence(t *testing.T) {
 				}
 				switch role {
 				case RoleCode:
-					_, err = runner.Run(t.Context(), RunRequest{Issue: issue})
+					_, err = runner.Run(workspace.WithProcessSource(t.Context(), emptyProcessSource), RunRequest{Issue: issue})
 				case RoleValidator:
-					_, err = runner.Validate(t.Context(), testValidatorRequest(issue))
+					_, err = runner.Validate(workspace.WithProcessSource(t.Context(), emptyProcessSource), testValidatorRequest(issue))
 				case RoleSecurityAudit:
-					_, err = runner.Audit(t.Context(), SecurityAuditRequest{
+					_, err = runner.Audit(workspace.WithProcessSource(t.Context(), emptyProcessSource), SecurityAuditRequest{
 						Issue: issue,
 						Snapshot: securityaudit.Snapshot{
 							Repository: "digitaldrywood/detent", PRNumber: 2564,
@@ -129,7 +133,9 @@ type cleanupFailureBackend struct {
 	t             *testing.T
 	failCleanup   bool
 	catalogCalled bool
-	journal       store.Store
+	journal       interface {
+		ListActiveWorkerProcesses(context.Context) ([]store.WorkerProcess, error)
+	}
 }
 
 func (b *cleanupFailureBackend) ListModels(ctx context.Context, process AgentProcessRequest) ([]AgentModel, error) {
@@ -137,7 +143,7 @@ func (b *cleanupFailureBackend) ListModels(ctx context.Context, process AgentPro
 	if b.journal != nil {
 		processes, err := b.journal.ListActiveWorkerProcesses(ctx)
 		if err != nil || len(processes) != 1 || processes[0].Role != store.WorkerProcessRoleHostValidation || processes[0].CleanupPath != process.TempDir {
-			b.t.Fatalf("preflight started without durable scratch reservation: %+v err=%v", processes, err)
+			b.t.Fatalf("preflight started without its session scratch reservation: %+v err=%v", processes, err)
 		}
 	}
 	if b.failCleanup {

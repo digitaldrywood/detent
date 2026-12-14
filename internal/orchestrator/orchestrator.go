@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"net/http"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -12,10 +13,10 @@ import (
 	"github.com/digitaldrywood/detent/internal/activity"
 	workflowconfig "github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/connector"
-	"github.com/digitaldrywood/detent/internal/coordination"
 	"github.com/digitaldrywood/detent/internal/efficiency"
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/hostpressure"
+	"github.com/digitaldrywood/detent/internal/orchestrator/runtimehealth"
 	"github.com/digitaldrywood/detent/internal/policy"
 	"github.com/digitaldrywood/detent/internal/procgroup"
 	"github.com/digitaldrywood/detent/internal/providercapacity"
@@ -23,7 +24,6 @@ import (
 	runpkg "github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/scheduler"
 	"github.com/digitaldrywood/detent/internal/selector"
-	"github.com/digitaldrywood/detent/internal/staleness"
 	"github.com/digitaldrywood/detent/internal/store"
 	"github.com/digitaldrywood/detent/internal/telemetry"
 	"github.com/digitaldrywood/detent/internal/toolcache"
@@ -43,9 +43,6 @@ const (
 	defaultOverloadRetryDelay           = 45 * time.Second
 	defaultContinuationRetry            = time.Second
 	defaultFailureRetryBaseDelay        = 10 * time.Second
-	defaultFailureBreakerSameClassLimit = 5
-	defaultFailureBreakerWindow         = time.Hour
-	defaultFailureBreakerCooldown       = time.Hour
 	maxMergeWorkerRunnerFailures        = 3
 	mergeWorkerCurrentHeadCIWaitTimeout = time.Hour
 
@@ -64,11 +61,12 @@ const (
 )
 
 var (
-	ErrMissingConnector       = errors.New("orchestrator connector is required")
-	ErrSchedulingClaimLost    = errors.New("scheduling claim lost")
-	ErrSchedulingUnavailable  = errors.New("scheduling source unavailable")
-	ErrStopped                = errors.New("orchestrator stopped")
-	ErrCapacityClearQueueFull = errors.New("capacity clear already pending")
+	ErrMissingConnector                = errors.New("orchestrator connector is required")
+	ErrSchedulingClaimLost             = errors.New("scheduling claim lost")
+	ErrSchedulingClaimAwaitingDelivery = errors.New("completion awaits delivery within the current lease")
+	ErrSchedulingUnavailable           = errors.New("scheduling source unavailable")
+	ErrStopped                         = errors.New("orchestrator stopped")
+	ErrCapacityClearQueueFull          = errors.New("capacity clear already pending")
 )
 
 type Config struct {
@@ -98,7 +96,6 @@ type Config struct {
 	OverloadRetryDelay            time.Duration
 	BillingMode                   string
 	RateWindowPacing              workflowconfig.RateWindowPacing
-	FailureBreaker                FailureBreakerConfig
 	Project                       scheduler.ProjectCandidate
 	SchedulingRepository          string
 	Claiming                      ClaimingConfig
@@ -138,8 +135,6 @@ type Config struct {
 	ForgeHost                     string
 	OutputTruncationMaxBytes      int
 	EfficiencyThresholds          efficiency.Thresholds
-	Staleness                     staleness.Config
-	StalenessDelivery             staleness.DeliveryConfig
 	StrandedActiveThreshold       time.Duration
 	DispatchStallThreshold        time.Duration
 	MemoryPressureSomeAvg60Max    float64
@@ -150,12 +145,6 @@ type Config struct {
 	CPUPressureSomeAvg10Max       float64
 	CPUPressureDegradedMaxAgents  int
 	CPUPressurePollInterval       time.Duration
-}
-
-type FailureBreakerConfig struct {
-	SameClassLimit int
-	Window         time.Duration
-	Cooldown       time.Duration
 }
 
 type ClaimingConfig struct {
@@ -174,7 +163,6 @@ type ClaimingConfig struct {
 type SchedulingRequest struct {
 	BeginDiscovery          func(context.Context) (context.Context, context.CancelFunc)
 	LandingCapacity         int
-	NativeLandingBatch      bool
 	DispatchPriorityByState []string
 	DispatchPriorityByLabel []string
 	PrioritizeUnblockers    bool
@@ -186,6 +174,8 @@ type SchedulingRequest struct {
 	CandidateLimit          int
 	AdmissionLimit          int
 	ProviderRequirement     func(context.Context, connector.Issue, []providercapacity.Report) (providercapacity.Requirement, error)
+	LegacyPlanStop          string
+	PlanProviderRequirement func(context.Context, connector.Issue, []providercapacity.Report) (providercapacity.Requirement, error)
 	Policy                  policy.Descriptor
 	ProjectID               string
 	Repository              string
@@ -210,36 +200,33 @@ type candidateChangeWaiter interface {
 }
 
 type Dependencies struct {
-	TrimHostCache        func(context.Context, toolcache.Policy, time.Time) error
-	Connector            connector.Connector
-	Scheduling           SchedulingSource
-	Runner               Runner
-	WorkspaceReaper      WorkspaceReaper
-	WorkflowMetrics      WorkflowMetricsRecorder
-	LaneLedger           store.LaneLedgerStore
-	LaneCoordination     coordination.Store
-	Efficiency           efficiency.Recorder
-	LifecycleExporter    efficiency.LifecycleExporter
-	WorkAttempts         store.WorkAttemptStore
-	MergeRequiredChecks  store.MergeRequiredCheckStore
-	AgentResume          store.AgentResumeStore
-	OrphanSessions       store.OrphanSessionStore
-	ValidatorMemo        store.ValidatorMemoStore
-	SecurityAudits       store.SecurityAuditStore
-	StalenessWarnings    store.StalenessWarningStore
-	Activity             *activity.Broker
-	Release              releasepkg.Coordinator
-	GlobalDispatchGate   scheduler.ProjectDispatchGate
-	DispatchPacer        runpkg.DispatchPacer
-	ReadMemoryPressure   func(context.Context) (hostpressure.Sample, error)
-	ReadIOPressure       func(context.Context) (hostpressure.Sample, error)
-	ReadCPUPressure      func(context.Context) (hostpressure.Sample, error)
-	Now                  func() time.Time
-	Logger               *slog.Logger
-	WorkerProcesses      WorkerProcessStore
-	ReapWorkerProcess    WorkerProcessReapFunc
-	WorkerReapGrace      time.Duration
-	NewStalenessNotifier func(staleness.DeliveryConfig) (staleness.Notifier, error)
+	TrimHostCache       func(context.Context, toolcache.Policy, time.Time) error
+	Connector           connector.Connector
+	Scheduling          SchedulingSource
+	Runner              Runner
+	WorkspaceReaper     WorkspaceReaper
+	WorkflowMetrics     WorkflowMetricsRecorder
+	LaneLedger          store.LaneLedgerStore
+	Efficiency          efficiency.Recorder
+	LifecycleExporter   efficiency.LifecycleExporter
+	WorkAttempts        store.WorkAttemptStore
+	MergeRequiredChecks store.MergeRequiredCheckStore
+	AgentResume         store.AgentResumeStore
+	OrphanSessions      store.OrphanSessionStore
+	ValidatorMemo       store.ValidatorMemoStore
+	SecurityAudits      store.SecurityAuditStore
+	Activity            *activity.Broker
+	Release             releasepkg.Coordinator
+	GlobalDispatchGate  scheduler.ProjectDispatchGate
+	DispatchPacer       runpkg.DispatchPacer
+	ReadMemoryPressure  func(context.Context) (hostpressure.Sample, error)
+	ReadIOPressure      func(context.Context) (hostpressure.Sample, error)
+	ReadCPUPressure     func(context.Context) (hostpressure.Sample, error)
+	Now                 func() time.Time
+	Logger              *slog.Logger
+	WorkerProcesses     WorkerProcessStore
+	ReapWorkerProcess   WorkerProcessReapFunc
+	WorkerReapGrace     time.Duration
 }
 
 type WorkerProcessStore interface {
@@ -273,15 +260,13 @@ type RuntimeUpdate struct {
 }
 
 type Orchestrator struct {
-	nativeLandingBatch  *nativeLandingDispatchBatch
 	cfg                 Config
 	connector           connector.Connector
 	scheduling          SchedulingSource
 	workflowMetrics     WorkflowMetricsRecorder
 	laneLedger          store.LaneLedgerStore
-	laneCoordination    coordination.Store
 	laneWriteMu         sync.Mutex
-	laneWrites          map[string]coordination.LaneWrite
+	laneWrites          map[string]store.LaneWrite
 	laneWriteResults    map[string]string
 	laneWriteOrigin     string
 	laneWriteAction     string
@@ -319,7 +304,6 @@ type Orchestrator struct {
 	securityAuditMu         sync.Mutex
 	securityAuditWG         sync.WaitGroup
 	securityAuditRuns       map[string]struct{}
-	stalenessWarningStore   store.StalenessWarningStore
 	activity                *activity.Broker
 	release                 releasepkg.Coordinator
 	capacityController      runpkg.CapacityController
@@ -338,13 +322,9 @@ type Orchestrator struct {
 	workerProcesses         WorkerProcessStore
 	reapWorkerProcess       WorkerProcessReapFunc
 	workerReapGrace         time.Duration
-	newStalenessNotifier    func(staleness.DeliveryConfig) (staleness.Notifier, error)
 	mergeWorkerLimit        runDurationLimitFactory
 	mergeWorkerStartupTimer mergeWorkerStartupTimerFactory
-	deliverableRecoveryWait func(context.Context, time.Duration) bool
 	heartbeats              *heartbeatManager
-	hydrationSkipStreaks    map[string]int
-	hydrationWarned         bool
 	ownershipStartupLogged  bool
 	dispatchStartMu         sync.Mutex
 	dispatchLifecycleMu     sync.Mutex
@@ -356,12 +336,11 @@ type Orchestrator struct {
 	projectID               string
 	dispatchGateSampleMu    sync.Mutex
 	dispatchGateSamples     map[dispatchGateSampleKey]time.Time
-	ciTriggerLabelMu        sync.Mutex
-	ciTriggerLabelHeads     map[string]ciTriggerLabelHead
 	initialStateReady       chan struct{}
 	initialStatePublished   sync.Once
 	drainRequests           chan drainRequest
 	forceRequests           chan forceRequest
+	interruptRequests       chan interruptRequest
 	recoveryRequests        chan workAttemptRecoveryRequest
 	operatorMoves           chan operatorMoveRequest
 	configUpdates           chan configUpdateRequest
@@ -371,7 +350,6 @@ type Orchestrator struct {
 	credentialChanges       chan backendCredentialChangeRequest
 	trackerClearRequests    chan trackerClearRequest
 	forgeClearRequests      chan forgeClearRequest
-	failureCanaryRequests   chan failureBreakerCanaryRequest
 	stopRequests            chan stopRunRequest
 	modelPermitRequests     chan modelPermitRequest
 	runResults              chan runpkg.Completion
@@ -379,8 +357,6 @@ type Orchestrator struct {
 	validatorCapacityEvents chan validatorCapacityEvent
 	done                    chan struct{}
 	pendingStops            map[string]*pendingStopRun
-	pendingMergeRevocations map[string]mergeRevocation
-	mergeRevocationComments map[string]*mergeRevocationCommentState
 	completedStops          map[string]StopRunResult
 	refreshSeq              atomic.Uint64
 	workerGeneration        atomic.Uint64
@@ -388,7 +364,7 @@ type Orchestrator struct {
 	completionState         atomic.Pointer[State]
 	latestRuntimeState      atomic.Pointer[runtimeState]
 	refreshProgress         atomic.Pointer[telemetry.RefreshProgress]
-	tickWatchdog            *tickWatchdog
+	tickWatchdog            *runtimehealth.TickWatchdog
 
 	workspaceCleanupResults   chan workspaceCleanupResult
 	workspaceCleanupCancel    context.CancelFunc
@@ -428,6 +404,11 @@ type forceRequest struct {
 	ctx   context.Context //nolint:containedctx // ForceQuit carries caller cancellation through the event loop.
 	at    time.Time
 	reply chan error
+}
+
+type interruptRequest struct {
+	reason string
+	reply  chan struct{}
 }
 
 type configUpdateRequest struct {
@@ -472,11 +453,6 @@ type forgeClearReply struct {
 	cleared []ForgeCondition
 }
 
-type failureBreakerCanaryRequest struct {
-	at    time.Time
-	reply chan FailureBreakerCanaryResult
-}
-
 func New(cfg Config, deps Dependencies) (*Orchestrator, error) {
 	cfg = normalizeConfig(cfg)
 	if rollout, ok := deps.WorkflowMetrics.(interface {
@@ -491,7 +467,6 @@ func New(cfg Config, deps Dependencies) (*Orchestrator, error) {
 	if deps.Connector == nil {
 		return nil, ErrMissingConnector
 	}
-	cfg = withNativeLandingLane(cfg, deps.Connector)
 
 	runner := deps.Runner
 	if runner == nil {
@@ -648,10 +623,6 @@ func New(cfg Config, deps Dependencies) (*Orchestrator, error) {
 	if workerReapGrace <= 0 {
 		workerReapGrace = procgroup.DefaultTerminationGrace
 	}
-	newStalenessNotifier := deps.NewStalenessNotifier
-	if newStalenessNotifier == nil {
-		newStalenessNotifier = staleness.NewNotifier
-	}
 	readMemoryPressure := deps.ReadMemoryPressure
 	if readMemoryPressure == nil {
 		readMemoryPressure = hostpressure.ReadMemory
@@ -683,7 +654,6 @@ func New(cfg Config, deps Dependencies) (*Orchestrator, error) {
 		scheduling:          deps.Scheduling,
 		workflowMetrics:     deps.WorkflowMetrics,
 		laneLedger:          laneLedger,
-		laneCoordination:    deps.LaneCoordination,
 		efficiency:          deps.Efficiency,
 		lifecycleExporter:   deps.LifecycleExporter,
 		workAttempts:        deps.WorkAttempts,
@@ -708,13 +678,11 @@ func New(cfg Config, deps Dependencies) (*Orchestrator, error) {
 		validatorMemo:           validatorMemo,
 		securityAuditStore:      securityAuditStore,
 		securityAuditRuns:       map[string]struct{}{},
-		stalenessWarningStore:   deps.StalenessWarnings,
 		activity:                deps.Activity,
 		release:                 deps.Release,
 		workerProcesses:         workerProcesses,
 		reapWorkerProcess:       reapWorkerProcess,
 		workerReapGrace:         workerReapGrace,
-		newStalenessNotifier:    newStalenessNotifier,
 		projectID:               cfg.Project.ID,
 		capacityController:      capacityController,
 		providerCapacity:        providerCapacity,
@@ -730,10 +698,10 @@ func New(cfg Config, deps Dependencies) (*Orchestrator, error) {
 		githubRESTBudgetProbes:  map[string]time.Time{},
 		now:                     now,
 		dispatchGateSamples:     map[dispatchGateSampleKey]time.Time{},
-		ciTriggerLabelHeads:     map[string]ciTriggerLabelHead{},
 		initialStateReady:       make(chan struct{}),
 		drainRequests:           make(chan drainRequest),
 		forceRequests:           make(chan forceRequest),
+		interruptRequests:       make(chan interruptRequest),
 		recoveryRequests:        make(chan workAttemptRecoveryRequest),
 		operatorMoves:           make(chan operatorMoveRequest),
 		configUpdates:           make(chan configUpdateRequest),
@@ -743,7 +711,6 @@ func New(cfg Config, deps Dependencies) (*Orchestrator, error) {
 		credentialChanges:       make(chan backendCredentialChangeRequest),
 		trackerClearRequests:    make(chan trackerClearRequest),
 		forgeClearRequests:      make(chan forgeClearRequest),
-		failureCanaryRequests:   make(chan failureBreakerCanaryRequest),
 		stopRequests:            make(chan stopRunRequest),
 		modelPermitRequests:     make(chan modelPermitRequest),
 		runResults:              make(chan runpkg.Completion, max(cfg.MaxConcurrentAgents, 1)),
@@ -751,25 +718,20 @@ func New(cfg Config, deps Dependencies) (*Orchestrator, error) {
 		validatorCapacityEvents: make(chan validatorCapacityEvent, max(cfg.MaxConcurrentAgents, 1)),
 		done:                    make(chan struct{}),
 		pendingStops:            map[string]*pendingStopRun{},
-		pendingMergeRevocations: map[string]mergeRevocation{},
-		mergeRevocationComments: map[string]*mergeRevocationCommentState{},
 		completedStops:          map[string]StopRunResult{},
-		tickWatchdog:            newTickWatchdog(cfg.Project.ID, cfg.PollInterval, logger),
+		tickWatchdog:            runtimehealth.NewTickWatchdog(cfg.Project.ID, cfg.PollInterval, logger),
 	}
 	orchestrator.setLocalIntakeDisabled(cfg.LocalIntakeDisabled)
 	orchestrator.heartbeats = newHeartbeatManager(cfg, deps.Connector, deps.WorkAttempts, now, logger, deps.Scheduling)
 	return orchestrator, nil
 }
 
-type ciTriggerLabelHead struct {
-	HeadSHA string
-	Pending bool
-}
-
 func (o *Orchestrator) Run(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	ctx, stopRun := context.WithCancel(ctx)
+	defer stopRun()
 	o.globalDispatchReady = make(chan struct{}, 1)
 	o.globalDispatchPending = make(map[string]pendingGlobalDispatch)
 	defer o.cancelPendingGlobalDispatches()
@@ -824,17 +786,20 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 
 	state := newState(o.cfg)
 	defer o.stopWorkspaceCleanup()
-	defer o.validatorWG.Wait()
-	defer o.securityAuditWG.Wait()
-	defer o.releaseRunningSlots(&state)
+	defer func() {
+		stopRun()
+		stopHeartbeats()
+		<-heartbeatsDone
+		o.releaseShutdownClaims(ctx, &state)
+	}()
 	o.startTick(&state, time.Now())
 	o.publishState(ctx, &state)
-	recoveryTiming := newRefreshTiming(o.logger, o.cfg.Project.ID, false)
-	recoveryTiming.message = "project startup recovery timing"
-	recoveryTiming.progress = &o.refreshProgress
-	recoveryTiming.next("recovery")
+	recoveryTiming := runtimehealth.NewRefreshTiming(o.logger, o.cfg.Project.ID, false)
+	recoveryTiming.SetMessage("project startup recovery timing")
+	recoveryTiming.SetProgress(&o.refreshProgress)
+	recoveryTiming.Next("recovery")
 	o.recoverDurableWorkAttempts(ctx, &state, time.Now())
-	recoveryTiming.log(ctx, ctx.Err() == nil, &state)
+	logRefreshTiming(ctx, recoveryTiming, ctx.Err() == nil, &state)
 	o.publishState(ctx, &state)
 	if err := ctx.Err(); err != nil {
 		return err
@@ -900,16 +865,6 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 		case request := <-o.forgeClearRequests:
 			state.syncWorkerProgress()
 			request.reply <- forgeClearReply{cleared: o.clearForgeAvailability(&state, request.host, request.at)}
-		case request := <-o.failureCanaryRequests:
-			state.syncWorkerProgress()
-			result := o.requestProjectFailureBreakerCanary(&state, request.at)
-			request.reply <- result
-			if result.Requested {
-				o.startTick(&state, time.Now())
-				o.tick(ctx, &state, request.at)
-				o.finishTick(ctx, &state)
-				resetTicker(ticker, state.PollInterval)
-			}
 		case request := <-o.stopRequests:
 			state.syncWorkerProgress()
 			before := len(state.Running)
@@ -962,6 +917,15 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 			o.publishState(ctx, &state)
 			request.reply <- err
 			continue
+		case request := <-o.interruptRequests:
+			state.syncWorkerProgress()
+			for _, issueID := range sortedKeys(state.Running) {
+				o.cancelRunning(&state, issueID, request.reason)
+			}
+			o.cancelValidatorRuns(request.reason)
+			o.publishState(ctx, &state)
+			request.reply <- struct{}{}
+			continue
 		case request := <-o.recoveryRequests:
 			state.syncWorkerProgress()
 			before := len(state.Running)
@@ -994,11 +958,8 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 		case update := <-o.configUpdates:
 			o.cancelPendingGlobalDispatches()
 			state.syncWorkerProgress()
-			previousCapacity := state.MaxConcurrentAgents
 			o.applyRuntimeUpdate(&state, update.update, ticker)
-			if state.MaxConcurrentAgents > previousCapacity {
-				o.refillProjectSlots(ctx, &state, o.clockNow())
-			}
+			o.refillProjectSlots(ctx, &state, o.clockNow())
 			o.finishTick(ctx, &state)
 			update.reply <- struct{}{}
 		}
@@ -1139,31 +1100,6 @@ func (o *Orchestrator) ClearTrackerAvailability(ctx context.Context) ([]TrackerC
 		return nil, ErrStopped
 	case reply := <-request.reply:
 		return reply.cleared, nil
-	}
-}
-
-func (o *Orchestrator) RequestProjectFailureBreakerCanary(ctx context.Context) (FailureBreakerCanaryResult, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	request := failureBreakerCanaryRequest{
-		at:    o.clockNow(),
-		reply: make(chan FailureBreakerCanaryResult, 1),
-	}
-	select {
-	case <-ctx.Done():
-		return FailureBreakerCanaryResult{}, ctx.Err()
-	case <-o.done:
-		return FailureBreakerCanaryResult{}, ErrStopped
-	case o.failureCanaryRequests <- request:
-	}
-	select {
-	case <-ctx.Done():
-		return FailureBreakerCanaryResult{}, ctx.Err()
-	case <-o.done:
-		return FailureBreakerCanaryResult{}, ErrStopped
-	case result := <-request.reply:
-		return result, nil
 	}
 }
 
@@ -1425,6 +1361,55 @@ func (o *Orchestrator) ForceQuit(ctx context.Context) error {
 	}
 }
 
+func (o *Orchestrator) InterruptRunning(ctx context.Context, reason string) error {
+	if o == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	request := interruptRequest{
+		reason: firstNonBlank(reason, "orchestrator.interrupt_running"),
+		reply:  make(chan struct{}, 1),
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-o.done:
+		return ErrStopped
+	case o.interruptRequests <- request:
+	}
+
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-o.done:
+		return ErrStopped
+	case <-request.reply:
+		return nil
+	}
+}
+
+func (o *Orchestrator) cancelValidatorRuns(reason string) {
+	o.validatorMu.Lock()
+	cancels := make([]func(), 0, len(o.validatorRuns))
+	for key, running := range o.validatorRuns {
+		if running.stop != nil {
+			stop := running.stop
+			cancels = append(cancels, func() { stop(runpkg.NewCancellationCause(context.Canceled, reason)) })
+		} else if running.cancel != nil {
+			cancels = append(cancels, running.cancel)
+		}
+		running.cancel = nil
+		running.stop = nil
+		o.validatorRuns[key] = running
+	}
+	o.validatorMu.Unlock()
+	for _, cancel := range cancels {
+		cancel()
+	}
+}
+
 func (o *Orchestrator) BeginDrain() {
 	if o == nil {
 		return
@@ -1545,7 +1530,6 @@ func (o *Orchestrator) applyRuntimeUpdate(state *State, update RuntimeUpdate, ti
 	if update.Connector != nil {
 		o.connector = update.Connector
 	}
-	cfg = withNativeLandingLane(cfg, o.connector)
 	o.setLocalIntakeDisabled(cfg.LocalIntakeDisabled)
 	o.cfg = cfg
 	now := time.Now
@@ -1553,7 +1537,6 @@ func (o *Orchestrator) applyRuntimeUpdate(state *State, update RuntimeUpdate, ti
 		now = o.now
 	}
 	updatedAt := now()
-	o.reloadProjectFailureBreaker(state, cfg.FailureBreaker, updatedAt)
 	o.heartbeats.configure(cfg, o.connector, o.workAttempts)
 	if update.ReplaceRelease {
 		o.release = update.Release
@@ -1646,34 +1629,174 @@ func (o *Orchestrator) forceQuit(ctx context.Context, state *State, now time.Tim
 }
 
 func (o *Orchestrator) abandonClaim(ctx context.Context, issueID string) error {
+	return o.abandonClaimWithReason(ctx, issueID, "orchestrator_release")
+}
+
+func (o *Orchestrator) abandonClaimWithReason(ctx context.Context, issueID string, reason string) error {
 	if o.scheduling != nil {
-		err := o.scheduling.ReleaseClaim(ctx, issueID, "orchestrator_release")
-		if err == nil || errors.Is(err, runpkg.ErrExecutionAuthorityUnavailable) || errors.Is(err, ErrSchedulingClaimLost) {
+		err := o.scheduling.ReleaseClaim(ctx, issueID, firstNonBlank(reason, "orchestrator_release"))
+		if claimReleaseSettled(err) {
 			o.heartbeats.remove(issueID)
 		}
 		return err
 	}
-	if !o.cfg.Claiming.Enabled || strings.TrimSpace(o.cfg.Claiming.LeaseField) == "" {
-		return nil
-	}
-	if strings.TrimSpace(issueID) == "" || o.connector == nil {
-		return nil
-	}
 	o.heartbeats.remove(issueID)
-	if err := o.connector.SetField(ctx, issueID, o.cfg.Claiming.LeaseField, ""); err != nil {
-		if o.logger != nil {
-			o.logger.Warn("abandon claim lease failed", "issue_id", issueID, "error", err)
-		}
-		return err
-	}
 	return nil
 }
 
+const maxPendingClaimReleaseRetriesPerTick = 4
+
+func claimReleaseSettled(err error) bool {
+	if err == nil || errors.Is(err, runpkg.ErrExecutionAuthorityUnavailable) || errors.Is(err, ErrSchedulingClaimLost) {
+		return true
+	}
+	var rejection interface{ CompletionRejected() }
+	if errors.As(err, &rejection) {
+		return true
+	}
+	var statusErr interface{ HTTPStatusCode() int }
+	if errors.As(err, &statusErr) {
+		code := statusErr.HTTPStatusCode()
+		if code >= http.StatusBadRequest && code < http.StatusInternalServerError && code != http.StatusRequestTimeout && code != http.StatusConflict && code != http.StatusTooManyRequests {
+			return true
+		}
+	}
+	return false
+}
+
+func (o *Orchestrator) retainPendingClaimRelease(state *State, issue connector.Issue, issueID string, reason string) {
+	o.heartbeats.remove(issueID)
+	if state == nil || strings.TrimSpace(issueID) == "" {
+		return
+	}
+	if state.pendingClaimReleases == nil {
+		state.pendingClaimReleases = map[string]pendingClaimRelease{}
+	}
+	existing := state.pendingClaimReleases[issueID]
+	if strings.TrimSpace(issue.ID) == "" {
+		issue = existing.Issue
+	}
+	state.pendingClaimReleases[issueID] = pendingClaimRelease{
+		Issue:  cloneIssue(issue),
+		Reason: firstNonBlank(reason, existing.Reason, "orchestrator_release"),
+	}
+}
+
+func (o *Orchestrator) releaseClaimWithRetry(ctx context.Context, state *State, issue connector.Issue, issueID string, reason string) error {
+	if state != nil {
+		delete(state.Claimed, issueID)
+	}
+	err := o.abandonClaimWithReason(ctx, issueID, reason)
+	if claimReleaseSettled(err) {
+		if state != nil {
+			delete(state.pendingClaimReleases, issueID)
+		}
+		return err
+	}
+	o.retainPendingClaimRelease(state, issue, issueID, reason)
+	return err
+}
+
+func (o *Orchestrator) retryPendingClaimReleases(ctx context.Context, state *State, now time.Time) {
+	if state == nil || len(state.pendingClaimReleases) == 0 {
+		return
+	}
+	keys := sortedKeys(state.pendingClaimReleases)
+	start := 0
+	if state.pendingClaimReleaseCursor != "" {
+		for index, key := range keys {
+			if key > state.pendingClaimReleaseCursor {
+				start = index
+				break
+			}
+		}
+	}
+	attempted := 0
+	for offset := range keys {
+		if ctx.Err() != nil || attempted >= maxPendingClaimReleaseRetriesPerTick {
+			return
+		}
+		issueID := keys[(start+offset)%len(keys)]
+		pending, ok := state.pendingClaimReleases[issueID]
+		if !ok {
+			continue
+		}
+		if _, claimed := state.Claimed[issueID]; claimed {
+			continue
+		}
+		if _, running := state.Running[issueID]; running {
+			continue
+		}
+		if _, deferred := state.deferredCompletions[issueID]; deferred {
+			continue
+		}
+		attempted++
+		state.pendingClaimReleaseCursor = issueID
+		err := o.abandonClaimWithReason(ctx, issueID, pending.Reason)
+		if claimReleaseSettled(err) {
+			delete(state.pendingClaimReleases, issueID)
+			if o.logger != nil {
+				o.logger.Info("pending claim release settled", "issue_id", issueID, "identifier", pending.Issue.Identifier)
+			}
+			continue
+		}
+		if o.logger != nil {
+			o.logger.Warn("pending claim release retry failed", "issue_id", issueID, "identifier", pending.Issue.Identifier, "error", err)
+		}
+		recordStateEvent(state, telemetry.ActivityEvent{
+			At:      now,
+			Event:   "claim_release_retry_failed",
+			Message: "pending claim lease release retry failed for " + issueLabel(pending.Issue) + ": " + err.Error(),
+		})
+		if errors.Is(err, context.DeadlineExceeded) {
+			return
+		}
+	}
+}
+
+func (o *Orchestrator) releaseShutdownClaims(ctx context.Context, state *State) {
+	claims := make(map[string]struct{}, state.UnsettledWork())
+	for issueID := range state.Claimed {
+		claims[issueID] = struct{}{}
+	}
+	for issueID := range state.deferredCompletions {
+		claims[issueID] = struct{}{}
+	}
+	for issueID := range state.pendingClaimReleases {
+		claims[issueID] = struct{}{}
+	}
+	for issueID := range state.Running {
+		claims[issueID] = struct{}{}
+		cancelRunning(state, issueID, "orchestrator.shutdown")
+	}
+	for issueID, running := range state.Running {
+		if running.done == nil {
+			continue
+		}
+		<-running.done
+		o.heartbeats.remove(issueID)
+	}
+	o.supervisor.Wait()
+	o.releaseRunningSlots(state)
+	o.validatorWG.Wait()
+	o.securityAuditWG.Wait()
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), heartbeatOperationTimeout)
+	defer cancel()
+	for issueID := range claims {
+		reason := ""
+		if pending, ok := state.pendingClaimReleases[issueID]; ok {
+			reason = pending.Reason
+		}
+		if err := o.abandonClaimWithReason(ctx, issueID, reason); err != nil {
+			o.logger.Warn("release shutdown claim failed", "issue_id", issueID, "error", err)
+		}
+	}
+}
+
 func (o *Orchestrator) cleanupDrainedRun(ctx context.Context, state *State, issueID string) {
-	if err := o.abandonClaim(ctx, issueID); err != nil && o.logger != nil {
+	if err := o.releaseClaimWithRetry(ctx, state, state.Claimed[issueID].Issue, issueID, "orchestrator_release"); err != nil && o.logger != nil {
 		o.logger.Warn("abandon completed drain claim failed", "issue_id", issueID, "error", err)
 	}
-	delete(state.Claimed, issueID)
 	delete(state.Retry, issueID)
 	delete(state.BudgetRefusals, issueID)
 	delete(state.PriorAttempts, issueID)

@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"path"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -76,12 +78,28 @@ func nativeProjectBehavior(cfg Config) nativeBehavior {
 	behavior.Agent.MaxConcurrentAgentsByState = nil
 	behavior.Agent.RateWindowPacing = RateWindowPacing{}
 	behavior.Agent.Shutdown = Shutdown{}
-	behavior.Agent.Lessons.Path = ""
-	behavior.Agent.Knowledge.Sources = nil
-	behavior.Agent.Knowledge.Configured = false
-	behavior.Agent.Skills.Path = ""
-	behavior.Agent.Budget.PricingPath = ""
-	behavior.Budget.PricingPath = ""
+	if cleaned, ok := sanitizeNativeRepoPath(cfg.Agent.Lessons.Path); ok {
+		behavior.Agent.Lessons.Path = cleaned
+	} else {
+		behavior.Agent.Lessons.Path = defaultLessons().Path
+	}
+	behavior.Agent.Knowledge.Sources = sanitizeNativeKnowledgeSources(cfg.Agent.Knowledge.Sources)
+	behavior.Agent.Knowledge.Configured = cfg.Agent.Knowledge.Configured && len(behavior.Agent.Knowledge.Sources) > 0
+	if cleaned, ok := sanitizeNativeRepoPath(cfg.Agent.Skills.Path); ok {
+		behavior.Agent.Skills.Path = cleaned
+	} else {
+		behavior.Agent.Skills.Path = defaultSkills().Path
+	}
+	if cleaned, ok := sanitizeNativeRepoPath(cfg.Agent.Budget.PricingPath); ok {
+		behavior.Agent.Budget.PricingPath = cleaned
+	} else {
+		behavior.Agent.Budget.PricingPath = defaultBudget().PricingPath
+	}
+	if cleaned, ok := sanitizeNativeRepoPath(cfg.Budget.PricingPath); ok {
+		behavior.Budget.PricingPath = cleaned
+	} else {
+		behavior.Budget.PricingPath = defaultBudget().PricingPath
+	}
 	behavior.ExtraNetworkDomains = slices.Clone(behavior.ExtraNetworkDomains)
 	slices.Sort(behavior.ExtraNetworkDomains)
 	behavior.ExtraNetworkDomains = slices.Compact(behavior.ExtraNetworkDomains)
@@ -89,6 +107,53 @@ func nativeProjectBehavior(cfg Config) nativeBehavior {
 		behavior.ExtraNetworkDomains = nil
 	}
 	return behavior
+}
+
+func SanitizeNativeRepoPath(raw string) (string, bool) {
+	return sanitizeNativeRepoPath(raw)
+}
+
+func sanitizeNativeRepoPath(raw string) (string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || trimmed == "~" || strings.HasPrefix(trimmed, "~/") || strings.HasPrefix(trimmed, `~\`) {
+		return "", false
+	}
+	if filepath.IsAbs(trimmed) || strings.HasPrefix(trimmed, "/") || strings.HasPrefix(trimmed, `\`) {
+		return "", false
+	}
+	if len(trimmed) >= 2 && trimmed[1] == ':' && ((trimmed[0] >= 'a' && trimmed[0] <= 'z') || (trimmed[0] >= 'A' && trimmed[0] <= 'Z')) {
+		return "", false
+	}
+	slashPath := strings.ReplaceAll(trimmed, `\`, "/")
+	if strings.Contains(slashPath, "://") {
+		return "", false
+	}
+	cleaned := path.Clean(slashPath)
+	if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") || strings.HasPrefix(cleaned, "/") || !filepath.IsLocal(cleaned) {
+		return "", false
+	}
+	return cleaned, true
+}
+
+func sanitizeNativeKnowledgeSources(sources []KnowledgeSource) []KnowledgeSource {
+	if len(sources) == 0 {
+		return nil
+	}
+	sanitized := make([]KnowledgeSource, 0, len(sources))
+	for _, source := range sources {
+		cleaned, ok := sanitizeNativeRepoPath(source.Path)
+		if !ok {
+			continue
+		}
+		sanitized = append(sanitized, KnowledgeSource{
+			Name: strings.Join(strings.Fields(source.Name), " "),
+			Path: cleaned,
+		})
+	}
+	if len(sanitized) == 0 {
+		return nil
+	}
+	return sanitized
 }
 
 func (b nativeBehavior) apply(local Config) Config {
@@ -102,13 +167,29 @@ func (b nativeBehavior) apply(local Config) Config {
 	local.Agent.MaxConcurrentAgents = agent.MaxConcurrentAgents
 	local.Agent.MaxConcurrentAgentsByState = agent.MaxConcurrentAgentsByState
 	local.Agent.RateWindowPacing, local.Agent.Shutdown = agent.RateWindowPacing, agent.Shutdown
-	local.Agent.Lessons.Path = agent.Lessons.Path
-	local.Agent.Knowledge.Sources, local.Agent.Knowledge.Configured = agent.Knowledge.Sources, agent.Knowledge.Configured
-	local.Agent.Skills.Path = agent.Skills.Path
-	local.Agent.Budget.PricingPath = agent.Budget.PricingPath
-	pricingPath := local.Budget.PricingPath
+	if cleaned, ok := sanitizeNativeRepoPath(b.Agent.Lessons.Path); ok {
+		local.Agent.Lessons.Path = cleaned
+	} else {
+		local.Agent.Lessons.Path = defaultLessons().Path
+	}
+	local.Agent.Knowledge.Sources = sanitizeNativeKnowledgeSources(b.Agent.Knowledge.Sources)
+	local.Agent.Knowledge.Configured = b.Agent.Knowledge.Configured && len(local.Agent.Knowledge.Sources) > 0
+	if cleaned, ok := sanitizeNativeRepoPath(b.Agent.Skills.Path); ok {
+		local.Agent.Skills.Path = cleaned
+	} else {
+		local.Agent.Skills.Path = defaultSkills().Path
+	}
+	if cleaned, ok := sanitizeNativeRepoPath(b.Agent.Budget.PricingPath); ok {
+		local.Agent.Budget.PricingPath = cleaned
+	} else {
+		local.Agent.Budget.PricingPath = defaultBudget().PricingPath
+	}
 	local.Gate, local.Plan, local.Budget = b.Gate, b.Plan, b.Budget
-	local.Budget.PricingPath = pricingPath
+	if cleaned, ok := sanitizeNativeRepoPath(b.Budget.PricingPath); ok {
+		local.Budget.PricingPath = cleaned
+	} else {
+		local.Budget.PricingPath = defaultBudget().PricingPath
+	}
 	local.Budget.perDayMaxUSDConfigured, local.Budget.perIssueMaxUSDConfigured = b.BudgetDayConfigured, b.BudgetIssueConfigured
 	local.Agent.Budget.perDayMaxUSDConfigured, local.Agent.Budget.perIssueMaxUSDConfigured = b.AgentBudgetDayConfigured, b.AgentBudgetIssueConfigured
 	local.Release, local.Operator, local.BacklogAdmission = b.Release, b.Operator, b.BacklogAdmission
@@ -130,7 +211,7 @@ func (b nativeBehavior) apply(local Config) Config {
 
 func resolveNativePolicy(workflow Workflow) (policy.Descriptor, error) {
 	if workflow.DefinitionSources != nil {
-		sources, err := nativeAuthoredSources(*workflow.DefinitionSources, workflow.Authored.Version)
+		sources, err := nativeAuthoredSources(*workflow.DefinitionSources, workflow.Authored.Version, false)
 		if err != nil {
 			return policy.Descriptor{}, err
 		}
@@ -184,6 +265,9 @@ func ApplyNativePolicy(workflow Workflow, descriptor policy.Descriptor) (Workflo
 		if err != nil {
 			return Workflow{}, err
 		}
+		if err := validateLocalPolicySnapshot(workflow, descriptor); err != nil {
+			return Workflow{}, err
+		}
 		return applyAuthoredNativePolicy(workflow, shared)
 	}
 	if descriptor.Configuration == nil {
@@ -223,6 +307,33 @@ func ApplyNativePolicy(workflow Workflow, descriptor policy.Descriptor) (Workflo
 	return workflow, nil
 }
 
+func validateLocalPolicySnapshot(workflow Workflow, descriptor policy.Descriptor) error {
+	if workflow.DefinitionSources == nil || descriptor.Authored == nil || len(descriptor.Authored.Files) == 0 {
+		return nil
+	}
+	local, err := nativeAuthoredSources(*workflow.DefinitionSources, NativePolicyCanonicalizationVersion, true)
+	if err != nil {
+		return err
+	}
+	approved, err := nativeAuthoredSources(sourcesFromAuthoredFiles(descriptor.Authored.Files), NativePolicyCanonicalizationVersion, true)
+	if err != nil {
+		return err
+	}
+	if local.HasLocalWorkflow && !bytes.Equal(local.LocalWorkflow, approved.LocalWorkflow) || local.HasLocalConfig && !bytes.Equal(local.LocalConfig, approved.LocalConfig) {
+		return errors.New("policy_mismatch: machine-local policy differs from approved inputs")
+	}
+	if !local.HasLocalWorkflow && approved.HasLocalWorkflow {
+		document, err := splitProjectWorkflow(approved.LocalWorkflow)
+		if err != nil {
+			return err
+		}
+		if strings.TrimSpace(string(document.prompt)) != "" {
+			return errors.New("policy_mismatch: approved machine-local instructions are unavailable")
+		}
+	}
+	return nil
+}
+
 func applyAuthoredNativePolicy(workflow, shared Workflow) (Workflow, error) {
 	localPrompt, err := nativeMachinePrompt(workflow)
 	if err != nil {
@@ -242,7 +353,7 @@ func nativeMachinePrompt(workflow Workflow) (string, error) {
 	if workflow.machinePrompt != "" {
 		return workflow.machinePrompt, nil
 	}
-	if workflow.DefinitionSources != nil && workflow.DefinitionSources.HasLocalWorkflow {
+	if workflow.DefinitionSources != nil && workflow.DefinitionSources.HasLocalWorkflow && !workflow.DefinitionSources.localDigestOnly {
 		local, err := splitProjectWorkflow(workflow.DefinitionSources.LocalWorkflow)
 		if err != nil {
 			return "", fmt.Errorf("parse machine workflow instructions: %w", err)
@@ -312,10 +423,25 @@ func resolveAuthoredNativePolicy(descriptor policy.Descriptor) (Workflow, policy
 		return Workflow{}, policy.Descriptor{}, errors.New("policy_mismatch: authored inputs do not match their digests")
 	}
 	authored.Files = authoredSourceFiles(sources)
-	shared, err := ParseHistoricalProjectDefinition(sources)
+	parseSources := sources
+	if sources.HasLocalWorkflow {
+		document, err := splitProjectWorkflow(sources.LocalWorkflow)
+		if err != nil {
+			return Workflow{}, policy.Descriptor{}, err
+		}
+		if prompt := strings.TrimSpace(string(document.prompt)); prompt != "" {
+			if err := validateLocalWorkflowDigest(prompt); err != nil {
+				return Workflow{}, policy.Descriptor{}, err
+			}
+		}
+		document.prompt = nil
+		parseSources.LocalWorkflow = legacyWorkflowBytes(document)
+	}
+	shared, err := ParseHistoricalProjectDefinition(parseSources)
 	if err != nil {
 		return Workflow{}, policy.Descriptor{}, err
 	}
+	shared.DefinitionSources = &sources
 	shared.Config = shared.Config.ForNativeTracker()
 	shared.Authored = authored
 	shared.Definition = ProjectDefinition{}

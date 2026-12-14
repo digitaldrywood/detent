@@ -3,8 +3,12 @@ package procgroup
 import (
 	"context"
 	"errors"
+	"os"
 	"os/exec"
+	"syscall"
 	"time"
+
+	"github.com/digitaldrywood/detent/internal/shell"
 )
 
 const DefaultTerminationGrace = 250 * time.Millisecond
@@ -20,6 +24,11 @@ type Identity struct {
 	StartedAt time.Time
 }
 
+type GroupMember struct {
+	Identity
+	ParentPID int
+}
+
 type TerminationOutcome string
 
 type Observation struct {
@@ -28,6 +37,7 @@ type Observation struct {
 	Alive        bool
 	Stale        bool
 	ProcessCount int
+	ChildCount   int
 	RSSBytes     int64
 }
 
@@ -38,11 +48,23 @@ const (
 	TerminationOutcomeStaleIdentity TerminationOutcome = "stale_identity"
 )
 
+func ReapedGroupSignalError(state *os.ProcessState, groupID int, err error) error {
+	if errors.Is(err, syscall.EPERM) && groupID > 0 && state != nil &&
+		state.Pid() == groupID && reapedProcessGroupEmpty(groupID) {
+		return nil
+	}
+	return err
+}
+
 func Inspect(cmd *exec.Cmd) (Identity, error) {
 	if cmd == nil || cmd.Process == nil || cmd.Process.Pid <= 0 {
 		return Identity{}, ErrProcessNotRunning
 	}
 	return inspectProcess(cmd.Process.Pid)
+}
+
+func InspectPID(pid int) (Identity, error) {
+	return inspectProcess(pid)
 }
 
 func Alive(identity Identity) (bool, error) {
@@ -74,4 +96,85 @@ func sameIdentity(current Identity, recorded Identity) bool {
 	return current.PID == recorded.PID &&
 		(recorded.GroupID <= 0 || current.GroupID == recorded.GroupID) &&
 		!recorded.StartedAt.IsZero() && current.StartedAt.Equal(recorded.StartedAt)
+}
+
+type startAcknowledgementKey struct{}
+
+func WithStartAcknowledgement(ctx context.Context, acknowledge func(Identity) error) context.Context {
+	return context.WithValue(ctx, startAcknowledgementKey{}, acknowledge)
+}
+
+func StartAuthorized(ctx context.Context, cmd *exec.Cmd) error {
+	acknowledge, ok := ctx.Value(startAcknowledgementKey{}).(func(Identity) error)
+	if !ok || acknowledge == nil {
+		if shell.HasCommandStarter(ctx) {
+			return errors.New("native process requires a launch acknowledgement")
+		}
+		return Start(cmd)
+	}
+	return startAcknowledged(cmd, func(identity Identity) error {
+		if err := ctx.Err(); err != nil {
+			return context.Cause(ctx)
+		}
+		if err := acknowledge(identity); err != nil {
+			return err
+		}
+		return context.Cause(ctx)
+	})
+}
+
+type launchRollbackError struct {
+	launch  error
+	cleanup error
+}
+
+func (e launchRollbackError) Error() string   { return errors.Join(e.launch, e.cleanup).Error() }
+func (e launchRollbackError) Unwrap() []error { return []error{e.launch, e.cleanup} }
+
+func StartRollbackCleanup(err error) error {
+	var rollback launchRollbackError
+	if errors.As(err, &rollback) {
+		return rollback.cleanup
+	}
+	return nil
+}
+
+func StartLocalInspection(ctx context.Context, cmd *exec.Cmd) (func() error, error) {
+	Configure(ctx, cmd)
+	if err := Start(cmd); err != nil {
+		return nil, err
+	}
+	return func() error { return Wait(cmd) }, nil
+}
+
+func StartOwned(ctx context.Context, cmd *exec.Cmd) (func() error, error) {
+	Configure(ctx, cmd)
+	var identity Identity
+	launch := WithStartAcknowledgement(ctx, func(observed Identity) error {
+		identity = observed
+		return nil
+	})
+	if err := StartAuthorized(launch, cmd); err != nil {
+		return nil, err
+	}
+	return func() error {
+		runErr, cleanupErr := WaitOwned(ctx, cmd, identity)
+		if errors.Is(runErr, exec.ErrWaitDelay) && ctx.Err() == nil {
+			runErr = nil
+		}
+		return errors.Join(runErr, cleanupErr)
+	}, nil
+}
+
+func RunOwned(ctx context.Context, cmd *exec.Cmd) (error, error) {
+	Configure(ctx, cmd)
+	var identity Identity
+	launch := WithStartAcknowledgement(ctx, func(observed Identity) error {
+		identity = observed
+		return nil
+	})
+	if err := StartAuthorized(launch, cmd); err != nil {
+		return err, nil
+	}
+	return WaitOwned(ctx, cmd, identity)
 }

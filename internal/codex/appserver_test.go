@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -19,8 +20,130 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/agentidentity"
 	"github.com/digitaldrywood/detent/internal/backendcapacity"
+	"github.com/digitaldrywood/detent/internal/config"
+	"github.com/digitaldrywood/detent/internal/connector"
+	"github.com/digitaldrywood/detent/internal/operatortool"
 	"github.com/digitaldrywood/detent/internal/runner"
+	"github.com/digitaldrywood/detent/internal/sessiontimeout"
+	"github.com/digitaldrywood/detent/internal/testenv"
+	"github.com/digitaldrywood/detent/internal/tracker"
+	"github.com/digitaldrywood/detent/internal/workspace"
 )
+
+func TestAppServerEarlyTurnRejection(t *testing.T) {
+	for _, tt := range []struct {
+		name, method, params, code string
+		ignored                    bool
+	}{
+		{"completed", "turn/completed", `{"threadId":"thread-1","turn":{"id":"turn-1","status":"failed","error":{"codexErrorInfo":"usageLimitExceeded","message":"private-prompt"}}}`, "usage_limit_exceeded", false},
+		{"error", "error", `{"threadId":"thread-1","error":{"codexErrorInfo":"unauthorized","message":"private-prompt"},"willRetry":false}`, "unauthorized", false},
+		{"legacy", "codex/event/task_complete", `{"id":"turn-1","msg":{"type":"task_complete","codex_error_info":"usage_limit_exceeded","message":"private-prompt"}}`, "usage_limit_exceeded", false},
+		{"object code", "error", `{"error":{"codexErrorInfo":{"httpConnectionFailed":{"httpStatusCode":503,"body":"private-prompt"}},"message":"private-prompt"}}`, "http_connection_failed", false},
+		{"untyped terminal", "turn/completed", `{"turn":{"status":"failed","error":{"message":"private-prompt"}}}`, "other", false},
+		{"legacy direct", "task_complete", `{"codex_error_info":"usage_limit_exceeded","message":"private-prompt"}`, "usage_limit_exceeded", false},
+		{"unknown code", "error", `{"error":{"codexErrorInfo":"private-prompt","message":"private-prompt"}}`, "other", false},
+		{"retry", "error", `{"error":{"codexErrorInfo":"usageLimitExceeded"},"willRetry":true}`, "", true},
+		{"other turn", "turn/completed", `{"threadId":"thread-1","turn":{"id":"stale-turn","status":"failed","error":{"codexErrorInfo":"usageLimitExceeded"}}}`, "", true},
+		{"other thread", "turn/completed", `{"threadId":"other","turn":{"status":"failed","error":{"codexErrorInfo":"usageLimitExceeded"}}}`, "", true},
+	} {
+		for _, streaming := range []bool{false, true} {
+			if streaming && (tt.ignored || tt.code == "other") {
+				continue
+			}
+			t.Run(tt.name+"/stream="+strconv.FormatBool(streaming), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					transport := newBlockingAppServerTransport([]Message{{Method: tt.method, Params: json.RawMessage(tt.params)}})
+					if tt.name == "other turn" {
+						transport.received = append([]Message{{Method: "turn/started", Params: json.RawMessage(`{"threadId":"thread-1","turn":{"id":"turn-1"}}`)}}, transport.received...)
+					}
+					if tt.ignored {
+						transport.received = append(transport.received, Message{ID: requestID(turnStartRequestID), Result: json.RawMessage(`{"turn":{"id":"turn-1"}}`)})
+					}
+					server, err := NewAppServer(staticTransportFactory{transport: transport}, WithReadTimeout(time.Minute))
+					if err != nil {
+						t.Fatal(err)
+					}
+					started := time.Now()
+					observe := func(update Update) error {
+						if strings.Contains(string(update.Payload), "private-prompt") {
+							t.Error("private rejection emitted")
+						}
+						return nil
+					}
+					if streaming {
+						lifetime := sessiontimeout.Start(t.Context(), 0, time.Minute, nil)
+						defer lifetime.Close()
+						_, err = server.streamTurn(t.Context(), lifetime, transport, "thread-1", "turn-1", nil, nil, observe)
+					} else {
+						_, err = server.startTurn(t.Context(), transport, turnStartRequestID, RunTurnRequest{}, "thread-1", nil, observe)
+					}
+					if tt.ignored {
+						if err != nil {
+							t.Fatal(err)
+						}
+						return
+					}
+					var failed *TurnFailedError
+					if !errors.As(err, &failed) || time.Since(started) != 0 {
+						t.Fatalf("rejection = %v after %s; want prompt typed failure", err, time.Since(started))
+					}
+					failure := failed.NativeTerminalFailure()
+					if failure.ProviderCode != tt.code || failure.ErrorClass != "provider_refusal" || failure.Attribution != "instance" {
+						t.Fatalf("failure = %+v", failure)
+					}
+					details, ok := ClassifyCapacityError(err, nil, time.Now())
+					if !ok || details.Kind != tt.code {
+						t.Fatalf("capacity = %+v, %v", details, ok)
+					}
+					if tt.code == "usage_limit_exceeded" && details.Type != backendcapacity.ErrorTypeUsageLimit {
+						t.Fatalf("capacity = %+v", details)
+					}
+					raw, _ := json.Marshal(failure)
+					if strings.Contains(err.Error()+details.Trigger+string(raw)+failed.BackendErrorMessage()+failed.BackendErrorBody(), "private-prompt") {
+						t.Fatal("private rejection retained")
+					}
+				})
+			})
+		}
+	}
+}
+
+func TestAppServerTurnStartedAcknowledgesStart(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		transport := newBlockingAppServerTransport([]Message{
+			notificationMessage(t, "turn/started", `{"threadId":"thread-1","turn":{"id":"turn-1","status":"inProgress"}}`),
+		})
+		server, err := NewAppServer(staticTransportFactory{transport: transport}, WithReadTimeout(time.Minute))
+		if err != nil {
+			t.Fatal(err)
+		}
+		started := time.Now()
+		turn, err := server.startTurn(t.Context(), transport, turnStartRequestID, RunTurnRequest{}, "thread-1", nil, nil)
+		if err != nil || turn.ID != "turn-1" || !turn.StartedEmitted || time.Since(started) != 0 {
+			t.Fatalf("start = %+v, %v after %s", turn, err, time.Since(started))
+		}
+	})
+}
+
+func TestAppServerLateStartResponseDoesNotAcknowledgeNextTurn(t *testing.T) {
+	transport := newFakeAppServerTransport([]Message{
+		responseMessage(t, 1, `{"userAgent":"codex-cli/test"}`),
+		responseMessage(t, 2, `{"thread":{"id":"thread-1"}}`),
+		notificationMessage(t, "turn/started", `{"threadId":"thread-1","turn":{"id":"turn-1"}}`),
+		notificationMessage(t, "turn/completed", `{"threadId":"thread-1","turn":{"id":"turn-1","status":"completed"}}`),
+		responseMessage(t, 3, `{"turn":{"id":"turn-1"}}`),
+		responseMessage(t, 10, `{"turn":{"id":"turn-2"}}`),
+		notificationMessage(t, "turn/completed", `{"threadId":"thread-1","turn":{"id":"turn-2","status":"completed"}}`),
+	})
+	server, err := NewAppServer(staticTransportFactory{transport: transport})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := server.RunTurn(t.Context(), RunTurnRequest{Model: "example-model", FinalPrompt: func() string { return "Finish" }}, nil)
+	if err != nil || result.TurnID != "turn-2" {
+		t.Fatalf("final turn = %+v, %v", result, err)
+	}
+}
 
 func TestAppServerResponseDeadlineSurvivesNotifications(t *testing.T) {
 	t.Parallel()
@@ -34,7 +157,7 @@ func TestAppServerResponseDeadlineSurvivesNotifications(t *testing.T) {
 					t.Fatal(err)
 				}
 				startedAt := time.Now()
-				_, err = server.awaitResponse(t.Context(), transport, requestID, nil, nil, nil)
+				_, err = server.awaitResponse(t.Context(), transport, requestID, "", nil, nil, nil)
 				if !errors.Is(err, context.DeadlineExceeded) || time.Since(startedAt) != 3*time.Second {
 					t.Fatalf("response wait = %v after %s, want deadline after 3s", err, time.Since(startedAt))
 				}
@@ -85,7 +208,7 @@ func TestAppServerStartupFailuresIdentifyStageAndDeadline(t *testing.T) {
 			return err
 		}},
 		{name: "turn start", stage: "turn/start", run: func(server *AppServer, transport Transport) error {
-			_, err := server.startTurn(t.Context(), transport, RunTurnRequest{}, "thread-1", nil, nil)
+			_, err := server.startTurn(t.Context(), transport, turnStartRequestID, RunTurnRequest{}, "thread-1", nil, nil)
 			return err
 		}},
 	}
@@ -502,7 +625,7 @@ func TestAppServerAccountReadsResolvedAuthentication(t *testing.T) {
 		{
 			name:             "flat ChatGPT plan is subscription based",
 			response:         `{"account":{"type":"chatgpt","email":"operator@example.com","planType":"pro"},"requiresOpenaiAuth":true}`,
-			want:             Account{Type: "chatgpt", PlanType: "pro", RequiresOpenAIAuth: true},
+			want:             Account{Type: "chatgpt", PlanType: "pro", Email: "operator@example.com", RequiresOpenAIAuth: true},
 			wantSubscription: true,
 		},
 		{
@@ -513,7 +636,7 @@ func TestAppServerAccountReadsResolvedAuthentication(t *testing.T) {
 		{
 			name:     "usage based ChatGPT plan is metered",
 			response: `{"account":{"type":"chatgpt","email":"operator@example.com","planType":"self_serve_business_usage_based"},"requiresOpenaiAuth":true}`,
-			want:     Account{Type: "chatgpt", PlanType: "self_serve_business_usage_based", RequiresOpenAIAuth: true},
+			want:     Account{Type: "chatgpt", PlanType: "self_serve_business_usage_based", Email: "operator@example.com", RequiresOpenAIAuth: true},
 		},
 	}
 
@@ -558,14 +681,14 @@ func TestAppServerReadsCapacityWithoutStartingTurn(t *testing.T) {
 	}{
 		{name: "legacy available", response: `{"rateLimits":{"limitId":"codex","primary":{"usedPercent":20}}}`, available: true},
 		{name: "resolved account", response: `{"accountId":"account-one","ordinaryUsageAllowed":true,"rateLimits":{"limitId":"codex","primary":{"usedPercent":20}}}`, available: true, accountID: "account-one"},
-		{name: "exhausted until next week", response: `{"rateLimits":{"limitId":"codex","rateLimitReachedType":"primary","primary":{"usedPercent":100,"resetsAt":2000000000}}}`, exhausted: true},
+		{name: "exhausted until next week", response: `{"rateLimits":{"limitId":"codex","rateLimitReachedType":"primary","primary":{"usedPercent":100,"resetsAt":2000000000}}}`, available: true},
 		{name: "explicit permission restored", response: `{"ordinaryUsageAllowed":true,"rateLimits":{"primary":{"usedPercent":100}}}`, available: true},
-		{name: "provider restricts usage", response: `{"ordinaryUsageAllowed":false,"rateLimits":{"primary":{"usedPercent":0}}}`, exhausted: true},
-		{name: "permission unknown", response: `{"ordinaryUsageAllowed":null,"rateLimits":{"primary":{"usedPercent":0}}}`},
+		{name: "provider restricts usage", response: `{"ordinaryUsageAllowed":false,"rateLimits":{"primary":{"usedPercent":0}}}`, available: true},
+		{name: "permission unknown", response: `{"ordinaryUsageAllowed":null,"rateLimits":{"primary":{"usedPercent":0}}}`, available: true},
 		{name: "missing status", response: `{}`},
 		{name: "other metered bucket", response: `{"rateLimits":{"limitId":"codex_other","primary":{"usedPercent":0}}}`},
-		{name: "multi bucket selects codex", response: `{"rateLimits":{"limitId":"codex_other","primary":{"usedPercent":0}},"rateLimitsByLimitId":{"codex":{"rateLimitReachedType":"primary","primary":{"usedPercent":100}}}}`, exhausted: true},
-		{name: "invalid permission", response: `{"ordinaryUsageAllowed":"yes"}`, failed: true},
+		{name: "multi bucket selects codex", response: `{"rateLimits":{"limitId":"codex_other","primary":{"usedPercent":0}},"rateLimitsByLimitId":{"codex":{"rateLimitReachedType":"primary","primary":{"usedPercent":100}}}}`, available: true},
+		{name: "invalid permission", response: `{"ordinaryUsageAllowed":"yes"}`},
 		{name: "malformed response", response: `[]`, failed: true},
 		{name: "status unsupported", code: methodNotFoundCode, failed: true, unsupported: true},
 		{name: "status request fails", code: -32000, failed: true},
@@ -574,7 +697,7 @@ func TestAppServerReadsCapacityWithoutStartingTurn(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			account := tt.account
 			if account == "" {
-				account = `{"account":{"type":"chatgpt","planType":"pro"},"requiresOpenaiAuth":true}`
+				account = `{"account":{"type":"chatgpt","email":"operator@example.com","planType":"pro"},"requiresOpenaiAuth":true}`
 			}
 			responses := []Message{
 				responseMessage(t, initializeRequestID, `{}`),
@@ -597,6 +720,15 @@ func TestAppServerReadsCapacityWithoutStartingTurn(t *testing.T) {
 			}
 			if observation.AccountID != tt.accountID {
 				t.Fatalf("account ID = %q, want %q", observation.AccountID, tt.accountID)
+			}
+			wantLabel := "operator@example.com"
+			wantBilling := "subscription"
+			if tt.account != "" {
+				wantLabel = ""
+				wantBilling = "api_key"
+			}
+			if observation.AccountLabel != wantLabel || observation.Billing != wantBilling {
+				t.Fatalf("account label/billing = (%q, %q), want (%q, %q)", observation.AccountLabel, observation.Billing, wantLabel, wantBilling)
 			}
 			if (err != nil) != tt.failed || observation.Status.Available != tt.available || observation.Status.Exhausted != tt.exhausted {
 				t.Fatalf("ReadCapacity() = %#v, %v", observation, err)
@@ -683,6 +815,538 @@ func TestAppServerRunTurnRequiresSubscriptionAuthenticationInSameTransport(t *te
 			}
 		})
 	}
+}
+
+func TestAppServerPreservesToolFailure(t *testing.T) {
+	for _, test := range []struct {
+		name                                                      string
+		failed, followup, blocking, hang, stall, parent, stubborn bool
+		capacity                                                  string
+	}{
+		{name: "recovered refusal then success"},
+		{name: "recovered refusal then failed completion", failed: true},
+		{name: "recovered refusal then startup EOF", followup: true, capacity: backendcapacity.StartupFailureKind},
+		{name: "recovered refusal then startup deadline", followup: true, blocking: true, capacity: backendcapacity.StartupTimeoutKind},
+		{name: "unresolved tool at deadline", blocking: true, hang: true},
+		{name: "unresolved tool at parent deadline", blocking: true, hang: true, parent: true},
+		{name: "recovered refusal then stream stall", blocking: true, stall: true},
+		{name: "unresolved tool at its own deadline", blocking: true, stall: true, hang: true},
+		{name: "tool exceeds retirement bound", blocking: true, stall: true, hang: true, stubborn: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				messages := []Message{
+					responseMessage(t, 1, `{"userAgent":"codex-cli/test"}`),
+					responseMessage(t, 2, `{"thread":{"id":"thread-1"}}`),
+					responseMessage(t, 3, `{"turn":{"id":"turn-1"}}`),
+					serverRequestMessage(t, 99, "item/tool/call", `{"threadId":"thread-1","turnId":"turn-1","tool":"get_change","arguments":{}}`),
+				}
+				if !test.hang && !test.stall {
+					status := "completed"
+					if test.failed {
+						status = "failed"
+					}
+					messages = append(messages, notificationMessage(t, "turn/completed", `{"threadId":"thread-1","turn":{"id":"turn-1","status":"`+status+`"}}`))
+				}
+				var transport Transport = newFakeAppServerTransport(messages)
+				if test.blocking {
+					transport = newBlockingAppServerTransport(messages)
+				}
+				turnTimeout := time.Minute
+				if test.hang && test.stall {
+					turnTimeout = time.Hour
+				}
+				server, err := NewAppServer(staticTransportFactory{transport: transport}, WithReadTimeout(time.Second), WithTurnTimeout(turnTimeout))
+				if err != nil {
+					t.Fatal(err)
+				}
+				release := make(chan struct{})
+				defer func() {
+					close(release)
+					synctest.Wait()
+				}()
+				request := RunTurnRequest{Model: "example-model", ToolHandler: func(ctx context.Context, _ DynamicToolCall) (DynamicToolResult, error) {
+					if test.hang {
+						<-ctx.Done()
+						if test.stubborn {
+							select {
+							case <-release:
+							case <-time.After(toolRetirementTimeout + time.Second):
+							}
+						}
+						return DynamicToolResult{}, ctx.Err()
+					}
+					return DynamicToolResult{}, &operatortool.RequestError{Code: "invalid_request", Message: "private refusal"}
+				}}
+				if test.stall {
+					request.StallTimeout = time.Second
+				}
+				if test.followup {
+					request.FinalPrompt = func() string { return "Finish" }
+				}
+				callCtx := t.Context()
+				if test.parent {
+					var cancel context.CancelFunc
+					callCtx, cancel = context.WithTimeout(callCtx, time.Second)
+					defer cancel()
+				}
+				_, err = server.RunTurn(callCtx, request, nil)
+				if test.hang && test.stall {
+					var deadline *sessiontimeout.Error
+					if !errors.As(err, &deadline) || deadline.Kind != sessiontimeout.CommandDeadline || deadline.Limit != dynamicToolTimeout {
+						t.Fatalf("tool deadline = %v, want command deadline after %s", err, dynamicToolTimeout)
+					}
+				}
+				if test.stubborn {
+					if !errors.Is(err, runner.ErrWorkerProcessReap) {
+						t.Fatalf("unretired tool error = %v", err)
+					}
+					return
+				}
+				var tool *ToolError
+				if errors.As(err, &tool) != test.hang {
+					t.Fatalf("tool cause = %v, want %t: %v", tool, test.hang, err)
+				}
+				details, capacity := ClassifyCapacityError(err, nil, time.Now())
+				if capacity != (test.capacity != "") || details.Kind != test.capacity {
+					t.Fatalf("capacity = %+v, %v; want %s", details, capacity, test.capacity)
+				}
+				if test.hang {
+					failure := tool.NativeTerminalFailure().Public()
+					if !errors.Is(err, context.DeadlineExceeded) || failure.ErrorClass != "tool_error" || failure.Attribution != "instance" {
+						t.Fatalf("unresolved failure = %+v, %v", failure, err)
+					}
+				} else if test.stall {
+					if !errors.Is(err, ErrStreamStalled) {
+						t.Fatalf("lost stream stall: %v", err)
+					}
+				} else if test.followup {
+					cause := error(io.EOF)
+					if test.blocking {
+						cause = context.DeadlineExceeded
+					}
+					if !errors.Is(err, cause) {
+						t.Fatalf("lost primary cause: %v", err)
+					}
+				} else if test.failed {
+					var provider *TurnFailedError
+					if !errors.As(err, &provider) {
+						t.Fatalf("lost provider cause: %v", err)
+					}
+				} else if err != nil {
+					t.Fatal(err)
+				}
+				if err != nil && strings.Contains(err.Error(), "private") {
+					t.Fatalf("private refusal retained: %v", err)
+				}
+			})
+		})
+	}
+}
+
+func TestAppServerDynamicToolIdleLifetime(t *testing.T) {
+	const idle = 5 * time.Minute
+	for _, test := range []struct {
+		name      string
+		completes bool
+		followup  bool
+	}{
+		{name: "provider completes after tool returns", completes: true},
+		{name: "idle timer resumes after tool returns"},
+		{name: "a new turn can reuse an earlier RPC ID", completes: true, followup: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				messages := []Message{
+					responseMessage(t, 1, `{"userAgent":"codex-cli/test"}`),
+					responseMessage(t, 2, `{"thread":{"id":"thread-1"}}`),
+					responseMessage(t, 3, `{"turn":{"id":"turn-1"}}`),
+					serverRequestMessage(t, 99, "item/tool/call", `{"threadId":"thread-1","turnId":"turn-1","tool":"detent_run_validation","arguments":{}}`),
+				}
+				activeTurnID := "turn-1"
+				if test.followup {
+					activeTurnID = "turn-2"
+					messages = append(messages,
+						notificationMessage(t, "turn/completed", `{"threadId":"thread-1","turn":{"id":"turn-1","status":"completed"}}`),
+						responseMessage(t, finalTurnStartRequestID, `{"turn":{"id":"turn-2"}}`),
+						serverRequestMessage(t, 99, "item/tool/call", `{"threadId":"thread-1","turnId":"turn-2","tool":"detent_run_validation","arguments":{}}`))
+				}
+				if test.completes {
+					messages = append(messages, notificationMessage(t, "turn/completed", `{"threadId":"thread-1","turn":{"id":"`+activeTurnID+`","status":"completed"}}`))
+				}
+				transport := newBlockingAppServerTransport(messages)
+				server, err := NewAppServer(&terminalTransportPair{transports: []Transport{transport}}, WithTurnTimeout(time.Hour))
+				if err != nil {
+					t.Fatal(err)
+				}
+				started := time.Now()
+				toolDuration := idle + time.Minute
+				handled := 0
+				request := RunTurnRequest{
+					Model:        "example-model",
+					StallTimeout: idle,
+					ToolHandler: func(ctx context.Context, _ DynamicToolCall) (DynamicToolResult, error) {
+						handled++
+						if test.followup && handled == 1 {
+							return DynamicToolResult{Success: true}, nil
+						}
+						timer := time.NewTimer(toolDuration)
+						defer timer.Stop()
+						select {
+						case <-ctx.Done():
+							return DynamicToolResult{}, ctx.Err()
+						case <-timer.C:
+							return DynamicToolResult{Content: "passed", Success: true}, nil
+						}
+					},
+				}
+				if test.followup {
+					request.FinalPrompt = func() string { return "Finish" }
+				}
+				result, err := server.RunTurn(t.Context(), request, nil)
+				if test.completes {
+					if err != nil || result.TurnID != activeTurnID || time.Since(started) != toolDuration {
+						t.Fatalf("turn = %q, %v after %s, want %q to complete after %s", result.TurnID, err, time.Since(started), activeTurnID, toolDuration)
+					}
+				} else if !errors.Is(err, ErrStreamStalled) || time.Since(started) != toolDuration+idle {
+					t.Fatalf("turn ended after %s with %v, want idle after %s", time.Since(started), err, toolDuration+idle)
+				}
+			})
+		})
+	}
+}
+
+func TestAppServerUnownedToolDoesNotAffectActiveTurn(t *testing.T) {
+	const idle = 5 * time.Minute
+	for _, test := range []struct {
+		name      string
+		threadID  string
+		turnID    string
+		followup  bool
+		crosses   bool
+		replay    bool
+		beforeAck bool
+		deadline  bool
+	}{
+		{name: "previous turn cannot stop idle", threadID: "thread-1", turnID: "turn-1", followup: true},
+		{name: "tool still running from the previous turn cannot stop idle", threadID: "thread-1", turnID: "turn-1", followup: true, crosses: true},
+		{name: "another thread cannot stop idle", threadID: "thread-2", turnID: "turn-1"},
+		{name: "replay cannot stop idle", threadID: "thread-1", turnID: "turn-1", replay: true},
+		{name: "replay of a call answered before startup cannot stop idle", threadID: "thread-1", turnID: "turn-1", replay: true, beforeAck: true},
+		{name: "previous turn deadline cannot cancel the active turn", threadID: "thread-1", turnID: "turn-1", followup: true, deadline: true},
+		{name: "replay deadline cannot cancel the active turn", threadID: "thread-1", turnID: "turn-1", replay: true, deadline: true},
+		{name: "replay of a call answered before startup cannot cancel the active turn", threadID: "thread-1", turnID: "turn-1", replay: true, beforeAck: true, deadline: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				messages := []Message{
+					responseMessage(t, initializeRequestID, `{"userAgent":"codex-cli/test"}`),
+					responseMessage(t, threadStartRequestID, `{"thread":{"id":"thread-1"}}`),
+				}
+				ack := responseMessage(t, turnStartRequestID, `{"turn":{"id":"turn-1"}}`)
+				if !test.beforeAck {
+					messages = append(messages, ack)
+				}
+				activeTurnID := "turn-1"
+				call := serverRequestMessage(t, 99, "item/tool/call", `{"threadId":"`+test.threadID+`","turnId":"`+test.turnID+`","tool":"detent_run_validation","arguments":{}}`)
+				if test.crosses {
+					messages = append(messages, call)
+				}
+				if test.followup {
+					activeTurnID = "turn-2"
+					messages = append(messages,
+						notificationMessage(t, "turn/completed", `{"threadId":"thread-1","turn":{"id":"turn-1","status":"completed"}}`),
+						responseMessage(t, finalTurnStartRequestID, `{"turn":{"id":"turn-2"}}`))
+				}
+				if test.replay {
+					call.ID = json.RawMessage(`"review-call"`)
+					messages = append(messages, call, notificationMessage(t, "item/agentMessage/delta", `{"threadId":"thread-1","turnId":"turn-1","itemId":"answer","delta":"ready"}`))
+					call.ID = json.RawMessage(`"review-\u0063all"`)
+					if test.beforeAck {
+						messages = append(messages, ack)
+					}
+				}
+				if !test.crosses {
+					messages = append(messages, call)
+				}
+				if test.deadline {
+					messages = append(messages, notificationMessage(t, "turn/completed", `{"threadId":"thread-1","turn":{"id":"`+activeTurnID+`","status":"completed"}}`))
+				}
+				transport := newBlockingAppServerTransport(messages)
+				transport.allowPendingTools = test.crosses
+				server, err := NewAppServer(&terminalTransportPair{transports: []Transport{transport}}, WithTurnTimeout(time.Hour))
+				if err != nil {
+					t.Fatal(err)
+				}
+				handled := 0
+				toolErr := make(chan error, 1)
+				request := RunTurnRequest{Model: "example-model", StallTimeout: idle, ToolHandler: func(ctx context.Context, _ DynamicToolCall) (DynamicToolResult, error) {
+					handled++
+					if test.replay && handled == 1 {
+						return DynamicToolResult{Success: true}, nil
+					}
+					complete := sessiontimeout.ObserveOwnedCommand(ctx, "example-child-process")
+					defer complete()
+					<-ctx.Done()
+					toolErr <- ctx.Err()
+					return DynamicToolResult{}, ctx.Err()
+				}}
+				if test.followup {
+					request.FinalPrompt = func() string { return "Finish" }
+				}
+				if test.deadline {
+					request.StallTimeout = 0
+				}
+				started := time.Now()
+				result, err := server.RunTurn(t.Context(), request, func(update Update) error {
+					if test.replay && update.Type == UpdateAgentMessageDelta {
+						synctest.Wait()
+						if test.beforeAck && !slices.ContainsFunc(transport.sentMessages(), func(msg Message) bool {
+							return msg.Method == "" && string(msg.ID) == `"review-call"`
+						}) {
+							return errors.New("tool response was not sent before turn/start acknowledgement")
+						}
+						if !test.deadline && !test.beforeAck {
+							<-time.After(idle / 2)
+						}
+					}
+					if test.crosses && update.Type == UpdateTurnCompleted {
+						synctest.Wait()
+					}
+					return nil
+				})
+				elapsed := time.Since(started)
+				if test.deadline {
+					if err != nil || result.TurnID != activeTurnID || elapsed != dynamicToolTimeout {
+						t.Fatalf("turn = %q, %v after %s, want %q to complete after tool deadline", result.TurnID, err, elapsed, activeTurnID)
+					}
+					if !errors.Is(<-toolErr, context.DeadlineExceeded) {
+						t.Fatal("tool did not receive its own deadline")
+					}
+				} else {
+					var toolFailure *ToolError
+					if !errors.Is(err, ErrStreamStalled) || errors.As(err, &toolFailure) || elapsed != idle {
+						t.Fatalf("turn ended with %v after %s, want idle after %s", err, elapsed, idle)
+					}
+				}
+			})
+		})
+	}
+}
+
+func TestAppServerToolDoesNotBlockProtocol(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		transport := newFakeAppServerTransport([]Message{
+			responseMessage(t, 1, `{"userAgent":"codex-cli/test"}`),
+			responseMessage(t, 2, `{"thread":{"id":"thread-1"}}`),
+			serverRequestMessage(t, 99, "item/tool/call", `{"tool":"get_change","arguments":{}}`),
+			notificationMessage(t, "turn/started", `{"threadId":"thread-1","turn":{"id":"turn-1"}}`),
+			notificationMessage(t, "turn/completed", `{"threadId":"thread-1","turn":{"id":"turn-1","status":"completed"}}`),
+		})
+		transport.allowPendingTools = true
+		server, err := NewAppServer(staticTransportFactory{transport: transport}, WithReadTimeout(time.Minute))
+		if err != nil {
+			t.Fatal(err)
+		}
+		toolStopped := make(chan struct{})
+		started := time.Now()
+		_, err = server.RunTurn(t.Context(), RunTurnRequest{Model: "example-model", ToolHandler: func(ctx context.Context, _ DynamicToolCall) (DynamicToolResult, error) {
+			defer close(toolStopped)
+			<-ctx.Done()
+			return DynamicToolResult{}, ctx.Err()
+		}}, nil)
+		if err != nil || time.Since(started) != 0 {
+			t.Fatalf("turn = %v after %s", err, time.Since(started))
+		}
+		select {
+		case <-toolStopped:
+		default:
+			t.Fatal("tool not joined")
+		}
+	})
+}
+
+func TestCodexTurnCompletionSurvivesSlowRuntimeObservation(t *testing.T) {
+	ctx := testenv.WaitContext(t, t.Context())
+	artifactStarted, toolStarted := make(chan struct{}), make(chan struct{})
+	stream := &artifactBlockedStream{
+		fakeAppServerTransport: newFakeAppServerTransport([]Message{
+			responseMessage(t, initializeRequestID, `{"userAgent":"codex-cli/test"}`),
+			responseMessage(t, threadStartRequestID, `{"thread":{"id":"thread-1"},"model":"example-model"}`),
+			responseMessage(t, turnStartRequestID, `{"turn":{"id":"turn-1"}}`),
+			serverRequestMessage(t, 99, "item/tool/call", `{"tool":"get_change","arguments":{}}`),
+			notificationMessage(t, "item/agentMessage/delta", `{"threadId":"thread-1","turnId":"turn-1","itemId":"final","delta":"complete"}`),
+			notificationMessage(t, "turn/completed", `{"threadId":"thread-1","turn":{"id":"turn-1","status":"completed"}}`),
+		}),
+		artifactStarted: artifactStarted, toolStarted: toolStarted,
+	}
+	stream.allowPendingTools = true
+	server, err := NewAppServer(staticTransportFactory{transport: stream}, WithReadTimeout(time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	backend, err := NewAgentBackend(server, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := &artifactBlockedWorkspace{path: t.TempDir()}
+	execution := &artifactBlockedExecution{started: artifactStarted}
+	r, err := runner.NewRunner(runner.Dependencies{
+		ProcessSource: func(context.Context, string) ([]int, error) { return nil, nil },
+		Workflow:      config.Workflow{Prompt: "Complete the issue"}, Workspace: source, AgentBackend: backend,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := r.Run(ctx, runner.RunRequest{
+		Issue: connector.Issue{ID: "example", Identifier: "example#1", ModelOverride: "example-model"},
+		Mode:  runner.RunModeImplement, Execution: execution,
+		AgentTools: []runner.AgentTool{{Name: "get_change"}},
+		AgentToolHandler: func(ctx context.Context, _ runner.AgentToolCall) (runner.AgentToolResult, error) {
+			close(toolStarted)
+			<-ctx.Done()
+			return runner.AgentToolResult{}, ctx.Err()
+		},
+	})
+	if err != nil || result.FinalMessage != "complete" || source.finalizations != 1 || execution.outcome != "succeeded" {
+		t.Fatalf("error=%v final=%q source finalizations=%d outcome=%q", err, result.FinalMessage, source.finalizations, execution.outcome)
+	}
+}
+
+func TestCodexStreamContinuesAfterHubActivityOutage(t *testing.T) {
+	transport := newFakeAppServerTransport([]Message{
+		responseMessage(t, initializeRequestID, `{"userAgent":"codex-cli/test"}`),
+		responseMessage(t, threadStartRequestID, `{"thread":{"id":"thread-1"},"model":"example-model"}`),
+		responseMessage(t, turnStartRequestID, `{"turn":{"id":"turn-1"}}`),
+		notificationMessage(t, "item/agentMessage/delta", `{"threadId":"thread-1","turnId":"turn-1","itemId":"final","delta":"still "}`),
+		notificationMessage(t, "item/agentMessage/delta", `{"threadId":"thread-1","turnId":"turn-1","itemId":"final","delta":"working"}`),
+		notificationMessage(t, "turn/completed", `{"threadId":"thread-1","turn":{"id":"turn-1","status":"completed"}}`),
+	})
+	server, err := NewAppServer(staticTransportFactory{transport: transport})
+	if err != nil {
+		t.Fatal(err)
+	}
+	backend, err := NewAgentBackend(server, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := runner.NewRunner(runner.Dependencies{
+		ProcessSource: func(context.Context, string) ([]int, error) { return nil, nil },
+		Workflow:      config.Workflow{Prompt: "Complete the issue"},
+		Workspace:     &artifactBlockedWorkspace{path: t.TempDir()},
+		AgentBackend:  backend,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	deltas, completed := 0, 0
+	result, err := r.Run(t.Context(), runner.RunRequest{
+		Issue: connector.Issue{ID: "example", Identifier: "example#1", ModelOverride: "example-model"},
+		Mode:  runner.RunModeImplement,
+		OnActivityUpdate: func(update runner.AgentActivityUpdate) error {
+			switch update.Type {
+			case runner.AgentUpdateMessageDelta:
+				deltas++
+				if deltas == 1 {
+					return runner.ErrHubUnavailable
+				}
+			case runner.AgentUpdateTurnCompleted:
+				completed++
+			}
+			return nil
+		},
+	})
+	if err != nil || result.FinalMessage != "still working" || deltas != 2 || completed != 1 {
+		t.Fatalf("stream did not finish after activity outage: final=%q deltas=%d completed=%d error=%v", result.FinalMessage, deltas, completed, err)
+	}
+}
+
+type artifactBlockedStream struct {
+	*fakeAppServerTransport
+	artifactStarted, toolStarted <-chan struct{}
+}
+
+func (s *artifactBlockedStream) Receive(ctx context.Context) (Message, error) {
+	msg, err := s.fakeAppServerTransport.Receive(ctx)
+	if err != nil || msg.Method != "turn/completed" {
+		return msg, err
+	}
+	for _, started := range []<-chan struct{}{s.artifactStarted, s.toolStarted} {
+		select {
+		case <-started:
+		case <-ctx.Done():
+			return Message{}, ctx.Err()
+		}
+	}
+	return msg, nil
+}
+
+type artifactBlockedExecution struct {
+	started chan struct{}
+	outcome string
+}
+
+func (*artifactBlockedExecution) Guard(ctx context.Context) (context.Context, func(), error) {
+	return ctx, func() {}, nil
+}
+
+func (*artifactBlockedExecution) Validate(ctx context.Context) error { return ctx.Err() }
+func (*artifactBlockedExecution) Start(context.Context, tracker.NativeExecutionIdentity) error {
+	return nil
+}
+func (*artifactBlockedExecution) Checkpoint(context.Context, tracker.NativeCheckpoint) error {
+	return nil
+}
+func (e *artifactBlockedExecution) Finish(_ context.Context, outcome string) error {
+	e.outcome = outcome
+	return nil
+}
+
+func (*artifactBlockedExecution) Recovery() tracker.NativeRecovery                { return tracker.NativeRecovery{} }
+func (*artifactBlockedExecution) PrepareArtifacts(context.Context, string) error  { return nil }
+func (*artifactBlockedExecution) FinalizeArtifacts(context.Context, string) error { return nil }
+func (e *artifactBlockedExecution) FinalizeArtifactsWithSpoolCount(ctx context.Context, directory string, expected int) error {
+	if expected != 1 {
+		return errors.New("finalization lost the expected artifact chunk count")
+	}
+	return e.FinalizeArtifacts(ctx, directory)
+}
+
+func (e *artifactBlockedExecution) SpoolArtifactLog(ctx context.Context, delta string) error {
+	return e.ArtifactLog(ctx, delta)
+}
+
+func (e *artifactBlockedExecution) ArtifactLog(ctx context.Context, _ string) error {
+	close(e.started)
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+type artifactBlockedWorkspace struct {
+	path          string
+	finalizations int
+}
+
+func (w *artifactBlockedWorkspace) Create(context.Context, workspace.Issue) (workspace.Info, error) {
+	return workspace.Info{Path: w.path, Branch: "example"}, nil
+}
+
+func (*artifactBlockedWorkspace) Cleanup(context.Context, string) error { return nil }
+func (*artifactBlockedWorkspace) BeforeRun(context.Context, workspace.Info, workspace.Issue) error {
+	return nil
+}
+func (*artifactBlockedWorkspace) AfterRun(context.Context, workspace.Info, workspace.Issue) {}
+func (*artifactBlockedWorkspace) DiffStat(context.Context, workspace.Info, workspace.Issue) (workspace.DiffStat, error) {
+	return workspace.DiffStat{}, nil
+}
+
+func (*artifactBlockedWorkspace) PreserveIssue(context.Context, workspace.Issue) (workspace.Preservation, error) {
+	return workspace.Preservation{Preserved: true}, nil
+}
+
+func (w *artifactBlockedWorkspace) FinalizeNativeWork(ctx context.Context, _ workspace.Info, _ workspace.Issue, validate func(context.Context) error) (string, error) {
+	w.finalizations++
+	return "", validate(ctx)
 }
 
 func TestAppServerRunTurnExecutesDynamicToolRequest(t *testing.T) {
@@ -1413,210 +2077,73 @@ func TestUpdateFromMessageCapturesThreadSettingsIdentity(t *testing.T) {
 
 func TestAppServerRunTurnRequestTurnTimeoutOverridesDefault(t *testing.T) {
 	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
 
-	transport := newBlockingAppServerTransport([]Message{
-		responseMessage(t, 1, `{"userAgent":"codex-cli/0.135.0"}`),
-		responseMessage(t, 2, `{"thread":{"id":"thread-timeout"}}`),
-		responseMessage(t, 5, `{"config":{"model":"gpt-5.6"}}`),
-		responseMessage(t, 3, `{"turn":{"id":"turn-timeout"}}`),
-	})
-	server, err := NewAppServer(staticTransportFactory{transport: transport},
-		WithReadTimeout(time.Second),
-		WithTurnTimeout(time.Hour),
-	)
-	if err != nil {
-		t.Fatalf("NewAppServer() error = %v", err)
-	}
+		transport := newBlockingAppServerTransport([]Message{
+			responseMessage(t, 1, `{"userAgent":"codex-cli/0.135.0"}`),
+			responseMessage(t, 2, `{"thread":{"id":"thread-timeout"}}`),
+			responseMessage(t, 5, `{"config":{"model":"gpt-5.6"}}`),
+			responseMessage(t, 3, `{"turn":{"id":"turn-timeout"}}`),
+		})
+		server, err := NewAppServer(&terminalTransportPair{transports: []Transport{transport}},
+			WithReadTimeout(time.Second),
+			WithTurnTimeout(time.Hour),
+		)
+		if err != nil {
+			t.Fatalf("NewAppServer() error = %v", err)
+		}
 
-	factory := newControlledTimeoutFactory()
-	server.timeoutContext = factory.context
-	err = runWithTimeoutExpiration(t, factory, 10*time.Millisecond, nil, func() error {
-		_, runErr := server.RunTurn(context.Background(), RunTurnRequest{
+		started := time.Now()
+		_, err = server.RunTurn(t.Context(), RunTurnRequest{
 			Workspace:   "/tmp/detent-workspace",
 			Prompt:      "timeout",
 			TurnTimeout: 10 * time.Millisecond,
 		}, nil)
-		return runErr
+		if elapsed := time.Since(started); elapsed != 10*time.Millisecond {
+			t.Fatalf("turn elapsed %s, want 10ms", elapsed)
+		}
+		if err == nil {
+			t.Fatal("RunTurn() error = nil, want request timeout")
+		}
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("RunTurn() error = %v, want context deadline exceeded", err)
+		}
+		if errors.Is(err, ErrStreamStalled) {
+			t.Fatalf("RunTurn() error = %v, want disabled stall timeout", err)
+		}
 	})
-	if err == nil {
-		t.Fatal("RunTurn() error = nil, want request timeout")
-	}
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("RunTurn() error = %v, want context deadline exceeded", err)
-	}
-	if errors.Is(err, ErrStreamStalled) {
-		t.Fatalf("RunTurn() error = %v, want disabled stall timeout", err)
-	}
 }
 
 func TestAppServerRunTurnEnforcesStallTimeout(t *testing.T) {
 	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
 
-	transport := newBlockingAppServerTransport([]Message{
-		responseMessage(t, 1, `{"userAgent":"codex-cli/0.135.0"}`),
-		responseMessage(t, 2, `{"thread":{"id":"thread-stall"}}`),
-		responseMessage(t, 5, `{"config":{"model":"gpt-5.6"}}`),
-		responseMessage(t, 3, `{"turn":{"id":"turn-stall"}}`),
-	})
-	server, err := NewAppServer(staticTransportFactory{transport: transport},
-		WithReadTimeout(time.Second),
-		WithTurnTimeout(time.Hour),
-	)
-	if err != nil {
-		t.Fatalf("NewAppServer() error = %v", err)
-	}
+		transport := newBlockingAppServerTransport([]Message{
+			responseMessage(t, 1, `{"userAgent":"codex-cli/0.135.0"}`),
+			responseMessage(t, 2, `{"thread":{"id":"thread-stall"}}`),
+			responseMessage(t, 5, `{"config":{"model":"gpt-5.6"}}`),
+			responseMessage(t, 3, `{"turn":{"id":"turn-stall"}}`),
+		})
+		server, err := NewAppServer(staticTransportFactory{transport: transport},
+			WithReadTimeout(time.Second),
+			WithTurnTimeout(time.Hour),
+		)
+		if err != nil {
+			t.Fatalf("NewAppServer() error = %v", err)
+		}
 
-	factory := newControlledTimeoutFactory()
-	server.timeoutContext = factory.context
-	err = runWithTimeoutExpiration(t, factory, 10*time.Millisecond, ErrStreamStalled, func() error {
-		_, runErr := server.RunTurn(context.Background(), RunTurnRequest{
+		_, err = server.RunTurn(t.Context(), RunTurnRequest{
 			Workspace:    "/tmp/detent-workspace",
 			Prompt:       "stall",
 			StallTimeout: 10 * time.Millisecond,
 		}, nil)
-		return runErr
+		if !errors.Is(err, ErrStreamStalled) {
+			t.Fatalf("RunTurn() error = %v, want ErrStreamStalled", err)
+		}
+		if !strings.Contains(err.Error(), "after 10ms") {
+			t.Fatalf("RunTurn() error = %v, want configured stall duration", err)
+		}
 	})
-	if !errors.Is(err, ErrStreamStalled) {
-		t.Fatalf("RunTurn() error = %v, want ErrStreamStalled", err)
-	}
-	if !strings.Contains(err.Error(), "after 10ms") {
-		t.Fatalf("RunTurn() error = %v, want configured stall duration", err)
-	}
-}
-
-func TestAppServerStreamTurnResetsStallTimeoutAfterActivity(t *testing.T) {
-	t.Parallel()
-
-	transport := &deadlineRecordingAppServerTransport{
-		fakeAppServerTransport: newFakeAppServerTransport([]Message{
-			notificationMessage(t, "item/agentMessage/delta", `{
-				"threadId":"thread-1",
-				"turnId":"turn-1",
-				"itemId":"item-1",
-				"delta":"still working"
-			}`),
-			notificationMessage(t, "turn/completed", `{"threadId":"thread-1","turn":{"id":"turn-1","status":"completed"}}`),
-		}),
-	}
-	server, err := NewAppServer(staticTransportFactory{transport: transport})
-	if err != nil {
-		t.Fatalf("NewAppServer() error = %v", err)
-	}
-
-	if err := server.streamTurn(context.Background(), transport, "thread-1", "turn-1", time.Hour, time.Second, nil, nil, nil); err != nil {
-		t.Fatalf("streamTurn() error = %v", err)
-	}
-	if len(transport.deadlines) != 2 {
-		t.Fatalf("Receive() deadlines = %v, want two stall deadlines", transport.deadlines)
-	}
-	if !transport.deadlines[1].After(transport.deadlines[0]) {
-		t.Fatalf("Receive() deadlines = %v, want activity to reset stall deadline", transport.deadlines)
-	}
-}
-
-func TestAppServerStreamTurnResetsTurnTimeoutAfterActivity(t *testing.T) {
-	t.Parallel()
-
-	transport := &deadlineRecordingAppServerTransport{
-		fakeAppServerTransport: newFakeAppServerTransport([]Message{
-			notificationMessage(t, "item/agentMessage/delta", `{
-				"threadId":"thread-1",
-				"turnId":"turn-1",
-				"itemId":"item-1",
-				"delta":"still working"
-			}`),
-			notificationMessage(t, "turn/completed", `{"threadId":"thread-1","turn":{"id":"turn-1","status":"completed"}}`),
-		}),
-	}
-	server, err := NewAppServer(staticTransportFactory{transport: transport})
-	if err != nil {
-		t.Fatalf("NewAppServer() error = %v", err)
-	}
-
-	if err := server.streamTurn(context.Background(), transport, "thread-1", "turn-1", time.Second, 0, nil, nil, nil); err != nil {
-		t.Fatalf("streamTurn() error = %v", err)
-	}
-	if len(transport.deadlines) != 2 {
-		t.Fatalf("Receive() deadlines = %v, want two turn timeout deadlines", transport.deadlines)
-	}
-	if !transport.deadlines[1].After(transport.deadlines[0]) {
-		t.Fatalf("Receive() deadlines = %v, want activity to reset turn timeout deadline", transport.deadlines)
-	}
-}
-
-func TestReceiveTurnMessageTimeoutSelection(t *testing.T) {
-	t.Parallel()
-
-	tests := []struct {
-		name         string
-		context      func() context.Context
-		turnTimeout  time.Duration
-		stallTimeout time.Duration
-		want         error
-		wantStall    bool
-	}{
-		{
-			name:        "stall disabled",
-			context:     context.Background,
-			turnTimeout: 10 * time.Millisecond,
-			want:        context.DeadlineExceeded,
-		},
-		{
-			name:         "turn timeout is shorter",
-			context:      context.Background,
-			turnTimeout:  10 * time.Millisecond,
-			stallTimeout: time.Hour,
-			want:         context.DeadlineExceeded,
-		},
-		{
-			name:         "stall timeout is shorter",
-			context:      context.Background,
-			turnTimeout:  time.Hour,
-			stallTimeout: 10 * time.Millisecond,
-			want:         ErrStreamStalled,
-			wantStall:    true,
-		},
-		{
-			name: "parent canceled",
-			context: func() context.Context {
-				ctx, cancel := context.WithCancel(context.Background())
-				cancel()
-				return ctx
-			},
-			turnTimeout:  time.Hour,
-			stallTimeout: time.Second,
-			want:         context.Canceled,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			transport := newBlockingAppServerTransport(nil)
-			factory := newControlledTimeoutFactory()
-			run := func() error {
-				_, err := receiveTurnMessage(tt.context(), transport, tt.turnTimeout, tt.stallTimeout, factory.context)
-				return err
-			}
-			var err error
-			if errors.Is(tt.want, context.Canceled) {
-				err = run()
-			} else {
-				timeout := tt.turnTimeout
-				var cause error
-				if tt.stallTimeout > 0 && (tt.turnTimeout <= 0 || tt.stallTimeout <= tt.turnTimeout) {
-					timeout = tt.stallTimeout
-					cause = ErrStreamStalled
-				}
-				err = runWithTimeoutExpiration(t, factory, timeout, cause, run)
-			}
-			if !errors.Is(err, tt.want) {
-				t.Fatalf("receiveTurnMessage() error = %v, want %v", err, tt.want)
-			}
-			if got := errors.Is(err, ErrStreamStalled); got != tt.wantStall {
-				t.Fatalf("receiveTurnMessage() ErrStreamStalled = %t, want %t", got, tt.wantStall)
-			}
-		})
-	}
 }
 
 func TestAppServerRunTurnRespondsToServerRequests(t *testing.T) {
@@ -2347,6 +2874,7 @@ func TestAppServerRunTurnReportsTurnErrorBody(t *testing.T) {
 		responseMessage(t, 1, `{"userAgent":"codex-cli/0.142.5"}`),
 		responseMessage(t, 2, `{"thread":{"id":"thread-1","model":"gpt-5-codex"}}`),
 		responseMessage(t, 3, `{"turn":{"id":"turn-1"}}`),
+		notificationMessage(t, "error", `{"threadId":"thread-1","error":{"codexErrorInfo":"unknownErrorCode","message":"private refusal"},"willRetry":false}`),
 		notificationMessage(t, "turn/completed", backendError),
 	})
 	server, err := NewAppServer(staticTransportFactory{transport: transport},
@@ -2507,9 +3035,12 @@ func (f staticTransportFactory) NewTransport(context.Context) (Transport, error)
 }
 
 type fakeAppServerTransport struct {
-	received        []Message
-	sent            []Message
-	processIdentity string
+	mu                sync.Mutex
+	pending           map[string]chan struct{}
+	allowPendingTools bool
+	received          []Message
+	sent              []Message
+	processIdentity   string
 }
 
 func newFakeAppServerTransport(received []Message) *fakeAppServerTransport {
@@ -2517,16 +3048,44 @@ func newFakeAppServerTransport(received []Message) *fakeAppServerTransport {
 }
 
 func (t *fakeAppServerTransport) Send(_ context.Context, msg Message) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if done := t.pending[string(msg.ID)]; done != nil && msg.Method == "" {
+		close(done)
+		delete(t.pending, string(msg.ID))
+	}
 	t.sent = append(t.sent, msg)
 	return nil
 }
 
-func (t *fakeAppServerTransport) Receive(context.Context) (Message, error) {
+func (t *fakeAppServerTransport) Receive(ctx context.Context) (Message, error) {
+	t.mu.Lock()
 	if len(t.received) == 0 {
+		t.mu.Unlock()
 		return Message{}, io.EOF
 	}
 	msg := t.received[0]
 	t.received = t.received[1:]
+	if msg.Method == "item/tool/call" && len(msg.ID) > 0 {
+		if t.pending == nil {
+			t.pending = make(map[string]chan struct{})
+		}
+		t.pending[string(msg.ID)] = make(chan struct{})
+	}
+	var pending []chan struct{}
+	if msg.Method == "turn/completed" && !t.allowPendingTools {
+		for _, done := range t.pending {
+			pending = append(pending, done)
+		}
+	}
+	t.mu.Unlock()
+	for _, done := range pending {
+		select {
+		case <-done:
+		case <-ctx.Done():
+			return Message{}, ctx.Err()
+		}
+	}
 	return msg, nil
 }
 
@@ -2698,29 +3257,13 @@ func waitForControlledTimeout(
 
 func (t *blockingAppServerTransport) Receive(ctx context.Context) (Message, error) {
 	if len(t.received) > 0 {
-		msg := t.received[0]
-		t.received = t.received[1:]
-		return msg, nil
+		return t.fakeAppServerTransport.Receive(ctx)
 	}
 	if controlled, ok := ctx.(*controlledTimeoutContext); ok {
 		controlled.activate()
 	}
 	<-ctx.Done()
 	return Message{}, ctx.Err()
-}
-
-type deadlineRecordingAppServerTransport struct {
-	*fakeAppServerTransport
-	deadlines []time.Time
-}
-
-func (t *deadlineRecordingAppServerTransport) Receive(ctx context.Context) (Message, error) {
-	deadline, ok := ctx.Deadline()
-	if ok {
-		t.deadlines = append(t.deadlines, deadline)
-	}
-	time.Sleep(time.Millisecond)
-	return t.fakeAppServerTransport.Receive(ctx)
 }
 
 func rolloutResponseMessage(t *testing.T, id int, result string, tools []DynamicTool) Message {

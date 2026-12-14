@@ -9,10 +9,49 @@ import (
 	"log/slog"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/artifact"
 )
+
+const ReferenceBatchSize = 256
+
+type ObjectLookup struct {
+	ID   string   `json:"id,omitempty"`
+	IDs  []string `json:"ids,omitempty"`
+	Key  string   `json:"key,omitempty"`
+	Keys []string `json:"keys,omitempty"`
+}
+
+func (q ObjectLookup) Valid(organization string) bool {
+	if q.IDs != nil {
+		if q.ID != "" || q.Key != "" || q.Keys != nil || len(q.IDs) == 0 || len(q.IDs) > ReferenceBatchSize {
+			return false
+		}
+		for _, id := range q.IDs {
+			if _, err := Key(organization, id); err != nil {
+				return false
+			}
+		}
+		return true
+	}
+	keys := q.Keys
+	if keys == nil {
+		if q.Key == "" {
+			return true
+		}
+		keys = []string{q.Key}
+	} else if q.ID != "" || q.Key != "" || len(keys) == 0 || len(keys) > ReferenceBatchSize {
+		return false
+	}
+	for _, key := range keys {
+		if !validArchiveBlobKey(organization, key, key[strings.LastIndex(key, "/")+1:]) {
+			return false
+		}
+	}
+	return true
+}
 
 const ArchiveRetention = "organization"
 const ArchiveReadLifetime = 5 * time.Minute
@@ -56,12 +95,45 @@ func ArchiveKey(organization, digest string) (string, error) {
 	return "orgs/" + organization + "/blobs/sha256/" + digest[:2] + "/" + digest, nil
 }
 
+func ScopedArchiveReference(organization string, base ArchiveReference, nonce string) (ArchiveReference, error) {
+	if nonce == "" || base.Validate(organization) != nil {
+		return ArchiveReference{}, ErrInvalid
+	}
+	plain, err := ArchiveKey(organization, base.SHA256)
+	if err != nil {
+		return ArchiveReference{}, err
+	}
+	binding := artifact.Digest([]byte(organization + "\n" + nonce + "\n" + base.SHA256))
+	scoped := base
+	scoped.Key = strings.TrimSuffix(plain, base.SHA256) + binding + "/" + base.SHA256
+	if err := scoped.Validate(organization); err != nil {
+		return ArchiveReference{}, err
+	}
+	return scoped, nil
+}
+
 func (r ArchiveReference) Validate(organization string) error {
-	key, err := ArchiveKey(organization, r.SHA256)
-	if (r.BindingID != "" && !validOrganization(r.BindingID)) || (r.CustomerOwned && r.BindingID == "") || err != nil || (key != r.Key && !validIssueArchiveKey(organization, r)) || r.CompressedSize <= 0 || r.CompressedSize > MaxArchiveBytes || r.UncompressedSize <= 0 || r.UncompressedSize > MaxArchiveBytes || r.Codec != "gzip" || r.SchemaVersion < 1 || r.Kind != "archive" || r.Retention != ArchiveRetention {
+	if (r.BindingID != "" && !validOrganization(r.BindingID)) || (r.CustomerOwned && r.BindingID == "") || (!validArchiveBlobKey(organization, r.Key, r.SHA256) && !validIssueArchiveKey(organization, r)) || r.CompressedSize <= 0 || r.CompressedSize > MaxArchiveBytes || r.UncompressedSize <= 0 || r.UncompressedSize > MaxArchiveBytes || r.Codec != "gzip" || r.SchemaVersion < 1 || r.Kind != "archive" || r.Retention != ArchiveRetention {
 		return ErrInvalid
 	}
 	return nil
+}
+
+func ValidArchiveBlobKey(organization, key, digest string) bool {
+	return validArchiveBlobKey(organization, key, digest)
+}
+
+func validArchiveBlobKey(organization, key, digest string) bool {
+	plain, err := ArchiveKey(organization, digest)
+	if err != nil {
+		return false
+	}
+	if key == plain {
+		return true
+	}
+	remainder, ok := strings.CutPrefix(key, strings.TrimSuffix(plain, digest))
+	binding, storedDigest, separated := strings.Cut(remainder, "/")
+	return ok && separated && storedDigest == digest && artifact.ValidHash(binding, 64)
 }
 
 func IssueArchiveKey(organization, project, issue string, revision int64, digest string) (string, error) {
@@ -89,14 +161,43 @@ func validIssueArchiveKey(organization string, ref ArchiveReference) bool {
 	return err == nil && key == ref.Key && ref.UncompressedSize <= MaxSectionBytes
 }
 
+type ArchiveEncoder struct {
+	writers sync.Pool
+}
+
+func (e *ArchiveEncoder) Prepare(organization string, schema int, reader io.Reader) (ArchiveReference, []byte, error) {
+	return prepareArchive(organization, schema, reader, &e.writers)
+}
+
 func PrepareArchive(organization string, schema int, reader io.Reader) (ArchiveReference, []byte, error) {
+	return prepareArchive(organization, schema, reader, nil)
+}
+
+func prepareArchive(organization string, schema int, reader io.Reader, writers *sync.Pool) (ArchiveReference, []byte, error) {
 	if !validOrganization(organization) || schema < 1 {
 		return ArchiveReference{}, nil, ErrInvalid
 	}
 	var compressed bytes.Buffer
-	writer, err := gzip.NewWriterLevel(&compressed, 6)
-	if err != nil {
-		return ArchiveReference{}, nil, ErrInvalid
+	var writer *gzip.Writer
+	if writers != nil {
+		if cached, ok := writers.Get().(*gzip.Writer); ok {
+			writer = cached
+		}
+	}
+	if writer == nil {
+		var err error
+		writer, err = gzip.NewWriterLevel(&compressed, 6)
+		if err != nil {
+			return ArchiveReference{}, nil, ErrInvalid
+		}
+	} else {
+		writer.Reset(&compressed)
+	}
+	if writers != nil {
+		defer func() {
+			writer.Reset(io.Discard)
+			writers.Put(writer)
+		}()
 	}
 	size, err := io.Copy(writer, io.LimitReader(reader, MaxArchiveBytes+1))
 	if err = errors.Join(err, writer.Close()); err != nil {
@@ -126,6 +227,9 @@ func StoreArchive(ctx context.Context, storage ArchiveStorage, organization stri
 		return nil
 	}
 	if err := storage.PutArchive(ctx, ref, data); err != nil {
+		if ref.ExecutionScoped(organization) && archiveStored(ctx, storage, ref) {
+			return nil
+		}
 		return artifact.ErrStorage
 	}
 	if !archiveStored(ctx, storage, ref) {

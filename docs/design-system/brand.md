@@ -50,14 +50,14 @@ The Cloud workspace uses the system font stack with Geist fallbacks and the blue
 Detent's users hand work to agents and come back to check it. The interface tells them what happened, what is waiting on them and what they can do next, in the fewest exact words.
 
 - **Sentence case** for titles, labels, buttons, menu items and toasts: "Sign in to Detent", not "Sign In To Detent". Proper nouns keep their case (Detent Cloud, GitHub, Codex).
-- **Concrete action labels** that name the result, for example "Create pull request" or "Open in editor". Avoid "OK", "Submit" and "Continue" when a verb and object fit. Use the same verb in the confirmation or toast.
+- **Concrete action labels** that name the result, for example "Publish change" or "Open in editor". Avoid "OK", "Submit" and "Continue" when a verb and object fit. Use the same verb in the confirmation or toast.
 - **Distinguish four kinds of nothing**, and never present one as another:
   - *Empty*: there is nothing yet. Explain what will appear and offer the next action, for example "No conversations yet".
   - *Zero*: a measured count of zero. Show the number with its unit, for example "0 runs this week", not a blank.
   - *Denied*: the content exists but this person cannot see it. Name the missing permission or role.
   - *Unavailable*: the capability does not exist here, or failed to load. Say which. The client already does this for capabilities Cloud lacks: "Not available on Detent Cloud yet." A failed load should offer a retry, not claim the collection is empty.
 - **Errors state what failed and how to recover**, from the user's point of view: "Your session expired. Sign in again." and "That sign-in did not complete. Try again." (both from `Login.tsx`).
-- **No internal mechanism names in product UI.** Orchestrator internals such as brakes, breakers, leases, parks, recovery sweeps, reason codes and scheduler evidence stay in logs, the API and MCP reads. A status line names the wait in actionable words (INV-13: one line, at most 48 characters). Diagnostic data is never surfaced in UI to make it observable (INV-15).
+- **No internal mechanism names in product UI.** Orchestrator internals such as brakes, breakers, leases, parks, recovery sweeps, reason codes and scheduler evidence stay in logs, the API and MCP reads. A status line names the wait in actionable words in one line of at most 48 Unicode characters ([work-board contract](patterns.md#work-board-and-issues)). Diagnostic data is never surfaced in UI to make it observable (INV-15).
 - **Attribute infrastructure failures to the instance**, not to the user's issue or work: "The runner could not start", not "This issue failed".
 - **Keep the agent's work distinguishable from Detent's statements.** Quote agent output as output, and do not restate an inference as a fact.
 - **No exclamation marks, emoji or filler** ("Oops", "Great!", "Successfully") in product copy.

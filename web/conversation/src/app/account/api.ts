@@ -34,7 +34,6 @@ import {
   RunnerHostHour,
   Member,
   MembersResponse,
-  NextResponse,
   Onboarding,
   OnboardingProgress,
   PlanReport,
@@ -44,12 +43,12 @@ import {
   SlackIntegrationStatus,
   SpritePool,
   ProjectSpriteAllocation,
+  ProjectSpriteMetrics,
   ProjectsResponse,
   ReporterTemplates,
   OrganizationProjectRank,
   type ProjectGrant,
   RunnerEnrollment,
-  SupportResponse,
   type WorkflowState,
 } from "../../contracts/account.ts";
 import { isApiError } from "../../contracts/index.ts";
@@ -57,7 +56,8 @@ import { hubPath } from "../../runtime/basePath.ts";
 import { WorkAttachment } from "../../contracts/workAttachments.ts";
 import { DiagnosticsReport, HealthFindingsRead } from "../../contracts/diagnostics.ts";
 import { ActivityReport, type ActivityFilters } from "../../contracts/activity.ts";
-import { OrganizationReports, ReportsFacets, ReportsReport, type ReportsCustomRange, type ReportsFilters, type ReportsRange } from "../../contracts/reports.ts";
+import { OrganizationReports, ReportsFacets, ReportsReport, ReportShippedSummary, type ReportsCustomRange, type ReportsFilters, type ReportsRange } from "../../contracts/reports.ts";
+import { SpriteSpendReport } from "../../contracts/usage.ts";
 import { clearBoardCache } from "../work/lib/boardStore.ts";
 
 type DecodeDiagnostic = { kind: "schema decode"; path: string; expected: string };
@@ -207,6 +207,7 @@ export function makeAccountApi(options: AccountApiOptions) {
     path: string,
     body?: unknown,
     signal?: AbortSignal,
+    responseHeaders?: (headers: Headers) => void,
   ): Promise<A> {
     const headers: Record<string, string> = { Accept: "application/json" };
     if (body !== undefined && !(body instanceof FormData)) headers["Content-Type"] = "application/json";
@@ -237,6 +238,7 @@ export function makeAccountApi(options: AccountApiOptions) {
       }
     }
     if (!response.ok) throw failure(response.status, parsed);
+    responseHeaders?.(response.headers);
     if (schema === null) return undefined as A;
     try {
       return Schema.decodeUnknownSync(schema)(parsed ?? {});
@@ -368,21 +370,10 @@ export function makeAccountApi(options: AccountApiOptions) {
         name: input.name,
         idempotency_key: input.key,
       }),
-    acceptInvitation: (input: { token: string; key: string }) =>
-      send(NextResponse, "POST", `${base}/invitations/accept`, {
-        token: input.token,
-        idempotency_key: input.key,
-      }),
     switchOrganization: async (input: { organization: string; key: string }) => {
-      const next = await send(NextResponse, "POST", `${base}/switch`, {
-        organization: input.organization,
-        idempotency_key: input.key,
-      });
       clearBoardCache();
-      return next;
+      return { next: `/auth/oidc/start?organization=${encodeURIComponent(input.organization)}` };
     },
-    startSupport: (input: { key: string }) =>
-      send(SupportResponse, "POST", `${base}/support/start`, { idempotency_key: input.key }),
     /** `POST /logout` answers 204 for a JSON caller. */
     logout: async () => {
       await send(null, "POST", hubPath("/logout"), {});
@@ -407,6 +398,8 @@ export function makeAccountApi(options: AccountApiOptions) {
       send(SpritePool, "GET", `${projectId ? project(projectId) : base}/sprite-pool`),
     projectSpriteAllocation: (projectId: string) =>
       send(ProjectSpriteAllocation, "GET", `${project(projectId)}/sprite-pool/allocation`),
+    projectSpriteMetrics: (projectId: string, window: "1h" | "6h" | "24h" | "7d" = "24h") =>
+      send(ProjectSpriteMetrics, "GET", `${project(projectId)}/sprite-pool/metrics?window=${encodeURIComponent(window)}`),
     setProjectSpriteAllocation: (input: { projectId: string; desiredCount: number; revision: string; key: string }) =>
       send(ProjectSpriteAllocation, "PUT", `${project(input.projectId)}/sprite-pool/allocation`, {
         desired_count: input.desiredCount,
@@ -558,13 +551,22 @@ export function makeAccountApi(options: AccountApiOptions) {
         ttl_seconds: input.ttlSeconds ?? 900,
       }),
     removeRunner: (runner: string) => send(Empty, "DELETE", `${base}/runners/${encodeURIComponent(runner)}`),
-    runners: () => send(Schema.Array(Schema.Unknown), "GET", `${base}/runners`),
+    runners: async () => {
+      const runners: unknown[] = [];
+      for (let offset = 0; ;) {
+        let next = "";
+        const page = await send(Schema.Array(Schema.Unknown), "GET", `${base}/runners?limit=50&offset=${offset}`, undefined, undefined, (headers) => { next = headers.get("X-Next-Offset") ?? ""; });
+        if (page.length > 50) throw new AccountError({ status: 502, code: "invalid", message: "Hub fleet page exceeds requested limit" });
+        runners.push(...page);
+        if (next === "") return runners;
+        const value = Number(next);
+        if (!Number.isSafeInteger(value) || value <= offset || value !== offset + page.length || value > 100000) {
+          throw new AccountError({ status: 502, code: "invalid", message: "Hub fleet pagination is invalid" });
+        }
+        offset = value;
+      }
+    },
     runnerRouting: (runner: string) => send(Schema.Record(Schema.String, Schema.Unknown), "GET", `${base}/runners/${encodeURIComponent(runner)}/routing`),
-    /**
-     * Routing is a read-modify-write: only the tags come from the form, and
-     * the revision is re-read immediately before the write because a hosted
-     * conflict cannot be recovered from its own response.
-     */
     setRunnerRouting: (input: {
       scope?: "projects" | "organization";
       projectRanks?: Readonly<Record<string, number>>;
@@ -572,11 +574,11 @@ export function makeAccountApi(options: AccountApiOptions) {
       idempotencyKey?: string;
       runner: string;
       revision: number;
-      displayName: string;
-      tags: readonly string[];
-      state: string;
-      capacityLimit: number;
-      projectIds: readonly string[];
+      displayName?: string;
+      tags?: readonly string[];
+      state?: string;
+      capacityLimit?: number;
+      projectIds?: readonly string[];
       isolationTier?: string;
       hostServices?: readonly string[];
       availability?: RunnerRouting["availability"];
@@ -590,7 +592,8 @@ export function makeAccountApi(options: AccountApiOptions) {
         project_ids: input.projectIds,
         ...(input.scope !== undefined ? { scope: input.scope } : {}),
         ...(input.projectRanks !== undefined ? { project_ranks: input.projectRanks } : {}),
-        ...(input.projectCapacityLimits != null ? { project_capacity_limits: input.projectCapacityLimits, idempotency_key: input.idempotencyKey ?? crypto.randomUUID() } : {}),
+        ...(input.projectCapacityLimits != null ? { project_capacity_limits: input.projectCapacityLimits } : {}),
+        ...(input.idempotencyKey !== undefined ? { idempotency_key: input.idempotencyKey } : input.projectCapacityLimits != null ? { idempotency_key: crypto.randomUUID() } : {}),
         ...(input.isolationTier !== undefined ? { isolation_tier: input.isolationTier } : {}),
         ...(input.hostServices !== undefined ? { host_services: input.hostServices } : {}),
         ...(input.availability !== undefined ? { availability: input.availability } : {}),
@@ -649,6 +652,15 @@ export function makeAccountApi(options: AccountApiOptions) {
     },
     reportOptions: (project: string, range: ReportsRange | ReportsCustomRange) =>
       send(ReportsFacets, "GET", `${base}/reports/options?${reportsQuery(project, range)}`),
+    reportShipped: () =>
+      send(ReportShippedSummary, "GET", `${base}/reports/shipped`),
+    reportSpriteSpend: (project?: string | null, window?: string) => {
+      const params = new URLSearchParams();
+      if (project !== undefined && project !== null && project !== "") params.set("project", project);
+      if (window !== undefined && window !== "") params.set("window", window);
+      const query = params.toString();
+      return send(SpriteSpendReport, "GET", `${base}/reports/sprite-spend${query ? `?${query}` : ""}`);
+    },
     healthFindings: async (projects: readonly string[], options: { state?: "open" | "resolved"; since?: string } = {}): Promise<HealthFindingsRead> => {
       const reads = await Promise.all(projects.map(async (project) => {
         const items: HealthFindingsRead["items"][number][] = [];
@@ -665,10 +677,11 @@ export function makeAccountApi(options: AccountApiOptions) {
         } while (cursor);
         return { items, last_tick_at: lastTick };
       }));
-      const ticks = reads.map((read) => read.last_tick_at).filter((tick): tick is string => tick !== null);
+      const ticked = reads.filter((read) => read.last_tick_at !== null);
+      const ticks = ticked.map((read) => read.last_tick_at!);
       return {
-        items: [...new Map(reads.flatMap((read) => read.items).map((finding) => [finding.id, finding])).values()],
-        last_tick_at: ticks.length > 0 && ticks.length === reads.length
+        items: [...new Map(ticked.flatMap((read) => read.items).map((finding) => [finding.id, finding])).values()],
+        last_tick_at: ticks.length > 0
           ? ticks.toSorted((left, right) => Date.parse(left) - Date.parse(right))[0]!
           : null,
       };

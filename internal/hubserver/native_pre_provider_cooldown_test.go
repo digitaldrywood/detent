@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/digitaldrywood/detent/internal/operatortool"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
@@ -19,6 +19,7 @@ func TestClaimCandidatesRetryInstancePreProviderFailures(t *testing.T) {
 		aged          bool
 		wantCandidate bool
 	}{
+		{name: "shared memory exhaustion retries", failure: tracker.NativeTerminalFailure{Error: "host shared memory exhausted", ErrorClass: tracker.WorkspaceSharedMemoryExhausted, Stage: "workspace_preparation"}, preProvider: true, wantCandidate: true},
 		{name: "after_create hook failure retries", failure: tracker.NativeTerminalFailure{Error: "workspace hook after_create failed (exit status 1)", ErrorClass: "workspace_hook"}, preProvider: true, wantCandidate: true},
 		{name: "published branch lookup failure retries", failure: tracker.NativeTerminalFailure{Error: "workspace preparation failed: create workspace: inspect published workspace branch: git ls-remote origin failed: exit status 128", ErrorClass: "workspace_hook"}, preProvider: true, wantCandidate: true},
 		{name: "checkpoint fetch failure retries", failure: tracker.NativeTerminalFailure{Error: "workspace preparation failed: create workspace: fetch checkpoint: git fetch --no-tags failed: exit status 128", ErrorClass: "workspace_hook"}, preProvider: true, wantCandidate: true},
@@ -30,19 +31,23 @@ func TestClaimCandidatesRetryInstancePreProviderFailures(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
 			f := newDispatchGuardFixture(t)
+			f.checkpoint = &tracker.NativeCheckpoint{Resume: "fresh_checkout", Storage: "local_only", Availability: "available", WorktreeState: "clean", ExternalEffect: "none", EffectState: "none"}
 			f.succeed(t, &tracker.NativeDisposition{Status: "complete"})
 			if !f.candidate(t) {
 				t.Fatal("unaccepted completion is not claimable before the failure")
 			}
 
-			response := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/claims", f.worker, tracker.NativeClaim{PolicyID: f.policy, WorkItemID: f.issue.WorkItemID, MachineID: "conversation-machine", SessionID: newNativeID("session"), TTLSeconds: 600, ProtocolMajor: 2, Capabilities: []string{"native_issues", "scoped_collaboration"}})
+			r := prepareRunner(t, f.nativeFixture, runnerauth.Read, runnerauth.Claim, runnerauth.Heartbeat, runnerauth.Events)
+			r.enroll(t)
+			reportRunnerCapacity(t, f.service, f.base, r.redemption.Credential, r.binding.MachineID, r.redemption.DisplayName, r.redemption.BackendIsolation, r.redemption.Capacity)
+			f.worker = r.redemption.Credential
+			response := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/claims", f.worker, tracker.NativeClaim{PolicyID: f.policy, WorkItemID: f.issue.WorkItemID, MachineID: r.binding.MachineID, SessionID: hubapi.NewID("session"), TTLSeconds: 600, ProtocolMajor: 2, Capabilities: []string{"native_issues", "scoped_collaboration"}})
 			requireNativeStatus(t, response, http.StatusOK)
 			decodeHubResponse(t, response, &f.lease)
-			f.attempt, f.run = newNativeID("attempt"), newNativeID("run")
-			failure := test.failure
-			failure.ObservedAt = f.now
-			event := tracker.NativeRunEvent{Mutation: tracker.Mutation{IdempotencyKey: newNativeID("finish")}, Type: "run.finished", SchemaVersion: 1, Data: tracker.NativeRunData{
-				LeaseID: f.lease.ID, FencingToken: f.lease.FencingToken, RunID: f.run, AttemptID: f.attempt, PolicyID: f.policy, Outcome: "failed", TerminalFailure: &failure,
+			f.attempt, f.run = hubapi.NewID("attempt"), hubapi.NewID("run")
+			test.failure.ObservedAt = f.now
+			event := tracker.NativeRunEvent{Mutation: tracker.Mutation{IdempotencyKey: hubapi.NewID("finish")}, Type: "run.finished", SchemaVersion: 1, Data: tracker.NativeRunData{
+				LeaseID: f.lease.ID, FencingToken: f.lease.FencingToken, RunID: f.run, AttemptID: f.attempt, PolicyID: f.policy, Outcome: "failed", TerminalFailure: &test.failure,
 			}}
 			if test.preProvider {
 				event.Data.Sequence = 1
@@ -50,25 +55,36 @@ func TestClaimCandidatesRetryInstancePreProviderFailures(t *testing.T) {
 			} else {
 				event.Data.Identity = &tracker.NativeExecutionIdentity{Role: "implement", Backend: "codex", Model: "gpt-6-astra"}
 				started := event
-				started.IdempotencyKey, started.Type, started.Data.Sequence, started.Data.Outcome, started.Data.TerminalFailure = newNativeID("start"), "run.started", 1, "", nil
+				started.IdempotencyKey, started.Type, started.Data.Sequence, started.Data.Outcome, started.Data.TerminalFailure = hubapi.NewID("start"), "run.started", 1, "", nil
 				requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/work-items/"+string(f.issue.WorkItemID)+"/events", f.worker, started), http.StatusOK)
 				event.Data.Sequence = 2
 			}
 			requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/work-items/"+string(f.issue.WorkItemID)+"/events", f.worker, event), http.StatusOK)
 			f.release(t)
 			if test.aged {
-				if _, err := f.service.database.db.ExecContext(t.Context(), `UPDATE native_attempts SET updated_at = ? WHERE id = ?`, formatHubTime(time.Now().UTC().Add(-time.Hour)), f.attempt); err != nil {
+				result, err := nativeAttemptTestDatabase(t, f.nativeFixture).ExecContext(t.Context(), "UPDATE native_attempts SET updated_at=$1 WHERE organization_id=$2 AND id=$3", f.now.Add(-time.Hour), f.project.OrganizationID, f.attempt)
+				if err != nil {
 					t.Fatal(err)
+				}
+				if count, err := result.RowsAffected(); err != nil || count != 1 {
+					t.Fatalf("aged attempt fixture affected%d rows: %v", count, err)
 				}
 			}
 
-			var status, stage, attribution string
-			if err := f.service.database.db.QueryRowContext(t.Context(), `SELECT status, COALESCE(json_extract(data_json, '$.terminal_failure.stage'), ''), COALESCE(json_extract(data_json, '$.terminal_failure.attribution'), '') FROM native_attempts WHERE id = ?`, f.attempt).Scan(&status, &stage, &attribution); err != nil {
+			attempt, err := f.service.readNativeAttempt(t.Context(), f.scope(), string(f.issue.WorkItemID), f.attempt)
+			if err != nil {
 				t.Fatal(err)
 			}
-			if status != "failed" {
-				t.Fatalf("attempt status = %q, want failed", status)
+			if attempt.Status != "failed" {
+				t.Fatalf("attempt status = %q, want failed", attempt.Status)
 			}
+			if attempt.TerminalFailure == nil {
+				t.Fatal("failed attempt lost terminal failure detail")
+			}
+			if tracker.WorkspaceResourceMessage(test.failure.ErrorClass) != "" && (attempt.TerminalFailure.Error != test.failure.Error || attempt.TerminalFailure.ErrorClass != test.failure.ErrorClass || attempt.TerminalFailure.Attribution != "instance") {
+				t.Fatalf("persisted hook failure = %#v", attempt.TerminalFailure)
+			}
+			stage, attribution := attempt.TerminalFailure.Stage, attempt.TerminalFailure.Attribution
 			if test.preProvider != (stage == "pre_provider") {
 				t.Fatalf("terminal failure stage = %q, pre-provider %t", stage, test.preProvider)
 			}
@@ -76,18 +92,16 @@ func TestClaimCandidatesRetryInstancePreProviderFailures(t *testing.T) {
 				t.Fatalf("candidate = %t, want %t (attribution %q)", got, test.wantCandidate, attribution)
 			}
 
-			r := prepareRunner(t, f.nativeFixture, runnerauth.Read, runnerauth.Claim, runnerauth.Heartbeat)
-			r.enroll(t)
-			if _, err := f.service.database.db.ExecContext(t.Context(), "INSERT INTO lease_runners(lease_id,runner_id) VALUES(?,?)", f.lease.ID, r.binding.RunnerID); err != nil {
-				t.Fatal(err)
-			}
-			attempts, err := readHealthRateAttempts(t.Context(), f.service.database.db, f.scope(), operatortool.AnalyticsWindow{From: time.Now().UTC().Add(-2 * time.Hour), To: time.Now().UTC().Add(time.Minute)})
+			source, err := f.service.readHealthProjectSource(t.Context(), f.project.OrganizationID, f.project.ID, "", f.now.Add(time.Minute))
 			if err != nil {
 				t.Fatal(err)
 			}
+			if !source.AttemptsKnown {
+				t.Fatal("health source did not retain complete typed attempt facts")
+			}
 			wantSetup := test.preProvider && attribution == "instance"
 			found := false
-			for _, a := range attempts {
+			for _, a := range source.Rate.Attempts {
 				if a.ID == f.attempt {
 					found = true
 					if a.Runner != r.binding.RunnerID || a.InstanceSetupFailure != wantSetup {

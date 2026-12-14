@@ -17,15 +17,13 @@ import (
 const workAttemptRetryIntentPhase = "operator_retry_intent"
 
 type workAttemptRetryIntent struct {
-	Schema           int                                  `json:"schema"`
-	Request          WorkAttemptRecoveryRequest           `json:"request"`
-	IssueID          string                               `json:"issue_id"`
-	TrackerUpdatedAt *time.Time                           `json:"tracker_updated_at,omitempty"`
-	Configuration    bool                                 `json:"configuration"`
-	Park             *workflowLaneBlockedRecoveryMetadata `json:"park,omitempty"`
-	ParkedAt         time.Time                            `json:"parked_at,omitempty"`
-	RecordedAt       time.Time                            `json:"recorded_at"`
-	ResumeState      *WorkAttemptResumeState              `json:"resume_state,omitempty"`
+	Schema           int                        `json:"schema"`
+	Request          WorkAttemptRecoveryRequest `json:"request"`
+	IssueID          string                     `json:"issue_id"`
+	TrackerUpdatedAt *time.Time                 `json:"tracker_updated_at,omitempty"`
+	Configuration    bool                       `json:"configuration"`
+	RecordedAt       time.Time                  `json:"recorded_at"`
+	ResumeState      *WorkAttemptResumeState    `json:"resume_state,omitempty"`
 }
 
 func (o *Orchestrator) latestWorkAttemptRetryIntent(ctx context.Context, issue connector.Issue) (workAttemptRetryIntent, bool, error) {
@@ -79,6 +77,7 @@ func (o *Orchestrator) describeWorkAttemptRecovery(ctx context.Context, state *S
 	issue, _ := o.recoveryIssue(state, receipt.Attempt)
 	receipt.Blockers = o.currentWorkAttemptRecoveryBlockers(ctx, state, issue, receipt, time.Now().UTC())
 	if len(receipt.Blockers) > 0 {
+		receipt.Queued = false
 		receipt.Status = "blocked"
 		receipt.Message = "recovery intent recorded; blocked: " + strings.Join(receipt.Blockers, "; ")
 	}
@@ -123,10 +122,6 @@ func (o *Orchestrator) prepareWorkAttemptRetryIntent(ctx context.Context, issue 
 	if request.Action == WorkAttemptRecoveryRetryResume {
 		intent.ResumeState = receipt.ResumeState
 	}
-	if park, ok := o.currentBlockedRecoveryPark(ctx, nil, issue); ok {
-		intent.Park = &park
-		intent.ParkedAt, _ = o.currentBlockedRecoveryParkedAt(ctx, nil, issue)
-	}
 	data, err := json.Marshal(intent)
 	if err != nil {
 		return intent, err
@@ -169,7 +164,6 @@ func (o *Orchestrator) applyWorkAttemptRetryIntent(ctx context.Context, state *S
 		receipt.Blockers = append(receipt.Blockers, kind+": "+err.Error())
 	}
 	if len(receipt.Blockers) == 0 && intent.Configuration {
-		o.clearConfigurationFailureEvidence(state, issue.ID, intent.RecordedAt)
 		if normalizeState(issue.State) == normalizeState(blockedStatusState) && !o.currentBlockedHumanIntent(ctx, state, issue) && !o.currentBlockedOperatorStop(ctx, state, issue) {
 			target := terminalAttemptTodoState(o.cfg.ActiveStates)
 			if err := o.updateIssueStateByIDStrictWithMetadata(ctx, state, issue.ID, issue, target, now, "operator_configuration_recovery", workflowLaneMetadata{}); err != nil {
@@ -184,6 +178,7 @@ func (o *Orchestrator) applyWorkAttemptRetryIntent(ctx context.Context, state *S
 	}
 	receipt.Blockers = append(receipt.Blockers, o.currentWorkAttemptRecoveryBlockers(ctx, state, issue, receipt, now)...)
 	if len(receipt.Blockers) > 0 {
+		receipt.Queued = false
 		receipt.Status = "blocked"
 		receipt.Message = "recovery intent recorded; blocked: " + strings.Join(receipt.Blockers, "; ")
 		return receipt, nil
@@ -198,18 +193,14 @@ func (o *Orchestrator) applyWorkAttemptRetryIntent(ctx context.Context, state *S
 
 func (o *Orchestrator) currentWorkAttemptRecoveryBlockers(ctx context.Context, state *State, issue connector.Issue, receipt WorkAttemptRecoveryResponse, now time.Time) []string {
 	var blockers []string
-	if blocked, held := state.Blocked[issue.ID]; held {
-		reason := blocked.Reason
-		if reason == "operator_recovery_pending" {
-			reason = blocked.RecoveryRemedy
-		}
-		blockers = append(blockers, reason)
+	if o.currentBlockedOperatorStop(ctx, state, issue) {
+		blockers = append(blockers, "issue was explicitly stopped")
 	}
-	if blockedRefsUnresolved(issue.BlockedBy, o.cfg.TerminalStates) {
+	if issueBlockedByNonTerminal(issue, o.cfg.TerminalStates) {
 		blockers = append(blockers, "unresolved issue dependencies")
 	}
-	if signal := issue.WorkpadSignal; signal != nil && signal.Status == "blocked" && (signal.HumanAction != "" || len(signal.Blockers) > 0) {
-		blockers = append(blockers, "workpad blockers or human action remain unresolved")
+	if o.currentBlockedHumanIntent(ctx, state, issue) {
+		blockers = append(blockers, "human action remains unresolved")
 	}
 	if o.cfg.Claiming.Enabled && !o.claimable(ctx, issue, o.claimOwner(), now) {
 		blockers = append(blockers, "issue is owned by another live worker")
@@ -223,9 +214,6 @@ func (o *Orchestrator) currentWorkAttemptRecoveryBlockers(ctx context.Context, s
 	}
 	if activeTrackerUnavailable(state) && trackerDependentDispatch(issue) {
 		blockers = append(blockers, "tracker unavailable")
-	}
-	if activeCIUnavailable(state) && ciDependentDispatch(issue) {
-		blockers = append(blockers, "CI unavailable")
 	}
 	if o.dispatchPlanner().forgeAvailabilityBlocks(state, issue, Retry{}, now) {
 		blockers = append(blockers, "forge unavailable")
@@ -248,13 +236,10 @@ func (o *Orchestrator) currentWorkAttemptRecoveryBlockers(ctx context.Context, s
 	if refusal, held := state.BudgetRefusals[issue.ID]; held {
 		blockers = append(blockers, "budget: "+refusal.Code)
 	}
-	if state.FailureBreaker.Active() && !projectFailureBreakerAllowsDispatch(state, now) {
-		blockers = append(blockers, "project_failure_breaker: "+state.FailureBreaker.Class+"; recheck "+state.FailureBreaker.ResumeAt.Format(time.RFC3339))
-	}
 	if state.Draining || o.dispatchQuiesced() {
 		blockers = append(blockers, "dispatch is draining or paused")
 	}
-	if retry, held := state.Retry[issue.ID]; held && (retry.CIUnavailable || retry.TrackerUnavailable || retry.ForgeUnavailable || retry.CompletionDeferred || retry.Wait.Kind != "") {
+	if retry, held := state.Retry[issue.ID]; held && (retry.TrackerUnavailable || retry.ForgeUnavailable || retry.CompletionDeferred || retry.Wait.Kind != "") {
 		blockers = append(blockers, "existing resource wait: "+retry.Error+"; recheck "+retry.DueAt.Format(time.RFC3339))
 	}
 	if scope, known := o.backendCapacityScope(runpkg.RunRequest{Issue: issue, Mode: workAttemptRunMode(receipt.Attempt), SelectorContext: o.selectorContext()}); known {
@@ -306,39 +291,6 @@ func (o *Orchestrator) reconcileIssueConfigurationHolds(ctx context.Context, sta
 	}
 }
 
-func (o *Orchestrator) clearConfigurationFailureEvidence(state *State, issueID string, through time.Time) {
-	breaker := &state.FailureBreaker
-	changedActive := false
-	for class, failures := range breaker.Failures {
-		kept := failures[:0]
-		for _, failure := range failures {
-			if failure.IssueID == issueID && !failure.At.After(through) && issueConfigurationFailure(nil, "", failure.ErrorMessage) {
-				changedActive = changedActive || class == breaker.Class
-				continue
-			}
-			kept = append(kept, failure)
-		}
-		if len(kept) == 0 {
-			delete(breaker.Failures, class)
-		} else {
-			breaker.Failures[class] = kept
-		}
-	}
-	if changedActive {
-		breaker.Count = len(breaker.Failures[breaker.Class])
-	}
-	if changedActive && len(breaker.Failures[breaker.Class]) < normalizeFailureBreakerConfig(breaker.Config).SameClassLimit {
-		resumeAt := breaker.ResumeAt
-		breaker.Class = ""
-		breaker.Count = 0
-		breaker.FirstFailureAt = time.Time{}
-		breaker.TrippedAt = time.Time{}
-		breaker.ResumeAt = time.Time{}
-		breaker.CanaryIssueID = ""
-		releaseProjectFailureBreakerRetries(state, resumeAt, through)
-	}
-}
-
 func (o *Orchestrator) restoreWorkAttemptRetryIntents(ctx context.Context, state *State, issues []connector.Issue, now time.Time) []connector.Issue {
 	for _, issue := range issues {
 		o.restoreMachineRetry(ctx, state, issue)
@@ -368,4 +320,21 @@ func (o *Orchestrator) restoreWorkAttemptRetryIntents(ctx context.Context, state
 		}
 	}
 	return transitions
+}
+
+func issueConfigurationFailure(err error, errorClass, message string) bool {
+	var configurationErr *runpkg.IssueConfigurationError
+	if errors.As(err, &configurationErr) || errorClass == "issue_configuration" {
+		return true
+	}
+	if err != nil || errorClass != workAttemptErrorRunner {
+		return false
+	}
+	for line := range strings.SplitSeq(message, "\n") {
+		_, detail, found := strings.Cut(line, "agent override rejected: ")
+		if found && (strings.HasPrefix(detail, "block: parse detent-agent YAML:") || detail == "block: detent-agent schema must be 1") {
+			return true
+		}
+	}
+	return false
 }

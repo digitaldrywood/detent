@@ -2,8 +2,8 @@ package hubserver
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
+	"errors"
 	"slices"
 	"sort"
 	"strconv"
@@ -11,6 +11,12 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/apikey"
 	"github.com/digitaldrywood/detent/internal/auth"
+	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/hostedplans"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
+	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/mutation"
 	"github.com/digitaldrywood/detent/internal/operatoradmin"
 	"github.com/digitaldrywood/detent/internal/operatortool"
@@ -45,22 +51,20 @@ func (s *Service) operatorAdministration() *operatoradmin.Executor {
 
 // Resolve through the original authenticated binding again. The effective role
 // supplied by the entry is still capped by the local member role.
-func (a hubAdministration) credential(ctx context.Context) (apiCredential, error) {
-	readCtx, cancelRead := context.WithTimeout(ctx, hubReadTimeout)
-	defer cancelRead()
+func (a hubAdministration) credential(ctx context.Context) (hubapi.APICredential, error) {
 	c := operatortool.CurrentConnection(ctx)
 	authority, err := c.Resolve(ctx)
 	if err != nil || authority.Identity != c.Identity {
-		return apiCredential{}, operatortool.ErrAccessDenied
+		return hubapi.APICredential{}, operatortool.ErrAccessDenied
 	}
 	s := a.service
-	if resolve, ok := ctx.Value(hubOperatorResolverKey{}).(func(context.Context) (apiCredential, error)); ok {
+	if resolve, ok := ctx.Value(hubOperatorResolverKey{}).(func(context.Context) (hubapi.APICredential, error)); ok {
 		return resolve(ctx)
 	}
 	if c.Identity.SessionID != "" {
-		session, err := s.storedWebSession(ctx, c.Identity.SessionID, s.config.now())
+		session, err := s.storedWebSession(ctx, c.Identity.SessionID, s.config.Clock())
 		if err != nil || session.Identity == nil {
-			return apiCredential{}, operatortool.ErrAccessDenied
+			return hubapi.APICredential{}, operatortool.ErrAccessDenied
 		}
 		if s.hostedShared() {
 			credential, _, err := s.hostedSharedCredential(ctx, session, c.Identity.SessionID, authority.Account.Role)
@@ -71,18 +75,30 @@ func (a hubAdministration) credential(ctx context.Context) (apiCredential, error
 		}
 		credential, _, err := s.hostedSessionCredential(ctx, session, c.Identity.SessionID)
 		if err == nil {
-			credential.HostedRole = lesserHostedRole(credential.HostedRole, authority.Account.Role)
+			credential.HostedRole = hubapi.LesserHostedRole(credential.HostedRole, authority.Account.Role)
 		}
 		return credential, err
 	}
-	var credential apiCredential
-	err = s.database.reader.QueryRowContext(readCtx, "SELECT id,name,token_hash,scope,native_only FROM api_tokens WHERE id=? AND token_hash=? AND revoked_at IS NULL", c.Identity.PrincipalID, c.Identity.CredentialID).Scan(&credential.ID, &credential.Name, &credential.Hash, &credential.Scope, &credential.NativeOnly)
-	return credential, err
+	if c.Identity.OrganizationID == "" {
+		return hubapi.APICredential{}, operatortool.ErrAccessDenied
+	}
+	credential, _, err := s.authenticateTenantAPIHash(ctx, tracker.OrganizationID(c.Identity.OrganizationID), c.Identity.CredentialID, "", "")
+	if errors.Is(err, auth.ErrHostedIdentity) {
+		return hubapi.APICredential{}, operatortool.ErrAccessDenied
+	}
+	if err != nil {
+		return hubapi.APICredential{}, err
+	}
+	if hubscope.OperatorIdentity(credential, c.Identity.OrganizationID) != c.Identity {
+		return hubapi.APICredential{}, operatortool.ErrAccessDenied
+	}
+	if credential.Hosted != nil {
+		credential.HostedRole = hubapi.LesserHostedRole(credential.HostedRole, authority.Account.Role)
+	}
+	return credential, nil
 }
 
 func (a hubAdministration) Authorize(ctx context.Context, name string, in operatoradmin.Input, resource string) error {
-	readCtx, cancelRead := context.WithTimeout(ctx, hubReadTimeout)
-	defer cancelRead()
 	credential, err := a.credential(ctx)
 	if err != nil {
 		return operatortool.ErrAccessDenied
@@ -98,7 +114,7 @@ func (a hubAdministration) Authorize(ctx context.Context, name string, in operat
 		return nil
 	}
 	if name == operatortool.OrganizationList {
-		if s.config.Hosted == nil && !credential.NativeOnly && credential.Scope != apiScopeAdmin {
+		if s.config.Hosted == nil && !credential.NativeOnly && credential.Scope != hubapi.APIScopeAdmin {
 			return operatortool.ErrAccessDenied
 		}
 		return nil
@@ -107,14 +123,14 @@ func (a hubAdministration) Authorize(ctx context.Context, name string, in operat
 		if in.OrganizationID == "" {
 			return nil
 		}
-		return s.authorizeConversationOrganization(ctx, nativeScope{organization: tracker.OrganizationID(in.OrganizationID), credential: credential})
+		return s.authorizeConversationOrganization(ctx, hubscope.NativeScope{Organization: tracker.OrganizationID(in.OrganizationID), Credential: credential})
 	}
 
 	if s.config.Hosted == nil {
 		if name == operatortool.CredentialCreate && (len(in.Scopes) > 0 && len(in.Scopes) == 1 && in.Scopes[0] == "read" || in.ExpiresIn != "") || name == operatortool.CredentialRotate && in.Grace != "" {
 			return operatortool.ErrInvalidArguments
 		}
-		if credential.Scope != apiScopeAdmin || credential.NativeOnly || credential.Runner.RunnerID != "" {
+		if credential.Scope != hubapi.APIScopeAdmin || credential.NativeOnly || credential.Runner.RunnerID != "" {
 			return operatortool.ErrAccessDenied
 		}
 		if _, err := operatortool.AuthorizeCurrent(ctx, operatortool.Requirement{Scope: apikey.ScopeAdmin, OrganizationWide: true}); err != nil {
@@ -137,14 +153,20 @@ func (a hubAdministration) Authorize(ctx context.Context, name string, in operat
 			if resource != "" && (name == operatortool.CredentialCreate || name == operatortool.CredentialRotate) {
 				id = resource
 			}
-			var count int
-			if err := s.database.reader.QueryRowContext(readCtx, "SELECT count(*) FROM api_tokens WHERE id=? AND NOT EXISTS(SELECT 1 FROM runner_identities WHERE token_id=api_tokens.id)", id).Scan(&count); err != nil || count != 1 {
-				return operatortool.ErrAccessDenied
-			}
-			if resource != "" && (name == operatortool.CredentialCreate || name == operatortool.CredentialRotate) {
-				if err := s.database.reader.QueryRowContext(readCtx, "SELECT count(*) FROM api_tokens WHERE id=? AND revoked_at IS NULL", id).Scan(&count); err != nil || count != 1 {
+			if err := s.AccessRead(ctx, tracker.OrganizationID(operatortool.ConnectionIdentity(ctx).OrganizationID), func(r tenantstore.Reader) error {
+				row, err := r.AccessCredential(ctx, id)
+				if err != nil {
+					return err
+				}
+				if _, err := r.RunnerIdentityByCredential(ctx, id); !errors.Is(err, corestore.ErrNotFound) {
 					return operatortool.ErrAccessDenied
 				}
+				if resource != "" && (name == operatortool.CredentialCreate || name == operatortool.CredentialRotate) && row.RevokedAt != nil {
+					return operatortool.ErrAccessDenied
+				}
+				return nil
+			}); err != nil {
+				return operatortool.ErrAccessDenied
 			}
 		}
 		return nil
@@ -179,11 +201,11 @@ func (a hubAdministration) Authorize(ctx context.Context, name string, in operat
 				if key.Expiry == nil {
 					return operatortool.ErrAccessDenied
 				}
-				expiry, err := parseTimeValue(*key.Expiry)
+				expiry, err := hubapi.ParseTimeValue(*key.Expiry)
 				projects := append([]string(nil), in.ProjectIDs...)
 				sort.Strings(projects)
 				projects = slices.Compact(projects)
-				if len(in.Scopes) != 1 || err != nil || key.Revoked || !expiry.After(s.config.now()) || key.Scope != apikey.Scope(in.Scopes[0]) || len(key.Projects) != len(projects) {
+				if len(in.Scopes) != 1 || err != nil || key.Revoked || !expiry.After(s.config.Clock()) || key.Scope != apikey.Scope(in.Scopes[0]) || len(key.Projects) != len(projects) {
 					return operatortool.ErrAccessDenied
 				}
 				for i, project := range projects {
@@ -196,15 +218,15 @@ func (a hubAdministration) Authorize(ctx context.Context, name string, in operat
 		return nil
 	}
 	if name == operatortool.SupportStart {
-		session, err := s.storedWebSession(ctx, credential.SessionHash, s.config.now())
-		if err != nil || credential.Hosted.SupportActor != "" || !hostedEmailListed(s.config.Hosted.SupportActors, session.Email) || in.OrganizationID != "" && in.OrganizationID != s.config.Hosted.OrganizationID {
+		session, err := s.storedWebSession(ctx, credential.SessionHash, s.config.Clock())
+		if err != nil || credential.Hosted.SupportActor != "" || !hostedplans.EmailListed(s.config.Hosted.SupportActors, session.Email) || in.OrganizationID != "" && in.OrganizationID != s.config.Hosted.OrganizationID {
 			return operatortool.ErrAccessDenied
 		}
 		return nil
 	}
 	if name == operatortool.OrganizationCreate {
-		session, err := s.storedWebSession(ctx, credential.SessionHash, s.config.now())
-		if err != nil || credential.Hosted.Subject != s.config.Hosted.BootstrapSubject || credential.Hosted.SupportActor != "" || hostedEmailListed(s.config.Hosted.StaffEmails, session.Email) {
+		session, err := s.storedWebSession(ctx, credential.SessionHash, s.config.Clock())
+		if err != nil || credential.Hosted.Subject != s.config.Hosted.BootstrapSubject || credential.Hosted.SupportActor != "" || hostedplans.EmailListed(s.config.Hosted.StaffEmails, session.Email) {
 			return operatortool.ErrAccessDenied
 		}
 		var count int
@@ -214,7 +236,11 @@ func (a hubAdministration) Authorize(ctx context.Context, name string, in operat
 			}
 			return nil
 		}
-		if err := s.database.reader.QueryRowContext(readCtx, "SELECT count(*) FROM hosted_members").Scan(&count); err != nil || count != 0 && in.RequestID == "" {
+		if err := s.AccessRead(ctx, s.accessOrganization(), func(r tenantstore.Reader) error {
+			members, err := r.AccessMembers(ctx, "", 1)
+			count = len(members)
+			return err
+		}); err != nil || count != 0 && in.RequestID == "" {
 			return operatortool.ErrAccessDenied
 		}
 		return nil
@@ -224,17 +250,25 @@ func (a hubAdministration) Authorize(ctx context.Context, name string, in operat
 		return nil
 	}
 	if name == operatortool.InvitationAccept && in.InvitationID != "" {
-		session, err := s.storedWebSession(ctx, credential.SessionHash, s.config.now())
-		if err != nil || hostedEmailListed(s.config.Hosted.StaffEmails, session.Email) {
+		session, err := s.storedWebSession(ctx, credential.SessionHash, s.config.Clock())
+		if err != nil || hostedplans.EmailListed(s.config.Hosted.StaffEmails, session.Email) {
 			return operatortool.ErrAccessDenied
 		}
 		invitation, err := auth.LookupInvitationID(ctx, s.config.Hosted.Provider, in.InvitationID)
 		providerID, providerErr := s.hostedProviderOrganization(ctx)
-		if err != nil || providerErr != nil || providerID == "" || invitation.OrganizationID != providerID || auth.InvitationProblem(invitation, credential.Hosted.Subject, session.Email, s.config.now()) != "" {
+		if err != nil || providerErr != nil || providerID == "" || invitation.OrganizationID != providerID || auth.InvitationProblem(invitation, credential.Hosted.Subject, session.Email, s.config.Clock()) != "" {
 			return operatortool.ErrAccessDenied
 		}
 		var count int
-		if err := s.database.reader.QueryRowContext(readCtx, "SELECT count(*) FROM hosted_invitations WHERE id=? AND organization_id=? AND (accepted_user_id='' OR accepted_user_id=?)", in.InvitationID, s.config.Hosted.OrganizationID, credential.Hosted.Subject).Scan(&count); err != nil || count != 1 {
+		invitationErr := s.AccessRead(ctx, s.accessOrganization(), func(r tenantstore.Reader) error {
+			row, err := r.AccessInvitation(ctx, in.InvitationID)
+			if err != nil || row.AcceptedUserID != "" && row.AcceptedUserID != credential.Hosted.Subject {
+				return operatortool.ErrAccessDenied
+			}
+			count = 1
+			return nil
+		})
+		if invitationErr != nil || count != 1 {
 			return operatortool.ErrAccessDenied
 		}
 	}
@@ -255,20 +289,28 @@ func (a hubAdministration) Authorize(ctx context.Context, name string, in operat
 		return operatortool.ErrAccessDenied
 	}
 	if name == operatortool.InvitationSend && in.Email != "" {
-		if err := s.validateHostedInvitationGrants(readCtx, s.database.reader, credential, strings.ToLower(strings.TrimSpace(in.Email)), in.Grants); err != nil {
+		if err := s.validateHostedInvitationGrants(ctx, credential, strings.ToLower(strings.TrimSpace(in.Email)), in.Grants); err != nil {
 			return err
 		}
 	}
 	if (name == operatortool.InvitationEdit || name == operatortool.InvitationResend) && in.InvitationID != "" {
-		view, err := s.pendingHostedInvitationFor(readCtx, s.database.reader, credential, in.InvitationID)
+		view, err := s.pendingHostedInvitationFor(ctx, credential, in.InvitationID)
 		if err != nil {
 			return err
 		}
 		if name == operatortool.InvitationEdit {
-			return s.validateHostedInvitationEdit(readCtx, s.database.reader, credential, view, in.Grants)
+			return s.validateHostedInvitationEdit(ctx, credential, view, in.Grants)
 		}
-		if err := s.validateHostedInvitationGrants(readCtx, s.database.reader, credential, view.Email, view.Grants); err != nil {
+		if err := s.validateHostedInvitationGrants(ctx, credential, view.Email, view.Grants); err != nil {
 			return err
+		}
+	}
+	if name == operatortool.MemberRemove || name == operatortool.InvitationRevoke {
+		if output, found, err := a.committedDeletionOutput(ctx, credential, name, in); err != nil || found {
+			if err != nil || resource != "" && output.ResourceID != resource {
+				return operatortool.ErrAccessDenied
+			}
+			return nil
 		}
 	}
 	if in.MemberID != "" {
@@ -286,7 +328,15 @@ func (a hubAdministration) Authorize(ctx context.Context, name string, in operat
 	}
 	if invitation != "" {
 		var count int
-		if err := s.database.reader.QueryRowContext(readCtx, "SELECT count(*) FROM hosted_invitations WHERE id=? AND organization_id=? AND accepted_user_id=''", invitation, s.config.Hosted.OrganizationID).Scan(&count); err != nil || count != 1 {
+		invitationErr := s.AccessRead(ctx, s.accessOrganization(), func(r tenantstore.Reader) error {
+			row, err := r.AccessInvitation(ctx, invitation)
+			if err != nil || row.AcceptedUserID != "" || !row.ExpiresAt.After(s.config.Clock()) {
+				return operatortool.ErrAccessDenied
+			}
+			count = 1
+			return nil
+		})
+		if invitationErr != nil || count != 1 {
 			return operatortool.ErrAccessDenied
 		}
 	}
@@ -294,8 +344,6 @@ func (a hubAdministration) Authorize(ctx context.Context, name string, in operat
 }
 
 func (a hubAdministration) Read(ctx context.Context, name string, in operatoradmin.Input) (any, error) {
-	ctx, cancel := context.WithTimeout(ctx, hubReadTimeout)
-	defer cancel()
 	s := a.service
 	credential, err := a.credential(ctx)
 	if err != nil {
@@ -303,11 +351,11 @@ func (a hubAdministration) Read(ctx context.Context, name string, in operatoradm
 	}
 	switch name {
 	case operatortool.OrganizationProjectRank:
-		return s.readReadableOrganizationProjectRank(ctx, s.database.reader, credential)
+		return s.readOrganizationRankRecord(ctx, hubscope.NativeScope{Organization: tracker.OrganizationID(operatortool.ConnectionIdentity(ctx).OrganizationID), Credential: credential})
 	case operatortool.OrganizationSession:
 		setup := hostedAccountSetup{}
 		if credential.Hosted != nil && credential.SessionHash != "" {
-			session, err := s.storedWebSession(ctx, credential.SessionHash, s.config.now())
+			session, err := s.storedWebSession(ctx, credential.SessionHash, s.config.Clock())
 			if err != nil {
 				return nil, err
 			}
@@ -350,43 +398,34 @@ func (a hubAdministration) Read(ctx context.Context, name string, in operatoradm
 			}
 			return operatoradmin.Page(choices, in), nil
 		}
-		rows, err := s.database.reader.QueryContext(ctx, "SELECT id,name,local FROM organizations WHERE id=? OR ?=0 ORDER BY id", operatortool.ConnectionIdentity(ctx).OrganizationID, credential.NativeOnly)
-		if err != nil {
-			return nil, err
-		}
-		defer rows.Close()
-		var choices []nativeOrganization
-		for rows.Next() {
-			var row nativeOrganization
-			if err := rows.Scan(&row.ID, &row.Name, &row.Local); err != nil {
-				return nil, err
-			}
-			choices = append(choices, row)
-		}
-		return operatoradmin.Page(choices, in), rows.Err()
+		return s.operatorOrganizationMetadata(ctx, credential, in)
 	case operatortool.CredentialList:
 		if s.config.Hosted != nil {
 			keys, err := s.hostedAPIKeysFor(ctx, credential)
 			return operatoradmin.Page(keys, in), err
 		}
-		return s.tokenMetadata(ctx, in)
+		return s.tokenMetadata(ctx, credential, in)
 	default:
 		return nil, operatoradmin.ErrUnavailable
 	}
 }
 
 func (a hubAdministration) Preview(ctx context.Context, name string, in operatoradmin.Input) (operatoradmin.Preview, error) {
-	ctx, cancel := context.WithTimeout(ctx, hubReadTimeout)
-	defer cancel()
 	s := a.service
 	credential, err := a.credential(ctx)
 	if err != nil {
 		return operatoradmin.Preview{}, err
 	}
 	preview := operatoradmin.Preview{Summary: name, Current: in}
+	if name == operatortool.MemberRemove || name == operatortool.InvitationRevoke {
+		if output, found, err := a.committedDeletionOutput(ctx, credential, name, in); err != nil || found {
+			preview.ResourceID = output.ResourceID
+			return preview, err
+		}
+	}
 	switch name {
 	case operatortool.OrganizationProjectRankUpdate:
-		current, err := s.readReadableOrganizationProjectRank(ctx, s.database.reader, credential)
+		current, err := s.readOrganizationRankRecord(ctx, hubscope.NativeScope{Organization: tracker.OrganizationID(operatortool.ConnectionIdentity(ctx).OrganizationID), Credential: credential})
 		if err != nil {
 			return preview, err
 		}
@@ -396,7 +435,7 @@ func (a hubAdministration) Preview(ctx context.Context, name string, in operator
 			Input operatoradmin.Input     `json:"input"`
 		}{current, in}
 	case operatortool.InvitationEdit, operatortool.InvitationResend:
-		view, err := s.pendingHostedInvitationFor(ctx, s.database.reader, credential, in.InvitationID)
+		view, err := s.pendingHostedInvitationFor(ctx, credential, in.InvitationID)
 		if err != nil {
 			return preview, err
 		}
@@ -419,17 +458,27 @@ func (a hubAdministration) Preview(ctx context.Context, name string, in operator
 			Input  operatoradmin.Input `json:"input"`
 		}{view, in}
 	case operatortool.InvitationRevoke:
-		var email, role string
-		err := s.database.reader.QueryRowContext(ctx, "SELECT email,role FROM hosted_invitations WHERE id=? AND organization_id=? AND accepted_user_id=''", in.InvitationID, s.config.Hosted.OrganizationID).Scan(&email, &role)
+		view, err := s.pendingHostedInvitationFor(ctx, credential, in.InvitationID)
 		if err != nil {
 			return preview, err
 		}
-		preview.ResourceID = in.InvitationID
-		preview.Current = struct{ Email, Role string }{email, role}
+		preview.ResourceID = view.ID
+		preview.Current = struct{ Email, Role string }{view.Email, view.Role}
 	case operatortool.OrganizationSwitch:
 		if s.config.Hosted == nil {
+			organization := tracker.OrganizationID(in.OrganizationID)
+			if err := s.authorizeConversationOrganization(ctx, hubscope.NativeScope{Organization: organization, Credential: credential}); err != nil {
+				return preview, err
+			}
 			var org nativeOrganization
-			err := s.database.reader.QueryRowContext(ctx, "SELECT id,name,local FROM organizations WHERE id=?", in.OrganizationID).Scan(&org.ID, &org.Name, &org.Local)
+			err := s.AccessRead(ctx, organization, func(r tenantstore.Reader) error {
+				row, err := r.AccessOrganization(ctx)
+				if err != nil {
+					return err
+				}
+				org = nativeOrganization{ID: row.OrganizationID, Name: row.Name, Local: row.Local}
+				return nil
+			})
 			preview.ResourceID = in.OrganizationID
 			preview.Current = org
 			return preview, err
@@ -443,7 +492,15 @@ func (a hubAdministration) Preview(ctx context.Context, name string, in operator
 	case operatortool.InvitationAccept:
 		// The ID identifies the provider invitation, not an identity exchange token.
 		var id, email, role string
-		err := s.database.reader.QueryRowContext(ctx, "SELECT i.id,i.email,i.role FROM hosted_invitations i WHERE i.id=? AND i.organization_id=? AND (i.accepted_user_id='' OR i.accepted_user_id=?)", in.InvitationID, s.config.Hosted.OrganizationID, credential.Hosted.Subject).Scan(&id, &email, &role)
+		var err error
+		err = s.AccessRead(ctx, s.accessOrganization(), func(r tenantstore.Reader) error {
+			row, err := r.AccessInvitation(ctx, in.InvitationID)
+			if err != nil || row.AcceptedUserID != "" && row.AcceptedUserID != credential.Hosted.Subject {
+				return hubapi.NativeNotFound()
+			}
+			id, email, role = row.ID, row.Email, row.Role
+			return nil
+		})
 		if err != nil {
 			return preview, err
 		}
@@ -455,14 +512,14 @@ func (a hubAdministration) Preview(ctx context.Context, name string, in operator
 			preview.ResourceID, preview.Current = in.CredentialID, key
 			return preview, err
 		}
-		view, err := s.tokenMetadataByID(ctx, in.CredentialID)
+		view, err := s.tokenMetadataByIDFor(ctx, tracker.OrganizationID(operatortool.ConnectionIdentity(ctx).OrganizationID), in.CredentialID)
 		if err != nil {
 			return preview, err
 		}
 		preview.ResourceID = in.CredentialID
 		preview.Current = struct {
-			Credential tokenResponse       `json:"credential"`
-			Input      operatoradmin.Input `json:"input"`
+			Credential hubapi.TokenResponse `json:"credential"`
+			Input      operatoradmin.Input  `json:"input"`
 		}{view, in}
 	}
 	return preview, nil
@@ -527,7 +584,7 @@ func (a hubAdministration) Execute(ctx context.Context, name string, in operator
 	case operatortool.MemberGrant:
 		data, err = s.changeHostedGrantFor(ctx, credential, in.MemberID, in.ProjectID, in.Write, in.Runner, in.Revoke)
 	case operatortool.InvitationRevoke:
-		err = s.revokeHostedInvitationFor(ctx, in.InvitationID)
+		err = s.revokeHostedInvitationFor(ctx, credential, in.InvitationID)
 	case operatortool.InvitationEdit:
 		err = s.editHostedInvitationFor(ctx, credential, in.InvitationID, in.Grants)
 	case operatortool.InvitationResend:
@@ -541,7 +598,7 @@ func (a hubAdministration) Execute(ctx context.Context, name string, in operator
 		output.URL, err = s.hostedSwitchFor(ctx, credential.Hosted, in.OrganizationID)
 		output.Reconnect = true
 	case operatortool.InvitationAccept:
-		session, sessionErr := s.storedWebSession(ctx, credential.SessionHash, s.config.now())
+		session, sessionErr := s.storedWebSession(ctx, credential.SessionHash, s.config.Clock())
 		if sessionErr != nil {
 			return output, sessionErr
 		}
@@ -571,8 +628,8 @@ func (a hubAdministration) Execute(ctx context.Context, name string, in operator
 			data, err = s.createHostedAPIKeyFor(ctx, credential, request)
 			break
 		}
-		var token tokenResponse
-		token, err = s.createAPITokenFor(ctx, tokenRequest{Name: in.Name, Scope: nativeToolScope(in.Scopes)})
+		var token hubapi.TokenResponse
+		token, err = s.createAPITokenFor(ctx, hubapi.TokenRequest{Name: in.Name, Scope: nativeToolScope(in.Scopes)})
 		if err == nil {
 			for _, project := range in.ProjectIDs {
 				if err = s.grantNativeTokenFor(ctx, token.ID, operatortool.ConnectionIdentity(ctx).OrganizationID, project); err != nil {
@@ -601,7 +658,7 @@ func (a hubAdministration) Execute(ctx context.Context, name string, in operator
 	if err != nil {
 		return operatoradmin.Output{}, err
 	}
-	if token, ok := data.(tokenResponse); ok {
+	if token, ok := data.(hubapi.TokenResponse); ok {
 		output.ResourceID = token.ID
 		if s.config.Hosted != nil {
 			data = token
@@ -627,7 +684,7 @@ func (a hubAdministration) Execute(ctx context.Context, name string, in operator
 	}
 	receipt := output
 	if name == operatortool.CredentialCreate || name == operatortool.CredentialRotate {
-		if token, ok := data.(tokenResponse); ok {
+		if token, ok := data.(hubapi.TokenResponse); ok {
 			token.Token = ""
 			receipt.Data, err = json.Marshal(token)
 			if err != nil {
@@ -648,11 +705,11 @@ func (a hubAdministration) Audit(ctx context.Context, m mutation.Metadata, outco
 	a.service.config.Logger.InfoContext(ctx, "operator mutation", "audit", m, "outcome", outcome)
 }
 
-func nativeToolScope(scopes []string) apiScope {
+func nativeToolScope(scopes []string) hubapi.APIScope {
 	if apikey.HasScope(scopes, apikey.ScopeAdmin) {
-		return apiScopeAdmin
+		return hubapi.APIScopeAdmin
 	}
-	return apiScopeOperator
+	return hubapi.APIScopeOperator
 }
 
 func hostedToolKeyRequest(in operatoradmin.Input) (hostedKeyRequest, error) {
@@ -663,7 +720,7 @@ func hostedToolKeyRequest(in operatoradmin.Input) (hostedKeyRequest, error) {
 	if err != nil || days < 1 || days > 90 {
 		return hostedKeyRequest{}, operatortool.ErrInvalidArguments
 	}
-	return hostedKeyRequest{Name: in.Name, Scope: apikey.Scope(in.Scopes[0]), Days: days, Projects: in.ProjectIDs, ProjectAccess: hostedProjectAccess(in.ProjectAccess)}, nil
+	return hostedKeyRequest{Name: in.Name, Scope: apikey.Scope(in.Scopes[0]), Days: days, Projects: in.ProjectIDs, ProjectAccess: hubapi.HostedProjectAccess(in.ProjectAccess)}, nil
 }
 
 func (s *Service) hostedSwitchFor(ctx context.Context, identity *auth.HostedIdentity, organization string) (string, error) {
@@ -688,80 +745,149 @@ func (s *Service) hostedSwitchFor(ctx context.Context, identity *auth.HostedIden
 }
 
 // Metadata deliberately omits token hashes and runner credentials.
-func (s *Service) tokenMetadata(ctx context.Context, in operatoradmin.Input) (any, error) {
-	ctx, cancel := context.WithTimeout(ctx, hubReadTimeout)
-	defer cancel()
-	rows, err := s.database.reader.QueryContext(ctx, "SELECT id FROM api_tokens WHERE NOT EXISTS(SELECT 1 FROM runner_identities WHERE token_id=api_tokens.id) ORDER BY id")
-	if err != nil {
-		return nil, err
+func (s *Service) operatorOrganizationMetadata(ctx context.Context, credential hubapi.APICredential, in operatoradmin.Input) (any, error) {
+	organization := tracker.OrganizationID(operatortool.ConnectionIdentity(ctx).OrganizationID)
+	if organization == "" || credential.Runner.RunnerID != "" || !credential.NativeOnly && credential.Scope != hubapi.APIScopeAdmin {
+		return nil, operatortool.ErrAccessDenied
 	}
-	defer rows.Close()
-	var ids []string
-	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
-			return nil, err
+	if in.Offset < 0 || in.Offset > 100000 {
+		return nil, operatortool.ErrInvalidArguments
+	}
+	limit := in.Limit
+	if limit < 1 || limit > operatortool.MaxItemLimit {
+		limit = operatortool.DefaultItemLimit
+	}
+	result := operatoradmin.PageResult[nativeOrganization]{Items: []nativeOrganization{}}
+	err := s.AccessRead(ctx, organization, func(r tenantstore.Reader) error {
+		if credential.NativeOnly {
+			if err := s.AuthorizeAccessScope(ctx, r, hubscope.NativeScope{Organization: organization, Credential: credential}, false); err != nil {
+				return hubscope.OperatorAuthorizationError(err)
+			}
+			if _, err := r.RunnerIdentityByCredential(ctx, credential.ID); !errors.Is(err, corestore.ErrNotFound) {
+				return operatortool.ErrAccessDenied
+			}
+			row, err := r.AccessOrganization(ctx)
+			if err != nil {
+				return err
+			}
+			result = operatoradmin.Page([]nativeOrganization{{ID: row.OrganizationID, Name: row.Name, Local: row.Local}}, in)
+			return nil
 		}
-		ids = append(ids, id)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	if err := rows.Close(); err != nil {
-		return nil, err
-	}
-	var views []tokenResponse
-	for _, id := range ids {
-		view, err := s.tokenMetadataByID(ctx, id)
+		reader, ok := r.(accessstore.InstanceOrganizationPageReader)
+		if !ok {
+			return operatoradmin.ErrUnavailable
+		}
+		rows, more, err := reader.AccessInstanceOrganizationPage(ctx, credential.ID, credential.Hash, in.Offset, limit)
+		if errors.Is(err, accessstore.ErrDenied) {
+			return operatortool.ErrAccessDenied
+		}
 		if err != nil {
-			return nil, err
+			return err
 		}
-		views = append(views, view)
-	}
-	sort.Slice(views, func(i, j int) bool { return views[i].ID < views[j].ID })
-	return operatoradmin.Page(views, in), nil
+		for _, row := range rows {
+			result.Items = append(result.Items, nativeOrganization{ID: row.OrganizationID, Name: row.Name, Local: row.Local})
+		}
+		if more {
+			next := in.Offset + len(result.Items)
+			result.NextOffset = &next
+		}
+		return nil
+	})
+	return result, err
 }
 
-func (s *Service) tokenMetadataByID(ctx context.Context, id string) (tokenResponse, error) {
-	ctx, cancel := context.WithTimeout(ctx, hubReadTimeout)
-	defer cancel()
-	var view tokenResponse
-	var created string
-	var revoked sql.NullString
-	err := s.database.reader.QueryRowContext(ctx, "SELECT id,name,scope,token_fingerprint,created_at,native_only,revoked_at,CASE WHEN hosted_user_id IS NOT NULL THEN operator_project_access ELSE '' END,key_kind FROM api_tokens WHERE id=?", id).Scan(&view.ID, &view.Name, &view.Scope, &view.Fingerprint, &created, &view.NativeOnly, &revoked, &view.ProjectAccess, &view.Kind)
-	if err != nil {
-		return view, err
+func (s *Service) tokenMetadata(ctx context.Context, credential hubapi.APICredential, in operatoradmin.Input) (any, error) {
+	organization := tracker.OrganizationID(operatortool.ConnectionIdentity(ctx).OrganizationID)
+	if organization == "" || credential.Scope != hubapi.APIScopeAdmin || credential.NativeOnly || credential.Runner.RunnerID != "" {
+		return nil, operatortool.ErrAccessDenied
 	}
-	view.CreatedAt, err = parseTimeValue(created)
-	if err != nil {
-		return view, err
+	if in.Offset < 0 || in.Offset > 100000 {
+		return nil, operatortool.ErrInvalidArguments
 	}
-	if revoked.Valid {
-		at, err := parseTimeValue(revoked.String)
+	limit := in.Limit
+	if limit < 1 || limit > operatortool.MaxItemLimit {
+		limit = operatortool.DefaultItemLimit
+	}
+	repository, ok := s.config.AccessRepository.(tenantstore.SnapshotRepository)
+	if !ok {
+		return nil, operatoradmin.ErrUnavailable
+	}
+	result := operatoradmin.PageResult[hubapi.TokenResponse]{Items: []hubapi.TokenResponse{}}
+	err := repository.ReadTenantSnapshot(ctx, organization, corestore.Serving, func(r tenantstore.Reader) error {
+		current, err := r.AccessCredential(ctx, credential.ID)
 		if err != nil {
-			return view, err
+			return err
 		}
-		view.RevokedAt = &at
-	}
-	rows, err := s.database.reader.QueryContext(ctx, "SELECT organization_id,project_id FROM token_grants WHERE token_id=? ORDER BY organization_id,project_id", id)
-	if err != nil {
-		return view, err
-	}
-	defer rows.Close()
-	view.Grants = []tokenGrantResponse{}
-	view.Projects = []string{}
-	for rows.Next() {
-		var grant tokenGrantResponse
-		if err := rows.Scan(&grant.OrganizationID, &grant.ProjectID); err != nil {
-			return view, err
+		if current.Scope != string(hubapi.APIScopeAdmin) || current.NativeOnly {
+			return operatortool.ErrAccessDenied
 		}
-		view.Grants = append(view.Grants, grant)
-		view.Projects = append(view.Projects, grant.ProjectID)
-	}
-	return view, rows.Err()
+		if err := s.AuthorizeAccessScope(ctx, r, hubscope.NativeScope{Organization: organization, Credential: credential, RequireHostedAdmin: true}, false); err != nil {
+			return err
+		}
+		if _, err := r.RunnerIdentityByCredential(ctx, credential.ID); !errors.Is(err, corestore.ErrNotFound) {
+			return operatortool.ErrAccessDenied
+		}
+		reader, ok := r.(accessstore.CredentialMetadataPageReader)
+		if !ok {
+			return operatoradmin.ErrUnavailable
+		}
+		rows, more, err := reader.AccessCredentialMetadataPage(ctx, in.Offset, limit)
+		if err != nil {
+			return err
+		}
+		for _, row := range rows {
+			view, err := tokenMetadataRecord(ctx, r, row)
+			if err != nil {
+				return err
+			}
+			result.Items = append(result.Items, view)
+		}
+		if more {
+			next := in.Offset + len(result.Items)
+			result.NextOffset = &next
+		}
+		return nil
+	})
+	return result, err
 }
 
-func (s *Service) hostedOrganizationChoicesFor(ctx context.Context, credential apiCredential) ([]nativeOrganization, error) {
+func (s *Service) tokenMetadataByID(ctx context.Context, id string) (hubapi.TokenResponse, error) {
+	return s.tokenMetadataByIDFor(ctx, s.accessOrganization(), id)
+}
+
+func (s *Service) tokenMetadataByIDFor(ctx context.Context, organization tracker.OrganizationID, id string) (hubapi.TokenResponse, error) {
+	var view hubapi.TokenResponse
+	err := s.AccessRead(ctx, organization, func(r tenantstore.Reader) error {
+		row, err := r.AccessCredential(ctx, id)
+		if err != nil {
+			return err
+		}
+		view, err = tokenMetadataRecord(ctx, r, row)
+		return err
+	})
+	return view, err
+}
+
+func tokenMetadataRecord(ctx context.Context, r tenantstore.Reader, row accessstore.Credential) (hubapi.TokenResponse, error) {
+	view := accessTokenResponse(row)
+	var after tracker.ProjectID
+	for {
+		grants, err := r.AccessTokenGrants(ctx, row.ID, after, corestore.MaxPageSize)
+		if err != nil {
+			return hubapi.TokenResponse{}, err
+		}
+		for _, grant := range grants {
+			view.Grants = append(view.Grants, hubapi.TokenGrantResponse{OrganizationID: string(grant.OrganizationID), ProjectID: string(grant.ProjectID)})
+			view.Projects = append(view.Projects, string(grant.ProjectID))
+		}
+		if len(grants) < corestore.MaxPageSize {
+			return view, nil
+		}
+		after = grants[len(grants)-1].ProjectID
+	}
+}
+
+func (s *Service) hostedOrganizationChoicesFor(ctx context.Context, credential hubapi.APICredential) ([]nativeOrganization, error) {
 	choices := []nativeOrganization{{ID: tracker.OrganizationID(s.config.Hosted.OrganizationID), Name: s.config.Hosted.OrganizationID}}
 	if s.hostedShared() || credential.Hosted.SupportActor != "" || credential.HostedKeyScope != "" {
 		return choices, nil
@@ -791,7 +917,7 @@ func (a hubAdministration) AuthorizeOutput(ctx context.Context, name string, in 
 	if err := a.Authorize(ctx, name, in, output.ResourceID); err != nil {
 		return err
 	}
-	var delivered tokenResponse
+	var delivered hubapi.TokenResponse
 	if json.Unmarshal(output.Data, &delivered) != nil {
 		return operatortool.ErrAccessDenied
 	}
@@ -802,7 +928,7 @@ func (a hubAdministration) AuthorizeOutput(ctx context.Context, name string, in 
 	return nil
 }
 
-func (s *Service) operatorSessionDestination(credential apiCredential) string {
+func (s *Service) operatorSessionDestination(credential hubapi.APICredential) string {
 	if s.config.Hosted == nil {
 		return s.operatorDashboardURL()
 	}
@@ -810,4 +936,27 @@ func (s *Service) operatorSessionDestination(credential apiCredential) string {
 		return s.config.Hosted.PublicURL + "/organization"
 	}
 	return s.config.Hosted.PublicURL + "/"
+}
+
+func (a hubAdministration) committedDeletionOutput(ctx context.Context, credential hubapi.APICredential, name string, in operatoradmin.Input) (operatoradmin.Output, bool, error) {
+	identity := operatortool.ConnectionIdentity(ctx)
+	metadata := mutation.Metadata{PrincipalID: identity.PrincipalID, OrganizationID: identity.OrganizationID, ProjectID: in.ProjectID, Action: name}
+	bound, err := metadata.Bind(in.RequestID, in)
+	if err != nil {
+		return operatoradmin.Output{}, false, err
+	}
+	command := hostedCommand{organization: identity.OrganizationID, actor: credential.ID, operation: name, key: bound.RetryIdentity, input: in}
+	raw, found, err := a.service.readHostedOperationRecord(ctx, command)
+	if err != nil || !found {
+		return operatoradmin.Output{}, false, err
+	}
+	var output operatoradmin.Output
+	resource := in.MemberID
+	if name == operatortool.InvitationRevoke {
+		resource = in.InvitationID
+	}
+	if json.Unmarshal(raw, &output) != nil || output.ResourceID == "" || output.ResourceID != resource {
+		return operatoradmin.Output{}, false, operatortool.ErrAccessDenied
+	}
+	return output, true, nil
 }

@@ -7,15 +7,18 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"golang.org/x/oauth2"
 
+	"github.com/digitaldrywood/detent/internal/cloudentry/oauth"
 	"github.com/digitaldrywood/detent/internal/connector/github"
 )
 
@@ -26,19 +29,30 @@ func (f runtimeTransport) RoundTrip(request *http.Request) (*http.Response, erro
 }
 
 func TestGitHubRepositoryConnection(t *testing.T) {
-	f := newEntryFixture(t)
+	t.Parallel()
+	f := newEntryFixture(t, func(cfg *Config) {
+		cfg.LookupEnv = entrySecretEnvironment(1, 1)
+	})
 	s := f.service
-	s.auth.keys = entrySecretKeys(t, 1, 1)
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		t.Fatal(err)
 	}
 	calls := map[string]int{}
 	reject := false
+	var mu sync.Mutex
+	recordedCalls := func() map[string]int {
+		mu.Lock()
+		defer mu.Unlock()
+		return maps.Clone(calls)
+	}
 	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
 		calls[r.URL.RequestURI()]++
+		shouldReject := reject
+		mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
-		if reject {
+		if shouldReject {
 			w.WriteHeader(http.StatusUnauthorized)
 			fmt.Fprint(w, `{"message":"customer private repository secret"}`)
 			return
@@ -106,10 +120,10 @@ func TestGitHubRepositoryConnection(t *testing.T) {
 	})}}
 	s.config.GitHubUserClientID, s.config.GitHubUserClientSecret = "client-id", "client-secret"
 	b := newBrowser(t, s.Handler())
-	b.login("/organizations", "user_alice:")
+	b.Login("/organizations", "user_alice:")
 	read := func(b *browser) githubRepositoryList {
 		t.Helper()
-		p := b.do(http.MethodGet, githubConnectionBase+"/repositories", nil, nil)
+		p := b.Do(http.MethodGet, githubConnectionBase+"/repositories", nil, nil)
 		if p.StatusCode != http.StatusOK {
 			t.Fatalf("listing: %d %s", p.StatusCode, p.Body)
 		}
@@ -119,18 +133,18 @@ func TestGitHubRepositoryConnection(t *testing.T) {
 		}
 		return result
 	}
-	if result := read(b); result.Connected || result.Reconnect || !result.Available || len(calls) != 0 {
-		t.Fatalf("unconnected read=%+v calls=%v", result, calls)
+	if result := read(b); result.Connected || result.Reconnect || !result.Available || len(recordedCalls()) != 0 {
+		t.Fatalf("unconnected read=%+v calls=%v", result, recordedCalls())
 	}
 	clientID := s.config.GitHubUserClientID
 	s.config.GitHubUserClientID = ""
-	if result := read(b); result.Available || result.Connected || len(calls) != 0 {
+	if result := read(b); result.Available || result.Connected || len(recordedCalls()) != 0 {
 		t.Fatal("unconfigured App performed discovery")
 	}
 	s.config.GitHubUserClientID = clientID
 	returnTo := "/organizations/org_alpha/projects/project_alpha/setup?setup_step=repository&setup_runner=runner_example"
 	denied := attachmentRequest(t, b, http.MethodPost, githubConnectionBase+"/connect", strings.NewReader(`{"return_to":"`+returnTo+`"}`), map[string]string{"Content-Type": "application/json", "Origin": "https://other.example.test"})
-	if denied.Code != http.StatusUnauthorized || len(calls) != 0 {
+	if denied.Code != http.StatusUnauthorized || len(recordedCalls()) != 0 {
 		t.Fatal("cross-origin connect performed discovery")
 	}
 	start := attachmentRequest(t, b, http.MethodPost, githubConnectionBase+"/connect", strings.NewReader(`{"return_to":"`+returnTo+`"}`), map[string]string{"Content-Type": "application/json", "Origin": testPublicURL})
@@ -141,7 +155,7 @@ func TestGitHubRepositoryConnection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	b.jar.SetCookies(base, start.Result().Cookies())
+	b.Jar.SetCookies(base, start.Result().Cookies())
 	var target struct {
 		URL string `json:"url"`
 	}
@@ -155,10 +169,10 @@ func TestGitHubRepositoryConnection(t *testing.T) {
 	if install.Host != "github.com" || install.Path != "/apps/example-app/installations/new" {
 		t.Fatalf("install URL=%s", install)
 	}
-	if p := b.do(http.MethodGet, "/auth/github/callback?state=wrong&installation_id=1", nil, nil); p.StatusCode != 400 {
+	if p := b.Do(http.MethodGet, "/auth/github/callback?state=wrong&installation_id=1", nil, nil); p.StatusCode != 400 {
 		t.Fatalf("tampered state=%+v", p)
 	}
-	installed := b.do(http.MethodGet, "/auth/github/callback?installation_id=1&state="+url.QueryEscape(install.Query().Get("state")), nil, nil)
+	installed := b.Do(http.MethodGet, "/auth/github/callback?installation_id=1&state="+url.QueryEscape(install.Query().Get("state")), nil, nil)
 	authorize, err := url.Parse(installed.Header.Get("Location"))
 	if err != nil {
 		t.Fatal(err)
@@ -167,11 +181,11 @@ func TestGitHubRepositoryConnection(t *testing.T) {
 		t.Fatalf("authorize=%s response=%+v", authorize, installed)
 	}
 	callback := "/auth/github/callback?code=accepted&state=" + url.QueryEscape(authorize.Query().Get("state"))
-	connected := b.do(http.MethodGet, callback, nil, nil)
+	connected := b.Do(http.MethodGet, callback, nil, nil)
 	if connected.StatusCode != http.StatusSeeOther || connected.Header.Get("Location") != returnTo {
 		t.Fatalf("callback=%+v", connected)
 	}
-	if replay := b.do(http.MethodGet, callback, nil, nil); replay.StatusCode != 400 {
+	if replay := b.Do(http.MethodGet, callback, nil, nil); replay.StatusCode != 400 {
 		t.Fatalf("replayed callback=%+v", replay)
 	}
 	result := read(b)
@@ -179,16 +193,16 @@ func TestGitHubRepositoryConnection(t *testing.T) {
 		t.Fatalf("connected list=%+v", result)
 	}
 	for _, path := range []string{"/user/installations?per_page=100&page=2", "/user/installations/1/repositories?per_page=100&page=2", "/user/installations/101/repositories?per_page=100&page=1"} {
-		if calls[path] != 1 {
-			t.Errorf("pagination %s calls=%d", path, calls[path])
+		if count := recordedCalls()[path]; count != 1 {
+			t.Errorf("pagination %s calls=%d", path, count)
 		}
 	}
 	var sealed string
-	if err := s.auth.store.reader.QueryRowContext(t.Context(), `SELECT access_token FROM github_user_connections WHERE owner_subject='user_alice'`).Scan(&sealed); err != nil || !strings.HasPrefix(sealed, "hk1.") || strings.Contains(sealed, "user-token") {
+	if err := s.auth.store.reader.QueryRowContext(t.Context(), `SELECT access_token FROM platform.github_user_connections WHERE owner_subject='user_alice'`).Scan(&sealed); err != nil || !strings.HasPrefix(sealed, "hk1.") || strings.Contains(sealed, "user-token") {
 		t.Fatalf("token storage not encrypted: %v", err)
 	}
 	other := newBrowser(t, s.Handler())
-	other.login("/organizations", "user_bob:")
+	other.Login("/organizations", "user_bob:")
 	if result := read(other); result.Connected || len(result.Repositories) != 0 {
 		t.Fatal("another user received the connection")
 	}
@@ -198,20 +212,20 @@ func TestGitHubRepositoryConnection(t *testing.T) {
 	if result := read(other); !result.Connected {
 		t.Fatal("second user connection unusable")
 	}
-	grants := b.do(http.MethodGet, "/api/cloud/account/oauth-grants", nil, nil)
-	var page oauthGrantPage
+	grants := b.Do(http.MethodGet, "/api/cloud/account/oauth-grants", nil, nil)
+	var page oauth.GrantPage
 	if err := json.Unmarshal([]byte(grants.Body), &page); err != nil || len(page.Grants) != 1 || page.Grants[0].ClientName != "Detent Cloud GitHub App" {
 		t.Fatalf("grants=%+v %v", grants, err)
 	}
 	id := page.Grants[0].ID
-	if p := other.do(http.MethodDelete, "/api/cloud/account/oauth-grants/"+id, nil, nil); p.StatusCode != 404 {
+	if p := other.Do(http.MethodDelete, "/api/cloud/account/oauth-grants/"+id, nil, nil); p.StatusCode != 404 {
 		t.Fatal("foreign user revoked connection")
 	}
-	if p := b.do(http.MethodDelete, "/api/cloud/account/oauth-grants/"+id, nil, nil); p.StatusCode != 204 {
+	if p := b.Do(http.MethodDelete, "/api/cloud/account/oauth-grants/"+id, nil, nil); p.StatusCode != 204 {
 		t.Fatalf("revoke=%+v", p)
 	}
-	before := calls["/user/installations?per_page=100&page=1"]
-	if result := read(b); !result.Reconnect || result.Connected || len(result.Repositories) != 0 || calls["/user/installations?per_page=100&page=1"] != before {
+	before := recordedCalls()["/user/installations?per_page=100&page=1"]
+	if result := read(b); !result.Reconnect || result.Connected || len(result.Repositories) != 0 || recordedCalls()["/user/installations?per_page=100&page=1"] != before {
 		t.Fatal("revoked token called GitHub or leaked repositories")
 	}
 	for _, test := range []struct {
@@ -221,14 +235,16 @@ func TestGitHubRepositoryConnection(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			token := &oauth2.Token{AccessToken: "user-token"}
 			if test.expired {
-				token.Expiry = s.config.now().Add(-time.Hour)
+				token.Expiry = s.config.Now().Add(-time.Hour)
 			}
 			if err := s.saveGitHubConnection(t.Context(), "user_alice", token); err != nil {
 				t.Fatal(err)
 			}
+			mu.Lock()
 			reject = !test.expired
-			before := calls["/user/installations?per_page=100&page=1"]
-			p := b.do(http.MethodGet, githubConnectionBase+"/repositories", nil, nil)
+			mu.Unlock()
+			before := recordedCalls()["/user/installations?per_page=100&page=1"]
+			p := b.Do(http.MethodGet, githubConnectionBase+"/repositories", nil, nil)
 			if strings.Contains(p.Body, "customer") || strings.Contains(p.Body, "user-token") {
 				t.Fatal("listing leaked customer content or credentials")
 			}
@@ -236,11 +252,11 @@ func TestGitHubRepositoryConnection(t *testing.T) {
 			if err := json.Unmarshal([]byte(p.Body), &result); err != nil || !result.Reconnect || result.Connected || len(result.Repositories) != 0 {
 				t.Fatalf("fallback=%+v %v", result, err)
 			}
-			if test.expired && calls["/user/installations?per_page=100&page=1"] != before {
+			if test.expired && recordedCalls()["/user/installations?per_page=100&page=1"] != before {
 				t.Fatal("expired token called GitHub")
 			}
-			after := calls["/user/installations?per_page=100&page=1"]
-			if result := read(b); !result.Reconnect || calls["/user/installations?per_page=100&page=1"] != after {
+			after := recordedCalls()["/user/installations?per_page=100&page=1"]
+			if result := read(b); !result.Reconnect || recordedCalls()["/user/installations?per_page=100&page=1"] != after {
 				t.Fatal("inactive connection continued calling GitHub")
 			}
 		})
@@ -248,6 +264,7 @@ func TestGitHubRepositoryConnection(t *testing.T) {
 }
 
 func TestGitHubSetupReturnPath(t *testing.T) {
+	t.Parallel()
 	for _, test := range []struct {
 		path  string
 		valid bool

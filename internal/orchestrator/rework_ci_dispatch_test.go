@@ -16,33 +16,32 @@ func TestReworkCurrentHeadCIDispatch(t *testing.T) {
 		lane        string
 		localStatus string
 		pr          *connector.PullRequest
-		wait        bool
 	}{
 		{name: "no PR"},
 		{name: "Rework missing owned status", localStatus: "local-gate", pr: &connector.PullRequest{State: "OPEN", CIStatus: "success", RequiredCheckFailures: []connector.PullRequestCheck{{Name: "local-gate", Status: "missing", Conclusion: "missing"}}}},
 		{name: "Todo missing owned status", lane: "Todo", localStatus: "local-gate", pr: &connector.PullRequest{State: "OPEN", CIStatus: "success", RequiredCheckFailures: []connector.PullRequestCheck{{Name: "local-gate", Status: "missing", Conclusion: "missing"}}}},
 		{name: "Merging missing owned status", lane: "Merging", localStatus: "local-gate", pr: &connector.PullRequest{State: "OPEN", MergeableState: "blocked", CIStatus: "success", Number: 42, HeadSHA: "head", RequiredCheckFailures: []connector.PullRequestCheck{{Name: "local-gate", Status: "missing", Conclusion: "missing"}}}},
-		{name: "missing external status still waits", localStatus: "local-gate", pr: &connector.PullRequest{State: "OPEN", CIStatus: "pending", RequiredCheckFailures: []connector.PullRequestCheck{{Name: "Verify", Status: "missing", Conclusion: "missing"}}}, wait: true},
-		{name: "missing status without ownership still waits", pr: &connector.PullRequest{State: "OPEN", CIStatus: "pending", RequiredCheckFailures: []connector.PullRequestCheck{{Name: "local-gate", Status: "missing", Conclusion: "missing"}}}, wait: true},
-		{name: "missing local with running external check", localStatus: "local-gate", pr: &connector.PullRequest{State: "OPEN", CIStatus: "pending", RunningChecks: []string{"Verify"}, RequiredCheckFailures: []connector.PullRequestCheck{{Name: "local-gate", Status: "missing", Conclusion: "missing"}}}, wait: true},
+		{name: "missing external status", localStatus: "local-gate", pr: &connector.PullRequest{State: "OPEN", CIStatus: "pending", RequiredCheckFailures: []connector.PullRequestCheck{{Name: "Verify", Status: "missing", Conclusion: "missing"}}}},
+		{name: "missing status without ownership", pr: &connector.PullRequest{State: "OPEN", CIStatus: "pending", RequiredCheckFailures: []connector.PullRequestCheck{{Name: "local-gate", Status: "missing", Conclusion: "missing"}}}},
+		{name: "missing local with running external check", localStatus: "local-gate", pr: &connector.PullRequest{State: "OPEN", CIStatus: "pending", RunningChecks: []string{"Verify"}, RequiredCheckFailures: []connector.PullRequestCheck{{Name: "local-gate", Status: "missing", Conclusion: "missing"}}}},
 		{name: "no checks", pr: &connector.PullRequest{State: "OPEN"}},
 		{name: "closed pending status", pr: &connector.PullRequest{State: "CLOSED", CIStatus: "pending"}},
 		{name: "closed unstarted check", pr: &connector.PullRequest{State: "CLOSED", UnstartedChecks: []connector.PullRequestCheck{{Name: "Verify", Status: "queued"}}}},
 		{name: "closed pending required check", pr: &connector.PullRequest{State: "CLOSED", RequiredCheckFailures: []connector.PullRequestCheck{{Name: "Verify", Status: "in_progress"}}}},
-		{name: "unknown state pending status", pr: &connector.PullRequest{CIStatus: "pending"}, wait: true},
-		{name: "unrecognized state pending status", pr: &connector.PullRequest{State: "UNKNOWN", CIStatus: "pending"}, wait: true},
-		{name: "pending", pr: &connector.PullRequest{State: "OPEN", CIStatus: "pending"}, wait: true},
-		{name: "queued", pr: &connector.PullRequest{State: "OPEN", CIStatus: "queued"}, wait: true},
-		{name: "running", pr: &connector.PullRequest{State: "OPEN", CIStatus: "running"}, wait: true},
-		{name: "in progress", pr: &connector.PullRequest{State: "OPEN", CIStatus: "in_progress"}, wait: true},
-		{name: "waiting", pr: &connector.PullRequest{State: "OPEN", CIStatus: "waiting"}, wait: true},
+		{name: "unknown state pending status", pr: &connector.PullRequest{CIStatus: "pending"}},
+		{name: "unrecognized state pending status", pr: &connector.PullRequest{State: "UNKNOWN", CIStatus: "pending"}},
+		{name: "pending", pr: &connector.PullRequest{State: "OPEN", CIStatus: "pending"}},
+		{name: "queued", pr: &connector.PullRequest{State: "OPEN", CIStatus: "queued"}},
+		{name: "running", pr: &connector.PullRequest{State: "OPEN", CIStatus: "running"}},
+		{name: "in progress", pr: &connector.PullRequest{State: "OPEN", CIStatus: "in_progress"}},
+		{name: "waiting", pr: &connector.PullRequest{State: "OPEN", CIStatus: "waiting"}},
 		{name: "success", pr: &connector.PullRequest{State: "OPEN", CIStatus: "success"}},
 		{name: "failure", pr: &connector.PullRequest{State: "OPEN", CIStatus: "failure"}},
 		{name: "cancelled", pr: &connector.PullRequest{State: "OPEN", CIStatus: "cancelled"}},
 		{name: "skipped", pr: &connector.PullRequest{State: "OPEN", CIStatus: "skipped"}},
-		{name: "failed with running check", pr: &connector.PullRequest{State: "OPEN", CIStatus: "failure", RunningChecks: []string{"Verify"}}, wait: true},
-		{name: "queued check", pr: &connector.PullRequest{State: "OPEN", UnstartedChecks: []connector.PullRequestCheck{{Name: "Verify", Status: "queued"}}}, wait: true},
-		{name: "required check running", pr: &connector.PullRequest{State: "OPEN", RequiredCheckFailures: []connector.PullRequestCheck{{Name: "Verify", Status: "in_progress"}}}, wait: true},
+		{name: "failed with running check", pr: &connector.PullRequest{State: "OPEN", CIStatus: "failure", RunningChecks: []string{"Verify"}}},
+		{name: "queued check", pr: &connector.PullRequest{State: "OPEN", UnstartedChecks: []connector.PullRequestCheck{{Name: "Verify", Status: "queued"}}}},
+		{name: "required check running", pr: &connector.PullRequest{State: "OPEN", RequiredCheckFailures: []connector.PullRequestCheck{{Name: "Verify", Status: "in_progress"}}}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
@@ -82,13 +81,10 @@ func TestReworkCurrentHeadCIDispatch(t *testing.T) {
 					}
 				}})
 				want := issue.ID
-				if tt.wait {
-					want = next.ID
-				}
 				if !slices.Equal(plan.DispatchOrder(), []string{want}) {
 					t.Fatalf("retry=%v dispatch order=%v, want %s (reason=%s)", retry, plan.DispatchOrder(), want, reason)
 				}
-				if !tt.wait && reason == dispatchSkipCurrentHeadCIWait {
+				if reason == dispatchSkipCurrentHeadCIWait {
 					t.Fatalf("retry=%v unexpectedly waited on CI", retry)
 				}
 				if lane == "Merging" {
@@ -102,21 +98,7 @@ func TestReworkCurrentHeadCIDispatch(t *testing.T) {
 						t.Fatal("unproduced local gate allowed merge before validation")
 					}
 				}
-				if tt.wait && reason != dispatchSkipCurrentHeadCIWait {
-					t.Fatalf("retry=%v reason=%q", retry, reason)
-				}
-				if tt.wait {
-					if retry && state.Retry[issue.ID].Attempt != 2 {
-						t.Fatal("CI wait lost retry attempt")
-					}
-					issue.PullRequest = &connector.PullRequest{State: "OPEN", CIStatus: "success"}
-					delete(state.Running, next.ID)
-					delete(state.Claimed, next.ID)
-					plan = planner.plan(&state, []connector.Issue{issue}, now.Add(time.Second), dispatchPlanHooks{})
-					if !slices.Equal(plan.DispatchOrder(), []string{issue.ID}) {
-						t.Fatalf("terminal CI did not release Rework: %v", plan.DispatchOrder())
-					}
-				}
+
 			}
 		})
 	}
@@ -128,7 +110,7 @@ func TestReworkCurrentHeadCIConfiguredLane(t *testing.T) {
 		lane string
 		wait bool
 	}{
-		{"Repair", true}, {"Rework", false}, {"In Progress", false},
+		{"Repair", false}, {"Rework", false}, {"In Progress", false},
 	} {
 		t.Run(tt.lane, func(t *testing.T) {
 			t.Parallel()

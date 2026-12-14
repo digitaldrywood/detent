@@ -42,14 +42,19 @@ type KeyAuthority struct {
 	Kind              string   `json:"kind"`
 	Permission        Scope    `json:"permission"`
 	BlockedProjects   []string `json:"blocked_project_ids,omitempty"`
+	RunnerProjects    []string `json:"runner_project_ids,omitempty"`
 }
 
 func (k KeyAuthority) Valid() bool {
-	return k.ID != "" && len(k.ID) <= 256 && (k.Kind == "personal" || k.Kind == "service") && ValidScope(k.Permission) && k.ProjectContext.Valid() && len(k.BlockedProjects) <= 200
+	return k.ID != "" && len(k.ID) <= 256 && (k.Kind == "personal" || k.Kind == "service") && ValidScope(k.Permission) && k.ProjectContext.Valid() && len(k.BlockedProjects) <= 200 && len(k.RunnerProjects) <= 100
 }
 
 func (k KeyAuthority) Allows(project string) bool {
 	return k.Valid() && k.ProjectContext.Allows(project) && !slices.Contains(k.BlockedProjects, project)
+}
+
+func (k *KeyAuthority) RestrictsProjects() bool {
+	return k != nil && (k.Access != "all" || len(k.BlockedProjects) != 0)
 }
 
 type Refusal struct {

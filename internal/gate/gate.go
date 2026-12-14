@@ -1,9 +1,7 @@
 package gate
 
 import (
-	"encoding/base64"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
@@ -30,7 +28,6 @@ const (
 	DefaultSecurityAuditMaxAttempts     = 3
 	DefaultSecurityAuditTurnTimeoutMS   = 20 * 60 * 1000
 	DefaultArtifactStatusField          = "validation_status"
-	DefaultTransientCIRetries           = 2
 	DefaultCITriggerLabelStaggerSeconds = 15
 
 	CIFailureActionSkip   = "skip"
@@ -56,7 +53,6 @@ type Config struct {
 	CITriggerLabel               string   `yaml:"ci_trigger_label"`
 	CITriggerLabelStaggerSeconds *int     `yaml:"ci_trigger_label_stagger_seconds"`
 	CIFailureAction              string   `yaml:"ci_failure_action"`
-	TransientCIRetryLimit        *int     `yaml:"transient_ci_retry_limit"`
 	// LocalStatus is the commit status context Detent posts, with state
 	// success, for a pull request head after it ran the command gate on
 	// exactly that head itself. Empty posts nothing. It must not also be a
@@ -221,7 +217,6 @@ const (
 	ReasonArtifactStatusMissing        Reason = "artifact_status_missing"
 	ReasonArtifactStatusWait           Reason = "artifact_status_wait"
 	ReasonArtifactStatusRework         Reason = "artifact_status_rework"
-	ReasonPlanDisabled                 Reason = "plan_disabled"
 )
 
 type Decision struct {
@@ -240,7 +235,6 @@ func DefaultConfig() Config {
 		ApprovalLabel:          DefaultApprovalLabel,
 		RequireAutomatedReview: new(true),
 		CIFailureAction:        CIFailureActionRework,
-		TransientCIRetryLimit:  newInt(DefaultTransientCIRetries),
 		Validator:              effectiveValidatorConfig(ValidatorConfig{}),
 		SecurityAudit:          effectiveSecurityAuditConfig(SecurityAuditConfig{Enabled: true}),
 		Artifact:               effectiveArtifactConfig(ArtifactConfig{}),
@@ -273,9 +267,6 @@ func Effective(cfg Config) Config {
 		cfg.CITriggerLabelStaggerSeconds = newInt(DefaultCITriggerLabelStaggerSeconds)
 	}
 	cfg.CIFailureAction = NormalizeCIFailureAction(cfg.CIFailureAction)
-	if cfg.TransientCIRetryLimit == nil {
-		cfg.TransientCIRetryLimit = newInt(DefaultTransientCIRetries)
-	}
 	cfg.Validator = effectiveValidatorConfig(cfg.Validator)
 	cfg.SecurityAudit = effectiveSecurityAuditConfig(cfg.SecurityAudit)
 	cfg.Artifact = effectiveArtifactConfig(cfg.Artifact)
@@ -452,9 +443,6 @@ func Validate(prefix string, cfg Config) []string {
 	default:
 		problems = append(problems, prefix+".automated_review must be one of required, optional, off")
 	}
-	if cfg.TransientCIRetryLimit != nil && *cfg.TransientCIRetryLimit < 0 {
-		problems = append(problems, prefix+".transient_ci_retry_limit must be greater than or equal to 0")
-	}
 	if cfg.CITriggerLabelStaggerSeconds != nil && *cfg.CITriggerLabelStaggerSeconds <= 0 {
 		problems = append(problems, prefix+".ci_trigger_label_stagger_seconds must be greater than 0")
 	}
@@ -519,7 +507,7 @@ func InstructionsForGitHubHost(cfg Config, hostname string) string {
 			"Allowed pass statuses: " + strings.Join(cfg.Artifact.PassStatuses, ", ") + ". Allowed wait statuses: " + strings.Join(cfg.Artifact.WaitStatuses, ", ") + ". Allowed rework statuses: " + strings.Join(cfg.Artifact.ReworkStatuses, ", ") + "."
 	default:
 		instructions := "Run `" + cfg.Run + "` from the workspace root; " +
-			requiredStatusCheckInstructions(cfg.RequiredStatusChecks) + ciTriggerLabelInstructions(cfg, hostname) +
+			requiredStatusCheckInstructions(cfg.RequiredStatusChecks) +
 			"Merging smoke gate requires clean rebase, unchanged source, known current-head validation; otherwise rerun `" + cfg.Run + "`. " +
 			"Use REST backoff for CI. Workpad timings: applicable quiet-window, gate, CI, merge."
 
@@ -541,25 +529,6 @@ func InstructionsForGitHubHost(cfg Config, hostname string) string {
 	}
 }
 
-func ciTriggerLabelInstructions(cfg Config, hostname string) string {
-	if cfg.CITriggerLabel == "" {
-		return ""
-	}
-	staggerSeconds := 0
-	if cfg.CITriggerLabelStaggerSeconds != nil {
-		staggerSeconds = *cfg.CITriggerLabelStaggerSeconds
-	}
-	hostnameArgument := ""
-	if hostname = strings.TrimSpace(hostname); hostname != "" {
-		hostnameArgument = " --hostname-base64 " + encodeCITriggerLabelArgument(hostname)
-	}
-	return "This project uses CI trigger label `" + cfg.CITriggerLabel + "`. After every push that changes a pull request head in implementation or rework, run `detent hub ci-trigger-label --repository <owner/repo> --pull-request <number> --label-base64 " + encodeCITriggerLabelArgument(cfg.CITriggerLabel) + hostnameArgument + " --stagger-seconds " + strconv.Itoa(staggerSeconds) + "` before waiting for current-head checks, after any other CI lane labels. Detent records successful worker pushes and reapplies the configured label at completion unless it was the final CI trigger after the latest push; merging workers also reapply it immediately after deterministic head-changing pushes and whenever required checks are missing. The command removes the label if present, adds it again through GitHub's REST issue-label endpoints, and uses a host-wide lock plus persisted timestamp to serialize reapplications at least " + strconv.Itoa(staggerSeconds) + " seconds apart so concurrent workers do not stampede self-hosted CI. "
-}
-
-func encodeCITriggerLabelArgument(value string) string {
-	return base64.RawURLEncoding.EncodeToString([]byte(value))
-}
-
 func requiredStatusCheckInstructions(checks []string) string {
 	checks = NormalizeRequiredStatusChecks(checks)
 	if checks == nil {
@@ -569,30 +538,6 @@ func requiredStatusCheckInstructions(checks []string) string {
 		return "required_status_checks is explicitly empty: Detent defers to the base branch's native required checks. When that branch requires no checks, do not wait for a CI producer or require aggregate CI to turn green. Native required checks and red CI still block promotion and merge. "
 	}
 	return "Required checks: present, completed, successful on current PR head; missing/skipped/failed/cancelled/running blocks promotion. Native required checks and red CI still block promotion and merge. "
-}
-
-func EvaluatePlan(cfg PlanConfig, labels []string, summary Summary) Decision {
-	cfg = EffectivePlan(cfg)
-	if !cfg.Enabled {
-		return decision(ActionSkip, ReasonPlanDisabled)
-	}
-
-	if automatedReviewHasP1(summary.ReviewState) || len(summary.P1Findings) > 0 {
-		out := decision(ActionRework, ReasonP1Findings)
-		out.Findings = cloneFindings(summary.P1Findings)
-		return out
-	}
-
-	humanReady := planHumanReviewEnabled(cfg) && hasApprovalLabel(labels, cfg.ApprovalLabel)
-	automatedReady := planAutomatedReviewEnabled(cfg) && automatedReviewSubmitted(summary.ReviewState)
-	if humanReady || automatedReady {
-		return decision(ActionPass, ReasonReady)
-	}
-
-	if planHumanReviewEnabled(cfg) {
-		return decision(ActionWait, ReasonHumanApprovalMissing)
-	}
-	return decision(ActionWait, ReasonAutomatedReviewMissing)
 }
 
 func Evaluate(cfg Config, labels []string, summary Summary, now time.Time, opts EvaluationOptions) Decision {
@@ -628,13 +573,16 @@ func evaluateCommand(cfg Config, summary Summary, now time.Time, opts Evaluation
 	if out, ok := EvaluateValidator(cfg.Validator, summary.Validator); ok {
 		return out
 	}
-	if !opts.AutomatedReviewWaitExpired && automatedReviewWaits(cfg) && (summary.ReviewPending || !automatedReviewSubmitted(summary.ReviewState)) {
+	if automatedReviewWaits(cfg) && (summary.ReviewPending || !automatedReviewSubmitted(summary.ReviewState)) &&
+		(cfg.AutomatedReview == AutomatedReviewRequired || !opts.AutomatedReviewWaitExpired) {
 		return decision(ActionWait, ReasonAutomatedReviewMissing)
 	}
-	if remaining := quietRemaining(summary, opts, now); remaining > 0 {
-		out := decision(ActionWait, ReasonAutomatedReviewNotQuiet)
-		out.QuietRemaining = remaining
-		return out
+	if opts.QuietDuration > 0 && summary.LastActivityAt != nil {
+		if remaining := opts.QuietDuration - max(now.Sub(*summary.LastActivityAt), 0); remaining > 0 {
+			out := decision(ActionWait, ReasonAutomatedReviewNotQuiet)
+			out.QuietRemaining = remaining
+			return out
+		}
 	}
 	return decision(ActionPass, ReasonReady)
 }
@@ -661,13 +609,17 @@ func EvaluateSecurityAudit(cfg SecurityAuditConfig, evaluation securityaudit.Eva
 			if finding.Attribution == "" {
 				finding.Attribution = "unknown"
 			}
+			body := finding.Body
+			if finding.UnresolvedFact != "" {
+				body += "\nGather evidence to resolve: " + finding.UnresolvedFact
+			}
 			out.Findings = append(out.Findings, Finding{
 				Attribution:         finding.Attribution,
 				AttributionEvidence: finding.AttributionEvidence,
 				CheckCommand:        finding.CheckCommand,
 				CheckDiagnostic:     finding.CheckDiagnostic,
 				Severity:            finding.Severity,
-				Body:                finding.Body,
+				Body:                body,
 				Path:                finding.Path,
 				Line:                finding.Line,
 			})
@@ -702,27 +654,6 @@ func evaluateArtifact(cfg ArtifactConfig, summary Summary) Decision {
 		return decision(ActionPass, ReasonReady)
 	}
 	return decision(ActionWait, ReasonArtifactStatusWait)
-}
-
-func hasApprovalLabel(labels []string, approvalLabel string) bool {
-	approvalLabel = normalizeLabel(approvalLabel)
-	if approvalLabel == "" {
-		approvalLabel = DefaultApprovalLabel
-	}
-	for _, label := range labels {
-		if normalizeLabel(label) == approvalLabel {
-			return true
-		}
-	}
-	return false
-}
-
-func planHumanReviewEnabled(cfg PlanConfig) bool {
-	return cfg.Review == PlanReviewHuman || cfg.Review == PlanReviewBoth
-}
-
-func planAutomatedReviewEnabled(cfg PlanConfig) bool {
-	return cfg.Review == PlanReviewAutomated || cfg.Review == PlanReviewBoth
 }
 
 func decision(action Action, reason Reason) Decision {
@@ -778,21 +709,6 @@ func automatedReviewSubmitted(state string) bool {
 
 func automatedReviewHasP1(state string) bool {
 	return strings.ToUpper(strings.TrimSpace(state)) == "P1"
-}
-
-func quietRemaining(summary Summary, opts EvaluationOptions, now time.Time) time.Duration {
-	if opts.QuietDuration <= 0 {
-		return 0
-	}
-	if summary.LastActivityAt == nil {
-		return opts.QuietDuration
-	}
-
-	remaining := opts.QuietDuration - now.Sub(*summary.LastActivityAt)
-	if remaining < 0 {
-		return 0
-	}
-	return remaining
 }
 
 func cloneFindings(findings []Finding) []Finding {
@@ -995,9 +911,7 @@ func EvaluateValidator(cfg ValidatorConfig, result ValidatorResult) (Decision, b
 		return Decision{}, false
 	}
 	if normalizeValidatorVerdict(result.Verdict) == ValidatorVerdictError {
-		out := decision(ActionRework, ReasonValidatorError)
-		out.Findings = cloneFindings(result.Findings)
-		return out, true
+		return decision(ActionWait, ReasonValidatorError), true
 	}
 	if !result.Submitted {
 		return decision(ActionWait, ReasonValidatorMissing), true
@@ -1009,12 +923,10 @@ func EvaluateValidator(cfg ValidatorConfig, result ValidatorResult) (Decision, b
 		out.Findings = findings
 		return out, true
 	}
-	if len(result.UnsatisfiableCriteria()) > 0 && normalizeValidatorVerdict(result.Verdict) != ValidatorVerdictRework && result.Score >= cfg.MinScore {
-		return decision(ActionWait, ReasonValidatorWait), true
-	}
-	if len(result.UnsatisfiableCriteria()) > 0 || cfg.UnverifiedCriteria != UnverifiedCriteriaDisclose && len(result.NotVerified) > 0 {
+	unsatisfiable := result.UnsatisfiableCriteria()
+	if len(unsatisfiable) > 0 || cfg.UnverifiedCriteria != UnverifiedCriteriaDisclose && len(result.NotVerified) > 0 {
 		out := decision(ActionRework, ReasonValidatorRework)
-		out.Findings = append(findings, Finding{Attribution: "unknown", Severity: "p2", Body: "Acceptance criteria not verified: " + strings.Join(result.NotVerified, "; ")})
+		out.Findings = append(findings, Finding{Attribution: "unknown", Severity: "p2", Body: "Acceptance criteria not verified: " + strings.Join(slices.Compact(append(slices.Clone(result.NotVerified), unsatisfiable...)), "; ")})
 		return out, true
 	}
 
@@ -1031,6 +943,9 @@ func EvaluateValidator(cfg ValidatorConfig, result ValidatorResult) (Decision, b
 	}
 
 	if result.Score < cfg.MinScore {
+		if len(findings) == 0 {
+			return decision(ActionWait, ReasonValidatorScoreBelowThreshold), true
+		}
 		out := decision(ActionRework, ReasonValidatorScoreBelowThreshold)
 		out.Findings = findings
 		return out, true
@@ -1059,11 +974,33 @@ func validatorHasBlockedSeverity(cfg ValidatorConfig, findings []Finding) bool {
 func severityFromFindingBody(body string) string {
 	upper := strings.ToUpper(body)
 	for _, severity := range []string{"P0", "P1", "P2", "P3", "P4"} {
-		if strings.Contains(upper, severity) {
+		if containsToken(upper, severity) {
 			return strings.ToLower(severity)
 		}
 	}
 	return ""
+}
+
+func containsToken(s, token string) bool {
+	for offset := 0; offset < len(s); {
+		idx := strings.Index(s[offset:], token)
+		if idx < 0 {
+			return false
+		}
+		start := offset + idx
+		end := start + len(token)
+		leftOK := start == 0 || !isASCIIAlphaNum(s[start-1])
+		rightOK := end == len(s) || !isASCIIAlphaNum(s[end])
+		if leftOK && rightOK {
+			return true
+		}
+		offset = start + 1
+	}
+	return false
+}
+
+func isASCIIAlphaNum(b byte) bool {
+	return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
 }
 
 func normalizeValidatorVerdict(verdict string) string {

@@ -18,21 +18,30 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
+
+	"github.com/digitaldrywood/detent/internal/artifact"
 )
 
 func TestArchiveStorageLifecycle(t *testing.T) {
 	t.Parallel()
 	for _, test := range []struct {
-		name                string
-		fail, corrupt, root bool
+		name                       string
+		fail, corrupt, root, reuse bool
 	}{
 		{name: "verified and deduplicated"},
+		{name: "reused compression", reuse: true},
 		{name: "issue root", root: true},
 		{name: "upload failure", fail: true},
 		{name: "verification failure", corrupt: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			var encoder ArchiveEncoder
+			prepare := PrepareArchive
+			if test.reuse {
+				prepare = encoder.Prepare
+			}
 			objects := map[string][]byte{}
 			puts := map[string]int{}
 			transport := storageTransport(func(r *http.Request) (*http.Response, error) {
@@ -84,11 +93,11 @@ func TestArchiveStorageLifecycle(t *testing.T) {
 			content := strings.Repeat("archived detail\n", 1000)
 			refs := make([]ArchiveReference, 0, 2)
 			for _, org := range []string{"org_alpha", "org_beta"} {
-				ref, data, err := PrepareArchive(org, 1, strings.NewReader(content))
+				ref, data, err := prepare(org, 1, strings.NewReader(content))
 				if err != nil {
 					t.Fatal(err)
 				}
-				other, repeated, err := PrepareArchive(org, 1, strings.NewReader(content))
+				other, repeated, err := prepare(org, 1, strings.NewReader(content))
 				if err != nil || ref != other || !bytes.Equal(data, repeated) {
 					t.Fatal("archive encoding is not deterministic")
 				}
@@ -173,6 +182,9 @@ func TestArchiveStorageLifecycle(t *testing.T) {
 				if _, err := owner.ReadContent(t.Context(), wrongOrg, ref); err == nil {
 					t.Fatal("cross-organization archive read accepted")
 				}
+				if err := owner.DeleteContent(t.Context(), wrongOrg, ref); !errors.Is(err, ErrInvalid) {
+					t.Fatalf("cross-organization archive delete = %v; want ErrInvalid", err)
+				}
 				encoded, err := json.Marshal(ref)
 				if err != nil || strings.Contains(string(encoded), cfg.SecretAccessKey) || strings.Contains(string(encoded), "X-Amz-") {
 					t.Fatal("credentials leaked into reference")
@@ -180,6 +192,18 @@ func TestArchiveStorageLifecycle(t *testing.T) {
 			}
 			if !test.fail && !test.corrupt && (refs[0].Key == refs[1].Key || refs[0].SHA256 != refs[1].SHA256 || len(objects) != 2) {
 				t.Fatal("content deduplicated across organizations")
+			}
+			if !test.fail && !test.corrupt {
+				owner := ArchiveContents{Storage: store.(ArchiveStorage)}
+				if err := owner.DeleteContent(t.Context(), "org_alpha", refs[0]); err != nil {
+					t.Fatalf("archive content delete: %v", err)
+				}
+				if _, err := owner.ReadContent(t.Context(), "org_alpha", refs[0]); err == nil {
+					t.Fatal("deleted archive content remained readable")
+				}
+				if _, err := owner.ReadContent(t.Context(), "org_beta", refs[1]); err != nil {
+					t.Fatalf("sibling organization archive affected by delete: %v", err)
+				}
 			}
 		})
 	}
@@ -622,6 +646,103 @@ func TestDecodeArchiveSection(t *testing.T) {
 			_, err = DecodeArchiveSection("org_example", ref, data)
 			if (err == nil) != test.valid {
 				t.Fatalf("decode error=%v valid=%v", err, test.valid)
+			}
+		})
+	}
+}
+
+func BenchmarkArchiveEncoder(b *testing.B) {
+	for _, size := range []int{1024, 16 << 10, 64 << 10} {
+		b.Run(strconv.Itoa(size), func(b *testing.B) {
+			data := bytes.Repeat([]byte("archive payload "), size/16)
+			var encoder ArchiveEncoder
+			b.ReportAllocs()
+			b.SetBytes(int64(len(data)))
+			for b.Loop() {
+				if _, _, err := encoder.Prepare("org_example", 1, bytes.NewReader(data)); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func TestArchiveEncoderPreservesIndependentPayloads(t *testing.T) {
+	t.Parallel()
+	var encoder ArchiveEncoder
+	for _, test := range []struct{ organization, first, second string }{
+		{"org_alpha", strings.Repeat("first payload\n", 80), "second payload"},
+		{"org_beta", "short payload", strings.Repeat("another payload 世界\n", 200)},
+	} {
+		t.Run(test.organization, func(t *testing.T) {
+			t.Parallel()
+			firstRef, first, err := encoder.Prepare(test.organization, 1, strings.NewReader(test.first))
+			if err != nil {
+				t.Fatal(err)
+			}
+			broken := io.MultiReader(strings.NewReader("incomplete payload"), iotest.ErrReader(io.ErrUnexpectedEOF))
+			if _, _, err := encoder.Prepare(test.organization, 1, broken); !errors.Is(err, artifact.ErrStorage) {
+				t.Fatalf("partial reader failure = %v", err)
+			}
+			secondRef, second, err := encoder.Prepare(test.organization, 1, strings.NewReader(test.second))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, payload := range []struct {
+				ref  ArchiveReference
+				data []byte
+				want string
+			}{{firstRef, first, test.first}, {secondRef, second, test.second}} {
+				if err := payload.ref.Validate(test.organization); err != nil {
+					t.Fatal(err)
+				}
+				reader, err := gzip.NewReader(bytes.NewReader(payload.data))
+				if err != nil {
+					t.Fatal(err)
+				}
+				decoded, err := io.ReadAll(reader)
+				closeErr := reader.Close()
+				if err != nil || closeErr != nil || string(decoded) != payload.want {
+					t.Fatalf("archive changed after reuse: decoded=%q read=%v close=%v", decoded, err, closeErr)
+				}
+			}
+		})
+	}
+}
+
+func TestObjectLookupValidIDs(t *testing.T) {
+	t.Parallel()
+	id1 := "att_" + strings.Repeat("0", 31) + "1"
+	id2 := "att_" + strings.Repeat("0", 31) + "2"
+	oversized := make([]string, ReferenceBatchSize+1)
+	for i := range oversized {
+		h := strconv.FormatInt(int64(i), 16)
+		oversized[i] = "att_" + strings.Repeat("0", 32-len(h)) + h
+	}
+	exact := oversized[:ReferenceBatchSize]
+	validKey, err := ArchiveKey("org_alpha", strings.Repeat("a", 64))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name   string
+		org    string
+		lookup ObjectLookup
+		want   bool
+	}{
+		{name: "valid ids", org: "org_alpha", lookup: ObjectLookup{IDs: []string{id1, id2}}, want: true},
+		{name: "exact batch boundary", org: "org_alpha", lookup: ObjectLookup{IDs: exact}, want: true},
+		{name: "invalid organization", org: "", lookup: ObjectLookup{IDs: []string{id1}}, want: false},
+		{name: "empty ids slice", org: "org_alpha", lookup: ObjectLookup{IDs: []string{}}, want: false},
+		{name: "oversized ids slice", org: "org_alpha", lookup: ObjectLookup{IDs: oversized}, want: false},
+		{name: "invalid id in slice", org: "org_alpha", lookup: ObjectLookup{IDs: []string{id1, "../escape"}}, want: false},
+		{name: "ids mixed with id", org: "org_alpha", lookup: ObjectLookup{ID: id1, IDs: []string{id1}}, want: false},
+		{name: "ids mixed with key", org: "org_alpha", lookup: ObjectLookup{Key: validKey, IDs: []string{id1}}, want: false},
+		{name: "ids mixed with keys", org: "org_alpha", lookup: ObjectLookup{Keys: []string{validKey}, IDs: []string{id1}}, want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.lookup.Valid(tc.org); got != tc.want {
+				t.Errorf("Valid(%q) = %v, want %v", tc.org, got, tc.want)
 			}
 		})
 	}

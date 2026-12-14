@@ -68,6 +68,8 @@ var diagnosticFailure = regexp.MustCompile(`(?m)^[\t ]*(?:` +
 
 var diagnosticSummary = regexp.MustCompile(`^[\t ]*(?:--- FAIL|FAIL\t|panic:|fatal error:|test timed out|[^\s:]+:[0-9]+:[0-9]+:)`)
 
+var goTestFailure = regexp.MustCompile(`^[\t ]*(?:--- FAIL:|FAIL(?:[\t ]|$)|panic:|fatal error:|WARNING: DATA RACE|test timed out)|^[\t ]+[^\s:]+\.go:[0-9]+:`)
+
 func Diagnostic(value string, maxBytes int) (string, bool) {
 	value = ansi.Strip(strings.ToValidUTF8(value, "�"))
 	if maxBytes <= 0 || len(value) <= maxBytes {
@@ -76,6 +78,7 @@ func Diagnostic(value string, maxBytes int) (string, bool) {
 	lines := strings.SplitAfter(value, "\n")
 	var failures []int
 	selected := make([]bool, len(lines))
+	goFailure := make([]bool, len(lines))
 	timeout, running := false, false
 	previouslyDropped := 0
 	for i, line := range lines {
@@ -94,12 +97,15 @@ func Diagnostic(value string, maxBytes int) (string, bool) {
 			running = true
 			timeout = false
 		}
-		if diagnosticSummary.MatchString(line) || diagnosticFailure.MatchString(line) || running {
+		sourcemapFallback := strings.HasSuffix(trimmed, "): Error when using sourcemap for reporting an error: Can't resolve original location of error.")
+		isGoFailure := running || (hasDiagnosticSignal(line) && goTestFailure.MatchString(line))
+		if isGoFailure || (!sourcemapFallback && hasDiagnosticSignal(line) && (diagnosticSummary.MatchString(line) || diagnosticFailure.MatchString(line))) {
 			if !strings.HasSuffix(line, "\n") {
 				lines[i] += "\n"
 			}
 			failures = append(failures, i)
 			selected[i] = true
+			goFailure[i] = isGoFailure
 		}
 		if strings.Contains(line, "test timed out") {
 			timeout = true
@@ -122,14 +128,22 @@ func Diagnostic(value string, maxBytes int) (string, bool) {
 	if total > budget {
 		reserve := len(fmt.Sprintf("[%d failure lines dropped]\n", len(failures)+previouslyDropped))
 		remaining := maxBytes - reserve
+		kept := make([]bool, len(lines))
+		for _, preferred := range []bool{true, false} {
+			for _, i := range failures {
+				if goFailure[i] == preferred && len(lines[i]) <= remaining {
+					kept[i] = true
+					remaining -= len(lines[i])
+				}
+			}
+		}
 		dropped := previouslyDropped
 		for _, i := range failures {
-			if len(lines[i]) > remaining {
+			if !kept[i] {
 				dropped++
 				continue
 			}
 			output.WriteString(lines[i])
-			remaining -= len(lines[i])
 		}
 		fmt.Fprintf(&output, "[%d failure lines dropped]\n", dropped)
 		return validPrefix(output.String(), maxBytes), true
@@ -168,32 +182,54 @@ func Diagnostic(value string, maxBytes int) (string, bool) {
 	return output.String(), true
 }
 
-func diagnosticContext(value string, maxBytes int) string {
-	const earlier = "[earlier output truncated]\n"
-	const omitted = "\n[intervening output truncated]\n"
-	if maxBytes <= len(earlier)+len(omitted) {
-		return validSuffix(value, maxBytes)
+func hasDiagnosticSignal(line string) bool {
+	if strings.ContainsAny(line, ":=!_") {
+		return true
 	}
-	prefix := earlier
-	if failure := diagnosticFailure.FindStringIndex(value); failure != nil {
-		start := failure[0]
-		for range 2 {
-			previous := strings.LastIndexByte(value[:max(0, start-1)], '\n') + 1
-			if failure[0]-previous > min(512, maxBytes/8) {
+	return containsFoldASCII(line, "fail") ||
+		containsFoldASCII(line, "error") ||
+		containsFoldASCII(line, "elifecycle") ||
+		strings.Contains(line, "test timed out")
+}
+
+func containsFoldASCII(s, needle string) bool {
+	n := len(needle)
+	if n == 0 || len(s) < n {
+		return false
+	}
+	first := needle[0]
+	for i := 0; i <= len(s)-n; i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != first {
+			continue
+		}
+		match := true
+		for j := 1; j < n; j++ {
+			b := s[i+j]
+			if b >= 'A' && b <= 'Z' {
+				b += 'a' - 'A'
+			}
+			if b != needle[j] {
+				match = false
 				break
 			}
-			start = previous
 		}
-		if start == 0 {
-			prefix = ""
+		if match {
+			return true
 		}
-		if len(value)-start <= maxBytes-len(prefix) {
-			return prefix + validSuffix(value, maxBytes-len(prefix))
-		}
-		prefixLimit := (maxBytes - len(prefix) - len(omitted)) / 2
-		prefix += validPrefix(value[start:], prefixLimit) + omitted
 	}
-	return prefix + validSuffix(value, maxBytes-len(prefix))
+	return false
+}
+
+func diagnosticContext(value string, maxBytes int) string {
+	const earlier = "[earlier output truncated]\n"
+	if maxBytes <= len(earlier) {
+		return validSuffix(value, maxBytes)
+	}
+	return earlier + validSuffix(value, maxBytes-len(earlier))
 }
 
 func (p Policy) Apply(value string) Text {

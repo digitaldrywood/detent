@@ -10,11 +10,12 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/auth"
 	"github.com/digitaldrywood/detent/internal/cloudassert"
+	"github.com/digitaldrywood/detent/internal/cloudentry/tenant"
 )
 
 const (
 	platformPath            = "/platform"
-	platformCallTimeout     = 3 * time.Second
+	platformCallTimeout     = tenant.CallTimeout
 	platformRequestDeadline = 8 * time.Second
 	platformTenantWorkers   = 8
 )
@@ -23,16 +24,19 @@ func (s *Service) platformIdentity(ctx context.Context, email string, identity a
 	return s.platformRole(ctx, email) != "" && identity.SupportActor == ""
 }
 
-func (s *Service) platformStaff(ctx context.Context, session accountSession) bool {
-	return s.platformIdentity(ctx, session.Email, session.Identity)
-}
-
 func (s *Service) platformSession(c echo.Context, event string) (accountSession, bool, error) {
 	session, err := s.session(c)
 	if err != nil {
+		if entryAuthStatus(err, http.StatusUnauthorized) == http.StatusServiceUnavailable {
+			return accountSession{}, false, c.NoContent(http.StatusServiceUnavailable)
+		}
 		return accountSession{}, false, c.JSON(http.StatusUnauthorized, map[string]string{"code": "unauthenticated", "message": "Sign in to continue"})
 	}
-	if !s.platformStaff(c.Request().Context(), session) {
+	role, err := s.readPlatformRole(c.Request().Context(), session.Email)
+	if err != nil {
+		return accountSession{}, false, c.NoContent(http.StatusServiceUnavailable)
+	}
+	if role == "" || session.Identity.SupportActor != "" {
 		return accountSession{}, false, c.JSON(http.StatusForbidden, map[string]string{"code": "forbidden", "message": "The platform console is limited to Detent staff"})
 	}
 	if err := s.auth.audit(c.Request().Context(), session.Subject, "", event); err != nil {
@@ -44,9 +48,16 @@ func (s *Service) platformSession(c echo.Context, event string) (accountSession,
 func (s *Service) platformPage(c echo.Context) error {
 	session, err := s.session(c)
 	if err != nil {
+		if entryAuthStatus(err, http.StatusUnauthorized) == http.StatusServiceUnavailable {
+			return c.NoContent(http.StatusServiceUnavailable)
+		}
 		return c.Redirect(http.StatusSeeOther, "/auth/oidc/start?return=%2Fplatform")
 	}
-	if !s.platformStaff(c.Request().Context(), session) {
+	role, err := s.readPlatformRole(c.Request().Context(), session.Email)
+	if err != nil {
+		return c.NoContent(http.StatusServiceUnavailable)
+	}
+	if role == "" || session.Identity.SupportActor != "" {
 		return s.denied(c, http.StatusForbidden, "The platform console is limited to Detent staff")
 	}
 	if err := s.auth.audit(c.Request().Context(), session.Subject, "", "platform_opened"); err != nil {
@@ -88,12 +99,12 @@ type platformOrganization struct {
 
 var platformUnavailable = []string{"plan", "grants", "member_count", "runner_count"}
 
-func (s *Service) platformOrganizations(ctx context.Context) ([]platformOrganization, error) {
-	rows, err := s.registry.store.db.QueryContext(ctx, "SELECT id,name,state,step,attempts,error_code,error_detail,managed,creator_email,created_at,updated_at FROM organizations WHERE state != 'deleted' ORDER BY created_at, id")
+func (s *Service) platformOrganizations(ctx context.Context) (_ []platformOrganization, resultErr error) {
+	rows, err := s.registry.store.db.QueryContext(ctx, "SELECT id,name,state,step,attempts,error_code,error_detail,managed,creator_email,created_at,updated_at FROM platform.organizations WHERE state != 'deleted' ORDER BY created_at, id")
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer closeEntryRows(rows, &resultErr)
 	result := []platformOrganization{}
 	for rows.Next() {
 		var item platformOrganization

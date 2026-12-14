@@ -102,7 +102,7 @@ Totals: 147 entries; by kind: 57 primitive, 82 composition, 8 surface; by status
 | [Composer notices](components.md#composer-notices) | Conversation | composition | available | `src/components/chat/ComposerUsageLimits.tsx` |
 | [Diff stat label](components.md#diff-stat-label) | Conversation | composition | available | `src/components/chat/DiffStatLabel.tsx` |
 | [Changed files card](components.md#changed-files-card) | Conversation | composition | available | `src/components/chat/ChangedFilesTree.tsx` |
-| [Message copy button](components.md#message-copy-button) | Conversation | composition | available | `src/components/chat/MessageCopyButton.tsx` |
+| [Copy button](components.md#copy-button) | Conversation | composition | available | `src/components/CopyButton.tsx` |
 | [Skill inline text](components.md#skill-inline-text) | Conversation | composition | available | `src/components/chat/SkillInlineText.tsx` |
 | [Terminal context chip](components.md#terminal-context-chip) | Conversation | composition | available | `src/components/chat/TerminalContextInlineChip.tsx` |
 | [Assistant citation chip](components.md#assistant-citation-chip) | Conversation | composition | available | `src/components/chat/AssistantCitationChip.tsx` |

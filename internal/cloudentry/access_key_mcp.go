@@ -12,15 +12,20 @@ import (
 	"github.com/labstack/echo/v4"
 
 	"github.com/digitaldrywood/detent/internal/apikey"
+	"github.com/digitaldrywood/detent/internal/cloudassert"
+	"github.com/digitaldrywood/detent/internal/cloudentry/tenantcall"
 	"github.com/digitaldrywood/detent/internal/mcp"
 	"github.com/digitaldrywood/detent/internal/mutation"
 	"github.com/digitaldrywood/detent/internal/operatoradmin"
 	"github.com/digitaldrywood/detent/internal/operatortool"
+	"github.com/digitaldrywood/detent/internal/tenantauth"
 )
 
 type accessKeyConnection struct{ hash string }
 type accessKeyContext struct{}
 type accessKeyExecutor struct{ service *Service }
+
+type tenantPendingError = tenantcall.PendingError
 
 func (s *Service) registerKeyMCP() {
 	s.keyMCP = mcp.NewHTTPHandler(accessKeyExecutor{s}, s.config.Build.Version, mcp.HTTPConfig{Logger: s.config.Logger, Principal: func(request *http.Request) operatortool.Identity {
@@ -42,12 +47,12 @@ func (s *Service) accessKeyAuthority(next echo.HandlerFunc) echo.HandlerFunc {
 		}
 		var key accessKey
 		if c.Path() == "/mcp" {
-			key, err = s.activeMCPKey(c.Request().Context(), hash)
+			key, err = s.ActiveMCPKey(c.Request().Context(), hash)
 		} else {
 			key, err = s.activeAccessKey(c.Request().Context(), hash)
 		}
 		if err != nil {
-			if c.Path() == "/mcp" && (errors.Is(err, sql.ErrNoRows) || errors.Is(err, errNoSession)) {
+			if c.Path() == "/mcp" && !errors.Is(err, tenantauth.ErrUnavailable) && (errors.Is(err, sql.ErrNoRows) || errors.Is(err, ErrNoSession)) {
 				return s.oauthChallenge(c)
 			}
 			return keyError(c, err)
@@ -68,7 +73,7 @@ func (e accessKeyExecutor) current(ctx context.Context) (accessKey, error) {
 	if !ok {
 		return accessKey{}, operatortool.ErrAccessDenied
 	}
-	return e.service.activeMCPKey(ctx, connection.hash)
+	return e.service.ActiveMCPKey(ctx, connection.hash)
 }
 
 func (s *Service) keyOrganizations(ctx context.Context, key accessKey) ([]Organization, error) {
@@ -97,7 +102,8 @@ func (s *Service) keyOrganizations(ctx context.Context, key accessKey) ([]Organi
 		}
 		if _, err := s.keyTenantCall(ctx, key, org, "/internal/v1/keys/catalog", struct{}{}); err != nil {
 			var refusal *apikey.Refusal
-			if errors.As(err, &refusal) {
+			var pending *tenantPendingError
+			if !errors.As(err, &pending) && !errors.Is(err, tenantauth.ErrUnavailable) && errors.As(err, &refusal) {
 				continue
 			}
 			return nil, err
@@ -111,40 +117,25 @@ func (s *Service) keyOrganizations(ctx context.Context, key accessKey) ([]Organi
 }
 
 func (s *Service) keyTenantCall(ctx context.Context, key accessKey, org Organization, path string, payload any) ([]byte, error) {
+	raw, _, err := s.keyTenantCallWithClaims(ctx, key, org, path, payload)
+	return raw, err
+}
+
+func (s *Service) keyTenantCallWithClaims(ctx context.Context, key accessKey, org Organization, path string, payload any) ([]byte, cloudassert.Claims, error) {
 	body, err := json.Marshal(payload)
 	if err != nil {
-		return nil, err
+		return nil, cloudassert.Claims{}, err
 	}
-	claims, err := s.keyClaims(ctx, key, org, http.MethodPost, path, body)
+	claims, err := s.prepareKeyClaims(ctx, key, org, http.MethodPost, path, body, true)
 	if err != nil {
-		return nil, err
-	}
-	if err := s.recordCredentialUse(ctx, key, org.ID); err != nil {
-		return nil, err
-	}
-	claims.IssuedAt = s.config.now()
-	claims.ExpiresAt = claims.IssuedAt.Add(assertionLifetime)
-	if key.ExpiresAt != nil && key.ExpiresAt.Before(claims.ExpiresAt) {
-		claims.ExpiresAt = *key.ExpiresAt
+		return nil, cloudassert.Claims{}, err
 	}
 	status, raw, err := s.signedCall(ctx, org, claims, body, "")
 	if err != nil {
-		return nil, err
+		return nil, cloudassert.Claims{}, err
 	}
-	if status == http.StatusUnprocessableEntity {
-		var request operatortool.RequestError
-		if json.Unmarshal(raw, &request) == nil && request.Code != "" && request.Message != "" {
-			return nil, &request
-		}
-	}
-	if status != http.StatusOK {
-		var refusal apikey.Refusal
-		if json.Unmarshal(raw, &refusal) == nil && refusal.Code != "" {
-			return nil, &refusal
-		}
-		return nil, &apikey.Refusal{Code: "tenant_unavailable", Message: "The target organization could not execute this call"}
-	}
-	return raw, nil
+	decoded, err := tenantcall.DecodeKeyCallResponse(status, raw)
+	return decoded, claims, err
 }
 
 func (accessKeyExecutor) OrganizationSelectors() bool { return true }
@@ -163,7 +154,7 @@ func (e accessKeyExecutor) ListTools(ctx context.Context) ([]operatortool.Defini
 		raw, err := e.service.keyTenantCall(ctx, key, org, "/internal/v1/keys/catalog", struct{}{})
 		if err != nil {
 			var refusal *apikey.Refusal
-			if errors.As(err, &refusal) && (refusal.Code == "membership_denied" || refusal.Code == "access_denied") {
+			if !errors.Is(err, tenantauth.ErrUnavailable) && errors.As(err, &refusal) && (refusal.Code == "membership_denied" || refusal.Code == "access_denied") {
 				continue
 			}
 			return nil, err
@@ -243,41 +234,23 @@ func (e accessKeyExecutor) Execute(ctx context.Context, call operatortool.Call) 
 	}
 	org, err := e.service.readyOrganization(ctx, organization)
 	if err != nil {
-		return operatortool.Result{}, &apikey.Refusal{Code: "key_organization_denied", Message: "The target organization is unavailable to this key"}
-	}
-	definition, found := operatortool.Lookup(call.Name)
-	if !found {
-		return operatortool.Result{}, operatortool.ErrUnknownTool
-	}
-	var schema struct {
-		Properties map[string]json.RawMessage `json:"properties"`
-	}
-	if err := json.Unmarshal(definition.InputSchema, &schema); err != nil {
-		return operatortool.Result{}, err
-	}
-	if _, needsOrg := schema.Properties["organization_id"]; !needsOrg {
-		delete(args, "organization_id")
-	}
-	arguments, err := json.Marshal(args)
-	if err != nil {
-		return operatortool.Result{}, err
-	}
-	connection := operatortool.CurrentConnection(ctx)
-	clientName := ""
-	if operatortool.IsThreadTool(call.Name) {
-		clientName = connection.Client
-		if clientName == "" {
-			clientName = key.Name
+		if errors.Is(err, ErrOrganizationNotFound) {
+			return operatortool.Result{}, &apikey.Refusal{Code: "key_organization_denied", Message: "The target organization is unavailable to this key"}
 		}
+		return operatortool.Result{}, errors.Join(tenantauth.ErrUnavailable, err)
 	}
-	raw, err := e.service.keyTenantCall(ctx, key, org, "/internal/v1/keys/call", struct {
-		Name         string          `json:"name"`
-		Arguments    json.RawMessage `json:"arguments"`
-		ConnectionID string          `json:"connection_id"`
-		ClientName   string          `json:"client_name,omitempty"`
-	}{call.Name, arguments, key.ID + ":" + connection.ID, clientName})
+	payload, arguments, err := tenantcall.BuildKeyCallPayload(call, args, key.ID, key.Name, operatortool.CurrentConnection(ctx))
 	if err != nil {
 		return operatortool.Result{}, err
+	}
+	raw, deliveredClaims, err := e.service.keyTenantCallWithClaims(ctx, key, org, "/internal/v1/keys/call", payload)
+	if err != nil {
+		return operatortool.Result{}, err
+	}
+	if call.Name == operatortool.WaitForChanges {
+		if err := e.revalidateWaitAccess(ctx, org, args, deliveredClaims); err != nil {
+			return operatortool.Result{}, err
+		}
 	}
 	if call.Name == operatortool.UploadAttachment || call.Name == operatortool.ReadAttachment || call.Name == operatortool.ReadAttachmentMetadata {
 		var authorized struct {
@@ -285,8 +258,8 @@ func (e accessKeyExecutor) Execute(ctx context.Context, call operatortool.Call) 
 			EntryAttachment string            `json:"entry_attachment"`
 			Mutation        mutation.Metadata `json:"mutation"`
 		}
-		if json.Unmarshal(raw, &authorized) != nil {
-			return operatortool.Result{}, operatortool.ErrAccessDenied
+		if err := json.Unmarshal(raw, &authorized); err != nil {
+			return operatortool.Result{}, errors.Join(tenantauth.ErrUnavailable, err)
 		}
 		request, err := http.NewRequestWithContext(ctx, http.MethodPost, e.service.config.PublicURL+"/mcp", nil)
 		if err != nil {
@@ -307,6 +280,13 @@ func (e accessKeyExecutor) Execute(ctx context.Context, call operatortool.Call) 
 		if err != nil {
 			return operatortool.Result{}, err
 		}
+		if response.status >= http.StatusInternalServerError {
+			var refusal apikey.Refusal
+			if response.status == http.StatusBadGateway && json.Unmarshal(response.body.Bytes(), &refusal) == nil && refusal.Code == "attachment_unavailable" {
+				return operatortool.Result{}, &refusal
+			}
+			return operatortool.Result{}, tenantauth.ErrUnavailable
+		}
 		if response.status != http.StatusCreated && response.status != http.StatusOK {
 			var refusal apikey.Refusal
 			if json.Unmarshal(response.body.Bytes(), &refusal) != nil || refusal.Code == "" {
@@ -317,6 +297,21 @@ func (e accessKeyExecutor) Execute(ctx context.Context, call operatortool.Call) 
 		raw = response.body.Bytes()
 	}
 	return operatortool.Result{Content: raw}, nil
+}
+
+func (e accessKeyExecutor) revalidateWaitAccess(ctx context.Context, org Organization, args map[string]json.RawMessage, delivered cloudassert.Claims) error {
+	currentKey, err := e.current(ctx)
+	if err != nil {
+		if errors.Is(err, ErrNoSession) || errors.Is(err, sql.ErrNoRows) {
+			return operatortool.ErrAccessDenied
+		}
+		return err
+	}
+	claims, err := e.service.keyClaims(ctx, currentKey, org, http.MethodPost, "/internal/v1/keys/call", nil)
+	if err != nil {
+		return err
+	}
+	return tenantcall.ValidateWaitAccessClaims(delivered, claims, args)
 }
 
 func (s *Service) keyOrganizationsJSON(c echo.Context) error {

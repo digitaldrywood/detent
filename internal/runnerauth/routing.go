@@ -1,6 +1,7 @@
 package runnerauth
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -10,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/digitaldrywood/detent/internal/activehours"
 	"github.com/digitaldrywood/detent/internal/hostmetrics"
@@ -19,6 +22,34 @@ import (
 )
 
 const HeartbeatTimeout = 2 * time.Minute
+
+const MaxDisplayNameBytes = 200
+
+const InvalidDisplayName = "Runner display name must contain 1 to 200 bytes without control characters"
+
+func NormalizeDisplayName(raw string) (string, bool) {
+	return NormalizeDisplayNameForHost(raw, "")
+}
+
+func NormalizeDisplayNameForHost(raw, hostname string) (string, bool) {
+	if !validDisplayNameCharacters(raw) {
+		return "", false
+	}
+	name := strings.TrimSpace(raw)
+	if name == "" {
+		if !validDisplayNameCharacters(hostname) {
+			return "", false
+		}
+		name = strings.TrimSpace(hostname)
+	}
+	return name, name != "" && len(name) <= MaxDisplayNameBytes
+}
+
+func validDisplayNameCharacters(name string) bool {
+	return utf8.ValidString(name) && !strings.ContainsFunc(name, unicode.IsControl)
+}
+
+const MaxHostServicesEncodedBytes = 16 << 10
 
 type Routing struct {
 	ProjectRankOverrides        map[tracker.ProjectID]int    `json:"-"`
@@ -57,6 +88,43 @@ type ReleasedExecution struct {
 	AttemptID  string                   `json:"attempt_id"`
 }
 
+type AttemptLeaseState string
+
+const (
+	AttemptLeaseLive     AttemptLeaseState = "live"
+	AttemptLeaseExpired  AttemptLeaseState = "expired"
+	AttemptLeaseReplaced AttemptLeaseState = "replaced"
+	AttemptLeaseFinished AttemptLeaseState = "finished"
+)
+
+type AttemptWorker struct {
+	ProjectID    tracker.ProjectID           `json:"project_id"`
+	WorkItemID   tracker.NativeWorkItemID    `json:"work_item_id"`
+	AttemptID    string                      `json:"attempt_id"`
+	LeaseID      tracker.LeaseID             `json:"lease_id"`
+	FencingToken tracker.FencingToken        `json:"fencing_token,string"`
+	MachineID    tracker.MachineID           `json:"machine_id"`
+	LeaseState   AttemptLeaseState           `json:"lease_state"`
+	ExpiresAt    time.Time                   `json:"expires_at"`
+	Worker       tracker.NativeAttemptWorker `json:"worker"`
+}
+
+const AttemptWorkerPageSize = 100
+
+type AttemptTermination struct {
+	WorkItemID   tracker.NativeWorkItemID `json:"work_item_id"`
+	AttemptID    string                   `json:"attempt_id"`
+	LeaseID      tracker.LeaseID          `json:"lease_id"`
+	FencingToken tracker.FencingToken     `json:"fencing_token,string"`
+}
+
+type AttemptWorkerPage struct {
+	PendingTerminations []AttemptTermination `json:"pending_terminations,omitempty"`
+	ProjectID           tracker.ProjectID    `json:"project_id"`
+	Workers             []AttemptWorker      `json:"workers"`
+	Next                string               `json:"next"`
+}
+
 type ClaimState struct {
 	ReleasedExecutions []ReleasedExecution          `json:"released_executions,omitempty"`
 	HostCapacity       int                          `json:"host_capacity"`
@@ -65,17 +133,24 @@ type ClaimState struct {
 	PolicyIDs          map[tracker.ProjectID]string `json:"policy_ids"`
 }
 
+type AttemptWorkerInventory struct {
+	RunnerID string             `json:"runner_id"`
+	Page     *AttemptWorkerPage `json:"attempt_workers"`
+}
+
 type RoutingSnapshot struct {
-	RepositoryListRequest       string                       `json:"repository_list_request,omitempty"`
-	HostMetricsAcknowledged     []hostmetrics.Acknowledgment `json:"host_metrics_acknowledged,omitempty"`
-	Changes                     *HeartbeatChanges            `json:"changes,omitempty"`
-	TargetRunnerVersion         string                       `json:"target_runner_version,omitempty"`
-	ClaimState                  *ClaimState                  `json:"claim_state,omitempty"`
-	ProjectConfigurationRequest *ProjectConfigurationRequest `json:"project_configuration_request,omitempty"`
-	GitHubIntake                *tracker.GitHubBatchTask     `json:"github_intake,omitempty"`
-	RunnerID                    string                       `json:"runner_id"`
-	Revision                    int64                        `json:"revision"`
-	Routing                     Routing                      `json:"routing"`
+	ProviderCapacityDeclarations []providercapacity.Declaration `json:"provider_capacity_declarations,omitempty"`
+	ProjectConfiguration         *ProjectConfiguration          `json:"project_configuration,omitempty"`
+	RepositoryListRequest        string                         `json:"repository_list_request,omitempty"`
+	HostMetricsAcknowledged      []hostmetrics.Acknowledgment   `json:"host_metrics_acknowledged,omitempty"`
+	Changes                      *HeartbeatChanges              `json:"changes,omitempty"`
+	TargetRunnerVersion          string                         `json:"target_runner_version,omitempty"`
+	ClaimState                   *ClaimState                    `json:"claim_state,omitempty"`
+	ProjectConfigurationRequest  *ProjectConfigurationRequest   `json:"project_configuration_request,omitempty"`
+	GitHubIntake                 *tracker.GitHubBatchTask       `json:"github_intake,omitempty"`
+	RunnerID                     string                         `json:"runner_id"`
+	Revision                     int64                          `json:"revision"`
+	Routing                      Routing                        `json:"routing"`
 }
 
 type HeartbeatChanges struct {
@@ -98,6 +173,11 @@ type RoutingChange struct {
 	ExpectedRevision int64 `json:"expected_revision"`
 }
 
+type RunnerNameChange struct {
+	ExpectedRevision int64  `json:"expected_revision"`
+	DisplayName      string `json:"display_name"`
+}
+
 type HostChange struct {
 	ExpectedRevision int64  `json:"expected_revision"`
 	DisplayName      string `json:"display_name"`
@@ -105,12 +185,15 @@ type HostChange struct {
 }
 
 type Runner struct {
-	BackendIsolation map[string][]string       `json:"backend_isolation,omitempty"`
-	Update           *UpdateObservation        `json:"update,omitempty"`
-	CapacityConfig   *CapacityConfig           `json:"capacity_configuration,omitempty"`
-	ProjectUsed      map[tracker.ProjectID]int `json:"project_used,omitempty"`
-	Problems         []Problem                 `json:"problems"`
-	ProviderCapacity []providercapacity.View   `json:"provider_capacity,omitempty"`
+	UpdateTargetVersion string                    `json:"-"`
+	UpdateTargetHeld    bool                      `json:"-"`
+	Lifecycle           *Lifecycle                `json:"lifecycle,omitempty"`
+	BackendIsolation    map[string][]string       `json:"backend_isolation,omitempty"`
+	Update              *UpdateObservation        `json:"update,omitempty"`
+	CapacityConfig      *CapacityConfig           `json:"capacity_configuration,omitempty"`
+	ProjectUsed         map[tracker.ProjectID]int `json:"project_used,omitempty"`
+	Problems            []Problem                 `json:"problems"`
+	ProviderCapacity    []providercapacity.View   `json:"provider_capacity,omitempty"`
 	Binding
 	Routing
 	OrganizationID   tracker.OrganizationID `json:"organization_id"`
@@ -124,9 +207,11 @@ type Runner struct {
 	Used             int                    `json:"used"`
 	OS               string                 `json:"os"`
 	Architecture     string                 `json:"architecture"`
+	AntigravityHome  string                 `json:"antigravity_home,omitempty"`
 	Health           string                 `json:"health"`
 	ConnectionHealth string                 `json:"connection_health"`
 	LastHeartbeatAt  time.Time              `json:"last_heartbeat_at"`
+	CheckOnly        bool                   `json:"check_only,omitempty"`
 	Operations       []string               `json:"operations"`
 	Leases           []RunnerLease          `json:"leases"`
 }
@@ -141,6 +226,11 @@ type RunnerLease struct {
 	Policy              policy.Descriptor             `json:"policy"`
 	ExpiresAt           time.Time                     `json:"expires_at"`
 	Exclusions          []Exclusion                   `json:"exclusions"`
+}
+
+type LeaseValidation struct {
+	Runner
+	Lease tracker.NativeLease `json:"lease"`
 }
 
 type Exclusion struct {
@@ -169,17 +259,37 @@ type ProjectEligibility struct {
 	Exclusions []Exclusion       `json:"exclusions"`
 }
 
+func HasCheckWorkerTag(tags []string) bool {
+	for _, tag := range tags {
+		switch strings.ToLower(strings.TrimSpace(tag)) {
+		case "remote_check", "remote-check", "check_worker", "check-worker":
+			return true
+		}
+	}
+	return false
+}
+
+func (r Routing) IsCheckWorker() bool {
+	return HasCheckWorkerTag(r.Tags)
+}
+
+func (r Runner) IsCheckWorker() bool {
+	return r.CheckOnly || r.Routing.IsCheckWorker()
+}
+
 func (r Routing) Normalized() Routing {
 	if r.Scope == "" {
 		r.Scope = "projects"
 	}
-	r.DisplayName = strings.TrimSpace(r.DisplayName)
 	r.Tags = (policy.Requirements{RequiredTags: r.Tags}).Normalized().RequiredTags
 	if r.Tags == nil {
 		r.Tags = []string{}
 	}
 	r.ProjectCapacityLimits = maps.Clone(r.ProjectCapacityLimits)
 	r.ProjectIDs = slices.Clone(r.ProjectIDs)
+	if r.ProjectIDs == nil {
+		r.ProjectIDs = []tracker.ProjectID{}
+	}
 	slices.Sort(r.ProjectIDs)
 	if r.IsolationTier == "" {
 		r.IsolationTier = "sandbox"
@@ -212,9 +322,6 @@ func (r Routing) Validate() error {
 		if err := r.CapacityRequest.Validate(); err != nil {
 			return err
 		}
-	}
-	if r.DisplayName == "" || len(r.DisplayName) > 200 || strings.ContainsAny(r.DisplayName, "\r\n\x00") {
-		return errors.New("runner display name must contain 1 to 200 characters on one line")
 	}
 	if err := (policy.Requirements{RequiredTags: r.Tags}).Validate(); err != nil {
 		return err
@@ -256,6 +363,9 @@ func (r Routing) Validate() error {
 		if err := validateHostService(service); err != nil {
 			return err
 		}
+	}
+	if err := ValidateHostServicesBudget(r.HostServices); err != nil {
+		return err
 	}
 	if len(r.Availability.Windows) > 64 {
 		return errors.New("runner availability is limited to 64 windows")
@@ -300,6 +410,30 @@ func validateHostService(service string) error {
 	return nil
 }
 
+func ValidateHostServicesBudget(services []string) error {
+	if len(services) == 0 {
+		return nil
+	}
+	minBytes := len(`,"host_services":[]`) + len(services) - 1
+	if minBytes > MaxHostServicesEncodedBytes {
+		return errors.New("runner host services exceed the encoded lease response budget")
+	}
+	for _, service := range services {
+		if len(service) > MaxHostServicesEncodedBytes-minBytes-2 {
+			return errors.New("runner host services exceed the encoded lease response budget")
+		}
+		minBytes += len(service) + 2
+	}
+	encoded, err := json.Marshal(services)
+	if err != nil {
+		return err
+	}
+	if len(`,"host_services":`)+len(encoded) > MaxHostServicesEncodedBytes {
+		return errors.New("runner host services exceed the encoded lease response budget")
+	}
+	return nil
+}
+
 func (r Runner) Exclusions(project tracker.ProjectID, requirements policy.Requirements, activeLease bool) []Exclusion {
 	result := []Exclusion{}
 	add := func(code, message string) { result = append(result, Exclusion{Code: code, Message: message}) }
@@ -335,7 +469,7 @@ func (r Runner) Exclusions(project tracker.ProjectID, requirements policy.Requir
 			return view.Available()
 		})
 		if !available {
-			add("provider_capacity", "All reported provider accounts are exhausted or fully reserved; work stays queued")
+			add("provider_capacity", "All reported provider concurrency slots are fully reserved; work stays queued")
 		}
 	}
 	return result

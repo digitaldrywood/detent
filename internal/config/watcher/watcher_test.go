@@ -579,7 +579,7 @@ func TestFileWatcherWatchesSymlinkTargetWrites(t *testing.T) {
 	linkPath := filepath.Join(linkDir, "global.yaml")
 	writeGlobalConfig(t, targetPath, 2)
 	if err := os.Symlink(targetPath, linkPath); err != nil {
-		t.Skipf("symlink unavailable: %v", err)
+		t.Fatalf("symlink unavailable: %v", err)
 	}
 
 	w, err := NewFile(linkPath, func(path string) (globalconfig.Config, error) {
@@ -627,7 +627,7 @@ func TestFileWatcherWatchesSymlinkTargetTouches(t *testing.T) {
 	linkPath := filepath.Join(linkDir, "global.yaml")
 	writeGlobalConfig(t, targetPath, 2)
 	if err := os.Symlink(targetPath, linkPath); err != nil {
-		t.Skipf("symlink unavailable: %v", err)
+		t.Fatalf("symlink unavailable: %v", err)
 	}
 
 	w, err := NewFile(linkPath, func(path string) (globalconfig.Config, error) {
@@ -675,7 +675,7 @@ func TestFileWatcherRefreshesRetargetedSymlinkTarget(t *testing.T) {
 	writeGlobalConfig(t, firstPath, 2)
 	writeGlobalConfig(t, nextPath, 3)
 	if err := os.Symlink(firstPath, linkPath); err != nil {
-		t.Skipf("symlink unavailable: %v", err)
+		t.Fatalf("symlink unavailable: %v", err)
 	}
 
 	w, err := NewFile(linkPath, func(path string) (globalconfig.Config, error) {
@@ -776,7 +776,7 @@ func TestFileWatcherReconcilesMissedEvents(t *testing.T) {
 				linkPath := filepath.Join(linkDir, "global.yaml")
 				writeGlobalConfig(t, targetPath, 2)
 				if err := os.Symlink(targetPath, linkPath); err != nil {
-					t.Skipf("symlink unavailable: %v", err)
+					t.Fatalf("symlink unavailable: %v", err)
 				}
 				return linkPath, []step{{
 					mutate: func(t *testing.T) {
@@ -957,9 +957,13 @@ func TestFileWatcherDeduplicatesEventAndPollObservations(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "global.yaml")
 	writeGlobalConfig(t, path, 2)
+	var stampReads atomic.Int64
 	w, err := NewFile(path, func(path string) (globalconfig.Config, error) {
 		return globalconfig.Read(path)
-	}, runtime.option(), withFileIntervals(time.Hour, time.Hour))
+	}, runtime.option(), withFileIntervals(time.Hour, time.Hour), WithFileStampReader(func(path string) ([]byte, error) {
+		stampReads.Add(1)
+		return os.ReadFile(path)
+	}))
 	if err != nil {
 		t.Fatalf("NewFile() error = %v", err)
 	}
@@ -968,6 +972,9 @@ func TestFileWatcherDeduplicatesEventAndPollObservations(t *testing.T) {
 	updates, err := w.Watch(ctx)
 	if err != nil {
 		t.Fatalf("Watch() error = %v", err)
+	}
+	if got := stampReads.Load(); got != 1 {
+		t.Fatalf("initial stamp reads = %d, want 1", got)
 	}
 
 	writeGlobalConfig(t, path, 8)
@@ -981,6 +988,9 @@ func TestFileWatcherDeduplicatesEventAndPollObservations(t *testing.T) {
 	}
 	if update.Value.Global.MaxConcurrentAgents != 8 {
 		t.Fatalf("MaxConcurrentAgents = %d, want 8", update.Value.Global.MaxConcurrentAgents)
+	}
+	if got := stampReads.Load(); got < 2 {
+		t.Fatalf("stamp reads after change = %d, want at least 2", got)
 	}
 	assertNoFileUpdate(t, updates)
 }

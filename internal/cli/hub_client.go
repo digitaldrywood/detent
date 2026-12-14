@@ -10,8 +10,11 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/cli/remoterunner"
+	workflowconfig "github.com/digitaldrywood/detent/internal/config"
 	globalconfig "github.com/digitaldrywood/detent/internal/config/global"
 	githubconnector "github.com/digitaldrywood/detent/internal/connector/github"
 	"github.com/digitaldrywood/detent/internal/hubclient"
@@ -21,21 +24,34 @@ import (
 	"github.com/digitaldrywood/detent/internal/providercapacity"
 	"github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
+	commandshell "github.com/digitaldrywood/detent/internal/shell"
 	"github.com/digitaldrywood/detent/internal/skills"
 	"github.com/digitaldrywood/detent/internal/store"
 	"github.com/digitaldrywood/detent/internal/tracker"
+	"github.com/digitaldrywood/detent/internal/workspace"
 	"github.com/digitaldrywood/detent/internal/workspacerunner"
+	"github.com/digitaldrywood/detent/internal/workspacesession"
 )
 
 type hubSchedulingOptions struct {
-	processStore  releasedExecutionProcessStore
-	providerUsage *runner.ProviderUsage
-	applyProjects func(context.Context, globalconfig.Config) error
-	setupStore    store.ProjectRunnerSetupStore
-	logger        *slog.Logger
-	runtimeConfig func() globalconfig.Config
-	intakeToken   githubconnector.TokenSource
-	problems      func() []runnerauth.Problem
+	lifecycle                 *remoterunner.Lifecycle
+	applyProjectConfiguration func(context.Context, string, runnerauth.ProjectConfiguration) runnerauth.ProjectConfiguration
+	hubProcessReceipts        bool
+	workspaceSupport          func() workspacerunner.Support
+	workspaceCapabilities     func() workspacesession.Capabilities
+	processStore              releasedExecutionProcessStore
+	releasedStopped           func(context.Context, tracker.NativeWorkItemID, tracker.NativeAttempt) (bool, error)
+	retireReleasedScratch     func(context.Context, workspace.AttemptWorkspace, string) (bool, error)
+	providerUsage             *runner.ProviderUsage
+	applyProjects             func(context.Context, globalconfig.Config) error
+	setupStore                store.ProjectRunnerSetupStore
+	logger                    *slog.Logger
+	runtimeConfig             func() globalconfig.Config
+	intakeToken               githubconnector.TokenSource
+	problems                  func() []runnerauth.Problem
+	isolationReport           func(context.Context, globalconfig.Config) (isolation.Report, []runnerauth.Problem)
+	providerRefresh           func(context.Context, workflowconfig.AgentBackend, *runner.ProviderUsage, time.Time)
+	now                       func() time.Time
 }
 
 func newHubScheduling(ctx context.Context, cfg globalconfig.Config, version string, options ...hubSchedulingOptions) (orchestrator.SchedulingSource, error) {
@@ -102,15 +118,40 @@ func newHubScheduling(ctx context.Context, cfg globalconfig.Config, version stri
 	var setupOptions hubSchedulingOptions
 	if len(options) > 0 {
 		setupOptions = options[0]
+		if setupOptions.lifecycle != nil {
+			client.SetRunnerRoutingObserver(setupOptions.lifecycle.ObserveRouting)
+		}
 	}
+	supportSource := setupOptions.workspaceSupport
+	if supportSource == nil {
+		supportSource = workspacerunner.DefaultSupport
+	}
+	support := supportSource()
 	setup := project.NewRunnerSetup(runnerID, setupOptions.setupStore, setupOptions.logger)
 	projects := &runnerProjects{client: client, cfg: cfg, setup: setup, logger: setupOptions.logger, checks: make(map[string]runnerauth.LocalChecks), apply: setupOptions.applyProjects, runtime: setupOptions.runtimeConfig}
 	if projects.logger == nil {
 		projects.logger = slog.Default()
 	}
+	var antigravityHome atomic.Value
+	antigravityHome.Store(globalAntigravityHome(cfg))
+	updateAntigravityHome := func(backends []workflowconfig.AgentBackend) {
+		antigravityHome.Store(selectAntigravityHome(backends))
+	}
 	var providerReports func() ([]providercapacity.Report, error)
+	account := firstNonBlankString(cfg.InstanceName, cfg.Global.Identity.Name, machineID)
 	if clientConfig.ProviderCapacityFile != "" || clientConfig.IdentityFile != "" {
-		providerReports = runnerProviderReports(ctx, projects.providerConfiguration, firstNonBlankString(cfg.InstanceName, cfg.Global.Identity.Name, machineID), time.Now, runnerProviderModels, runnerProviderBilling, usage)
+		probes := providerReportProbes{models: runnerProviderModels, onBackends: updateAntigravityHome}
+		if usage != nil {
+			probes.refreshCapacity = runnerProviderCapacityRefresh
+			if setupOptions.providerRefresh != nil {
+				probes.refreshCapacity = setupOptions.providerRefresh
+			}
+		} else {
+			probes.account = runnerProviderAccountInfo
+		}
+		providerReports = runnerProviderReportsWithProbes(ctx, projects.providerConfiguration, account, time.Now, probes, usage)
+	} else if len(nativeProjects) > 0 && len(checkouts) > 0 {
+		providerReports = runnerProviderReportsWithProbes(ctx, projects.providerConfiguration, account, time.Now, providerReportProbes{models: runnerProviderModels, onBackends: updateAntigravityHome})
 	}
 	prepareProject := projects.prepare
 	setupResults := make(map[string]string, len(checkouts))
@@ -120,7 +161,7 @@ func newHubScheduling(ctx context.Context, cfg globalconfig.Config, version stri
 			setupResults[name] = "failed"
 		}
 	}
-	localChecks, err := collectRunnerSetupReports(ctx, cfg, client)
+	localChecks, err := collectRunnerSetupReports(ctx, cfg, client, projects.recordSetupProblem)
 	if err != nil {
 		return nil, err
 	}
@@ -145,13 +186,19 @@ func newHubScheduling(ctx context.Context, cfg globalconfig.Config, version stri
 	if len(options) > 0 {
 		reportProblems = options[0].problems
 	}
-	return hubclient.NewScheduler(client, hubclient.SchedulerConfig{
-		ReleasedStopped: func(ctx context.Context, item tracker.NativeWorkItemID, attempt tracker.NativeAttempt) (bool, error) {
+	releasedStopped := setupOptions.releasedStopped
+	if releasedStopped == nil && setupOptions.processStore != nil {
+		releasedStopped = func(ctx context.Context, item tracker.NativeWorkItemID, attempt tracker.NativeAttempt) (bool, error) {
 			return releasedExecutionWorkersStopped(ctx, setupOptions.processStore, item, attempt)
-		},
-		PrepareProject:      prepareProject,
-		RefreshProjects:     projects.refresh,
-		RunnerSetupDeclared: projects.runnerSetupDeclared,
+		}
+	}
+	scheduler, err := hubclient.NewScheduler(client, hubclient.SchedulerConfig{
+		HubProcessReceipts:    setupOptions.hubProcessReceipts,
+		ReleasedStopped:       releasedStopped,
+		RetireReleasedScratch: setupOptions.retireReleasedScratch,
+		PrepareProject:        prepareProject,
+		RefreshProjects:       projects.refresh,
+		RunnerSetupDeclared:   projects.runnerSetupDeclared,
 		Skills: func(name string) []skills.ProviderSkill {
 			projects.mu.Lock()
 			projects.syncRuntimeLocked()
@@ -207,6 +254,9 @@ func newHubScheduling(ctx context.Context, cfg globalconfig.Config, version stri
 			if setupOptions.runtimeConfig != nil {
 				current = setupOptions.runtimeConfig()
 			}
+			if setupOptions.isolationReport != nil {
+				return setupOptions.isolationReport(ctx, current)
+			}
 			return probeRunnerIsolation(ctx, current)
 		},
 		ProviderReports: providerReports,
@@ -215,12 +265,64 @@ func newHubScheduling(ctx context.Context, cfg globalconfig.Config, version stri
 		Machine: hubclient.Machine{
 			ID: tracker.MachineID(machineID), Hostname: hostname, DisplayName: displayName,
 			Capabilities: hubMachineCapabilities(cfg), Capacity: capacity, Version: strings.TrimSpace(version),
-			WorkspaceCapabilities: workspaceLaneCapabilities(context.Background(), cfg),
-			WorkspaceIsolation:    workspacerunner.DefaultSupport().TerminalIsolation(),
+			CurrentWorkspaceCapabilities: setupOptions.workspaceCapabilities,
+			WorkspaceIsolation:           support.TerminalIsolation(),
+			CurrentAntigravityHome: func() string {
+				if v, ok := antigravityHome.Load().(string); ok {
+					return v
+				}
+				return ""
+			},
 		},
 		HeartbeatInterval: min(clientConfig.HeartbeatInterval(), providercapacity.MaxAge/2),
 		LeaseTTL:          clientConfig.LeaseTTL(),
+		Now:               setupOptions.now,
 	})
+	if err != nil {
+		return nil, err
+	}
+	scheduler.SetProjectConfigurationOwner(func(ctx context.Context, id string, request *runnerauth.ProjectConfigurationRequest) runnerauth.ProjectConfiguration {
+		view := project.MissingConfigurationOwner(id)
+		view.Authority = "hub_configuration"
+		desired := client.CurrentProjectConfiguration(tracker.ProjectID(id))
+		if request != nil {
+			if request.ProjectID != id || request.Desired == nil {
+				return view
+			}
+			desired = request.Desired
+		}
+		if desired == nil || setupOptions.applyProjectConfiguration == nil {
+			return view
+		}
+		projects.mu.Lock()
+		projects.syncRuntimeLocked()
+		local := ""
+		for name, native := range projects.cfg.Client.NativeProjects {
+			if native == id {
+				if local != "" {
+					projects.mu.Unlock()
+					return view
+				}
+				local = name
+			}
+		}
+		projects.mu.Unlock()
+		if local == "" {
+			return view
+		}
+		view = setupOptions.applyProjectConfiguration(ctx, local, *desired)
+		if !view.Applied && view.Constraint != "" {
+			if previous := client.CurrentProjectConfiguration(tracker.ProjectID(id)); previous != nil && view.EffectivePolicy != nil && previous.EffectivePolicy != nil && view.EffectivePolicy.ID == previous.EffectivePolicy.ID && view.Registered == previous.Registered && view.RuntimeRegistered == previous.Registered && view.Paused == previous.Paused && view.Draining == previous.Draining && view.AllowLocalBinding == previous.AllowLocalBinding {
+				view.ConfigRevision = previous.ConfigRevision
+			}
+		}
+		view.ProjectID = id
+		if request != nil {
+			view.RequestID = request.RequestID
+		}
+		return view
+	})
+	return scheduler, nil
 }
 
 func runnerCheckoutRepository(ctx context.Context, selected globalconfig.Project) string {
@@ -234,7 +336,7 @@ func runnerCheckoutRepository(ctx context.Context, selected globalconfig.Project
 	defer cancel()
 	cmd := exec.CommandContext(commandCtx, "git", "config", "--get", "remote.origin.url")
 	cmd.Dir = selected.Workdir
-	remote, err := cmd.Output()
+	remote, err := commandshell.CommandOutput(commandCtx, cmd, false)
 	if err != nil {
 		return ""
 	}
@@ -289,4 +391,26 @@ func nativeProjectsFromConfig(projects map[string]string) map[string]tracker.Pro
 		ids[name] = tracker.ProjectID(id)
 	}
 	return ids
+}
+
+func globalAntigravityHome(cfg globalconfig.Config) string {
+	return selectAntigravityHome(workflowconfig.Default().WithAgentDefaults(cfg.Global.Agents, cfg.Global.Budget).AgentBackendConfigs())
+}
+
+func selectAntigravityHome(backends []workflowconfig.AgentBackend) string {
+	resolved := ""
+	for _, backend := range backends {
+		if backend.Disabled || backend.Kind != workflowconfig.AgentBackendAntigravity {
+			continue
+		}
+		home := strings.TrimSpace(backend.AntigravityOptions().Home)
+		if home == "" {
+			continue
+		}
+		if resolved != "" && resolved != home {
+			return ""
+		}
+		resolved = home
+	}
+	return resolved
 }

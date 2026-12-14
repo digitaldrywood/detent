@@ -6,6 +6,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 
 	"golang.org/x/sys/unix"
@@ -91,9 +93,6 @@ func TestSandboxMountContainment(t *testing.T) {
 }
 
 func TestSandboxChildCannotDetach(t *testing.T) {
-	if AvailableIsolation() != workspacesession.IsolationSandbox {
-		t.Skip("actual host enforcement is unavailable; this is not sandbox acceptance evidence")
-	}
 	root := t.TempDir()
 	executable, err := os.Executable()
 	if err != nil {
@@ -123,7 +122,7 @@ func TestSandboxChildCannotDetach(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(terminal.Close)
-	command := shellQuote(helper) + " -test.run='^TestSandboxChildHelper$' -- terminal-sandbox-helper; exit $?\n"
+	command := "GOCOVERDIR=" + shellQuote(root) + " " + shellQuote(helper) + " -test.run='^TestSandboxChildHelper$' -- terminal-sandbox-helper; exit $?\n"
 	if err := terminal.Write([]byte(command)); err != nil {
 		t.Fatal(err)
 	}
@@ -150,3 +149,40 @@ func TestSandboxChildHelper(t *testing.T) {
 		t.Fatal("sandbox exposed another process's arguments and environment")
 	}
 }
+
+func TestSymlinkAliases(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(base, "real", "worktree"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, link := range []struct{ name, target string }{
+		{name: "absolute", target: filepath.Join(base, "real")},
+		{name: "relative", target: "real"},
+		{name: "chain", target: "relative"},
+	} {
+		if err := os.Symlink(link.target, filepath.Join(base, link.name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, test := range []struct {
+		name string
+		path string
+		want []string
+	}{
+		{name: "canonical path", path: filepath.Join(base, "real", "worktree")},
+		{name: "absolute link", path: filepath.Join(base, "absolute", "worktree"), want: []string{filepath.Join(base, "absolute")}},
+		{name: "relative link", path: filepath.Join(base, "relative", "worktree"), want: []string{filepath.Join(base, "relative")}},
+		{name: "link chain", path: filepath.Join(base, "chain", "worktree"), want: []string{filepath.Join(base, "chain"), filepath.Join(base, "relative")}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if got := symlinkAliases(test.path); !slices.Equal(got, test.want) {
+				t.Fatalf("symlinkAliases(%q) = %q, want %q", test.path, got, test.want)
+			}
+		})
+	}
+}
+
+func shellQuote(value string) string { return "'" + strings.ReplaceAll(value, "'", "'\\''") + "'" }

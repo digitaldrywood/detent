@@ -10,15 +10,20 @@ import (
 	"github.com/digitaldrywood/detent/internal/apikey"
 	"github.com/digitaldrywood/detent/internal/attachment"
 	"github.com/digitaldrywood/detent/internal/chat"
+	"github.com/digitaldrywood/detent/internal/hubserver/attachmentstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
+	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/mutation"
 	"github.com/digitaldrywood/detent/internal/operatortool"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
-func (e nativeOperatorExecutor) attachmentAuthority(ctx context.Context, name string, raw json.RawMessage) (context.Context, nativeScope, operatortool.AttachmentOperationArguments, error) {
+func (e nativeOperatorExecutor) attachmentAuthority(ctx context.Context, name string, raw json.RawMessage) (context.Context, hubscope.NativeScope, operatortool.AttachmentOperationArguments, error) {
 	r, err := operatortool.DecodeAttachmentOperation(name, raw)
 	if err != nil {
-		return ctx, nativeScope{}, r, err
+		return ctx, hubscope.NativeScope{}, r, err
 	}
 	scopeRequired := apikey.ScopeWrite
 	if name == operatortool.ReadAttachment || name == operatortool.ReadAttachmentMetadata {
@@ -26,21 +31,21 @@ func (e nativeOperatorExecutor) attachmentAuthority(ctx context.Context, name st
 	}
 	ctx, err = operatortool.AuthorizeCurrent(ctx, operatortool.Requirement{Scope: scopeRequired, Action: name, ProjectID: r.ProjectID})
 	if err != nil {
-		return ctx, nativeScope{}, r, err
+		return ctx, hubscope.NativeScope{}, r, err
 	}
 	if !e.service.hostedShared() {
-		return ctx, nativeScope{}, r, operatortool.ErrServiceUnavailable
+		return ctx, hubscope.NativeScope{}, r, operatortool.ErrServiceUnavailable
 	}
-	resolve, ok := ctx.Value(nativeOperatorScopeKey{}).(func(context.Context) (nativeScope, error))
+	resolve, ok := ctx.Value(hubscope.NativeOperatorScopeKey{}).(func(context.Context) (hubscope.NativeScope, error))
 	if !ok {
-		return ctx, nativeScope{}, r, operatortool.ErrAccessDenied
+		return ctx, hubscope.NativeScope{}, r, operatortool.ErrAccessDenied
 	}
 	scope, err := resolve(ctx)
 	if err != nil {
-		return ctx, nativeScope{}, r, operatortool.ErrAccessDenied
+		return ctx, hubscope.NativeScope{}, r, operatortool.ErrAccessDenied
 	}
-	scope.project = tracker.ProjectID(r.ProjectID)
-	scope.action = name
+	scope.Project = tracker.ProjectID(r.ProjectID)
+	scope.Action = name
 	return ctx, scope, r, nil
 }
 
@@ -56,7 +61,7 @@ func attachmentBinding(record attachment.Metadata) (string, error) {
 
 func (e nativeOperatorExecutor) attachmentOperation(ctx context.Context, call operatortool.Call) (result operatortool.Result, resultErr error) {
 	i := operatortool.ConnectionIdentity(ctx)
-	m := mutation.Metadata{PrincipalID: i.PrincipalID, OrganizationID: i.OrganizationID, Action: call.Name, Source: "mcp", Confirmation: "none", CorrelationID: newNativeID("mcp")}
+	m := mutation.Metadata{PrincipalID: i.PrincipalID, OrganizationID: i.OrganizationID, Action: call.Name, Source: "mcp", Confirmation: "none", CorrelationID: hubapi.NewID("mcp")}
 	outcome := "failed"
 	if call.Name == operatortool.ReferenceAttachment || call.Name == operatortool.DeleteAttachment {
 		defer func() {
@@ -82,8 +87,8 @@ func (e nativeOperatorExecutor) attachmentOperation(ctx context.Context, call op
 		}
 	}
 	record, err := e.service.readCloudAttachment(ctx, scope, r.AttachmentID)
-	if err != nil && scope.credential.HostedRole == "reporter" {
-		return operatortool.Result{}, safeWorkReadError(err)
+	if err != nil && scope.Credential.HostedRole == "reporter" {
+		return operatortool.Result{}, hubapi.SafeWorkReadError(err)
 	}
 	if err != nil || record.Validate() != nil {
 		return operatortool.Result{}, operatortool.ErrAccessDenied
@@ -99,7 +104,7 @@ func (e nativeOperatorExecutor) attachmentOperation(ctx context.Context, call op
 		return operatortool.Result{}, operatortool.ErrInvalidArguments
 	}
 	if call.Name == operatortool.ReferenceAttachment {
-		err := e.service.referenceCloudAttachmentCommand(mutation.WithContext(ctx, m), scope, r.AttachmentID, attachment.SourceReference{WorkItemID: r.WorkItemID, CommentID: r.CommentID})
+		err := e.service.referenceCloudAttachmentCommand(mutation.WithContext(ctx, m), scope, r.AttachmentID, attachment.SourceReference{WorkItemID: r.WorkItemID, CommentID: r.CommentID}, tracker.Mutation{})
 		if err != nil {
 			return operatortool.Result{}, hubSafeChangeError(err)
 		}
@@ -133,42 +138,63 @@ func (e nativeOperatorExecutor) executeAttachmentDeletion(ctx context.Context, a
 	if err != nil || r.RequestID != action.RequestID || m.Source != "mcp" || m.PrincipalID != i.PrincipalID || m.OrganizationID != i.OrganizationID || m.ProjectID != r.ProjectID || m.ResourceID != r.AttachmentID || m.Action != operatortool.DeleteAttachment || m.CorrelationID == "" || bound.InputHash != m.InputHash || bound.RetryIdentity != m.RetryIdentity {
 		return chat.ActionExecution{}, operatortool.ErrAccessDenied
 	}
-	tx, err := e.service.database.db.BeginTx(ctx, nil)
-	if err != nil {
+	repository := e.service.config.TenantRepository
+	if repository == nil {
 		return chat.ActionExecution{}, operatortool.ErrServiceUnavailable
 	}
-	defer tx.Rollback()
-	if err := e.service.recheckHostedMutation(ctx, tx, &scope); err != nil {
-		return chat.ActionExecution{}, hubSafeChangeError(err)
-	}
-	record, err := readCloudAttachment(ctx, tx, scope, r.AttachmentID)
+	err = repository.WriteTenant(ctx, scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
+		if err := w.LockWorkItemProject(ctx, scope.Project); err != nil {
+			return err
+		}
+		if _, err := e.service.attachmentWriteAuthority(ctx, w, scope, nil); err != nil {
+			return err
+		}
+		var record attachment.Metadata
+		if err := e.service.readAttachmentRecordWith(ctx, w, scope, r.AttachmentID, &record); err != nil {
+			return err
+		}
+		binding, err := attachmentBinding(record)
+		if err != nil || binding != action.CurrentState {
+			return mutation.ErrConflict
+		}
+		owner, ok := w.(attachmentstore.DeletionWriter)
+		if !ok {
+			return hubapi.NativeWorkItemStorageUnavailable()
+		}
+		return owner.DeleteAttachment(ctx, scope.Project, r.AttachmentID, e.service.config.Clock().UTC())
+	})
 	if err != nil {
 		return chat.ActionExecution{}, hubSafeChangeError(err)
-	}
-	binding, err := attachmentBinding(record)
-	if err != nil || binding != action.CurrentState {
-		return chat.ActionExecution{}, mutation.ErrConflict
-	}
-	if err := e.service.deleteCloudAttachmentMetadata(mutation.WithContext(ctx, m), tx, scope, r.AttachmentID); err != nil {
-		return chat.ActionExecution{}, hubSafeChangeError(err)
-	}
-	if err := tx.Commit(); err != nil {
-		return chat.ActionExecution{}, operatortool.ErrServiceUnavailable
 	}
 	return chat.ActionExecution{Message: "Attachment hidden; entry object deletion is pending.", ResourceID: r.AttachmentID, Identifier: r.AttachmentID}, nil
 }
 
 func (e nativeOperatorExecutor) attachmentActionResult(ctx context.Context, action chat.Action) (operatortool.Result, error) {
-	ctx, cancel := context.WithTimeout(ctx, hubReadTimeout)
-	defer cancel()
 	ctx, scope, r, err := e.attachmentAuthority(ctx, operatortool.DeleteAttachment, action.Arguments)
 	if err != nil {
 		return operatortool.Result{}, err
 	}
+	repository := e.service.config.TenantRepository
+	if repository == nil {
+		return operatortool.Result{}, operatortool.ErrServiceUnavailable
+	}
 	state := ""
 	if action.Status == chat.ActionSucceeded {
 		var confirmed bool
-		err := e.service.database.reader.QueryRowContext(ctx, "SELECT object_deleted_at IS NOT NULL FROM attachments WHERE organization_id=? AND project_id=? AND id=? AND deleted_at IS NOT NULL", scope.organization, scope.project, r.AttachmentID).Scan(&confirmed)
+		err := repository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(reader tenantstore.Reader) error {
+			if err := e.service.AuthorizeAccessScope(ctx, reader, scope, false); err != nil {
+				return err
+			}
+			record, err := reader.Attachment(ctx, scope.Project, r.AttachmentID)
+			if err != nil {
+				return err
+			}
+			if record.Metadata.DeletedAt == nil {
+				return hubapi.NativeNotFound()
+			}
+			confirmed = record.ObjectDeletedAt != nil
+			return nil
+		})
 		if err != nil {
 			return operatortool.Result{}, operatortool.ErrAccessDenied
 		}

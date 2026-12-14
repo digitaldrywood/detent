@@ -3,11 +3,10 @@ package artifact
 import (
 	"bytes"
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/url"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -27,7 +26,7 @@ func (m *memoryStorage) Put(_ context.Context, key string, data []byte) (string,
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.failure != nil {
-		return "", m.failure
+		return "", errors.Join(m.failure, ErrWriteRejected)
 	}
 	if _, ok := m.data[key]; ok {
 		return "version", ErrConflict
@@ -78,13 +77,15 @@ func (a *testAllowances) Limits(context.Context, string) (Limits, error) {
 
 func testConfig(t *testing.T) Config {
 	t.Helper()
-	return Config{ServiceID: NewID("service"), OrganizationID: NewID("org"), Mode: "customer", DatabasePath: filepath.Join(t.TempDir(), "catalog.db"), Policy: Policy{ID: "test", Limits: Limits{RetainedBytes: 64 << 20, ReservedBytes: 32 << 20, ArtifactBytes: 8 << 20, UploadBytes: MaxChunkBytes, RetentionSeconds: 3600}, AbandonedUploadSeconds: 600, DeletionRecordSeconds: 7200, BackupSeconds: 3600}}
+	cfg := Config{ServiceID: NewID("service"), OrganizationID: NewID("org"), Mode: "customer", ProjectID: NewID("prj"), Policy: Policy{ID: "test", Limits: Limits{RetainedBytes: 64 << 20, ReservedBytes: 32 << 20, ArtifactBytes: 8 << 20, UploadBytes: MaxChunkBytes, RetentionSeconds: 3600}, AbandonedUploadSeconds: 600, DeletionRecordSeconds: 7200, BackupSeconds: 3600}}
+	cfg.Catalog = newMemoryCatalog(cfg)
+	return cfg
 }
 
 func testService(t *testing.T) (*Service, *memoryStorage) {
 	t.Helper()
 	storage := &memoryStorage{data: map[string][]byte{}}
-	s, err := NewService(t.Context(), testConfig(t), storage, nil)
+	s, err := newTestService(t.Context(), testConfig(t), storage, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -97,7 +98,7 @@ func testService(t *testing.T) (*Service, *memoryStorage) {
 }
 
 func testReservation(s *Service) Reservation {
-	return Reservation{ServiceID: s.config.ServiceID, Mode: s.config.Mode, HostedOptIn: s.config.HostedOptIn, Scope: Scope{OrganizationID: s.config.OrganizationID, ProjectID: NewID("prj"), WorkItemID: NewID("wi"), RunID: NewID("run"), AttemptID: NewID("attempt")}, Key: "log", Kind: "log", Bytes: 4 << 20, LeaseID: "lease", FencingToken: 1}
+	return Reservation{ServiceID: s.config.ServiceID, Mode: s.config.Mode, HostedOptIn: s.config.HostedOptIn, Scope: Scope{OrganizationID: s.config.OrganizationID, ProjectID: s.config.ProjectID, WorkItemID: NewID("wi"), RunID: NewID("run"), AttemptID: NewID("attempt")}, Key: "log", Kind: "log", Bytes: 4 << 20, LeaseID: "lease", FencingToken: 1}
 }
 
 func testPart(sequence int, data string) Part {
@@ -105,10 +106,6 @@ func testPart(sequence int, data string) Part {
 }
 
 func TestUploadRecoveryAndImmutableManifests(t *testing.T) {
-	if testing.Short() {
-		t.Skip("SQLite catalog integration")
-	}
-
 	t.Parallel()
 	for _, lost := range []bool{false, true} {
 		t.Run(fmt.Sprintf("lost_reply_%t", lost), func(t *testing.T) {
@@ -153,7 +150,13 @@ func TestUploadRecoveryAndImmutableManifests(t *testing.T) {
 			if err != nil || pref.State != "partial" {
 				t.Fatalf("partial: %v %v", pref, err)
 			}
-			ref, err := s.Finalize(t.Context(), u.ArtifactID, "complete", nil)
+			if _, err := s.FinalizeWithPrefix(t.Context(), u.ArtifactID, "complete", nil, FinalizePrefix{Objects: -1, Bytes: 0}); !errors.Is(err, ErrInvalid) {
+				t.Fatalf("invalid finalize prefix: %v", err)
+			}
+			if _, err := s.FinalizeWithPrefix(t.Context(), u.ArtifactID, "complete", nil, FinalizePrefix{Objects: 0, Bytes: 0}); !errors.Is(err, ErrConflict) {
+				t.Fatalf("mismatched finalize prefix: %v", err)
+			}
+			ref, err := s.FinalizeWithPrefix(t.Context(), u.ArtifactID, "complete", nil, FinalizePrefix{Objects: 1, Bytes: int64(len(part.Data))})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -163,7 +166,10 @@ func TestUploadRecoveryAndImmutableManifests(t *testing.T) {
 			if _, err := s.Append(t.Context(), u.ArtifactID, testPart(1, "later")); !errors.Is(err, ErrConflict) {
 				t.Fatalf("append completed: %v", err)
 			}
-			final, err := s.Finalize(t.Context(), u.ArtifactID, "complete", nil)
+			if _, err := s.FinalizeWithPrefix(t.Context(), u.ArtifactID, "complete", nil, FinalizePrefix{Objects: 2, Bytes: int64(len(part.Data))}); !errors.Is(err, ErrConflict) {
+				t.Fatalf("finalize retry mismatched prefix: %v", err)
+			}
+			final, err := s.FinalizeWithPrefix(t.Context(), u.ArtifactID, "complete", nil, FinalizePrefix{Objects: 1, Bytes: int64(len(part.Data))})
 			if err != nil || final != ref {
 				t.Fatalf("finalize retry: %v", err)
 			}
@@ -175,9 +181,16 @@ func TestUploadRecoveryAndImmutableManifests(t *testing.T) {
 			if err != nil || !bytes.Equal(data, part.Data) {
 				t.Fatal("read", err)
 			}
-			if _, err := s.catalog.db.ExecContext(t.Context(), "UPDATE manifests SET digest='changed'"); err == nil {
-				t.Fatal("manifest update allowed")
+			stored, err := s.command(t.Context(), CatalogCommand{Operation: "manifest", UploadID: u.ArtifactID, Revision: 1})
+			if err != nil {
+				t.Fatal(err)
 			}
+			changedManifest := stored.Manifest
+			changedManifest.SHA256 = Digest([]byte("changed"))
+			if _, err := s.command(t.Context(), CatalogCommand{Operation: "commit", UploadID: u.ArtifactID, Manifest: changedManifest}); !errors.Is(err, ErrConflict) {
+				t.Fatal("manifest update allowed", err)
+			}
+
 			usage, err = s.Usage(t.Context())
 			if err != nil || usage.ReservedBytes != 0 || usage.RetainedBytes <= int64(len(part.Data)) {
 				t.Fatal("accounting", usage, err)
@@ -186,7 +199,7 @@ func TestUploadRecoveryAndImmutableManifests(t *testing.T) {
 			if err := s.Close(); err != nil {
 				t.Fatal(err)
 			}
-			reopened, err := NewService(t.Context(), cfg, storage, nil)
+			reopened, err := newTestService(t.Context(), cfg, storage, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -199,7 +212,10 @@ func TestUploadRecoveryAndImmutableManifests(t *testing.T) {
 			if err := reopened.PublishPending(t.Context(), publisher); !errors.Is(err, ErrStorage) {
 				t.Fatal(err)
 			}
-			publisher.failure = nil
+			publisher.failure, publisher.rejectFirst = nil, true
+			if err := reopened.PublishPending(t.Context(), publisher); !errors.Is(err, ErrDenied) || len(publisher.refs) != 1 {
+				t.Fatalf("rejected receipt blocked later receipts: refs=%d error=%v", len(publisher.refs), err)
+			}
 			if err := reopened.PublishPending(t.Context(), publisher); err != nil {
 				t.Fatal(err)
 			}
@@ -213,33 +229,86 @@ func TestUploadRecoveryAndImmutableManifests(t *testing.T) {
 	}
 }
 
+func TestPublishPendingProgressesPastRejectedReceipts(t *testing.T) {
+	t.Parallel()
+	s, _ := testService(t)
+	start := time.Now().UTC().Truncate(time.Second)
+	var valid string
+	for i := range 65 {
+		s.now = func() time.Time { return start.Add(time.Duration(i) * time.Second) }
+		r := testReservation(s)
+		r.Key, r.Bytes = fmt.Sprintf("receipt-%d", i), 128<<10
+		u, err := s.Reserve(t.Context(), r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.Append(t.Context(), u.ArtifactID, testPart(0, "log")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.Finalize(t.Context(), u.ArtifactID, "complete", nil); err != nil {
+			t.Fatal(err)
+		}
+		valid = u.ArtifactID
+	}
+	publisher := &rejectingPublisher{accept: valid}
+	for range 8 {
+		if err := s.PublishPending(t.Context(), publisher); err != nil && !errors.Is(err, ErrDenied) {
+			t.Fatalf("publish error = %v, want denied", err)
+		}
+		if publisher.published {
+			return
+		}
+	}
+	t.Fatalf("valid receipt was not published after %d rejected attempts", publisher.attempts)
+}
+
+type rejectingPublisher struct {
+	accept    string
+	attempts  int
+	published bool
+}
+
+func (p *rejectingPublisher) Publish(_ context.Context, ref Reference) error {
+	p.attempts++
+	if ref.ArtifactID != p.accept {
+		return ErrDenied
+	}
+	p.published = true
+	return nil
+}
+
 type testPublisher struct {
-	failure error
-	refs    []Reference
+	failure     error
+	rejectFirst bool
+	refs        []Reference
 }
 
 func (p *testPublisher) Publish(_ context.Context, ref Reference) error {
 	if p.failure != nil {
 		return p.failure
 	}
+	if p.rejectFirst {
+		p.rejectFirst = false
+		return ErrDenied
+	}
 	p.refs = append(p.refs, ref)
 	return nil
 }
 
 func TestArtifactFailureStates(t *testing.T) {
-	if testing.Short() {
-		t.Skip("SQLite catalog integration")
-	}
-
 	t.Parallel()
 	for _, test := range []struct {
 		name   string
 		mutate func(*Service, *memoryStorage, Upload, Object)
 		want   error
 	}{
-		{"missing", func(_ *Service, m *memoryStorage, u Upload, o Object) { delete(m.data, u.ArtifactID+"/"+o.ID) }, ErrMissing},
-		{"corrupt", func(_ *Service, m *memoryStorage, u Upload, o Object) { m.data[u.ArtifactID+"/"+o.ID] = []byte("bad") }, ErrIntegrity},
-		{"outage", func(_ *Service, m *memoryStorage, _ Upload, _ Object) { m.failure = ErrStorage }, ErrStorage},
+		{"missing", func(s *Service, m *memoryStorage, u Upload, o Object) {
+			delete(m.data, s.objectKey(u.ArtifactID, o.ID))
+		}, ErrMissing},
+		{"corrupt", func(s *Service, m *memoryStorage, u Upload, o Object) {
+			m.data[s.objectKey(u.ArtifactID, o.ID)] = []byte("bad")
+		}, ErrIntegrity},
+		{"outage", func(s *Service, m *memoryStorage, _ Upload, _ Object) { m.failure = ErrStorage }, ErrStorage},
 		{"expired", func(s *Service, _ *memoryStorage, u Upload, _ Object) {
 			s.now = func() time.Time { return u.ExpiresAt }
 		}, ErrExpired},
@@ -269,10 +338,6 @@ func TestArtifactFailureStates(t *testing.T) {
 }
 
 func TestHostedConcurrentReservationsAndDowngrade(t *testing.T) {
-	if testing.Short() {
-		t.Skip("SQLite catalog integration")
-	}
-
 	t.Parallel()
 	cfg := testConfig(t)
 	cfg.Mode = "hosted"
@@ -280,7 +345,7 @@ func TestHostedConcurrentReservationsAndDowngrade(t *testing.T) {
 	allow := &testAllowances{cfg.Policy.Limits}
 	allow.limits.RetainedBytes = 4 << 20
 	allow.limits.ReservedBytes = 4 << 20
-	s, err := NewService(t.Context(), cfg, &memoryStorage{data: map[string][]byte{}}, allow)
+	s, err := newTestService(t.Context(), cfg, &memoryStorage{data: map[string][]byte{}}, allow)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -316,10 +381,6 @@ func TestHostedConcurrentReservationsAndDowngrade(t *testing.T) {
 }
 
 func TestAbandonedUploadsAndDeletionRecovery(t *testing.T) {
-	if testing.Short() {
-		t.Skip("SQLite catalog integration")
-	}
-
 	t.Parallel()
 	for _, kind := range []string{"log", "diff"} {
 		t.Run(kind, func(t *testing.T) {
@@ -372,109 +433,68 @@ func TestAbandonedUploadsAndDeletionRecovery(t *testing.T) {
 			if _, err := s.Upload(t.Context(), u.ArtifactID); !errors.Is(err, ErrMissing) {
 				t.Fatal(err)
 			}
+			m.mu.Lock()
+			remaining := len(m.data)
+			m.mu.Unlock()
+			if remaining != 0 {
+				t.Fatal("pruned upload left external receipt objects", remaining)
+			}
 		})
 	}
 }
 
-func TestCatalogOwnershipAndBackup(t *testing.T) {
-	if testing.Short() {
-		t.Skip("SQLite catalog integration")
-	}
-
+func TestCatalogSharedHubAndExport(t *testing.T) {
 	t.Parallel()
-	s, m := testService(t)
-	if other, err := NewService(t.Context(), s.config, m, nil); err == nil {
-		other.Close()
-		t.Fatal("second owner accepted")
+	s, storage := testService(t)
+	other, err := newTestService(t.Context(), s.config, storage, nil)
+	if err != nil {
+		t.Fatal(err)
 	}
+	defer other.Close()
 	u, err := s.Reserve(t.Context(), testReservation(s))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Append(t.Context(), u.ArtifactID, testPart(0, "backup")); err != nil {
+	if _, err := s.Append(t.Context(), u.ArtifactID, testPart(0, "export")); err != nil {
 		t.Fatal(err)
 	}
-	backup := filepath.Join(t.TempDir(), "backup.db")
-	if err := s.Backup(t.Context(), backup); err != nil {
+	if _, _, err := other.Manifest(t.Context(), u.ArtifactID, 1); err != nil {
+		t.Fatal("second service cannot read Hub catalog", err)
+	}
+	path := filepath.Join(t.TempDir(), "catalog.jsonl")
+	if err := s.Backup(t.Context(), path); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Backup(t.Context(), backup); err == nil {
-		t.Fatal("existing backup overwritten")
+	if err := s.Backup(t.Context(), path); err == nil {
+		t.Fatal("existing export overwritten")
 	}
-	cfg := s.config
-	cfg.DatabasePath = backup
-	restored, err := NewService(t.Context(), cfg, m, nil)
+	file, err := os.Open(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer restored.Close()
-	var integrity string
-	if err := restored.catalog.db.QueryRowContext(t.Context(), "PRAGMA integrity_check").Scan(&integrity); err != nil || integrity != "ok" {
-		t.Fatal(integrity, err)
-	}
-	body, _, err := restored.Manifest(t.Context(), u.ArtifactID, 1)
-	if err != nil {
+	defer file.Close()
+	var exported CatalogResult
+	if err := json.NewDecoder(file).Decode(&exported); err != nil {
 		t.Fatal(err)
 	}
-	var manifest Manifest
-	if err := json.Unmarshal(body, &manifest); err != nil {
-		t.Fatal(err)
-	}
-	if manifest.Validate() != nil {
-		t.Fatal("restored manifest invalid")
+	if len(exported.Uploads) != 1 || len(exported.Manifests) != 1 || exported.Manifests[0].ArtifactID != u.ArtifactID {
+		t.Fatalf("export=%+v", exported)
 	}
 }
 
-func TestCatalogRejectsInvalidDatabases(t *testing.T) {
-	if testing.Short() {
-		t.Skip("SQLite catalog integration")
-	}
-
+func TestCatalogRequiresHub(t *testing.T) {
 	t.Parallel()
-	for _, kind := range []string{"memory", "uri", "wrong application", "future version"} {
-		t.Run(kind, func(t *testing.T) {
-			cfg := testConfig(t)
-			switch kind {
-			case "memory":
-				cfg.DatabasePath = ":memory:"
-			case "uri":
-				cfg.DatabasePath = "file:catalog.db"
-			case "wrong application", "future version":
-				if kind == "future version" {
-					s, err := NewService(t.Context(), cfg, &memoryStorage{data: map[string][]byte{}}, nil)
-					if err != nil {
-						t.Fatal(err)
-					}
-					if err := s.Close(); err != nil {
-						t.Fatal(err)
-					}
-				}
-				db, err := sql.Open("sqlite", cfg.DatabasePath)
-				if err != nil {
-					t.Fatal(err)
-				}
-				query := "PRAGMA application_id=123"
-				if kind == "future version" {
-					query = "INSERT INTO artifact_schema_version(version_id,is_applied) VALUES(99,1)"
-				}
-				if _, err := db.ExecContext(t.Context(), query); err != nil {
-					t.Fatal(err)
-				}
-				db.Close()
-			}
-			if s, err := NewService(t.Context(), cfg, &memoryStorage{data: map[string][]byte{}}, nil); err == nil {
-				s.Close()
-				t.Fatal("invalid catalog accepted")
-			}
-		})
+	cfg := testConfig(t)
+	cfg.Catalog = nil
+	if service, err := NewService(t.Context(), cfg, &memoryStorage{data: map[string][]byte{}}, nil); !errors.Is(err, ErrAuthorization) {
+		if service != nil {
+			service.Close()
+		}
+		t.Fatal("catalog without Hub accepted", err)
 	}
 }
 
 func TestAbandonedUnverifiedObjectKeepsReservationUntilCleanup(t *testing.T) {
-	if testing.Short() {
-		t.Skip("SQLite catalog integration")
-	}
-
 	t.Parallel()
 	for _, outage := range []bool{false, true} {
 		t.Run(strconv.FormatBool(outage), func(t *testing.T) {
@@ -509,8 +529,13 @@ func TestAbandonedUnverifiedObjectKeepsReservationUntilCleanup(t *testing.T) {
 			if err != nil || ref.State != "interrupted" || ref.Objects != 1 {
 				t.Fatal(ref, err)
 			}
-			if len(storage.data) != 1 {
-				t.Fatal("unverified object retained", len(storage.data))
+			if _, ok := storage.data[u.ArtifactID+"/"+"unverified"]; ok {
+				t.Fatal("unverified object retained")
+			}
+			for _, entry := range storage.data {
+				if string(entry) == "unverified" {
+					t.Fatal("unverified object retained")
+				}
 			}
 			usage, err := s.Usage(t.Context())
 			if err != nil || usage.ReservedBytes != 0 {
@@ -521,10 +546,6 @@ func TestAbandonedUnverifiedObjectKeepsReservationUntilCleanup(t *testing.T) {
 }
 
 func TestRestoredCatalogCannotResurrectDeletedArtifact(t *testing.T) {
-	if testing.Short() {
-		t.Skip("SQLite catalog integration")
-	}
-
 	t.Parallel()
 	s, storage := testService(t)
 	r := testReservation(s)
@@ -544,8 +565,8 @@ func TestRestoredCatalogCannotResurrectDeletedArtifact(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg := s.config
-	cfg.DatabasePath = backup
-	restored, err := NewService(t.Context(), cfg, storage, nil)
+
+	restored, err := newTestService(t.Context(), cfg, storage, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -570,10 +591,6 @@ func TestRestoredCatalogCannotResurrectDeletedArtifact(t *testing.T) {
 }
 
 func TestArtifactManifestHeadroom(t *testing.T) {
-	if testing.Short() {
-		t.Skip("SQLite catalog integration")
-	}
-
 	t.Parallel()
 	for _, size := range []int64{4096, 16384} {
 		t.Run(strconv.FormatInt(size, 10), func(t *testing.T) {
@@ -605,17 +622,13 @@ func TestArtifactManifestHeadroom(t *testing.T) {
 }
 
 func TestReservationCustodyBinding(t *testing.T) {
-	if testing.Short() {
-		t.Skip("SQLite catalog integration")
-	}
-
 	t.Parallel()
 	for _, mode := range []string{"customer", "hosted"} {
 		t.Run(mode, func(t *testing.T) {
 			cfg := testConfig(t)
 			cfg.Mode, cfg.HostedOptIn = mode, mode == "hosted"
 			storage := &memoryStorage{data: map[string][]byte{}}
-			s, err := NewService(t.Context(), cfg, storage, &testAllowances{cfg.Policy.Limits})
+			s, err := newTestService(t.Context(), cfg, storage, &testAllowances{cfg.Policy.Limits})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -652,28 +665,309 @@ func TestReservationCustodyBinding(t *testing.T) {
 	}
 }
 
-func TestCatalogDSNPaths(t *testing.T) {
-	t.Parallel()
-	for _, test := range []struct {
-		name, path, want string
-	}{
-		{"Unix", "/var/lib/artifacts/catalog.db", "file:///var/lib/artifacts/catalog.db?"},
-		{"Windows uppercase", "C:/artifacts/catalog.db", "file:///C:/artifacts/catalog.db?"},
-		{"Windows lowercase", "d:/artifacts/catalog.db", "file:///d:/artifacts/catalog.db?"},
-		{"special characters", "C:/artifact data/catalog#1.db", "file:///C:/artifact%20data/catalog%231.db?"},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			dsn := catalogDSN(test.path)
-			if !strings.HasPrefix(dsn, test.want) {
-				t.Fatalf("catalogDSN() = %q, want prefix %q", dsn, test.want)
-			}
-			parsed, err := url.Parse(dsn)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if parsed.Host != "" || len(parsed.Query()["_pragma"]) != 4 {
-				t.Fatal("catalog path became an authority or lost its pragmas", dsn)
-			}
-		})
+func newTestService(ctx context.Context, cfg Config, storage Storage, allowances Allowances) (*Service, error) {
+	if cfg.Catalog == nil {
+		cfg.Catalog = newMemoryCatalog(cfg)
 	}
+	if catalog, ok := cfg.Catalog.(*memoryCatalog); ok {
+		catalog.config = cfg
+		if allow, ok := allowances.(*testAllowances); ok && cfg.Mode == "hosted" {
+			catalog.limits = func() Limits { return allow.limits }
+		}
+	}
+	return NewService(ctx, cfg, storage, allowances)
+}
+
+type rejectedManifestCatalog struct {
+	Catalog
+	rejected bool
+}
+
+func (c *rejectedManifestCatalog) Execute(ctx context.Context, command CatalogCommand) (CatalogResult, error) {
+	if command.Operation == "commit" && command.Manifest.State == "complete" && !c.rejected {
+		c.rejected = true
+		return CatalogResult{}, ErrConflict
+	}
+	return c.Catalog.Execute(ctx, command)
+}
+
+func TestRejectedManifestCandidateDoesNotBlockInterruption(t *testing.T) {
+	service, _ := testService(t)
+	upload, err := service.Reserve(t.Context(), testReservation(service))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.Append(t.Context(), upload.ArtifactID, testPart(0, "example")); err != nil {
+		t.Fatal(err)
+	}
+	service.catalog = &rejectedManifestCatalog{Catalog: service.catalog}
+	if _, err := service.Finalize(t.Context(), upload.ArtifactID, "complete", nil); !errors.Is(err, ErrConflict) {
+		t.Fatal("expected definite commit rejection", err)
+	}
+	ref, err := service.Finalize(t.Context(), upload.ArtifactID, "interrupted", nil)
+	if err != nil || ref.State != "interrupted" {
+		t.Fatalf("rejected complete body permanently blocks interruption: state=%q error=%v", ref.State, err)
+	}
+}
+
+func TestIntentReceiptCleanupResumesWithoutStarvingOtherUploads(t *testing.T) {
+	service, storage := testService(t)
+	catalog := service.catalog.(*memoryCatalog)
+	ids := []string{NewID("artifact"), NewID("artifact")}
+	deleted := service.now().Add(-time.Duration(service.config.Policy.DeletionRecordSeconds+1) * time.Second)
+	for index, id := range ids {
+		upload := Upload{ArtifactID: id, Reservation: testReservation(service), State: "deleted", DeletedAt: &deleted}
+		catalog.uploads[id] = upload
+		catalog.intents[id] = map[string]CatalogIntent{}
+		count := 65
+		if index == 1 {
+			count = 1
+		}
+		for range count {
+			intentID := NewID("intent")
+			key := service.scopedObjectKey(upload.ProjectID, id, "discarded/"+intentID)
+			catalog.intents[id][intentID] = CatalogIntent{ID: intentID, State: "discarded", WriteState: "rejected", Receipt: key}
+			storage.data[key] = []byte("receipt")
+		}
+	}
+	if err := service.Maintain(t.Context()); err != nil && !errors.Is(err, ErrConflict) {
+		t.Fatal(err)
+	}
+	if len(storage.data) < 34 || len(storage.data) >= 66 {
+		t.Fatalf("one maintenance tick drained intent history: remaining receipts=%d, want 34..65", len(storage.data))
+	}
+	if _, exists := catalog.uploads[ids[1]]; exists {
+		t.Fatal("long intent history starved another upload")
+	}
+	for range 4 {
+		if err := service.Maintain(t.Context()); err != nil && !errors.Is(err, ErrConflict) {
+			t.Fatal(err)
+		}
+	}
+	if len(storage.data) != 0 || len(catalog.uploads) != 0 {
+		t.Fatal("cleanup did not resume from Hub progress", len(storage.data), len(catalog.uploads))
+	}
+}
+
+func TestRetiredIntentCannotReceiveALateCleanupReceipt(t *testing.T) {
+	cleaner, storage := testService(t)
+	upload, err := cleaner.Reserve(t.Context(), testReservation(cleaner))
+	if err != nil {
+		t.Fatal(err)
+	}
+	prepared, err := cleaner.command(t.Context(), CatalogCommand{Operation: "prepare_manifest", UploadID: upload.ArtifactID, Intent: CatalogIntent{ID: NewID("intent"), Revision: 1, ManifestState: "complete", SHA256: Digest([]byte("manifest")), Bytes: 100}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	barrier := &admittedPutBarrier{Storage: storage, match: func(key string) bool { return strings.Contains(key, "/discarded/intent_") }, entered: make(chan string, 1), resume: make(chan struct{})}
+	cfg := cleaner.config
+	cfg.Catalog = cleaner.catalog
+	other, err := newTestService(t.Context(), cfg, barrier, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	finished := make(chan struct{})
+	var discardErr error
+	t.Cleanup(func() { barrier.unblock(); <-finished })
+	go func() {
+		discardErr = other.discardManifestIntent(t.Context(), upload, prepared.Intent)
+		close(finished)
+	}()
+	select {
+	case key := <-barrier.entered:
+		if err := cleaner.discardManifestIntent(t.Context(), upload, prepared.Intent); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := cleaner.retireIntentBatch(t.Context(), upload, 32, false); err != nil {
+			t.Fatal(err)
+		}
+		barrier.unblock()
+		<-finished
+		if _, err := storage.Get(t.Context(), key, "", 0); !errors.Is(err, ErrMissing) {
+			t.Fatal("a retired intent received an orphan cleanup receipt", err)
+		}
+	case <-finished:
+		if discardErr != nil {
+			t.Fatal(discardErr)
+		}
+		if _, err := cleaner.retireIntentBatch(t.Context(), upload, 32, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+type admittedPutBarrier struct {
+	Storage
+	match   func(string) bool
+	entered chan string
+	resume  chan struct{}
+	once    sync.Once
+	release sync.Once
+}
+
+type uncertainPutStorage struct {
+	*memoryStorage
+	manifest  bool
+	committed bool
+	key       string
+	body      []byte
+	calls     int
+}
+
+func (s *uncertainPutStorage) Put(ctx context.Context, key string, body []byte) (string, error) {
+	if s.key == "" && strings.Contains(key, "/manifests/") == s.manifest {
+		s.key, s.body = key, bytes.Clone(body)
+	}
+	if key != s.key {
+		return s.memoryStorage.Put(ctx, key, body)
+	}
+	s.calls++
+	if s.committed {
+		if _, err := s.memoryStorage.Put(ctx, key, body); err != nil {
+			return "", err
+		}
+	}
+	return "", ErrStorage
+}
+
+func TestUncertainPutRetainsCustodyUntilItsSingleWriteIsObserved(t *testing.T) {
+	for _, manifest := range []bool{false, true} {
+		for _, committed := range []bool{false, true} {
+			t.Run(fmt.Sprintf("manifest=%t/committed=%t", manifest, committed), func(t *testing.T) {
+				storage := &uncertainPutStorage{memoryStorage: &memoryStorage{data: map[string][]byte{}}, manifest: manifest, committed: committed}
+				service, err := newTestService(t.Context(), testConfig(t), storage, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				upload, err := service.Reserve(t.Context(), testReservation(service))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := service.Append(t.Context(), upload.ArtifactID, testPart(0, "example")); !errors.Is(err, ErrStorage) {
+					t.Fatal("fixture did not lose the physical Put result", err)
+				}
+				if !committed {
+					if err := service.Delete(t.Context(), upload.ArtifactID); !errors.Is(err, ErrConflict) {
+						t.Fatal("absence settled an uncertain Put", err)
+					}
+					current, err := service.Upload(t.Context(), upload.ArtifactID)
+					if err != nil || current.ReservedBytes+current.RetainedBytes != upload.Bytes {
+						t.Fatal("uncertain Put lost quota custody", current, err)
+					}
+					if _, err := storage.memoryStorage.Put(t.Context(), storage.key, storage.body); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := service.Delete(t.Context(), upload.ArtifactID); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := storage.Get(t.Context(), storage.key, "", 0); !errors.Is(err, ErrMissing) || storage.calls != 1 {
+					t.Fatal("reconciliation repeated the uncertain Put or orphaned its blob", storage.calls, err)
+				}
+				usage, err := service.Usage(t.Context())
+				if err != nil || usage.ReservedBytes != 0 || usage.RetainedBytes != 0 {
+					t.Fatal("reconciled cleanup retained quota", usage, err)
+				}
+			})
+		}
+	}
+}
+
+func (b *admittedPutBarrier) Put(ctx context.Context, key string, data []byte) (string, error) {
+	if b.match(key) {
+		b.once.Do(func() { b.entered <- key; <-b.resume })
+	}
+	return b.Storage.Put(ctx, key, data)
+}
+func (b *admittedPutBarrier) unblock() { b.release.Do(func() { close(b.resume) }) }
+
+func TestAdmittedPutRetainsCustodyDuringCleanup(t *testing.T) {
+	for _, target := range []string{"object", "manifest"} {
+		for _, cleanup := range []string{"delete", "interrupt"} {
+			t.Run(target+"/"+cleanup, func(t *testing.T) {
+				writer, storage := testService(t)
+				cleaner, err := NewService(t.Context(), writer.config, storage, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				barrier := &admittedPutBarrier{Storage: storage, match: func(key string) bool {
+					if target == "manifest" {
+						return strings.Contains(key, "/manifests/")
+					}
+					return strings.Contains(key, "/object_")
+				}, entered: make(chan string, 1), resume: make(chan struct{})}
+				writer.storage = barrier
+				request := testReservation(writer)
+				upload, err := writer.Reserve(t.Context(), request)
+				if err != nil {
+					t.Fatal(err)
+				}
+				part := testPart(0, "admitted write stays in custody")
+				finished := make(chan struct{})
+				var object Object
+				var appendErr error
+				t.Cleanup(func() { barrier.unblock(); <-finished })
+				go func() { object, appendErr = writer.Append(t.Context(), upload.ArtifactID, part); close(finished) }()
+				var key string
+				select {
+				case key = <-barrier.entered:
+				case <-finished:
+					t.Fatal("append failed before its storage barrier", appendErr)
+				}
+				clean := func() error {
+					if cleanup == "delete" {
+						return cleaner.Delete(t.Context(), upload.ArtifactID)
+					}
+					_, err := cleaner.Finalize(t.Context(), upload.ArtifactID, "interrupted", nil)
+					return err
+				}
+				if err := clean(); err == nil {
+					t.Fatal("cleanup released custody while an admitted storage Put was outstanding")
+				}
+				usage, err := cleaner.Usage(t.Context())
+				if err != nil || usage.ReservedBytes+usage.RetainedBytes != request.Bytes {
+					t.Fatal("outstanding write lost its reservation", usage, err)
+				}
+				barrier.unblock()
+				<-finished
+				if err := clean(); err != nil {
+					t.Fatal("cleanup did not reconcile the completed write", err, appendErr)
+				}
+				usage, err = cleaner.Usage(t.Context())
+				if err != nil || usage.ReservedBytes != 0 {
+					t.Fatal("settled cleanup retained a reservation", usage, err)
+				}
+				if cleanup == "delete" || target == "manifest" {
+					if _, err := storage.Get(t.Context(), key, "", MaxManifestBytes); !errors.Is(err, ErrMissing) {
+						t.Fatal("cleanup left a late blob outside custody", err)
+					}
+				}
+				if cleanup == "delete" {
+					if usage.RetainedBytes != 0 {
+						t.Fatal("deletion retained bytes", usage)
+					}
+				} else {
+					_, ref, err := cleaner.Manifest(t.Context(), upload.ArtifactID, 0)
+					if err != nil || ref.State != "interrupted" {
+						t.Fatal("interrupted publication was lost", ref, err)
+					}
+					_, data, err := cleaner.ReadObject(t.Context(), upload.ArtifactID, ref.Revision, object.ID)
+					if err != nil || !bytes.Equal(data, part.Data) {
+						t.Fatal("settled content was neither retained nor deleted", err)
+					}
+				}
+			})
+		}
+	}
+}
+
+func (m *memoryStorage) GetVersion(ctx context.Context, key, version string, limit int64) ([]byte, string, error) {
+	data, err := m.Get(ctx, key, version, limit)
+	return data, "version", err
+}
+func (b *admittedPutBarrier) GetVersion(ctx context.Context, key, version string, limit int64) ([]byte, string, error) {
+	if storage, ok := b.Storage.(VersionedStorage); ok {
+		return storage.GetVersion(ctx, key, version, limit)
+	}
+	return nil, "", ErrUnsupported
 }

@@ -1,4 +1,11 @@
 import { SavedViewsProvider, useSavedViews } from "./work/lib/savedViews.tsx";
+import { useLiveBoardScope, useWorkHttp } from "./work/lib/useWork.ts";
+import {
+  projectStreamStatus,
+  retryProjectStreams,
+  subscribeProjectStreamStatus,
+  type ProjectStreamStatus,
+} from "./work/lib/projectEvents.ts";
 import { conversationBus } from "../runtime/state/conversationList.ts";
 // Application shell.
 import { useAtomSet, useAtomValue } from "@effect/atom-react";
@@ -10,6 +17,7 @@ import { Outlet, useNavigate, useRouter, useRouterState } from "@tanstack/react-
 import type { Conversation } from "../contracts/index.ts";
 import { HUB_ENVIRONMENT_ID } from "../contracts/index.ts";
 import type { ConversationClient } from "../runtime/bootstrap.ts";
+import type { SupervisorConnectionState } from "../runtime/connection/model.ts";
 import { readLastProject, useClient, writeLastProject } from "./client.ts";
 import { HealthFindingsProvider } from "./diagnostics/healthFindings.tsx";
 import { useSidebarFindings } from "./adapters/sidebarFindings.ts";
@@ -22,7 +30,7 @@ import { publishPaletteShell } from "./adapters/paletteContext.ts";
 import { CommandPalette } from "./components/CommandPalette.tsx";
 import { NewProjectProvider } from "./projects/NewProject.tsx";
 import { NewIssueProvider, useNewIssue } from "./work/NewIssue.tsx";
-import { AnchoredToastProvider, ToastProvider } from "../components/ui/toast.tsx";
+import { ToastProvider } from "../components/ui/toast.tsx";
 import {
   focusSidebarSearch,
   SidebarSearchProvider,
@@ -127,9 +135,46 @@ export function connectionChip(
   }
 }
 
+export function streamConnectionStatus(
+  supervisor: SupervisorConnectionState | undefined,
+  projectStatus: ProjectStreamStatus,
+): "empty" | "cached" | "synchronizing" | "live" {
+  if (supervisor?.phase === "offline" || supervisor?.phase === "blocked") {
+    return "cached";
+  }
+  if (
+    supervisor?.phase === "backoff" ||
+    (supervisor?.phase === "connecting" &&
+      (supervisor.attempt > 1 || supervisor.lastFailure !== null))
+  ) {
+    return "synchronizing";
+  }
+  if (projectStatus === "synchronizing") {
+    return "synchronizing";
+  }
+  if (supervisor?.phase === "connected") {
+    return projectStatus ?? "live";
+  }
+  return "empty";
+}
+
 function useListState(client: ConversationClient) {
   const result = useAtomValue(client.list.stateAtom(HUB_ENVIRONMENT_ID));
   return Option.getOrUndefined(AsyncResult.value(result));
+}
+
+function useConnectionState(client: ConversationClient) {
+  const result = useAtomValue(client.connectionState);
+  return Option.getOrUndefined(AsyncResult.value(result));
+}
+
+function useProjectStreamStatus(http: ReturnType<typeof useWorkHttp>): ProjectStreamStatus {
+  const subscribe = React.useCallback(
+    (listener: () => void) => subscribeProjectStreamStatus(http, listener),
+    [http],
+  );
+  const snapshot = React.useCallback(() => projectStreamStatus(http), [http]);
+  return React.useSyncExternalStore(subscribe, snapshot, snapshot);
 }
 
 export function Shell(): React.ReactElement {
@@ -139,25 +184,27 @@ export function Shell(): React.ReactElement {
 
   return (
     <ToastProvider>
-      <AnchoredToastProvider>
-        <OrganizationMembersProvider enabled={/^\/settings(\/|$)/.test(pathname)}>
-          <HealthFindingsProvider projects={client.bootstrap.projects}>
-            <SavedViewsProvider key={JSON.stringify([client.http.origin, client.http.apiBase, client.bootstrap.organization.id, client.bootstrap.actor?.principal_id])}>
-              <ShellBody />
-            </SavedViewsProvider>
-          </HealthFindingsProvider>
-        </OrganizationMembersProvider>
-      </AnchoredToastProvider>
+      <OrganizationMembersProvider enabled={/^\/settings(\/|$)/.test(pathname)}>
+        <HealthFindingsProvider projects={client.bootstrap.projects}>
+          <SavedViewsProvider key={JSON.stringify([client.http.origin, client.http.apiBase, client.bootstrap.organization.id, client.bootstrap.actor?.principal_id])}>
+            <ShellBody />
+          </SavedViewsProvider>
+        </HealthFindingsProvider>
+      </OrganizationMembersProvider>
     </ToastProvider>
   );
 }
 
 function ShellBody(): React.ReactElement {
   const client = useClient();
+  const workHttp = useWorkHttp();
   const navigate = useNavigate();
   const list = useListState(client);
+  const connectionState = useConnectionState(client);
+  const projectStatus = useProjectStreamStatus(workHttp);
   const search = useAtomSet(client.searchConversations, { mode: "promise" });
   const refreshList = useAtomSet(client.refreshList, { mode: "promise" });
+  const retryConnection = useAtomSet(client.retryConnection, { mode: "promise" });
   const params = useRouterState({ select: (state) => state.matches[state.matches.length - 1]?.params ?? {} }) as { conversationId?: string; projectId?: string; project?: string; workItemId?: string; viewId?: string };
   const savedView = useSavedViews()?.views.find((view) => view.id === params.viewId);
   // The Work destination and the Browse group need to know where they are.
@@ -191,24 +238,38 @@ function ShellBody(): React.ReactElement {
     useUiStateStore.setState((state) => activateSidebarProjectScope(state, scopeAccount));
   }, [scopeAccount]);
   const focusedProjectId = projects.find((project) => sidebarProjectScopeKey(project) === focusKey)?.id ?? "";
-  const isWorkBoard = activePath === "/work" || activePath.startsWith("/work/p/");
+  const workingSetKeys = useUiStateStore((state) => state.sidebarProjectWorkingSetKeys);
+  const liveBoardProjects = React.useMemo(() => projects.filter((project) => workingSetKeys.includes(sidebarProjectScopeKey(project))).map((project) => project.id),
+    [projects, workingSetKeys]);
+  const projectCounts = useLiveBoardScope(liveBoardProjects);
+  const isWorkBoard = activePath === "/work" || activePath.startsWith("/work/p/") || savedView !== undefined;
   const [projectScopePath, setProjectScopePath] = React.useState<string | null>(null);
-  const enteringWorkBoard = isWorkBoard && projectScopePath !== routePath;
-  const workBoardPath = isWorkBoard ? routePath : null;
+  const workBoardPath = isWorkBoard ? activePath : null;
+  const enteringWorkBoard = isWorkBoard && projectScopePath !== workBoardPath;
   const savedProjectId = savedView === undefined ? undefined : savedView.project_id ?? "";
-  const requestedProject = routePath === "/chat" || (isWorkBoard && !enteringWorkBoard)
+  const savedScope = savedView === undefined ? null : JSON.stringify([savedView.id, savedView.project_ids, savedView.project_id]);
+  const [restoredSavedScope, setRestoredSavedScope] = React.useState<string | null>(null);
+  React.useLayoutEffect(() => {
+    if (scopeAccountKey !== scopeAccount || savedScope === null) return;
+    setRestoredSavedScope(savedScope);
+    const [, ids, focus] = JSON.parse(savedScope) as [string, string[], string | null];
+    const keys = projects.filter((project) => ids.includes(project.id)).map(sidebarProjectScopeKey);
+    const focused = projects.find((project) => project.id === focus);
+    useUiStateStore.setState((state) => setSidebarProjectScopeKey(setSidebarProjectWorkingSetKeys(state, keys), focused ? sidebarProjectScopeKey(focused) : null));
+  }, [savedScope, projects, scopeAccountKey, scopeAccount]);
+  const requestedProject = routePath === "/chat" || (isWorkBoard && !enteringWorkBoard && (savedScope === null || restoredSavedScope === savedScope))
     ? focusedProjectId
     : params.project ?? params.projectId ?? context.resolvedProjectId ?? savedProjectId ?? ((activePath === "/work" || activePath === "/chat") ? focusedProjectId : selectedProjectId);
   const projectId = client.account?.projects.find((project) => project.id === requestedProject || project.slug === requestedProject)?.id ?? requestedProject;
   React.useEffect(() => {
     if (scopeAccountKey !== scopeAccount) return;
-    setProjectScopePath(routePath);
+    setProjectScopePath(workBoardPath);
     setProjectIdState(projectId);
     writeLastProject(projectId);
     const project = projects.find((candidate) => candidate.id === projectId);
     useUiStateStore.setState((state) => {
       const key = project === undefined ? null : sidebarProjectScopeKey(project);
-      return setSidebarProjectScopeKey(savedView === undefined ? state : setSidebarProjectWorkingSetKeys(state, key === null ? [] : [key]), key);
+      return setSidebarProjectScopeKey(state, key);
     });
   }, [projectId, projects, workBoardPath, scopeAccount, scopeAccountKey, savedView]);
   // The copied `components/Sidebar.tsx` owns its search box and searches its
@@ -230,10 +291,12 @@ function ShellBody(): React.ReactElement {
     writeLastProject(id);
   }, []);
 
-  // The "as of" stamp is the last moment the client knew the list was current.
+  const streamStatus = streamConnectionStatus(connectionState, projectStatus);
+
+  // The "as of" stamp is the last moment the client knew the event stream was live.
   React.useEffect(() => {
-    if (list?.status === "live") setAsOf(Date.now());
-  }, [list?.status, list?.conversations]);
+    if (streamStatus === "live") setAsOf(Date.now());
+  }, [streamStatus]);
 
   // Navigation refreshes the list: there is no organization-wide stream.
   React.useEffect(() => {
@@ -272,7 +335,11 @@ function ShellBody(): React.ReactElement {
       ),
     [conversations],
   );
-  const connection = connectionChip(list?.status ?? "empty", asOf, () => void refreshList());
+  const handleRetryConnection = React.useCallback(() => {
+    retryProjectStreams(workHttp);
+    void retryConnection();
+  }, [workHttp, retryConnection]);
+  const connection = connectionChip(streamStatus, asOf, handleRetryConnection);
 
   const shell: ShellState = {
     projectId,
@@ -307,8 +374,10 @@ function ShellBody(): React.ReactElement {
         } as never);
       } else if (activePath.startsWith("/work") && activePath !== "/work") {
         void navigate({ to: "/work", search: (previous: Record<string, unknown>) => previous } as never);
-      } else {
+      } else if (activePath === "/chat" || activePath.startsWith("/chat/")) {
         void navigate({ to: id === "" ? "/chat" : `/chat/p/${id}` });
+      } else {
+        void navigate({ to: id === "" ? "/work" : `/work/p/${id}` });
       }
     },
     conversations,
@@ -354,7 +423,7 @@ function ShellBody(): React.ReactElement {
     <ShellContext.Provider value={shell}>
 
       <ProjectSetupProvider projectId={projectId}>
-      <SidebarDataProvider key={scopeAccount} value={sidebarProps}>
+      <SidebarDataProvider key={scopeAccount} value={sidebarProps} counts={projectCounts}>
         <SidebarSearchProvider work={activePath === "/work" || activePath.startsWith("/work/")}>
 
         <NewProjectProvider>

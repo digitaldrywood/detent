@@ -1,20 +1,41 @@
 package hubserver
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/url"
 	"slices"
 	"testing"
 	"time"
 
-	"github.com/digitaldrywood/detent/internal/operatortool"
+	"github.com/digitaldrywood/detent/internal/apikey"
+	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/claimstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubrecords"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
+	"github.com/digitaldrywood/detent/internal/hubserver/postgres"
+	"github.com/digitaldrywood/detent/internal/hubserver/projectstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/runnerstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
 func TestReportsFilterDimensions(t *testing.T) {
+	t.Parallel()
 	f := newUsageHostedFixture(t)
-	scope := nativeScope{organization: "org_browser_preview", project: tracker.ProjectID(f.project)}
-	to := f.service.config.now().UTC().Truncate(time.Hour)
+	session, err := f.service.hostedSessions.Authenticate(t.Context(), f.cookies["owner"].Value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	credential, status, err := f.service.hostedSessionCredential(t.Context(), session, apikey.HashToken(f.cookies["owner"].Value))
+	if err != nil || status != http.StatusOK {
+		t.Fatalf("owner credential status=%d error=%v", status, err)
+	}
+	scope := hubscope.NativeScope{Organization: "org_browser_preview", Project: tracker.ProjectID(f.project), Credential: credential}
+	to := f.service.config.Clock().UTC().Truncate(time.Hour)
 	priority := func(value int) *int { return &value }
 	seeds := []struct {
 		name, state, kind, filer string
@@ -27,37 +48,100 @@ func TestReportsFilterDimensions(t *testing.T) {
 		{"runner bug", "Done", "bug", "principal_rpt_two", nil, nil},
 		{"cancelled cloud", "Cancelled", "change_request", "principal_rpt_one", []string{"rpt-cloud"}, priority(1)},
 	}
-	tx, err := f.service.database.db.BeginTx(t.Context(), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer tx.Rollback()
-	ids := map[string]string{}
-	for i, seed := range seeds {
-		issue, err := createNativeFixtureIssueTx(t.Context(), tx, scope, tracker.CreateIssue{Title: seed.name, Body: nativeContractTestBody, State: seed.state, Type: seed.kind, Labels: seed.labels, Priority: seed.priority}, to.Add(-30*time.Hour))
+	admin := hostedPostgresAdmin(t, f.service)
+	content := eventstore.NewContent(f.service.RunDetailStore())
+	seedIssue := func(scope hubscope.NativeScope, id tracker.NativeWorkItemID, number int64, title, state, kind, filer string, labels []string, priority *int, created, closed time.Time, existing bool) tracker.NativeIssue {
+		t.Helper()
+		issue := tracker.NativeIssue{NativeReference: tracker.NativeReference{OrganizationID: scope.Organization, ProjectID: scope.Project, WorkItemID: id, Number: int(number), Revision: 1}, Title: title, Body: nativeContractTestBody, State: state, Terminal: state == "Done" || state == "Cancelled", Type: kind, Priority: priority, Labels: labels, Actor: tracker.Actor{Kind: "human", PrincipalID: filer}, CreatedAt: created, UpdatedAt: closed, LastActivityAt: closed}
+		if issue.Terminal {
+			issue.ClosedAt = &closed
+		}
+		from := "Todo"
+		var current corestore.WorkItem
+		if existing {
+			if err := f.service.config.TenantRepository.ReadTenant(t.Context(), scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
+				var err error
+				current, err = r.WorkItem(t.Context(), scope.Project, id)
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+			issue.Number, issue.Revision = int(current.Number), tracker.Revision(current.Revision+1)
+			from = hubapi.StringValue(current.WorkflowStateName)
+		}
+		fields, err := f.service.PrepareWorkItemFields(t.Context(), scope.Organization, hubrecords.WorkItemRecordPlan{Issue: issue, Create: !existing})
 		if err != nil {
-			t.Fatalf("seed %s: %v", seed.name, err)
-		}
-		ids[seed.name] = string(issue.WorkItemID)
-		if err := appendNativeHistory(t.Context(), tx, scope, ids[seed.name], "workflow.transitioned", tracker.CollaborationData{FromState: "Todo", ToState: seed.state}, to.Add(-time.Duration(10+i)*time.Hour)); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := tx.ExecContext(t.Context(), "UPDATE issues SET actor_kind=NULL,actor_principal_id=NULL,actor_json=json_set(actor_json,'$.principal_id',?) WHERE native_id=?", seed.filer, ids[seed.name]); err != nil {
+		version, err := content.PrepareCollaborationVersion(t.Context(), eventstore.CollaborationVersion{OrganizationID: scope.Organization, ProjectID: scope.Project, WorkItemID: id, RecordID: string(id), Revision: int64(issue.Revision)}, historyTestJSON(t, issue))
+		if err != nil {
 			t.Fatal(err)
 		}
+		event, err := content.PrepareEvent(t.Context(), scope.Organization, historyTestJSON(t, tracker.CollaborationEvent{ID: hubapi.NewID("event"), OrganizationID: scope.Organization, ProjectID: scope.Project, AggregateID: id, Type: "workflow.transitioned", SchemaVersion: 1, Actor: issue.Actor, RecordedAt: closed, Data: tracker.CollaborationData{Revision: issue.Revision, FromState: from, ToState: state}}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var filing eventstore.Event
+		if !existing {
+			filing, err = content.PrepareEvent(t.Context(), scope.Organization, historyTestJSON(t, tracker.CollaborationEvent{ID: hubapi.NewID("event"), OrganizationID: scope.Organization, ProjectID: scope.Project, AggregateID: id, Type: "issue.created", SchemaVersion: 1, Actor: issue.Actor, RecordedAt: created, Data: tracker.CollaborationData{Revision: 1}}))
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := f.service.config.TenantRepository.WriteTenant(t.Context(), scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
+			if existing {
+				current.Title, current.IssueType, current.Priority = title, kind, priority
+				current.BodyObjectKey, current.IssueContractObjectKey = &fields.Body, fields.Contract
+				current.ActorKind, current.ActorPrincipalID, current.WorkflowStateName = &issue.Actor.Kind, &issue.Actor.PrincipalID, &state
+				if _, err := w.UpdateWorkItem(t.Context(), current); err != nil {
+					return err
+				}
+			} else if _, err := w.CreateWorkItem(t.Context(), corestore.WorkItem{OrganizationID: scope.Organization, ProjectID: scope.Project, NativeID: id, Number: number, Revision: 1, Title: title, IssueType: kind, Priority: priority, BodyObjectKey: &fields.Body, IssueContractObjectKey: fields.Contract, WorkflowStateName: &state, ActorKind: &issue.Actor.Kind, ActorPrincipalID: &issue.Actor.PrincipalID, CreatedAt: created, NativeCreatedAt: created, UpdatedAt: closed, NativeUpdatedAt: closed, LastActivityAt: closed}); err != nil {
+				return err
+			}
+			if err := w.SetWorkItemLabels(t.Context(), scope.Project, id, labels); err != nil {
+				return err
+			}
+			if err := w.PutWorkItemFacts(t.Context(), claimstore.WorkItemFacts{OrganizationID: scope.Organization, ProjectID: scope.Project, WorkItemID: id, Author: filer}); err != nil {
+				return err
+			}
+			if _, err := w.CreateCollaborationVersion(t.Context(), version); err != nil {
+				return err
+			}
+			if err := w.BindDoctorProposalIdentities(t.Context(), corestore.DoctorProposalIdentityBinding{OrganizationID: scope.Organization, ProjectID: scope.Project, WorkItemID: id, Revision: int64(issue.Revision), VersionSHA256: version.PayloadSHA256, Identities: postgres.DeriveDoctorProposalIdentities(issue.Body)}); err != nil {
+				return err
+			}
+			if !existing {
+				if _, err := w.AppendEvent(t.Context(), filing); err != nil {
+					return err
+				}
+			}
+			_, err := w.AppendEvent(t.Context(), event)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		var terminal *time.Time
+		if issue.Terminal {
+			terminal = &closed
+		}
+		if _, err := admin.ExecContext(t.Context(), "UPDATE issues SET created_at=CASE WHEN $7 THEN created_at ELSE $1 END,native_created_at=$1,updated_at=$2,native_updated_at=$2,terminal_entered_at=$3 WHERE organization_id=$4 AND project_id=$5 AND native_id=$6", created, closed, terminal, scope.Organization, scope.Project, id, existing); err != nil {
+			t.Fatal(err)
+		}
+		return issue
 	}
-	if _, err := tx.ExecContext(t.Context(), "UPDATE issues SET created_at=? WHERE native_id=(SELECT work_item_id FROM native_attempts WHERE id='attempt_browser_usage_1_0')", formatHubTime(to.AddDate(0, 0, -20))); err != nil {
+	var runnerItem tracker.NativeWorkItemID
+	if err := admin.QueryRowContext(t.Context(), "SELECT i.native_id FROM native_attempts a JOIN issues i ON i.organization_id=a.organization_id AND i.id=a.issue_id WHERE a.organization_id=$1 AND a.project_id=$2 AND a.id='attempt_browser_usage_0_0'", scope.Organization, scope.Project).Scan(&runnerItem); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := tx.ExecContext(t.Context(), "UPDATE native_attempts SET work_item_id=?,started_at=?,updated_at=? WHERE id='attempt_browser_usage_0_0'", ids["runner bug"], formatHubTime(to.Add(-5*time.Hour)), formatHubTime(to.Add(-4*time.Hour))); err != nil {
-		t.Fatal(err)
+	for i, seed := range seeds {
+		id, created, existing := tracker.NativeWorkItemID(hubapi.NewID("issue")), to.Add(-30*time.Hour), false
+		if seed.name == "runner bug" {
+			id, created, existing = runnerItem, to.AddDate(0, 0, -20), true
+		}
+		seedIssue(scope, id, int64(1000+i), seed.name, seed.state, seed.kind, seed.filer, seed.labels, seed.priority, created, to.Add(-time.Duration(10+i)*time.Hour), existing)
 	}
-	if err := f.service.database.commit(t.Context(), tx); err != nil {
-		t.Fatal(err)
-	}
-	drainTestNativeClosedTimes(t, f.service)
 	drainTestNativeBoard(t, f.service)
-	rebuildTestAnalyticsRollups(t, f.service, scope)
 	read := func(t *testing.T, query url.Values) hostedReportsReport {
 		t.Helper()
 		var report hostedReportsReport
@@ -66,12 +150,18 @@ func TestReportsFilterDimensions(t *testing.T) {
 	}
 	base := url.Values{"project": {f.project}, "range": {"24h"}}
 	unfiltered := read(t, base)
-	shipped, err := readNativeClosedPopulation(t.Context(), f.service.database.reader, scope, "", nil, to.Add(-24*time.Hour), to)
+	population, err := f.service.readIssues(t.Context(), scope, url.Values{"state": {"Done"}, "archived": {"all"}, "limit": {"200"}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if unfiltered.Completion.Done != len(shipped.Shipped) || unfiltered.Completion.Done < 4 {
-		t.Fatalf("unfiltered shipped=%d population=%d", unfiltered.Completion.Done, len(shipped.Shipped))
+	shipped := []tracker.NativeIssue{}
+	for _, issue := range population.Items {
+		if issue.State == "Done" && issue.ClosedAt != nil && !issue.ClosedAt.Before(to.Add(-24*time.Hour)) && issue.ClosedAt.Before(to) {
+			shipped = append(shipped, issue)
+		}
+	}
+	if unfiltered.Completion.Done != len(shipped) || unfiltered.Completion.Done < 4 {
+		t.Fatalf("unfiltered shipped=%d population=%d", unfiltered.Completion.Done, len(shipped))
 	}
 	for _, tt := range []struct {
 		name      string
@@ -115,7 +205,7 @@ func TestReportsFilterDimensions(t *testing.T) {
 			}
 			listed := 0
 			for _, issue := range page.Items {
-				if slices.ContainsFunc(shipped.Shipped, func(s nativeShippedIssue) bool { return s.ID == string(issue.WorkItemID) }) {
+				if slices.ContainsFunc(shipped, func(s tracker.NativeIssue) bool { return s.WorkItemID == issue.WorkItemID }) {
 					listed++
 				}
 			}
@@ -185,44 +275,68 @@ func TestReportsFilterDimensions(t *testing.T) {
 		}
 	})
 	t.Run("options read only the readable projects", func(t *testing.T) {
-		secret := nativeScope{organization: scope.organization, project: "prj_rpt_secret"}
-		tx, err := f.service.database.db.BeginTx(t.Context(), nil)
+		secret := hubscope.NativeScope{Organization: scope.Organization, Project: "prj_rpt_secret"}
+		project, err := f.service.ReadProjectRecord(t.Context(), scope)
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer tx.Rollback()
-		if _, err := tx.ExecContext(t.Context(), `INSERT INTO projects(id,organization_id,name,profile,states_json,created_at) SELECT ?,organization_id,'secret',profile,states_json,created_at FROM projects WHERE id=?`, secret.project, f.project); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := tx.ExecContext(t.Context(), `INSERT INTO workflow_states (project_id, source_name, detent_state, terminal, dispatchable, created_at, updated_at) SELECT ?, source_name, detent_state, terminal, dispatchable, created_at, updated_at FROM workflow_states WHERE project_id=?`, secret.project, f.project); err != nil {
-			t.Fatal(err)
-		}
-		issue, err := createNativeFixtureIssueTx(t.Context(), tx, secret, tracker.CreateIssue{Title: "secret", Body: nativeContractTestBody, State: "Todo", Labels: []string{"rpt-secret"}}, to.Add(-3*time.Hour))
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, statement := range []struct {
-			query string
-			args  []any
-		}{
-			{"UPDATE issues SET actor_kind=NULL,actor_principal_id=NULL,actor_json=json_set(actor_json,'$.principal_id','principal_rpt_secret') WHERE native_id=?", []any{issue.WorkItemID}},
-			{`INSERT INTO leases (lease_id, issue_id, machine_id, session_id, expires_at, acquired_at, renewed_at, released_at, created_at, updated_at)
- SELECT 'lease_rpt_secret',(SELECT id FROM issues WHERE native_id=?),machine_id,'session_rpt_secret',expires_at,acquired_at,renewed_at,released_at,created_at,updated_at FROM leases WHERE lease_id='lease_browser_usage_0_1'`, []any{issue.WorkItemID}},
-			{"INSERT INTO lease_runners (lease_id, runner_id) VALUES ('lease_rpt_secret','runner_browser_preview_shared')", nil},
-			{"DELETE FROM hosted_project_grants WHERE project_id=?", []any{secret.project}},
-			{`INSERT INTO native_attempts (id, organization_id, project_id, work_item_id, lease_id, fencing_token, run_id, sequence, status, data_json, started_at, updated_at)
- SELECT 'attempt_rpt_secret',organization_id,?,?,'lease_rpt_secret',(SELECT max(fencing_token)+1 FROM native_attempts),'run_rpt_secret',1,status,data_json,?,? FROM native_attempts WHERE id='attempt_browser_usage_0_1'`, []any{secret.project, issue.WorkItemID, formatHubTime(to.Add(-2 * time.Hour)), formatHubTime(to.Add(-time.Hour))}},
-		} {
-			if _, err := tx.ExecContext(t.Context(), statement.query, statement.args...); err != nil {
-				t.Fatalf("seed the unreadable project: %v", err)
+		if err := f.service.config.TenantRepository.WriteTenant(t.Context(), scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
+			_, err := w.CreateProjectRecord(t.Context(), projectstore.Record{Core: corestore.Project{OrganizationID: scope.Organization, ID: secret.Project, Name: "secret", Slug: "secret", Profile: "native"}, States: project.States})
+			if err != nil {
+				return err
 			}
+			cleaner, ok := w.(accessstore.ProjectAccessCleaner)
+			if !ok {
+				return hubapi.ErrProjectParticipants
+			}
+			return cleaner.DeleteAccessProjectGrants(t.Context(), secret.Project)
+		}); err != nil {
+			t.Fatal(err)
 		}
-		if err := f.service.database.commit(t.Context(), tx); err != nil {
+		issue := seedIssue(secret, "issue_rpt_secret", 1, "secret", "Todo", "bug", "principal_rpt_secret", []string{"rpt-secret"}, nil, to.Add(-3*time.Hour), to.Add(-3*time.Hour), false)
+		var issueID int64
+		if err := admin.QueryRowContext(t.Context(), "SELECT id FROM issues WHERE organization_id=$1 AND project_id=$2 AND native_id=$3", scope.Organization, secret.Project, issue.WorkItemID).Scan(&issueID); err != nil {
+			t.Fatal(err)
+		}
+		started, finished := to.Add(-2*time.Hour), to.Add(-time.Hour)
+		var fence int64
+		if err := admin.QueryRowContext(t.Context(), `INSERT INTO leases(organization_id,lease_id,issue_id,machine_id,session_id,work_item_revision,expires_at,acquired_at,renewed_at) VALUES($1,'lease_rpt_secret',$2,'machine_browser_preview_runner','session_rpt_secret',1,$3,$4,$5) RETURNING fencing_token`, scope.Organization, issueID, to.Add(time.Hour), started, finished).Scan(&fence); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := admin.ExecContext(t.Context(), "INSERT INTO native_attempt_runs(organization_id,run_id,issue_id) VALUES($1,'run_rpt_secret',$2)", scope.Organization, issueID); err != nil {
+			t.Fatal(err)
+		}
+		data := tracker.NativeRunData{RunID: "run_rpt_secret", AttemptID: "attempt_rpt_secret", LeaseID: "lease_rpt_secret", FencingToken: tracker.FencingToken(fence), MachineID: "machine_browser_preview_runner", RunnerID: "runner_browser_preview_shared", Sequence: 1, Outcome: "succeeded"}
+		raw, err := json.Marshal(data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ref, err := content.PreparePayload(t.Context(), scope.Organization, raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		event, err := content.PrepareEvent(t.Context(), scope.Organization, historyTestJSON(t, tracker.CollaborationEvent{ID: "event_rpt_secret", OrganizationID: scope.Organization, ProjectID: secret.Project, AggregateID: issue.WorkItemID, Type: "run.finished", SchemaVersion: 1, Actor: tracker.Actor{Kind: "runner", PrincipalID: "runner_browser_preview_shared"}, RecordedAt: finished, Data: tracker.CollaborationData{Run: &data}}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := admin.ExecContext(t.Context(), `INSERT INTO native_attempts(organization_id,project_id,id,issue_id,lease_id,fencing_token,run_id,sequence,status,work_item_revision,dispatch_generation,payload_object_key,started_at,updated_at) VALUES($1,$2,'attempt_rpt_secret',$3,'lease_rpt_secret',$4,'run_rpt_secret',1,'succeeded',1,1,$5,$6,$7)`, scope.Organization, secret.Project, issueID, fence, ref.Key, started, finished); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.service.config.TenantRepository.WriteTenant(t.Context(), scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
+			if err := w.AssignRunnerLease(t.Context(), runnerstore.LeaseAssignment{OrganizationID: scope.Organization, LeaseID: "lease_rpt_secret", RunnerID: "runner_browser_preview_shared", AssignedAt: started}); err != nil {
+				return err
+			}
+			_, err := w.AppendEvent(t.Context(), event)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := admin.ExecContext(t.Context(), "UPDATE leases SET released_at=$1 WHERE organization_id=$2 AND lease_id='lease_rpt_secret'", finished, scope.Organization); err != nil {
 			t.Fatal(err)
 		}
 		for _, project := range []string{f.project, reportsAllProjects} {
 			var facets reportsFacets
-			usageDecode(t, f.usage(t, "owner", browserHostedOrganizationBase+"/reports/options?project="+project+"&range=24h", http.StatusOK), &facets)
+			usageDecode(t, f.usage(t, "viewer", browserHostedOrganizationBase+"/reports/options?project="+project+"&range=24h", http.StatusOK), &facets)
 			runner := func(id string) bool {
 				return slices.ContainsFunc(facets.Runners, func(r reportsFacet) bool { return r.ID == id })
 			}
@@ -236,185 +350,12 @@ func TestReportsFilterDimensions(t *testing.T) {
 				t.Fatalf("%s options leak an unreadable project or an idle runner: %+v", project, facets)
 			}
 		}
-		f.usage(t, "owner", browserHostedOrganizationBase+"/reports/options?project="+string(secret.project)+"&range=24h", http.StatusNotFound)
-		f.usage(t, "owner", browserHostedOrganizationBase+"/reports?project="+string(secret.project)+"&range=24h", http.StatusNotFound)
+		f.usage(t, "viewer", browserHostedOrganizationBase+"/reports/options?project="+string(secret.Project)+"&range=24h", http.StatusNotFound)
+		f.usage(t, "viewer", browserHostedOrganizationBase+"/reports?project="+string(secret.Project)+"&range=24h", http.StatusNotFound)
 		var organization organizationProductivity
 		usageDecode(t, f.usage(t, "owner", browserHostedOrganizationBase+"/reports?scope=organization&project=all&range=24h", http.StatusOK), &organization)
 		if organization.Current.Completed != unfiltered.Completion.Done {
 			t.Fatalf("all projects counted an unreadable project: %d, want %d", organization.Current.Completed, unfiltered.Completion.Done)
 		}
 	})
-}
-
-func TestReportsRequestValidation(t *testing.T) {
-	now := time.Date(2026, 10, 13, 10, 30, 0, 0, time.UTC)
-	for _, tt := range []struct {
-		name     string
-		query    string
-		from, to time.Time
-		invalid  bool
-	}{
-		{"preset", "range=7d", time.Date(2026, 10, 7, 0, 0, 0, 0, time.UTC), time.Date(2026, 10, 13, 10, 0, 0, 0, time.UTC), false},
-		{"custom days", "from=2026-10-01&to=2026-10-05", time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC), time.Date(2026, 10, 6, 0, 0, 0, 0, time.UTC), false},
-		{"custom through today ends at the last hour", "from=2026-10-12&to=2026-10-13", time.Date(2026, 10, 12, 0, 0, 0, 0, time.UTC), time.Date(2026, 10, 13, 10, 0, 0, 0, time.UTC), false},
-		{"ninety days", "from=2026-07-15&to=2026-10-12", time.Date(2026, 7, 15, 0, 0, 0, 0, time.UTC), time.Date(2026, 10, 13, 0, 0, 0, 0, time.UTC), false},
-		{"over ninety days", "from=2026-07-14&to=2026-10-12", time.Time{}, time.Time{}, true},
-		{"reversed", "from=2026-10-05&to=2026-10-01", time.Time{}, time.Time{}, true},
-		{"future", "from=2026-10-14&to=2026-10-15", time.Time{}, time.Time{}, true},
-		{"one end", "from=2026-10-01", time.Time{}, time.Time{}, true},
-		{"unknown range", "range=1y", time.Time{}, time.Time{}, true},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			params, err := url.ParseQuery(tt.query)
-			if err != nil {
-				t.Fatal(err)
-			}
-			w, err := reportsWindow(params, now)
-			if (err != nil) != tt.invalid {
-				t.Fatalf("err=%v invalid=%t", err, tt.invalid)
-			}
-			if !tt.invalid && (!w.From.Equal(tt.from) || !w.To.Equal(tt.to) || (w.To.Sub(w.From)-1)/w.Bucket+1 > 240) {
-				t.Fatalf("window=%+v want %s..%s", w, tt.from, tt.to)
-			}
-		})
-	}
-	firstHour := time.Date(2026, 10, 13, 0, 30, 0, 0, time.UTC)
-	if w, err := reportsWindow(url.Values{"from": {"2026-10-13"}, "to": {"2026-10-13"}}, firstHour); err != nil || !w.From.Equal(firstHour.Truncate(24*time.Hour)) || !w.To.Equal(firstHour) {
-		t.Fatalf("today in its first hour: window=%+v err=%v, want midnight to now", w, err)
-	}
-	for _, tt := range []struct {
-		name    string
-		query   string
-		want    reportsFilter
-		invalid bool
-	}{
-		{"none", "", reportsFilter{Labels: []string{}, Priorities: []string{}, Types: []string{}, FiledBy: []string{}, Runners: []string{}, Models: []string{}, Stages: []string{}}, false},
-		{"repeated and bracketed", "labels=b&labels[]=a&labels=b&priorities=0&types=bug&filed_by=p&runners=r&models=m&stages=code", reportsFilter{Labels: []string{"a", "b"}, Priorities: []string{"0"}, Types: []string{"bug"}, FiledBy: []string{"p"}, Runners: []string{"r"}, Models: []string{"m"}, Stages: []string{"code"}}, false},
-		{"priority out of range", "priorities=4", reportsFilter{}, true},
-		{"priority not a number", "priorities=high", reportsFilter{}, true},
-		{"unknown type", "types=epic", reportsFilter{}, true},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			params, err := url.ParseQuery(tt.query)
-			if err != nil {
-				t.Fatal(err)
-			}
-			got, err := parseReportsFilter(params)
-			if (err != nil) != tt.invalid {
-				t.Fatalf("err=%v invalid=%t", err, tt.invalid)
-			}
-			if !tt.invalid && !slicesEqualFilter(got, tt.want) {
-				t.Fatalf("filter=%+v want %+v", got, tt.want)
-			}
-		})
-	}
-}
-
-func slicesEqualFilter(a, b reportsFilter) bool {
-	return slices.Equal(a.Labels, b.Labels) && slices.Equal(a.Priorities, b.Priorities) && slices.Equal(a.Types, b.Types) && slices.Equal(a.FiledBy, b.FiledBy) && slices.Equal(a.Runners, b.Runners) && slices.Equal(a.Models, b.Models) && slices.Equal(a.Stages, b.Stages)
-}
-
-func TestMergeHostedReports(t *testing.T) {
-	w := operatortool.AnalyticsWindow{From: time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC), To: time.Date(2026, 10, 2, 0, 0, 0, 0, time.UTC), Bucket: time.Hour}
-	failed := func(n int) *int { return &n }
-	cost := func(v float64) *float64 { return &v }
-	report := func(done int, cycle []float64, first reportsRatio, priorFailed *int, priorCost *float64, issueCosts []float64) hostedReportsReport {
-		return hostedReportsReport{
-			Completion:  reportsCompletion{Done: done, System: sampledDuration(slices.Clone(cycle)), perIssue: issueCosts, Cost: 1},
-			Analytics:   nativeAnalyticsProject{ProjectID: "p", Unavailable: []string{"recorded_usage", "activity_complete_window"}},
-			Runners:     []reportsRunner{{RunnerID: "r", Sessions: 1, Duration: sampledDuration(slices.Clone(cycle))}},
-			Spend:       []reportsSpend{{WorkItemID: "wi", Cost: float64(done)}},
-			firstTry:    first,
-			FirstTry:    first.percent(),
-			PriorFailed: priorFailed,
-			PriorCost:   priorCost,
-			Unavailable: []string{},
-		}
-	}
-	for _, tt := range []struct {
-		name        string
-		reports     []hostedReportsReport
-		done        int
-		p50         float64
-		firstTry    *float64
-		priorFailed *int
-		priorCost   *float64
-		unavailable []string
-	}{
-		{"hourly histogram and exact samples", []hostedReportsReport{
-			func() hostedReportsReport {
-				r := report(2, nil, reportsRatio{1, 2}, failed(1), cost(2), nil)
-				d := operatortool.AnalyticsDuration{Count: 2, Seconds: 30, Histogram: []operatortool.AnalyticsDurationBucket{{Count: 1, Minimum: 10, Maximum: 10}, {Count: 1, Minimum: 20, Maximum: 20}}}
-				r.Completion.System = d
-				r.Runners[0].Duration = d
-				return r
-			}(),
-			report(2, []float64{30, 100}, reportsRatio{1, 2}, failed(1), cost(2), nil),
-		}, 4, 25, new(50.0), failed(2), cost(4), []string{"activity_complete_window", "recorded_usage"}},
-		{"combined samples and counts", []hostedReportsReport{
-			report(2, []float64{10, 20}, reportsRatio{1, 2}, failed(1), cost(2), []float64{1, 3}),
-			report(3, []float64{30, 40, 50}, reportsRatio{3, 3}, failed(2), nil, []float64{5}),
-		}, 5, 30, new(80.0), failed(3), cost(2), []string{"activity_complete_window", "recorded_usage"}},
-		{"a recorded prior period without cost leaves the organization's prior cost unavailable", []hostedReportsReport{
-			report(1, []float64{10}, reportsRatio{1, 1}, failed(0), cost(4), nil),
-			func() hostedReportsReport {
-				r := report(1, []float64{20}, reportsRatio{1, 1}, failed(0), nil, nil)
-				r.PriorRecorded = true
-				return r
-			}(),
-		}, 2, 15, new(100.0), failed(0), nil, []string{"activity_complete_window", "recorded_usage"}},
-		{"a first-try rate a project could not compute leaves the organization's unavailable", []hostedReportsReport{
-			report(1, []float64{10}, reportsRatio{1, 1}, failed(0), nil, nil),
-			func() hostedReportsReport {
-				r := report(1, []float64{20}, reportsRatio{}, failed(0), nil, nil)
-				r.firstTryMissing = true
-				return r
-			}(),
-		}, 2, 15, nil, failed(0), nil, []string{"activity_complete_window", "recorded_usage"}},
-		{"a project without a prior count has no prior total", []hostedReportsReport{
-			report(1, []float64{10}, reportsRatio{}, failed(1), nil, nil),
-			report(1, []float64{20}, reportsRatio{}, nil, nil, nil),
-		}, 2, 15, nil, nil, nil, []string{"activity_complete_window", "recorded_usage"}},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			got := mergeHostedReports(tt.reports, w)
-			if got.Completion.Done != tt.done || got.Completion.System.P50Seconds != tt.p50 || got.Runners[0].Duration.P50Seconds != tt.p50 || got.Runners[0].Sessions != len(tt.reports) {
-				t.Fatalf("completion=%+v runners=%+v", got.Completion, got.Runners)
-			}
-			if (got.FirstTry == nil) != (tt.firstTry == nil) || got.FirstTry != nil && *got.FirstTry != *tt.firstTry {
-				t.Fatalf("first try=%v want %v", got.FirstTry, tt.firstTry)
-			}
-			if (got.PriorFailed == nil) != (tt.priorFailed == nil) || got.PriorFailed != nil && *got.PriorFailed != *tt.priorFailed {
-				t.Fatalf("prior failed=%v want %v", got.PriorFailed, tt.priorFailed)
-			}
-			if (got.PriorCost == nil) != (tt.priorCost == nil) || got.PriorCost != nil && *got.PriorCost != *tt.priorCost {
-				t.Fatalf("prior cost=%v want %v", got.PriorCost, tt.priorCost)
-			}
-			if !slices.Equal(got.Analytics.Unavailable, tt.unavailable) || got.Analytics.ProjectID != reportsAllProjects || len(got.Spend) != len(tt.reports) || got.Spend[0].Cost < got.Spend[1].Cost {
-				t.Fatalf("analytics=%+v spend=%+v", got.Analytics.Unavailable, got.Spend)
-			}
-		})
-	}
-}
-
-func TestMergeReportClassesAndCoverage(t *testing.T) {
-	observed := func(n int) *int { return &n }
-	reports := []hostedReportsReport{
-		{
-			Failures: []reportClassTotal{{Class: "Hub request timed out", Count: 3, itemCounts: map[string]int{"wi_a": 1, "wi_b": 2}}},
-			Coverage: []diagnosticsCoverage{{Source: "Usage joins", Observed: observed(2), Total: observed(4)}, {Source: "Skip reasons", Observed: observed(1), Total: observed(1)}},
-		},
-		{
-			Failures: []reportClassTotal{{Class: "Hub request timed out", Count: 5, itemCounts: map[string]int{"wi_c": 4, "wi_a": 1}}},
-			Coverage: []diagnosticsCoverage{{Source: "Usage joins", Observed: observed(3), Total: nil}},
-		},
-	}
-	classes := mergeReportClasses(reports, func(r hostedReportsReport) []reportClassTotal { return r.Failures })
-	if len(classes) != 1 || classes[0].Count != 8 || !slices.Equal(classes[0].WorkItems, []string{"wi_c", "wi_a", "wi_b"}) {
-		t.Fatalf("classes=%+v, want one class of 8 with its issues ordered by combined count", classes)
-	}
-	coverage := mergeReportsCoverage(reports)
-	if len(coverage) != 2 || coverage[0].Observed == nil || *coverage[0].Observed != 5 || coverage[0].Total != nil || coverage[1].Observed != nil {
-		t.Fatalf("coverage=%+v, want usage joins observed 5 with no total and skip reasons unobserved where a project did not report it", coverage)
-	}
 }

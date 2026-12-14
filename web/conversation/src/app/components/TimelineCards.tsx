@@ -12,7 +12,7 @@ import { Button } from "../../components/ui/button.tsx";
 import { cn } from "../../lib/utils.ts";
 import { canRetryMessage } from "../../runtime/state/conversationState.ts";
 import type { ExecutionSurface } from "../lib/execution.ts";
-import type { TimelineCards } from "../adapters/timelineEntries.ts";
+import type { DurableActionStatus, TimelineCards } from "../adapters/timelineEntries.ts";
 import { DeliveryChip } from "./DeliveryChip.tsx";
 import { RETRY_COPY } from "./Timeline.tsx";
 import { InlineActionCard } from "./InlineActionCard.tsx";
@@ -32,6 +32,8 @@ const ATTENTION_TONE: Record<string, string> = {
 export interface TimelineCardsContextValue {
   /** Message id → the cards that message carries. */
   readonly cardsByMessageId: ReadonlyMap<string, TimelineCards>;
+  /** Action request id → durable Hub decision recorded in the transcript. */
+  readonly actionResultsById?: ReadonlyMap<string, DurableActionStatus>;
   /** Message id → the hub's own row, for the delivery footer below. */
   readonly messagesById: ReadonlyMap<string, Message>;
   readonly surface: ExecutionSurface;
@@ -42,6 +44,7 @@ export interface TimelineCardsContextValue {
 
 const EMPTY: TimelineCardsContextValue = {
   cardsByMessageId: new Map(),
+  actionResultsById: new Map(),
   messagesById: new Map(),
   surface: "chat",
 };
@@ -224,7 +227,7 @@ export function DetentTimelineRow({
   messageId: string | null;
   children: React.ReactNode;
 }): React.ReactElement {
-  const { cardsByMessageId, messagesById, surface, onCreateIssue, onOpenIssue, onRetryMessage } =
+  const { cardsByMessageId, actionResultsById, messagesById, surface, onCreateIssue, onOpenIssue, onRetryMessage } =
     React.use(TimelineCardsContext);
   const cards = messageId === null ? undefined : cardsByMessageId.get(messageId);
   if (cards === undefined) {
@@ -242,9 +245,17 @@ export function DetentTimelineRow({
       </>
     );
   }
+  const actionId = cards.action === undefined
+    ? ""
+    : typeof cards.action.action.request_id === "string"
+      ? cards.action.action.request_id
+      : typeof cards.action.action.id === "string"
+        ? cards.action.action.id
+        : "";
+  const durableStatus = actionId === "" ? undefined : actionResultsById?.get(actionId);
   return (
     <>
-      {cards.action === undefined ? null : <InlineActionCard proposal={cards.action} text={cards.text} />}
+      {cards.action === undefined ? null : <InlineActionCard proposal={cards.action} text={cards.text} durableStatus={durableStatus} />}
       {cards.proposal === undefined ? null : (
         <ProposalCard
           proposal={cards.proposal}

@@ -8,6 +8,7 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/policy"
+	"github.com/digitaldrywood/detent/internal/runner/phaserecovery"
 	"github.com/digitaldrywood/detent/internal/securityaudit"
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workspace"
@@ -34,7 +35,15 @@ type stepError struct {
 func (e *stepError) Error() string { return fmt.Sprintf("%s: %v", e.step, e.err) }
 func (e *stepError) Unwrap() error { return e.err }
 func (e *stepError) NativeTerminalFailure() tracker.NativeTerminalFailure {
-	return tracker.NativeTerminalFailure{Stage: e.step, ErrorClass: e.step, Operation: e.step}
+	failure := tracker.NativeTerminalFailure{Stage: e.step, ErrorClass: e.step, Operation: e.step}
+	var carrier interface {
+		NativeTerminalFailure() tracker.NativeTerminalFailure
+	}
+	if errors.As(e.err, &carrier) {
+		inner := carrier.NativeTerminalFailure()
+		failure.Publication, failure.Rejection = inner.Publication, inner.Rejection
+	}
+	return failure
 }
 
 func failedStep(step string, err error) error {
@@ -68,69 +77,22 @@ func loadStep(ctx context.Context, execution Execution, binding tracker.NativeSt
 }
 
 func nativeTurnResumeAttempt(recovery tracker.NativeRecovery) *tracker.NativeAttempt {
-	repairResume := nativeIndependentGateResume(recovery)
-	if nativeLandingRework(recovery) || NativeReviewConversationRefusal(recovery) != "" {
-		return nil
-	}
-	if detail := recovery.ChangeDetail; detail != nil {
-		if detail.Change.CurrentLanding() != nil || detail.Summary.Status == "stale_policy" || detail.Summary.NativeReview == "changes_requested" {
-			return nil
-		}
-		for _, review := range detail.Reviews {
-			if review.VersionID == detail.Change.CurrentVersion && (review.Decision == "changes_requested" || review.SecurityAudit != nil && review.SecurityAudit.Verdict != "pass") {
-				return nil
-			}
-		}
-	}
-	state := tracker.NativeStepReviewState(recovery)
-	for i := len(recovery.Attempts) - 1; i >= 0; i-- {
-		attempt := &recovery.Attempts[i]
-		if attempt.Status == "succeeded" && !repairResume {
-			return nil
-		}
-		if attempt.Runtime != nil && attempt.Runtime.Validation != nil && attempt.Runtime.Validation.ExitCode != 0 && !repairResume {
-			return nil
-		}
-		for _, receipt := range attempt.Steps {
-			if receipt.Step != "agent_turn" {
-				continue
-			}
-			if receipt.PolicyID != recovery.Lease.PolicyID || receipt.ReviewState != state || receipt.ReviewEpoch != tracker.NativeStepReviewEpoch(recovery) && !repairResume {
-				return nil
-			}
-			disposition := NativeDispositionFromMessage(receipt.CompletionBody)
-			if disposition == nil || disposition.Status != "complete" || disposition.Blockers || disposition.HumanAction || disposition.ReasonCode != "" {
-				return nil
-			}
-			copy := *attempt
-			copy.CompletionBody = receipt.CompletionBody
-			copy.Checkpoint = &receipt.Source
-			return &copy
-		}
-	}
-	return nil
+	return phaserecovery.TurnAttempt(recovery, nativeIndependentGateResume(recovery), phaserecovery.CurrentBaseRework(recovery) || NativeReviewConversationRefusal(recovery) != "", completedSourceDisposition)
 }
 
-func nativeTurnResumeMatches(attempt *tracker.NativeAttempt, local *workspace.RecoveryState) bool {
-	return attempt != nil && attempt.Checkpoint != nil && local != nil && attempt.Checkpoint.HeadSHA != "" &&
-		attempt.Checkpoint.HeadSHA == local.HeadSHA && attempt.Checkpoint.WorkspaceDigest != "" && attempt.Checkpoint.WorkspaceDigest == local.WorkspaceFingerprint
+func nativePhaseTurnResumeAttempt(recovery tracker.NativeRecovery, phase tracker.NativePhaseReceipt) *tracker.NativeAttempt {
+	return phaserecovery.PhaseTurnAttempt(recovery, phase, completedSourceDisposition)
 }
 
 func (r *Runner) recordAgentStep(ctx context.Context, req RunRequest, backend workspace.Backend, info workspace.Info, issue workspace.Issue, message string) error {
 	if _, ok := stepExecution(req.Execution); !ok {
 		return nil
 	}
-	req.checkpointRefs.halt()
-	r.finishCheckpointRef(ctx, req.checkpointRefs, req)
 	state := r.workspaceRecoveryState(backend, ctx, info, issue, "agent_turn_receipt")
 	if state == nil {
-		return failedStep("checkpoint_recovery", ErrNativeRecoveryRequired)
+		return failedStep("agent_turn", ErrNativeRecoveryRequired)
 	}
 	source := executionCheckpoint(state)
-	req.checkpointRefs.apply(&source)
-	if source.HeadSHA != state.HeadSHA || source.WorkspaceDigest != state.WorkspaceFingerprint {
-		return failedStep("checkpoint_recovery", ErrNativeRecoveryRequired)
-	}
 	receipt := stepBinding(req.Execution, "agent_turn", source, tracker.NativeChangeReference{})
 	receipt.CompletedAt, receipt.CompletionBody = r.now(), message
 	return recordStep(ctx, req.Execution, receipt)
@@ -158,7 +120,7 @@ func (r *Runner) finalizeNativeCommit(ctx context.Context, req RunRequest, backe
 		return "", err
 	}
 	previous, err := loadStep(ctx, req.Execution, binding)
-	if err != nil || previous.Step != "" && !req.repairResume {
+	if err != nil || previous.Step != "" && previous.Source.WorktreeState != "dirty" && binding.Source.WorktreeState != "dirty" && !req.repairResume && !issue.NoChangeNeeded && !req.publicationRecovery(RunModeImplement) {
 		return previous.FinalizedBaseSHA, err
 	}
 	agentBinding := binding
@@ -171,15 +133,9 @@ func (r *Runner) finalizeNativeCommit(ctx context.Context, req RunRequest, backe
 	if err != nil {
 		return "", failedStep("commit", err)
 	}
-	r.finishCheckpointRef(ctx, req.checkpointRefs, req)
 	receipt, err := r.sourceStep(ctx, req, backend, info, issue, "commit")
 	if err != nil {
-		return "", failedStep("checkpoint_recovery", err)
-	}
-	observed := receipt.Source
-	req.checkpointRefs.apply(&receipt.Source)
-	if receipt.Source.HeadSHA != observed.HeadSHA || receipt.Source.WorkspaceDigest != observed.WorkspaceDigest {
-		return "", failedStep("checkpoint_recovery", ErrNativeRecoveryRequired)
+		return "", failedStep("commit", err)
 	}
 	receipt.FinalizedBaseSHA = base
 	if agent.Step != "" {

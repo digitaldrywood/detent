@@ -15,6 +15,7 @@ import (
 	"os/user"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -27,16 +28,16 @@ import (
 	gatepkg "github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/gobudget"
 	"github.com/digitaldrywood/detent/internal/isolation"
+	"github.com/digitaldrywood/detent/internal/procgroup"
 	runnerpkg "github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/serviceapi"
 	"github.com/digitaldrywood/detent/internal/store"
+	"github.com/digitaldrywood/detent/internal/testenv"
+	"github.com/digitaldrywood/detent/internal/tracker"
+	"github.com/digitaldrywood/detent/internal/workspace"
 )
 
 func TestSSHServiceProxyKeepsCentralAuthority(t *testing.T) {
-	if testing.Short() {
-		t.Skip("loopback network listener integration")
-	}
-
 	central := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.RequestURI() != "/workpad?issue=3239" || r.Header.Get("Authorization") != "Bearer project-scoped" {
 			t.Errorf("unexpected service request: %s %v", r.URL, r.Header)
@@ -77,6 +78,144 @@ func TestSSHServiceProxyKeepsCentralAuthority(t *testing.T) {
 	}
 }
 
+func TestFencedSSHBootstrapReportsTurnStartRefusal(t *testing.T) {
+	scratch := filepath.Join(t.TempDir(), "unusable")
+	if err := os.WriteFile(scratch, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TMPDIR", scratch)
+	left, right := net.Pipe()
+	finished := make(chan error, 1)
+	go func() {
+		finished <- RunSSHWorker(t.Context(), right, right, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	}()
+	t.Cleanup(func() {
+		_ = left.Close()
+		_ = right.Close()
+		if err := <-finished; err != nil {
+			t.Error(err)
+		}
+	})
+	peer := runnerpkg.NewSSHPeer(t.Context(), left, left, nil)
+	defer peer.Close()
+	var response runnerpkg.SSHRunResponse
+	err := peer.Call(t.Context(), "run", &response, sshBootstrap{
+		Local: true, Version: runnerpkg.SSHProtocolVersion,
+		Run: runnerpkg.SSHRunRequest{
+			Native: true, AttemptWorker: true, Recovery: &tracker.NativeRecovery{},
+			Request: runnerpkg.RunRequest{AttemptWorkspace: workspace.AttemptWorkspace{
+				Organization: "org_example", Project: "prj_example", Attempt: "attempt_00000000000000000000000000000001",
+			}},
+		},
+	})
+	if err != nil || !errors.Is(response.Err(), runnerpkg.ErrWorkspacePreparation) {
+		t.Fatalf("bootstrap failure = %v, response = %v", err, response.Err())
+	}
+	if !response.Result.TurnStartRefused || response.Result.TurnStarted {
+		t.Fatal("bootstrap failure did not report that no provider turn started")
+	}
+}
+
+func TestLocalWorkerOwnedCommandSessionProtocol(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		extension string
+		want      []string
+	}{
+		{"develop controller", "", []string{"store.StartSession", "local.register", "local.reaped", "store.FinishSession"}},
+		{"combined controller", fmt.Sprintf(", \"CombinedSessionProtocol\": %d", runnerpkg.SSHProtocolVersion), []string{"local.start", "local.finish"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var boot sshBootstrap
+			raw := fmt.Sprintf(`{"Local": true, "Version": %d%s}`, runnerpkg.SSHProtocolVersion, test.extension)
+			if err := json.Unmarshal([]byte(raw), &boot); err != nil {
+				t.Fatal(err)
+			}
+			root := t.TempDir()
+			effect := filepath.Join(root, ".git")
+			left, right := net.Pipe()
+			t.Cleanup(func() {
+				_ = left.Close()
+				_ = right.Close()
+			})
+			var methods []string
+			var methodsMu sync.Mutex
+			controller := runnerpkg.NewSSHPeer(t.Context(), left, left, func(_ context.Context, method string, args []json.RawMessage) (any, error) {
+				methodsMu.Lock()
+				defer methodsMu.Unlock()
+				methods = append(methods, method)
+				if len(methods) > len(test.want) || !slices.Equal(methods, test.want[:len(methods)]) {
+					return nil, fmt.Errorf("controller does not support %s at this point", method)
+				}
+				switch method {
+				case "store.StartSession":
+					var start store.SessionStart
+					if err := json.Unmarshal(args[0], &start); err != nil || start.Worker != nil {
+						return nil, errors.New("legacy start carried a process")
+					}
+					return int64(77), nil
+				case "local.start", "local.register":
+					var worker *store.WorkerProcessRegistration
+					if method == "local.start" {
+						var start store.SessionStart
+						if err := json.Unmarshal(args[0], &start); err != nil {
+							return nil, err
+						}
+						worker = start.Worker
+					} else {
+						worker = new(store.WorkerProcessRegistration)
+						if err := json.Unmarshal(args[1], worker); err != nil {
+							return nil, err
+						}
+					}
+					if _, err := os.Stat(effect); !errors.Is(err, os.ErrNotExist) || worker == nil || worker.PID <= 0 || worker.StartKey == "" {
+						return nil, errors.New("command release did not wait for process registration")
+					}
+					if method == "local.start" {
+						return struct{ ID int64 }{77}, nil
+					}
+					return nil, nil
+				}
+				return nil, nil
+			})
+			defer controller.Close()
+			worker := runnerpkg.NewSSHPeer(t.Context(), right, right, nil)
+			defer worker.Close()
+			request := runnerpkg.RunRequest{
+				Issue:            connector.Issue{ID: "example"},
+				AttemptWorkspace: workspace.AttemptWorkspace{Organization: "org_example", Project: "prj_example", Attempt: "attempt_00000000000000000000000000000001"},
+			}
+			sources := &runnerpkg.SSHExecutionSources{}
+			ctx := sources.BindWorkerProcesses(t.Context(), "prj_example", boot.sessionStore(worker), request)
+			ctx, finish := (runnerpkg.AgentProcessRequest{Workspace: root}).OwnProviderLaunch(ctx)
+			cmd := exec.CommandContext(ctx, "git", "init")
+			cmd.Dir = root
+			procgroup.Configure(ctx, cmd)
+			t.Cleanup(func() {
+				if cmd.Process != nil && cmd.ProcessState == nil {
+					_ = procgroup.TerminateTree(cmd, procgroup.GroupID(cmd))
+					_ = procgroup.Wait(cmd)
+				}
+			})
+			err := procgroup.StartAuthorized(ctx, cmd)
+			if err == nil {
+				err = procgroup.Wait(cmd)
+			}
+			if err := finish(err); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Stat(effect); err != nil {
+				t.Fatalf("owned command did not run: %v", err)
+			}
+			methodsMu.Lock()
+			defer methodsMu.Unlock()
+			if !slices.Equal(methods, test.want) {
+				t.Fatalf("session lifecycle = %v, want %v", methods, test.want)
+			}
+		})
+	}
+}
+
 func TestSSHProbeRequiresProvidedScratch(t *testing.T) {
 	for _, key := range []string{"TMPDIR", "TMP", "TEMP"} {
 		t.Setenv(key, "")
@@ -87,10 +226,6 @@ func TestSSHProbeRequiresProvidedScratch(t *testing.T) {
 }
 
 func TestSSHHelperProcess(t *testing.T) {
-	if testing.Short() {
-		t.Skip("git subprocess integration")
-	}
-
 	mode := os.Getenv("DETENT_SSH_TEST_HELPER")
 	if mode == "" {
 		return
@@ -247,9 +382,8 @@ func sshTestProvider(ctx context.Context) error {
 
 func TestSSHWorkerLifecycle(t *testing.T) {
 	if testing.Short() {
-		t.Skip("git subprocess integration")
+		t.Skip("skipping SSH worker subprocess integration test in -short mode")
 	}
-
 	t.Run("reject protocol v2", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 		defer cancel()
@@ -305,18 +439,14 @@ func TestSSHWorkerLifecycle(t *testing.T) {
 	}
 }
 
-func TestSSHLocalTargetIntegration(t *testing.T) {
-	if testing.Short() {
-		t.Skip("local SSH integration requires a daemon")
-	}
-	if runtime.GOOS == "windows" {
-		t.Skip("local SSH daemon fixture requires POSIX sshd configuration; TestSSHWorkerLifecycle covers the worker protocol")
-	}
-	testSSHWorkerLifecycle(t, true, true, isolation.NativeTrusted)
-}
-
 func testSSHWorkerLifecycle(t *testing.T, useSSH, native bool, tier string, producerFailure ...bool) {
 	t.Helper()
+	goRoot, err := exec.CommandContext(t.Context(), "go", "env", "GOROOT").Output()
+	if err != nil {
+		t.Fatalf("resolve fixture Go toolchain: %v", err)
+	}
+	t.Setenv("GOTOOLCHAIN", "local")
+	t.Setenv("PATH", filepath.Join(strings.TrimSpace(string(goRoot)), "bin")+string(os.PathListSeparator)+os.Getenv("PATH"))
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	root := t.TempDir()
@@ -427,17 +557,15 @@ func testSSHWorkerLifecycle(t *testing.T, useSSH, native bool, tier string, prod
 		}
 		cfg.Codex.Command = "env DETENT_SSH_TEST_REVIEW_FAILURE=1 " + cfg.Codex.Command
 		cfg.Gate.AutomatedReview = gatepkg.AutomatedReviewRequired
+		cfg.Plan.Enabled = false
+		cfg.Agent.MaxTurns = 2
 	}
 	cfg.Gate.Run = gate
 	cfg.Budget.Enabled = false
 	cfg.Hooks.AfterCreate = "printf created > \"$HOME/after-create\""
 	cfg.Hooks.BeforeRun = "printf before > \"$HOME/before-run\""
 	cfg.Hooks.AfterRun = "printf after > \"$HOME/after-run\""
-	sessions, err := store.Open(ctx, store.Config{Backend: store.BackendSQLite, Path: filepath.Join(root, "sessions.db")})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { sessions.Close() })
+	sessions := &memorySessions{}
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	built, err := buildRunner(config.Workflow{Config: cfg, Prompt: "Complete the fixture."}, "ssh-fixture", source, globalconfig.Memory{}, gobudget.Budget{}, sessions, logger, serviceapi.Connection{})
 	if err != nil {
@@ -496,10 +624,17 @@ func testSSHWorkerLifecycle(t *testing.T, useSSH, native bool, tier string, prod
 		t.Setenv("PATH", filepath.Join(root, "bin")+string(os.PathListSeparator)+os.Getenv("PATH"))
 		t.Setenv("DETENT_SSH_TEST_HELPER", "worker")
 	}
+	if failingReview {
+		request.Mode, request.Routine = runnerpkg.RunModeImplement, nil
+	}
 	var probe *sshNativeProbe
 	if native {
 		probe = &sshNativeProbe{producerFailure: failingReview}
 		request.Execution = probe
+	}
+	if failingReview {
+		request.Mode = runnerpkg.RunModeImplement
+		request.Routine = nil
 	}
 	result, err := run.Run(ctx, request)
 	if failingReview {
@@ -509,6 +644,9 @@ func testSSHWorkerLifecycle(t *testing.T, useSSH, native bool, tier string, prod
 		var status interface{ BackendErrorStatus() string }
 		if err == nil || !strings.Contains(err.Error(), "parse validator result") || !errors.As(err, &status) || status.BackendErrorStatus() != "interrupted" || probe.outcome != "interrupted" || probe.finished != 1 || result.NativeChange == nil || result.NativeChange.VersionID != "central-version" || result.NativeChange.HeadSHA != probe.lastDiff.HeadSHA || result.NativeChange.ImplementationReviewError == "" || !strings.Contains(result.FinalMessage, "status: complete") || probe.lastDiff.HeadSHA == probe.base {
 			t.Fatalf("remote producer failure lost preserved source or interrupted owner: error=%v outcome=%s finishes=%d change=%+v", err, probe.outcome, probe.finished, result.NativeChange)
+		}
+		if receipt := probe.sourceValidation; receipt.Command != gate || receipt.ExitCode != 0 || receipt.HeadSHA != probe.lastDiff.HeadSHA {
+			t.Fatalf("source validation did not precede review on the preserved head: %+v", receipt)
 		}
 		return
 	}
@@ -620,9 +758,8 @@ func testSSHWorkerLifecycle(t *testing.T, useSSH, native bool, tier string, prod
 		t.Fatal("host loss suppressed local execution")
 	}
 	waitSSHFixtureFile(t, ctx, filepath.Join(remoteHome, "worker-finished"))
-	orphans, err := sessions.(store.OrphanSessionStore).ListOrphanedAgentSessions(ctx, "ssh-fixture")
-	if err != nil || len(orphans) != 0 {
-		t.Fatalf("host loss left open central sessions: %v %v", orphans, err)
+	if open := sessions.open(); open != 0 {
+		t.Fatalf("host loss left %d open central sessions", open)
 	}
 	credentials, err := filepath.Glob(filepath.Join(root, "worker-*", "github-cli", "hosts.yml"))
 	if err != nil || len(credentials) != 0 {
@@ -655,7 +792,7 @@ func localSSHFixture(t *testing.T, root, executable string, environment []string
 		if _, err = os.Stat("/usr/sbin/sshd"); err == nil {
 			sshd = "/usr/sbin/sshd"
 		} else {
-			t.Skip("local SSH integration requires sshd")
+			t.Fatal("local SSH integration requires sshd")
 		}
 	}
 	account, err := user.Current()
@@ -704,7 +841,20 @@ func localSSHFixture(t *testing.T, root, executable string, environment []string
 	if err := daemon.Start(); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { daemon.Process.Kill(); daemon.Wait(); logFile.Close() })
+	t.Cleanup(func() {
+		_ = daemon.Process.Kill()
+		waitDone := make(chan struct{})
+		go func() {
+			defer close(waitDone)
+			_ = daemon.Wait()
+		}()
+		select {
+		case <-waitDone:
+		case <-time.After(5 * time.Second):
+			t.Errorf("isolated SSH daemon did not exit after kill")
+		}
+		_ = logFile.Close()
+	})
 	factory := func(ctx context.Context, host, command string) *exec.Cmd {
 		vars := append([]string(nil), environment...)
 		if command == "detent "+SSHProbeArgument {
@@ -721,17 +871,16 @@ func localSSHFixture(t *testing.T, root, executable string, environment []string
 		remote.WriteString(" -test.run=^TestSSHHelperProcess$")
 		return exec.CommandContext(ctx, "ssh", "-T", "-p", strconv.Itoa(port), "-i", filepath.Join(root, "client-key"), "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "UserKnownHostsFile="+knownHosts, "-o", "ConnectTimeout=2", account.Username+"@127.0.0.1", remote.String())
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	waitCtx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 	defer cancel()
-	for {
-		cmd := factory(ctx, "fixture", "detent "+SSHProbeArgument)
-		if output, err := cmd.Output(); err == nil && strings.TrimSpace(string(output)) == strconv.Itoa(runnerpkg.SSHProtocolVersion) {
-			return factory
+	testenv.WaitUntil(t, waitCtx, func() error {
+		cmd := factory(waitCtx, "fixture", "detent "+SSHProbeArgument)
+		output, err := cmd.Output()
+		if err == nil && strings.TrimSpace(string(output)) == strconv.Itoa(runnerpkg.SSHProtocolVersion) {
+			return nil
 		}
-		if ctx.Err() != nil {
-			data, _ := os.ReadFile(filepath.Join(root, "sshd.log"))
-			t.Fatalf("isolated SSH daemon unreachable: %s", data)
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
+		data, _ := os.ReadFile(filepath.Join(root, "sshd.log"))
+		return fmt.Errorf("isolated SSH daemon unreachable: %v (%s)", err, strings.TrimSpace(string(data)))
+	})
+	return factory
 }

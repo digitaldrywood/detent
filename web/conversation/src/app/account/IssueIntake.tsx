@@ -52,6 +52,21 @@ export function GitHubIssueIntake({ projectId, repository, runners }: {
   });
   const busy = command.pending;
   const working = batch?.status === "discovering" || batch?.status === "importing";
+  const refreshIntake = resource.refresh;
+  React.useEffect(() => {
+    if (!working) return;
+    let active = true;
+    let timer: ReturnType<typeof globalThis.setTimeout>;
+    const poll = async () => {
+      await refreshIntake();
+      if (active) timer = globalThis.setTimeout(() => void poll(), 3_000);
+    };
+    timer = globalThis.setTimeout(() => void poll(), 3_000);
+    return () => {
+      active = false;
+      globalThis.clearTimeout(timer);
+    };
+  }, [working, refreshIntake]);
   const completed = batch?.items.filter(item => item.status === "completed").length ?? 0;
   const skipped = batch?.items.filter(item => item.status === "skipped").length ?? 0;
   const closeable = batch?.items.filter(item => item.status === "completed" && !item.source_close_requested && batch.page.issues.some(issue => issue.number === item.number && !issue.closed)).length ?? 0;

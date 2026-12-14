@@ -13,6 +13,7 @@ import (
 	"mime"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -21,6 +22,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/apikey"
 	"github.com/digitaldrywood/detent/internal/attachment"
 	"github.com/digitaldrywood/detent/internal/cloudassert"
+	"github.com/digitaldrywood/detent/internal/cloudentry/attachmentsweep"
 	"github.com/digitaldrywood/detent/internal/mutation"
 	"github.com/digitaldrywood/detent/internal/operatortool"
 )
@@ -135,6 +137,9 @@ func (s *Service) attachmentCall(c echo.Context, organization Organization, meth
 	}
 	if keyHash != "" {
 		key, keyErr := s.activeAccessKey(c.Request().Context(), keyHash)
+		if keyErr != nil && entryAuthStatus(keyErr, http.StatusUnauthorized) == http.StatusServiceUnavailable {
+			return 0, nil, keyErr
+		}
 		if keyErr != nil && !errors.Is(keyErr, sql.ErrNoRows) {
 			var refusal *apikey.Refusal
 			if errors.As(keyErr, &refusal) {
@@ -145,6 +150,9 @@ func (s *Service) attachmentCall(c echo.Context, organization Organization, meth
 		}
 		if keyErr == nil {
 			claims, err = s.keyClaims(c.Request().Context(), key, organization, method, path, body)
+			if err != nil && entryAuthStatus(err, http.StatusForbidden) == http.StatusServiceUnavailable {
+				return 0, nil, err
+			}
 			if err != nil {
 				var refusal *apikey.Refusal
 				if errors.As(err, &refusal) {
@@ -277,7 +285,7 @@ func (s *Service) storeAttachment(c echo.Context, organization Organization, pri
 	if err != nil {
 		return attachmentError(c, http.StatusBadRequest, "invalid_attachment", "Invalid attempt evidence authority")
 	}
-	unlock := s.attachmentLocks.lock(organization.ID, false)
+	unlock := s.attachmentLocks.lockNamespace(organization.ID, attachmentNamespaceAttachments, false)
 	defer unlock()
 	current, err := s.readyOrganization(c.Request().Context(), organization.ID)
 	if err != nil || current.Generation != organization.Generation {
@@ -481,7 +489,7 @@ func (s *Service) closeAttachmentBody(body io.ReadCloser, id string) {
 }
 
 func (s *Service) deleteAttachment(c echo.Context) error {
-	unlock := s.attachmentLocks.lock(c.Param("organization"), false)
+	unlock := s.attachmentLocks.lockNamespace(c.Param("organization"), attachmentNamespaceAttachments, false)
 	defer unlock()
 	if s.attachments == nil {
 		return attachmentNotFound(c)
@@ -494,7 +502,7 @@ func (s *Service) deleteAttachment(c echo.Context) error {
 	if err != nil || status != http.StatusNoContent {
 		return attachmentCallError(c, status, raw, err, false)
 	}
-	if err := s.removeAttachment(c.Request().Context(), organization, record, record.AuthorizedPrincipal); err != nil {
+	if err := s.removeAttachment(c.Request().Context(), organization, attachment.AttachmentDeletionReceipt{ID: record.ID}, record.AuthorizedPrincipal); err != nil {
 		return attachmentError(c, http.StatusBadGateway, "attachment_storage_unavailable", "Attachment deletion is pending")
 	}
 	return c.NoContent(http.StatusNoContent)
@@ -520,18 +528,32 @@ func (s *Service) referenceAttachment(c echo.Context) error {
 	return c.NoContent(status)
 }
 
-func (s *Service) removeAttachment(ctx context.Context, organization Organization, record attachment.Metadata, principal string) error {
+func (s *Service) removeAttachment(ctx context.Context, organization Organization, record attachment.AttachmentDeletionReceipt, principal string) error {
+	storage := s.attachments
 	key, err := attachment.Key(organization.ID, record.ID)
 	if err != nil {
 		return err
 	}
+	if target := record.Archive; target != nil {
+		if !target.Valid(organization.ID) {
+			return attachment.ErrInvalid
+		}
+		key = target.Key
+		storage, err = s.archiveStorageForBinding(ctx, organization.ID, target.BindingID, target.CustomerOwned)
+		if err != nil {
+			return err
+		}
+	}
+	if storage == nil {
+		return errors.New("attachment deletion storage unavailable")
+	}
 	if err := s.auth.audit(ctx, principal, organization.ID, "attachment_deleted"); err != nil {
 		return err
 	}
-	if err := s.attachments.Delete(ctx, key); err != nil {
+	if err := storage.Delete(ctx, key); err != nil {
 		return err
 	}
-	status, err := s.serviceRequest(ctx, organization, "/internal/v1/attachments/deleted", map[string]string{"id": record.ID}, nil)
+	status, err := s.serviceRequest(ctx, organization, "/internal/v1/attachments/deleted", record, nil)
 	if err != nil {
 		return err
 	}
@@ -541,16 +563,21 @@ func (s *Service) removeAttachment(ctx context.Context, organization Organizatio
 	return nil
 }
 
+const supersededDiffFleetBudget = 500
+const supersededDiffOrgLimit = 50
+const supersededDiffMaxOrgsPerTick = 50
+
 func (s *Service) sweepAttachments(ctx context.Context) {
-	if s.attachments == nil || s.config.now().Before(s.attachmentSweepAt) {
+	if (s.attachments == nil && s.config.ArchiveCredentials == nil) || s.config.Now().Before(s.attachmentSweepAt) {
 		return
 	}
-	s.attachmentSweepAt = s.config.now().Add(time.Hour)
+	s.attachmentSweepAt = s.config.Now().Add(time.Hour)
 	organizations, err := s.registry.List(ctx)
 	if err != nil {
 		s.config.Logger.Warn("attachment retention registry unavailable")
 		return
 	}
+	s.pruneSupersededDiffs(ctx, organizations)
 	for _, organization := range organizations {
 		if organization.State != "ready" {
 			continue
@@ -561,25 +588,80 @@ func (s *Service) sweepAttachments(ctx context.Context) {
 	}
 }
 
+func (s *Service) pruneSupersededDiffs(ctx context.Context, organizations []Organization) {
+	if len(organizations) == 0 {
+		return
+	}
+	start := 0
+	if s.diffSweepCursor != "" {
+		idx, found := slices.BinarySearchFunc(organizations, s.diffSweepCursor, func(o Organization, target string) int {
+			return strings.Compare(o.ID, target)
+		})
+		if found {
+			idx++
+		}
+		if idx < len(organizations) {
+			start = idx
+		}
+	}
+	remaining := supersededDiffFleetBudget
+	visited := 0
+	for offset := 0; offset < len(organizations) && remaining > 0 && visited < supersededDiffMaxOrgsPerTick; offset++ {
+		organization := organizations[(start+offset)%len(organizations)]
+		s.diffSweepCursor = organization.ID
+		visited++
+		if organization.State != "ready" {
+			continue
+		}
+		limit := min(supersededDiffOrgLimit, remaining)
+		pruned, err := s.pruneOrganizationSupersededDiffs(ctx, organization, limit)
+		if err != nil {
+			s.config.Logger.Warn("superseded diff retention failed", "organization", organization.ID)
+			remaining -= limit
+			continue
+		}
+		remaining -= pruned
+	}
+}
+
+func (s *Service) pruneOrganizationSupersededDiffs(ctx context.Context, organization Organization, limit int) (int, error) {
+	status, raw, err := s.serviceCall(ctx, organization, "/internal/v1/diff-bodies/prune", map[string]int{"limit": limit}, nil)
+	if err != nil {
+		return 0, err
+	}
+	if status != http.StatusOK {
+		return 0, errors.New("superseded diff retention unavailable")
+	}
+	var result struct {
+		Pruned int `json:"pruned"`
+	}
+	if err := json.Unmarshal(raw, &result); err != nil {
+		return 0, err
+	}
+	return result.Pruned, nil
+}
+
 func (s *Service) sweepOrganizationAttachments(ctx context.Context, organization Organization) error {
-	status, raw, err := s.serviceCall(ctx, organization, "/internal/v1/attachments/expired", struct{}{}, nil)
+	status, raw, err := s.serviceCall(ctx, organization, "/internal/v1/attachments/expired", attachment.DeletionScan{Archives: true}, nil)
 	if err != nil {
 		return err
 	}
 	if status != http.StatusOK {
 		return errors.New("attachment retention metadata unavailable")
 	}
-	var records []attachment.Metadata
+	var records []attachment.AttachmentDeletionReceipt
 	if err := json.Unmarshal(raw, &records); err != nil {
 		return err
 	}
+	var deletionErr error
 	for _, record := range records {
-		unlock := s.attachmentLocks.lock(organization.ID, true)
+		unlock := s.attachmentLocks.lockNamespace(organization.ID, attachmentDeletionNamespace(record), true)
 		err := s.removeAttachment(ctx, organization, record, "entry")
 		unlock()
-		if err != nil {
-			return err
-		}
+		deletionErr = errors.Join(deletionErr, err)
+	}
+	if s.attachments == nil {
+		return deletionErr
 	}
 	for _, objects := range []struct{ prefix, endpoint string }{
 		{"attachments/", "/internal/v1/attachments/exists"},
@@ -587,79 +669,22 @@ func (s *Service) sweepOrganizationAttachments(ctx context.Context, organization
 		{"blobs/sha256/", "/internal/v1/attachments/exists"},
 	} {
 		if err := s.sweepAttachmentOrphans(ctx, organization, objects.prefix, objects.endpoint); err != nil {
-			return err
+			return errors.Join(deletionErr, err)
 		}
 	}
-	return nil
+	return deletionErr
 }
 
 func (s *Service) sweepAttachmentOrphans(ctx context.Context, organization Organization, namespace, endpoint string) error {
-	prefix, err := attachment.OrganizationPrefix(organization.ID)
-	if err != nil {
-		return err
+	sweep := attachmentsweep.Sweep{
+		Storage: s.attachments, Now: s.config.Now,
+		Lookup: func(input attachment.ObjectLookup) (int, []byte, error) {
+			return s.serviceCall(ctx, organization, endpoint, input, nil)
+		},
+		Lock:  func() func() { return s.attachmentLocks.lockNamespace(organization.ID, namespace, true) },
+		Audit: func() error { return s.auth.audit(ctx, "entry", organization.ID, "attachment_deleted") },
 	}
-	prefix += namespace
-	return s.attachments.Walk(ctx, prefix, func(object attachment.Object) error {
-		if object.CreatedAt.After(s.config.now().Add(-attachment.OrphanTTL)) {
-			return nil
-		}
-		input := map[string]string{"key": object.Key}
-		if namespace == "attachments/" {
-			id := strings.TrimPrefix(object.Key, prefix)
-			key, err := attachment.Key(organization.ID, id)
-			if err != nil || key != object.Key {
-				return attachment.ErrInvalid
-			}
-			input = map[string]string{"id": id}
-		}
-		referenced, err := s.attachmentObjectExists(ctx, organization, endpoint, input)
-		if err != nil {
-			return err
-		}
-		if referenced {
-			return nil
-		}
-		unlock := s.attachmentLocks.lock(organization.ID, true)
-		defer unlock()
-		current, found, err := s.attachments.Stat(ctx, object.Key)
-		if err != nil {
-			return err
-		}
-		if !found || current.CreatedAt.After(s.config.now().Add(-attachment.OrphanTTL)) {
-			return nil
-		}
-		exists, err := s.attachmentObjectExists(ctx, organization, endpoint, input)
-		if err != nil {
-			return err
-		}
-		if exists {
-			return nil
-		}
-		if err := s.auth.audit(ctx, "entry", organization.ID, "attachment_deleted"); err != nil {
-			return err
-		}
-		return s.attachments.Delete(ctx, object.Key)
-	})
-}
-
-func (s *Service) attachmentObjectExists(ctx context.Context, organization Organization, endpoint string, input map[string]string) (bool, error) {
-	status, raw, err := s.serviceCall(ctx, organization, endpoint, input, nil)
-	if err != nil {
-		return false, err
-	}
-	if status != http.StatusOK {
-		return false, errors.New("attachment existence metadata unavailable")
-	}
-	var result struct {
-		Exists *bool `json:"exists"`
-	}
-	if err := json.Unmarshal(raw, &result); err != nil {
-		return false, err
-	}
-	if result.Exists == nil {
-		return false, errors.New("attachment existence metadata missing")
-	}
-	return *result.Exists, nil
+	return sweep.Run(ctx, organization.ID, namespace)
 }
 
 func attachmentUploadResponse(c echo.Context, organization string, status int, raw []byte) error {

@@ -10,8 +10,13 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/apikey"
 	"github.com/digitaldrywood/detent/internal/cloudassert"
+	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/hostedplans"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
+	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/operatoradmin"
 	"github.com/digitaldrywood/detent/internal/operatortool"
+	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
 func reporterAdministrationArguments(t *testing.T, definition operatortool.Definition) map[string]any {
@@ -108,6 +113,7 @@ func reporterEntryRequest(t *testing.T, f hostedKeyMCPFixture, deployment, token
 }
 
 func TestReporterWriteRefusalsThroughEntryPoints(t *testing.T) {
+	t.Parallel()
 	for _, deployment := range []string{"dedicated", "shared"} {
 		t.Run(deployment, func(t *testing.T) {
 			f, ctx := newHostedKeyMCPFixture(t, deployment, "reporter")
@@ -146,6 +152,9 @@ func TestReporterWriteRefusalsThroughEntryPoints(t *testing.T) {
 			}
 			for _, transport := range []string{"web-session", "MCP-key"} {
 				for _, test := range cases {
+					if deployment == "dedicated" && test.name == operatortool.DeleteAttachment {
+						continue
+					}
 					t.Run(transport+"/"+test.name, func(t *testing.T) {
 						arguments := map[string]any{}
 						for name, value := range test.arguments {
@@ -157,9 +166,6 @@ func TestReporterWriteRefusalsThroughEntryPoints(t *testing.T) {
 						raw, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": map[string]any{"name": test.name, "arguments": arguments, "_meta": map[string]any{"io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientCapabilities": map[string]any{}, "io.modelcontextprotocol/clientInfo": map[string]string{"name": "Reporter test", "version": "1"}}}})
 						if err != nil {
 							t.Fatal(err)
-						}
-						if deployment == "dedicated" && test.name == operatortool.DeleteAttachment {
-							return
 						}
 						response := send(t, transport, http.MethodPost, "/api/v2/organizations/org_security/mcp", raw, map[string]string{"Mcp-Protocol-Version": "2026-07-28", "Mcp-Method": "tools/call", "Mcp-Name": test.name})
 
@@ -212,15 +218,24 @@ func TestReporterWriteRefusalsThroughEntryPoints(t *testing.T) {
 					{operatortool.CredentialRotate, http.MethodPost, "/api/v1/tokens/example/rotate", nil},
 					{operatortool.CredentialGrant, http.MethodPost, "/api/v2/tokens/example/grants", map[string]any{"organization_id": "org_security", "project_id": f.project}},
 				} {
+					if deployment == "dedicated" && test.name == operatortool.DeleteAttachment {
+						continue
+					}
 					t.Run(transport+"/REST/"+test.name, func(t *testing.T) {
-						if deployment == "dedicated" && test.name == operatortool.DeleteAttachment {
-							return
-						}
 						raw, err := json.Marshal(test.body)
 						if err != nil {
 							t.Fatal(err)
 						}
 						response := send(t, transport, test.method, test.path, raw, nil)
+						if deployment == "dedicated" && transport == "REST-key" && strings.HasPrefix(test.path, "/api/v1/") {
+							requireNativeStatus(t, response, http.StatusForbidden)
+							var refusal hubapi.APIErrorResponse
+							decodeHubResponse(t, response, &refusal)
+							if refusal.Code != "invalid_csrf" {
+								t.Fatalf("bearer-only reserved route refusal = %s", refusal.Code)
+							}
+							response = send(t, "web-session", test.method, test.path, raw, map[string]string{"Authorization": "Bearer " + key.Token})
+						}
 
 						wantStatus := http.StatusForbidden
 						if test.name == operatortool.EditItem || test.name == operatortool.MoveItem {
@@ -232,7 +247,7 @@ func TestReporterWriteRefusalsThroughEntryPoints(t *testing.T) {
 						if response.Code != wantStatus {
 							t.Fatalf("REST write %s=%d %s", test.name, response.Code, response.Body.String())
 						}
-						var failure apiErrorResponse
+						var failure hubapi.APIErrorResponse
 						if json.Unmarshal(response.Body.Bytes(), &failure) != nil || failure.Code == "invalid_request" || failure.Code == "" {
 							t.Fatalf("unexpected refusal for %s: %s", test.name, response.Body.String())
 						}
@@ -260,7 +275,7 @@ func TestReporterWriteRefusalsThroughEntryPoints(t *testing.T) {
 			}
 			if deployment == "dedicated" {
 				t.Run("personal organization switch", func(t *testing.T) {
-					f.service.config.Hosted.Directory = []HostedDestination{{OrganizationID: "org_security", WorkOSOrganizationID: "org_provider", PublicURL: "https://example.test"}}
+					f.service.config.Hosted.Directory = []hostedplans.HostedDestination{{OrganizationID: "org_security", WorkOSOrganizationID: "org_provider", PublicURL: "https://example.test"}}
 					response := send(t, "web-session", http.MethodPost, "/api/v2/organizations/org_security/switch", []byte(`{"organization":"org_security"}`), nil)
 					requireNativeStatus(t, response, http.StatusOK)
 					var next hostedNextResponse
@@ -271,7 +286,14 @@ func TestReporterWriteRefusalsThroughEntryPoints(t *testing.T) {
 				})
 			}
 			var title string
-			if err := f.service.database.db.QueryRowContext(t.Context(), "SELECT title FROM issues WHERE native_id=?", item).Scan(&title); err != nil {
+			if err := f.service.config.TenantRepository.ReadTenant(t.Context(), f.service.accessOrganization(), corestore.Serving, func(r tenantstore.Reader) error {
+				current, err := r.WorkItemByNativeID(t.Context(), tracker.NativeWorkItemID(item))
+				if err != nil {
+					return err
+				}
+				title = current.Title
+				return nil
+			}); err != nil {
 				t.Fatal(err)
 			}
 			if title != "private-issue-sentinel" {

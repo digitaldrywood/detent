@@ -13,6 +13,7 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/agentidentity"
 	"github.com/digitaldrywood/detent/internal/runner"
+	"github.com/digitaldrywood/detent/internal/sessiontimeout"
 	"github.com/digitaldrywood/detent/internal/telemetry"
 )
 
@@ -25,6 +26,7 @@ type claudeEvent struct {
 	APIKeySource string         `json:"apiKeySource"`
 	AuthSource   string         `json:"authSource"`
 	Type         string         `json:"type"`
+	ID           string         `json:"uuid"`
 	Subtype      string         `json:"subtype"`
 	SessionID    string         `json:"session_id"`
 	Model        string         `json:"model"`
@@ -136,6 +138,51 @@ func scanClaudeStream(ctx context.Context, r io.Reader, maxTokenSize int) <-chan
 	return out
 }
 
+func (s *turnState) observeActivity(lifetime *sessiontimeout.Session, event claudeEvent) bool {
+	if event.SessionID == "" {
+		return false
+	}
+	scope := event.SessionID + "/"
+	active := false
+	record := func(fresh bool) { active = active || fresh }
+	switch event.Type {
+	case "init", "system":
+		if event.Type == "init" || event.Subtype == "init" {
+			record(lifetime.Event(scope + "init"))
+		}
+	case "assistant", "user":
+		if event.Message == nil {
+			return false
+		}
+		for _, block := range event.Message.Content {
+			switch {
+			case block.Type == "tool_use" && block.ID != "":
+				if claudeBlockCommand(block) != "" {
+					record(lifetime.StartCommand(scope + block.ID))
+				} else {
+					record(lifetime.Event(scope + "tool/" + block.ID))
+				}
+			case block.Type == "tool_result" && block.ToolUseID != "":
+				record(lifetime.EndCommand(scope + block.ToolUseID))
+			case event.Type == "assistant" && block.Type == "text" && block.Text != "" && event.Message.ID != "":
+				record(lifetime.Event(scope + "text/" + event.Message.ID))
+			}
+		}
+	case "stream_event":
+		if partial := event.StreamEvent; partial != nil {
+			switch {
+			case event.ID != "":
+				record(lifetime.Event(scope + "stream/" + event.ID))
+			case partial.Delta != nil && partial.Delta.Text != "" && s.partialItemID != "":
+				record(lifetime.Activity())
+			}
+		}
+	case "result":
+		record(lifetime.Event(scope + "result/" + event.ID))
+	}
+	return active
+}
+
 func (s *turnState) apply(event claudeEvent, includePartialMessages bool, onUpdate runner.AgentUpdateHandler) error {
 	if event.SessionID != "" {
 		s.sessionID = event.SessionID
@@ -192,7 +239,7 @@ func (s *turnState) applyRateLimit(event claudeEvent, onUpdate runner.AgentUpdat
 		bucket.Remaining = 100 - bucket.Used
 	}
 	limitType := strings.TrimSpace(info.RateLimitType)
-	bucket.WindowKind = limitType
+	bucket.WindowKind = normalizeClaudeWindowKind(limitType)
 	limits := &telemetry.RateLimits{LimitID: "claude", LimitName: "Claude"}
 	if strings.EqualFold(strings.TrimSpace(info.Status), "rejected") {
 		limits.ReachedType = limitType

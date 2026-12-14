@@ -208,6 +208,41 @@ func TestCheckerCheckDispatch(t *testing.T) {
 			wantErr:   "daily token spend",
 			wantDaily: 1,
 		},
+		{
+			name: "request pricing overrides startup pricing for projection and spend",
+			cfg: Config{
+				ProjectID:      "example-project",
+				BillingMode:    "metered",
+				Enabled:        true,
+				PerIssueMaxUSD: 1.0,
+			},
+			spend: &fakeSpendStore{
+				issues: map[string]store.TokenSpend{
+					"issue-pricing-override|example-org/example-project#9|": {
+						ByModel: []store.ModelTokenSpend{
+							{Model: "gpt-test", InputTokens: 2},
+						},
+					},
+				},
+			},
+			req: DispatchRequest{
+				IssueID:    "issue-pricing-override",
+				Identifier: "example-org/example-project#9",
+				Model:      "gpt-test",
+				Now:        now,
+				Estimate:   TokenEstimate{InputTokens: 2},
+				Pricing: PricingTable{
+					"gpt-test": {USDPerInputToken: 0.30},
+				},
+			},
+			wantAllow:   false,
+			wantCode:    ReasonPerIssueMaxUSD,
+			wantSpend:   1.20,
+			wantMax:     1.0,
+			wantProject: true,
+			wantCost:    0.60,
+			wantIssues:  1,
+		},
 	}
 
 	for _, tt := range tests {

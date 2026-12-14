@@ -15,7 +15,7 @@ func TestNativeWorkpadAuthority(t *testing.T) {
 		recorded     bool
 		want         int
 	}{
-		{name: "recorded native prerequisite without relation", source: BlockedRefSourceNative, recorded: true, want: 2},
+		{name: "recorded native prerequisite without relation", source: BlockedRefSourceNative, recorded: true, want: 1},
 		{name: "native removed", source: BlockedRefSourceNative, want: 1},
 		{name: "native present", source: BlockedRefSourceNative, refs: []BlockedRef{{Identifier: "owner/repo#100", Source: BlockedRefSourceNative}}, want: 2},
 		{name: "prose fallback", source: BlockedRefSourceProse, want: 2},

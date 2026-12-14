@@ -21,6 +21,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/orchestrator"
+	"github.com/digitaldrywood/detent/internal/provenance"
 	"github.com/digitaldrywood/detent/internal/scheduler"
 	"github.com/digitaldrywood/detent/internal/store"
 	"github.com/digitaldrywood/detent/internal/telemetry"
@@ -364,272 +365,6 @@ func TestRunRecordsLaneTransitionMetrics(t *testing.T) {
 	}
 }
 
-func TestRunPlanDispatchPostsPlanAndMovesToPlanReview(t *testing.T) {
-	t.Parallel()
-
-	issue := testIssue("issue-plan", "digitaldrywood/detent#521", "Todo")
-	tracker := newFakeConnector(issue)
-	runner := &staticRunner{
-		result: orchestrator.RunResult{
-			FinalState: orchestrator.FinalStateCompleted,
-			Output:     "## Plan\n- Add focused tests\n- Implement the plan stop\n",
-		},
-	}
-
-	orch, err := orchestrator.New(orchestrator.Config{
-		PollInterval:        5 * time.Millisecond,
-		MaxConcurrentAgents: 1,
-		Plan: gate.PlanConfig{
-			Enabled: true,
-			Review:  gate.PlanReviewHuman,
-			Stop:    gate.DefaultPlanStop,
-		},
-		ActiveStates:           []string{"Todo", "In Progress", "Rework"},
-		ObservedStates:         []string{"Backlog", "Human Review", "Blocked"},
-		TerminalStates:         []string{"Done", "Cancelled"},
-		ContinuationRetryDelay: time.Millisecond,
-	}, orchestrator.Dependencies{
-		Connector: tracker,
-		Runner:    runner,
-	})
-	if err != nil {
-		t.Fatalf("New() error = %v", err)
-	}
-	stop := runOrchestrator(t, orch)
-	defer stop()
-
-	state := waitForState(t, orch, func(state orchestrator.State) bool {
-		completed, ok := state.Completed[issue.ID]
-		return ok && completed.FinalState == gate.DefaultPlanStop
-	})
-
-	if _, ok := state.Retry[issue.ID]; ok {
-		t.Fatalf("Retry[%q] present after plan completion", issue.ID)
-	}
-	comments := tracker.commentCalls()
-	if len(comments) != 1 {
-		t.Fatalf("comments = %#v, want one plan artifact", comments)
-	}
-	for _, want := range []string{
-		"## Detent Plan",
-		"digitaldrywood/detent#521",
-		"## Plan\n- Add focused tests",
-	} {
-		if !strings.Contains(comments[0].body, want) {
-			t.Fatalf("plan comment %q missing %q", comments[0].body, want)
-		}
-	}
-	updates := tracker.stateUpdateCalls()
-	if len(updates) == 0 || updates[len(updates)-1].state != gate.DefaultPlanStop {
-		t.Fatalf("state updates = %#v, want final Plan Review", updates)
-	}
-	requests := runner.requests()
-	if len(requests) != 1 || requests[0].Mode != orchestrator.RunModePlan {
-		t.Fatalf("runner requests = %#v, want one plan-mode request", requests)
-	}
-}
-
-func TestTickPlanReviewGateTransitionsIssues(t *testing.T) {
-	t.Parallel()
-
-	finding := connector.PullRequestFinding{
-		Body: "Plan omits acceptance criteria.",
-		URL:  "https://github.test/comment/plan-review",
-	}
-
-	tests := []struct {
-		name                 string
-		cfg                  gate.PlanConfig
-		issue                connector.Issue
-		wantUpdates          []stateUpdateCall
-		wantCommentFragments []string
-	}{
-		{
-			name: "human approval advances to implementation",
-			cfg:  gate.PlanConfig{Enabled: true, Review: gate.PlanReviewHuman, Stop: gate.DefaultPlanStop},
-			issue: func() connector.Issue {
-				issue := testIssue("issue-human-plan", "digitaldrywood/detent#522", gate.DefaultPlanStop)
-				issue.Labels = []string{"plan-approved"}
-				return issue
-			}(),
-			wantUpdates: []stateUpdateCall{{issueID: "issue-human-plan", state: "In Progress"}},
-		},
-		{
-			name: "automated comment approval advances without pull request",
-			cfg:  gate.PlanConfig{Enabled: true, Review: gate.PlanReviewAutomated, Stop: gate.DefaultPlanStop},
-			issue: func() connector.Issue {
-				issue := testIssue("issue-automated-comment-plan", "digitaldrywood/detent#524", gate.DefaultPlanStop)
-				issue.Comments = []connector.IssueComment{{
-					Body: "## Detent Plan Review\n\n- state: approved\n\nThe plan satisfies the acceptance criteria.",
-					URL:  "https://github.test/comment/plan-review-approved",
-				}}
-				return issue
-			}(),
-			wantUpdates: []stateUpdateCall{{issueID: "issue-automated-comment-plan", state: "In Progress"}},
-		},
-		{
-			name: "automated p1 routes to rework with feedback",
-			cfg:  gate.PlanConfig{Enabled: true, Review: gate.PlanReviewAutomated, Stop: gate.DefaultPlanStop},
-			issue: func() connector.Issue {
-				issue := testIssue("issue-automated-plan", "digitaldrywood/detent#523", gate.DefaultPlanStop)
-				issue.PullRequest = &connector.PullRequest{
-					State:               "OPEN",
-					CodexReviewState:    "P1",
-					CodexReviewFindings: []connector.PullRequestFinding{finding},
-				}
-				return issue
-			}(),
-			wantUpdates: []stateUpdateCall{{issueID: "issue-automated-plan", state: "Rework"}},
-			wantCommentFragments: []string{
-				"Plan review routed this issue from Plan Review to Rework.",
-				"reason: p1_findings",
-				"Plan omits acceptance criteria.",
-				"https://github.test/comment/plan-review",
-			},
-		},
-		{
-			name: "automated comment p1 routes to rework with feedback",
-			cfg:  gate.PlanConfig{Enabled: true, Review: gate.PlanReviewAutomated, Stop: gate.DefaultPlanStop},
-			issue: func() connector.Issue {
-				issue := testIssue("issue-automated-comment-p1-plan", "digitaldrywood/detent#525", gate.DefaultPlanStop)
-				issue.Comments = []connector.IssueComment{{
-					Body: "## Detent Plan Review\n\n- state: P1\n\n### Findings\n\n- Plan omits acceptance criteria.",
-					URL:  "https://github.test/comment/plan-review-comment-p1",
-				}}
-				return issue
-			}(),
-			wantUpdates: []stateUpdateCall{{issueID: "issue-automated-comment-p1-plan", state: "Rework"}},
-			wantCommentFragments: []string{
-				"Plan review routed this issue from Plan Review to Rework.",
-				"reason: p1_findings",
-				"Plan omits acceptance criteria.",
-				"https://github.test/comment/plan-review-comment-p1",
-			},
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-
-			tracker := &planReviewFeedbackConnector{
-				fakeConnector: newFakeConnector(),
-				release:       make(chan struct{}),
-			}
-			tracker.setStateIssues(tt.issue)
-			cfg := orchestrator.Config{
-				PollInterval:        time.Minute,
-				MaxConcurrentAgents: 1,
-				Plan:                tt.cfg,
-				AutoPromote: orchestrator.AutoPromoteConfig{
-					Gate: gate.Config{ApprovalLabel: gate.DefaultApprovalLabel},
-				},
-				ActiveStates:   []string{"Todo", "In Progress", "Rework"},
-				ObservedStates: []string{"Backlog", "Human Review", "Blocked"},
-				TerminalStates: []string{"Done", "Cancelled"},
-			}
-			orch, err := orchestrator.New(cfg, orchestrator.Dependencies{
-				Connector: tracker,
-				Runner:    &staticRunner{},
-			})
-			if err != nil {
-				t.Fatalf("New() error = %v", err)
-			}
-			stop := runOrchestrator(t, orch)
-			defer stop()
-
-			waitForState(t, orch, func(orchestrator.State) bool {
-				return len(tracker.stateUpdateCalls()) >= len(tt.wantUpdates)
-			})
-
-			if comments := tracker.commentCalls(); len(comments) != 0 {
-				t.Fatalf("comments = %#v, want none before feedback publication is released", comments)
-			}
-			close(tracker.release)
-
-			wantComments := 0
-			if len(tt.wantCommentFragments) > 0 {
-				wantComments = 1
-			}
-			waitForState(t, orch, func(orchestrator.State) bool {
-				return len(tracker.stateUpdateCalls()) >= len(tt.wantUpdates) &&
-					len(tracker.commentCalls()) >= wantComments
-			})
-
-			if got := tracker.stateUpdateCalls(); !stateUpdatesEqual(got, tt.wantUpdates) {
-				t.Fatalf("state updates = %#v, want %#v", got, tt.wantUpdates)
-			}
-			requests := tracker.fetchByStatesRequests()
-			if len(requests) == 0 || !stateListIncludes(requests[0], gate.DefaultPlanStop) {
-				t.Fatalf("FetchIssuesByStates requests = %#v, want Plan Review included", requests)
-			}
-			comments := tracker.commentCalls()
-			if len(tt.wantCommentFragments) == 0 {
-				if len(comments) != 0 {
-					t.Fatalf("comments = %#v, want none", comments)
-				}
-			} else {
-				if len(comments) != 1 {
-					t.Fatalf("comments = %#v, want one rework feedback comment", comments)
-				}
-				for _, fragment := range tt.wantCommentFragments {
-					if !strings.Contains(comments[0].body, fragment) {
-						t.Fatalf("comment %q missing %q", comments[0].body, fragment)
-					}
-				}
-			}
-		})
-	}
-}
-
-func TestRejectedPlanReworkDispatchesInPlanMode(t *testing.T) {
-	t.Parallel()
-
-	issue := testIssue("issue-plan-rework", "digitaldrywood/detent#526", gate.DefaultPlanStop)
-	issue.Comments = []connector.IssueComment{{
-		Body: "## Detent Plan Review\n\n- state: P1\n\n### Findings\n\n- Plan skips acceptance criteria.",
-		URL:  "https://github.test/comment/plan-review-p1",
-	}}
-	tracker := newFakeConnector(issue)
-	tracker.setStateIssues(issue)
-	runner := &staticRunner{
-		result: orchestrator.RunResult{
-			FinalState: orchestrator.FinalStateCompleted,
-			Output:     "## Revised Plan\n- Add acceptance criteria coverage\n",
-		},
-	}
-	orch, err := orchestrator.New(orchestrator.Config{
-		PollInterval:        5 * time.Millisecond,
-		MaxConcurrentAgents: 1,
-		Plan: gate.PlanConfig{
-			Enabled: true,
-			Review:  gate.PlanReviewAutomated,
-			Stop:    gate.DefaultPlanStop,
-		},
-		ActiveStates:           []string{"Todo", "In Progress", "Rework"},
-		ObservedStates:         []string{"Backlog", "Human Review", "Blocked"},
-		TerminalStates:         []string{"Done", "Cancelled"},
-		ContinuationRetryDelay: time.Millisecond,
-	}, orchestrator.Dependencies{
-		Connector: tracker,
-		Runner:    runner,
-	})
-	if err != nil {
-		t.Fatalf("New() error = %v", err)
-	}
-	stop := runOrchestrator(t, orch)
-	defer stop()
-
-	waitForState(t, orch, func(orchestrator.State) bool {
-		return len(runner.requests()) > 0
-	})
-
-	requests := runner.requests()
-	if got := requests[0].Mode; got != orchestrator.RunModePlan {
-		t.Fatalf("RunRequest.Mode = %q, want plan", got)
-	}
-}
-
 func TestRunRedispatchesInProgressIssueWithOpenPullRequestAfterRestart(t *testing.T) {
 	t.Parallel()
 
@@ -749,7 +484,7 @@ func testDrainStopsDispatchAndLetsRunningSessionFinish(t *testing.T, activeState
 
 	select {
 	case <-tracker.started:
-	case <-time.After(time.Second):
+	case <-t.Context().Done():
 		t.Fatal("discovery did not block while implementation was active")
 	}
 
@@ -880,7 +615,7 @@ func TestBeginDrainStopsPendingDispatchTick(t *testing.T) {
 
 			select {
 			case <-tracker.started:
-			case <-time.After(time.Second):
+			case <-t.Context().Done():
 				t.Fatal("dispatch tick did not reach pending tracker fetch")
 			}
 
@@ -965,10 +700,6 @@ func TestBeginDrainStopsPendingDispatchTick(t *testing.T) {
 }
 
 func TestWaitForDispatchQuiescedHonorsContext(t *testing.T) {
-	if testing.Short() {
-		t.Skip("real-time lifecycle and timeout integration")
-	}
-
 	t.Parallel()
 
 	issue := testIssue("issue-starting-shutdown", "digitaldrywood/detent#1546", "Todo")
@@ -1004,7 +735,7 @@ func TestWaitForDispatchQuiescedHonorsContext(t *testing.T) {
 
 	select {
 	case <-tracker.started:
-	case <-time.After(time.Second):
+	case <-t.Context().Done():
 		t.Fatal("dispatch startup did not reach blocking connector")
 	}
 
@@ -1035,10 +766,67 @@ func TestWaitForDispatchQuiescedHonorsContext(t *testing.T) {
 
 	select {
 	case <-runner.started:
-	case <-time.After(time.Second):
+	case <-t.Context().Done():
 		t.Fatal("admitted dispatch did not become visible after startup resumed")
 	}
 	close(runner.release)
+}
+
+func TestInterruptRunningCancelsActiveSessionWithoutDraining(t *testing.T) {
+	t.Parallel()
+
+	issue := testIssue("issue-interrupt", "example-org/example-project#42", "In Progress")
+	tracker := newFakeConnector(issue)
+	runner := newBlockingRunner()
+
+	orch, err := orchestrator.New(orchestrator.Config{
+		PollInterval:        5 * time.Millisecond,
+		MaxConcurrentAgents: 1,
+		ActiveStates:        []string{"In Progress"},
+		TerminalStates:      []string{"Done", "Cancelled", "Canceled", "Closed"},
+	}, orchestrator.Dependencies{
+		Connector: tracker,
+		Runner:    runner,
+	})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	stop := runOrchestrator(t, orch)
+
+	receiveRunRequest(t, runner.started)
+	waitForState(t, orch, func(state orchestrator.State) bool {
+		_, running := state.Running[issue.ID]
+		return running
+	})
+
+	canceledCtx, cancelNow := context.WithCancel(context.Background())
+	cancelNow()
+	if err := orch.InterruptRunning(canceledCtx, "runner.update_drain"); !errors.Is(err, context.Canceled) {
+		stop()
+		t.Fatalf("InterruptRunning(canceled) error = %v, want context.Canceled", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := orch.InterruptRunning(ctx, "runner.update_drain"); err != nil {
+		stop()
+		t.Fatalf("InterruptRunning() error = %v", err)
+	}
+
+	state, err := orch.State(context.Background())
+	if err != nil {
+		stop()
+		t.Fatalf("State() error = %v", err)
+	}
+	if state.Draining {
+		stop()
+		t.Fatal("State().Draining = true, want false")
+	}
+
+	stop()
+	if err := orch.InterruptRunning(context.Background(), "runner.update_drain"); !errors.Is(err, orchestrator.ErrStopped) {
+		t.Fatalf("InterruptRunning(stopped) error = %v, want ErrStopped", err)
+	}
 }
 
 func TestForceQuitInterruptsRunningSessionAndAbandonsClaim(t *testing.T) {
@@ -1099,8 +887,8 @@ func TestForceQuitInterruptsRunningSessionAndAbandonsClaim(t *testing.T) {
 	if _, ok := state.Claimed[issue.ID]; ok {
 		t.Fatalf("Claimed[%q] present after force quit", issue.ID)
 	}
-	if !tracker.hasSetField(issue.ID, "Lease", "") {
-		t.Fatalf("SetField(%q, Lease, empty) not recorded; calls = %#v", issue.ID, tracker.setFieldCalls())
+	if tracker.hasSetField(issue.ID, "Lease", "") {
+		t.Fatalf("cleanup cleared the tracker lease: %#v", tracker.setFieldCalls())
 	}
 }
 
@@ -1159,8 +947,8 @@ func TestDrainCompletionAbandonsClaim(t *testing.T) {
 	if _, ok := state.Retry[issue.ID]; ok {
 		t.Fatalf("Retry[%q] present after drain completion", issue.ID)
 	}
-	if !tracker.hasSetField(issue.ID, "Lease", "") {
-		t.Fatalf("SetField(%q, Lease, empty) not recorded; calls = %#v", issue.ID, tracker.setFieldCalls())
+	if tracker.hasSetField(issue.ID, "Lease", "") {
+		t.Fatalf("cleanup cleared the tracker lease: %#v", tracker.setFieldCalls())
 	}
 }
 
@@ -1371,108 +1159,124 @@ func TestStateReportsLiveAgentPoolCapacity(t *testing.T) {
 	}
 }
 
-func TestUpdateRuntimeSwapsConnectorBeforeNextTick(t *testing.T) {
+func TestUpdateRuntimeDispatchesWithoutWaitingForPoll(t *testing.T) {
 	t.Parallel()
-
-	issue := testIssue("issue-reload-connector", "digitaldrywood/detent#41", "Todo")
-	initialTracker := newFakeConnector()
-	reloadedTracker := newFakeConnector(issue)
-	runner := newBlockingRunner()
-
-	orch, err := orchestrator.New(orchestrator.Config{
-		PollInterval:        time.Hour,
-		MaxConcurrentAgents: 1,
-		ActiveStates:        []string{"Todo"},
-		TerminalStates:      []string{"Done"},
-	}, orchestrator.Dependencies{
-		Connector: initialTracker,
-		Runner:    runner,
-	})
-	if err != nil {
-		t.Fatalf("New() error = %v", err)
+	for _, test := range []struct {
+		name             string
+		activeStates     []string
+		intakeDisabled   bool
+		replaceConnector bool
+	}{
+		{name: "replace connector", activeStates: []string{"Todo"}, replaceConnector: true},
+		{name: "enable active lane", activeStates: []string{"In Progress"}},
+		{name: "resume local intake", activeStates: []string{"Todo"}, intakeDisabled: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				issue := testIssue("issue-reload-connector", "example-org/example-project#41", "Todo")
+				initialTracker := newFakeConnector(issue)
+				if test.replaceConnector {
+					initialTracker = newFakeConnector()
+				}
+				runner := newBlockingRunner()
+				orch, err := orchestrator.New(orchestrator.Config{
+					PollInterval:        time.Hour,
+					MaxConcurrentAgents: 1,
+					ActiveStates:        test.activeStates,
+					TerminalStates:      []string{"Done"},
+					LocalIntakeDisabled: test.intakeDisabled,
+				}, orchestrator.Dependencies{Connector: initialTracker, Runner: runner})
+				if err != nil {
+					t.Fatal(err)
+				}
+				stop := runOrchestrator(t, orch)
+				defer stop()
+				synctest.Wait()
+				select {
+				case request := <-runner.started:
+					t.Fatalf("unexpected run before runtime update = %#v", request)
+				default:
+				}
+				update := orchestrator.RuntimeUpdate{Config: orchestrator.Config{
+					PollInterval:        time.Hour,
+					MaxConcurrentAgents: 1,
+					ActiveStates:        []string{"Todo"},
+					TerminalStates:      []string{"Done"},
+				}}
+				if test.replaceConnector {
+					update.Connector = newFakeConnector(issue)
+				}
+				if err := orch.UpdateRuntime(t.Context(), update); err != nil {
+					t.Fatal(err)
+				}
+				synctest.Wait()
+				select {
+				case request := <-runner.started:
+					if request.Issue.ID != issue.ID {
+						t.Fatalf("RunRequest.Issue.ID = %q, want %q", request.Issue.ID, issue.ID)
+					}
+				default:
+					t.Fatal("runtime update postponed dispatch until the next poll")
+				}
+				close(runner.release)
+			})
+		})
 	}
-	stop := runOrchestrator(t, orch)
-	defer stop()
-
-	select {
-	case request := <-runner.started:
-		t.Fatalf("unexpected run before connector update = %#v", request)
-	default:
-	}
-
-	if err := orch.UpdateRuntime(t.Context(), orchestrator.RuntimeUpdate{
-		Config: orchestrator.Config{
-			PollInterval:        5 * time.Millisecond,
-			MaxConcurrentAgents: 1,
-			ActiveStates:        []string{"Todo"},
-			TerminalStates:      []string{"Done"},
-		},
-		Connector: reloadedTracker,
-	}); err != nil {
-		t.Fatalf("UpdateRuntime() error = %v", err)
-	}
-
-	request := receiveRunRequest(t, runner.started)
-	if request.Issue.ID != issue.ID {
-		t.Fatalf("RunRequest.Issue.ID = %q, want %q", request.Issue.ID, issue.ID)
-	}
-
-	close(runner.release)
 }
 
 func TestUpdateRuntimeClearsAuthHealthWhenConnectorHasNoReport(t *testing.T) {
 	t.Parallel()
-
-	failedAt := time.Now().Add(-time.Minute)
-	initialTracker := &authHealthConnector{
-		fakeConnector: newFakeConnector(),
-		health: connector.AuthHealth{
-			Status:      connector.AuthStatusStale,
-			LastError:   "github authentication failed: status 401",
-			LastErrorAt: failedAt,
-		},
-		ok: true,
-	}
-	reloadedTracker := &authHealthConnector{fakeConnector: newFakeConnector()}
-	orch, err := orchestrator.New(orchestrator.Config{
-		PollInterval:        5 * time.Millisecond,
-		MaxConcurrentAgents: 1,
-		ActiveStates:        []string{"Todo"},
-		TerminalStates:      []string{"Done"},
-	}, orchestrator.Dependencies{
-		Connector: initialTracker,
-		Runner:    &staticRunner{},
-	})
-	if err != nil {
-		t.Fatalf("New() error = %v", err)
-	}
-	stop := runOrchestrator(t, orch)
-	defer stop()
-
-	waitForState(t, orch, func(state orchestrator.State) bool {
-		return state.Auth.Status == connector.AuthStatusStale
-	})
-
-	updateCtx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
-	if err := orch.UpdateRuntime(updateCtx, orchestrator.RuntimeUpdate{
-		Config: orchestrator.Config{
+	synctest.Test(t, func(t *testing.T) {
+		failedAt := time.Now().Add(-time.Minute)
+		initialTracker := &authHealthConnector{
+			fakeConnector: newFakeConnector(),
+			health: connector.AuthHealth{
+				Status:      connector.AuthStatusStale,
+				LastError:   "github authentication failed: status 401",
+				LastErrorAt: failedAt,
+			},
+			ok: true,
+		}
+		reloadedTracker := &authHealthConnector{fakeConnector: newFakeConnector()}
+		orch, err := orchestrator.New(orchestrator.Config{
 			PollInterval:        5 * time.Millisecond,
 			MaxConcurrentAgents: 1,
 			ActiveStates:        []string{"Todo"},
 			TerminalStates:      []string{"Done"},
-		},
-		Connector: reloadedTracker,
-	}); err != nil {
-		t.Fatalf("UpdateRuntime() error = %v", err)
-	}
+		}, orchestrator.Dependencies{
+			Connector: initialTracker,
+			Runner:    &staticRunner{},
+		})
+		if err != nil {
+			t.Fatalf("New() error = %v", err)
+		}
+		stop := runOrchestrator(t, orch)
+		defer stop()
 
-	state := waitForState(t, orch, func(state orchestrator.State) bool {
-		return reloadedTracker.fetchCandidateCalls() > 0 && state.Auth == (connector.AuthHealth{})
+		waitForState(t, orch, func(state orchestrator.State) bool {
+			return state.Auth.Status == connector.AuthStatusStale
+		})
+
+		if err := orch.UpdateRuntime(t.Context(), orchestrator.RuntimeUpdate{
+			Config: orchestrator.Config{
+				PollInterval:        5 * time.Millisecond,
+				MaxConcurrentAgents: 1,
+				ActiveStates:        []string{"Todo"},
+				TerminalStates:      []string{"Done"},
+			},
+			Connector: reloadedTracker,
+		}); err != nil {
+			t.Fatalf("UpdateRuntime() error = %v", err)
+		}
+
+		state := waitForState(t, orch, func(state orchestrator.State) bool {
+			return reloadedTracker.fetchCandidateCalls() > 0 && state.Auth == (connector.AuthHealth{})
+		})
+		if state.Auth != (connector.AuthHealth{}) {
+			t.Fatalf("Auth = %#v, want cleared", state.Auth)
+		}
 	})
-	if state.Auth != (connector.AuthHealth{}) {
-		t.Fatalf("Auth = %#v, want cleared", state.Auth)
-	}
 }
 
 func TestRunDispatchesByPriorityBeforeStateRank(t *testing.T) {
@@ -1551,84 +1355,111 @@ func TestRunSchedulesRetryAfterRunnerPanic(t *testing.T) {
 	defer stop()
 
 	state := waitForState(t, orch, func(state orchestrator.State) bool { _, ok := state.Retry[issue.ID]; return ok })
-	if len(state.Blocked) != 0 || state.FailureBreaker.Active() {
+	if len(state.Blocked) != 0 {
 		t.Fatal("runner panic parked the issue or paused the project")
 	}
 }
 
-func TestRunPausesBackendAfterQuotaErrorWithoutBreakerStrike(t *testing.T) {
+func TestRunPausesMeteredBackendAfterQuotaErrorWithoutBreakerStrike(t *testing.T) {
 	t.Parallel()
 
-	now := time.Now().UTC()
-	resetAt := now.Add(44 * time.Minute)
-	issue := testIssue("issue-quota-exhausted", "digitaldrywood/detent#1142", "Todo")
-	tracker := newFakeConnector(issue)
-	backendBody := fmt.Sprintf(`{"type":"error","error":{"type":"usageLimitExceeded","resetAt":%d,"message":"usage limit reached"}}`, resetAt.Unix())
-	capacityErr := backendcapacity.NewError(
-		backendcapacity.Scope{BackendID: "codex", BackendKind: "codex", Provider: "openai"},
-		backendcapacity.Details{Kind: "usageLimitExceeded", Reason: "provider usage limit reached", ResetAt: &resetAt},
-		instantBackendError{body: backendBody},
-	)
-	runner := &staticRunner{err: capacityErr}
+	synctest.Test(t, func(t *testing.T) {
+		now := time.Now().UTC()
+		resetAt := now.Add(44 * time.Minute)
+		issue := testIssue("issue-quota-exhausted", "example-org/example-project#1", "Todo")
+		tracker := newFakeConnector(issue)
+		backendBody := fmt.Sprintf(`{"type":"error","error":{"type":"usageLimitExceeded","resetAt":%d,"message":"usage limit reached"}}`, resetAt.Unix())
+		capacityErr := backendcapacity.NewError(
+			backendcapacity.Scope{BackendID: "codex", BackendKind: "codex", Provider: "openai"},
+			backendcapacity.Details{Type: backendcapacity.ErrorTypeUsageLimit, Kind: "usageLimitExceeded", Reason: "provider usage limit reached", ResetAt: &resetAt},
+			instantBackendError{body: backendBody},
+		)
+		runner := &staticRunner{err: capacityErr}
 
-	orch, err := orchestrator.New(orchestrator.Config{
-		PollInterval:           time.Millisecond,
-		MaxConcurrentAgents:    1,
-		MaxRetryBackoff:        time.Hour,
-		FailureRetryBaseDelay:  time.Hour,
-		ActiveStates:           []string{"Todo", "In Progress"},
-		ObservedStates:         []string{"Blocked"},
-		TerminalStates:         []string{"Done", "Cancelled", "Canceled", "Closed"},
-		ContinuationRetryDelay: time.Second,
-	}, orchestrator.Dependencies{
-		Connector: tracker,
-		Runner:    runner,
+		orch, err := orchestrator.New(orchestrator.Config{
+			BillingMode:            workflowconfig.BillingModeMetered,
+			PollInterval:           time.Millisecond,
+			MaxConcurrentAgents:    1,
+			MaxRetryBackoff:        time.Hour,
+			FailureRetryBaseDelay:  time.Hour,
+			ActiveStates:           []string{"Todo", "In Progress"},
+			ObservedStates:         []string{"Blocked"},
+			TerminalStates:         []string{"Done", "Cancelled", "Canceled", "Closed"},
+			ContinuationRetryDelay: time.Second,
+		}, orchestrator.Dependencies{
+			Connector: tracker,
+			Runner:    runner,
+		})
+		if err != nil {
+			t.Fatalf("New() error = %v", err)
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan error, 1)
+		go func() { done <- orch.Run(ctx) }()
+		defer func() {
+			cancel()
+			if err := <-done; err != nil && !errors.Is(err, context.Canceled) {
+				t.Fatalf("Run() error = %v", err)
+			}
+		}()
+
+		synctest.Wait()
+		state, err := orch.State(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := state.Retry[issue.ID]; !ok {
+			t.Fatalf("Retry[%q] missing after quota error", issue.ID)
+		}
+		refresh, err := orch.RequestRefresh(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		state, err = orch.State(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		manual := state.Snapshot(time.Now()).Refresh.Manual
+		if manual == nil || manual.ID != refresh.RequestID || manual.CompletedAt == nil {
+			t.Fatal("manual refresh has not completed")
+		}
+
+		if got := runner.calls.Load(); got != 1 {
+			t.Fatalf("runner calls = %d, want one capacity probe", got)
+		}
+		if _, ok := state.Blocked[issue.ID]; ok {
+			t.Fatalf("Blocked[%q] present after quota error", issue.ID)
+		}
+		retry := state.Retry[issue.ID]
+		if retry.Issue.State != "Todo" {
+			t.Fatalf("Retry[%q].Issue.State = %q, want pre-probe Todo state", issue.ID, retry.Issue.State)
+		}
+		if retry.Attempt != 0 {
+			t.Fatalf("Retry[%q].Attempt = %d, want unchanged initial attempt", issue.ID, retry.Attempt)
+		}
+		scope := backendcapacity.Scope{BackendID: "codex", BackendKind: "codex", Provider: "openai"}
+		outage, ok := state.BackendOutages[scope.Key()]
+		if !ok {
+			t.Fatalf("BackendOutages[%q] missing after quota error", scope.Key())
+		}
+		if !outage.ResetAt.Equal(resetAt) || !outage.ResumeAt.Equal(resetAt.Add(5*time.Second)) {
+			t.Fatalf("provider window = reset %s resume %s, want reset %s resume %s", outage.ResetAt, outage.ResumeAt, resetAt, resetAt.Add(5*time.Second))
+		}
+		// Bounded probes can recover early after an external quota reset (#3638).
+		// The provider reset remains evidence, rather than delaying the first probe.
+		probeAt := outage.LastObservedAt.Add(5 * time.Minute)
+		if !outage.NextProbeAt.Equal(probeAt) {
+			t.Fatalf("NextProbeAt = %s, want bounded probe %s", outage.NextProbeAt, probeAt)
+		}
+		if !retry.DueAt.Equal(probeAt) {
+			t.Fatalf("Retry[%q].DueAt = %s, want bounded probe %s", issue.ID, retry.DueAt, probeAt)
+		}
+		updates := tracker.stateUpdateCalls()
+		if len(updates) < 2 || updates[len(updates)-1] != (stateUpdateCall{issueID: issue.ID, state: "Todo"}) {
+			t.Fatalf("state updates = %#v, want capacity probe restored to Todo", updates)
+		}
 	})
-	if err != nil {
-		t.Fatalf("New() error = %v", err)
-	}
-	stop := runOrchestrator(t, orch)
-	defer stop()
-
-	state := waitForState(t, orch, func(state orchestrator.State) bool {
-		_, ok := state.Retry[issue.ID]
-		return ok
-	})
-
-	if got := runner.calls.Load(); got != 1 {
-		t.Fatalf("runner calls = %d, want one capacity probe", got)
-	}
-	if _, ok := state.Blocked[issue.ID]; ok {
-		t.Fatalf("Blocked[%q] present after quota error", issue.ID)
-	}
-	retry := state.Retry[issue.ID]
-	if retry.Issue.State != "Todo" {
-		t.Fatalf("Retry[%q].Issue.State = %q, want pre-probe Todo state", issue.ID, retry.Issue.State)
-	}
-	if retry.Attempt != 0 {
-		t.Fatalf("Retry[%q].Attempt = %d, want unchanged initial attempt", issue.ID, retry.Attempt)
-	}
-	scope := backendcapacity.Scope{BackendID: "codex", BackendKind: "codex", Provider: "openai"}
-	outage, ok := state.BackendOutages[scope.Key()]
-	if !ok {
-		t.Fatalf("BackendOutages[%q] missing after quota error", scope.Key())
-	}
-	if !outage.ResetAt.Equal(resetAt) || !outage.ResumeAt.Equal(resetAt.Add(5*time.Second)) {
-		t.Fatalf("provider window = reset %s resume %s, want reset %s resume %s", outage.ResetAt, outage.ResumeAt, resetAt, resetAt.Add(5*time.Second))
-	}
-	// Bounded probes can recover early after an external quota reset (#3638).
-	// The provider reset remains evidence, rather than delaying the first probe.
-	probeAt := outage.LastObservedAt.Add(5 * time.Minute)
-	if !outage.NextProbeAt.Equal(probeAt) {
-		t.Fatalf("NextProbeAt = %s, want bounded probe %s", outage.NextProbeAt, probeAt)
-	}
-	if !retry.DueAt.Equal(probeAt) {
-		t.Fatalf("Retry[%q].DueAt = %s, want bounded probe %s", issue.ID, retry.DueAt, probeAt)
-	}
-	updates := tracker.stateUpdateCalls()
-	if len(updates) < 2 || updates[len(updates)-1] != (stateUpdateCall{issueID: issue.ID, state: "Todo"}) {
-		t.Fatalf("state updates = %#v, want capacity probe restored to Todo", updates)
-	}
 }
 
 func TestRunRedispatchesDueRetryWithExistingClaim(t *testing.T) {
@@ -1811,49 +1642,50 @@ func TestRunReapsTerminalWorkspacesOnStartupSweep(t *testing.T) {
 
 func TestRunReapsIdleObservedWorkspacesWithoutTouchingActiveIssues(t *testing.T) {
 	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		now := time.Now()
+		staleAt := now.Add(-2 * time.Hour)
+		recentAt := now.Add(-5 * time.Minute)
+		idle := testIssue("issue-review", "digitaldrywood/detent#81", "Human Review")
+		idle.StageUpdatedAt = &staleAt
+		recent := testIssue("issue-blocked", "digitaldrywood/detent#82", "Blocked")
+		recent.StageUpdatedAt = &recentAt
+		active := testIssue("issue-active", "digitaldrywood/detent#83", "In Progress")
+		active.StageUpdatedAt = &staleAt
 
-	now := time.Now()
-	staleAt := now.Add(-2 * time.Hour)
-	recentAt := now.Add(-5 * time.Minute)
-	idle := testIssue("issue-review", "digitaldrywood/detent#81", "Human Review")
-	idle.StageUpdatedAt = &staleAt
-	recent := testIssue("issue-blocked", "digitaldrywood/detent#82", "Blocked")
-	recent.StageUpdatedAt = &recentAt
-	active := testIssue("issue-active", "digitaldrywood/detent#83", "In Progress")
-	active.StageUpdatedAt = &staleAt
+		reaper := &fakeWorkspaceReaper{result: orchestrator.WorkspaceReapResult{Worktrees: 1}}
+		tracker := newFakeConnector()
+		tracker.setStateIssues(idle, recent, active)
 
-	reaper := &fakeWorkspaceReaper{result: orchestrator.WorkspaceReapResult{Worktrees: 1}}
-	tracker := newFakeConnector()
-	tracker.setStateIssues(idle, recent, active)
+		orch, err := orchestrator.New(orchestrator.Config{
+			PollInterval:                  time.Hour,
+			MaxConcurrentAgents:           1,
+			ActiveStates:                  []string{"Todo", "In Progress", "Rework"},
+			TerminalStates:                []string{"Done"},
+			ObservedStates:                []string{"Human Review", "Blocked", "In Progress"},
+			WorkspaceCleanupIdleTTL:       time.Hour,
+			WorkspaceCleanupSweepInterval: time.Hour,
+		}, orchestrator.Dependencies{
+			Connector:       tracker,
+			Runner:          &staticRunner{},
+			WorkspaceReaper: reaper,
+		})
+		if err != nil {
+			t.Fatalf("New() error = %v", err)
+		}
+		stop := runOrchestrator(t, orch)
+		defer stop()
 
-	orch, err := orchestrator.New(orchestrator.Config{
-		PollInterval:                  time.Hour,
-		MaxConcurrentAgents:           1,
-		ActiveStates:                  []string{"Todo", "In Progress", "Rework"},
-		TerminalStates:                []string{"Done"},
-		ObservedStates:                []string{"Human Review", "Blocked", "In Progress"},
-		WorkspaceCleanupIdleTTL:       time.Hour,
-		WorkspaceCleanupSweepInterval: time.Hour,
-	}, orchestrator.Dependencies{
-		Connector:       tracker,
-		Runner:          &staticRunner{},
-		WorkspaceReaper: reaper,
+		reaped := waitForWorkspaceReaps(t, reaper, 1)
+		if reaped[0].ID != idle.ID {
+			t.Fatalf("reaped issue ID = %q, want %q", reaped[0].ID, idle.ID)
+		}
+
+		synctest.Wait()
+		if got := reaper.reapedIssues(); len(got) != 1 {
+			t.Fatalf("reaped issues = %#v, want only idle issue", got)
+		}
 	})
-	if err != nil {
-		t.Fatalf("New() error = %v", err)
-	}
-	stop := runOrchestrator(t, orch)
-	defer stop()
-
-	reaped := waitForWorkspaceReaps(t, reaper, 1)
-	if reaped[0].ID != idle.ID {
-		t.Fatalf("reaped issue ID = %q, want %q", reaped[0].ID, idle.ID)
-	}
-
-	time.Sleep(25 * time.Millisecond)
-	if got := reaper.reapedIssues(); len(got) != 1 {
-		t.Fatalf("reaped issues = %#v, want only idle issue", got)
-	}
 }
 
 func TestRunRetriesTransientStartupCleanupFetchAndDispatchesCandidate(t *testing.T) {
@@ -2270,6 +2102,7 @@ func TestRunDispatchesOperatorMovedIssue(t *testing.T) {
 			}
 			if tt.to == "Blocked" {
 				move.Reason = "operator_move"
+				move.Attribution = provenance.Attribution{Origin: provenance.OriginHuman, Basis: provenance.BasisAuthenticatedHuman}
 			}
 			if tt.foreign {
 				move.Tracker = newFakeConnector(issue)
@@ -2811,75 +2644,58 @@ func runOrchestrator(t *testing.T, orch *orchestrator.Orchestrator) func() {
 func waitForState(t *testing.T, orch *orchestrator.Orchestrator, ready func(orchestrator.State) bool) orchestrator.State {
 	t.Helper()
 
-	return waitForStateWithin(t, orch, time.Second, ready)
+	return waitForStateContext(t, t.Context(), orch, ready)
 }
 
 func waitForStateWithin(t *testing.T, orch *orchestrator.Orchestrator, timeout time.Duration, ready func(orchestrator.State) bool) orchestrator.State {
 	t.Helper()
 
-	deadline := time.NewTimer(timeout)
-	defer deadline.Stop()
-	ticker := time.NewTicker(time.Millisecond)
-	defer ticker.Stop()
-	var lastState orchestrator.State
-	var lastErr error
-	for {
-		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
-		state, err := orch.State(ctx)
-		cancel()
-		lastState = state
-		lastErr = err
-		if err == nil && ready(state) {
-			return state
-		}
+	ctx, cancel := context.WithTimeout(t.Context(), timeout)
+	defer cancel()
+	return waitForStateContext(t, ctx, orch, ready)
+}
 
-		select {
-		case <-deadline.C:
-			t.Fatalf(
-				"timed out waiting for orchestrator state; last_state=%#v event_history=%#v last_error=%v",
-				lastState,
-				lastState.RecentEvents,
-				lastErr,
-			)
-		case <-ticker.C:
+func waitForStateContext(t *testing.T, ctx context.Context, orch *orchestrator.Orchestrator, ready func(orchestrator.State) bool) orchestrator.State {
+	t.Helper()
+
+	ctx = testenv.WaitContext(t, ctx)
+	var result orchestrator.State
+	testenv.WaitUntil(t, ctx, func() error {
+		stateCtx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+		state, err := orch.State(stateCtx)
+		cancel()
+		if err != nil {
+			return fmt.Errorf("waiting for orchestrator state: %w; last_state=%#v event_history=%#v", err, state, state.RecentEvents)
 		}
-	}
+		if !ready(state) {
+			return fmt.Errorf("waiting for orchestrator state: condition not met; last_state=%#v event_history=%#v", state, state.RecentEvents)
+		}
+		result = state
+		return nil
+	})
+	return result
 }
 
 func waitForFetchCalls(t *testing.T, tracker *fakeConnector, want int) {
 	t.Helper()
 
-	deadline := time.After(time.Second)
-	for {
-		if tracker.fetchCandidateCalls() >= want {
-			return
+	testenv.WaitUntil(t, t.Context(), func() error {
+		if got := tracker.fetchCandidateCalls(); got < want {
+			return fmt.Errorf("waiting for %d FetchCandidateIssues() calls; got %d", want, got)
 		}
-
-		select {
-		case <-deadline:
-			t.Fatalf("timed out waiting for %d FetchCandidateIssues() calls; got %d", want, tracker.fetchCandidateCalls())
-		default:
-			time.Sleep(time.Millisecond)
-		}
-	}
+		return nil
+	})
 }
 
 func waitForFetchByStatesCalls(t *testing.T, tracker *fakeConnector, want int) {
 	t.Helper()
 
-	deadline := time.After(time.Second)
-	for {
-		if tracker.fetchByStatesCalls() >= want {
-			return
+	testenv.WaitUntil(t, t.Context(), func() error {
+		if got := tracker.fetchByStatesCalls(); got < want {
+			return fmt.Errorf("waiting for %d FetchIssuesByStates() calls; got %d", want, got)
 		}
-
-		select {
-		case <-deadline:
-			t.Fatalf("timed out waiting for %d FetchIssuesByStates() calls; got %d", want, tracker.fetchByStatesCalls())
-		default:
-			time.Sleep(time.Millisecond)
-		}
-	}
+		return nil
+	})
 }
 
 func stateRequestsContain(requests [][]string, want []string) bool {
@@ -2936,20 +2752,6 @@ func rankedTestIssue(issue connector.Issue, priority int, createdAt time.Time) c
 	issue.Priority = &priority
 	issue.CreatedAt = &createdAt
 	return issue
-}
-
-type planReviewFeedbackConnector struct {
-	*fakeConnector
-	release chan struct{}
-}
-
-func (c *planReviewFeedbackConnector) CreateComment(ctx context.Context, issueID string, body string) error {
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-c.release:
-		return c.fakeConnector.CreateComment(ctx, issueID, body)
-	}
 }
 
 type fakeConnector struct {
@@ -3294,6 +3096,37 @@ func (c *fakeConnector) SetField(_ context.Context, issueID string, field string
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
+	c.setFieldLocked(issueID, field, value)
+	return nil
+}
+
+func (c *fakeConnector) CompareAndRenewClaimLease(ctx context.Context, observed connector.Issue, ownerField, leaseField string, renewedAt, expiresAt time.Time) (bool, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if !time.Now().Before(expiresAt) {
+		return false, nil
+	}
+	for _, issue := range c.candidates {
+		if issue.ID != observed.ID {
+			continue
+		}
+		sameOwner := issue.AssigneeID == observed.AssigneeID && slices.Equal(issue.Assignees, observed.Assignees)
+		if ownerField != "" {
+			sameOwner = issue.Fields[ownerField] == observed.Fields[ownerField]
+		}
+		if !sameOwner || issue.Fields[leaseField] != observed.Fields[leaseField] {
+			return false, nil
+		}
+		c.setFieldLocked(issue.ID, leaseField, renewedAt.Format(time.RFC3339Nano))
+		return true, nil
+	}
+	return false, nil
+}
+
+func (c *fakeConnector) setFieldLocked(issueID, field, value string) {
 	c.setFields = append(c.setFields, setFieldCall{issueID: issueID, field: field, value: value})
 	for i := range c.candidates {
 		if c.candidates[i].ID != issueID {
@@ -3313,7 +3146,6 @@ func (c *fakeConnector) SetField(_ context.Context, issueID string, field string
 		}
 		c.stateIssues[i].Fields[field] = value
 	}
-	return nil
 }
 
 func (c *fakeConnector) hasSetField(issueID string, field string, value string) bool {
@@ -3488,40 +3320,29 @@ func (c *fakeConnector) setCandidatePullRequest(issueID string, pullRequest *con
 func waitForStateUpdate(t *testing.T, tracker *fakeConnector, want stateUpdateCall) {
 	t.Helper()
 
-	deadline := time.After(time.Second)
-	for {
-		for _, got := range tracker.stateUpdateCalls() {
+	testenv.WaitUntil(t, t.Context(), func() error {
+		calls := tracker.stateUpdateCalls()
+		for _, got := range calls {
 			if got == want {
-				return
+				return nil
 			}
 		}
-
-		select {
-		case <-deadline:
-			t.Fatalf("timed out waiting for state update %#v; got %#v", want, tracker.stateUpdateCalls())
-		default:
-			time.Sleep(time.Millisecond)
-		}
-	}
+		return fmt.Errorf("waiting for state update %#v; got %#v", want, calls)
+	})
 }
 
 func waitForWorkflowMetricEvents(t *testing.T, recorder *workflowMetricsRecorder, want int) []store.WorkflowPhaseEvent {
 	t.Helper()
 
-	deadline := time.After(time.Second)
-	for {
-		events := recorder.snapshot()
-		if len(events) >= want {
-			return events
+	var events []store.WorkflowPhaseEvent
+	testenv.WaitUntil(t, t.Context(), func() error {
+		events = recorder.snapshot()
+		if len(events) < want {
+			return fmt.Errorf("waiting for %d workflow metric events; got %#v", want, events)
 		}
-
-		select {
-		case <-deadline:
-			t.Fatalf("timed out waiting for %d workflow metric events; got %#v", want, events)
-		default:
-			time.Sleep(time.Millisecond)
-		}
-	}
+		return nil
+	})
+	return events
 }
 
 func stateUpdateCallsContainInOrder(got []stateUpdateCall, want []stateUpdateCall) bool {
@@ -3554,18 +3375,6 @@ func labelListContains(labels []string, want string) bool {
 		}
 	}
 	return false
-}
-
-func stateUpdatesEqual(got []stateUpdateCall, want []stateUpdateCall) bool {
-	if len(got) != len(want) {
-		return false
-	}
-	for i := range want {
-		if got[i] != want[i] {
-			return false
-		}
-	}
-	return true
 }
 
 func stateListIncludes(states []string, want string) bool {
@@ -3790,7 +3599,7 @@ func (c *parallelFetchConnector) waitCandidateStarted(t *testing.T) {
 
 	select {
 	case <-c.candidateStarted:
-	case <-time.After(time.Second):
+	case <-t.Context().Done():
 		t.Fatal("timed out waiting for candidate fetch to start")
 	}
 }
@@ -3800,7 +3609,7 @@ func (c *parallelFetchConnector) waitStatusStarted(t *testing.T) {
 
 	select {
 	case <-c.statusStarted:
-	case <-time.After(time.Second):
+	case <-t.Context().Done():
 		t.Fatal("timed out waiting for observed status fetch to start")
 	}
 }
@@ -3812,19 +3621,14 @@ func (c *parallelFetchConnector) releaseFetches() {
 }
 
 type staticRunner struct {
-	calls      atomic.Int64
-	requestMu  sync.Mutex
-	requestLog []orchestrator.RunRequest
-	result     orchestrator.RunResult
-	err        error
-	onRun      func(orchestrator.RunRequest)
+	calls  atomic.Int64
+	result orchestrator.RunResult
+	err    error
+	onRun  func(orchestrator.RunRequest)
 }
 
 func (r *staticRunner) Run(_ context.Context, request orchestrator.RunRequest) (orchestrator.RunResult, error) {
 	r.calls.Add(1)
-	r.requestMu.Lock()
-	r.requestLog = append(r.requestLog, request)
-	r.requestMu.Unlock()
 	if r.onRun != nil {
 		r.onRun(request)
 	}
@@ -3845,13 +3649,6 @@ func (e instantBackendError) BackendErrorBody() string {
 
 func (e instantBackendError) BackendErrorMessage() string {
 	return "model rejected"
-}
-
-func (r *staticRunner) requests() []orchestrator.RunRequest {
-	r.requestMu.Lock()
-	defer r.requestMu.Unlock()
-
-	return append([]orchestrator.RunRequest(nil), r.requestLog...)
 }
 
 type fakeWorkspaceReaper struct {

@@ -10,12 +10,33 @@ import (
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/attachment"
+	"github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/policy"
 	"github.com/digitaldrywood/detent/internal/securityaudit"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
+
+type ValidatorArchive struct {
+	OrganizationID tracker.OrganizationID   `json:"organization_id"`
+	ProjectID      tracker.ProjectID        `json:"project_id"`
+	WorkItemID     tracker.NativeWorkItemID `json:"work_item_id"`
+	ChangeID       string                   `json:"change_id"`
+	VersionID      string                   `json:"version_id"`
+	Review         tracker.ReviewChange     `json:"review"`
+}
+
+type ValidatorArchiveReference struct {
+	SHA256        string `json:"sha256"`
+	BindingID     string `json:"binding_id,omitempty"`
+	ContentSHA256 string `json:"content_sha256"`
+}
+
+type ReviewSubmission struct {
+	tracker.ReviewChange
+	ValidatorArchive *ValidatorArchiveReference `json:"validator_archive,omitempty"`
+}
 
 func PolicyID(rules tracker.ChangeReviewPolicy) string {
 	rules.ID = ""
@@ -45,8 +66,10 @@ func ValidReference(value string) bool {
 	return slices.Contains([]string{"https", "s3", "gs"}, u.Scheme) && u.Host != "" && u.User == nil && u.RawQuery == "" && u.Fragment == ""
 }
 
+const MaxArtifacts = 64
+
 func ValidateArtifacts(artifacts []tracker.ChangeArtifact) error {
-	if len(artifacts) > 64 {
+	if len(artifacts) > MaxArtifacts {
 		return errors.New("at most 64 artifact references are permitted")
 	}
 	for _, artifact := range artifacts {
@@ -82,14 +105,25 @@ func ValidateVisualArtifacts(artifacts []tracker.ChangeArtifact, organization, p
 }
 
 func ValidatePolicy(rules tracker.ChangeReviewPolicy, approved policy.Descriptor) error {
+	return validatePolicy(rules, CompatibilityPolicyOf(approved))
+}
+
+func validatePolicy(rules tracker.ChangeReviewPolicy, approved CompatibilityPolicy) error {
 	if rules.PolicyID != approved.ID || len(rules.RequiredChecks) > 256 || len(rules.RequiredChecks) < approved.Gates.RequiredChecks {
 		return errors.New("review policy must match the approved repository policy and required check floor")
 	}
 	if approved.Gates.Kind == "human_review" && !rules.RequireReview {
 		return errors.New("repository human review cannot be disabled")
 	}
+	return ValidateChecks(rules.RequiredChecks)
+}
+
+func ValidateChecks(checks []tracker.ChangeCheckSpec) error {
+	if len(checks) > 256 {
+		return errors.New("at most 256 required checks are permitted")
+	}
 	names := map[string]bool{}
-	for _, check := range rules.RequiredChecks {
+	for _, check := range checks {
 		if strings.TrimSpace(check.Name) == "" || len(check.Name) > 128 || names[check.Name] || check.PrincipalID == "" || len(check.PrincipalID) > 128 || strings.TrimSpace(check.WorkflowID) == "" || len(check.WorkflowID) > 256 || !ValidHash(check.WorkflowSHA256, 64) || !slices.Contains([]string{"customer", "independent"}, check.Source) || check.MaxAgeSeconds < 60 || check.MaxAgeSeconds > 7*24*60*60 {
 			return errors.New("checks require unique names, pinned principals and workflows, explicit source, and freshness from 60 seconds to 7 days")
 		}
@@ -121,14 +155,60 @@ func ValidateResult(version tracker.ChangeVersion, result tracker.ChangeCheckRes
 }
 
 func Summarize(detail tracker.ChangeDetail, policyID, reviewPolicyID string, now time.Time) tracker.ChangeSummary {
-	return summarize(detail, policyID, reviewPolicyID, now, false)
+	return summarize(detail, policyID, reviewPolicyID, now, false, nil)
 }
 
 func SummarizeCurrentVersion(detail tracker.ChangeDetail, policyID, reviewPolicyID string, now time.Time, priorApproval bool) tracker.ChangeSummary {
-	return summarize(detail, policyID, reviewPolicyID, now, priorApproval)
+	return summarize(detail, policyID, reviewPolicyID, now, priorApproval, nil)
+}
+
+func SummarizeCurrentVersionWithAuditDispositions(detail tracker.ChangeDetail, policyID, reviewPolicyID string, now time.Time, priorApproval bool, dispositions map[int64][]securityaudit.Disposition) tracker.ChangeSummary {
+	return summarize(detail, policyID, reviewPolicyID, now, priorApproval, dispositions)
+}
+
+type CompatibilityGates struct {
+	LandingMode          string
+	Kind                 string
+	LandingCommandDigest string
+	GitHubCIDigest       string
+	PlanReview           string
+	AutomatedReview      string
+	RequiredChecks       int
+	Validator            bool
+	SecurityAudit        bool
+	HumanReview          bool
+	PlanEnabled          bool
+	GitHubPullRequest    bool
+}
+
+type CompatibilityPolicy struct {
+	ID    string
+	Gates CompatibilityGates
+}
+
+type CompatibilityVersion struct {
+	PolicyID     string
+	Policy       CompatibilityPolicy
+	ReviewPolicy tracker.ChangeReviewPolicy
+}
+
+func CompatibilityPolicyOf(descriptor policy.Descriptor) CompatibilityPolicy {
+	g := descriptor.Gates
+	return CompatibilityPolicy{ID: descriptor.ID, Gates: CompatibilityGates{
+		LandingMode: g.LandingMode, Kind: g.Kind, LandingCommandDigest: g.LandingCommandDigest, GitHubCIDigest: g.GitHubCIDigest,
+		PlanReview: g.PlanReview, AutomatedReview: g.AutomatedReview, RequiredChecks: g.RequiredChecks, Validator: g.Validator,
+		SecurityAudit: g.SecurityAudit, HumanReview: g.HumanReview, PlanEnabled: g.PlanEnabled, GitHubPullRequest: g.GitHubPullRequest,
+	}}
 }
 
 func CurrentPolicyIdentities(version *tracker.ChangeVersion, approved policy.Descriptor, rules tracker.ChangeReviewPolicy) (string, string) {
+	if version == nil {
+		return CompatiblePolicyIdentities(nil, CompatibilityPolicyOf(approved), rules)
+	}
+	return CompatiblePolicyIdentities(&CompatibilityVersion{PolicyID: version.PolicyID, Policy: CompatibilityPolicyOf(version.Policy), ReviewPolicy: version.ReviewPolicy}, CompatibilityPolicyOf(approved), rules)
+}
+
+func CompatiblePolicyIdentities(version *CompatibilityVersion, approved CompatibilityPolicy, rules tracker.ChangeReviewPolicy) (string, string) {
 	policyID, reviewID := approved.ID, rules.ID
 	if version == nil {
 		return policyID, reviewID
@@ -138,16 +218,20 @@ func CurrentPolicyIdentities(version *tracker.ChangeVersion, approved policy.Des
 	}
 	rules.PolicyID = policyID
 	if version.PolicyID != version.Policy.ID || version.ReviewPolicy.ID == "" ||
-		policyID != "" && reviewID == "" || ValidatePolicy(rules, approved) != nil {
+		policyID != "" && reviewID == "" || validatePolicy(rules, approved) != nil {
 		return policyID, reviewID
 	}
 	if policyID != "" && !gatesSatisfied(version.Policy.Gates, approved.Gates) ||
 		rules.RequireReview && !version.ReviewPolicy.RequireReview {
 		return policyID, reviewID
 	}
+	prior := make(map[string][]tracker.ChangeCheckSpec, len(version.ReviewPolicy.RequiredChecks))
+	for _, check := range version.ReviewPolicy.RequiredChecks {
+		prior[check.Name] = append(prior[check.Name], check)
+	}
 	for _, check := range rules.RequiredChecks {
-		if !slices.ContainsFunc(version.ReviewPolicy.RequiredChecks, func(prior tracker.ChangeCheckSpec) bool {
-			return prior.Name == check.Name && prior.PrincipalID == check.PrincipalID &&
+		if !slices.ContainsFunc(prior[check.Name], func(prior tracker.ChangeCheckSpec) bool {
+			return prior.PrincipalID == check.PrincipalID &&
 				prior.WorkflowID == check.WorkflowID && prior.WorkflowSHA256 == check.WorkflowSHA256 &&
 				prior.Source == check.Source && prior.MaxAgeSeconds <= check.MaxAgeSeconds
 		}) {
@@ -157,7 +241,7 @@ func CurrentPolicyIdentities(version *tracker.ChangeVersion, approved policy.Des
 	return version.PolicyID, version.ReviewPolicy.ID
 }
 
-func gatesSatisfied(version, current policy.Gates) bool {
+func gatesSatisfied(version, current CompatibilityGates) bool {
 	if current.Validator && !version.Validator || current.SecurityAudit && !version.SecurityAudit ||
 		current.HumanReview && !version.HumanReview || current.PlanEnabled && !version.PlanEnabled ||
 		current.GitHubPullRequest && !version.GitHubPullRequest ||
@@ -172,7 +256,7 @@ func gatesSatisfied(version, current policy.Gates) bool {
 	return !current.PlanEnabled || current.PlanReview == "" || current.PlanReview == version.PlanReview || current.PlanReview == gate.PlanReviewBoth
 }
 
-func summarize(detail tracker.ChangeDetail, policyID, reviewPolicyID string, now time.Time, priorApproval bool) tracker.ChangeSummary {
+func summarize(detail tracker.ChangeDetail, policyID, reviewPolicyID string, now time.Time, priorApproval bool, dispositions map[int64][]securityaudit.Disposition) tracker.ChangeSummary {
 	summary := tracker.ChangeSummary{NativeReview: "pending", ExternalReview: "not_linked", Checks: "missing", Status: "draft", Messages: []string{}}
 	var current *tracker.ChangeVersion
 	for i := range detail.Versions {
@@ -201,6 +285,10 @@ func summarize(detail tracker.ChangeDetail, policyID, reviewPolicyID string, now
 	if !current.ReviewPolicy.RequireReview {
 		summary.NativeReview = "not_required"
 	}
+	summary.SecurityAudit = "pending"
+	if !current.Policy.Gates.SecurityAudit {
+		summary.SecurityAudit = "not_required"
+	}
 	auditBlocked := false
 	auditPassed := !current.Policy.Gates.SecurityAudit
 	validatorPassed := !current.Policy.Gates.Validator
@@ -209,16 +297,29 @@ func summarize(detail tracker.ChangeDetail, policyID, reviewPolicyID string, now
 	staleApproval := priorApproval
 	for _, review := range detail.Reviews {
 		if review.SecurityAudit != nil {
-			if review.VersionID == current.ID && review.Decision == "changes_requested" {
-				auditBlocked = true
-			}
-			if review.SecurityAudit.Landing {
-				continue
-			}
 			if review.VersionID == current.ID {
 				run := review.SecurityAudit.Run
-				evaluation := securityaudit.Evaluate(run, nil, securityaudit.Key{ProjectID: string(detail.Change.ProjectID), Repository: current.Repository, PRNumber: run.PRNumber, BaseSHA: current.BaseSHA, HeadSHA: current.HeadSHA}, "", []string{"none"})
-				auditPassed = evaluation.Allowed && review.Decision == "approved"
+				key := securityaudit.Key{ProjectID: string(detail.Change.ProjectID), Repository: current.Repository, PRNumber: run.PRNumber, BaseSHA: current.BaseSHA, HeadSHA: current.HeadSHA}
+				evaluation := securityaudit.Evaluate(run, nil, key, "", []string{"none"})
+				allowed := evaluation.Allowed && review.Decision == "approved"
+				if values := dispositions[run.ID]; len(values) > 0 {
+					workflow, err := config.ApplyNativePolicy(config.Workflow{Config: config.Default()}, current.Policy)
+					allowed = false
+					if err == nil {
+						matched := make([]securityaudit.Disposition, 0, len(values))
+						for _, value := range values {
+							if value.AuditRunID == run.ID {
+								matched = append(matched, value)
+							}
+						}
+						evaluation = securityaudit.Evaluate(run, matched, key, securityaudit.ServiceIdentity(string(detail.Change.ProjectID)), workflow.Config.Gate.SecurityAudit.BlockOn)
+						allowed = evaluation.Allowed
+					}
+				}
+				auditBlocked = auditBlocked || review.Decision == "changes_requested" && !allowed
+				if !review.SecurityAudit.Landing {
+					auditPassed = allowed
+				}
 			}
 			continue
 		}
@@ -283,6 +384,9 @@ func summarize(detail tracker.ChangeDetail, policyID, reviewPolicyID string, now
 			summary.Checks = "missing"
 		}
 	}
+	if current.Policy.Gates.SecurityAudit && !auditBlocked && auditPassed && policyID == current.PolicyID && reviewPolicyID == current.ReviewPolicy.ID {
+		summary.SecurityAudit = "passed"
+	}
 	checksSatisfied := slices.Contains([]string{"success", "not_required"}, summary.Checks)
 	if !checksSatisfied {
 		summary.Messages = append(summary.Messages, "Current version checks are "+summary.Checks+". Missing or stale evidence does not pass review.")
@@ -322,6 +426,7 @@ func ReviewState(detail tracker.ChangeDetail, versionID, headSHA string) connect
 		}
 	}
 	sourceRework, validatorRework, auditRework := false, false, false
+	var unsatisfiableCriteria []string
 	for _, review := range detail.Reviews {
 		if review.VersionID != versionID {
 			continue
@@ -330,12 +435,17 @@ func ReviewState(detail tracker.ChangeDetail, versionID, headSHA string) connect
 		case review.ImplementationReview != nil:
 			sourceRework = review.ImplementationReview.Verdict != gate.ValidatorVerdictPass
 		case review.Validator != nil:
-			validatorRework = review.Validator.Verdict != gate.ValidatorVerdictPass
+			unsatisfiableCriteria = nil
+			if review.Validator.Verdict == gate.ValidatorVerdictWait {
+				unsatisfiableCriteria = review.Validator.UnsatisfiableCriteria()
+			}
+			validatorRework = review.Validator.Verdict != gate.ValidatorVerdictPass && len(unsatisfiableCriteria) == 0
 		case review.SecurityAudit != nil:
-			auditRework = auditRework || review.Decision == "changes_requested"
+			auditRework = auditRework || review.Decision == "changes_requested" && detail.Summary.SecurityAudit != "passed" && detail.Summary.Status != "landed"
 		}
 	}
 	result.ChangesRequested = result.ChangesRequested || sourceRework || validatorRework || auditRework
-	result.Reviewed = (detail.Summary.Status == "reviewed" || detail.Summary.Status == "landed") && !result.ChangesRequested
+	result.UnsatisfiableCriteria = unsatisfiableCriteria
+	result.Reviewed = (detail.Summary.Status == "reviewed" || detail.Summary.Status == "landed") && !result.ChangesRequested && !result.CriteriaWait()
 	return result
 }

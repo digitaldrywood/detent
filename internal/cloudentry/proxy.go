@@ -21,15 +21,23 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/auth"
 	"github.com/digitaldrywood/detent/internal/cloudassert"
-	"github.com/digitaldrywood/detent/internal/hubserver"
-	"github.com/digitaldrywood/detent/internal/mcp"
-	"github.com/digitaldrywood/detent/internal/operatortool"
+	"github.com/digitaldrywood/detent/internal/cloudentry/oauth"
+	"github.com/digitaldrywood/detent/internal/cloudentry/socket"
+	"github.com/digitaldrywood/detent/internal/entryauthority"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
 var strippedRequestHeaders = []string{
 	"Cookie", "Forwarded", "X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto", "X-Forwarded-Port",
 	"X-Real-Ip", "X-Original-Url", "X-Rewrite-Url", "X-Original-Forwarded-For", cloudassert.Header,
+}
+
+func (s *Service) tenantRequestBudget() time.Duration {
+	if s.config.tenantRequestBudget > 0 {
+		return s.config.tenantRequestBudget
+	}
+	return entryauthority.DefaultTenantRequestBudget
 }
 
 func (s *Service) tenantTransport(organization Organization) (http.RoundTripper, error) {
@@ -42,9 +50,9 @@ func (s *Service) tenantTransport(organization Organization) (http.RoundTripper,
 		return nil, errors.New("tenant endpoint is invalid")
 	}
 	path := strings.TrimPrefix(organization.Endpoint, "unix:")
-	transport := &http.Transport{MaxIdleConnsPerHost: 16, IdleConnTimeout: time.Minute, ResponseHeaderTimeout: 30 * time.Second, DisableCompression: true,
+	transport := &http.Transport{MaxIdleConnsPerHost: 16, IdleConnTimeout: time.Minute, ResponseHeaderTimeout: max(s.tenantRequestBudget(), tracker.NativeLongPollRequestBudget), DisableCompression: true,
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-			if err := verifyPrivateSocket(path); err != nil {
+			if err := socket.Verify(path); err != nil {
 				return nil, err
 			}
 			var dialer net.Dialer
@@ -55,18 +63,6 @@ func (s *Service) tenantTransport(organization Organization) (http.RoundTripper,
 		return stored, nil
 	}
 	return transport, nil
-}
-
-func (s *Service) claims(organization Organization, kind, method, path string, body []byte) (cloudassert.Claims, error) {
-	id, err := cloudassert.NewID()
-	if err != nil {
-		return cloudassert.Claims{}, err
-	}
-	now := s.config.now()
-	return cloudassert.Claims{
-		OrganizationSlug: organization.Slug, Issuer: s.config.Issuer, Audience: organization.ID, Generation: organization.Generation, Kind: kind,
-		Method: method, Path: path, BodyDigest: cloudassert.BodyDigest(body), IssuedAt: now, ExpiresAt: now.Add(assertionLifetime), ID: id,
-	}, nil
 }
 
 func (s *Service) browserFailure(c echo.Context, organization string, status int) error {
@@ -131,7 +127,7 @@ func (s *Service) browserClaims(c echo.Context, organization Organization, claim
 	ctx := c.Request().Context()
 	session, err := s.storedSession(c)
 	if err != nil {
-		return http.StatusUnauthorized, "", err
+		return entryAuthStatus(err, http.StatusUnauthorized), "", err
 	}
 	method := c.Request().Method
 	if method != http.MethodGet && method != http.MethodHead && method != http.MethodOptions && !s.sameOrigin(c) {
@@ -139,13 +135,17 @@ func (s *Service) browserClaims(c echo.Context, organization Organization, claim
 	}
 	authorized, err := s.auth.authorization(ctx, session, organization.ID)
 	if err != nil {
-		return http.StatusUnauthorized, "", err
+		return entryAuthStatus(err, http.StatusUnauthorized), "", err
+	}
+	role, err := s.readPlatformRole(ctx, session.Email)
+	if err != nil {
+		return http.StatusServiceUnavailable, "", err
 	}
 	subject, email := session.Subject, session.Email
 	if authorized.Support {
-		if !s.supportActor(ctx, session.Email) || authorized.EffectiveEmail == "" {
+		if (role != "admin" && role != "support") || authorized.EffectiveEmail == "" {
 			s.dropAuthorization(ctx, authorized)
-			return http.StatusForbidden, "", errNoSession
+			return http.StatusForbidden, "", ErrNoSession
 		}
 		subject, email = authorized.Identity.Subject, authorized.EffectiveEmail
 	}
@@ -156,10 +156,10 @@ func (s *Service) browserClaims(c echo.Context, organization Organization, claim
 	switch {
 	case access.Subject != subject || access.SessionID != authorized.Identity.SessionID || !strings.EqualFold(access.SupportActor, authorized.Identity.SupportActor):
 		s.dropAuthorization(ctx, authorized)
-		return http.StatusUnauthorized, verification, errNoSession
+		return http.StatusUnauthorized, verification, ErrNoSession
 	case access.OrganizationID != organization.ProviderID || !auth.ValidOrganizationRole(access.Role):
 		s.dropAuthorization(ctx, authorized)
-		return http.StatusForbidden, verification, errNoSession
+		return http.StatusForbidden, verification, ErrNoSession
 	}
 	identity := authorized.Identity
 	claims.Kind = cloudassert.KindBrowser
@@ -168,7 +168,7 @@ func (s *Service) browserClaims(c echo.Context, organization Organization, claim
 	claims.SessionCreatedAt, claims.SessionExpiresAt = identity.CreatedAt, identity.ExpiresAt
 	claims.Role, claims.AccessExpiresAt = access.Role, access.ExpiresAt
 	if !authorized.Support {
-		claims.PlatformRole = s.platformRole(ctx, email)
+		claims.PlatformRole = role
 	}
 	claims.Binding, claims.CSRF = authorized.Binding, cloudassert.CSRFToken(session.CSRFSecret, organization.ID)
 	return http.StatusOK, verification, nil
@@ -181,61 +181,80 @@ func (s *Service) browserClaims(c echo.Context, organization Organization, claim
 // is dropped; an unreachable provider is a transient 503.
 func (s *Service) verifiedAccess(ctx context.Context, authorized authorization) (auth.HostedAccess, string, int, error) {
 	tokens, err := s.auth.tokens(authorized)
+	if err != nil && entryAuthStatus(err, http.StatusUnauthorized) == http.StatusServiceUnavailable {
+		return auth.HostedAccess{}, verificationToken, http.StatusServiceUnavailable, err
+	}
 	if err != nil || tokens.AccessToken == "" || tokens.RefreshToken == "" {
 		s.dropAuthorization(ctx, authorized)
-		return auth.HostedAccess{}, verificationToken, http.StatusUnauthorized, errNoSession
+		return auth.HostedAccess{}, verificationToken, http.StatusUnauthorized, ErrNoSession
 	}
 	access, err := s.config.Provider.VerifyAccess(ctx, tokens.AccessToken)
 	if err == nil {
 		return access, verificationToken, http.StatusOK, nil
 	}
-	if auth.HostedIdentityReason(err) == auth.HostedReasonProviderUnavailable {
+	if entryAuthStatus(err, http.StatusUnauthorized) == http.StatusServiceUnavailable {
 		return auth.HostedAccess{}, verificationToken, http.StatusServiceUnavailable, err
 	}
 	if !errors.Is(err, auth.ErrAccessExpired) {
 		s.dropAuthorization(ctx, authorized)
-		return auth.HostedAccess{}, verificationToken, http.StatusUnauthorized, errNoSession
+		return auth.HostedAccess{}, verificationToken, http.StatusUnauthorized, ErrNoSession
 	}
-	unlock := s.refreshes.lock(authorized.Binding)
+	unlock := s.refreshes.Lock(authorized.Binding)
 	defer unlock()
 	current, err := s.auth.authorizationByBinding(ctx, authorized.Binding)
 	if err != nil {
-		return auth.HostedAccess{}, verificationRefreshed, http.StatusUnauthorized, errNoSession
+		return auth.HostedAccess{}, verificationRefreshed, entryAuthStatus(err, http.StatusUnauthorized), err
 	}
 	if tokens, err = s.auth.tokens(current); err != nil {
+		if entryAuthStatus(err, http.StatusUnauthorized) == http.StatusServiceUnavailable {
+			return auth.HostedAccess{}, verificationRefreshed, http.StatusServiceUnavailable, err
+		}
 		s.dropAuthorization(ctx, authorized)
-		return auth.HostedAccess{}, verificationRefreshed, http.StatusUnauthorized, errNoSession
+		return auth.HostedAccess{}, verificationRefreshed, http.StatusUnauthorized, ErrNoSession
 	}
 	if access, err := s.config.Provider.VerifyAccess(ctx, tokens.AccessToken); err == nil {
 		return access, verificationRefreshed, http.StatusOK, nil
+	} else if entryAuthStatus(err, http.StatusUnauthorized) == http.StatusServiceUnavailable {
+		return auth.HostedAccess{}, verificationRefreshed, http.StatusServiceUnavailable, err
+	} else if !errors.Is(err, auth.ErrAccessExpired) {
+		s.dropAuthorization(ctx, authorized)
+		return auth.HostedAccess{}, verificationRefreshed, http.StatusUnauthorized, ErrNoSession
 	}
 	// The redeemed refresh token is spent, so the rotated pair is persisted
 	// even if the browser gives up on this request.
 	detached, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()
 	access, rotated, err := s.config.Provider.RefreshAccess(detached, tokens.RefreshToken, current.Identity.OrganizationID)
-	if auth.HostedIdentityReason(err) == auth.HostedReasonProviderUnavailable {
+	if err != nil && entryAuthStatus(err, http.StatusUnauthorized) == http.StatusServiceUnavailable {
 		if rotated.RefreshToken != "" {
-			if err := s.auth.storeTokens(detached, authorized.Binding, rotated); err != nil {
+			if err := s.auth.storeTokens(detached, authorized.Binding, rotated, tokens); err != nil {
 				s.config.Logger.WarnContext(ctx, "shared entry could not store rotated tokens", "organization", authorized.Organization)
 			}
 		}
 		return auth.HostedAccess{}, verificationRefreshed, http.StatusServiceUnavailable, err
 	}
 	if err != nil {
-		if latest, lookupErr := s.auth.authorizationByBinding(detached, authorized.Binding); lookupErr == nil && latest.sealedRefresh != current.sealedRefresh {
+		latest, lookupErr := s.auth.authorizationByBinding(detached, authorized.Binding)
+		if lookupErr != nil && entryAuthStatus(lookupErr, http.StatusUnauthorized) == http.StatusServiceUnavailable {
+			return auth.HostedAccess{}, verificationRefreshed, http.StatusServiceUnavailable, lookupErr
+		}
+		if lookupErr == nil && latest.sealedRefresh != current.sealedRefresh {
 			if latestTokens, openErr := s.auth.tokens(latest); openErr == nil {
 				if access, verifyErr := s.config.Provider.VerifyAccess(detached, latestTokens.AccessToken); verifyErr == nil {
 					return access, verificationRefreshed, http.StatusOK, nil
+				} else if entryAuthStatus(verifyErr, http.StatusUnauthorized) == http.StatusServiceUnavailable {
+					return auth.HostedAccess{}, verificationRefreshed, http.StatusServiceUnavailable, verifyErr
 				}
+			} else if entryAuthStatus(openErr, http.StatusUnauthorized) == http.StatusServiceUnavailable {
+				return auth.HostedAccess{}, verificationRefreshed, http.StatusServiceUnavailable, openErr
 			}
 		}
 		s.config.Logger.InfoContext(ctx, "shared entry token refresh rejected", "organization", authorized.Organization, "reason", auth.HostedIdentityReason(err))
 		s.dropAuthorization(detached, authorized)
-		return auth.HostedAccess{}, verificationRefreshed, http.StatusUnauthorized, errNoSession
+		return auth.HostedAccess{}, verificationRefreshed, http.StatusUnauthorized, ErrNoSession
 	}
-	if err := s.auth.storeTokens(detached, authorized.Binding, rotated); err != nil {
-		return auth.HostedAccess{}, verificationRefreshed, http.StatusUnauthorized, errNoSession
+	if err := s.auth.storeTokens(detached, authorized.Binding, rotated, tokens); err != nil {
+		return auth.HostedAccess{}, verificationRefreshed, entryAuthStatus(err, http.StatusUnauthorized), err
 	}
 	return access, verificationRefreshed, http.StatusOK, nil
 }
@@ -256,6 +275,70 @@ func (s *Service) logProxied(c echo.Context, organization, verification string, 
 	s.config.Logger.InfoContext(request.Context(), "shared entry proxied request", fields...)
 }
 
+func (s *Service) admitLargeBodyCaller(c echo.Context, organization Organization, started time.Time) (string, bool, bool, error) {
+	request := c.Request()
+	ctx := request.Context()
+	if request.Header.Get(echo.HeaderAuthorization) != "" {
+		hash, err := keyBearer(c)
+		if err != nil {
+			if strings.HasSuffix(request.URL.Path, "/mcp") {
+				return "", false, true, s.oauthChallenge(c)
+			}
+			return "", false, true, keyError(c, err)
+		}
+		var key accessKey
+		if strings.HasSuffix(request.URL.Path, "/mcp") {
+			key, err = s.ActiveMCPKey(ctx, hash)
+			_, token, _ := strings.Cut(request.Header.Get(echo.HeaderAuthorization), " ")
+			if entryAuthStatus(err, http.StatusUnauthorized) != http.StatusServiceUnavailable && (errors.Is(err, sql.ErrNoRows) || errors.Is(err, ErrNoSession)) && strings.HasPrefix(token, oauth.AccessPrefix) {
+				return "", false, true, s.oauthChallenge(c)
+			}
+		} else {
+			key, err = s.ActiveCLIKey(ctx, hash)
+		}
+		if err != nil && (entryAuthStatus(err, http.StatusUnauthorized) == http.StatusServiceUnavailable || !errors.Is(err, sql.ErrNoRows)) {
+			return "", false, true, keyError(c, err)
+		}
+		if err == nil {
+			if _, err := s.keyClaims(ctx, key, organization, request.Method, request.URL.RequestURI(), nil); err != nil {
+				return "", false, true, keyError(c, err)
+			}
+			return organization.ID + ":key:" + key.ID, true, false, nil
+		}
+		_, bearer, _ := strings.Cut(request.Header.Get(echo.HeaderAuthorization), " ")
+		preflightClaims, claimErr := s.claims(organization, cloudassert.KindMachine, http.MethodGet, "/organizations/"+organization.ID+"/api/v2/capabilities", nil)
+		if claimErr != nil {
+			return "", false, true, c.JSON(http.StatusServiceUnavailable, map[string]string{"code": "unavailable", "message": "Service is temporarily unavailable"})
+		}
+		preflightClaims.Preflight = true
+		status, responseBody, callErr := s.signedCall(ctx, organization, preflightClaims, nil, bearer)
+		if callErr != nil {
+			s.config.Logger.WarnContext(ctx, "shared entry machine auth preflight failed", "organization", organization.ID, "error", callErr)
+			return "", false, true, c.JSON(http.StatusBadGateway, map[string]string{"code": "tenant_unavailable", "message": "The organization is temporarily unavailable"})
+		}
+		if status != http.StatusOK && status != http.StatusForbidden {
+			if len(responseBody) > 0 {
+				return "", false, true, c.Blob(status, echo.MIMEApplicationJSON, responseBody)
+			}
+			return "", false, true, c.NoContent(status)
+		}
+		return organization.ID + ":machine:" + hash, false, false, nil
+	}
+	var probe cloudassert.Claims
+	status, verified, err := s.browserClaims(c, organization, &probe)
+	if err != nil {
+		defer s.logProxied(c, organization.ID, verified, started)
+		if c.Get("readable_url") == true {
+			return "", false, true, s.readableSignIn(c, organization, status)
+		}
+		if status == http.StatusUnauthorized && strings.HasSuffix(request.URL.Path, "/mcp") {
+			return "", false, true, s.oauthChallenge(c)
+		}
+		return "", false, true, s.browserFailure(c, organization.ID, status)
+	}
+	return organization.ID + ":browser:" + probe.Subject, false, false, nil
+}
+
 func (s *Service) proxy(c echo.Context) error {
 	started := time.Now()
 	request := c.Request()
@@ -263,17 +346,37 @@ func (s *Service) proxy(c echo.Context) error {
 	if strings.Contains(request.URL.Path, "/attachment-metadata") {
 		return c.JSON(http.StatusNotFound, map[string]string{"code": "not_found", "message": "Resource was not found"})
 	}
-	organization, err := s.readyOrganization(ctx, c.Param("organization"))
-	if err != nil {
+	organization, err := s.registry.Organization(ctx, c.Param("organization"))
+	if err != nil || organization.State != "ready" {
+		if err != nil && entryAuthStatus(err, http.StatusNotFound) == http.StatusServiceUnavailable {
+			return c.NoContent(http.StatusServiceUnavailable)
+		}
 		if c.Get("readable_url") == true {
 			return readableNotFound(c)
 		}
-		if pending, lookupErr := s.registry.Organization(ctx, c.Param("organization")); lookupErr == nil && pending.Managed && (pending.State == "requested" || pending.State == "allocating" || pending.State == "failed") && request.Method == http.MethodGet && !strings.HasPrefix(request.URL.Path, "/api/") {
-			return c.Redirect(http.StatusSeeOther, "/organizations/"+pending.ID+"/provisioning")
+		if err == nil && organization.Managed && (organization.State == "requested" || organization.State == "allocating" || organization.State == "failed") && request.Method == http.MethodGet && !strings.HasPrefix(request.URL.Path, "/api/") {
+			return c.Redirect(http.StatusSeeOther, "/organizations/"+organization.ID+"/provisioning")
 		}
 		return c.JSON(http.StatusNotFound, map[string]string{"code": "not_found", "message": "Resource was not found"})
 	}
-	limit := hubserver.SharedEntryRequestBodyLimit(request.Method, request.URL.Path)
+	limit := hubapi.SharedEntryRequestBodyLimit(request.Method, request.URL.Path)
+	largeBody := hubapi.LargeBodyRequest(request.Method, request.URL.Path, request.ContentLength)
+	if !largeBody && limit > cloudassert.MaxBodyBytes {
+		limit = cloudassert.MaxBodyBytes
+	}
+	var earlyKey bool
+	if largeBody {
+		caller, isKey, handled, err := s.admitLargeBodyCaller(c, organization, started)
+		if handled {
+			return err
+		}
+		earlyKey = isKey
+		release, ok := s.largeBodies.Acquire(caller)
+		if !ok {
+			return c.JSON(http.StatusServiceUnavailable, map[string]string{"code": "large_body_busy", "message": "Large request body admission is busy; retry the request"})
+		}
+		defer release()
+	}
 	body, err := io.ReadAll(io.LimitReader(request.Body, limit+1))
 	if err != nil {
 		return c.JSON(http.StatusBadRequest, map[string]string{"code": "invalid_request", "message": "Request body could not be read"})
@@ -296,16 +399,19 @@ func (s *Service) proxy(c echo.Context) error {
 		}
 		var key accessKey
 		if strings.HasSuffix(request.URL.Path, "/mcp") {
-			key, err = s.activeMCPKey(ctx, hash)
+			key, err = s.ActiveMCPKey(ctx, hash)
 			_, token, _ := strings.Cut(request.Header.Get(echo.HeaderAuthorization), " ")
-			if (errors.Is(err, sql.ErrNoRows) || errors.Is(err, errNoSession)) && strings.HasPrefix(token, oauthAccessPrefix) {
+			if entryAuthStatus(err, http.StatusUnauthorized) != http.StatusServiceUnavailable && (errors.Is(err, sql.ErrNoRows) || errors.Is(err, ErrNoSession)) && strings.HasPrefix(token, oauth.AccessPrefix) {
 				return s.oauthChallenge(c)
 			}
 		} else {
-			key, err = s.activeAccessKey(ctx, hash)
+			key, err = s.ActiveCLIKey(ctx, hash)
 		}
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		if err != nil && (entryAuthStatus(err, http.StatusUnauthorized) == http.StatusServiceUnavailable || !errors.Is(err, sql.ErrNoRows)) {
 			return keyError(c, err)
+		}
+		if err != nil && earlyKey {
+			return keyError(c, ErrNoSession)
 		}
 		if err == nil {
 			claims, err = s.keyClaims(ctx, key, organization, request.Method, request.URL.RequestURI(), body)
@@ -344,7 +450,7 @@ func (s *Service) proxy(c echo.Context) error {
 		}
 		body = replacement
 		claims.BodyDigest = cloudassert.BodyDigest(body)
-		claims.IssuedAt = s.config.now()
+		claims.IssuedAt = s.config.Now()
 		claims.ExpiresAt = claims.IssuedAt.Add(assertionLifetime)
 	}
 	authorized := time.Since(started)
@@ -360,7 +466,7 @@ func (s *Service) proxy(c echo.Context) error {
 	if err != nil {
 		return c.JSON(http.StatusServiceUnavailable, map[string]string{"code": "unavailable", "message": "Service is temporarily unavailable"})
 	}
-	transport, err := s.config.transport(organization)
+	transport, err := s.config.Transport(organization)
 	if err != nil {
 		s.config.Logger.WarnContext(ctx, "shared entry tenant transport unavailable", "organization", organization.ID, "error", err)
 		if wantsHTMLNavigation(c) {
@@ -408,7 +514,7 @@ func (s *Service) proxy(c echo.Context) error {
 				if err := json.Unmarshal(raw, &rename); err != nil {
 					return err
 				}
-				if _, err := s.registry.store.db.ExecContext(c.Request().Context(), "UPDATE organizations SET name=?, updated_at=? WHERE id=?", strings.TrimSpace(rename.Name), formatTime(s.registry.now()), organization.ID); err != nil {
+				if _, err := s.registry.store.db.ExecContext(c.Request().Context(), "UPDATE platform.organizations SET name=$1, updated_at=$2 WHERE id=$3", strings.TrimSpace(rename.Name), formatTime(s.registry.now()), organization.ID); err != nil {
 					return err
 				}
 			}
@@ -450,99 +556,6 @@ func (s *Service) proxy(c echo.Context) error {
 	}
 	proxy.ServeHTTP(c.Response(), request)
 	return nil
-}
-
-func (s *Service) serviceRequest(ctx context.Context, organization Organization, path string, payload any, identity func(*cloudassert.Claims)) (int, error) {
-	status, _, err := s.serviceCall(ctx, organization, path, payload, identity)
-	return status, err
-}
-
-func (s *Service) serviceCall(ctx context.Context, organization Organization, path string, payload any, identity func(*cloudassert.Claims)) (int, []byte, error) {
-	body, err := json.Marshal(payload)
-	if err != nil {
-		return 0, nil, err
-	}
-	claims, err := s.claims(organization, cloudassert.KindService, http.MethodPost, path, body)
-	if err != nil {
-		return 0, nil, err
-	}
-	if identity != nil {
-		identity(&claims)
-	}
-	return s.signedCall(ctx, organization, claims, body, "")
-}
-
-// tenantCallResponseLimit bounds a tenant answer the entry reads itself. An
-// answer past it is an error, never a truncated body that fails to decode.
-const tenantCallResponseLimit = 64 << 10
-
-func (s *Service) machineCall(ctx context.Context, organization Organization, method, path string, body []byte, bearer string) (int, []byte, error) {
-	claims, err := s.claims(organization, cloudassert.KindMachine, method, path, body)
-	if err != nil {
-		return 0, nil, err
-	}
-	return s.signedCall(ctx, organization, claims, body, bearer)
-}
-
-func (s *Service) signedCall(ctx context.Context, organization Organization, claims cloudassert.Claims, body []byte, bearer string) (int, []byte, error) {
-	return s.signedCallCSRF(ctx, organization, claims, body, bearer, "")
-}
-
-func (s *Service) signedCallCSRF(ctx context.Context, organization Organization, claims cloudassert.Claims, body []byte, bearer, csrf string) (int, []byte, error) {
-	assertion, err := cloudassert.Sign(s.config.SigningKey, claims)
-	if err != nil {
-		return 0, nil, err
-	}
-	transport, err := s.config.transport(organization)
-	if err != nil {
-		return 0, nil, err
-	}
-	request, err := http.NewRequestWithContext(ctx, claims.Method, "http://tenant"+claims.Path, bytes.NewReader(body))
-	if err != nil {
-		return 0, nil, err
-	}
-	if body != nil {
-		request.Header.Set("Content-Type", "application/json")
-	}
-	if bearer != "" {
-		request.Header.Set(echo.HeaderAuthorization, "Bearer "+bearer)
-	}
-	request.Header.Set(cloudassert.Header, assertion)
-	if csrf != "" {
-		request.Header.Set("X-CSRF-Token", csrf)
-	}
-	timeout := 15 * time.Second
-	if claims.Path == "/internal/v1/diff-bodies/vacuum" {
-		timeout = 5 * time.Minute
-	}
-	response, err := (&http.Client{Transport: transport, Timeout: timeout}).Do(request)
-	if err != nil {
-		return 0, nil, err
-	}
-	defer response.Body.Close()
-	limit := int64(tenantCallResponseLimit)
-	if claims.Path == "/internal/v1/keys/catalog" || claims.Path == "/internal/v1/keys/call" {
-		limit = mcp.MaxHTTPResponseBytes
-	}
-	if claims.Path == "/internal/v1/keys/call" {
-		var call struct {
-			Name string `json:"name"`
-		}
-		if json.Unmarshal(body, &call) == nil {
-			limit = max(limit, int64(operatortool.ResultByteLimit(call.Name)))
-		}
-	}
-	if claims.Path == "/internal/v1/diff-bodies/batch" {
-		limit = 6*tracker.MaxDiffPatchBytes + (1 << 20)
-	}
-	raw, err := io.ReadAll(io.LimitReader(response.Body, limit+1))
-	if err != nil {
-		return 0, nil, err
-	}
-	if int64(len(raw)) > limit {
-		return 0, nil, fmt.Errorf("tenant %s %s response exceeds %d bytes", request.Method, request.URL.Path, limit)
-	}
-	return response.StatusCode, raw, nil
 }
 
 func (s *Service) acceptInvitation(ctx context.Context, organization Organization, subject, email, providerSession, token string) error {

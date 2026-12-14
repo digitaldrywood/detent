@@ -24,6 +24,7 @@ import type { Resource } from "../../src/app/account/useResource.ts";
 import { subscribeProjectEvents } from "../../src/app/work/lib/projectEvents.ts";
 import { HealthFindingsProvider, useHealthFindings } from "../../src/app/diagnostics/healthFindings.tsx";
 import { useSidebarFindings } from "../../src/app/adapters/sidebarFindings.ts";
+import { WorkApiError } from "../../src/app/work/lib/workHttp.ts";
 import { resetUpdateCheckState } from "../../src/app/adapters/detentUpdates.ts";
 import * as settings from "../../src/hooks/useSettings.ts";
 import { setReleaseNotesUnread } from "../../src/app/account/releaseNotes.ts";
@@ -463,6 +464,8 @@ it("shares findings snapshots across rerenders and refreshes only the project na
 });
 
 it("retains successful findings and recovers a failed project on its next named invalidation", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  vi.spyOn(Math, "random").mockReturnValue(0);
   vi.stubGlobal("EventSource", Source);
   const projects = ["p1", "p2"].map((id) => ({ id, name: id, can_write: true }));
   let fail = true;
@@ -475,9 +478,12 @@ it("retains successful findings and recovers a failed project on its next named 
   await act(async () => {});
   expect(hook.result.current.error).toBe(true);
   fail = false;
-  await act(async () => Source.instances[1]!.dispatchEvent(new MessageEvent("health.findings", {
-    data: JSON.stringify({ entity_id: "f", entity_revision: 2 }), lastEventId: "12",
-  })));
+  await act(async () => {
+    Source.instances[1]!.dispatchEvent(new MessageEvent("health.findings", {
+      data: JSON.stringify({ entity_id: "f", entity_revision: 2 }), lastEventId: "12",
+    }));
+    await vi.advanceTimersByTimeAsync(500);
+  });
   expect(hook.result.current.error).toBe(false);
   expect(hook.result.current.read?.last_tick_at).toBe("2026-10-06T10:00:00Z");
   expect(mocks.listHealthFindings.mock.calls.map(([id]) => id)).toEqual(["p1", "p2", "p2"]);
@@ -653,10 +659,11 @@ it("shares project events while reading every page, filtering and resolving find
   const project = finding("hf_project", "project", "p1", 9);
   let resolved = false;
   mocks.listHealthFindings.mockImplementation(async (id, cursor) => {
-    if (resolved) return { items: [], last_tick_at: null };
-    if (id === "p2") return { items: [runner], last_tick_at: null };
-    if (cursor) return { items: [project], last_tick_at: null };
-    return { items: [item, runner, finding("hf_watch", "project", "p1", 8, "watch"), finding("hf_closed", "project", "p1", 7, "attention", "2026-10-06T12:00:00Z")], next_cursor: "page2", last_tick_at: null };
+    const tick = "2026-10-06T12:00:00Z";
+    if (resolved) return { items: [], last_tick_at: tick };
+    if (id === "p2") return { items: [runner], last_tick_at: tick };
+    if (cursor) return { items: [project], last_tick_at: tick };
+    return { items: [item, runner, finding("hf_watch", "project", "p1", 8, "watch"), finding("hf_closed", "project", "p1", 7, "attention", "2026-10-06T12:00:00Z")], next_cursor: "page2", last_tick_at: tick };
   });
   mocks.getWorkItem.mockResolvedValue({ number: 550, title: "Open findings" });
   const onActivity = vi.fn();
@@ -708,6 +715,66 @@ it("discards an older response after a live refresh", async () => {
   expect(mocks.listHealthFindings).toHaveBeenCalledTimes(2);
   await act(async () => finish({ items: [{ id: "stale", class: "flow", summary: "Flow attention", next_action: "Check flow", subject: { kind: "project", id: "p1" }, opened_at: "2026-10-06T00:00:00Z", severity: "attention", resolved_at: null }], last_tick_at: null }));
   expect(result.current).toEqual([]);
+});
+
+it("reads each finding's work item label once across findings updates and aborts the read on unmount", async () => {
+  vi.stubGlobal("EventSource", Source);
+  const finding = (id: string, item: string) => ({ id, class: "flow", summary: "Flow attention", next_action: "Check flow", subject: { kind: "work_item", id: item, project_id: "p1" }, opened_at: "2026-10-06T10:00:00Z", severity: "attention", resolved_at: null });
+  let items = [finding("hf_1", "wi_1"), finding("hf_2", "wi_2"), finding("hf_3", "wi_2")];
+  let tick = 0;
+  mocks.listHealthFindings.mockImplementation(async () => ({ items, last_tick_at: `2026-10-06T10:${String(tick).padStart(2, "0")}:00Z` }));
+  const signals: AbortSignal[] = [];
+  mocks.getWorkItem.mockImplementation((_project: string, id: string, signal: AbortSignal) => {
+    signals.push(signal);
+    if (id === "wi_5") return Promise.reject(new WorkApiError({ status: 503, code: "unavailable", message: "Unavailable" }));
+    return id === "wi_4" ? new Promise(() => {}) : Promise.resolve({ number: Number(id.slice(3)), title: `Item ${id}` });
+  });
+  const projects = [{ id: "p1", name: "Example project", can_write: true }];
+  const { result, unmount } = renderHook(() => useSidebarFindings(projects), { wrapper: ({ children }) => <HealthFindingsProvider projects={projects}>{children}</HealthFindingsProvider> });
+  await waitFor(() => expect(result.current.map((f) => f.label)).toEqual(["#1 Item wi_1", "#2 Item wi_2", "#2 Item wi_2"]));
+  expect(mocks.getWorkItem).toHaveBeenCalledTimes(2);
+  for (let update = 0; update < 3; update++) {
+    tick++;
+    const reads = mocks.listHealthFindings.mock.calls.length;
+    await act(async () => Source.instances[0]!.dispatchEvent(new MessageEvent("health.findings", { data: "new-tick" })));
+    await waitFor(() => expect(mocks.listHealthFindings.mock.calls.length).toBeGreaterThan(reads));
+    await act(async () => {});
+  }
+  expect(mocks.getWorkItem).toHaveBeenCalledTimes(2);
+  items = [...items, finding("hf_4", "wi_3")];
+  tick++;
+  await act(async () => Source.instances[0]!.dispatchEvent(new MessageEvent("health.findings", { data: "new-tick" })));
+  await waitFor(() => expect(result.current.map((f) => f.label)).toContain("#3 Item wi_3"));
+  expect(mocks.getWorkItem).toHaveBeenCalledTimes(3);
+  expect(mocks.getWorkItem).toHaveBeenLastCalledWith("p1", "wi_3", expect.any(AbortSignal));
+  vi.spyOn(Math, "random").mockReturnValue(0);
+  let now = Date.parse("2026-10-06T11:00:00Z");
+  vi.spyOn(Date, "now").mockImplementation(() => now);
+  const publishUpdate = async () => {
+    tick++;
+    const reads = mocks.listHealthFindings.mock.calls.length;
+    await act(async () => Source.instances[0]!.dispatchEvent(new MessageEvent("health.findings", { data: "new-tick" })));
+    await waitFor(() => expect(mocks.listHealthFindings.mock.calls.length).toBeGreaterThan(reads));
+    await act(async () => {});
+  };
+  items = [...items, finding("hf_6", "wi_5")];
+  await publishUpdate();
+  await waitFor(() => expect(result.current.map((f) => f.label)).toContain("wi_5"));
+  expect(mocks.getWorkItem).toHaveBeenCalledTimes(4);
+  await publishUpdate();
+  await publishUpdate();
+  expect(mocks.getWorkItem).toHaveBeenCalledTimes(4);
+  now += 500;
+  await publishUpdate();
+  expect(mocks.getWorkItem).toHaveBeenCalledTimes(5);
+  expect(mocks.getWorkItem).toHaveBeenLastCalledWith("p1", "wi_5", expect.any(AbortSignal));
+  items = [...items, finding("hf_5", "wi_4")];
+  tick++;
+  await act(async () => Source.instances[0]!.dispatchEvent(new MessageEvent("health.findings", { data: "new-tick" })));
+  await waitFor(() => expect(mocks.getWorkItem).toHaveBeenCalledTimes(6));
+  expect(signals.at(-1)!.aborted).toBe(false);
+  unmount();
+  expect(signals.at(-1)!.aborted).toBe(true);
 });
 
 
@@ -787,7 +854,6 @@ it("shows the first unready setup step for the active project and hides setup on
       { name: "Runner", state: "ready", detail: "" },
       { name: "Repository", state: "ready", detail: "" },
       { name: "Checkout", state: "action_required", detail: "" },
-      { name: "Run files", state: "ready", detail: "" },
     ],
   };
   const integration = readyResource({ checkout_repository: "example-org/example-project" } as ProjectIntegration);
@@ -797,9 +863,23 @@ it("shows the first unready setup step for the active project and hides setup on
     </ProjectSetupContext.Provider>
   </SidebarDataProvider>;
   const mounted = render(view(false));
-  const setup = screen.getByRole("button", { name: "Setup 3 of 4" });
+  const setup = screen.getByRole("button", { name: "Setup 3 of 3" });
   fireEvent.click(setup);
   expect(onNavigate).toHaveBeenCalledWith("/projects/proj_example/setup");
   mounted.rerender(view(true));
   expect(screen.queryByRole("button", { name: /^Setup/ })).toBeNull();
+});
+
+it("updates sidebar project counts live from SidebarDataProvider counts on non-work routes", async () => {
+  useUiStateStore.setState({ sidebarProjectWorkingSetKeys: PROJECTS.map(sidebarProjectScopeKey) });
+  const harness = await renderSidebar({}, { path: "/diagnostics" });
+  harness.setCounts({ proj_alpha: { running: 2, blocked: 1 }, proj_beta: { running: 0, blocked: 0 } });
+  const working = within(screen.getByRole("list", { name: "Project working set" }));
+  const alpha = working.getByRole("button", { name: "alpha" });
+  expect(within(alpha).getByLabelText("1 blocked issues").textContent).toBe("1");
+  expect(within(alpha).getByLabelText("2 active runners").textContent).toBe("2");
+
+  harness.setCounts({ proj_alpha: { running: 3, blocked: 0 }, proj_beta: { running: 0, blocked: 0 } });
+  expect(within(alpha).queryByLabelText(/blocked issues/)).toBeNull();
+  expect(within(alpha).getByLabelText("3 active runners").textContent).toBe("3");
 });

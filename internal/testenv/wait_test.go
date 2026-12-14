@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 	"testing/synctest"
+	"time"
 )
 
 func TestWaitContextInsideSynctestBubble(t *testing.T) {
@@ -68,6 +69,43 @@ func TestWaitUntil(t *testing.T) {
 	}
 }
 
+type deadlineTB struct {
+	recordingTB
+	deadline time.Time
+}
+
+func (d *deadlineTB) Deadline() (time.Time, bool) {
+	return d.deadline, !d.deadline.IsZero()
+}
+
+func TestWaitContextBoundsDeadline(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name      string
+		remaining time.Duration
+		wantMax   time.Duration
+		wantMin   time.Duration
+	}{
+		{name: "caps long package timeout", remaining: time.Hour, wantMin: maxWaitDuration - 5*time.Second, wantMax: maxWaitDuration + time.Second},
+		{name: "preserves shorter deadline", remaining: 10 * time.Second, wantMin: 8 * time.Second, wantMax: 10 * time.Second},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			tb := &deadlineTB{deadline: time.Now().Add(tt.remaining)}
+			gotCtx := WaitContext(tb, context.Background())
+			got, ok := gotCtx.Deadline()
+			if !ok {
+				t.Fatal("expected deadline on bounded context")
+			}
+			rem := time.Until(got)
+			if rem < tt.wantMin || rem > tt.wantMax {
+				t.Fatalf("remaining = %v, want within [%v, %v]", rem, tt.wantMin, tt.wantMax)
+			}
+		})
+	}
+}
+
 func TestWaitContextEndsWithTest(t *testing.T) {
 	t.Parallel()
 	parent, cancel := context.WithCancel(context.Background())
@@ -75,8 +113,12 @@ func TestWaitContextEndsWithTest(t *testing.T) {
 	tb := &recordingTB{}
 	ctx := WaitContext(t, parent)
 	if _, hasDeadline := t.Deadline(); hasDeadline {
-		if _, ok := ctx.Deadline(); !ok {
+		got, ok := ctx.Deadline()
+		if !ok {
 			t.Fatal("wait context ignored the go test deadline")
+		}
+		if remaining := time.Until(got); remaining > maxWaitDuration+time.Second {
+			t.Fatalf("wait context deadline %v exceeded cap %v", remaining, maxWaitDuration)
 		}
 	}
 	cancel()

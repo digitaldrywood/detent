@@ -18,6 +18,7 @@ import (
 	"time"
 
 	commandshell "github.com/digitaldrywood/detent/internal/shell"
+	"github.com/digitaldrywood/detent/internal/workspace/hookproc"
 )
 
 type FilesystemOptions struct {
@@ -69,6 +70,7 @@ func NewFilesystem(opts FilesystemOptions) (*Filesystem, error) {
 		logger = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
 	return &Filesystem{
+
 		uses:       &workspaceUses{},
 		root:       root,
 		sourceRoot: sourceRoot,
@@ -78,7 +80,14 @@ func NewFilesystem(opts FilesystemOptions) (*Filesystem, error) {
 	}, nil
 }
 
+func (f *Filesystem) ProjectSourcePath() string {
+	return f.sourceRoot
+}
+
 func (f *Filesystem) Create(ctx context.Context, issue Issue) (Info, error) {
+	if issue.RequireCheckpoint {
+		return Info{}, fmt.Errorf("%w: filesystem workspace cannot restore a Git checkpoint", ErrCheckpointUnsafe)
+	}
 	info, err := f.infoForIssue(issue)
 	if err != nil {
 		return Info{}, err
@@ -95,17 +104,13 @@ func (f *Filesystem) Create(ctx context.Context, issue Issue) (Info, error) {
 	if exists && !isDir {
 		return Info{}, fmt.Errorf("workspace path exists and is not a directory: %s", info.Path)
 	}
-	created := false
-	if !exists {
-		if err := root.MkdirAll(info.Key, 0o700); err != nil {
-			return Info{}, fmt.Errorf("create filesystem workspace: %w", err)
+	if retry, err := f.uses.CheckWorkspaceSetup(f.root, info.Path); err != nil {
+		if retry {
+			err = f.discardFailedSetup(ctx, info.Path, err)
 		}
-		created = true
+		return Info{}, err
 	}
-	if err := root.MkdirAll(filepath.Join(info.Key, "artifacts"), 0o700); err != nil {
-		return Info{}, fmt.Errorf("create artifact directory: %w", err)
-	}
-	if f.outputRoot != "" {
+	if f.outputRoot != "" && f.outputRoot != f.root {
 		if _, err := validateWorkspacePath(f.outputRoot, filepath.Join(f.outputRoot, info.Key)); err != nil {
 			return Info{}, err
 		}
@@ -118,16 +123,47 @@ func (f *Filesystem) Create(ctx context.Context, issue Issue) (Info, error) {
 			return Info{}, fmt.Errorf("create output workspace: %w", err)
 		}
 	}
-	info.Created = created
-	if created {
-		if err := f.runHook(ctx, "after_create", f.hooks.AfterCreate, info, issue); err != nil {
-			if cleanupErr := removeWorkspacePath(f.root, info.Path); cleanupErr != nil {
-				f.logger.Warn("failed to clean filesystem workspace after after_create hook error", slog.String("path", info.Path), slog.Any("error", cleanupErr))
-			}
+	info.Created = !exists
+	if info.Created {
+		if err := f.uses.Stop(ctx, info.Path); err != nil {
+			return Info{}, err
+		}
+		if err := hookproc.MarkWorkspaceSetupPending(f.root, info.Path, f.hooks.AfterCreate); err != nil {
 			return Info{}, err
 		}
 	}
+	if err := root.MkdirAll(filepath.Join(info.Key, "artifacts"), 0o700); err != nil {
+		if info.Created {
+			err = errors.Join(err, hookproc.MarkWorkspaceSetupRetired(f.root, info.Path))
+		}
+		return Info{}, fmt.Errorf("create artifact directory: %w", err)
+	}
+	if info.Created {
+		err := hookproc.RunWorkspaceSetup(ctx, f.root, info.Path, f.hooks.AfterCreate, func(ctx context.Context) error {
+			return f.runHook(ctx, "after_create", f.hooks.AfterCreate, info, issue)
+		})
+		if err != nil {
+			f.uses.SetSetupFailed(info.Path, true)
+			return Info{}, f.discardFailedSetup(ctx, info.Path, err)
+		}
+	}
 	return info, nil
+}
+
+func (f *Filesystem) discardFailedSetup(ctx context.Context, path string, cause error) error {
+	if err := f.uses.Stop(ctx, path); err != nil {
+		f.logger.Warn("workspace hook cleanup incomplete", "error", err)
+		return errors.Join(cause, err)
+	}
+	if err := hookproc.MarkWorkspaceSetupRetired(f.root, path); err != nil {
+		return errors.Join(cause, err)
+	}
+	if err := removeWorkspacePath(f.root, path); err != nil {
+		f.logger.Warn("failed to clean filesystem workspace after after_create hook error", slog.String("path", path), slog.Any("error", err))
+		return errors.Join(cause, err)
+	}
+	f.uses.SetSetupFailed(path, false)
+	return errors.Join(cause, hookproc.ClearWorkspaceSetupPending(f.root, path))
 }
 
 func (f *Filesystem) Cleanup(ctx context.Context, identifier string) error {
@@ -136,12 +172,15 @@ func (f *Filesystem) Cleanup(ctx context.Context, identifier string) error {
 }
 
 func (f *Filesystem) CleanupIssue(ctx context.Context, issue Issue) (CleanupResult, error) {
+	if nativeProjectID(issue) != "" && issue.AttemptWorkspace.Key() == "" && !issue.WorkspaceSession {
+		return CleanupResult{}, nil
+	}
 	info, err := f.infoForIssue(issue)
 	if err != nil {
 		return CleanupResult{}, err
 	}
 	result := CleanupResult{}
-	release, ok := f.uses.cleanup(info.Path)
+	release, ok := f.uses.TryCleanup(info.Path)
 	if !ok {
 		return result, fmt.Errorf("%w: workspace in use", ErrWorkspacePreserved)
 	}
@@ -154,7 +193,7 @@ func (f *Filesystem) CleanupIssue(ctx context.Context, issue Issue) (CleanupResu
 		return CleanupResult{}, err
 	}
 	if !exists {
-		return result, nil
+		return result, f.uses.Stop(ctx, info.Path)
 	}
 	if err := f.checkPreservedWorkspace(info); err != nil {
 		return result, err
@@ -162,15 +201,20 @@ func (f *Filesystem) CleanupIssue(ctx context.Context, issue Issue) (CleanupResu
 	if !takeCleanupSlot(ctx) {
 		return result, fmt.Errorf("%w: cleanup batch complete", ErrWorkspacePreserved)
 	}
-	result.Processes = reapWorkspaceProcesses(ctx, info.Path, f.logger)
-	if err := f.runHook(ctx, "before_remove", f.hooks.BeforeRemove, info, issue); err != nil {
-		f.logger.Warn("filesystem workspace before_remove hook failed", slog.String("path", info.Path), slog.Any("error", err))
+	if err := errors.Join(f.uses.CheckRemoval(ctx, info.Path), f.uses.CheckWorkspaceSetupRemoval(f.root, info.Path)); err != nil {
+		return result, err
+	}
+	hookErr := f.runHook(ctx, "before_remove", f.hooks.BeforeRemove, info, issue)
+	result.Processes, err = f.uses.Reap(ctx, info.Path)
+	if hookErr != nil || err != nil {
+		return result, errors.Join(hookErr, err)
 	}
 	if err := removeWorkspacePath(f.root, info.Path); err != nil {
 		return CleanupResult{}, fmt.Errorf("remove filesystem workspace: %w", err)
 	}
 	result.Worktrees = 1
-	return result, nil
+	f.uses.SetSetupFailed(info.Path, false)
+	return result, hookproc.ClearWorkspaceSetupPending(f.root, info.Path)
 }
 
 func (f *Filesystem) BeforeRun(ctx context.Context, info Info, issue Issue) error {
@@ -265,15 +309,18 @@ func (f *Filesystem) DiffStat(ctx context.Context, info Info, issue Issue) (Diff
 }
 
 func (f *Filesystem) infoForIssue(issue Issue) (Info, error) {
-	key := issueKey(issue)
+	if issue.AttemptWorkspace != (AttemptWorkspace{}) && issue.AttemptWorkspace.Key() == "" {
+		return Info{}, errors.New("workspace requires an exact attempt")
+	}
+	key := workspaceIssueKey(issue)
+	if !issue.AttemptWorkspace.permitsCheckout(key) {
+		return Info{}, ErrMissingWorkspace
+	}
 	path, err := validateWorkspacePath(f.root, filepath.Join(f.root, key))
 	if err != nil {
 		return Info{}, err
 	}
-	return Info{
-		Path: path,
-		Key:  key,
-	}, nil
+	return Info{Path: path, Key: key}, nil
 }
 
 func (f *Filesystem) IssueRecoveryState(ctx context.Context, issue Issue) (RecoveryState, error) {
@@ -364,9 +411,15 @@ func (f *Filesystem) ArtifactEvidence(ctx context.Context, info Info, issue Issu
 }
 
 func (f *Filesystem) normalizeInfo(info Info, issue Issue) (Info, error) {
+	if !issue.AttemptWorkspace.permitsCheckout(info.Key) || !issue.AttemptWorkspace.permitsCheckout(filepath.Base(info.Path)) {
+		return Info{}, ErrMissingWorkspace
+	}
+	if issue.AttemptWorkspace != (AttemptWorkspace{}) && issue.AttemptWorkspace.Key() == "" {
+		return Info{}, ErrMissingWorkspace
+	}
 	key := info.Key
 	if key == "" {
-		key = issueKey(issue)
+		key = workspaceIssueKey(issue)
 	}
 	path := info.Path
 	if path == "" {
@@ -381,6 +434,9 @@ func (f *Filesystem) normalizeInfo(info Info, issue Issue) (Info, error) {
 		if err != nil {
 			return Info{}, err
 		}
+	}
+	if issue.AttemptWorkspace.Key() != "" && (key != workspaceIssueKey(issue) || path != filepath.Join(f.root, key)) {
+		return Info{}, ErrMissingWorkspace
 	}
 	info.Path = path
 	info.Key = key
@@ -405,7 +461,13 @@ func (f *Filesystem) runHook(ctx context.Context, name string, command string, i
 
 	f.logger.Info("running filesystem workspace hook", slog.String("hook", name), slog.String("path", info.Path), slog.String("command", command))
 
+	owner, _, ownerErr := f.uses.Start(ctx, info.Path)
+	if ownerErr != nil {
+		return ownerErr
+	}
+	issue.hookOwner = owner
 	output, err := runHookCommand(hookCtx, command, f.hooks, info, issue)
+	err = errors.Join(err, owner.CommandFinished(ctx, err))
 	if err == nil {
 		return nil
 	}
@@ -434,8 +496,6 @@ func (f *Filesystem) runHook(ctx context.Context, name string, command string, i
 		slog.String("command", command),
 		slog.Int("exit_code", exitCode),
 		slog.String("log_path", logPath),
-		slog.String("output_tail", hookOutputTail(string(output), hookOutputTailBytes)),
-		slog.Any("error", err),
 	)
 	return hookErr
 }

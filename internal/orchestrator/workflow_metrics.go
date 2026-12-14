@@ -19,12 +19,6 @@ import (
 
 const defaultWorkflowMetricsProjectID = "default"
 
-const (
-	workflowActionPlanReviewRework        = "plan_review_rework"
-	workflowActionReworkBreakerAutoUnpark = "rework_breaker_auto_unpark"
-	blockedCauseStatusUnrecorded          = "unrecorded"
-)
-
 type WorkflowMetricsRecorder interface {
 	RecordWorkflowPhaseEvent(context.Context, store.WorkflowPhaseEvent) (int64, error)
 }
@@ -104,12 +98,6 @@ type workflowLaneBlockedRecoveryMetadata struct {
 	WorkAttemptID           int64     `json:"work_attempt_id,omitempty"`
 	AttemptNumber           int       `json:"attempt_number,omitempty"`
 	AttemptError            string    `json:"attempt_error,omitempty"`
-
-	StaleRework *staleReworkEvidence `json:"stale_rework,omitempty"`
-}
-
-func (m workflowLaneBlockedRecoveryMetadata) intentResumable() bool {
-	return m.IntentResumable || m.Resumable
 }
 
 type workflowLaneActionSignatureMetadata struct {
@@ -209,27 +197,22 @@ func (o *Orchestrator) updateIssueStateByIDWithMetadataMode(
 			return err
 		}
 	}
-	if normalizeState(targetState) == normalizeState(blockedStatusState) && reason != string(store.WorkAttemptTerminalOperatorStopped) && reason != "operator_move" {
+	if normalizeState(targetState) == normalizeState(blockedStatusState) {
 		action := explicitHumanAction(issue)
 		if signal, ok := workpad.SignalFromComment(metadata.ReasonDetail, "", ""); ok && signal != nil && signal.Invalid == nil {
 			action = signal.HumanAction
 		}
+		stopped := reason == string(store.WorkAttemptTerminalOperatorStopped) && metadata.BlockedRecovery != nil && metadata.BlockedRecovery.Owner == blockedRecoveryOwnerOperator
+		if stopped || reason == "operator_move" && metadata.Provenance.Basis == provenance.BasisAuthenticatedHuman {
+			action = "An operator stopped this work. Resume it when ready."
+		}
 		if strings.TrimSpace(action) == "" {
 			return errors.New("Blocked requires an explicit typed human action or operator stop")
 		}
-		metadata.HumanAction = strings.TrimSpace(action)
+		metadata.HumanAction, metadata.ReasonDetail = strings.TrimSpace(action), workpad.BlockedDetail(metadata.ReasonDetail, strings.TrimSpace(action))
 	}
 	if strings.TrimSpace(issue.ID) == "" {
 		issue.ID = issueID
-	}
-	if normalizeState(targetState) != normalizeState("Merging") {
-		if err := o.withdrawNativeMergeQueueEntry(ctx, state, issue); err != nil {
-			o.logNativeMergeQueueFailure(issue, "inspection_failed", err)
-		}
-		issue = cloneIssue(issue)
-		if issue.PullRequest != nil {
-			issue.PullRequest.MergeQueueEntry = nil
-		}
 	}
 	if stateIn(targetState, o.cfg.TerminalStates) {
 		// Close before publishing the terminal lane so a failed close remains retryable.
@@ -519,48 +502,6 @@ func workflowLaneMutationAttribution(reason string, metadata workflowLaneMetadat
 		attribution.Origin = workflowOriginForReason(reason)
 	}
 	return provenance.Prepare(attribution)
-}
-
-func (o *Orchestrator) recordWorkflowReviewAction(
-	ctx context.Context,
-	issue connector.Issue,
-	phaseName string,
-	reason string,
-	at time.Time,
-	metadata workflowLaneMetadata,
-) {
-	recorder := o.workflowMetrics
-	if recorder == nil {
-		return
-	}
-	phaseName = strings.TrimSpace(phaseName)
-	if phaseName == "" {
-		return
-	}
-	if at.IsZero() {
-		at = time.Now()
-	}
-	reason = strings.TrimSpace(reason)
-	if reason == "" {
-		reason = phaseName
-	}
-	if _, err := recorder.RecordWorkflowPhaseEvent(ctx, store.WorkflowPhaseEvent{
-		ProjectID:      o.workflowMetricsProjectID(),
-		IssueID:        issue.ID,
-		Identifier:     issue.Identifier,
-		IssueURL:       issue.URL,
-		PRNumber:       workflowMetricsPRNumber(issue),
-		PhaseType:      store.WorkflowPhaseTypeReview,
-		PhaseName:      phaseName,
-		Reason:         reason,
-		Status:         "completed",
-		StartedAt:      at,
-		FinishedAt:     at,
-		MetadataJSON:   workflowLaneMetadataJSON(issue, metadata),
-		EndpointFamily: "tracker",
-	}); err != nil && o.logger != nil {
-		o.logger.Warn("record workflow review action metric failed", "issue_id", issue.ID, "identifier", issue.Identifier, "phase_name", phaseName, "reason", reason, "error", err)
-	}
 }
 
 func (o *Orchestrator) workflowMetricsProjectID() string {
@@ -916,19 +857,6 @@ func workflowLaneMetadataHasActionSignature(metadata workflowLaneMetadata, actio
 	for _, candidate := range metadata.ActionSignatures {
 		if strings.EqualFold(strings.TrimSpace(candidate.Action), action) &&
 			strings.TrimSpace(candidate.Signature) == signature {
-			return true
-		}
-	}
-	return false
-}
-
-func workflowLaneMetadataHasAction(metadata workflowLaneMetadata, action string) bool {
-	action = strings.TrimSpace(action)
-	if action == "" {
-		return false
-	}
-	for _, candidate := range metadata.ActionSignatures {
-		if strings.EqualFold(strings.TrimSpace(candidate.Action), action) {
 			return true
 		}
 	}

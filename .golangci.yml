@@ -29,6 +29,17 @@ linters:
     - wastedassign
 
   settings:
+    custom:
+      heft:
+        type: module
+        description: Keeps Go packages small so tests stay fast and cache well.
+        original-url: github.com/digitaldrywood/heft
+        settings:
+          exclude:
+            - "**/*_templ.go"
+            - "**/*.sql.go"
+          baseline: .heft-baseline.json
+
     errcheck:
       check-blank: true
       check-type-assertions: true
@@ -74,11 +85,23 @@ linters:
   exclusions:
     generated: strict
     rules:
-      - path: _test\.go
+      - path: (_test\.go$|^internal/hubclient/internal/scenariotest/)
         linters:
-          - gosec
+          - bodyclose
+          - containedctx
+          - contextcheck
           - errcheck
+          - errorlint
+          - fatcontext
+          - gosec
+          - ineffassign
+          - intrange
+          - nilnil
           - noctx
+          - perfsprint
+          - sqlclosecheck
+          - unconvert
+          - wastedassign
       - path: _templ\.go$
         linters:
           - all
@@ -88,6 +111,17 @@ linters:
       - linters:
           - contextcheck
         text: "Non-inherited new context"
+      - path: ^internal/workspace/validationcmd/npm_cache\.go$
+        linters:
+          - gosec
+        text: "G401|G505"
+      # G702 is masked by G204 on openSystemBrowser until G204 is excluded;
+      # openSystemBrowser validates http/https + non-empty hostname via url.Parse, and
+      # all subprocesses in connect.go are fixed git/provider/browser commands without a shell.
+      - path: ^internal/cli/connect\.go$
+        linters:
+          - gosec
+        text: "G117|G204|G702"
 
 issues:
   max-issues-per-linter: 0

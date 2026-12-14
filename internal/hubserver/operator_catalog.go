@@ -6,6 +6,9 @@ import (
 	"strings"
 
 	"github.com/digitaldrywood/detent/internal/apikey"
+	"github.com/digitaldrywood/detent/internal/hubserver/hostedplans"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
 	"github.com/digitaldrywood/detent/internal/operatortool"
 )
 
@@ -13,25 +16,25 @@ type operatorCatalogKey struct{}
 
 type operatorCatalogAuthority struct {
 	identity           operatortool.Identity
-	credential         apiCredential
+	credential         hubapi.APICredential
 	runnerAccess       error
 	support            bool
 	createOrganization bool
 }
 
-func (s *Service) withOperatorCatalog(ctx context.Context, credential apiCredential, organization string) context.Context {
-	readCtx, cancel := context.WithTimeout(ctx, hubReadTimeout)
-	defer cancel()
-	catalog := operatorCatalogAuthority{identity: operatorIdentity(credential, organization), credential: credential}
-	if credential.Hosted != nil && credential.HostedRole != "account" {
-		catalog.runnerAccess = s.requireHostedRunnerAdministration(readCtx, s.database.reader, credential)
+func (s *Service) withOperatorCatalog(ctx context.Context, credential hubapi.APICredential, organization string) context.Context {
+	catalog := operatorCatalogAuthority{identity: hubscope.OperatorIdentity(credential, organization), credential: credential}
+	if _, board := entryBoardCredential(ctx); board {
+		catalog.runnerAccess = operatortool.ErrAccessDenied
+	} else if credential.Hosted != nil && credential.HostedRole != "account" {
+		catalog.runnerAccess = s.requireHostedRunnerAdministration(ctx, credential)
 	}
 	if s.config.Hosted != nil && !s.hostedShared() && credential.Hosted != nil && credential.SessionHash != "" && credential.Hosted.SupportActor == "" {
-		if session, err := s.storedWebSession(readCtx, credential.SessionHash, s.config.now()); err == nil {
-			catalog.support = hostedEmailListed(s.config.Hosted.SupportActors, session.Email)
-			if credential.Hosted.Subject == s.config.Hosted.BootstrapSubject && !hostedEmailListed(s.config.Hosted.StaffEmails, session.Email) {
-				var count int
-				catalog.createOrganization = s.database.reader.QueryRowContext(readCtx, "SELECT count(*) FROM hosted_members").Scan(&count) == nil && count == 0
+		if session, err := s.storedWebSession(ctx, credential.SessionHash, s.config.Clock()); err == nil {
+			catalog.support = hostedplans.EmailListed(s.config.Hosted.SupportActors, session.Email)
+			if credential.Hosted.Subject == s.config.Hosted.BootstrapSubject && !hostedplans.EmailListed(s.config.Hosted.StaffEmails, session.Email) {
+				setup, err := s.hostedAccountSetupFor(ctx, session)
+				catalog.createOrganization = err == nil && setup.CanCreate
 			}
 		}
 	}
@@ -46,17 +49,13 @@ func operatorCatalog(ctx context.Context) (operatorCatalogAuthority, error) {
 	return catalog, nil
 }
 
-func (s *Service) catalogBillingCredential(ctx context.Context, kind string, write bool) (apiCredential, error) {
-	scope := apikey.ScopeRead
-	if write {
-		scope = apikey.ScopeWrite
-	}
-	if _, err := s.authorizeCatalog(ctx, operatortool.Requirement{Scope: scope, ResourceKind: kind}); err != nil {
-		return apiCredential{}, err
+func (s *Service) catalogBillingCredential(ctx context.Context, kind string, write bool) (hubapi.APICredential, error) {
+	if _, err := s.authorizeCatalog(ctx, billingRequirement(kind, write)); err != nil {
+		return hubapi.APICredential{}, err
 	}
 	catalog, err := operatorCatalog(ctx)
 	if err != nil || s.config.Hosted == nil || catalog.credential.Hosted == nil {
-		return apiCredential{}, operatortool.ErrAccessDenied
+		return hubapi.APICredential{}, operatortool.ErrAccessDenied
 	}
 	return catalog.credential, nil
 }
@@ -67,7 +66,7 @@ func (s *Service) authorizeCatalog(ctx context.Context, requirement operatortool
 		return ctx, operatortool.ErrAccessDenied
 	}
 	credential := catalog.credential
-	if credential.HostedRole == "reporter" && !hostedRoleAllows(credential.HostedRole, requirement.Scope, requirement.Action) {
+	if credential.HostedRole == "reporter" && !hubscope.HostedRoleAllows(credential.HostedRole, requirement.Scope, requirement.Action) {
 		return ctx, operatortool.ErrAccessDenied
 	}
 	if credential.HostedRole == "account" {
@@ -82,14 +81,14 @@ func (s *Service) authorizeCatalog(ctx context.Context, requirement operatortool
 		}
 		return ctx, nil
 	}
-	if credential.HostedKeyScope != "" && !hostedKeyAllows(credential.HostedKeyScope, requirement.Scope) || requirement.OrganizationWide && credential.Hosted == nil && credential.NativeOnly {
+	if credential.HostedKeyScope != "" && !hubscope.HostedKeyAllows(credential.HostedKeyScope, requirement.Scope) || requirement.OrganizationWide && (credential.EntryKey.RestrictsProjects() || credential.Hosted == nil && credential.NativeOnly) {
 		return ctx, operatortool.ErrAccessDenied
 	}
 	if requirement.ResourceKind == "runners" {
 		if credential.Hosted != nil {
 			return ctx, catalog.runnerAccess
 		}
-		if credential.NativeOnly || credential.Scope != apiScopeAdmin {
+		if credential.NativeOnly || credential.Scope != hubapi.APIScopeAdmin {
 			return ctx, operatortool.ErrAccessDenied
 		}
 		return ctx, nil
@@ -101,7 +100,7 @@ func (s *Service) authorizeCatalog(ctx context.Context, requirement operatortool
 	}
 	if requirement.Scope != apikey.ScopeRead {
 		projectResource := requirement.ResourceKind == "work_item" || requirement.ResourceKind == "workspace" || requirement.ResourceKind == "project" || operatortool.IsThreadTool(requirement.Action)
-		if credential.Hosted != nil && (!hostedRoleAllows(credential.HostedRole, requirement.Scope, requirement.Action) || !projectResource && credential.HostedRole != "owner" && credential.HostedRole != "admin") || credential.Hosted == nil && requirement.Scope == apikey.ScopeAdmin && credential.Scope != apiScopeAdmin {
+		if credential.Hosted != nil && (!hubscope.HostedRoleAllows(credential.HostedRole, requirement.Scope, requirement.Action) || !projectResource && credential.HostedRole != "owner" && credential.HostedRole != "admin") || credential.Hosted == nil && requirement.Scope == apikey.ScopeAdmin && credential.Scope != hubapi.APIScopeAdmin {
 			return ctx, operatortool.ErrAccessDenied
 		}
 	}
@@ -130,7 +129,7 @@ func (s *Service) administrationCatalog(ctx context.Context) ([]operatortool.Def
 		case operatortool.OrganizationSession:
 			allowed = true
 		case operatortool.OrganizationList:
-			allowed = s.config.Hosted != nil || credential.NativeOnly || credential.Scope == apiScopeAdmin
+			allowed = s.config.Hosted != nil || credential.NativeOnly || credential.Scope == hubapi.APIScopeAdmin
 		case operatortool.OrganizationSwitch:
 			allowed = s.config.Hosted == nil || !s.hostedShared() && credential.Hosted.SupportActor == "" && credential.HostedKeyScope == ""
 		case operatortool.SessionLogout:
@@ -143,7 +142,7 @@ func (s *Service) administrationCatalog(ctx context.Context) ([]operatortool.Def
 			allowed = s.config.Hosted != nil && !s.hostedShared() && credential.Hosted.SupportActor == "" && credential.HostedKeyScope == ""
 		default:
 			if s.config.Hosted == nil {
-				allowed = d.Name == operatortool.CredentialList && credential.Scope == apiScopeAdmin && !credential.NativeOnly
+				allowed = d.Name == operatortool.CredentialList && credential.Scope == hubapi.APIScopeAdmin && !credential.NativeOnly
 			} else {
 				allowed = strings.HasPrefix(d.Name, "credential_") || d.Name == operatortool.MembershipList || credential.HostedRole == "owner" || credential.HostedRole == "admin"
 			}

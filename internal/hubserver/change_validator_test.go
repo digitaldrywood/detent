@@ -1,34 +1,65 @@
 package hubserver
 
 import (
+	"bytes"
 	"context"
-	"database/sql/driver"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
+	"net/url"
 	"reflect"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/multitracer"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/digitaldrywood/detent/internal/apikey"
+	"github.com/digitaldrywood/detent/internal/attachment"
 	"github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/failureattribution"
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/hubclient"
+	hubapi "github.com/digitaldrywood/detent/internal/hubclient/api"
+	"github.com/digitaldrywood/detent/internal/hubmaintenance"
+	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/attachmentstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/hostedplans"
+	serverapi "github.com/digitaldrywood/detent/internal/hubserver/hubapi"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
+	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/operatortool"
+	"github.com/digitaldrywood/detent/internal/pgtransport"
 	"github.com/digitaldrywood/detent/internal/policy"
+	"github.com/digitaldrywood/detent/internal/projectsettings"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
 	"github.com/digitaldrywood/detent/internal/securityaudit"
+	"github.com/digitaldrywood/detent/internal/store"
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workflowmetrics"
 )
 
+func changeValidatorOperatorScope(t *testing.T, f nativeFixture) hubscope.NativeScope {
+	t.Helper()
+	credential, status, err := f.service.authenticateTenantAPIHash(t.Context(), f.project.OrganizationID, apikey.HashToken(f.token), "", "")
+	if err != nil || status != http.StatusOK {
+		t.Fatalf("operator credential status=%d: %v", status, err)
+	}
+	return hubscope.NativeScope{Organization: f.project.OrganizationID, Project: f.project.ID, Credential: credential}
+}
+
 func TestChangeValidatorSessionAuthority(t *testing.T) {
 	t.Parallel()
+	sourceInput := changeTestInput()
+	sourceBundle := changeTestSource(t, &sourceInput)
 	attributedRework := func(r *tracker.ReviewChange) {
 		result := r.Validator
 		r.Decision, result.Verdict = "changes_requested", "rework"
@@ -117,11 +148,11 @@ func TestChangeValidatorSessionAuthority(t *testing.T) {
 		{"implementation review is not acceptance", implementationReview, http.StatusOK, "needs_evidence", nil},
 		{"implementation review is not human approval", implementationReview, http.StatusOK, "needs_evidence", nil},
 		{"implementation review does not leave stale human approval", implementationReview, http.StatusOK, "needs_evidence", nil},
-		{"security audit undetermined lead waits for human", func(r *tracker.ReviewChange) {
+		{"security audit undetermined lead requests rework", func(r *tracker.ReviewChange) {
 			r.SecurityAudit.Run.Verdict = securityaudit.VerdictUndetermined
 			r.SecurityAudit.Run.Findings = []securityaudit.Finding{{ID: "auth", Certainty: securityaudit.CertaintyUndetermined, Body: "Potential p2 cross-tenant access", UnresolvedFact: "Whether the caller validates tenant authorization"}}
-			r.SecurityAudit.Verdict = "wait"
-			r.Decision = "commented"
+			r.SecurityAudit.Verdict = "rework"
+			r.Decision = "changes_requested"
 		}, http.StatusOK, "needs_evidence", nil},
 		{"security audit rejected lead is retained and passes", func(r *tracker.ReviewChange) {
 			r.SecurityAudit.Run.Findings = []securityaudit.Finding{{ID: "auth", Certainty: securityaudit.CertaintyDisproved, Status: "rejected", Body: "Caller enforces tenant authorization"}}
@@ -180,8 +211,13 @@ func TestChangeValidatorSessionAuthority(t *testing.T) {
 		{"security audit reconciliation without a provider session", func(_ *tracker.ReviewChange) {}, http.StatusOK, "reviewed", nil},
 		{"security audit reconciliation reuses implementing session", func(r *tracker.ReviewChange) { r.SecurityAudit.Run.ID = 41; r.SecurityAudit.SessionID = 41 }, http.StatusUnprocessableEntity, "needs_evidence", nil},
 		{"security audit landing pass", landingAudit, http.StatusOK, "reviewed", nil},
+		{"security audit landing incorporated unverified proof", func(r *tracker.ReviewChange) {
+			r.SecurityAudit.Landing = true
+			r.SecurityAudit.VersionID = r.ExpectedVersionID
+		}, http.StatusOK, "reviewed", nil},
 		{"security audit landing after configuration change", landingAudit, http.StatusOK, "reviewed", nil},
-		{"security audit landing requires merge execution", landingAudit, http.StatusUnprocessableEntity, "reviewed", nil},
+		{"security audit landing requires merge phase", landingAudit, http.StatusUnprocessableEntity, "reviewed", nil},
+		{"security audit landing requires reviewed candidate", landingAudit, http.StatusUnprocessableEntity, "needs_evidence", nil},
 		{"security audit landing stale version", func(r *tracker.ReviewChange) { landingAudit(r); r.SecurityAudit.VersionID = "other" }, http.StatusUnprocessableEntity, "reviewed", nil},
 		{"security audit landing backend failure", func(r *tracker.ReviewChange) {
 			landingAudit(r)
@@ -207,13 +243,19 @@ func TestChangeValidatorSessionAuthority(t *testing.T) {
 			r.ImplementationReview = r.Validator
 		}, http.StatusUnprocessableEntity, "needs_evidence", nil},
 		{"separate session pass", func(_ *tracker.ReviewChange) {}, http.StatusOK, "reviewed", nil},
+		{"object-backed referenced validator output", func(r *tracker.ReviewChange) {
+			objectOutput(r)
+			r.Validator.Commands[0].Output = strings.Repeat("command output\n", 90000)
+		}, http.StatusOK, "reviewed", nil},
 		{"object-backed separate session pass", objectOutput, http.StatusOK, "reviewed", nil},
+		{"object-backed separate session pass with retained history", objectOutput, http.StatusOK, "reviewed", nil},
 		{"object-backed another head", func(r *tracker.ReviewChange) { objectOutput(r); r.Validator.HeadSHA = r.Validator.BaseSHA }, http.StatusUnprocessableEntity, "needs_evidence", nil},
 		{"object-backed invalid decision", func(r *tracker.ReviewChange) { objectOutput(r); r.Decision = "invalid" }, http.StatusUnprocessableEntity, "needs_evidence", nil},
 		{"object-backed oversized body", func(r *tracker.ReviewChange) { objectOutput(r); r.Body = strings.Repeat("x", (64<<10)+1) }, http.StatusUnprocessableEntity, "needs_evidence", nil},
 		{"object-backed missing key", func(r *tracker.ReviewChange) { objectOutput(r); r.IdempotencyKey = "" }, http.StatusUnprocessableEntity, "needs_evidence", nil},
 		{"object-backed storage rollback", objectOutput, http.StatusInternalServerError, "needs_evidence", nil},
 		{"object-backed storage exhausted", objectOutput, http.StatusTooManyRequests, "needs_evidence", nil},
+		{"storage consumed during upload", objectOutput, http.StatusTooManyRequests, "needs_evidence", nil},
 
 		{"separate session pass with multiple receipts", multipleReceipts, http.StatusOK, "reviewed", nil},
 		{"recovered source inspection retains failed read history", func(r *tracker.ReviewChange) {
@@ -233,6 +275,18 @@ func TestChangeValidatorSessionAuthority(t *testing.T) {
 		{"separate session pass with human review", func(_ *tracker.ReviewChange) {}, http.StatusOK, "needs_evidence", nil},
 		{"implementing session", func(r *tracker.ReviewChange) { r.Validator.SessionID = 41 }, http.StatusUnprocessableEntity, "needs_evidence", nil},
 		{"validator reconciliation without a provider session", func(_ *tracker.ReviewChange) {}, http.StatusOK, "reviewed", nil},
+		{"validator reconciliation for recovered source without a provider session", multipleReceipts, http.StatusOK, "reviewed", nil},
+		{"validator positive to zero self review", func(r *tracker.ReviewChange) { r.Validator.SessionID = 41 }, http.StatusUnprocessableEntity, "needs_evidence", nil},
+		{"implementation review positive to zero self review", func(r *tracker.ReviewChange) { implementationReview(r); r.ImplementationReview.SessionID = 41 }, http.StatusUnprocessableEntity, "needs_evidence", nil},
+		{"security audit positive to zero self review", func(r *tracker.ReviewChange) { r.SecurityAudit.SessionID, r.SecurityAudit.Run.ID = 41, 41 }, http.StatusUnprocessableEntity, "needs_evidence", nil},
+		{"validator source zero current implementer self review", func(r *tracker.ReviewChange) { r.Validator.SessionID = 71 }, http.StatusUnprocessableEntity, "needs_evidence", nil},
+		{"implementation review source zero current implementer self review", func(r *tracker.ReviewChange) { implementationReview(r); r.ImplementationReview.SessionID = 71 }, http.StatusUnprocessableEntity, "needs_evidence", nil},
+		{"security audit source zero current implementer self review", func(r *tracker.ReviewChange) { r.SecurityAudit.SessionID, r.SecurityAudit.Run.ID = 71, 71 }, http.StatusUnprocessableEntity, "needs_evidence", nil},
+		{"validator source zero same attempt self review", func(_ *tracker.ReviewChange) {}, http.StatusUnprocessableEntity, "needs_evidence", nil},
+		{"implementation review source zero same attempt self review", implementationReview, http.StatusUnprocessableEntity, "needs_evidence", nil},
+		{"security audit source zero same attempt self review", func(_ *tracker.ReviewChange) {}, http.StatusUnprocessableEntity, "needs_evidence", nil},
+		{"implementation review for recovered source without a provider session", implementationReview, http.StatusOK, "needs_evidence", nil},
+		{"security audit for recovered source without a provider session", func(_ *tracker.ReviewChange) {}, http.StatusOK, "reviewed", nil},
 		{"validator reconciliation reuses implementing session", func(r *tracker.ReviewChange) { r.Validator.SessionID = 41 }, http.StatusUnprocessableEntity, "needs_evidence", nil},
 		{"same machine audit session cannot validate acceptance", func(_ *tracker.ReviewChange) {}, http.StatusUnprocessableEntity, "needs_evidence", nil},
 		{"audit from another machine does not collide", func(_ *tracker.ReviewChange) {}, http.StatusOK, "reviewed", nil},
@@ -263,15 +317,46 @@ func TestChangeValidatorSessionAuthority(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
-			var service *Service
-			if strings.Contains(test.name, "run-detail backed") {
-				service = openTestService(t, Config{DatabasePath: filepath.Join(t.TempDir(), "hub.db"), RunDetails: &memoryRunDetails{}})
-			}
-			f := newNativeFixture(t, service, "", "validator")
 			var objects *changeObjectFixture
+			cfg := Config{RunDetails: &memoryRunDetails{}, SecretKeys: secretTestKeys(t, "1", "1")}
 			if strings.HasPrefix(test.name, "object-backed") {
 				objects = &changeObjectFixture{}
-				f.service.config.content = objects.call
+				cfg.Content, cfg.RunDetails = objects.call, objects
+			}
+			repository, admin := projectRecordPostgresWithAdmin(t, 4, func(config *pgxpool.Config) {
+				config.ConnConfig.Tracer = multitracer.New(config.ConnConfig.Tracer, validatorPGTrace{})
+			})
+			service := openLocalPostgresHubTestService(t, repository, cfg)
+			if test.name == "storage consumed during upload" {
+				service.database.detailObjects = repository.DetailStore(service.config.Clock)
+				service.config.RunDetails = hubmaintenance.LimitDetails(service.database.detailObjects)
+			}
+			organization := nativeOrganization{ID: "org_first", Name: "org_first", Slug: "org-first"}
+			for _, selected := range []nativeOrganization{{ID: "org_first_second", Name: "org_first_second", Slug: "org-first-second"}, organization} {
+				seedPostgresHubAdmin(t, repository, service, selected)
+				key := bytes.Repeat([]byte{0x5a}, 32)
+				envelope, err := service.config.SecretKeys.Seal(key, accessstore.SecretAAD(selected.ID, "", accessstore.NativeCursorKeyKind))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := repository.WriteTenant(t.Context(), selected.ID, corestore.Serving, func(w tenantstore.Writer) error {
+					if err := w.CreateHubIdentity(t.Context(), accessstore.HubIdentity{OrganizationID: selected.ID, ID: serverapi.NewID("hub"), CursorKey: key}); err != nil {
+						return err
+					}
+					return w.StoreAccessSecret(t.Context(), accessstore.Secret{OrganizationID: selected.ID, Kind: accessstore.NativeCursorKeyKind, Envelope: envelope, UpdatedAt: service.config.Clock()}, accessstore.SecretAudit{OrganizationID: selected.ID, Kind: accessstore.NativeCursorKeyKind, Actor: "fixture", Event: "create", KeyVersion: envelope.Version, RecordedAt: service.config.Clock()})
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			service.localOrganization, service.database.hostedOrganization = string(organization.ID), organization.ID
+			service.requestMetrics.Organization = organization.ID
+			f := newNativeFixture(t, service, organization.ID, "validator")
+			var sessionCount int
+			if err := admin.QueryRowContext(t.Context(), "SELECT count(*) FROM runner_sessions").Scan(&sessionCount); err != nil || sessionCount != 0 {
+				t.Fatalf("session identity fixture is not empty: %d, %v", sessionCount, err)
+			}
+			if _, err := admin.ExecContext(t.Context(), "SELECT setval(pg_get_serial_sequence('runner_sessions','id'),40,true)"); err != nil {
+				t.Fatal(err)
 			}
 			descriptor := hubTestPolicy()
 			if test.name == "missing session" {
@@ -354,6 +439,12 @@ func TestChangeValidatorSessionAuthority(t *testing.T) {
 			event := nativeStartedEvent(lease)
 			event.Data.Identity.Role = "code"
 			event.Data.Runtime = &tracker.NativeRuntimeObservation{Phase: "implementation", Activity: &workflowmetrics.ActivityProfile{Schema: 1, SessionID: 41}}
+			recoveredSource := strings.HasSuffix(test.name, "recovered source without a provider session") || strings.Contains(test.name, "source zero current implementer")
+			zeroSource := recoveredSource || strings.Contains(test.name, "source zero same attempt")
+			if zeroSource {
+				event.Data.Identity.Role = "rework"
+				event.Data.Runtime.Activity.SessionID = 0
+			}
 			requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/work-items/"+string(issue.WorkItemID)+"/events", worker, event), http.StatusOK)
 			mutation := tracker.Mutation{IdempotencyKey: "change", LeaseID: lease.ID, FencingToken: lease.FencingToken}
 			path := f.base + "/work-items/" + string(issue.WorkItemID) + "/changes"
@@ -362,27 +453,86 @@ func TestChangeValidatorSessionAuthority(t *testing.T) {
 			var change tracker.ChangeRequest
 			decodeHubResponse(t, response, &change)
 			path += "/" + change.ID
-			input := changeTestInput()
+			input := sourceInput
 			input.PolicyID, input.RunID, input.AttemptID = descriptor.ID, event.Data.RunID, event.Data.AttemptID
-			if test.name == "separate session pass with multiple receipts" || test.name == "failed selected receipt cannot pass" {
+			if test.name == "separate session pass with multiple receipts" || test.name == "failed selected receipt cannot pass" || recoveredSource {
 				input.Validation = &gate.CommandResult{Command: "make check-land", HeadSHA: input.HeadSHA, TreeSHA: strings.Repeat("d", 40), DurationNS: 1}
 			}
+			server := httptest.NewServer(f.service.Handler())
+			t.Cleanup(server.Close)
+			client, err := hubapi.New(hubapi.Config{URL: server.URL, TokenSource: func() string { return worker }, HTTPClient: server.Client()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			native, err := client.Native(f.project.OrganizationID, f.project.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sessionIDs := map[int64]int64{}
+			recordSession := func(logical int64, role string) int64 {
+				if id, found := sessionIDs[logical]; found {
+					return id
+				}
+				ctx := hubapi.WithMutationAuthority(t.Context(), native.Scope(), lease, nil)
+				sessions := hubapi.NewRunnerSessions(native)
+				now := f.service.config.Clock()
+				id, err := sessions.StartSession(ctx, store.SessionStart{IssueID: string(issue.WorkItemID), StartedAt: now, AgentRole: role, Model: "example-model"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := sessions.FinishSession(ctx, id, store.SessionFinish{CompletedAt: now, FinalState: "completed"}); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := sessions.RecordUsageEvent(ctx, store.UsageEvent{IssueID: string(issue.WorkItemID), SessionID: id, StartedAt: now, FinishedAt: now, Outcome: "completed"}); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := sessions.RecordWorkflowPhaseEvent(ctx, store.WorkflowPhaseEvent{IssueID: string(issue.WorkItemID), SessionID: id, StartedAt: now, FinishedAt: now, PhaseType: store.WorkflowPhaseTypeAgentSession, PhaseName: "agent_active", Status: "completed"}); err != nil {
+					t.Fatal(err)
+				}
+				sessionIDs[logical] = id
+				return id
+			}
+			if id := recordSession(41, event.Data.Identity.Role); id != 41 {
+				t.Fatalf("source session identity = %d, want 41", id)
+			}
+			diffSequence := int64(0)
+			publishDiff := func(input tracker.ChangeVersionInput) {
+				diffSequence++
+				if _, err := native.PostAttemptDiff(t.Context(), input.AttemptID, tracker.AttemptDiffRequest{Producer: tracker.DiffProducer{Kind: tracker.DiffSourceAttempt, ID: input.AttemptID, LeaseID: lease.ID, FencingToken: lease.FencingToken}, Generation: tracker.DiffGeneration{Source: tracker.DiffSourceAttempt, Seq: diffSequence}, BaseSHA: input.BaseSHA, HeadSHA: input.HeadSHA}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			publishDiff(input)
 			mutation.IdempotencyKey = "publish"
-			response = performHubAPIRequest(t, f.service, http.MethodPost, path+"/versions", worker, tracker.PublishChangeVersion{Mutation: mutation, ChangeVersionInput: input})
+			response = performHubAPIRequest(t, f.service, http.MethodPost, path+"/versions", worker, tracker.PublishChangeVersion{Mutation: mutation, ChangeVersionInput: input, SourceBundle: sourceBundle})
 			requireNativeStatus(t, response, http.StatusOK)
 			var version tracker.ChangeVersion
 			decodeHubResponse(t, response, &version)
+			if strings.Contains(test.name, "positive to zero") {
+				observation := event
+				observation.Type, observation.IdempotencyKey, observation.Data.Sequence = "run.observed", "erase-session", 2
+				observation.Data.Runtime = &tracker.NativeRuntimeObservation{Phase: "implementation", Activity: &workflowmetrics.ActivityProfile{Schema: 1, SessionID: 0}}
+				requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/work-items/"+string(issue.WorkItemID)+"/events", worker, observation), http.StatusOK)
+				var frozen eventstore.Version
+				if err := repository.ReadTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(r tenantstore.Reader) error {
+					var err error
+					frozen, err = r.Version(t.Context(), change.ID, version.ID)
+					return err
+				}); err != nil || frozen.ImplementingSessionID != 41 {
+					t.Fatalf("source session identity was erased: %+v, %v", frozen, err)
+				}
+			}
 			if test.stages != nil && test.stages.gateKind != "" && version.Validation != nil {
 				t.Fatal("non-command fixture unexpectedly has a finalization receipt")
 			}
 			mutation.IdempotencyKey = "validator"
-			request := tracker.ReviewChange{Mutation: mutation, ExpectedVersionID: version.ID, Decision: "approved", Validator: &gate.ValidatorResult{SessionID: 42, VersionID: version.ID, Submitted: true, Verdict: "pass", Score: .95, Repository: version.Repository, BaseSHA: version.BaseSHA, HeadSHA: version.HeadSHA, DiffDigest: policy.Digest([]byte("diff"))}}
+			request := tracker.ReviewChange{Mutation: mutation, ExpectedVersionID: version.ID, Decision: "approved", Validator: &gate.ValidatorResult{SessionID: 42, VersionID: version.ID, Submitted: true, Verdict: "pass", Score: .95, Repository: version.Repository, BaseSHA: version.BaseSHA, HeadSHA: version.HeadSHA, DiffDigest: version.Source.DiffSHA256}}
 			request.Validator.CriteriaEvidence = []gate.CriterionEvidence{{Criterion: "Complete the requested work.", Kind: "test", Reference: "change_validator_test.go:TestChangeValidatorSessionAuthority", Behavior: "A separate validator session reviews the immutable version"}}
 			acceptanceRequest := request
 			var recordedAudit *tracker.SecurityAuditReview
 			if audit || auditCollision {
-				now := f.service.config.now()
-				request.SecurityAudit = &tracker.SecurityAuditReview{SessionID: 42, DiffDigest: policy.Digest([]byte("diff")), Verdict: "pass", Run: securityaudit.Run{ID: 42, InvocationID: "audit-invocation", ProjectID: string(f.project.ID), IssueID: string(issue.WorkItemID), Repository: version.Repository, BaseSHA: version.BaseSHA, HeadSHA: version.HeadSHA, ReviewerVersion: securityaudit.ReviewerVersion, ReviewerDigest: securityaudit.ReviewerDigest(), AuthenticationMode: "api_key", ExitStatus: securityaudit.ExitStatusSuccess, WorkerPID: 1, WorkerPGID: 1, WorkerStartedAt: now, StartedAt: now.Add(-time.Second), CompletedAt: now, OutputBytes: 1, OutputDigest: securityaudit.OutputDigest("result"), Verdict: "pass", Summary: "No findings"}}
+				now := f.service.config.Clock()
+				request.SecurityAudit = &tracker.SecurityAuditReview{SessionID: 42, DiffDigest: version.Source.DiffSHA256, Verdict: "pass", Run: securityaudit.Run{ID: 42, InvocationID: "audit-invocation", ProjectID: string(f.project.ID), IssueID: string(issue.WorkItemID), Repository: version.Repository, BaseSHA: version.BaseSHA, HeadSHA: version.HeadSHA, ReviewerVersion: securityaudit.ReviewerVersion, ReviewerDigest: securityaudit.ReviewerDigest(), AuthenticationMode: "api_key", ExitStatus: securityaudit.ExitStatusSuccess, WorkerPID: 1, WorkerPGID: 1, WorkerStartedAt: now, StartedAt: now.Add(-time.Second), CompletedAt: now, OutputBytes: 1, OutputDigest: securityaudit.OutputDigest("result"), Verdict: "pass", Summary: "No findings"}}
 				recordedAudit = request.SecurityAudit
 				if audit {
 					request.Validator = nil
@@ -392,13 +542,16 @@ func TestChangeValidatorSessionAuthority(t *testing.T) {
 			}
 			landing := strings.HasPrefix(test.name, "security audit landing")
 			if landing {
-				source := request
-				sourceAudit := *request.SecurityAudit
-				sourceAudit.SessionID, sourceAudit.Run.ID = 43, 43
-				sourceAudit.Run.InvocationID = "source-audit"
-				source.SecurityAudit = &sourceAudit
-				source.IdempotencyKey = "source-audit"
-				requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path+"/versions/"+version.ID+"/reviews", worker, source), http.StatusOK)
+				if test.name != "security audit landing requires reviewed candidate" {
+					source := request
+					sourceAudit := *request.SecurityAudit
+					sourceAudit.SessionID = recordSession(43, "security_audit")
+					sourceAudit.Run.ID = sourceAudit.SessionID
+					sourceAudit.Run.InvocationID = "source-audit"
+					source.SecurityAudit = &sourceAudit
+					source.IdempotencyKey = "source-audit"
+					requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path+"/versions/"+version.ID+"/reviews", worker, source), http.StatusOK)
+				}
 				requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/leases/"+string(lease.ID)+"/release", worker, tracker.NativeLeaseMutation{FencingToken: lease.FencingToken, Reason: "completed"}), http.StatusNoContent)
 				if test.name == "security audit landing after configuration change" {
 					previousID := descriptor.ID
@@ -410,54 +563,67 @@ func TestChangeValidatorSessionAuthority(t *testing.T) {
 				merge := nativeStartedEvent(lease)
 				merge.IdempotencyKey = "merge-start"
 				merge.Data.Identity.Role = "merge"
-				if test.name == "security audit landing requires merge execution" {
-					merge.Data.Identity.Role = "code"
+				if test.name != "security audit landing requires merge phase" {
+					merge.Data.Runtime = &tracker.NativeRuntimeObservation{Phase: "merging"}
 				}
 				requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/work-items/"+string(issue.WorkItemID)+"/events", worker, merge), http.StatusOK)
 				event = merge
 				request.LeaseID, request.FencingToken = lease.ID, lease.FencingToken
 			}
-			if strings.HasPrefix(test.name, "security audit reconciliation") || strings.HasPrefix(test.name, "validator reconciliation") {
+			if strings.HasPrefix(test.name, "security audit reconciliation") || strings.HasPrefix(test.name, "validator reconciliation") || recoveredSource {
 				requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/leases/"+string(lease.ID)+"/release", worker, tracker.NativeLeaseMutation{FencingToken: lease.FencingToken, Reason: "completed"}), http.StatusNoContent)
 				lease = claimNativeAttempt(t, f, worker, "machine", "reconcile-session", issue.WorkItemID, descriptor.ID)
 				reconcile := nativeStartedEvent(lease)
 				reconcile.IdempotencyKey = "reconcile-start"
 				reconcile.Data.Identity.Role = "code"
 				requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/work-items/"+string(issue.WorkItemID)+"/events", worker, reconcile), http.StatusOK)
+				if recoveredSource {
+					id := recordSession(71, "code")
+					observation := reconcile
+					observation.Type, observation.IdempotencyKey, observation.Data.Sequence = "run.observed", "recovery-source-session", 2
+					observation.Data.Runtime = &tracker.NativeRuntimeObservation{Phase: "implementation", Activity: &workflowmetrics.ActivityProfile{Schema: 1, SessionID: id}}
+					requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/work-items/"+string(issue.WorkItemID)+"/events", worker, observation), http.StatusOK)
+					reconcile = observation
+				}
 				event = reconcile
 				request.LeaseID, request.FencingToken = lease.ID, lease.FencingToken
 			}
 			if strings.Contains(test.name, "visual") {
-				if _, err := f.service.database.db.ExecContext(t.Context(), "UPDATE projects SET require_visual_attachments=1 WHERE id=?", f.project.ID); err != nil {
-					t.Fatal(err)
-				}
+				settings := cloudContentSettingsRequest{Mutation: tracker.Mutation{IdempotencyKey: "require-visual"}, ContentChange: projectsettings.ContentChange{RequireVisualAttachments: true}}
+				requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPut, f.base+"/content-settings", testHubAdminToken, settings), http.StatusOK)
 			}
-
 			if test.name == "visual criterion paired upload" {
-				_, err := f.service.database.db.ExecContext(t.Context(), `INSERT INTO attachments(id,organization_id,project_id,uploader,name,content_type,size,sha256,width,height,created_at) SELECT 'att_0123456789abcdef0123456789abcdef',?,?,id,'upload.png','image/png',100,?,1,1,? FROM api_tokens WHERE name='operator-validator'`, f.project.OrganizationID, f.project.ID, policy.Digest([]byte("image")), formatHubTime(time.Now()))
-				if err != nil {
+				if err := repository.WriteTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(w tenantstore.Writer) error {
+					uploader, err := w.CredentialByHash(t.Context(), apikey.HashToken(f.token))
+					if err != nil {
+						return err
+					}
+					return w.CreateAttachment(t.Context(), attachmentstore.Record{OrganizationID: f.project.OrganizationID, Kind: "attachment", Metadata: attachment.Metadata{ID: "att_0123456789abcdef0123456789abcdef", ProjectID: string(f.project.ID), Uploader: uploader.ID, Name: "upload.png", ContentType: "image/png", Size: 100, SHA256: policy.Digest([]byte("image")), Width: 1, Height: 1, CreatedAt: f.service.config.Clock()}})
+				}); err != nil {
 					t.Fatal(err)
 				}
 			}
 
+			role := "validator"
+			if audit || auditCollision {
+				role = "security_audit"
+			}
 			test.edit(&request)
 			stageReviews := 0
 			if test.stages != nil {
 				if test.stages.retainedAcceptance {
 					retained := *acceptanceRequest.Validator
-					retained.SessionID = 44
-					raw, err := marshalNative(tracker.ChangeReview{ID: "review_retained_acceptance", VersionID: version.ID, Decision: "approved", Validator: &retained, SessionMachineID: lease.MachineID, Actor: tracker.Actor{Kind: "runner", PrincipalID: "previous-worker"}, CreatedAt: f.service.config.now()})
+					retained.SessionID = recordSession(44, "validator")
+					raw, err := serverapi.MarshalNative(tracker.ChangeReview{ID: "review_retained_acceptance", VersionID: version.ID, Decision: "approved", Validator: &retained, SessionMachineID: lease.MachineID, Actor: tracker.Actor{Kind: "runner", PrincipalID: "previous-worker"}, CreatedAt: f.service.config.Clock()})
 					if err != nil {
 						t.Fatal(err)
 					}
-					if _, err := f.service.database.db.ExecContext(t.Context(), "INSERT INTO change_evidence (change_id, version_id, kind, record_json) VALUES (?, ?, 'review', ?)", change.ID, version.ID, raw); err != nil {
-						t.Fatal(err)
-					}
+					appendValidatorRetainedReview(t, f, change.ID, version.ID, raw)
 					stageReviews++
 				}
 				for i, verdict := range test.stages.sourceVerdicts {
 					source := *acceptanceRequest.Validator
-					source.SessionID, source.Verdict = int64(50+i), verdict
+					source.SessionID, source.Verdict = recordSession(int64(50+i), "review"), verdict
 					sourceRequest := tracker.ReviewChange{Mutation: mutation, ExpectedVersionID: version.ID, ImplementationReview: &source, Decision: "approved"}
 					sourceRequest.IdempotencyKey = "source-" + verdict
 					switch verdict {
@@ -470,94 +636,222 @@ func TestChangeValidatorSessionAuthority(t *testing.T) {
 					stageReviews++
 				}
 			}
+			recordSession(42, role)
+			for _, result := range []*gate.ValidatorResult{request.Validator, request.ImplementationReview} {
+				if result != nil {
+					if id, found := sessionIDs[result.SessionID]; found {
+						result.SessionID = id
+					}
+				}
+			}
+			if request.SecurityAudit != nil {
+				if id, found := sessionIDs[request.SecurityAudit.SessionID]; found {
+					request.SecurityAudit.SessionID = id
+				}
+				if id, found := sessionIDs[request.SecurityAudit.Run.ID]; found {
+					request.SecurityAudit.Run.ID = id
+				}
+			}
 			if counterCollision || auditCollision {
-				machine := tracker.MachineID("machine")
+				machine := lease.MachineID
 				if test.name == "source review from another machine does not collide" || test.name == "audit from another machine does not collide" {
 					machine = "other-machine"
 				}
-				sourceReview := tracker.ChangeReview{SessionMachineID: machine, ID: "review_previous_source", VersionID: version.ID, Decision: "approved", ImplementationReview: &gate.ValidatorResult{VersionID: version.ID, Repository: version.Repository, HeadSHA: version.HeadSHA, BaseSHA: version.BaseSHA, SessionID: 42, Submitted: true, Verdict: "pass", Score: 1}, Actor: tracker.Actor{Kind: "runner", PrincipalID: "previous-worker"}, CreatedAt: f.service.config.now()}
+				sourceReview := tracker.ChangeReview{SessionMachineID: machine, ID: "review_previous_source", VersionID: version.ID, Decision: "approved", ImplementationReview: &gate.ValidatorResult{VersionID: version.ID, Repository: version.Repository, HeadSHA: version.HeadSHA, BaseSHA: version.BaseSHA, SessionID: sessionIDs[42], Submitted: true, Verdict: "pass", Score: 1}, Actor: tracker.Actor{Kind: "runner", PrincipalID: "previous-worker"}, CreatedAt: f.service.config.Clock()}
 				if auditCollision {
 					sourceReview.ImplementationReview = nil
 					sourceReview.SecurityAudit = recordedAudit
 				}
-				raw, err := marshalNative(sourceReview)
+				raw, err := serverapi.MarshalNative(sourceReview)
 				if err != nil {
 					t.Fatal(err)
 				}
-				if _, err := f.service.database.db.ExecContext(t.Context(), "INSERT INTO change_evidence (change_id, version_id, kind, record_json) VALUES (?, ?, 'review', ?)", change.ID, version.ID, raw); err != nil {
-					t.Fatal(err)
-				}
+				appendValidatorRetainedReview(t, f, change.ID, version.ID, raw)
 			}
 			if largeAudit {
 				raw, err := json.Marshal(request)
-				if err != nil || len(raw) >= maxAPIRequestBodyBytes {
+				if err != nil || len(raw) >= serverapi.MaxAPIRequestBodyBytes {
 					t.Fatalf("audit request bytes=%d err=%v", len(raw), err)
 				}
 				t.Logf("authenticated audit write bytes=%d", len(raw))
 			}
 			if test.name == "object-backed storage rollback" {
-				if _, err := f.service.database.db.ExecContext(t.Context(), `CREATE TRIGGER reject_review_storage BEFORE INSERT ON change_evidence WHEN NEW.kind='review' BEGIN SELECT RAISE(ABORT,'review storage failure'); END`); err != nil {
+				if _, err := admin.ExecContext(t.Context(), `CREATE FUNCTION public.reject_validator_review() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.organization_id=TG_ARGV[0] AND NEW.change_id=TG_ARGV[1] AND NEW.kind='review' THEN RAISE EXCEPTION 'review storage failure'; END IF; RETURN NEW; END $$`); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := admin.ExecContext(t.Context(), "CREATE TRIGGER reject_review_storage BEFORE INSERT ON change_evidence FOR EACH ROW EXECUTE FUNCTION public.reject_validator_review("+pgtransport.QuoteLiteral(string(f.project.OrganizationID))+","+pgtransport.QuoteLiteral(change.ID)+")"); err != nil {
 					t.Fatal(err)
 				}
 			}
-			var contentBefore int64
+			if strings.HasSuffix(test.name, "retained history") {
+				seedValidatorReviewHistory(t, f, admin, change.ID, issue.WorkItemID, worker)
+			}
+			var allowance int64
+			if test.name == "object-backed storage exhausted" || test.name == "storage consumed during upload" {
+				allowance = validatorCollaborationBytes(t, f)
+				if test.name == "storage consumed during upload" {
+					allowance += 1 << 30
+				}
+				configureValidatorCollaborationAllowance(t, f, allowance)
+			}
+			var contentBefore, registeredBefore int64
+			var objectsBefore int
 			if objects != nil {
-				if err := f.service.database.reader.QueryRowContext(t.Context(), `SELECT value FROM hosted_usage_counters WHERE name='collaboration_bytes'`).Scan(&contentBefore); err != nil {
+				contentBefore = validatorCollaborationBytes(t, f)
+				if err := admin.QueryRowContext(t.Context(), "SELECT count(*) FROM archive_objects WHERE organization_id=$1", f.project.OrganizationID).Scan(&registeredBefore); err != nil {
 					t.Fatal(err)
 				}
-			}
-			if test.name == "object-backed storage exhausted" {
-				f.service.database.hostedOrganization = f.project.OrganizationID
-				plans := pilotHostedPlans()
-				plans.Plans[0].Allowances["collaboration_bytes"] = contentBefore
-				if err := f.service.database.configureHostedPlans(t.Context(), &HostedConfig{Plans: &plans}); err != nil {
-					t.Fatal(err)
-				}
+				objects.mu.Lock()
+				objectsBefore = len(objects.objects)
+				objects.mu.Unlock()
 			}
 			if strings.HasSuffix(test.name, "attempt changes during preparation") {
+				observation := event
+				observation.Type, observation.IdempotencyKey, observation.Data.Sequence = "run.observed", "concurrent-review-session", 2
+				observation.Data.Runtime = &tracker.NativeRuntimeObservation{Phase: "implementation", Activity: &workflowmetrics.ActivityProfile{Schema: 1, SessionID: sessionIDs[42]}}
 				injected := false
-				ctx := withRequestTiming(t.Context(), &requestTiming{trace: func(query string, _ []driver.NamedValue) {
-					if injected || !strings.Contains(query, "FROM change_requests c JOIN issues i") {
-						return
-					}
+				var observationResponse *httptest.ResponseRecorder
+				probe := &validatorPGProbe{beforeWrite: func() {
 					injected = true
-					var raw string
-					if err := f.service.database.reader.QueryRowContext(t.Context(), "SELECT data_json FROM native_attempts WHERE id=?", version.AttemptID).Scan(&raw); err != nil {
-						t.Fatal(err)
-					}
-					var run tracker.NativeRunData
-					if err := json.Unmarshal([]byte(raw), &run); err != nil {
-						t.Fatal(err)
-					}
-					if request.SecurityAudit != nil {
-						run.Runtime.Activity.SessionID = request.SecurityAudit.SessionID
-					} else {
-						run.Runtime.Activity.SessionID = request.Validator.SessionID
-					}
-					updated, err := json.Marshal(run)
-					if err != nil {
-						t.Fatal(err)
-					}
-					if _, err := f.service.database.db.ExecContext(t.Context(), "UPDATE native_attempts SET data_json=? WHERE id=?", string(updated), version.AttemptID); err != nil {
-						t.Fatal(err)
-					}
-				}})
+					observationResponse = performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/work-items/"+string(issue.WorkItemID)+"/events", worker, observation)
+				}}
+				ctx := context.WithValue(t.Context(), validatorPGProbeKey{}, probe)
 				response = httptest.NewRecorder()
 				f.service.Handler().ServeHTTP(response, newHubAPIRequest(t, http.MethodPost, path+"/versions/"+version.ID+"/reviews", worker, request).WithContext(ctx))
 				if !injected {
 					t.Fatal("concurrent session change was not injected")
 				}
+				requireNativeStatus(t, observationResponse, http.StatusOK)
+			} else if test.name == "storage consumed during upload" {
+				var before string
+				if err := admin.QueryRowContext(t.Context(), "SELECT coalesce(string_agg(object_key,E'\\n'),'') FROM hub_detail_objects WHERE organization_id=$1", f.project.OrganizationID).Scan(&before); err != nil {
+					t.Fatal(err)
+				}
+				referenced := validatorReferencedDetailObjects(t, admin, f)
+				if err := admin.QueryRowContext(t.Context(), "SELECT count(*) FROM archive_objects WHERE organization_id=$1", f.project.OrganizationID).Scan(&registeredBefore); err != nil {
+					t.Fatal(err)
+				}
+				probe := &validatorPGProbe{measurement: &changeWriterMeasurement{}, beforeReviewWrite: func() {
+					if _, err := admin.ExecContext(t.Context(), "UPDATE hosted_usage_counters SET value=$2 WHERE organization_id=$1 AND name='collaboration_bytes'", f.project.OrganizationID, allowance); err != nil {
+						t.Error(err)
+					}
+				}}
+				response = httptest.NewRecorder()
+				f.service.Handler().ServeHTTP(response, newHubAPIRequest(t, http.MethodPost, path+"/versions/"+version.ID+"/reviews", worker, request).WithContext(context.WithValue(t.Context(), validatorPGProbeKey{}, probe)))
+				if probe.beforeReviewWrite != nil {
+					t.Fatal("allowance consumption was not injected before the review write")
+				}
+				var reviews, events, receipts, registered int
+				var charged int64
+				if err := admin.QueryRowContext(t.Context(), `SELECT (SELECT count(*) FROM change_evidence WHERE organization_id=$1 AND change_id=$2 AND kind='review'),(SELECT count(*) FROM collaboration_events WHERE organization_id=$1 AND type='change.review'),(SELECT count(*) FROM native_commands WHERE organization_id=$1 AND command_key=$3),(SELECT count(*) FROM archive_objects WHERE organization_id=$1),(SELECT value FROM hosted_usage_counters WHERE organization_id=$1 AND name='collaboration_bytes')`, f.project.OrganizationID, change.ID, request.IdempotencyKey).Scan(&reviews, &events, &receipts, &registered, &charged); err != nil {
+					t.Fatal(err)
+				}
+				if reviews != 0 || events != 0 || receipts != 0 || int64(registered) != registeredBefore || charged != allowance {
+					t.Fatalf("refused review committed reviews=%d events=%d receipts=%d registered=%d charged=%d, want 0/0/0/%d/%d", reviews, events, receipts, registered, charged, registeredBefore, allowance)
+				}
+				var uploaded string
+				if err := admin.QueryRowContext(t.Context(), "SELECT coalesce(string_agg(object_key,E'\\n'),'') FROM hub_detail_objects WHERE organization_id=$1 AND NOT object_key=ANY(string_to_array($2,E'\\n'))", f.project.OrganizationID, before).Scan(&uploaded); err != nil || uploaded == "" {
+					t.Fatalf("race did not upload review content before refusal: %v", err)
+				}
+				if _, err := f.service.database.detailObjects.Reclaim(t.Context(), f.project.OrganizationID, time.Now().Add(attachment.OrphanTTL)); err != nil {
+					t.Fatal(err)
+				}
+				var remaining int
+				if err := admin.QueryRowContext(t.Context(), "SELECT count(*) FROM hub_detail_objects WHERE organization_id=$1 AND object_key=ANY(string_to_array($2,E'\\n'))", f.project.OrganizationID, uploaded).Scan(&remaining); err != nil || remaining != 0 {
+					t.Fatalf("orphan reclamation left %d refused uploads: %v", remaining, err)
+				}
+				if kept := validatorReferencedDetailObjects(t, admin, f); kept != referenced || kept == 0 {
+					t.Fatalf("orphan reclamation changed referenced objects: %d -> %d", referenced, kept)
+				}
+			} else if test.name == "object-backed referenced validator output" {
+				inline := performHubAPIRequest(t, f.service, http.MethodPost, path+"/versions/"+version.ID+"/reviews", worker, request)
+				requireNativeStatus(t, inline, http.StatusRequestEntityTooLarge)
+				raw, err := json.Marshal(map[string]any{"organization_id": f.project.OrganizationID, "project_id": f.project.ID, "work_item_id": issue.WorkItemID, "change_id": change.ID, "version_id": version.ID, "review": request})
+				if err != nil {
+					t.Fatal(err)
+				}
+				ref, err := objects.StoreDetail(t.Context(), string(f.project.OrganizationID), raw)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var uploader string
+				if err := admin.QueryRowContext(t.Context(), "SELECT id FROM api_tokens WHERE organization_id=$1 AND token_hash=$2", f.project.OrganizationID, apikey.HashToken(worker)).Scan(&uploader); err != nil {
+					t.Fatal(err)
+				}
+				if err := repository.WriteTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(w tenantstore.Writer) error {
+					record := attachmentstore.ArchiveRecord{OrganizationID: f.project.OrganizationID, ProjectID: f.project.ID, ID: "att_" + ref.SHA256[:32], Uploader: uploader, CreatedAt: f.service.config.Clock(), Reference: ref}
+					if _, err := w.PrepareAttachmentArchive(t.Context(), record); err != nil {
+						return err
+					}
+					return w.PublishAttachmentArchive(t.Context(), record, issue.WorkItemID)
+				}); err != nil {
+					t.Fatal(err)
+				}
+				wire := map[string]any{"validator_archive": map[string]string{"sha256": ref.SHA256, "content_sha256": policy.Digest(raw)}, "idempotency_key": request.IdempotencyKey, "lease_id": request.LeaseID, "fencing_token": fmt.Sprint(request.FencingToken)}
+				wire["decision"] = "approved"
+				mixed := performHubAPIRequest(t, f.service, http.MethodPost, path+"/versions/"+version.ID+"/reviews", worker, wire)
+				requireNativeStatus(t, mixed, http.StatusUnprocessableEntity)
+				delete(wire, "decision")
+				for range 2 {
+					response = performHubAPIRequest(t, f.service, http.MethodPost, path+"/versions/"+version.ID+"/reviews", worker, wire)
+					requireNativeStatus(t, response, http.StatusOK)
+					if response.Body.Len() > 4096 {
+						t.Fatalf("review acknowledgement bytes=%d", response.Body.Len())
+					}
+				}
+				checkPath := path + "?" + url.Values{"view": {"validator_receipt"}, "idempotency_key": {request.IdempotencyKey}, "version_id": {version.ID}}.Encode()
+				check := performHubAPIRequest(t, f.service, http.MethodGet, checkPath, worker, nil)
+				requireNativeStatus(t, check, http.StatusOK)
+				var ack struct {
+					Digest string `json:"request_sha256"`
+				}
+				decodeHubResponse(t, check, &ack)
+				hash, err := serverapi.CommandHash(request)
+				if err != nil || ack.Digest != hash {
+					t.Fatal("indexed publication receipt did not match original validator command")
+				}
+				var canonical []byte
+				var cursor string
+				for {
+					page, err := native.RecoveryEvidence(t.Context(), issue.WorkItemID, cursor)
+					if err != nil || page.Section != "reviews" || page.VersionID != version.ID || page.Offset != int64(len(canonical)) {
+						t.Fatalf("read canonical review at %d: section=%s error=%v", len(canonical), page.Section, err)
+					}
+					canonical = append(canonical, page.Data...)
+					if int64(len(canonical)) == page.TotalBytes {
+						if policy.Digest(canonical) != page.SHA256 {
+							t.Fatal("canonical review digest mismatch")
+						}
+						break
+					}
+					if page.NextCursor == "" || page.NextCursor == cursor {
+						t.Fatal("review cursor did not advance")
+					}
+					cursor = page.NextCursor
+				}
+				var stored tracker.ChangeReview
+				if json.Unmarshal(canonical, &stored) != nil || stored.Validator == nil || len(stored.Validator.Commands) != 1 || stored.Validator.Commands[0].Output != request.Validator.Commands[0].Output {
+					t.Fatal("authorized recovery read lost validator output")
+				}
+				var total int
+				if err := admin.QueryRowContext(t.Context(), "SELECT count(*) FROM change_evidence WHERE organization_id=$1 AND change_id=$2 AND kind='review'", f.project.OrganizationID, change.ID).Scan(&total); err != nil || total != 1 {
+					t.Fatalf("replay stored %d reviews: %v", total, err)
+				}
+				foreign := newNativeFixture(t, f.service, "org_first_second", "foreign-validator")
+				foreignItem := foreign.create(t, "Foreign example item")
+				foreignWorker := foreign.worker(t, "foreign-worker")
+				foreignPath := foreign.base + "/work-items/" + string(foreignItem.WorkItemID) + "/changes/" + change.ID
+				foreignWrite := performHubAPIRequest(t, foreign.service, http.MethodPost, foreignPath+"/versions/"+version.ID+"/reviews", foreignWorker, wire)
+				requireNativeStatus(t, foreignWrite, http.StatusNotFound)
+				foreignRead := performHubAPIRequest(t, foreign.service, http.MethodGet, foreignPath+strings.TrimPrefix(checkPath, path), foreignWorker, nil)
+				requireNativeStatus(t, foreignRead, http.StatusNotFound)
 			} else if objects != nil {
 				measurement := &changeWriterMeasurement{}
 				ctx := context.WithValue(t.Context(), changeWriterMeasurementKey{}, measurement)
-				ctx = withRequestTiming(ctx, &requestTiming{writerTrace: func(_ string, _ []driver.NamedValue) {
-					measurement.statements++
-				}, writerTransaction: func(active bool) { measurement.active = active }})
+				probe := &validatorPGProbe{measurement: measurement}
+				ctx = context.WithValue(ctx, validatorPGProbeKey{}, probe)
 				response = httptest.NewRecorder()
 				f.service.Handler().ServeHTTP(response, newHubAPIRequest(t, http.MethodPost, path+"/versions/"+version.ID+"/reviews", worker, request).WithContext(ctx))
-				if measurement.statements > 30 || measurement.content != 0 {
-					t.Fatalf("review writer statements=%d (bound 30), content operations=%d (want 0)", measurement.statements, measurement.content)
-				}
 			} else {
 				response = performHubAPIRequest(t, f.service, http.MethodPost, path+"/versions/"+version.ID+"/reviews", worker, request)
 			}
@@ -570,7 +864,7 @@ func TestChangeValidatorSessionAuthority(t *testing.T) {
 			}
 			if test.name == "visual criterion paired upload" {
 				var bound bool
-				if err := f.service.database.reader.QueryRowContext(t.Context(), "SELECT EXISTS(SELECT 1 FROM attachment_references WHERE attachment_id='att_0123456789abcdef0123456789abcdef' AND work_item_id=? AND retain_with_work_item=1)", issue.WorkItemID).Scan(&bound); err != nil || !bound {
+				if err := admin.QueryRowContext(t.Context(), "SELECT EXISTS(SELECT 1 FROM attachment_item_references WHERE organization_id=$1 AND project_id=$2 AND attachment_id='att_0123456789abcdef0123456789abcdef' AND work_item_id=$3 AND retain_with_work_item)", f.project.OrganizationID, f.project.ID, issue.WorkItemID).Scan(&bound); err != nil || !bound {
 					t.Fatalf("review reference not bound: %v", err)
 				}
 			}
@@ -592,27 +886,40 @@ func TestChangeValidatorSessionAuthority(t *testing.T) {
 				request.Validator.Commands[0].Output += "distinct rejected output"
 				requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path+"/versions/"+version.ID+"/reviews", worker, request), http.StatusTooManyRequests)
 			}
-			if objects != nil && test.want != http.StatusOK {
-				var charged, registered int64
-				if err := f.service.database.reader.QueryRowContext(t.Context(), `SELECT value FROM hosted_usage_counters WHERE name='collaboration_bytes'`).Scan(&charged); err != nil {
+			if test.name == "object-backed storage rollback" {
+				if charged := validatorCollaborationBytes(t, f); charged != contentBefore {
+					t.Fatalf("failed review charged bytes=%d, want %d", charged, contentBefore)
+				}
+				requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path+"/versions/"+version.ID+"/reviews", worker, request), http.StatusInternalServerError)
+				var reviews, events, receipts int
+				if err := admin.QueryRowContext(t.Context(), "SELECT count(*) FROM change_evidence WHERE organization_id=$1 AND change_id=$2 AND kind='review'", f.project.OrganizationID, change.ID).Scan(&reviews); err != nil {
 					t.Fatal(err)
 				}
-				if err := f.service.database.reader.QueryRowContext(t.Context(), `SELECT count(*) FROM change_content_objects`).Scan(&registered); err != nil {
+				if err := admin.QueryRowContext(t.Context(), "SELECT count(*) FROM collaboration_events WHERE organization_id=$1 AND work_item_id=$2 AND type='change.review'", f.project.OrganizationID, issue.WorkItemID).Scan(&events); err != nil {
+					t.Fatal(err)
+				}
+				if err := admin.QueryRowContext(t.Context(), "SELECT count(*) FROM native_commands WHERE organization_id=$1 AND operation=$2 AND command_key=$3", f.project.OrganizationID, http.MethodPost+" "+path+"/versions/"+version.ID+"/reviews", request.IdempotencyKey).Scan(&receipts); err != nil {
+					t.Fatal(err)
+				}
+				if reviews != 0 || events != 0 || receipts != 0 {
+					t.Fatalf("failed review retry committed reviews=%d events=%d receipts=%d", reviews, events, receipts)
+				}
+			}
+			if objects != nil && test.want != http.StatusOK {
+				var charged, registered int64
+				charged = validatorCollaborationBytes(t, f)
+				if err := admin.QueryRowContext(t.Context(), "SELECT count(*) FROM archive_objects WHERE organization_id=$1", f.project.OrganizationID).Scan(&registered); err != nil {
 					t.Fatal(err)
 				}
 				objects.mu.Lock()
 				stored := len(objects.objects)
-				var storedBytes int64
-				for _, data := range objects.objects {
-					storedBytes += int64(len(data))
-				}
 				objects.mu.Unlock()
 				expectedObjects := 0
 				if test.name == "object-backed storage rollback" {
-					expectedObjects = 1
+					expectedObjects = 4
 				}
-				if charged != contentBefore+storedBytes || registered != int64(expectedObjects) || stored != expectedObjects {
-					t.Fatalf("rejected review retained output: charged=%d before=%d registered=%d objects=%d", charged, contentBefore, registered, stored)
+				if charged != contentBefore || registered != registeredBefore || stored-objectsBefore != expectedObjects {
+					t.Fatalf("rejected review storage delta: charged=%d registered=%d objects=%d", charged-contentBefore, registered-registeredBefore, stored-objectsBefore)
 				}
 			}
 
@@ -623,23 +930,100 @@ func TestChangeValidatorSessionAuthority(t *testing.T) {
 					t.Fatal("review publication lost command output")
 				}
 				var inline, refs int
-				if err := f.service.database.reader.QueryRowContext(t.Context(), `SELECT max(length(record_json)) FROM change_evidence WHERE kind='review'`).Scan(&inline); err != nil {
+				if err := admin.QueryRowContext(t.Context(), "SELECT COALESCE(max(octet_length(payload_object_key)+octet_length(payload_sha256)+20),0) FROM change_evidence WHERE organization_id=$1 AND change_id=$2 AND kind='review'", f.project.OrganizationID, change.ID).Scan(&inline); err != nil {
 					t.Fatal(err)
 				}
-				if err := f.service.database.reader.QueryRowContext(t.Context(), `SELECT count(*) FROM change_command_outputs`).Scan(&refs); err != nil {
+				if err := admin.QueryRowContext(t.Context(), "SELECT count(*) FROM change_evidence WHERE organization_id=$1 AND change_id=$2 AND version_id=$3 AND kind='review' AND payload_object_key<>''", f.project.OrganizationID, change.ID, version.ID).Scan(&refs); err != nil {
 					t.Fatal(err)
 				}
 				if inline > 2048 || refs != 1 {
 					t.Fatalf("review output remained inline: bytes=%d refs=%d", inline, refs)
+				}
+				var evidence eventstore.Evidence
+				var receipt eventstore.Receipt
+				var reviewEvent eventstore.Event
+				if err := repository.ReadTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(r tenantstore.Reader) error {
+					credential, err := r.CredentialByHash(t.Context(), apikey.HashToken(worker))
+					if err != nil {
+						return err
+					}
+					receipt, err = r.Receipt(t.Context(), credential.ID, http.MethodPost+" "+path+"/versions/"+version.ID+"/reviews", request.IdempotencyKey)
+					if err != nil {
+						return err
+					}
+					rows, err := r.Evidence(t.Context(), change.ID, 0, 2)
+					if err != nil {
+						return err
+					}
+					if len(rows) != 1 || rows[0].Kind != "review" {
+						return fmt.Errorf("review evidence population = %d, want one review", len(rows))
+					}
+					evidence = rows[0]
+					events, err := r.Events(t.Context(), f.project.ID, issue.WorkItemID, 0, corestore.MaxPageSize)
+					if err != nil {
+						return err
+					}
+					if len(events) == corestore.MaxPageSize {
+						return errors.New("review fixture history exceeded its complete point read")
+					}
+					for _, row := range events {
+						if row.Type == "change.review" {
+							if reviewEvent.ID != "" {
+								return errors.New("review event was duplicated")
+							}
+							reviewEvent = row
+						}
+					}
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+				evidenceRef := eventstore.Reference(evidence.PayloadObjectKey, evidence.PayloadSHA256, evidence.PayloadBytes, evidence.PayloadContentBytes)
+				receiptRef := eventstore.Reference(receipt.PayloadObjectKey, receipt.PayloadSHA256, receipt.PayloadBytes, receipt.PayloadContentBytes)
+				eventRef := eventstore.Reference(reviewEvent.PayloadObjectKey, reviewEvent.PayloadSHA256, reviewEvent.PayloadBytes, reviewEvent.PayloadContentBytes)
+				if evidenceRef != receiptRef || evidenceRef == eventRef || reviewEvent.ID == "" {
+					t.Fatalf("review content identity = evidence %+v, receipt %+v, event %+v", evidenceRef, receiptRef, eventRef)
+				}
+				evidenceRaw, err := f.service.RunDetailStore().ReadDetail(t.Context(), string(f.project.OrganizationID), evidenceRef)
+				if err != nil {
+					t.Fatal(err)
+				}
+				receiptRaw, err := f.service.RunDetailStore().ReadDetail(t.Context(), string(f.project.OrganizationID), receiptRef)
+				if err != nil {
+					t.Fatal(err)
+				}
+				eventRaw, err := f.service.RunDetailStore().ReadDetail(t.Context(), string(f.project.OrganizationID), eventRef)
+				if err != nil {
+					t.Fatal(err)
+				}
+				expectedRaw, err := json.Marshal(stored)
+				if err != nil || !bytes.Equal(evidenceRaw, expectedRaw) || !bytes.Equal(receiptRaw, expectedRaw) || bytes.Equal(eventRaw, expectedRaw) {
+					t.Fatalf("review/effect immutable bytes differ from the accepted receipt: %v", err)
+				}
+				outputBytes, err := json.Marshal(request.Validator.Commands[0].Output)
+				if err != nil || !bytes.Contains(evidenceRaw, append([]byte(`"output":`), outputBytes...)) || bytes.Contains(eventRaw, outputBytes) {
+					t.Fatalf("review output bytes were not confined to its canonical content: %v", err)
+				}
+				var recordedEvent tracker.CollaborationEvent
+				if err := json.Unmarshal(eventRaw, &recordedEvent); err != nil || recordedEvent.Type != "change.review" || recordedEvent.AggregateID != issue.WorkItemID || recordedEvent.Data.Change == nil || recordedEvent.Data.Change.ChangeID != change.ID || recordedEvent.Data.Change.VersionID != version.ID {
+					t.Fatalf("review event identity = %+v, %v", recordedEvent, err)
+				}
+				var charged int64
+				if err := admin.QueryRowContext(t.Context(), "SELECT COALESCE(sum(collaboration_bytes),0) FROM archive_objects WHERE organization_id=$1 AND object_key=ANY($2)", f.project.OrganizationID, []string{evidenceRef.Key, eventRef.Key}).Scan(&charged); err != nil || charged != evidenceRef.CompressedSize+eventRef.CompressedSize {
+					t.Fatalf("review distinct content charge = %d, want %d: %v", charged, evidenceRef.CompressedSize+eventRef.CompressedSize, err)
 				}
 
 				objects.mu.Lock()
 				beforeObjects := len(objects.objects)
 				beforeWrites := objects.writes
 				objects.mu.Unlock()
-				var beforeBytes int64
-				if err := f.service.database.reader.QueryRowContext(t.Context(), `SELECT value FROM hosted_usage_counters WHERE name='collaboration_bytes'`).Scan(&beforeBytes); err != nil {
+				var beforeBytes, beforeReferences int64
+				beforeBytes = validatorCollaborationBytes(t, f)
+				if err := admin.QueryRowContext(t.Context(), "SELECT count(*) FROM archive_objects WHERE organization_id=$1", f.project.OrganizationID).Scan(&beforeReferences); err != nil {
 					t.Fatal(err)
+				}
+				if beforeObjects-objectsBefore != 2 || beforeReferences-registeredBefore != 2 || beforeBytes-contentBefore != evidenceRef.CompressedSize+eventRef.CompressedSize {
+					t.Fatalf("review distinct content totals: objects=%d registered=%d charged=%d", beforeObjects-objectsBefore, beforeReferences-registeredBefore, beforeBytes-contentBefore)
 				}
 				original := response.Body.String()
 				replay := performHubAPIRequest(t, f.service, http.MethodPost, path+"/versions/"+version.ID+"/reviews", worker, request)
@@ -655,18 +1039,28 @@ func TestChangeValidatorSessionAuthority(t *testing.T) {
 				conflict.Validator = &validator
 				requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path+"/versions/"+version.ID+"/reviews", worker, conflict), http.StatusConflict)
 				var afterBytes, afterReferences int64
-				if err := f.service.database.reader.QueryRowContext(t.Context(), `SELECT value FROM hosted_usage_counters WHERE name='collaboration_bytes'`).Scan(&afterBytes); err != nil {
-					t.Fatal(err)
-				}
-				if err := f.service.database.reader.QueryRowContext(t.Context(), `SELECT count(*) FROM change_content_objects`).Scan(&afterReferences); err != nil {
+				afterBytes = validatorCollaborationBytes(t, f)
+				if err := admin.QueryRowContext(t.Context(), "SELECT count(*) FROM archive_objects WHERE organization_id=$1", f.project.OrganizationID).Scan(&afterReferences); err != nil {
 					t.Fatal(err)
 				}
 				objects.mu.Lock()
 				afterObjects := len(objects.objects)
 				afterWrites := objects.writes
 				objects.mu.Unlock()
-				if beforeBytes != afterBytes || beforeObjects != afterObjects || beforeWrites != afterWrites || afterReferences != 1 {
+				if beforeBytes != afterBytes || beforeObjects != afterObjects || beforeWrites != afterWrites || beforeReferences != afterReferences {
 					t.Fatal("review replay or key conflict changed stored objects or allowance")
+				}
+				configureValidatorCollaborationAllowance(t, f, afterBytes)
+				objects.mu.Lock()
+				exhaustedObjects := len(objects.objects)
+				objects.mu.Unlock()
+				replay = performHubAPIRequest(t, f.service, http.MethodPost, path+"/versions/"+version.ID+"/reviews", worker, request)
+				requireNativeStatus(t, replay, http.StatusOK)
+				objects.mu.Lock()
+				replayObjects := len(objects.objects)
+				objects.mu.Unlock()
+				if replay.Body.String() != original || validatorCollaborationBytes(t, f) != afterBytes || replayObjects != exhaustedObjects {
+					t.Fatal("committed review replay at exhausted storage changed its receipt, charges or objects")
 				}
 			}
 
@@ -706,7 +1100,8 @@ func TestChangeValidatorSessionAuthority(t *testing.T) {
 				"security audit implementing session":                       "execution_session",
 				"security audit reconciliation reuses implementing session": "execution_session",
 				"security audit landing stale version":                      "version_id",
-				"security audit landing requires merge execution":           "execution_session",
+				"security audit landing requires reviewed candidate":        "version_id",
+				"security audit landing requires merge phase":               "execution_session",
 			}[test.name]
 			if auditRejectionField != "" {
 				failure := hubclient.APIError{Status: response.Code}
@@ -742,7 +1137,7 @@ func TestChangeValidatorSessionAuthority(t *testing.T) {
 					t.Fatalf("unsafe or missing SDK rejection: %v", err)
 				}
 				terminal := failure.NativeTerminalFailure()
-				terminal.Error, terminal.ObservedAt = err.Error(), f.service.config.now()
+				terminal.Error, terminal.ObservedAt = err.Error(), f.service.config.Clock()
 				terminal = terminal.Public()
 				finished := event
 				finished.Type, finished.IdempotencyKey, finished.Data.Sequence = "run.finished", "acceptance-failed", 2
@@ -884,10 +1279,10 @@ func TestChangeValidatorSessionAuthority(t *testing.T) {
 				}
 				t.Logf("SDK recovery bytes=%d security=%s summary=%s", len(raw), evaluation.Reason, recovery.ChangeDetail.Summary.Status)
 			}
-			wantSession := int64(42)
+			wantSession := sessionIDs[42]
 			if test.stages != nil && test.stages.freshAcceptance {
 				fresh := *acceptanceRequest.Validator
-				fresh.SessionID = 43
+				fresh.SessionID = recordSession(43, "validator")
 				acceptanceRequest.Validator = &fresh
 				acceptanceRequest.IdempotencyKey = "fresh-acceptance"
 				requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path+"/versions/"+version.ID+"/reviews", worker, acceptanceRequest), http.StatusOK)
@@ -898,11 +1293,11 @@ func TestChangeValidatorSessionAuthority(t *testing.T) {
 					t.Fatalf("fresh acceptance did not complete ordered reviews: %+v", detail.Summary)
 				}
 				stageReviews++
-				wantSession = 43
+				wantSession = sessionIDs[43]
 			}
-			current, err := readCurrentChangeDetail(f.service.contentContext(t.Context()), f.service.database.db, nativeScope{organization: f.project.OrganizationID, project: f.project.ID}, detail.Change, f.service.config.now())
-			if err != nil || current.Summary.Status != detail.Summary.Status {
-				t.Fatalf("current summary differs: %+v, %v", current.Summary, err)
+			current, err := f.service.selectedCurrentChangeSummary(t.Context(), changeValidatorOperatorScope(t, f), issue.WorkItemID, detail.Change.ID, f.service.config.Clock())
+			if err != nil || current.Status != detail.Summary.Status {
+				t.Fatalf("current summary differs: %+v, %v", current, err)
 			}
 			if test.want == http.StatusOK {
 				wantReviews := 1 + stageReviews
@@ -914,7 +1309,7 @@ func TestChangeValidatorSessionAuthority(t *testing.T) {
 				}
 				storedReview := detail.Reviews[len(detail.Reviews)-1]
 				stored := storedReview.Validator
-				if implementation && wantSession == 42 {
+				if implementation && wantSession == sessionIDs[42] {
 					stored = storedReview.ImplementationReview
 					if storedReview.Validator != nil {
 						t.Fatal("implementation review was stored as acceptance")
@@ -934,7 +1329,7 @@ func TestChangeValidatorSessionAuthority(t *testing.T) {
 				observation.Data.Identity.Role = "merge"
 				observation.Data.Runtime = &tracker.NativeRuntimeObservation{Phase: "merging", Landing: &tracker.NativeLandingReceipt{ChangeID: change.ID, VersionID: version.ID, HeadSHA: version.HeadSHA, BaseSHA: request.SecurityAudit.Run.BaseSHA, SecurityAudit: request.SecurityAudit, GateFailed: true}}
 				raw, err := json.Marshal(observation)
-				if err != nil || len(raw) >= maxAPIRequestBodyBytes {
+				if err != nil || len(raw) >= serverapi.MaxAPIRequestBodyBytes {
 					t.Fatalf("landing write bytes=%d err=%v", len(raw), err)
 				}
 				t.Logf("authenticated landing write bytes=%d", len(raw))
@@ -1075,13 +1470,47 @@ func TestChangeValidatorSessionAuthority(t *testing.T) {
 					t.Fatal("continuation lost a landing copy")
 				}
 			}
-			if test.name == "security audit landing pass" {
+			if test.name == "security audit landing pass" || test.name == "security audit landing incorporated unverified proof" {
 				original := request.SecurityAudit.Run
-				for _, mismatch := range []string{"base", "head", "unrecorded", "modified", "none", "pass"} {
+				incorporated := test.name == "security audit landing incorporated unverified proof"
+				mismatches := []string{"base", "audit base", "head", "unrecorded", "modified", "none", "incorporated wrong range", "pass"}
+				if incorporated {
+					mismatches = append([]string{"source base", "source head", "target head", "target tree", "merge tree", "invalid tree", "missing proof", "missing reviewed head"}, mismatches...)
+				}
+				for _, mismatch := range mismatches {
 					audit := *request.SecurityAudit
-					receipt := &tracker.NativeLandingReceipt{SecurityAudit: &audit, BaseSHA: original.BaseSHA, MergeSHA: original.HeadSHA}
+					receipt := &tracker.NativeLandingReceipt{Landed: true, SecurityAudit: &audit, VersionID: version.ID, BaseRef: "main", BaseSHA: original.BaseSHA, HeadSHA: version.HeadSHA, MergeSHA: original.HeadSHA}
+					if incorporated {
+						receipt.MergeSHA = strings.Repeat("e", 40)
+						receipt.Incorporation = &tracker.LandingIncorporation{SourceBaseSHA: version.BaseSHA, SourceHeadSHA: version.HeadSHA, TargetHeadSHA: receipt.MergeSHA, TargetTreeSHA: strings.Repeat("a", 40), MergeTreeSHA: strings.Repeat("a", 40)}
+					}
 					want := http.StatusUnprocessableEntity
 					switch mismatch {
+					case "incorporated wrong range":
+						receipt.BaseSHA = version.BaseSHA
+						receipt.MergeSHA = strings.Repeat("e", 40)
+						receipt.Incorporation = &tracker.LandingIncorporation{SourceBaseSHA: version.BaseSHA, SourceHeadSHA: version.HeadSHA, TargetHeadSHA: receipt.MergeSHA, TargetTreeSHA: strings.Repeat("a", 40), MergeTreeSHA: strings.Repeat("a", 40)}
+						if incorporated {
+							audit.Run.BaseSHA = strings.Repeat("d", 40)
+						}
+					case "audit base":
+						audit.Run.BaseSHA = strings.Repeat("f", 40)
+					case "source base":
+						receipt.Incorporation.SourceBaseSHA = strings.Repeat("f", 40)
+					case "source head":
+						receipt.Incorporation.SourceHeadSHA = strings.Repeat("f", 40)
+					case "target head":
+						receipt.Incorporation.TargetHeadSHA = strings.Repeat("f", 40)
+					case "target tree":
+						receipt.Incorporation.TargetTreeSHA = strings.Repeat("f", 40)
+					case "merge tree":
+						receipt.Incorporation.MergeTreeSHA = strings.Repeat("f", 40)
+					case "invalid tree":
+						receipt.Incorporation.TargetTreeSHA, receipt.Incorporation.MergeTreeSHA = "invalid", "invalid"
+					case "missing proof":
+						receipt.Incorporation = nil
+					case "missing reviewed head":
+						receipt.HeadSHA = ""
 					case "base":
 						receipt.BaseSHA = strings.Repeat("f", 40)
 					case "head":
@@ -1093,15 +1522,18 @@ func TestChangeValidatorSessionAuthority(t *testing.T) {
 					case "none":
 						receipt.SecurityAudit = nil
 					case "pass":
-						want = http.StatusOK
+						if !incorporated {
+							want = http.StatusOK
+						}
 					}
-					land := tracker.LandChangeVersion{Mutation: tracker.Mutation{IdempotencyKey: "landing-" + mismatch, LeaseID: lease.ID, FencingToken: lease.FencingToken}, Receipt: receipt, MergeSHA: original.HeadSHA, BaseRef: "main", Method: "squash"}
+					land := tracker.LandChangeVersion{Mutation: tracker.Mutation{IdempotencyKey: "landing-" + mismatch, LeaseID: lease.ID, FencingToken: lease.FencingToken}, Receipt: receipt, MergeSHA: receipt.MergeSHA, BaseRef: "main", Method: "squash"}
 					requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path+"/versions/"+version.ID+"/landing", worker, land), want)
 				}
 			}
 			if test.name == "security audit blocking finding" || test.name == "security audit landing blocking finding" {
 				passing := *request.SecurityAudit
-				passing.SessionID, passing.Run.ID = 44, 44
+				passing.SessionID = recordSession(44, "security_audit")
+				passing.Run.ID = passing.SessionID
 				passing.Run.InvocationID = "later-pass"
 				passing.Run.Verdict, passing.Verdict = "pass", "pass"
 				passing.Run.Findings = nil
@@ -1134,18 +1566,23 @@ func TestChangeValidatorSessionAuthority(t *testing.T) {
 				if input.Validation != nil {
 					input.Validation.HeadSHA = input.HeadSHA
 				}
+				nextBundle := changeTestSource(t, &input)
+				if input.Validation != nil {
+					input.Validation.HeadSHA = input.HeadSHA
+				}
+				publishDiff(input)
 				mutation.IdempotencyKey = "publish-next"
-				response = performHubAPIRequest(t, f.service, http.MethodPost, path+"/versions", worker, tracker.PublishChangeVersion{Mutation: mutation, ExpectedVersionID: version.ID, ChangeVersionInput: input})
+				response = performHubAPIRequest(t, f.service, http.MethodPost, path+"/versions", worker, tracker.PublishChangeVersion{Mutation: mutation, ExpectedVersionID: version.ID, ChangeVersionInput: input, SourceBundle: nextBundle})
 				requireNativeStatus(t, response, http.StatusOK)
 				decodeHubResponse(t, response, &version)
 				response = performHubAPIRequest(t, f.service, http.MethodGet, path, f.token, nil)
 				decodeHubResponse(t, response, &detail)
-				current, err = readCurrentChangeDetail(f.service.contentContext(t.Context()), f.service.database.db, nativeScope{organization: f.project.OrganizationID, project: f.project.ID}, detail.Change, f.service.config.now())
-				if err != nil || current.Summary.Status != "needs_evidence" || current.Summary.Status != detail.Summary.Status {
-					t.Fatalf("old validator approved new version: %+v, %v", current.Summary, err)
+				current, err = f.service.selectedCurrentChangeSummary(t.Context(), changeValidatorOperatorScope(t, f), issue.WorkItemID, detail.Change.ID, f.service.config.Clock())
+				if err != nil || current.Status != "needs_evidence" || current.Status != detail.Summary.Status {
+					t.Fatalf("old validator approved new version: %+v, %v", current, err)
 				}
-				if current.Summary.NativeReview != review {
-					t.Errorf("old automated review counted as human approval: %+v", current.Summary)
+				if current.NativeReview != review {
+					t.Errorf("old automated review counted as human approval: %+v", current)
 				}
 				response = performHubAPIRequest(t, f.service, http.MethodGet, path+"?view=bounded&section=current", f.token, nil)
 				requireNativeStatus(t, response, http.StatusOK)
@@ -1158,4 +1595,173 @@ func TestChangeValidatorSessionAuthority(t *testing.T) {
 			}
 		})
 	}
+}
+
+type claimValidatorStatement struct {
+	query string
+	args  []any
+}
+
+type validatorPGProbeKey struct{}
+
+type validatorPGProbe struct {
+	measurement       *changeWriterMeasurement
+	writers           map[*pgx.Conn]int
+	beforeWrite       func()
+	beforeReviewWrite func()
+	statements        []claimValidatorStatement
+	current           map[*pgx.Conn][]claimValidatorStatement
+	began             time.Time
+	elapsed           time.Duration
+}
+
+type validatorPGTrace struct{}
+
+func (validatorPGTrace) TraceQueryStart(ctx context.Context, conn *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
+	return traceValidatorStatement(ctx, conn, data.SQL, data.Args)
+}
+
+func traceValidatorStatement(ctx context.Context, conn *pgx.Conn, query string, args []any) context.Context {
+	probe, ok := ctx.Value(validatorPGProbeKey{}).(*validatorPGProbe)
+	if !ok {
+		return ctx
+	}
+	statement := strings.ToLower(strings.TrimSpace(query))
+	if strings.HasPrefix(statement, "begin") {
+		write := !strings.Contains(statement, "read only")
+		if write && probe.beforeWrite != nil {
+			inject := probe.beforeWrite
+			probe.beforeWrite = nil
+			inject()
+		}
+		if probe.measurement != nil && write {
+			if probe.writers == nil {
+				probe.writers = make(map[*pgx.Conn]int)
+			}
+			probe.writers[conn] = 0
+			probe.measurement.active = true
+			probe.began = time.Now()
+		}
+		return ctx
+	}
+	if count, active := probe.writers[conn]; probe.measurement != nil && active && statement != "commit" && statement != "rollback" {
+		if count == 1 && probe.beforeReviewWrite != nil && !strings.Contains(statement, "hub_detail_objects") {
+			inject := probe.beforeReviewWrite
+			probe.beforeReviewWrite = nil
+			inject()
+		}
+		probe.writers[conn] = count + 1
+		probe.measurement.statements = max(probe.measurement.statements, count+1)
+		if probe.current == nil {
+			probe.current = make(map[*pgx.Conn][]claimValidatorStatement)
+		}
+		probe.current[conn] = append(probe.current[conn], claimValidatorStatement{query, args})
+	}
+	return ctx
+}
+
+func (validatorPGTrace) TraceQueryEnd(ctx context.Context, conn *pgx.Conn, _ pgx.TraceQueryEndData) {
+	if probe, ok := ctx.Value(validatorPGProbeKey{}).(*validatorPGProbe); ok && probe.measurement != nil && conn.PgConn().TxStatus() == 'I' {
+		if _, active := probe.writers[conn]; active && len(probe.current[conn]) >= len(probe.statements) {
+			probe.elapsed, probe.statements = time.Since(probe.began), probe.current[conn]
+		}
+		delete(probe.current, conn)
+		delete(probe.writers, conn)
+		probe.measurement.active = len(probe.writers) != 0
+	}
+}
+
+func (validatorPGTrace) TraceBatchStart(ctx context.Context, conn *pgx.Conn, data pgx.TraceBatchStartData) context.Context {
+	for _, query := range data.Batch.QueuedQueries {
+		ctx = traceValidatorStatement(ctx, conn, query.SQL, query.Arguments)
+	}
+	return ctx
+}
+
+func (validatorPGTrace) TraceBatchQuery(context.Context, *pgx.Conn, pgx.TraceBatchQueryData) {}
+
+func (validatorPGTrace) TraceBatchEnd(ctx context.Context, conn *pgx.Conn, _ pgx.TraceBatchEndData) {
+	if probe, ok := ctx.Value(validatorPGProbeKey{}).(*validatorPGProbe); ok && probe.measurement != nil && conn.PgConn().TxStatus() == 'I' {
+		delete(probe.writers, conn)
+		probe.measurement.active = len(probe.writers) != 0
+	}
+}
+
+func validatorCollaborationBytes(t *testing.T, f nativeFixture) int64 {
+	t.Helper()
+	var used int64
+	if err := f.service.config.TenantRepository.ReadTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(r tenantstore.Reader) error {
+		var err error
+		used, err = r.CollaborationBytes(t.Context())
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return used
+}
+
+func appendValidatorRetainedReview(t *testing.T, f nativeFixture, change, version, raw string) {
+	t.Helper()
+	row, err := eventstore.NewContent(f.service.RunDetailStore()).PrepareEvidence(t.Context(), eventstore.Evidence{OrganizationID: f.project.OrganizationID, ChangeID: change, VersionID: &version, Kind: "review"}, []byte(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.service.config.TenantRepository.WriteTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(w tenantstore.Writer) error {
+		_, err := w.AppendEvidence(t.Context(), row)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func seedValidatorReviewHistory(t *testing.T, f nativeFixture, admin *sql.DB, change string, item tracker.NativeWorkItemID, worker string) {
+	t.Helper()
+	org := f.project.OrganizationID
+	now := f.service.config.Clock().UTC()
+	content := eventstore.NewContent(f.service.RunDetailStore())
+	evidence, err := content.PrepareEvidence(t.Context(), eventstore.Evidence{OrganizationID: org, ChangeID: change, Kind: "discussion", CreatedAt: now}, historyTestJSON(t, tracker.ChangeDiscussion{ID: "cmt_retained", Body: "retained discussion", Actor: tracker.Actor{Kind: "human", PrincipalID: "example"}, CreatedAt: now}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	event, err := content.PrepareEvent(t.Context(), org, historyTestJSON(t, tracker.CollaborationEvent{ID: "evt_retained", OrganizationID: org, ProjectID: f.project.ID, AggregateID: item, Type: "comment.created", SchemaVersion: 1, Actor: tracker.Actor{Kind: "system", PrincipalID: "example"}, RecordedAt: now}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var actor string
+	if err := admin.QueryRowContext(t.Context(), "SELECT id FROM api_tokens WHERE organization_id=$1 AND token_hash=$2", org, apikey.HashToken(worker)).Scan(&actor); err != nil {
+		t.Fatal(err)
+	}
+	for _, statement := range []struct {
+		query string
+		args  []any
+	}{
+		{`INSERT INTO change_evidence(organization_id,project_id,change_id,sequence,kind,actor_kind,actor_principal_id,created_at,payload_object_key,payload_sha256,payload_bytes,payload_content_bytes) SELECT $1,$2,$3,c.evidence_sequence+n,'discussion','human','example',$4,$5,$6,$7,$8 FROM change_requests c CROSS JOIN generate_series(1,150)n WHERE c.organization_id=$1 AND c.id=$3`, []any{org, f.project.ID, change, now, evidence.PayloadObjectKey, evidence.PayloadSHA256, evidence.PayloadBytes, evidence.PayloadContentBytes}},
+		{`UPDATE change_requests SET evidence_sequence=evidence_sequence+150 WHERE organization_id=$1 AND id=$2`, []any{org, change}},
+		{`INSERT INTO collaboration_events(organization_id,project_id,work_item_id,id,sequence,type,schema_version,actor_kind,actor_principal_id,recorded_at,payload_object_key,payload_sha256,payload_bytes,payload_content_bytes,actor_envelope_known) SELECT $1,$2,$3,'evt_retained_'||n,i.event_sequence+n,'comment.created',1,'system','example',$4,$5,$6,$7,$8,true FROM issues i CROSS JOIN generate_series(1,20000)n WHERE i.organization_id=$1 AND i.project_id=$2 AND i.native_id=$3`, []any{org, f.project.ID, item, now, event.PayloadObjectKey, event.PayloadSHA256, event.PayloadBytes, event.PayloadContentBytes}},
+		{`UPDATE issues SET event_sequence=event_sequence+20000 WHERE organization_id=$1 AND project_id=$2 AND native_id=$3`, []any{org, f.project.ID, item}},
+		{`INSERT INTO native_command_states(organization_id,actor_id,operation,command_key,request_hash,created_at,response_expired) SELECT $1,$2,'example.history',n::text,repeat('a',64),$3,true FROM generate_series(1,10000)n`, []any{org, actor, now}},
+	} {
+		if _, err := admin.ExecContext(t.Context(), statement.query, statement.args...); err != nil {
+			t.Fatalf("seed review history: %v\n%s", err, statement.query)
+		}
+	}
+}
+
+func configureValidatorCollaborationAllowance(t *testing.T, f nativeFixture, allowance int64) {
+	t.Helper()
+	f.service.database.hostedOrganization = f.project.OrganizationID
+	plans := hostedplans.PilotPlans()
+	plans.Plans[0].Allowances["collaboration_bytes"] = allowance
+	if err := serverapi.FromFeatureError(f.service.database.plansService().ConfigurePlans(t.Context(), hostedplans.PlansInput(&hostedplans.HostedConfig{Plans: &plans}))); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func validatorReferencedDetailObjects(t *testing.T, admin *sql.DB, f nativeFixture) int {
+	t.Helper()
+	var count int
+	if err := admin.QueryRowContext(t.Context(), `SELECT count(*) FROM hub_detail_objects h WHERE h.organization_id=$1 AND (EXISTS(SELECT 1 FROM archive_objects a WHERE a.organization_id=h.organization_id AND a.object_key=h.object_key) OR EXISTS(SELECT 1 FROM change_versions v WHERE v.organization_id=h.organization_id AND h.object_key IN (v.payload_object_key,v.source_object_key)) OR EXISTS(SELECT 1 FROM collaboration_events e WHERE e.organization_id=h.organization_id AND e.payload_object_key=h.object_key))`, f.project.OrganizationID).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	return count
 }

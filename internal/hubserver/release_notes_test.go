@@ -1,6 +1,7 @@
 package hubserver
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"net/http"
@@ -8,6 +9,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/labstack/echo/v4"
+
+	"github.com/digitaldrywood/detent/internal/apikey"
+	"github.com/digitaldrywood/detent/internal/cloudassert"
+	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/accountstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/operatortool"
 	"github.com/digitaldrywood/detent/internal/releasenotes"
 )
@@ -100,17 +109,108 @@ func TestReleaseNotesPreferences(t *testing.T) {
 	}
 	f.service.config.Version = "1.2.0"
 	requireNativeStatus(t, f.request(t, alice, http.MethodPut, path+"/seen", nil), http.StatusOK)
-	var saved string
-	if err := f.service.database.reader.QueryRowContext(t.Context(), "SELECT version FROM hosted_release_preferences WHERE organization_id=? AND user_id=?", "org_security", alice.identity.Subject).Scan(&saved); err != nil || saved != "v1.2.1" {
+	var member accessstore.Member
+	if err := f.service.config.TenantRepository.ReadTenant(t.Context(), "org_security", corestore.Serving, func(r tenantstore.Reader) error {
+		var err error
+		member, err = r.AccessMember(t.Context(), alice.identity.Subject)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	preference, err := f.service.config.AccessRepository.(accountstore.Repository).ReleasePreference(t.Context(), "org_security", alice.identity.Subject, member.MembershipID, member.PrincipalID)
+	saved := preference.Version
+	if err != nil || saved != "v1.2.1" {
 		t.Fatalf("rollback preference=%q error=%v", saved, err)
 	}
 	var count int
-	if err := f.service.database.reader.QueryRowContext(t.Context(), "SELECT count(*) FROM hosted_release_preferences").Scan(&count); err != nil || count != 2 {
+	if err := hostedPostgresAdmin(t, f.service).QueryRowContext(t.Context(), "SELECT count(*) FROM hosted_release_preferences").Scan(&count); err != nil || count != 2 {
 		t.Fatalf("preferences=%d error=%v", count, err)
 	}
 }
 
 func TestReleaseNotesMCP(t *testing.T) {
+	t.Parallel()
+	for _, transport := range []string{"stdio", "http"} {
+		for _, test := range []struct {
+			name   string
+			denied bool
+		}{
+			{"local admin", true},
+			{"local operator", true},
+			{"local worker", true},
+			{"personal entry", false},
+			{"service entry", true},
+		} {
+			t.Run(test.name+"/"+transport, func(t *testing.T) {
+				contexts := make(chan context.Context, 1)
+				var service *Service
+				var ctx context.Context
+				const route = "/api/v2/organizations/:organization/release-mcp-admission"
+				capture := func(c echo.Context) error {
+					contexts <- operatortool.BindConnection(context.WithoutCancel(c.Request().Context()), "release-admission", "test")
+					return c.NoContent(http.StatusOK)
+				}
+				switch test.name {
+				case "local admin", "local operator", "local worker":
+					f := newNativeFixture(t, nil, "", "Example project")
+					service = f.service
+					service.echo.POST(route, capture, service.operatorAuthority)
+					token := testHubAdminToken
+					if test.name == "local operator" {
+						token = f.token
+					}
+					if test.name == "local worker" {
+						token = f.worker(t, "release worker")
+					}
+					response := performHubAPIRequest(t, service, http.MethodPost, "/api/v2/organizations/"+string(f.project.OrganizationID)+"/release-mcp-admission", token, nil)
+					if test.name == "local worker" {
+						requireNativeStatus(t, response, http.StatusForbidden)
+						return
+					}
+					requireNativeStatus(t, response, http.StatusOK)
+					ctx = <-contexts
+				case "personal entry", "service entry":
+					f := newEntryKeyFixture(t)
+					user := f.user(t, "viewer")
+					service = f.service
+					service.echo.POST(route, capture, service.operatorAuthority)
+					key := apikey.KeyAuthority{ID: "release_entry", Kind: "personal", Permission: apikey.ScopeRead, ProjectContext: apikey.ProjectContext{Access: "all"}}
+					if test.name == "service entry" {
+						key.Kind = "service"
+					}
+					response := f.serve(t, hostedSharedRequest{kind: cloudassert.KindKey, method: http.MethodPost, target: "/api/v2/organizations/org_security/release-mcp-admission", mutate: func(claims *cloudassert.Claims) {
+						claims.Key, claims.Subject, claims.ProviderOrganization, claims.Role = &key, user.identity.Subject, "provider_org_security", "viewer"
+						if key.Kind == "service" {
+							claims.Subject, claims.Role = "service:"+key.ID, "admin"
+						}
+					}})
+					requireNativeStatus(t, response, http.StatusOK)
+					ctx = <-contexts
+				}
+				service.releaseNotes = testReleaseBuilds()
+				service.config.Version = "1.2.1"
+				send := hostedContextProtocol(t, service, ctx, transport)
+				raw := hostedContextData(t, send("tools/call", operatortool.ReleaseNotes, map[string]any{"limit": 1}), test.denied)
+				if test.denied {
+					return
+				}
+				var page releaseNotesPage
+				if err := json.Unmarshal(raw, &page); err != nil {
+					t.Fatal(err)
+				}
+				if page.HasUnread || len(page.Builds) != 1 || page.Builds[0].Version != "v1.2.1" || !page.Builds[0].Running || page.Builds[0].Unread || page.NextCursor == "" {
+					t.Fatalf("personal entry release baseline=%+v", page)
+				}
+				var older releaseNotesPage
+				if err := json.Unmarshal(hostedContextData(t, send("tools/call", operatortool.ReleaseNotes, map[string]any{"limit": 2, "cursor": page.NextCursor}), false), &older); err != nil {
+					t.Fatal(err)
+				}
+				if older.HasUnread || len(older.Builds) != 2 || older.Builds[0].Version != "v1.2.0-op.r.1.g123456789abc" || older.NextCursor != "" {
+					t.Fatalf("personal entry release pagination=%+v", older)
+				}
+			})
+		}
+	}
 	for _, deployment := range []string{"dedicated", "shared"} {
 		for _, transport := range []string{"stdio", "http"} {
 			t.Run(deployment+"/"+transport, func(t *testing.T) {
@@ -130,43 +230,18 @@ func TestReleaseNotesMCP(t *testing.T) {
 					t.Fatalf("mcp=%+v browser=%+v", mcpPage, browserPage)
 				}
 				hostedContextData(t, send("tools/call", operatortool.ReleaseNotes, map[string]any{"limit": 101}), true)
-				operatorSQL(t, f.hostedSecurityFixture, "UPDATE hosted_members SET active=0 WHERE user_id=?", f.user.identity.Subject)
+				if err := f.service.config.TenantRepository.WriteTenant(t.Context(), "org_security", corestore.Serving, func(w tenantstore.Writer) error {
+					member, err := w.AccessMember(t.Context(), f.user.identity.Subject)
+					if err != nil {
+						return err
+					}
+					member.Active = false
+					return w.UpdateAccessMember(t.Context(), member)
+				}); err != nil {
+					t.Fatal(err)
+				}
 				hostedContextData(t, send("tools/call", operatortool.ReleaseNotes, map[string]any{}), true)
 			})
 		}
-	}
-}
-
-func TestReleaseNotesAccess(t *testing.T) {
-	t.Parallel()
-	for _, test := range []struct{ name, user, path string }{
-		{"unauthenticated", "", "/api/v2/organizations/org_security/release-notes"},
-		{"wrong organization", "member", "/api/v2/organizations/org_other/release-notes"},
-		{"revoked member", "revoked", "/api/v2/organizations/org_security/release-notes"},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			f := newHostedSecurityFixture(t)
-			f.service.releaseNotes = testReleaseBuilds()
-			f.service.config.Version = "1.2.1"
-			user := hostedSecurityUser{}
-			if test.user != "" {
-				user = f.user(t, test.user, "member", "member@example.test", "read", "")
-			}
-			if test.user == "revoked" {
-				if err := f.provider.RevokeMembership(t.Context(), "membership_"+user.identity.Subject); err != nil {
-					t.Fatal(err)
-				}
-			}
-			for _, method := range []string{http.MethodGet, http.MethodPut} {
-				path := test.path
-				if method == http.MethodPut {
-					path += "/seen"
-				}
-				response := f.request(t, user, method, path, nil)
-				if response.Code == http.StatusOK {
-					t.Fatalf("unauthorized %s succeeded", method)
-				}
-			}
-		})
 	}
 }

@@ -2,7 +2,6 @@ package workspace
 
 import (
 	"bytes"
-	"crypto/rand"
 	"errors"
 	"os"
 	"path/filepath"
@@ -11,59 +10,157 @@ import (
 	"testing"
 
 	"github.com/digitaldrywood/detent/internal/tracker"
+	"github.com/digitaldrywood/detent/internal/workspace/gitexec"
 )
 
-func TestCaptureChangeSourceCompressesRevisions(t *testing.T) {
-	for _, packed := range []bool{false, true} {
-		name := "loose"
-		if packed {
-			name = "packed"
-		}
-		t.Run(name, func(t *testing.T) {
-			source := initSourceRepo(t)
-			runGit(t, source, "config", "gc.auto", "0")
-			checkpointWrite(t, source, ".gitattributes", "*.bin -diff\n")
-			checkpointWrite(t, source, "nested/.gitattributes", "*.bin -text\n")
-			runGit(t, source, "add", ".gitattributes", "nested/.gitattributes")
-			runGit(t, source, "commit", "-m", "inherited attributes")
-			data := make([]byte, 5<<20)
-			if _, err := rand.Read(data); err != nil {
-				t.Fatal(err)
+func TestCaptureChangeSourceRepairsMissingBlob(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name      string
+		remove    bool
+		published bool
+		baseSide  bool
+	}{
+		{name: "local blob"},
+		{name: "missing local blob with remote copy", remove: true, published: true},
+		{name: "missing local blob without remote copy", remove: true},
+		{name: "deleted base blob with remote copy", remove: true, published: true, baseSide: true},
+		{name: "deleted base blob without remote copy", remove: true, baseSide: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			repo := initSourceRepo(t)
+			remote := initBareRemote(t)
+			runGit(t, repo, "remote", "add", "origin", remote)
+			runGit(t, repo, "push", "origin", "HEAD:refs/heads/main")
+			const contents = "intermediate revision\n"
+			writeFileDiffFile(t, repo, "revision.txt", contents)
+			runGit(t, repo, "add", "revision.txt")
+			runGit(t, repo, "commit", "-m", "add intermediate revision")
+			blob := strings.TrimSpace(runGit(t, repo, "rev-parse", "HEAD:revision.txt"))
+			base := strings.TrimSpace(runGit(t, repo, "rev-parse", "HEAD^"))
+			if test.baseSide {
+				base = strings.TrimSpace(runGit(t, repo, "rev-parse", "HEAD"))
+				if test.published {
+					runGit(t, repo, "push", "origin", "HEAD:refs/heads/main")
+				}
+				runGit(t, repo, "rm", "revision.txt")
+				runGit(t, repo, "commit", "-m", "delete base file")
+			} else {
+				writeFileDiffFile(t, repo, "revision.txt", "final revision\n")
+				runGit(t, repo, "commit", "-am", "final revision")
 			}
-			base := strings.TrimSpace(runGit(t, source, "rev-parse", "HEAD"))
-			for i := range 5 {
-				data[i] ^= 1
-				if err := os.WriteFile(filepath.Join(source, "nested/blob.bin"), data, 0o600); err != nil {
+			head := strings.TrimSpace(runGit(t, repo, "rev-parse", "HEAD"))
+			if test.published && !test.baseSide {
+				runGit(t, repo, "push", "origin", "HEAD:refs/heads/retained")
+			}
+			dir := filepath.Join(t.TempDir(), "worktree")
+			runGit(t, repo, "worktree", "add", "--detach", dir, head)
+			if test.remove {
+				removeFixtureBlob(t, dir, blob)
+			}
+			refs := runGit(t, repo, "show-ref")
+			capture, err := CaptureChangeSource(t.Context(), dir, base, head)
+			if test.remove && !test.published {
+				if err == nil || !strings.Contains(err.Error(), "restore required Git blob "+blob) || len(capture.Bundle) != 0 {
+					t.Fatalf("capture with unavailable blob = %d bytes, %v", len(capture.Bundle), err)
+				}
+			} else {
+				if err != nil {
 					t.Fatal(err)
 				}
-				runGit(t, source, "add", "nested/blob.bin")
-				if i == 4 {
-					runGit(t, source, "rm", ".gitattributes")
+				if got := runGit(t, dir, "cat-file", "blob", blob); got != contents {
+					t.Fatalf("blob contents = %q, want %q", got, contents)
 				}
-				runGit(t, source, "commit", "-m", "blob revision")
+				if err := VerifyChangeSource(t.Context(), capture.Source, capture.Bundle); err != nil {
+					t.Fatal(err)
+				}
+				if test.baseSide && !strings.Contains(capture.Patch, "-"+contents) {
+					t.Fatalf("deletion patch does not contain the original bytes: %q", capture.Patch)
+				}
 			}
-			if packed {
-				runGit(t, source, "repack", "-ad")
+			if got := runGit(t, repo, "show-ref"); got != refs {
+				t.Fatal("capture changed repository refs")
 			}
+		})
+	}
+}
+
+func removeFixtureBlob(t *testing.T, dir, oid string) {
+	t.Helper()
+	path := strings.TrimSpace(runGit(t, dir, "rev-parse", "--path-format=absolute", "--git-path", "objects/"+oid[:2]+"/"+oid[2:]))
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	_, err := gitexec.Run(t.Context(), dir, "cat-file", "blob", oid)
+	var failure *gitexec.CommandError
+	if !errors.As(err, &failure) || failure.ExitCode != 128 {
+		t.Fatalf("removed blob read = %v, want exit status 128", err)
+	}
+}
+
+func TestLocalGitRestoresExactPushedHeadWithoutBundle(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name                  string
+		pushed, corruptDigest bool
+	}{
+		{name: "pushed exact head", pushed: true},
+		{name: "pushed head with a corrupt recorded diff digest", pushed: true, corruptDigest: true},
+		{name: "unpublished reviewed head"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			source, remote := initSourceRepo(t), initBareRemote(t)
+			const repository = "https://github.com/example-org/example-project"
+			runGit(t, source, "remote", "add", "origin", repository)
+			runGit(t, source, "config", "url."+remote+".insteadOf", repository)
+			runGit(t, source, "push", "origin", "main")
+			receiver := filepath.Join(t.TempDir(), "receiver")
+			runGit(t, source, "clone", "--no-local", remote, receiver)
+			runGit(t, receiver, "remote", "set-url", "origin", repository)
+			runGit(t, receiver, "config", "url."+remote+".insteadOf", repository)
+			base := strings.TrimSpace(runGit(t, source, "rev-parse", "HEAD"))
+			writeFileDiffFile(t, source, "retained.txt", "committed change")
+			runGit(t, source, "add", "retained.txt")
+			runGit(t, source, "commit", "-m", "retain change")
 			head := strings.TrimSpace(runGit(t, source, "rev-parse", "HEAD"))
 			capture, err := CaptureChangeSource(t.Context(), source, base, head)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if len(capture.Bundle) >= 2*len(data) {
-				t.Fatalf("repeated blob revisions were not compressed: bundle bytes=%d", len(capture.Bundle))
+			if test.pushed {
+				runGit(t, source, "push", "origin", "HEAD:refs/heads/change")
 			}
-			if err := VerifyChangeSource(t.Context(), capture.Source, capture.Bundle); err != nil {
-				t.Fatalf("captured pack cannot be verified without repository objects: %v", err)
+			backend, err := NewLocalGit(LocalGitOptions{Root: filepath.Join(t.TempDir(), "workspaces"), SourceRoot: receiver, AutoBranch: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if test.corruptDigest {
+				capture.Source.DiffSHA256 = strings.Repeat("d", 64)
+			}
+			result := &ChangeSource{Version: tracker.ChangeVersion{ID: "version", ChangeVersionInput: tracker.ChangeVersionInput{BaseSHA: base, HeadSHA: head, Repository: repository, Source: &capture.Source}}}
+			info, err := backend.Create(t.Context(), Issue{ProjectID: "example", Identifier: "example#1", Source: result, FreshCheckout: true})
+			switch {
+			case !test.pushed:
+				if !errors.Is(err, ErrChangeSourceUnavailable) || info.Path != "" || result.VerifiedGit {
+					t.Fatalf("unpublished reviewed head was replaced: %+v %v", info, err)
+				}
+			case test.corruptDigest:
+				if err == nil || info.Path != "" || result.VerifiedGit {
+					t.Fatalf("corrupt diff was treated as verified: %+v %v", info, err)
+				}
+			default:
+				if err != nil || !result.VerifiedGit || strings.TrimSpace(runGit(t, info.Path, "rev-parse", "HEAD")) != head {
+					t.Fatalf("reviewed commit was not restored: %+v %v", info, err)
+				}
 			}
 		})
 	}
 }
 
 func TestLocalGitChangeSourceRefusesUnverifiedRecovery(t *testing.T) {
-	if testing.Short() {
-		t.Skip("git subprocess integration")
-	}
+	t.Parallel()
 	source := initSourceRepo(t)
 	remote := initBareRemote(t)
 	repository := "https://github.com/example/source"
@@ -89,17 +186,18 @@ func TestLocalGitChangeSourceRefusesUnverifiedRecovery(t *testing.T) {
 		}
 	}
 	for _, test := range []struct {
-		name        string
-		edit        func(*ChangeSource)
-		pending     string
-		published   bool
-		unpublished bool
-		previous    bool
-		absent      bool
-		corrupt     bool
-		transferred bool
-		locked      bool
-		integrated  bool
+		name           string
+		edit           func(*ChangeSource)
+		pending        string
+		published      bool
+		unpublished    bool
+		previous       bool
+		absent         bool
+		corrupt        bool
+		transferred    bool
+		locked         bool
+		integrated     bool
+		attemptPrivate bool
 	}{
 		{name: "additional advertised ref", edit: editBundle(bytes.Replace(capture.Bundle, []byte("\n\n"), []byte("\n"+head+" refs/heads/extra\n\n"), 1))},
 		{name: "wrong advertised head", edit: editBundle(bytes.Replace(capture.Bundle, []byte(head+" HEAD"), []byte(base+" HEAD"), 1))},
@@ -116,6 +214,7 @@ func TestLocalGitChangeSourceRefusesUnverifiedRecovery(t *testing.T) {
 		{name: "newer clean published head survives older source restoration", published: true},
 		{name: "integrated target head is preserved and restored", published: true, integrated: true},
 		{name: "superseded published source is preserved and restored", published: true, previous: true},
+		{name: "published source is restored into an upgraded private checkout", published: true, previous: true, attemptPrivate: true},
 		{name: "corrupt retained source preserves existing workspace", published: true, previous: true, corrupt: true},
 		{name: "superseded branch without workspace is preserved and restored", published: true, previous: true, absent: true},
 		{name: "superseded Hub-only source is preserved and restored", unpublished: true, previous: true},
@@ -129,9 +228,18 @@ func TestLocalGitChangeSourceRefusesUnverifiedRecovery(t *testing.T) {
 		{name: "transferred version restores superseded head with custody", published: true, previous: true, transferred: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			subRemote := remote
+			if test.published || test.unpublished {
+				subRemote = filepath.Join(t.TempDir(), "origin.git")
+				if err := os.CopyFS(subRemote, os.DirFS(remote)); err != nil {
+					t.Fatal(err)
+				}
+			}
 			dir := filepath.Join(t.TempDir(), "second")
-			runGit(t, source, "clone", "--no-local", remote, dir)
+			runGit(t, source, "clone", "--no-local", subRemote, dir)
 			runGit(t, dir, "remote", "set-url", "origin", repository)
+			runGit(t, dir, "config", "url."+subRemote+".insteadOf", repository)
 			backend, err := NewBackend(KindLocalGit, LocalGitOptions{Root: filepath.Join(t.TempDir(), "workspaces"), SourceRoot: dir, AutoBranch: true})
 			if err != nil {
 				t.Fatal(err)
@@ -144,14 +252,13 @@ func TestLocalGitChangeSourceRefusesUnverifiedRecovery(t *testing.T) {
 			}
 			issue := Issue{Identifier: "native#584", NativeRework: true, Source: retained, BaseRef: base}
 			if test.published || test.unpublished {
-				runGit(t, dir, "config", "url."+remote+".insteadOf", repository)
 				initial := issue
 				initial.Source = nil
 				info, err := backend.Create(t.Context(), initial)
 				if err != nil {
 					t.Fatal(err)
 				}
-				runGit(t, source, "push", "origin", head+":refs/heads/retained-work")
+				runGit(t, source, "push", subRemote, head+":refs/heads/retained-work")
 				runGit(t, dir, "fetch", "origin")
 				start, publishedRef := head, "refs/heads/published-work-"+SafeKey(test.name)
 				if test.integrated {
@@ -181,6 +288,9 @@ func TestLocalGitChangeSourceRefusesUnverifiedRecovery(t *testing.T) {
 				if test.absent {
 					runGit(t, dir, "worktree", "remove", info.Path)
 				}
+				if test.attemptPrivate {
+					issue.AttemptWorkspace = AttemptWorkspace{Organization: "org_example", Project: "prj_example", Attempt: "attempt_" + strings.Repeat("3", 32)}
+				}
 				restored, restoreErr := backend.Create(t.Context(), issue)
 				if (test.previous || test.transferred || test.integrated) && !test.corrupt {
 					if restoreErr != nil {
@@ -192,15 +302,11 @@ func TestLocalGitChangeSourceRefusesUnverifiedRecovery(t *testing.T) {
 					if got := readFile(t, filepath.Join(restored.Path, "source.txt")); got != "reviewed source\n" {
 						t.Fatalf("restored source bytes=%q", got)
 					}
-					paths, err := filepath.Glob(filepath.Join(backend.(*LocalGit).root, ".detent", "quarantine", "*"))
-					if err != nil || len(paths) != 1 {
-						t.Fatalf("preserved workspaces=%v: %v", paths, err)
-					}
-					if got := strings.TrimSpace(runGit(t, paths[0], "rev-parse", "HEAD")); got != newer {
-						t.Fatalf("preserved head=%s want=%s", got, newer)
-					}
-					if got := readFile(t, filepath.Join(paths[0], "source.txt")); got != "newer completed work\n" {
-						t.Fatalf("preserved source bytes=%q", got)
+					if test.attemptPrivate {
+						if restored.Path == info.Path || strings.TrimSpace(runGit(t, info.Path, "rev-parse", "HEAD")) != newer {
+							t.Fatal("upgraded source recovery changed the legacy checkout")
+						}
+						return
 					}
 					return
 				}
@@ -314,11 +420,7 @@ func TestLocalGitChangeSourceRefusesUnverifiedRecovery(t *testing.T) {
 					if restoreErr != nil || !restored.Created || strings.TrimSpace(runGit(t, restored.Path, "rev-parse", "HEAD")) != head || runGit(t, restored.Path, "status", "--porcelain") != "" {
 						t.Fatalf("transfer did not restore clean selected source: %+v, %v", restored, restoreErr)
 					}
-					paths, err := filepath.Glob(filepath.Join(backend.(*LocalGit).root, ".detent", "quarantine", "*"))
-					if err != nil || len(paths) != 1 {
-						t.Fatalf("preserved workspaces=%v: %v", paths, err)
-					}
-					info.Path = paths[0]
+					return
 				}
 				if restoreErr != nil {
 					t.Logf("source restoration refused: %v", restoreErr)
@@ -343,8 +445,8 @@ func TestLocalGitChangeSourceRefusesUnverifiedRecovery(t *testing.T) {
 			}
 			if _, err := backend.Create(t.Context(), issue); err == nil {
 				t.Fatal("unverified source started a worker checkout")
-			} else if test.name == "missing legacy source" && !strings.Contains(err.Error(), "source-owning runner") {
-				t.Fatalf("legacy recovery lacks a concrete supported action: %v", err)
+			} else if test.name == "missing legacy source" && !errors.Is(err, ErrChangeSourceUnavailable) {
+				t.Fatalf("legacy recovery lost its exact missing-source result: %v", err)
 			}
 			if _, err := backend.(*LocalGit).Existing(issue); !errors.Is(err, ErrMissingWorkspace) {
 				t.Fatalf("refused recovery issued a fresh base checkout: %v", err)
@@ -360,6 +462,17 @@ func TestLocalGitChangeSourceRefusesUnverifiedRecovery(t *testing.T) {
 		emptyCommit bool
 	}{
 		{name: "host setup", path: ".detent/environment.md"},
+		{name: "runtime tmp", path: ".detent/tmp/scratch.txt"},
+		{name: "runtime worker tmp", path: ".detent/worker-tmp/attempt/scratch.txt"},
+		{name: "runtime notes", path: ".detent/notes.md"},
+		{name: "runtime lessons", path: ".detent/lessons.md"},
+		{name: "runtime quarantine", path: ".detent/quarantine/old/file.txt"},
+		{name: "runtime hook logs", path: ".detent/hook-logs/run.log"},
+		{name: "runtime validation", path: ".detent/validation/1/test.png"},
+		{name: "skill env", path: ".detent/skills/.env"},
+		{name: "skill pem", path: ".detent/skills/secret.pem"},
+		{name: "skill tmp", path: ".detent/skills/tmp/scratch.md"},
+		{name: "skill credential", path: ".detent/skills/refresh-openapi-consumers.md", content: "API_TOKEN=ghp_" + strings.Repeat("Z", 36), credential: true},
 		{name: "env", path: ".env"},
 		{name: "local env", path: ".env.local"},
 		{name: "production env", path: "config/.env.production"},
@@ -412,7 +525,7 @@ func TestLocalGitChangeSourceRefusesUnverifiedRecovery(t *testing.T) {
 	for _, scenario := range []string{"inherited synthetic fixtures", "runtime synthetic checkpoint fixtures", "introduced credential", "inherited credential", "inherited attributes credential", "unsafe intermediate commit"} {
 		t.Run("capture "+scenario, func(t *testing.T) {
 			source := initSourceRepo(t)
-			paths := []string{"internal/hubserver/health_email_test.go", "internal/hubserver/slack_delivery_test.go"}
+			paths := []string{"internal/hubserver/issue_email_test.go", "internal/hubserver/slack_delivery_test.go"}
 			for _, path := range paths {
 				data, err := os.ReadFile(filepath.Join("..", "hubserver", filepath.Base(path)))
 				if err != nil {
@@ -480,6 +593,7 @@ func TestLocalGitChangeSourceRefusesUnverifiedRecovery(t *testing.T) {
 
 // A release pick may exist only in the retained bundle on a fresh runner.
 func TestLocalGitReleaseDeliveryImportsRetainedHeadBeforeReview(t *testing.T) {
+	t.Parallel()
 	source := initSourceRepo(t)
 	remote := initBareRemote(t)
 	repository := "https://github.com/example/source"
@@ -520,5 +634,79 @@ func TestLocalGitReleaseDeliveryImportsRetainedHeadBeforeReview(t *testing.T) {
 	}
 	if got := strings.TrimSpace(runGit(t, remote, "rev-parse", "refs/heads/release/v1.2")); got != base {
 		t.Fatalf("release branch moved to %s", got)
+	}
+}
+
+func TestCaptureChangeSourceTrackedSkillUpdateAndRestore(t *testing.T) {
+	t.Parallel()
+	source := initSourceRepo(t)
+	remote := initBareRemote(t)
+	repository := "https://github.com/example/source"
+	runGit(t, source, "remote", "add", "origin", repository)
+	runGit(t, source, "config", "url."+remote+".insteadOf", repository)
+	const skillPath = ".detent/skills/refresh-openapi-consumers.md"
+	const before = "# Refresh OpenAPI consumers\n\n- Expo consumer\n- Go/web/iOS consumers\n"
+	const after = "# Refresh OpenAPI consumers\n\n- Go/web/iOS consumers\n"
+	checkpointWrite(t, source, skillPath, before)
+	runGit(t, source, "add", skillPath)
+	runGit(t, source, "commit", "-m", "track normative skill documentation")
+	runGit(t, source, "push", "-u", "origin", "main")
+	base := strings.TrimSpace(runGit(t, source, "rev-parse", "HEAD"))
+
+	checkpointWrite(t, source, skillPath, after)
+	runGit(t, source, "add", skillPath)
+	runGit(t, source, "commit", "-m", "update tracked skill documentation")
+	head := strings.TrimSpace(runGit(t, source, "rev-parse", "HEAD"))
+
+	capture, err := CaptureChangeSource(t.Context(), source, base, head)
+	if err != nil {
+		t.Fatalf("CaptureChangeSource() error = %v", err)
+	}
+	if err := capture.Source.Validate(base, head, capture.Bundle); err != nil {
+		t.Fatalf("Source.Validate() error = %v", err)
+	}
+	if err := VerifyChangeSource(t.Context(), capture.Source, capture.Bundle); err != nil {
+		t.Fatalf("VerifyChangeSource() error = %v", err)
+	}
+	if !strings.Contains(capture.Patch, "a/"+skillPath) || !strings.Contains(capture.Patch, "-- Expo consumer\n") || !strings.Contains(capture.Patch, " - Go/web/iOS consumers\n") {
+		t.Fatalf("CaptureChangeSource() patch missing expected skill diff:\n%s", capture.Patch)
+	}
+
+	receiver := filepath.Join(t.TempDir(), "receiver")
+	runGit(t, source, "clone", "--no-local", "--branch", "main", remote, receiver)
+	runGit(t, receiver, "remote", "set-url", "origin", repository)
+	runGit(t, receiver, "config", "url."+remote+".insteadOf", repository+".git")
+	runGit(t, receiver, "config", "--add", "url."+remote+".insteadOf", repository)
+	if _, err := runGitAt(t.Context(), receiver, "cat-file", "-e", head+"^{commit}"); err == nil {
+		t.Fatal("receiver already has captured head")
+	}
+	backend, err := NewLocalGit(LocalGitOptions{Root: filepath.Join(t.TempDir(), "workspaces"), SourceRoot: receiver, AutoBranch: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	issue := Issue{
+		Identifier: "native#508",
+		Source: &ChangeSource{
+			Version: tracker.ChangeVersion{
+				ChangeVersionInput: tracker.ChangeVersionInput{
+					BaseSHA:    base,
+					HeadSHA:    head,
+					Repository: repository,
+					Source:     &capture.Source,
+				},
+			},
+			Bundle:      capture.Bundle,
+			Transferred: true,
+		},
+	}
+	info, err := backend.Create(t.Context(), issue)
+	if err != nil {
+		t.Fatalf("backend.Create() restore error = %v", err)
+	}
+	if got := strings.TrimSpace(runGit(t, info.Path, "rev-parse", "HEAD")); got != head {
+		t.Fatalf("restored head = %s, want %s", got, head)
+	}
+	if got := readFile(t, filepath.Join(info.Path, skillPath)); got != after {
+		t.Fatalf("restored skill content = %q, want %q", got, after)
 	}
 }

@@ -1,7 +1,10 @@
-import { ChevronDownIcon, ServerIcon } from "lucide-react";
+import { ArrowRightIcon, ChevronDownIcon, CloudIcon, ServerIcon } from "lucide-react";
 import React from "react";
 import { useNavigate } from "@tanstack/react-router";
+import { CopyButton } from "../../components/CopyButton.tsx";
+import { Badge } from "../../components/ui/badge.tsx";
 import { Menu, MenuTrigger, MenuPopup, MenuItem } from "../../components/ui/menu.tsx";
+import { basePath } from "../../runtime/basePath.ts";
 import { useOptionalShell } from "../App.tsx";
 import { accountKey, readLastChatProject, useClient } from "../client.ts";
 import { SpritePoolCard } from "../account/SpritePoolCard.tsx";
@@ -14,39 +17,143 @@ import { useRunnerSuggestions } from "./runnerSuggestions.ts";
 import { cn } from "../../lib/utils.ts";
 import { useAccountApi, useAccountBootstrap } from "../account/context.ts";
 import { useResource } from "../account/useResource.ts";
-import { SettingsPageContainer, SettingsRow, SettingsSection } from "../settings/settingsLayout.tsx";
+import { SETTINGS_HEADER_LINK_CLASSNAME, SettingsPageContainer, SettingsRow, SettingsSearchTarget, SettingsSection } from "../settings/settingsLayout.tsx";
 import {
   EnrollRunnerDialog,
-  INSTALL_DETENT_COMMAND,
-  BREW_INSTALL_DETENT_COMMAND,
   PendingEnrollments,
+  runnerAssistPrompt,
+  runnerMachinePrompt,
+  RunnerSetupSteps,
+  runnerHubUrl,
   type PendingEnrollment,
 } from "./EnrollRunner.tsx";
 import { HostCard } from "./HostCard.tsx";
 import { RunnerDetailPage, type RunnerProject } from "./RunnerDetailPage.tsx";
 import { NativeSelect } from "../account/controls.tsx";
 import { RunnerStatusDot } from "../../components/RunnerStatusDot.tsx";
-import { runnerNeedsAttention } from "./runnerPresentation.ts";
+import { RUNNER_LIST_HEADER_GRID_CLASSNAME, RUNNER_LIST_ROW_GRID_CLASSNAME, runnerNeedsAttention, spriteBadgeDotTone, spriteMemberNeedsAttention, spriteStatusBadge, type SpritePoolMember } from "./runnerPresentation.ts";
+import { refreshRunnerNames } from "../work/lib/runnerNames.ts";
 import { RunnerRemoval } from "./RunnerRemoval.tsx";
 
+function SpritePoolMemberRow({ member, projects }: {
+  readonly member: SpritePoolMember;
+  readonly projects: readonly RunnerProject[];
+}): React.ReactElement {
+  const badge = spriteStatusBadge(undefined, member);
+  const dotTone = spriteBadgeDotTone(badge.variant);
+  const projectLabel = member.allocation_project_id
+    ? projects.find((project) => project.id === member.allocation_project_id)?.name ?? "Unavailable project"
+    : "Organization pool";
+  const detail = member.status === "awaiting_login"
+    ? "Sign-in required in Sprite console"
+    : member.status === "awaiting_setup"
+      ? "Project setup required"
+      : member.status === "unreachable"
+        ? "Unreachable · recovery needed"
+        : member.runner_id === ""
+          ? "Not enrolled yet"
+          : "Pool member";
+  return <article data-testid="sprite-member-row" className={RUNNER_LIST_ROW_GRID_CLASSNAME}>
+    <div className="flex min-w-0 items-start gap-2.5">
+      <RunnerStatusDot status={{ label: badge.label, tone: dotTone }} className="mt-1.5" />
+      <div className="min-w-0 space-y-1">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <h3 className="truncate text-sm font-medium" title={member.name}>{member.name}</h3>
+          <Badge variant={badge.variant} size="sm">{badge.label}</Badge>
+        </div>
+        <p className="truncate text-xs text-muted-foreground" title={detail}>{detail}</p>
+      </div>
+    </div>
+    <div className="col-start-1 flex flex-wrap items-center gap-1.5 @[48rem]/runner-list:col-auto">
+      <Badge variant="outline" size="sm">Pool member</Badge>
+    </div>
+    <div className="col-start-1 min-w-0 text-xs text-muted-foreground @[48rem]/runner-list:col-auto">
+      {member.runner_id === "" ? "Pending enrollment" : "Managed by pool"}
+    </div>
+    <div className="col-start-1 min-w-0 break-words text-xs text-muted-foreground @[48rem]/runner-list:col-auto">
+      <p>{projectLabel}</p>
+    </div>
+    <div className="col-start-2 row-start-1 flex items-center justify-end gap-1 @[48rem]/runner-list:col-auto @[48rem]/runner-list:row-auto" />
+  </article>;
+}
+
+function canEditRunner(runner: FleetRunner, fleetEditable: boolean | undefined, canManageRunners: boolean): boolean {
+  return (runner.editable ?? fleetEditable) !== false && (canManageRunners || runner.editable === true);
+}
+
 export function RunnersSectionView({
-  fleet, now, organizationName = "this organization", onEnroll, enrollments = [], projects = [], onOpenRunner, onRemoveRunner, onAssist, spritePools, spritePoolAttentionCount = 0,
+  fleet, now, canManageRunners = false, organizationName = "this organization", onEnroll, enrollments = [], projects = [], onOpenRunner, onSaveRouting, onReloadRunner, onRemoveRunner, onAssist, spritePools, spritePoolAttentionCount = 0, spritePoolMembers = [], spritesTokenHref, onOpenSpritesToken,
 }: {
   readonly fleet: FleetResponse;
+  readonly canManageRunners?: boolean;
   readonly onAssist?: () => void;
   readonly spritePools?: (attentionOnly: boolean) => React.ReactNode;
   readonly spritePoolAttentionCount?: number;
+  readonly spritePoolMembers?: readonly SpritePoolMember[];
+  readonly spritesTokenHref?: string;
+  readonly onOpenSpritesToken?: () => void;
   readonly projects?: readonly RunnerProject[];
   readonly now?: number;
   readonly organizationName?: string;
   readonly onEnroll?: (name?: string) => void;
   readonly enrollments?: readonly PendingEnrollment[];
   readonly onOpenRunner?: (runner: FleetRunner) => void;
+  readonly onSaveRouting?: (runner: FleetRunner, routing: Partial<RunnerRouting>) => Promise<void>;
+  readonly onReloadRunner?: () => Promise<void>;
   readonly onRemoveRunner?: (runner: FleetRunner) => Promise<void>;
 }): React.ReactElement {
   const [attentionOnly, setAttentionOnly] = React.useState(() => new URLSearchParams(window.location.search).get("health") === "needs_attention");
-  const attentionCount = fleet.runners.filter((runner) => runnerNeedsAttention(runner)).length + spritePoolAttentionCount;
-  const runners = attentionOnly ? fleet.runners.filter((runner) => runnerNeedsAttention(runner)) : fleet.runners;
+  const activePoolMembers = spritePoolMembers.filter((member) => member.state !== "deleted");
+  const memberByRunnerId = new Map<string, SpritePoolMember>();
+  const memberByName = new Map<string, SpritePoolMember>();
+  for (const member of activePoolMembers) {
+    if (member.runner_id) memberByRunnerId.set(member.runner_id, member);
+    memberByName.set(member.name, member);
+  }
+  const matchedPoolMembers = new Set<SpritePoolMember>();
+  const localRunners: FleetRunner[] = [];
+  const spriteEntries: { readonly runner: FleetRunner; readonly member: SpritePoolMember | undefined }[] = [];
+  for (const runner of fleet.runners) {
+    const member = memberByRunnerId.get(runner.id) ?? (runner.sprite ? memberByName.get(runner.sprite.name) : undefined);
+    if (member) {
+      matchedPoolMembers.add(member);
+      spriteEntries.push({ runner, member });
+    } else if (runner.sprite) {
+      spriteEntries.push({ runner, member: undefined });
+    } else {
+      localRunners.push(runner);
+    }
+  }
+  const unenrolledSpriteMembers = activePoolMembers.filter((member) => !matchedPoolMembers.has(member));
+  const totalSpriteCount = spriteEntries.length + unenrolledSpriteMembers.length;
+  const totalRunnerCount = localRunners.length + totalSpriteCount;
+
+  const localAttention = localRunners.filter((runner) => runnerNeedsAttention(runner));
+  const spriteAttentionEntries = spriteEntries.filter(({ runner, member }) => runnerNeedsAttention(runner, member));
+  const unenrolledAttentionMembers = unenrolledSpriteMembers.filter((member) => spriteMemberNeedsAttention(member));
+  const attentionCount = localAttention.length + spriteAttentionEntries.length + unenrolledAttentionMembers.length + spritePoolAttentionCount;
+
+  const visibleLocalRunners = attentionOnly ? localAttention : localRunners;
+  const visibleSpriteEntries = attentionOnly ? spriteAttentionEntries : spriteEntries;
+  const visibleUnenrolledSprites = attentionOnly ? unenrolledAttentionMembers : unenrolledSpriteMembers;
+  const visibleSpriteCount = visibleSpriteEntries.length + visibleUnenrolledSprites.length;
+
+  const tokenHref = spritesTokenHref ?? `${basePath()}/settings/integrations#sprites`;
+  function openSpritesToken(event: React.MouseEvent<HTMLAnchorElement>): void {
+    if (!onOpenSpritesToken || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    event.preventDefault();
+    onOpenSpritesToken();
+  }
+  const spritesHeaderAction = (
+    <a
+      href={tokenHref}
+      onClick={openSpritesToken}
+      className={SETTINGS_HEADER_LINK_CLASSNAME}
+    >
+      Sprites token <ArrowRightIcon aria-hidden="true" className="size-3.5" />
+    </a>
+  );
+
   function filterUrl(only: boolean): string {
     const url = new URL(window.location.href);
     if (only) url.searchParams.set("health", "needs_attention");
@@ -71,7 +178,7 @@ export function RunnersSectionView({
       <header className="flex flex-col items-start justify-between gap-4 sm:flex-row">
         <div className="min-w-0 space-y-2">
           <h2 className="text-xl font-semibold tracking-tight">Runners</h2>
-          <p className="text-[13px] text-muted-foreground">Runners take work for {organizationName}. Add capacity manually, or let Luna walk you through setup.</p>
+          <p className="text-[13px] text-muted-foreground">Runners take work for {organizationName}. Add capacity manually, or get walked through setup in chat.</p>
         </div>
         {onEnroll === undefined ? null : <Menu>
           <MenuTrigger render={<Button size="sm">Add runner <ChevronDownIcon aria-hidden="true" /></Button>} />
@@ -81,30 +188,62 @@ export function RunnersSectionView({
           </MenuPopup>
         </Menu>}
       </header>
-      {fleet.runners.length === 0 ? (
-        <div className="flex flex-col items-start gap-4 rounded-xl border border-border/60 bg-card/40 p-6">
-          <p className="text-sm">No runners yet. Add a runner manually or let Luna help you set one up.</p>
-        </div>
-      ) : (
-        <>
-          <SettingsSection id="settings-runners" title="Runner list" variant="plain" hideTitle>
-            <nav aria-label="Filter runners" className="mb-3 flex w-fit max-w-full rounded-lg border border-border/60 bg-muted/40 p-1 text-xs">
-              {([[false, "All " + fleet.runners.length], [true, "Needs attention " + attentionCount]] as const).map(([only, label]) => (
+      <SettingsSearchTarget id="settings-runners" className="space-y-6">
+        {totalRunnerCount === 0 ? (
+          <div className="flex flex-col items-start gap-4 rounded-xl border border-border/60 bg-card/40 p-6">
+            <p className="text-sm">No runners yet. Add a runner manually or get help setting one up in chat.</p>
+          </div>
+        ) : (
+          <>
+            <nav aria-label="Filter runners" className="flex w-fit max-w-full rounded-lg border border-border/60 bg-muted/40 p-1 text-xs">
+              {([[false, "All " + totalRunnerCount], [true, "Needs attention " + attentionCount]] as const).map(([only, label]) => (
                 <a key={label} href={filterUrl(only)} aria-current={attentionOnly === only ? "true" : undefined} onClick={(event) => selectAttentionFilter(event, only)} className={cn("rounded-md px-3 py-1.5 outline-none focus-visible:ring-2 focus-visible:ring-ring", attentionOnly === only ? "bg-background text-foreground shadow-xs" : "text-muted-foreground hover:text-foreground")}>{label}</a>
               ))}
             </nav>
-            <div className="@container/runner-list overflow-hidden rounded-xl border border-border/60 bg-card/40">
-              <div aria-hidden="true" className="hidden grid-cols-[minmax(0,1.5fr)_minmax(0,1fr)_minmax(0,1.4fr)_minmax(0,1fr)_7rem] gap-4 border-b border-border/50 px-4 py-3 text-xs text-muted-foreground @[48rem]/runner-list:grid"><span>Runner</span><span>Version</span><span>Total slots</span><span>Projects</span><span /></div>
-              <div className="divide-y divide-border/50">
-                {runners.map((runner) => <HostCard key={runner.id} runner={runner} now={now} projects={projects} onOpen={() => onOpenRunner?.(runner)} {...(fleet.editable !== false && onRemoveRunner ? { onRemove: () => { setRunnerToRemove(runner); } } : {})} />)}
-                {runners.length === 0 ? <p className="px-4 py-6 text-[13px] text-muted-foreground">No runners need attention.</p> : null}
+            <SettingsSection
+              id="settings-local-runners"
+              data-testid="local-runners-section"
+              title={<><span>Local runners</span><Badge variant="secondary" size="sm" className="tabular-nums">{attentionOnly ? visibleLocalRunners.length : localRunners.length}</Badge></>}
+              icon={<ServerIcon className="size-3.5" />}
+              variant="plain"
+            >
+              <div className="@container/runner-list overflow-hidden rounded-xl border border-border/60 bg-card/40">
+                {visibleLocalRunners.length > 0 ? (
+                  <div aria-hidden="true" className={RUNNER_LIST_HEADER_GRID_CLASSNAME}><span>Runner</span><span>Version</span><span>Total slots</span><span>Projects</span><span /></div>
+                ) : null}
+                <div className="divide-y divide-border/50">
+                  {visibleLocalRunners.map((runner) => <HostCard key={runner.id} runner={runner} now={now} projects={projects} onOpen={() => onOpenRunner?.(runner)} onSaveRouting={canEditRunner(runner, fleet.editable, canManageRunners) ? onSaveRouting : undefined} onReloadRunner={onReloadRunner} {...(fleet.editable !== false && onRemoveRunner ? { onRemove: () => { setRunnerToRemove(runner); } } : {})} />)}
+                  {visibleLocalRunners.length === 0 ? <p className="px-4 py-6 text-[13px] text-muted-foreground">{attentionOnly ? "No local runners need attention." : "No local runners enrolled. Add a runner manually or with help in chat."}</p> : null}
+                </div>
               </div>
-              {spritePools?.(attentionOnly)}
+            </SettingsSection>
+          </>
+        )}
+        <SettingsSection
+          id="settings-sprites"
+          data-testid="fly-sprites-section"
+          title={<><span>Fly Sprites</span><Badge variant="secondary" size="sm" className="tabular-nums">{totalRunnerCount === 0 ? 0 : attentionOnly ? visibleSpriteCount : totalSpriteCount}</Badge></>}
+          icon={<CloudIcon className="size-3.5" />}
+          headerAction={spritesHeaderAction}
+          variant="plain"
+        >
+          <div className="@container/runner-list overflow-hidden rounded-xl border border-border/60 bg-card/40">
+            {totalRunnerCount > 0 && visibleSpriteCount > 0 ? (
+              <div aria-hidden="true" className={RUNNER_LIST_HEADER_GRID_CLASSNAME}><span>Sprite</span><span>Version</span><span>Total slots</span><span>Projects</span><span /></div>
+            ) : null}
+            <div className="divide-y divide-border/50">
+              {visibleSpriteEntries.map(({ runner, member }) => <HostCard key={runner.id} runner={runner} now={now} projects={projects} spriteMember={member} onOpen={() => onOpenRunner?.(runner)} onSaveRouting={canEditRunner(runner, fleet.editable, canManageRunners) ? onSaveRouting : undefined} onReloadRunner={onReloadRunner} {...(fleet.editable !== false && onRemoveRunner ? { onRemove: () => { setRunnerToRemove(runner); } } : {})} />)}
+              {visibleUnenrolledSprites.map((member) => <SpritePoolMemberRow key={member.name} member={member} projects={projects} />)}
+              {totalRunnerCount === 0 ? (
+                <p className="px-4 py-4 text-[13px] text-muted-foreground">No Fly Sprites running yet.</p>
+              ) : visibleSpriteCount === 0 && (!attentionOnly || spritePoolAttentionCount === 0) ? (
+                <p className="px-4 py-6 text-[13px] text-muted-foreground">{attentionOnly ? "No Fly Sprites need attention." : "No Fly Sprites running yet."}</p>
+              ) : null}
+              {spritePools?.(totalRunnerCount === 0 ? false : attentionOnly)}
             </div>
-          </SettingsSection>
-        </>
-      )}
-      {fleet.runners.length === 0 ? spritePools?.(false) : null}
+          </div>
+        </SettingsSection>
+      </SettingsSearchTarget>
       {enrollments.length === 0 ? null : (
         <SettingsSection id="settings-enrollments" title="Waiting to connect" icon={<ServerIcon className="size-3.5" />} headerAction={<span className="text-xs text-muted-foreground">Created in this session</span>}>
           <PendingEnrollments enrollments={enrollments} onRenew={onEnroll} />
@@ -126,16 +265,25 @@ export function RunnersSettings({ runnerId, onNavigate, onRunnerName }: { readon
   const navigate = useNavigate();
   const [assistOpen, setAssistOpen] = React.useState(false);
   const [poolAttention, setPoolAttention] = React.useState<Readonly<Record<string, boolean>>>({});
+  const [spritePoolMembers, setSpritePoolMembers] = React.useState<readonly SpritePoolMember[]>([]);
   const onPoolAttentionChange = React.useCallback((projectId: string, needsAttention: boolean) => {
     setPoolAttention((current) => current[projectId] === needsAttention ? current : { ...current, [projectId]: needsAttention });
   }, []);
   const writableProjects = bootstrap?.projects.filter((project) => project.can_write) ?? [];
   const [assistProject, setAssistProject] = React.useState("");
+  function assistInput(projectId: string): { projectOnly: boolean; projectName: string; hubUrl: string; minimumVersion: string } {
+    return {
+      projectOnly: projectId !== "",
+      projectName: writableProjects.find((project) => project.id === projectId)?.name ?? "",
+      hubUrl: runnerHubUrl(bootstrap?.organizations.find((entry) => entry.current)?.public_url ?? globalThis.location?.origin ?? "", bootstrap?.base_path ?? ""),
+      minimumVersion: fleet.value?.minimum_runner_version ?? "",
+    };
+  }
   function assist(projectId: string): void {
     const chatProjectId = projectId || writableProjects.find((project) => project.id === (shell?.projectId || readLastChatProject()))?.id || writableProjects[0]?.id || "";
     const scope = { accountKey: accountKey(client), projectId: chatProjectId, conversationId: "new" };
     shell?.setProjectId(chatProjectId);
-    const request = `Help me add a runner for ${projectId ? "this project only" : "all current and future projects in this organization"}. Ask whether I want a Fly Sprite or a machine I run, then walk me through enrollment, the register command, provider login and the first connection.${projectId ? "" : " Configure one organization Sprite pool if I choose Sprites."} For a machine I run, help me install Detent before creating the enrollment token: ${INSTALL_DETENT_COMMAND}. On macOS also offer ${BREW_INSTALL_DETENT_COMMAND}. Check the Hub's minimum runner version and help me update an older installation before registering.`;
+    const request = runnerAssistPrompt(assistInput(projectId));
     const existing = client.drafts.readDraft(scope);
     client.drafts.writeDraft(scope, existing.trim() ? `${existing}\n\n${request}` : request);
     setAssistOpen(false);
@@ -143,6 +291,7 @@ export function RunnersSettings({ runnerId, onNavigate, onRunnerName }: { readon
     else void navigate({ to: "/chat" });
   }
   const fleet = useResource(() => api.fleet(), [api]);
+  const setupInput = assistOpen ? assistInput(assistProject) : null;
   const loadHostHistory = React.useCallback<LoadHostHistory>((runner, from, to) => api.runnerHostHistory(runner, from, to), [api]);
   const [open, setOpen] = React.useState(false);
   const [enrollmentName, setEnrollmentName] = React.useState("");
@@ -156,11 +305,13 @@ export function RunnersSettings({ runnerId, onNavigate, onRunnerName }: { readon
 
   const selected = fleet.value?.runners.find((runner) => runner.id === runnerId);
   React.useEffect(() => { onRunnerName?.(selected?.display_name ?? "Runner"); }, [selected?.display_name, onRunnerName]);
-  async function saveRouting(runner: FleetRunner, routing: RunnerRouting): Promise<void> {
-    await api.setRunnerRouting({ runner: runner.id, revision: runner.revision ?? 0, displayName: routing.display_name,
+  async function saveRouting(runner: FleetRunner, routing: Partial<RunnerRouting>): Promise<void> {
+    const displayName = routing.display_name === runner.display_name && !routing.display_name.trim() ? undefined : routing.display_name;
+    await api.setRunnerRouting({ runner: runner.id, revision: runner.revision ?? 0, displayName,
       tags: routing.tags, state: routing.state, capacityLimit: routing.capacity_limit, projectIds: routing.project_ids, scope: routing.scope,
       projectCapacityLimits: routing.project_capacity_limits,
       isolationTier: routing.isolation_tier, hostServices: routing.host_services, availability: routing.availability });
+    if (displayName !== undefined && displayName !== runner.display_name) refreshRunnerNames(client);
     await reloadRunner();
   }
   async function removeRunner(runner: FleetRunner): Promise<void> {
@@ -205,7 +356,7 @@ export function RunnersSettings({ runnerId, onNavigate, onRunnerName }: { readon
           key={selected.id}
           runner={selected}
           projects={bootstrap?.projects ?? []}
-          editable={(selected.editable ?? fleet.value.editable) !== false && (canEnroll || selected.editable === true)}
+          editable={canEditRunner(selected, fleet.value.editable, canEnroll)}
           currentVersion={fleet.value.current}
           onClose={() => onNavigate?.("/settings/runners")}
           onSave={saveRouting}
@@ -221,9 +372,17 @@ export function RunnersSettings({ runnerId, onNavigate, onRunnerName }: { readon
           fleet={fleet.value}
           organizationName={bootstrap?.organization.name}
           projects={bootstrap?.projects ?? []}
+          canManageRunners={canEnroll}
+          onSaveRouting={saveRouting}
+          onReloadRunner={reloadRunner}
           onOpenRunner={(runner) => onNavigate?.(`/settings/runners/${encodeURIComponent(runner.id)}`)}
           spritePoolAttentionCount={poolAttention[""] ? 1 : 0}
-          spritePools={(attentionOnly) => bootstrap ? <SpritePoolCard compact projectId="" canManage={bootstrap.actor.can_manage} attentionOnly={attentionOnly} onAttentionChange={onPoolAttentionChange} /> : null}
+          spritePoolMembers={spritePoolMembers}
+          spritesTokenHref={`${bootstrap?.base_path ?? basePath()}/settings/integrations#sprites`}
+          onOpenSpritesToken={() => {
+            void navigate({ to: "/settings/integrations", hash: "sprites" });
+          }}
+          spritePools={(attentionOnly) => bootstrap ? <SpritePoolCard compact projectId="" canManage={bootstrap.actor.can_manage} attentionOnly={attentionOnly} onAttentionChange={onPoolAttentionChange} onMembersChange={setSpritePoolMembers} /> : null}
           {...(canEnroll ? { onAssist: () => {
             setAssistProject("");
             setAssistOpen(true);
@@ -237,17 +396,24 @@ export function RunnersSettings({ runnerId, onNavigate, onRunnerName }: { readon
       <Dialog open={assistOpen} onOpenChange={setAssistOpen}>
         <DialogPopup>
           <DialogHeader>
-            <DialogTitle>Add runner with Luna</DialogTitle>
-            <DialogDescription>Luna will help you choose a Fly Sprite or your own machine and walk you through setup.</DialogDescription>
+            <DialogTitle>Add a runner</DialogTitle>
+            <DialogDescription>Run these steps on the machine yourself, copy a prompt for the AI agent on that machine, or open chat to be walked through it, including Fly Sprites.</DialogDescription>
           </DialogHeader>
-          <DialogPanel>
+          <DialogPanel className="grid gap-5">
             <label className="grid gap-2 text-sm">Project
               <NativeSelect aria-label="Project" value={assistProject} onValueChange={setAssistProject} options={[{ value: "", label: "All projects" }, ...writableProjects.map((project) => ({ value: project.id, label: project.name }))]} />
             </label>
+            {setupInput ? <RunnerSetupSteps {...setupInput} /> : null}
           </DialogPanel>
           <DialogFooter>
             <Button variant="outline" onClick={() => setAssistOpen(false)}>Cancel</Button>
-            <Button disabled={assistProject !== "" && !writableProjects.some((project) => project.id === assistProject)} onClick={() => assist(assistProject)}>Open Luna</Button>
+            <Button disabled={assistProject !== "" && !writableProjects.some((project) => project.id === assistProject)} variant="outline" onClick={() => assist(assistProject)}>Open chat</Button>
+            <CopyButton
+              key={assistProject}
+              value={setupInput ? runnerMachinePrompt(setupInput) : ""}
+              label="Copy AI prompt"
+              buttonText="Copy AI prompt"
+            />
           </DialogFooter>
         </DialogPopup>
       </Dialog>

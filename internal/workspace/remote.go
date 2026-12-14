@@ -2,8 +2,8 @@ package workspace
 
 import (
 	"context"
-	"net/url"
-	"strings"
+
+	"github.com/digitaldrywood/detent/internal/workspace/gitexec"
 )
 
 // RepositoryURL is the https form of the checkout's configured origin URL,
@@ -13,54 +13,20 @@ import (
 // the repository's name into a local path. It is empty when the remote is
 // not one an https URL can name.
 func RepositoryURL(ctx context.Context, workspacePath string) string {
-	output, err := runGitAt(ctx, workspacePath, "config", "--get", "remote."+defaultGitRemote+".url")
+	output, err := readGitAt(ctx, workspacePath, "config", "--get", "remote."+defaultGitRemote+".url")
 	if err != nil {
 		return ""
 	}
 	return HTTPSRemoteURL(output)
 }
 
-// HTTPSRemoteURL rewrites a git remote to the https URL of the same
-// repository: https remotes keep their host and path, and ssh remotes in
-// either the scp-like or the ssh:// form map to https on the same host. The
-// trailing .git is dropped so the result can be extended with a host's
-// commit path. Anything else, including local paths and other schemes,
-// yields an empty string.
 func HTTPSRemoteURL(remote string) string {
-	remote = strings.TrimSpace(remote)
-	if remote == "" {
-		return ""
-	}
-	if parsed, err := url.Parse(remote); err == nil && parsed.Host != "" {
-		switch parsed.Scheme {
-		case "https":
-			if parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
-				return ""
-			}
-			return httpsRepository(parsed.Host, parsed.Path)
-		case "ssh", "git+ssh", "ssh+git":
-			return httpsRepository(parsed.Hostname(), parsed.Path)
-		}
-		return ""
-	}
-	if strings.Contains(remote, "://") {
-		return ""
-	}
-	user, rest, ok := strings.Cut(remote, "@")
-	if !ok || user == "" || strings.ContainsAny(user, "/\\") {
-		return ""
-	}
-	host, path, ok := strings.Cut(rest, ":")
-	if !ok || host == "" || strings.ContainsAny(host, "/\\") {
-		return ""
-	}
-	return httpsRepository(host, path)
+	return gitexec.HTTPSRemoteURL(remote)
 }
 
-func httpsRepository(host, path string) string {
-	path = strings.Trim(strings.TrimSuffix(strings.TrimSpace(path), ".git"), "/")
-	if host == "" || path == "" || strings.ContainsAny(path, " \t\r\n?#") {
-		return ""
+func verifyPublicationRemote(ctx context.Context, path, remote, repository string) error {
+	if err := gitexec.VerifyPublicationRemote(ctx, path, remote, repository); err != nil {
+		return refuse(LandRefusalProtected, err.Error())
 	}
-	return "https://" + host + "/" + path
+	return nil
 }

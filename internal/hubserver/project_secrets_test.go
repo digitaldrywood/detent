@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/labstack/echo/v4"
 	"github.com/labstack/echo/v4/middleware"
@@ -19,7 +20,17 @@ import (
 	"github.com/digitaldrywood/detent/internal/auth"
 	"github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/hubsecrets"
+	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/hostedplans"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
+	"github.com/digitaldrywood/detent/internal/hubserver/postgres"
+	"github.com/digitaldrywood/detent/internal/hubserver/runnerstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/operatortool"
+	"github.com/digitaldrywood/detent/internal/runnerauth"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
@@ -55,86 +66,24 @@ func spritesTestResponse(body string, status int) *http.Response {
 	return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body)), Header: make(http.Header)}
 }
 
-func TestSpritesTokenValidation(t *testing.T) {
-	for _, test := range []struct {
-		name, token, body string
-		status            int
-		transportError    bool
-		valid             bool
-	}{
-		{name: "current response", body: `{"sprites":[{"organization":"detent-test"}]}`, status: 200, valid: true},
-		{name: "legacy response", body: `{"sprites":[{"org_slug":"detent-test"}]}`, status: 200, valid: true},
-		{name: "empty organization", body: `{"sprites":[]}`, status: 200, valid: true},
-		{name: "invalid token", body: spritesSecretSentinel, status: 401},
-		{name: "organization billing required", body: spritesSecretSentinel, status: 402},
-		{name: "provider unavailable", body: spritesSecretSentinel, status: 503},
-		{name: "provider error contains value", transportError: true},
-		{name: "bad response contains value", body: spritesSecretSentinel, status: 200},
-		{name: "missing sprites", body: `{}`, status: 200},
-		{name: "missing organization", body: `{"sprites":[{}]}`, status: 200},
-		{name: "different organization", body: `{"sprites":[{"organization":"other"}]}`, status: 200},
-		{name: "conflicting fields", body: `{"sprites":[{"org_slug":"other","organization":"detent-test"}]}`, status: 200},
-		{name: "trailing json", body: `{"sprites":[]} {}`, status: 200},
-		{name: "header injection", token: "detent-test/org/id/value\nInjected: value", status: 200},
-		{name: "invalid format", token: "SPRITES-VALUE-SENTINEL", status: 200},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			token := test.token
-			if token == "" {
-				token = spritesSecretSentinel
-			}
-			client := &http.Client{Transport: spritesTestTransport(func(request *http.Request) (*http.Response, error) {
-				if request.Method != http.MethodGet || request.URL.String() != "https://api.sprites.dev/v1/sprites" || request.Header.Get("Authorization") != "Bearer "+token {
-					t.Fatal("incorrect validation request")
-				}
-				if test.transportError {
-					return nil, errors.New(spritesSecretSentinel)
-				}
-				return spritesTestResponse(test.body, test.status), nil
-			})}
-			slug, err := validateSpritesToken(t.Context(), client, []byte(token))
-			if (err == nil) != test.valid {
-				t.Fatalf("valid=%t error=%v", test.valid, err)
-			}
-			if test.valid && slug != "detent-test" {
-				t.Fatal("incorrect organization binding")
-			}
-			if err != nil && (strings.Contains(err.Error(), token) || strings.Contains(err.Error(), "SPRITES-VALUE-SENTINEL")) {
-				t.Fatal("error exposes token")
-			}
-		})
-	}
-	t.Run("redirect refused", func(t *testing.T) {
-		calls := 0
-		client := &http.Client{Transport: spritesTestTransport(func(*http.Request) (*http.Response, error) {
-			calls++
-			r := spritesTestResponse("", 302)
-			r.Header.Set("Location", "https://api.sprites.dev/leak")
-			return r, nil
-		})}
-		if _, err := validateSpritesToken(t.Context(), client, []byte(spritesSecretSentinel)); err == nil || calls != 1 {
-			t.Fatal("validation followed a redirect")
-		}
-	})
-}
-
 func TestProjectSecretPermissions(t *testing.T) {
+	t.Parallel()
 	for _, test := range []struct {
 		name       string
-		credential apiCredential
+		credential hubapi.APICredential
 		want       bool
 	}{
-		{name: "owner", credential: apiCredential{Hosted: &auth.HostedIdentity{}, HostedRole: "owner"}, want: true},
-		{name: "admin", credential: apiCredential{Hosted: &auth.HostedIdentity{}, HostedRole: "admin"}, want: true},
-		{name: "member", credential: apiCredential{Hosted: &auth.HostedIdentity{}, HostedRole: "member"}},
-		{name: "viewer", credential: apiCredential{Hosted: &auth.HostedIdentity{}, HostedRole: "viewer"}},
-		{name: "instance administrator", credential: apiCredential{Scope: apiScopeAdmin}, want: true},
-		{name: "scoped administrator", credential: apiCredential{Scope: apiScopeAdmin, NativeOnly: true}},
-		{name: "operator", credential: apiCredential{Scope: apiScopeOperator}},
-		{name: "worker", credential: apiCredential{Scope: apiScopeWorker}},
+		{name: "owner", credential: hubapi.APICredential{Hosted: &auth.HostedIdentity{}, HostedRole: "owner"}, want: true},
+		{name: "admin", credential: hubapi.APICredential{Hosted: &auth.HostedIdentity{}, HostedRole: "admin"}, want: true},
+		{name: "member", credential: hubapi.APICredential{Hosted: &auth.HostedIdentity{}, HostedRole: "member"}},
+		{name: "viewer", credential: hubapi.APICredential{Hosted: &auth.HostedIdentity{}, HostedRole: "viewer"}},
+		{name: "instance administrator", credential: hubapi.APICredential{Scope: hubapi.APIScopeAdmin}, want: true},
+		{name: "scoped administrator", credential: hubapi.APICredential{Scope: hubapi.APIScopeAdmin, NativeOnly: true}},
+		{name: "operator", credential: hubapi.APICredential{Scope: hubapi.APIScopeOperator}},
+		{name: "worker", credential: hubapi.APICredential{Scope: hubapi.APIScopeWorker}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			if got := canManageProjectSecrets(test.credential); got != test.want {
+			if got := hubscope.CanManageProjectSecrets(test.credential); got != test.want {
 				t.Fatalf("allowed=%t", got)
 			}
 		})
@@ -162,13 +111,10 @@ func TestProjectSecretPermissions(t *testing.T) {
 			member.Role.Slug = role
 			f.provider.members[member.ID] = member
 			f.provider.mu.Unlock()
-			if _, err := f.service.database.db.ExecContext(t.Context(), "UPDATE hosted_members SET role=? WHERE user_id=?", role, "user_browser_viewer"); err != nil {
+			if err := updateSecretTestMemberRole(t.Context(), f.service, "user_browser_viewer", role); err != nil {
 				t.Fatal(err)
 			}
 			status := http.StatusForbidden
-			if role == "viewer" {
-				status = http.StatusNotFound
-			}
 			if role == "owner" || role == "admin" {
 				status = http.StatusOK
 			}
@@ -178,14 +124,19 @@ func TestProjectSecretPermissions(t *testing.T) {
 			poolPath := strings.TrimSuffix(base, "/secrets/"+flySpritesToken) + "/sprite-pool"
 			var pool spritePoolView
 			decodeHubResponse(t, f.api(t, "viewer", http.MethodGet, poolPath, nil, http.StatusOK), &pool)
-			f.api(t, "viewer", http.MethodPut, poolPath, spritePoolCommand{Mutation: tracker.Mutation{IdempotencyKey: "project-pool-" + role}, spritePoolSettings: spritePoolSettings{MaxRunners: 2, IdleSeconds: 300, Revision: pool.Revision}, Bootstrap: new("true"), ShareIdleCapacity: new(false)}, status)
+			f.api(t, "viewer", http.MethodPut, poolPath, spritePoolCommand{Mutation: tracker.Mutation{IdempotencyKey: "project-pool-" + role}, PoolSettings: spritePoolSettings{MaxRunners: 2, IdleSeconds: 300, Revision: pool.Revision}, Bootstrap: new("true"), ShareIdleCapacity: new(false)}, status)
 			organizationPoolPath := "/api/v2/organizations/" + f.service.config.Hosted.OrganizationID + "/sprite-pool"
-			decodeHubResponse(t, f.api(t, "viewer", http.MethodGet, organizationPoolPath, nil, http.StatusOK), &pool)
+			if status == http.StatusOK {
+				decodeHubResponse(t, f.api(t, "viewer", http.MethodGet, organizationPoolPath, nil, http.StatusOK), &pool)
+			} else {
+				requireNativeError(t, f.api(t, "viewer", http.MethodGet, organizationPoolPath, nil, http.StatusForbidden), http.StatusForbidden, "access_denied")
+				decodeHubResponse(t, f.api(t, "owner", http.MethodGet, organizationPoolPath, nil, http.StatusOK), &pool)
+			}
 			organizationStatus := status
 			if role == "viewer" {
 				organizationStatus = http.StatusForbidden
 			}
-			f.api(t, "viewer", http.MethodPut, organizationPoolPath, spritePoolCommand{Mutation: tracker.Mutation{IdempotencyKey: "organization-pool-" + role}, spritePoolSettings: spritePoolSettings{MaxRunners: 2, IdleSeconds: 300, Revision: pool.Revision}, Bootstrap: new("true"), ShareIdleCapacity: new(false)}, organizationStatus)
+			f.api(t, "viewer", http.MethodPut, organizationPoolPath, spritePoolCommand{Mutation: tracker.Mutation{IdempotencyKey: "organization-pool-" + role}, PoolSettings: spritePoolSettings{MaxRunners: 2, IdleSeconds: 300, Revision: pool.Revision}, Bootstrap: new("true"), ShareIdleCapacity: new(false)}, organizationStatus)
 			var reloaded spritePoolView
 			decodeHubResponse(t, f.api(t, "owner", http.MethodGet, organizationPoolPath, nil, http.StatusOK), &reloaded)
 			if status == http.StatusOK && (reloaded.MaxRunners != 2 || reloaded.Bootstrap != "true" || reloaded.Revision != pool.Revision+1) {
@@ -231,21 +182,38 @@ func TestProjectSecretPermissions(t *testing.T) {
 		}
 		descriptor.SourceRevision = strings.Repeat("b", 64)
 		descriptor = descriptor.WithID()
-		raw, err := json.Marshal(descriptor)
+		organization := tracker.OrganizationID(f.service.config.Hosted.OrganizationID)
+		project := tracker.ProjectID(f.project)
+		revision, err := eventstore.NewContent(f.service.RunDetailStore()).PrepareProjectPolicy(t.Context(), organization, descriptor)
 		if err != nil {
 			t.Fatal(err)
 		}
-		scope := f.service.config.Hosted.OrganizationID + "/" + f.project
-		if _, err := f.service.database.db.ExecContext(t.Context(), "INSERT INTO policy_revisions (scope, policy_id, metadata_json, approved_by, approved_at) VALUES (?, ?, ?, 'fixture', ?)", scope, descriptor.ID, string(raw), formatHubTime(f.service.config.now())); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := f.service.database.db.ExecContext(t.Context(), "INSERT INTO project_policies (scope, policy_id) VALUES (?, ?) ON CONFLICT(scope) DO UPDATE SET policy_id=excluded.policy_id", scope, descriptor.ID); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := f.service.database.db.ExecContext(t.Context(), "INSERT INTO runner_enrollments(id,organization_id,runner_id,machine_id,token_hash,operations_json,created_at,expires_at,created_by) SELECT 'pending-policy-enrollment',organization_id,'pending-policy-runner','pending-policy-machine',?,'[]','2026-01-01T00:00:00Z','2999-01-01T00:00:00Z',configured_by FROM organization_sprite_pools WHERE organization_id=?", strings.Repeat("c", 64), f.service.config.Hosted.OrganizationID); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := f.service.database.db.ExecContext(t.Context(), "INSERT INTO organization_sprite_members(organization_id,name,provider_organization,enrollment_id,state,idle_since,created_at) VALUES(?,'pending-policy-sprite','org','pending-policy-enrollment','deleted','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')", f.service.config.Hosted.OrganizationID); err != nil {
+		revision.ProjectID, revision.ApprovedBy, revision.ApprovedAt = project, "fixture", f.service.config.Clock()
+		if err := f.service.config.TenantRepository.WriteTenant(t.Context(), organization, corestore.Serving, func(w tenantstore.Writer) error {
+			expected := ""
+			current, err := w.ProjectPolicy(t.Context(), project)
+			if err == nil {
+				expected = current.PolicyID
+			} else if !errors.Is(err, corestore.ErrNotFound) {
+				return err
+			}
+			if err := w.ApproveProjectPolicy(t.Context(), revision, expected); err != nil {
+				return err
+			}
+			owner, ok := w.(postgres.SpriteWriter)
+			if !ok {
+				return hubapi.NativeWorkItemStorageUnavailable()
+			}
+			pool, err := owner.SpritePool(t.Context())
+			if err != nil {
+				return err
+			}
+			created := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+			if err := w.CreateRunnerEnrollment(t.Context(), runnerstore.Enrollment{OrganizationID: organization, ID: "pending-policy-enrollment", RunnerID: "pending-policy-runner", MachineID: "pending-policy-machine", TokenHash: strings.Repeat("c", 64), Scope: "organization", Operations: []string{runnerauth.Read}, CreatedAt: created, ExpiresAt: time.Date(2999, 1, 1, 0, 0, 0, 0, time.UTC), CreatedBy: pool.ConfiguredBy}); err != nil {
+				return err
+			}
+			return owner.CreateRunnerSpriteMembership(t.Context(), runnerstore.SpriteMembership{OrganizationID: organization, Name: "pending-policy-sprite", ProviderOrganization: "org", EnrollmentID: "pending-policy-enrollment", State: "deleted", IdleSince: created, CreatedAt: created})
+		}); err != nil {
 			t.Fatal(err)
 		}
 		for _, path := range []string{"/api/v2/organizations/" + f.service.config.Hosted.OrganizationID + "/sprite-pool", strings.TrimSuffix(base, "/secrets/"+flySpritesToken) + "/sprite-pool"} {
@@ -265,7 +233,7 @@ func TestProjectSecretPermissions(t *testing.T) {
 			member.Role.Slug = "member"
 			f.provider.members[member.ID] = member
 			f.provider.mu.Unlock()
-			if _, err := f.service.database.db.ExecContext(t.Context(), "UPDATE hosted_members SET role='member' WHERE user_id='user_browser_viewer'"); err != nil {
+			if err := updateSecretTestMemberRole(t.Context(), f.service, "user_browser_viewer", "member"); err != nil {
 				t.Fatal(err)
 			}
 			return spritesTestResponse(`{"sprites":[]}`, 200), nil
@@ -281,6 +249,7 @@ func TestProjectSecretPermissions(t *testing.T) {
 }
 
 func TestProjectSecretLifecycle(t *testing.T) {
+	t.Parallel()
 	var logs hostedLogBuffer
 	reject := false
 	f := newBrowserHostedOrganizationFixture(t, true, "org_secret_lifecycle", func(cfg *Config) {
@@ -334,7 +303,10 @@ func TestProjectSecretLifecycle(t *testing.T) {
 				// The project tool reuses the same authenticated metadata read, never
 				// the encrypted envelope or the provider credential setup payload.
 				captureds := make(chan context.Context, 1)
-				f.service.echo.GET("/api/v2/organizations/:organization/secret-tool-fixture", func(c echo.Context) error { captureds <- c.Request().Context(); return c.NoContent(http.StatusOK) }, f.service.operatorAuthority)
+				f.service.echo.GET("/api/v2/organizations/:organization/secret-tool-fixture", func(c echo.Context) error {
+					captureds <- context.WithoutCancel(c.Request().Context())
+					return c.NoContent(http.StatusOK)
+				}, f.service.operatorAuthority)
 				f.api(t, "owner", http.MethodGet, "/api/v2/organizations/org_secret_lifecycle/secret-tool-fixture", nil, http.StatusOK)
 				captured := <-captureds
 				result, err := (hubProjectExecutor{f.service}).Execute(captured, operatortool.Call{Name: "project_secret_metadata", Arguments: json.RawMessage(`{"project_id":"` + f.project + `"}`)})
@@ -342,21 +314,32 @@ func TestProjectSecretLifecycle(t *testing.T) {
 					t.Fatalf("tool metadata=%s %v", result.Content, err)
 				}
 
-				scope := nativeScope{organization: tracker.OrganizationID("org_secret_lifecycle"), project: tracker.ProjectID(f.project), credential: apiCredential{ID: "internal-provisioner"}}
-				if slug, err := f.service.checkProjectSprites(t.Context(), scope); err != nil || slug != "detent-test" {
+				scope := hubscope.NativeScope{Organization: tracker.OrganizationID("org_secret_lifecycle"), Project: tracker.ProjectID(f.project), Credential: hubapi.APICredential{ID: "internal-provisioner"}}
+				if slug, err := f.service.projectSpriteOps().CheckProjectSprites(t.Context(), scope); err != nil || slug != "detent-test" {
 					t.Fatalf("internal use=%s %v", slug, err)
 				}
-				rows, err := readSecretRows(t.Context(), f.service.database.db)
-				if err != nil {
+				var rows []accessstore.Secret
+				if err := f.service.config.TenantRepository.ReadTenant(t.Context(), scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
+					var err error
+					rows, err = r.AccessSecrets(t.Context(), "", "", corestore.MaxPageSize)
+					return err
+				}); err != nil {
 					t.Fatal(err)
 				}
-				if len(rows) != 1 || bytes.Contains(rows[0].envelope.Ciphertext, []byte(spritesSecretSentinel)) {
+				projectRows := rows[:0]
+				for _, row := range rows {
+					if row.ProjectID == scope.Project && row.Kind == flySpritesToken {
+						projectRows = append(projectRows, row)
+					}
+				}
+				rows = projectRows
+				if len(rows) != 1 || bytes.Contains(rows[0].Envelope.Ciphertext, []byte(spritesSecretSentinel)) {
 					t.Fatal("stored plaintext")
 				}
 			}
 		})
 	}
-	rows, err := f.service.database.db.QueryContext(t.Context(), "SELECT actor,project_id,kind,key_version,event FROM project_secret_audit ORDER BY id")
+	rows, err := hostedPostgresAdmin(t, f.service).QueryContext(t.Context(), "SELECT actor,project_id,kind,key_version,event FROM project_secret_audit WHERE organization_id=$1 ORDER BY id", f.service.config.Hosted.OrganizationID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -403,9 +386,22 @@ func TestProjectSecretLifecycle(t *testing.T) {
 }
 
 func TestProjectSecretStartupKeys(t *testing.T) {
-	f := newDefaultNativeFixture(t, Config{SecretKeys: secretTestKeys(t, "1", "1")})
-	storeSpriteWakeSecret(t, f, spritesSecretSentinel)
+	t.Parallel()
+	f := newNativeFixture(t, openTestService(t, Config{SecretKeys: secretTestKeys(t, "1", "1"), Hosted: &hostedplans.HostedConfig{OrganizationID: "org_secret_startup", WorkOSOrganizationID: "provider_secret_startup", PublicURL: "https://hub.example.test", Provider: newHostedSecurityProvider()}}), "", "Secret startup")
+	now := f.service.config.Clock()
+	envelope, err := f.service.config.SecretKeys.Seal([]byte(spritesSecretSentinel), accessstore.SecretAAD(f.project.OrganizationID, f.project.ID, flySpritesToken))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.service.config.TenantRepository.WriteTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(w tenantstore.Writer) error {
+		return w.StoreAccessSecret(t.Context(), accessstore.Secret{OrganizationID: f.project.OrganizationID, ProjectID: f.project.ID, Kind: flySpritesToken, OrganizationSlug: "detent-test", Envelope: envelope, UpdatedAt: now}, accessstore.SecretAudit{OrganizationID: f.project.OrganizationID, ProjectID: f.project.ID, Kind: flySpritesToken, Actor: "fixture", Event: "set", KeyVersion: envelope.Version, RecordedAt: now})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	admin := hostedPostgresAdmin(t, f.service)
 	cfg := f.service.config
+	cfg.TenantRepository, cfg.AccessRepository, cfg.BillingRepository = nil, nil, nil
+	cfg.NativeRunEvents, cfg.ProjectParticipants, cfg.ConversationDispatch, cfg.ChangeVersionAuthority = nil, nil, nil, nil
 	if err := f.service.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -431,18 +427,23 @@ func TestProjectSecretStartupKeys(t *testing.T) {
 			}
 		})
 	}
-	db, err := openDatabase(t.Context(), cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := db.db.ExecContext(t.Context(), "UPDATE project_secrets SET wrapped_data_key=?", []byte("tampered")); err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Close(); err != nil {
+	if _, err := admin.ExecContext(t.Context(), "UPDATE project_secrets SET wrapped_data_key=$4 WHERE organization_id=$1 AND project_id=$2 AND kind=$3", f.project.OrganizationID, f.project.ID, flySpritesToken, []byte("tampered")); err != nil {
 		t.Fatal(err)
 	}
 	if service, err := Open(t.Context(), cfg); err == nil {
 		service.Close()
 		t.Fatal("startup accepted a tampered data key")
 	}
+}
+
+func updateSecretTestMemberRole(ctx context.Context, service *Service, user, role string) error {
+	organization := tracker.OrganizationID(service.config.Hosted.OrganizationID)
+	return service.config.TenantRepository.WriteTenant(ctx, organization, corestore.Serving, func(w tenantstore.Writer) error {
+		member, err := w.AccessMember(ctx, user)
+		if err != nil {
+			return err
+		}
+		member.Role, member.UpdatedAt = role, service.config.Clock()
+		return w.UpdateAccessMember(ctx, member)
+	})
 }

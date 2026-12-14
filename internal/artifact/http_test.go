@@ -24,6 +24,46 @@ type testAuthorizer struct {
 	revision   int64
 }
 
+type deferredMaintenanceCatalog struct{ Catalog }
+
+func (c deferredMaintenanceCatalog) Execute(ctx context.Context, command CatalogCommand) (CatalogResult, error) {
+	if command.Operation == "retention" {
+		return CatalogResult{}, ErrConflict
+	}
+	return c.Catalog.Execute(ctx, command)
+}
+
+func TestMaintenanceDeferralDoesNotSuppressPublication(t *testing.T) {
+	service, _ := testService(t)
+	upload, err := service.Reserve(t.Context(), testReservation(service))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.Append(t.Context(), upload.ArtifactID, testPart(0, "example")); err != nil {
+		t.Fatal(err)
+	}
+	reference, err := service.Finalize(t.Context(), upload.ArtifactID, "complete", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	service.catalog = deferredMaintenanceCatalog{Catalog: service.catalog}
+	handler, err := NewHTTPServer(service, &testAuthorizer{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	publisher := &testPublisher{}
+	if err := handler.maintain(t.Context(), publisher); !errors.Is(err, ErrConflict) {
+		t.Fatal("maintenance deferral disappeared", err)
+	}
+	published := false
+	for _, ref := range publisher.refs {
+		published = published || ref.ManifestID == reference.ManifestID
+	}
+	if !published {
+		t.Fatal("cleanup deferral suppressed an independent publication", publisher.refs)
+	}
+}
+
 func (a *testAuthorizer) Upload(_ context.Context, token string, _ Reservation) error {
 	if a.denied.Load() || token != "worker" {
 		return ErrDenied
@@ -38,10 +78,6 @@ func (a *testAuthorizer) Read(_ context.Context, r ReadAuthorization) error {
 }
 
 func TestHTTPArtifactAccessWithoutRunners(t *testing.T) {
-	if testing.Short() {
-		t.Skip("network listener integration")
-	}
-
 	t.Parallel()
 	s, _ := testService(t)
 	s.config.AllowedOrigins = []string{"https://hub.example.com"}
@@ -61,6 +97,14 @@ func TestHTTPArtifactAccessWithoutRunners(t *testing.T) {
 	obj, err := client.Append(t.Context(), u.ArtifactID, part)
 	if err != nil {
 		t.Fatal(err)
+	}
+	listed, err := client.Objects(t.Context(), u.ArtifactID)
+	if err != nil || len(listed) != 1 || listed[0] != obj {
+		t.Fatalf("Objects() = (%+v, %v), want [%+v]", listed, err, obj)
+	}
+	unauthClient := &Client{Origin: server.URL, Token: func(context.Context) (string, error) { return "member", nil }}
+	if _, err := unauthClient.Objects(t.Context(), u.ArtifactID); !errors.Is(err, ErrDenied) {
+		t.Fatalf("unauthorized Objects() error = %v, want %v", err, ErrDenied)
 	}
 	ref, err := client.Finalize(t.Context(), u.ArtifactID, "complete", nil)
 	if err != nil {
@@ -106,10 +150,6 @@ func TestHTTPArtifactAccessWithoutRunners(t *testing.T) {
 }
 
 func TestHTTPFailureAndDecodeContracts(t *testing.T) {
-	if testing.Short() {
-		t.Skip("SQLite catalog integration")
-	}
-
 	t.Parallel()
 	s, _ := testService(t)
 	handler, err := NewHTTPServer(s, &testAuthorizer{})
@@ -140,10 +180,6 @@ func TestHTTPFailureAndDecodeContracts(t *testing.T) {
 }
 
 func TestHTTPUploadStorageOutage(t *testing.T) {
-	if testing.Short() {
-		t.Skip("loopback network listener integration")
-	}
-
 	t.Parallel()
 	for _, operation := range []string{"append", "finalize"} {
 		t.Run(operation, func(t *testing.T) {
@@ -214,10 +250,6 @@ func remoteHubTransportFailure(err error) string {
 }
 
 func TestRemoteHubAuthorizationFailsClosed(t *testing.T) {
-	if testing.Short() {
-		t.Skip("loopback network listener integration")
-	}
-
 	t.Parallel()
 	for _, test := range []struct {
 		name   string
@@ -296,10 +328,6 @@ func TestRemoteHubAuthorizationFailsClosed(t *testing.T) {
 }
 
 func TestRemoteHubAuthorizationSurvivesServerCleanup(t *testing.T) {
-	if testing.Short() {
-		t.Skip("loopback network listener integration")
-	}
-
 	for _, test := range []struct {
 		name   string
 		shared bool
@@ -383,10 +411,6 @@ func TestRemoteHubAuthorizationSurvivesServerCleanup(t *testing.T) {
 }
 
 func TestArtifactServeShutdown(t *testing.T) {
-	if testing.Short() {
-		t.Skip("SQLite catalog integration")
-	}
-
 	t.Parallel()
 	s, _ := testService(t)
 	handler, err := NewHTTPServer(s, &testAuthorizer{})
@@ -436,37 +460,17 @@ func TestConfigAndManifestValidation(t *testing.T) {
 		}
 	}
 	var body []byte
-	if testing.Short() {
-		created := time.Date(2026, 10, 5, 0, 0, 0, 0, time.UTC)
-		manifest := Manifest{
-			SchemaVersion: 1,
-			Scope:         Scope{OrganizationID: NewID("org"), ProjectID: NewID("prj"), WorkItemID: NewID("wi"), RunID: NewID("run"), AttemptID: NewID("attempt")},
-			ArtifactID:    NewID("artifact"), ManifestID: NewID("manifest"), Revision: 1,
-			Kind: "log", State: "partial", CreatedAt: created, ExpiresAt: created.Add(time.Hour),
-			RetentionPolicyID: "test", TotalBytes: 3,
-			Objects: []Object{{ID: NewID("object"), MediaType: "text/plain; charset=utf-8", Size: 3, SHA256: Digest([]byte("log"))}},
-		}
-		if err := manifest.Validate(); err != nil {
-			t.Fatal(err)
-		}
-		var err error
-		body, err = json.Marshal(manifest)
-		if err != nil {
-			t.Fatal(err)
-		}
-	} else {
-		s, _ := testService(t)
-		u, err := s.Reserve(t.Context(), testReservation(s))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := s.Append(t.Context(), u.ArtifactID, testPart(0, "log")); err != nil {
-			t.Fatal(err)
-		}
-		body, _, err = s.Manifest(t.Context(), u.ArtifactID, 1)
-		if err != nil {
-			t.Fatal(err)
-		}
+	s, _ := testService(t)
+	u, err := s.Reserve(t.Context(), testReservation(s))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Append(t.Context(), u.ArtifactID, testPart(0, "log")); err != nil {
+		t.Fatal(err)
+	}
+	body, _, err = s.Manifest(t.Context(), u.ArtifactID, 1)
+	if err != nil {
+		t.Fatal(err)
 	}
 	for _, test := range []struct {
 		name string

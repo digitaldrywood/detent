@@ -13,7 +13,7 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/cloudassert"
 	"github.com/digitaldrywood/detent/internal/cloudentry"
-	"github.com/digitaldrywood/detent/internal/hubserver"
+	"github.com/digitaldrywood/detent/internal/hubserver/hostedplans"
 )
 
 func TestTenantEnvironmentPassesOpenAIKeyOnlyWhenPresent(t *testing.T) {
@@ -44,6 +44,41 @@ func TestTenantEnvironmentPassesOpenAIKeyOnlyWhenPresent(t *testing.T) {
 				t.Fatal("OpenAI key was not passed to the tenant")
 			}
 		})
+	}
+}
+
+func TestCloudTenantConfigurationSelectsPostgresRuntime(t *testing.T) {
+	t.Parallel()
+	config := cloudFileConfig{Allocation: &cloudAllocationFileConfig{}, TenantPostgres: &hubPostgresFileConfig{
+		Host: "db.example.test", Port: 5432, Database: "detent", User: "detent_runtime", PasswordEnv: "TENANT_DATABASE_PASSWORD", SSLMode: "verify-full",
+		MaxConnections: 8, ServingConnections: 4, BackgroundConnections: 2,
+	}}
+	config.PublicURL = "https://hub.example.test"
+	config.WorkOS.APIKeyEnv = "WORKOS_API_KEY"
+	config.WorkOS.ClientID = "client_example"
+	config.Assertion.Issuer = "detent-cloud"
+	config.Storage.Backend = "postgres"
+	spec := cloudentry.TenantSpec{
+		Organization: cloudentry.Organization{ID: "org_example", ProviderID: "provider_example", Generation: 1},
+		PublicURL:    config.PublicURL, Issuer: config.Assertion.Issuer, PublicKey: "A6EHv/POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg=",
+	}
+	raw, err := tenantConfiguration(config)(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "private-database-password") || !strings.Contains(string(raw), "password_env: TENANT_DATABASE_PASSWORD") {
+		t.Fatalf("generated hosted configuration contains an invalid secret reference: %s", raw)
+	}
+	values := map[string]string{"WORKOS_API_KEY": "workos-fixture", "TENANT_DATABASE_PASSWORD": "private-database-password"}
+	hosted, err := parseHostedConfig(bytes.NewReader(raw), func(name string) string { return values[name] })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := hostedplans.ValidateHostedConfig(hosted); err != nil {
+		t.Fatal(err)
+	}
+	if hosted.Postgres == nil || hosted.Postgres.Connection.Database != "detent" || hosted.Postgres.Connection.Password != values["TENANT_DATABASE_PASSWORD"] {
+		t.Fatalf("generated tenant PostgreSQL runtime = %+v", hosted.Postgres)
 	}
 }
 
@@ -83,13 +118,18 @@ func TestReadCloudConfig(t *testing.T) {
 	t.Parallel()
 	seed := "A6EHv/POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg="
 	base := "public_url: https://hub.example.test\nstate_directory: /var/lib/detent/cloud\nassertion:\n  issuer: detent-cloud\nworkos:\n  client_id: client_example\n"
+	postgresStorage := "storage:\n  backend: postgres\n  postgres_dsn_env: EXAMPLE_PLATFORM_DSN\nattachments:\n  endpoint: https://storage.example.test\n  region: test\n  bucket: private\n"
 	for _, test := range []struct {
 		name, body string
 		env        map[string]string
 		wantError  bool
 	}{
-		{name: "valid", body: base, env: map[string]string{"WORKOS_API_KEY": "sk_test", "DETENT_CLOUD_ASSERTION_KEY": seed}},
-		{name: "product App webhook", body: base, env: map[string]string{"WORKOS_API_KEY": "sk_test", "DETENT_CLOUD_ASSERTION_KEY": seed, "DETENT_HUB_GITHUB_WEBHOOK_SECRET": "webhook-secret", "DETENT_HUB_GITHUB_APP_ID": "123", "DETENT_HUB_GITHUB_APP_PRIVATE_KEY": "app-key", "DETENT_HUB_GITHUB_APP_CLIENT_ID": "app-client", "DETENT_HUB_GITHUB_APP_CLIENT_SECRET": "app-secret"}},
+		{name: "valid", body: base + postgresStorage, env: map[string]string{"WORKOS_API_KEY": "sk_test", "DETENT_CLOUD_ASSERTION_KEY": seed, "EXAMPLE_PLATFORM_DSN": "postgres://example:example@localhost/example"}},
+		{name: "unknown entry backend", body: base + "storage:\n  backend: other\n", env: map[string]string{"WORKOS_API_KEY": "sk_test", "DETENT_CLOUD_ASSERTION_KEY": seed}, wantError: true},
+		{name: "postgres needs explicit settings", body: base + "storage:\n  backend: postgres\n", env: map[string]string{"WORKOS_API_KEY": "sk_test", "DETENT_CLOUD_ASSERTION_KEY": seed}, wantError: true},
+		{name: "postgres DSN stays in environment", body: base + "storage:\n  backend: postgres\n  postgres_dsn: forbidden\n", env: map[string]string{"WORKOS_API_KEY": "sk_test", "DETENT_CLOUD_ASSERTION_KEY": seed}, wantError: true},
+		{name: "postgres", body: base + "storage:\n  backend: postgres\n  postgres_dsn_env: EXAMPLE_PLATFORM_DSN\n  max_connections: 5\n  serving_connections: 3\n  background_connections: 1\nattachments:\n  endpoint: https://storage.example.test\n  region: test\n  bucket: private\n", env: map[string]string{"WORKOS_API_KEY": "sk_test", "DETENT_CLOUD_ASSERTION_KEY": seed, "EXAMPLE_PLATFORM_DSN": "postgres://example:example@localhost/example"}},
+		{name: "product App webhook", body: base + postgresStorage, env: map[string]string{"EXAMPLE_PLATFORM_DSN": "postgres://example:example@localhost/example", "WORKOS_API_KEY": "sk_test", "DETENT_CLOUD_ASSERTION_KEY": seed, "DETENT_HUB_GITHUB_WEBHOOK_SECRET": "webhook-secret", "DETENT_HUB_GITHUB_APP_ID": "123", "DETENT_HUB_GITHUB_APP_PRIVATE_KEY": "app-key", "DETENT_HUB_GITHUB_APP_CLIENT_ID": "app-client", "DETENT_HUB_GITHUB_APP_CLIENT_SECRET": "app-secret"}},
 		{name: "missing signing key", body: base, env: map[string]string{"WORKOS_API_KEY": "sk_test"}, wantError: true},
 		{name: "literal secret rejected", body: base + "signing_key: " + seed + "\n", env: map[string]string{"WORKOS_API_KEY": "sk_test", "DETENT_CLOUD_ASSERTION_KEY": seed}, wantError: true},
 		{name: "attachment secret in YAML rejected", body: base + "attachments:\n  endpoint: https://nyc3.digitaloceanspaces.com\n  region: nyc3\n  bucket: private\n  access_key_id: forbidden\n", env: map[string]string{"WORKOS_API_KEY": "sk_test", "DETENT_CLOUD_ASSERTION_KEY": seed}, wantError: true},
@@ -117,6 +157,17 @@ func TestReadCloudConfig(t *testing.T) {
 			if err == nil && (config.GitHubUserClientID != test.env["DETENT_HUB_GITHUB_APP_CLIENT_ID"] || config.GitHubUserClientSecret != test.env["DETENT_HUB_GITHUB_APP_CLIENT_SECRET"]) {
 				t.Fatal("entry user authorization credentials were not read from the environment")
 			}
+			if err == nil && test.name == "valid" && (config.Storage.Pool.MaxConnections != 6 || config.Storage.Pool.ServingConnections != 4 || config.Storage.Pool.BackgroundConnections != 1) {
+				t.Fatal("omitted platform budgets did not select 6/4/1")
+			}
+			if err == nil && test.name == "postgres" {
+				if config.Storage.Backend != "postgres" || config.Storage.PostgresDSN != test.env["EXAMPLE_PLATFORM_DSN"] {
+					t.Fatal("entry storage selection was not loaded")
+				}
+				if strings.Contains(string(config.RestartSettings), test.env["EXAMPLE_PLATFORM_DSN"]) {
+					t.Fatal("restart settings contain the PostgreSQL credential")
+				}
+			}
 			if err != nil && strings.Contains(err.Error(), seed) {
 				t.Fatal("error exposes the signing key")
 			}
@@ -128,7 +179,7 @@ func TestCloudEntitlementAdministrators(t *testing.T) {
 	t.Parallel()
 	seed := "A6EHv/POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg="
 	token := "entitlement-admin-token-0123456789abcdef"
-	base := "public_url: https://hub.example.test\nstate_directory: /var/lib/detent/cloud\nplatform:\n  bootstrap_admin_email: operator@example.test\nstaff_emails: [ops@example.test, Plans@Example.test]\nassertion:\n  issuer: detent-cloud\nworkos:\n  client_id: client_example\n"
+	base := clihangCloudPostgres + clihangCloudAttachments + "public_url: https://hub.example.test\nstate_directory: /var/lib/detent/cloud\nplatform:\n  bootstrap_admin_email: operator@example.test\nstaff_emails: [ops@example.test, Plans@Example.test]\nassertion:\n  issuer: detent-cloud\nworkos:\n  client_id: client_example\n"
 	allocation := "allocation:\n  tenant_root: /var/lib/detent/tenants\n  socket_root: /run/detent/tenants\n  binary: /usr/local/bin/detent\n  max_tenants: 4\n  entitlement_administrator: pilot-operator\n  entitlement_admin_token_env: DETENT_ENTITLEMENT_ADMIN_TOKEN\n"
 	for _, test := range []struct {
 		name, body, wantError string
@@ -145,7 +196,7 @@ func TestCloudEntitlementAdministrators(t *testing.T) {
 				t.Fatal(err)
 			}
 			env := map[string]string{"WORKOS_API_KEY": "sk_test", "DETENT_CLOUD_ASSERTION_KEY": seed, "DETENT_ENTITLEMENT_ADMIN_TOKEN": token}
-			config, err := readCloudConfig(path, func(name string) string { return env[name] })
+			config, err := readCloudConfig(path, clihangCloudLookup(env))
 			if test.wantError != "" {
 				if err == nil || !strings.Contains(err.Error(), test.wantError) {
 					t.Fatalf("error = %v, want %q", err, test.wantError)
@@ -168,13 +219,8 @@ func TestCloudEntitlementAdministrators(t *testing.T) {
 	}
 }
 
-func TestCloudRegistryAndKeyCommands(t *testing.T) {
-	if testing.Short() {
-		t.Skip("SQLite registry integration")
-	}
-
+func TestCloudAssertionKeyCommands(t *testing.T) {
 	t.Parallel()
-	registry := filepath.Join(t.TempDir(), "registry.db")
 	run := func(env map[string]string, args ...string) (string, error) {
 		cmd := newCloudCommand(options{lookupEnv: func(name string) string { return env[name] }})
 		var output bytes.Buffer
@@ -184,21 +230,7 @@ func TestCloudRegistryAndKeyCommands(t *testing.T) {
 		err := cmd.Execute()
 		return output.String(), err
 	}
-	register := []string{"registry", "register", "--registry", registry, "--organization", "org_example", "--provider-organization", "org_workos", "--name", "Example", "--endpoint", "unix:" + filepath.Join(t.TempDir(), "org_example.sock"), "--generation", "1"}
-	for _, want := range []string{`"changed":true`, `"changed":false`} {
-		output, err := run(nil, register...)
-		if err != nil || !strings.Contains(output, want) {
-			t.Fatalf("register output = %q, %v; want %s", output, err, want)
-		}
-	}
-	if _, err := run(nil, append(register[:len(register)-2:len(register)-2], "--generation", "0")...); err == nil {
-		t.Fatal("register accepted generation zero")
-	}
-	output, err := run(nil, "registry", "list", "--registry", registry)
-	if err != nil || !strings.Contains(output, `"id":"org_example"`) {
-		t.Fatalf("list output = %q, %v", output, err)
-	}
-	output, err = run(nil, "assertion-key")
+	output, err := run(nil, "assertion-key")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -218,14 +250,14 @@ func TestCloudRegistryAndKeyCommands(t *testing.T) {
 func TestCloudAllocationGeneratesTenantConfiguration(t *testing.T) {
 	t.Parallel()
 	seed := "A6EHv/POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg="
-	body := "public_url: https://hub.example.test\nstate_directory: /var/lib/detent/cloud\nstaff_emails: [support@example.test]\nsupport_actors: [support@example.test]\nassertion:\n  issuer: detent-cloud\nworkos:\n  client_id: client_example\nallocation:\n  tenant_root: /var/lib/detent/tenants\n  socket_root: /run/detent/tenants\n  binary: /usr/local/bin/detent\n  max_tenants: 4\n"
+	body := clihangCloudPostgres + "public_url: https://hub.example.test\nstate_directory: /var/lib/detent/cloud\nstaff_emails: [support@example.test]\nsupport_actors: [support@example.test]\nassertion:\n  issuer: detent-cloud\nworkos:\n  client_id: client_example\nallocation:\n  tenant_root: /var/lib/detent/tenants\n  socket_root: /run/detent/tenants\n  binary: /usr/local/bin/detent\n  max_tenants: 4\n"
 	body += "attachments:\n  endpoint: https://nyc3.digitaloceanspaces.com\n  region: nyc3\n  bucket: detent-private-attachments\n"
 	path := filepath.Join(t.TempDir(), "cloud.yaml")
 	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	env := map[string]string{"WORKOS_API_KEY": "sk_test", "DETENT_CLOUD_ASSERTION_KEY": seed, "DETENT_ATTACHMENTS_ACCESS_KEY_ID": "spaces-key", "DETENT_ATTACHMENTS_SECRET_ACCESS_KEY": "spaces-secret"}
-	config, err := readCloudConfig(path, func(name string) string { return env[name] })
+	config, err := readCloudConfig(path, clihangCloudLookup(env))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -237,7 +269,7 @@ func TestCloudAllocationGeneratesTenantConfiguration(t *testing.T) {
 		t.Fatalf("allocation = %+v", allocation)
 	}
 	launcher, ok := allocation.Launcher.(*cloudentry.ExecLauncher)
-	if !ok || launcher.Binary != "/usr/local/bin/detent" || len(launcher.Environment) != 1 || launcher.Environment[0] != "WORKOS_API_KEY=sk_test" {
+	if !ok || launcher.Binary != "/usr/local/bin/detent" || len(launcher.Environment) != 2 || launcher.Environment[0] != "WORKOS_API_KEY=sk_test" {
 		t.Fatalf("launcher = %+v", allocation.Launcher)
 	}
 	key, err := cloudassert.ParsePrivateKey(seed)
@@ -263,7 +295,7 @@ func TestCloudAllocationGeneratesTenantConfiguration(t *testing.T) {
 	if err := os.WriteFile(tenantPath, raw, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	tenant, enabled, err := readHostedConfig(tenantPath, func(name string) string { return env[name] })
+	tenant, enabled, err := readHostedConfig(tenantPath, clihangCloudLookup(env))
 	if err != nil {
 		t.Fatalf("generated tenant configuration is invalid: %v\n%s", err, raw)
 	}
@@ -349,7 +381,7 @@ func TestCloudAllocationGeneratesTenantConfiguration(t *testing.T) {
 func TestCloudBillingConfiguration(t *testing.T) {
 	t.Parallel()
 	seed := "A6EHv/POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg="
-	base := "public_url: https://hub.example.test\nstate_directory: /var/lib/detent/cloud\nassertion:\n  issuer: detent-cloud\nworkos:\n  client_id: client_example\n"
+	base := clihangCloudPostgres + clihangCloudAttachments + "public_url: https://hub.example.test\nstate_directory: /var/lib/detent/cloud\nassertion:\n  issuer: detent-cloud\nworkos:\n  client_id: client_example\n"
 	allocation := "allocation:\n  tenant_root: /t\n  socket_root: /s\n  binary: /bin/detent\n  max_tenants: 2\n  entitlements:\n    base: {id: free, version: 1}\n    window_seconds: 3600\n    retention_windows: 24\n    connected_seconds: 90\n    invitation_seconds: 86400\n    plans:\n      - {id: free, version: 1, features: [collaboration], allowances: {projects: 3}}\n      - {id: team, version: 1, features: [collaboration], allowances: {projects: 30}}\n  billing:\n    mode: MODE\n    account_id: acct_fixture\n    portal_configuration_id: bpc_fixture\n    api_key_env: DETENT_STRIPE_TEST_KEY\n    webhook_secret_env: DETENT_STRIPE_TEST_WEBHOOK_SECRET\n    grace_seconds: 3600\n    reconcile_seconds: 120\n    credit_cost_multiplier: 2\n    prices:\n      - {price_id: price_team, label: Team, plan: {id: team, version: 1}}\n"
 	env := map[string]string{"WORKOS_API_KEY": "sk_test", "DETENT_CLOUD_ASSERTION_KEY": seed, "DETENT_STRIPE_TEST_KEY": "sk_test_fixture_value", "DETENT_STRIPE_TEST_WEBHOOK_SECRET": "whsec_fixture_secret_value", "DETENT_STRIPE_LIVE_KEY": "sk_live_fixture_value"}
 	for _, test := range []struct {
@@ -368,7 +400,7 @@ func TestCloudBillingConfiguration(t *testing.T) {
 			if err := os.WriteFile(path, []byte(test.body), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			config, err := readCloudConfig(path, func(name string) string { return env[name] })
+			config, err := readCloudConfig(path, clihangCloudLookup(env))
 			if (err != nil) != test.wantError {
 				t.Fatalf("error = %v, want error %v", err, test.wantError)
 			}
@@ -388,14 +420,14 @@ func TestCloudBillingConfiguration(t *testing.T) {
 					t.Fatal("tenant configuration contains a secret")
 				}
 			}
-			if len(launcher.Environment) != 3 {
+			if len(launcher.Environment) != 4 {
 				t.Fatalf("tenant environment = %d entries", len(launcher.Environment))
 			}
 			tenantPath := filepath.Join(t.TempDir(), "tenant.yaml")
 			if err := os.WriteFile(tenantPath, raw, 0o600); err != nil {
 				t.Fatal(err)
 			}
-			tenant, _, err := readHostedConfig(tenantPath, func(name string) string { return env[name] })
+			tenant, _, err := readHostedConfig(tenantPath, clihangCloudLookup(env))
 			if err != nil || tenant.Billing == nil || tenant.Billing.Mode != "test" || tenant.Billing.CustomerID != "" || tenant.Billing.CreditCostMultiplier != 2 {
 				t.Fatalf("tenant billing = %+v, %v\n%s", tenant, err, raw)
 			}
@@ -406,7 +438,7 @@ func TestCloudAllocationPassesEntitlementAdministration(t *testing.T) {
 	t.Parallel()
 	seed := "A6EHv/POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg="
 	token := "entitlement-operator-token-0123456789abcdef"
-	base := "public_url: https://hub.example.test\nstate_directory: /var/lib/detent/cloud\nassertion:\n  issuer: detent-cloud\nworkos:\n  client_id: client_example\nallocation:\n  tenant_root: /var/lib/detent/tenants\n  socket_root: /run/detent/tenants\n  binary: /usr/local/bin/detent\n  max_tenants: 4\n  entitlements:\n    base: {id: pilot_free, version: 1}\n    window_seconds: 3600\n    retention_windows: 24\n    connected_seconds: 90\n    invitation_seconds: 86400\n    plans:\n      - {id: pilot_free, version: 1, features: [collaboration], allowances: {projects: 1}}\n"
+	base := clihangCloudPostgres + clihangCloudAttachments + "public_url: https://hub.example.test\nstate_directory: /var/lib/detent/cloud\nassertion:\n  issuer: detent-cloud\nworkos:\n  client_id: client_example\nallocation:\n  tenant_root: /var/lib/detent/tenants\n  socket_root: /run/detent/tenants\n  binary: /usr/local/bin/detent\n  max_tenants: 4\n  entitlements:\n    base: {id: pilot_free, version: 1}\n    window_seconds: 3600\n    retention_windows: 24\n    connected_seconds: 90\n    invitation_seconds: 86400\n    plans:\n      - {id: pilot_free, version: 1, features: [collaboration], allowances: {projects: 1}}\n"
 	administration := "  entitlement_administrator: pilot-operator\n  entitlement_admin_token_env: DETENT_ENTITLEMENT_TOKEN\n"
 	for _, test := range []struct {
 		name, body string
@@ -434,7 +466,7 @@ func TestCloudAllocationPassesEntitlementAdministration(t *testing.T) {
 			if err := os.WriteFile(path, []byte(test.body), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			config, err := readCloudConfig(path, func(name string) string { return env[name] })
+			config, err := readCloudConfig(path, clihangCloudLookup(env))
 			if (err != nil) != test.wantError {
 				t.Fatalf("error = %v, want error %v", err, test.wantError)
 			}
@@ -509,7 +541,7 @@ func TestSelfHostedIdentityNeverEnablesBilling(t *testing.T) {
 func TestCloudEmptyEntitlementsUseDefaultCatalog(t *testing.T) {
 	t.Parallel()
 	seed := "A6EHv/POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg="
-	base := "public_url: https://hub.example.test\nstate_directory: /var/lib/detent/cloud\nassertion:\n  issuer: detent-cloud\nworkos:\n  client_id: client_example\nallocation:\n  tenant_root: /t\n  socket_root: /s\n  binary: /bin/detent\n  max_tenants: 2\n"
+	base := clihangCloudPostgres + clihangCloudAttachments + "public_url: https://hub.example.test\nstate_directory: /var/lib/detent/cloud\nassertion:\n  issuer: detent-cloud\nworkos:\n  client_id: client_example\nallocation:\n  tenant_root: /t\n  socket_root: /s\n  binary: /bin/detent\n  max_tenants: 2\n"
 	for _, test := range []struct{ name, body string }{
 		{name: "absent", body: base},
 		{name: "empty mapping", body: base + "  entitlements: {}\n"},
@@ -522,7 +554,7 @@ func TestCloudEmptyEntitlementsUseDefaultCatalog(t *testing.T) {
 			if err := os.WriteFile(path, []byte(test.body), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			config, err := readCloudConfig(path, func(name string) string { return env[name] })
+			config, err := readCloudConfig(path, clihangCloudLookup(env))
 			if err != nil {
 				t.Fatalf("readCloudConfig() error = %v", err)
 			}
@@ -534,11 +566,11 @@ func TestCloudEmptyEntitlementsUseDefaultCatalog(t *testing.T) {
 			if !strings.Contains(string(raw), "\nentitlements: null\n") {
 				t.Fatalf("generated tenant configuration overrides the default catalog:\n%s", raw)
 			}
-			tenant, err := parseHostedConfig(bytes.NewReader(raw), func(name string) string { return env[name] })
+			tenant, err := parseHostedConfig(bytes.NewReader(raw), clihangCloudLookup(env))
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := hubserver.ValidateHostedConfig(tenant); err != nil || tenant.Plans != nil {
+			if err := hostedplans.ValidateHostedConfig(tenant); err != nil || tenant.Plans != nil {
 				t.Fatalf("tenant plans = %+v, %v; want default catalog", tenant.Plans, err)
 			}
 		})
@@ -583,7 +615,7 @@ func TestCloudReloadValidatesFileAndPreservesLaunchIdentity(t *testing.T) {
 	t.Parallel()
 	directory := t.TempDir()
 	path := filepath.Join(directory, "cloud.yaml")
-	body := "public_url: https://hub.example.test\nstate_directory: /var/lib/detent/cloud\nassertion:\n  issuer: detent-cloud\nworkos:\n  client_id: client_example\nallocation:\n  tenant_root: /var/lib/detent/tenants\n  socket_root: /run/detent/tenants\n  binary: /usr/local/bin/detent\n  max_tenants: 4\n  entitlement_administrator: test-operator\n  entitlement_admin_token_env: ENTITLEMENT_TOKEN\n  entitlements:\n    base: {id: free_example, version: 1}\n    window_seconds: 3600\n    retention_windows: 24\n    connected_seconds: 90\n    invitation_seconds: 86400\n    plans:\n      - {id: free_example, version: 1, features: [collaboration], allowances: {projects: 1}}\n"
+	body := clihangCloudPostgres + clihangCloudAttachments + "public_url: https://hub.example.test\nstate_directory: /var/lib/detent/cloud\nassertion:\n  issuer: detent-cloud\nworkos:\n  client_id: client_example\nallocation:\n  tenant_root: /var/lib/detent/tenants\n  socket_root: /run/detent/tenants\n  binary: /usr/local/bin/detent\n  max_tenants: 4\n  entitlement_administrator: test-operator\n  entitlement_admin_token_env: ENTITLEMENT_TOKEN\n  entitlements:\n    base: {id: free_example, version: 1}\n    window_seconds: 3600\n    retention_windows: 24\n    connected_seconds: 90\n    invitation_seconds: 86400\n    plans:\n      - {id: free_example, version: 1, features: [collaboration], allowances: {projects: 1}}\n"
 	write := func(raw string) {
 		t.Helper()
 		if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
@@ -592,7 +624,7 @@ func TestCloudReloadValidatesFileAndPreservesLaunchIdentity(t *testing.T) {
 	}
 	write(body)
 	env := map[string]string{"WORKOS_API_KEY": "sk_test", "DETENT_CLOUD_ASSERTION_KEY": "A6EHv/POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg=", "ENTITLEMENT_TOKEN": "entitlement-admin-token-0123456789abcdef"}
-	config, err := readCloudConfig(path, func(name string) string { return env[name] })
+	config, err := readCloudConfig(path, clihangCloudLookup(env))
 	if err != nil {
 		t.Fatal(err)
 	}

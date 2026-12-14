@@ -2,124 +2,150 @@ package hubserver
 
 import (
 	"context"
-	"crypto/sha256"
 	"database/sql"
-	"encoding/hex"
+	"database/sql/driver"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
-	"path/filepath"
-	"runtime"
-	"strconv"
 	"strings"
 	"time"
 
-	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/labstack/echo/v4"
 
 	"github.com/digitaldrywood/detent/internal/apikey"
+	"github.com/digitaldrywood/detent/internal/artifact"
 	"github.com/digitaldrywood/detent/internal/auth"
+	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/hostedplans"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubcontent"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubrecords"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
+	"github.com/digitaldrywood/detent/internal/hubserver/leasestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/receiptstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/runnerstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/searchstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/mutation"
 	"github.com/digitaldrywood/detent/internal/operatortool"
+	"github.com/digitaldrywood/detent/internal/pgtransport"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
+	"github.com/digitaldrywood/detent/internal/tenantauth"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
-const nativeBase = "/api/v2/organizations/:organization/projects/:project"
 const nativeOrganizationIssuePath = "/api/v2/organizations/:organization/work-items/:item"
 
-type nativeScope struct {
-	duplicateSearch       *nativeDuplicateSearch
-	action                string
-	actionItem            string
-	actionTarget          string
-	actionComment         string
-	scheduledRepair       *nativeScheduledRepair
-	sourceActor           *tracker.Actor
-	organization          tracker.OrganizationID
-	project               tracker.ProjectID
-	credential            apiCredential
-	requireHostedAdmin    bool
-	importedContent       bool
-	managedRunner         string
-	managedRunnerScope    string
-	managedRunnerProjects []tracker.ProjectID
-}
-
-type nativeError struct {
-	Code            string           `json:"code"`
-	Message         string           `json:"message"`
-	CurrentRevision tracker.Revision `json:"current_revision,string,omitempty"`
-	Details         map[string]any   `json:"details,omitempty"`
-	status          int
-	publicMessage   bool
-	logAttributes   []any
-}
-
-func (e *nativeError) Error() string {
-	if e.publicMessage {
-		return e.Message
-	}
-	return e.Code
-}
-
-func nativeInvalid(message string) error {
-	return &nativeError{Code: "invalid_request", Message: message, status: http.StatusUnprocessableEntity}
-}
-
-func nativePublicInvalid(message string) error {
-	return &nativeError{Code: "invalid_request", Message: message, status: http.StatusUnprocessableEntity, publicMessage: true}
-}
-
 func nativeRejection(err error, category, field string) error {
-	var failure *nativeError
+	var failure *hubapi.NativeError
 	rejection := runnerauth.PublicationRejection{Category: category, Field: field}
 	if !errors.As(err, &failure) || failure.Code != "invalid_request" || !rejection.Valid() {
 		return err
 	}
-	result := &nativeError{Code: failure.Code, Message: rejection.DiagnosticError(), status: failure.status, Details: map[string]any{"rejection": rejection}}
+	result := &hubapi.NativeError{Code: failure.Code, Message: rejection.DiagnosticError(), Status: failure.Status, Details: map[string]any{"rejection": rejection}}
 	switch category {
 	case "event_validation", "runtime_validation", "execution_validation", "usage_validation", "owner_validation", "body_decode":
-		result.Message, result.publicMessage = failure.Message, true
+		result.Message, result.PublicMessage = failure.Message, true
 	}
 	return result
 }
 
-func nativeNotFound() error {
-	_, file, line, _ := runtime.Caller(1)
-	return &nativeError{Code: "not_found", Message: "Resource was not found", status: http.StatusNotFound, publicMessage: true, logAttributes: []any{"not_found_source", filepath.Base(file) + ":" + strconv.Itoa(line)}}
+func operatorAuthorizationCause(err error) string {
+	for _, cause := range []struct {
+		err  error
+		code string
+	}{
+		{context.DeadlineExceeded, "deadline_exceeded"},
+		{context.Canceled, "cancelled"},
+		{pgtransport.ErrOpenResults, "open_results"},
+		{pgtransport.ErrUnbound, "unbound_transaction"},
+		{pgx.ErrTxClosed, "transaction_closed"},
+		{corestore.ErrSerializationFailure, "serialization_failure"},
+		{sql.ErrConnDone, "connection_closed"},
+		{driver.ErrBadConn, "bad_connection"},
+		{accessstore.ErrDenied, "access_denied"},
+		{auth.ErrInvalidSession, "invalid_session"},
+		{auth.ErrHostedIdentity, "hosted_identity"},
+		{operatortool.ErrAccessDenied, "operator_access_denied"},
+		{sql.ErrNoRows, "not_found"},
+	} {
+		if errors.Is(err, cause.err) {
+			return cause.code
+		}
+	}
+	return "unclassified"
 }
 
-func nativeNotFoundAt(step string) error {
-	return &nativeError{Code: "not_found", Message: "Resource was not found", status: http.StatusNotFound, publicMessage: true, logAttributes: []any{"not_found_step", step}}
-}
-
-func nativeConflict(revision tracker.Revision) error {
-	return &nativeError{Code: "revision_conflict", Message: "Resource has changed", CurrentRevision: revision, status: http.StatusConflict, publicMessage: true}
-}
-
-// isNativeNotFound reports whether err is the opaque native not-found error.
-func isNativeNotFound(err error) bool {
-	var failure *nativeError
-	return errors.As(err, &failure) && failure != nil && failure.Code == "not_found"
-}
-
-func isNativeConflict(err error) bool {
-	var failure *nativeError
-	return errors.As(err, &failure) && failure != nil && failure.Code == "revision_conflict"
-}
-
-func (s *Service) nativeAPIError(c echo.Context, err error, attributes ...any) error {
-	var archive *nativeArchiveError
+func (s *Service) NativeAPIError(c echo.Context, err error, attributes ...any) error {
+	if errors.Is(err, corestore.ErrStorageUnavailable) && !errors.Is(err, mutation.ErrUncertain) {
+		return s.internalAPIError(c, "native_operation_failed", "Native operation could not be completed", err)
+	}
+	err = hubapi.FromFeatureError(err)
+	var deniedAuthorization *operatortool.AuthorizationError
+	authorizationFailure := errors.As(err, &deniedAuthorization)
+	authorizationUnavailable := errors.Is(err, tenantauth.ErrUnavailable) || auth.HostedIdentityReason(err) == auth.HostedReasonProviderInvalid
+	if authorizationUnavailable || authorizationFailure || auth.HostedIdentityReason(err) == auth.HostedReasonProviderUnavailable || errors.Is(err, operatortool.ErrProviderUnavailable) {
+		if classified := hubscope.OperatorAuthorizationError(err); !errors.Is(classified, operatortool.ErrAccessDenied) {
+			err = classified
+		}
+	}
+	if errors.Is(err, corestore.ErrSerializationFailure) {
+		message := "Database transaction was aborted; retry the request"
+		s.config.Logger.Error(message, append([]any{"error", err}, postgresErrorAttributes(err)...)...)
+		return c.JSON(http.StatusServiceUnavailable, hubapi.APIErrorResponse{Code: "service_unavailable", Message: message})
+	}
+	if errors.Is(err, receiptstore.ErrExpired) {
+		return s.NativeAPIError(c, commandResponseExpired(), attributes...)
+	}
+	if errors.Is(err, mutation.ErrUncertain) {
+		return s.RefusedAPIError(c, http.StatusConflict, "idempotency_in_progress", mutation.ErrUncertain.Error(), hubapi.APIErrorResponse{Code: "idempotency_in_progress", Message: mutation.ErrUncertain.Error()})
+	}
+	if errors.Is(err, searchstore.ErrIndexPending) {
+		return c.JSON(http.StatusServiceUnavailable, hubapi.APIErrorResponse{Code: "not_ready", Message: "Search index refresh is pending"})
+	}
+	var archive *hubapi.NativeArchiveError
 	if errors.As(err, &archive) {
 		return c.JSON(http.StatusServiceUnavailable, struct {
 			Code    string                     `json:"code"`
 			Archive *tracker.ArchiveDescriptor `json:"archive"`
 		}{"archive_" + archive.Archive.Availability, archive.Archive})
 	}
-	if errors.Is(operatorAuthorizationError(err), operatortool.ErrProviderUnavailable) {
-		return c.JSON(http.StatusServiceUnavailable, apiErrorResponse{Code: auth.HostedReasonProviderUnavailable, Message: operatortool.ErrProviderUnavailable.Error()})
+	var authorization *hubscope.OperatorAuthorizationFailure
+	if errors.As(err, &authorization) {
+		code := "service_unavailable"
+		message := authorization.Error()
+		if errors.Is(authorization, operatortool.ErrProviderUnavailable) {
+			code = auth.HostedReasonProviderUnavailable
+		} else if authorizationUnavailable {
+			message = "Authorization is temporarily unavailable"
+		}
+		cause := authorization.Cause
+		if deniedAuthorization != nil && deniedAuthorization.Cause != nil {
+			cause = deniedAuthorization.Cause
+		}
+		step := "native_authorization"
+		var lookup *accessstore.LookupError
+		if errors.As(cause, &lookup) {
+			step, cause = lookup.Step, lookup.Cause
+		}
+		causeClass := cause
+		for errors.Unwrap(causeClass) != nil {
+			causeClass = errors.Unwrap(causeClass)
+		}
+		scope := hubscope.NativeRequestScope(c)
+		attrs := []any{"error", authorization, "authorization_cause", operatorAuthorizationCause(cause), "authorization_step", step, "cause_class", fmt.Sprintf("%T", causeClass),
+			"method", c.Request().Method, "route", c.Path(), "organization_id", string(scope.Organization), "project_id", string(scope.Project)}
+		if deniedAuthorization != nil {
+			attrs = append(attrs, "authorization_stage", deniedAuthorization.Stage)
+		}
+		attrs = append(attrs, attributes...)
+		attrs = append(attrs, postgresErrorAttributes(cause)...)
+		s.config.Logger.Error("operator authorization unavailable", attrs...)
+		return c.JSON(http.StatusServiceUnavailable, hubapi.APIErrorResponse{Code: code, Message: message})
 	}
 	var export *operatortool.WorkBulkExportItemError
 	if errors.As(err, &export) {
@@ -128,47 +154,59 @@ func (s *Service) nativeAPIError(c echo.Context, err error, attributes ...any) e
 	}
 	var refusal *apikey.Refusal
 	if errors.As(err, &refusal) {
-		return s.refusedAPIError(c, http.StatusForbidden, refusal.Code, refusal.Message, refusal)
+		return s.RefusedAPIError(c, http.StatusForbidden, refusal.Code, refusal.Message, refusal)
 	}
 	if errors.Is(err, operatortool.ErrAccessDenied) {
 		message := operatortool.ErrAccessDenied.Error()
-		return s.refusedAPIError(c, http.StatusForbidden, "access_denied", message, apiErrorResponse{Code: "access_denied", Message: message})
+		var denied *operatortool.AuthorizationError
+		if errors.As(err, &denied) {
+			attributes = append(attributes, "authorization_stage", denied.Stage, "authorization_cause", operatorAuthorizationCause(denied.Cause), "cause_class", fmt.Sprintf("%T", denied.Cause), "principal_id", denied.PrincipalID, "authorization_organization_id", denied.OrganizationID, "authorization_project_id", denied.ProjectID)
+		}
+		return s.RefusedAPIError(c, http.StatusForbidden, "access_denied", message, hubapi.APIErrorResponse{Code: "access_denied", Message: message}, attributes...)
 	}
-	if errors.Is(err, auth.ErrHostedIdentity) || errors.Is(err, auth.ErrInvalidSession) {
-		return s.refusedAPIError(c, http.StatusForbidden, "access_denied", "Access is no longer available", apiErrorResponse{Code: "access_denied", Message: "Access is no longer available"})
+	if errors.Is(err, accessstore.ErrDenied) || errors.Is(err, auth.ErrHostedIdentity) || errors.Is(err, auth.ErrInvalidSession) {
+		return s.RefusedAPIError(c, http.StatusForbidden, "access_denied", "Access is no longer available", hubapi.APIErrorResponse{Code: "access_denied", Message: "Access is no longer available"}, append(attributes, "authorization_cause", operatorAuthorizationCause(err), "hosted_reason", auth.HostedIdentityReason(err))...)
 	}
-	var limit *hostedLimitError
+	var limit *hostedplans.LimitError
 	if errors.As(err, &limit) {
-		return s.refusedAPIError(c, http.StatusTooManyRequests, "allowance_exhausted", limit.Error(), struct {
+		return s.RefusedAPIError(c, http.StatusTooManyRequests, "allowance_exhausted", limit.Error(), struct {
 			Code    string `json:"code"`
 			Message string `json:"message"`
-			*hostedLimitError
+			*hostedplans.LimitError
 		}{"allowance_exhausted", limit.Error(), limit})
 	}
-	var failure *nativeError
+	var failure *hubapi.NativeError
+	if errors.Is(err, artifact.ErrStorage) {
+		message := "Immutable content storage is unavailable; retry when storage is restored"
+		if errors.Is(err, hubcontent.ErrContentStorageUnconfigured) {
+			message = "Immutable content storage is not configured; configure object storage to persist payloads"
+		}
+		failure = &hubapi.NativeError{Code: "storage_unreachable", Message: message, Status: http.StatusServiceUnavailable, PublicMessage: true}
+		return s.RefusedAPIError(c, failure.Status, failure.Code, failure.Message, failure, attributes...)
+	}
 	if errors.As(err, &failure) {
-		attributes = append(attributes, failure.logAttributes...)
+		attributes = append(attributes, failure.LogAttributes...)
 		message := failure.Message
-		if failure.status >= http.StatusBadRequest && failure.status < http.StatusInternalServerError && !failure.publicMessage && failure.Code != "checkout_unavailable" {
-			message = http.StatusText(failure.status) + ": " + strings.ReplaceAll(failure.Code, "_", " ")
+		if failure.Status >= http.StatusBadRequest && failure.Status < http.StatusInternalServerError && !failure.PublicMessage && failure.Code != "checkout_unavailable" {
+			message = http.StatusText(failure.Status) + ": " + strings.ReplaceAll(failure.Code, "_", " ")
 			if rejection, ok := failure.Details["rejection"].(runnerauth.PublicationRejection); ok && rejection.Valid() {
 				message = rejection.DiagnosticError()
 			}
 		}
-		if s.config.Hosted != nil && !failure.publicMessage {
-			if failure.status >= http.StatusInternalServerError && failure.Code != "checkout_unavailable" {
+		if s.config.Hosted != nil && !failure.PublicMessage {
+			if failure.Status >= http.StatusInternalServerError && failure.Code != "checkout_unavailable" {
 				message = "The requested operation is unavailable"
 			}
-			return s.refusedAPIError(c, failure.status, failure.Code, message, &nativeError{Code: failure.Code, Message: message, CurrentRevision: failure.CurrentRevision, Details: failure.Details, status: failure.status}, attributes...)
+			return s.RefusedAPIError(hubapi.WithRetryAfter(c, failure), failure.Status, failure.Code, message, &hubapi.NativeError{Code: failure.Code, Message: message, CurrentRevision: failure.CurrentRevision, Details: failure.Details, Status: failure.Status}, attributes...)
 		}
-		return s.refusedAPIError(c, failure.status, failure.Code, message, failure, attributes...)
+		return s.RefusedAPIError(hubapi.WithRetryAfter(c, failure), failure.Status, failure.Code, message, failure, attributes...)
 	}
 	var conflict *operatortool.ConflictError
 	if errors.As(err, &conflict) {
-		return s.refusedAPIError(c, http.StatusConflict, conflict.Code, conflict.Message, conflict)
+		return s.RefusedAPIError(c, http.StatusConflict, conflict.Code, conflict.Message, conflict)
 	}
-	if errors.Is(err, sql.ErrNoRows) {
-		return s.nativeAPIError(c, nativeNotFound(), "not_found_cause", err.Error())
+	if errors.Is(err, corestore.ErrNotFound) || errors.Is(err, sql.ErrNoRows) {
+		return s.NativeAPIError(c, hubapi.NativeNotFound(), "not_found_cause", err.Error())
 	}
 	if errors.Is(err, tracker.ErrInvalidClaimRequest) || errors.Is(err, tracker.ErrInvalidLeaseRequest) || errors.Is(err, tracker.ErrInvalidWorkEvent) || errors.Is(err, tracker.ErrInvalidCandidateQuery) {
 		return s.trackerAPIError(c, err)
@@ -178,47 +216,82 @@ func (s *Service) nativeAPIError(c echo.Context, err error, attributes ...any) e
 	}
 	var request *operatortool.RequestError
 	if errors.As(err, &request) {
-		return s.refusedAPIError(c, http.StatusUnprocessableEntity, request.Code, request.Message, request)
+		return s.RefusedAPIError(c, http.StatusUnprocessableEntity, request.Code, request.Message, request)
+	}
+	if errors.Is(err, corestore.ErrRevisionConflict) || errors.Is(err, leasestore.ErrAttemptConflict) || errors.Is(err, runnerstore.ErrStaleObservation) {
+		return s.NativeAPIError(c, hubapi.NativeConflict(0), attributes...)
+	}
+	if errors.Is(err, mutation.ErrConflict) {
+		return s.NativeAPIError(c, &hubapi.NativeError{Code: "idempotency_conflict", Message: "Request was already used with different content", Status: http.StatusConflict, PublicMessage: true}, attributes...)
+	}
+	var mismatch *hubrecords.NativeAttemptIdentityMismatch
+	if errors.As(err, &mismatch) {
+		attrs := []any{"error", err, "attempt_id", mismatch.AttemptID, "work_item_id", mismatch.WorkItemID, "identity_field", mismatch.Field}
+		if mismatch.Values != nil {
+			attrs = append(attrs, "expected_value", mismatch.Values.Expected, "actual_value", mismatch.Values.Actual)
+		}
+		if mismatch.Field == "updated_at" {
+			attrs = append(attrs, "timestamp_unit", "microseconds")
+		}
+		s.config.Logger.Error("Native operation could not be completed", attrs...)
+		return c.JSON(http.StatusInternalServerError, hubapi.APIErrorResponse{Code: "native_operation_failed", Message: "Native operation could not be completed"})
 	}
 	return s.internalAPIError(c, "native_operation_failed", "Native operation could not be completed", err)
 }
 
 func (s *Service) registerNativeRoutes(e *echo.Echo) {
 	s.registerOnboardingRoutes(e)
-	e.POST(nativeBase+"/local-board-import", s.importLocalBoard, s.requireNativeScope(apiScopeOperator))
+	e.POST(hubapi.NativeBase+"/local-board-import", s.importLocalBoard, s.RequireNativeScope(hubapi.APIScopeOperator))
 	s.registerArtifactRoutes(e)
 	s.registerReleaseAuditRoutes(e)
 	s.registerCloudAttachmentRoutes(e)
 	s.registerAttemptDiffBodyRoutes(e)
 	s.registerIntegrationRoutes(e)
 	s.registerChangeRoutes(e)
-	read := s.requireNativeScope(apiScopeWorker, apiScopeOperator)
-	e.GET(nativeBase+"/health/findings", s.getHealthFindings, read)
-	e.GET(nativeBase+"/runner-diagnostics", s.getRunnerProjectDiagnostics, read)
-	write := s.requireNativeScope(apiScopeWorker, apiScopeOperator)
+	s.registerBudgetOverrideRoutes(e)
+	s.registerConfigurationRankRoutes(e)
+	read := s.RequireNativeScope(hubapi.APIScopeWorker, hubapi.APIScopeOperator)
+	e.GET(hubapi.NativeBase+"/runner-spend", s.getRunnerSpend, read)
+	e.POST(hubapi.NativeBase+"/work-items/:item/attempts/:attempt/token-accounting", s.accountRunnerUsage, s.RequireNativeScope(hubapi.APIScopeOperator))
+	e.GET(hubapi.NativeBase+"/security-audits/evidence", s.getAuditEvidence, read)
+	e.GET(hubapi.NativeBase+"/security-audits/:session/dispositions", s.getAuditDispositions, read)
+	e.GET(hubapi.NativeBase+"/runner-model-quantiles", s.getRunnerModelQuantiles, read)
+	e.GET(hubapi.NativeBase+"/health/findings", s.getHealthFindings, read)
+	e.GET(hubapi.NativeBase+"/runner-diagnostics", s.getRunnerProjectDiagnostics, read)
+	write := s.RequireNativeScope(hubapi.APIScopeWorker, hubapi.APIScopeOperator)
+	e.POST(hubapi.NativeBase+"/security-audits/dispositions", s.postAuditDisposition, write)
 	admin := s.requireInstanceAdmin()
 	policyAdmin := admin
 	if s.config.Hosted != nil {
 		policyAdmin = s.requireOnboardingAdmin()
 	}
-	worker := s.requireNativeScope(apiScopeWorker)
-	e.GET(nativeBase+"/policy", s.getProjectPolicy, s.requireNativeScope(apiScopeWorker, apiScopeOperator, apiScopeAdmin))
-	e.PUT(nativeBase+"/policy", s.approveProjectPolicy, policyAdmin)
-	e.DELETE(nativeBase+"/policy", s.revokeProjectPolicy, policyAdmin)
-	e.POST(nativeBase+"/policy/observed", s.observeProjectPolicy, worker)
-	e.GET("/api/v2/capabilities", s.nativeCapabilities, s.requireAPIScope(apiScopeWorker, apiScopeOperator))
-	e.GET("/api/v2/organizations", s.nativeOrganizations, admin)
+	worker := s.RequireNativeScope(hubapi.APIScopeWorker)
+	e.GET(hubapi.NativeBase+"/runner-sessions/:session", s.getRunnerSession, read)
+	e.GET(hubapi.NativeBase+"/runner-sessions/:session/history/:revision", s.getRunnerSessionHistory, read)
+	e.GET(hubapi.NativeBase+"/runner-processes", s.getRunnerSessionProcesses, worker)
+	e.POST(hubapi.NativeBase+"/runner-sessions/find", s.findRunnerSession, read)
+	e.POST(hubapi.NativeBase+"/runner-sessions", s.mutateRunnerSession, worker)
+	e.GET(hubapi.NativeBase+"/policy", s.getProjectPolicy, s.RequireNativeScope(hubapi.APIScopeWorker, hubapi.APIScopeOperator, hubapi.APIScopeAdmin))
+	e.PUT(hubapi.NativeBase+"/policy", s.approveProjectPolicy, policyAdmin)
+	e.DELETE(hubapi.NativeBase+"/policy", s.revokeProjectPolicy, policyAdmin)
+	e.POST(hubapi.NativeBase+"/policy/observed", s.observeProjectPolicy, worker)
+	e.GET("/api/v2/capabilities", s.nativeCapabilities, s.requireAPIScope(hubapi.APIScopeWorker, hubapi.APIScopeOperator))
+	organizationRead := s.requireAPIScope(hubapi.APIScopeAdmin)
+	if s.config.Hosted == nil {
+		organizationRead = admin
+	}
+	e.GET("/api/v2/organizations", s.nativeOrganizations, organizationRead)
 	e.POST("/api/v2/organizations", s.createNativeOrganization, admin)
 	if s.config.Hosted != nil {
 		e.POST("/api/v2/organizations/:organization/projects", s.createHostedProjectJSON, admin)
-		e.DELETE(nativeBase, s.deleteCloudProject, s.requireOnboardingAdmin())
+		e.DELETE(hubapi.NativeBase, s.deleteCloudProject, s.requireOnboardingAdmin())
 	} else {
 		e.POST("/api/v2/organizations/:organization/projects", s.createNativeProject, admin)
 	}
 	e.POST("/api/v2/tokens/:id/grants", s.grantNativeToken, admin)
-	e.GET(nativeBase, s.getNativeProject, read)
-	e.PATCH(nativeBase, s.renameProject, s.requireNativeScope(apiScopeOperator, apiScopeAdmin))
-	e.PUT(nativeBase+"/icon", s.setProjectIcon, s.requireNativeScope(apiScopeOperator, apiScopeAdmin))
+	e.GET(hubapi.NativeBase, s.getNativeProject, read)
+	e.PATCH(hubapi.NativeBase, s.renameProject, s.RequireNativeScope(hubapi.APIScopeOperator, hubapi.APIScopeAdmin))
+	e.PUT(hubapi.NativeBase+"/icon", s.setProjectIcon, s.RequireNativeScope(hubapi.APIScopeOperator, hubapi.APIScopeAdmin))
 	if s.config.Hosted == nil {
 		organization := s.requireConversationOrganization()
 		e.GET(hostedOrganizationBase+"/logo", s.getOrganizationLogo, organization)
@@ -226,81 +299,94 @@ func (s *Service) registerNativeRoutes(e *echo.Echo) {
 		e.GET(hostedOrganizationBase+"/attachment-metadata/:attachment", s.getOrganizationLogoAttachment, organization)
 		e.GET(hostedOrganizationBase+"/logo-metadata", s.getCurrentOrganizationLogoAttachment, organization)
 	}
-	e.GET(nativeBase+"/labels", s.listNativeLabels, read)
-	e.GET(nativeBase+"/work-items", s.listNativeIssues, read)
-	e.GET(nativeBase+"/work-items/export", s.exportNativeWorkItems, read)
-	e.POST(nativeBase+"/work-items", s.createNativeIssue, write)
+	s.registerNativeLabelRoutes(e, read)
+	e.GET(hubapi.NativeBase+"/work-items", s.listNativeIssues, read)
+	e.GET(hubapi.NativeBase+"/board/counts", s.boardModelCounts, read)
+	e.GET(hubapi.NativeBase+"/board/status", s.boardModelStatus, read)
+	e.GET(hubapi.NativeBase+"/work-items/export", s.exportNativeWorkItems, read)
+	e.POST(hubapi.NativeBase+"/work-items", s.createNativeIssue, write)
+	e.POST(hubapi.NativeBase+"/scheduled-ci-decisions", s.classifyScheduledFailure, s.RequireNativeScope(hubapi.APIScopeOperator))
 	e.GET(nativeOrganizationIssuePath, s.getNativeIssue, read)
-	e.GET(nativeBase+"/work-items/:item", s.getNativeIssue, read)
-	e.PATCH(nativeBase+"/work-items/:item", s.updateNativeIssue, write)
-	e.POST(nativeBase+"/work-items/:item/archive", s.archiveNativeIssue, write)
-	e.POST(nativeBase+"/work-items/:item/restore", s.restoreNativeIssue, write)
-	e.POST(nativeBase+"/work-items/:item/source-intake", s.intakeLinkedIssue, worker)
-	e.POST(nativeBase+"/work-items/:item/workflow", s.transitionNativeIssue, write)
-	e.POST(nativeBase+"/work-items/:item/verification", s.verifyNativeIssue, write)
-	e.POST(nativeBase+"/work-items/:item/dependencies", s.changeNativeDependency, write)
-	e.POST(nativeBase+"/work-items/:item/dependency-reasons", s.updateNativeDependencyReason, write)
-	e.GET(nativeBase+"/work-items/:item/comments", s.listNativeComments, read)
-	e.POST(nativeBase+"/work-items/:item/comments", s.createNativeComment, write)
-	e.PATCH(nativeBase+"/work-items/:item/comments/:comment", s.updateNativeComment, write)
-	e.GET(nativeBase+"/work-items/:item/history", s.listNativeHistory, read)
-	e.GET(nativeBase+"/work-items/:item/runtime", s.getNativeRuntime, read)
-	e.GET(nativeBase+"/work-items/:item/explanation", s.getNativeExplanation, read)
-	e.GET(nativeBase+"/work-items/:item/source-recovery", s.getNativeSourceRecovery, read)
-	e.POST(nativeBase+"/work-items/:item/source-recovery", s.transferNativeSource, write)
-	e.GET(nativeBase+"/work-items/:item/runtime/github-timings", s.getNativeGitHubTimings, read)
-	e.GET(nativeBase+"/work-items/:item/attempts", s.listNativeAttempts, read)
-	e.GET(nativeBase+"/work-items/:item/attempts/:attempt", s.getNativeAttempt, read)
-	e.GET(nativeBase+"/work-items/:item/versions/:revision", s.getNativeVersion, read)
-	e.GET(nativeBase+"/work-items/:item/comments/:comment/versions/:revision", s.getNativeVersion, read)
-	e.POST(nativeBase+"/claims", s.claimNativeIssue, worker)
-	e.POST(nativeBase+"/claims/preview", s.previewProviderCandidates, worker)
-	e.GET(nativeBase+"/claims/wait", s.waitNativeCandidates, worker)
-	e.POST(nativeBase+"/leases/:lease/renew", s.renewNativeLease, worker)
-	e.POST(nativeBase+"/leases/:lease/release", s.releaseNativeLease, worker)
-	e.POST(nativeBase+"/machines/register", s.registerNativeMachine, worker)
-	e.POST(nativeBase+"/work-items/:item/events", s.appendNativeRunEvent, worker)
+	e.GET(hubapi.NativeBase+"/work-items/:item", s.getNativeIssue, read)
+	e.PATCH(hubapi.NativeBase+"/work-items/:item", s.updateNativeIssue, write)
+	e.POST(hubapi.NativeBase+"/work-items/:item/archive", s.archiveNativeIssue, write)
+	e.POST(hubapi.NativeBase+"/work-items/:item/restore", s.restoreNativeIssue, write)
+	e.POST(hubapi.NativeBase+"/work-items/:item/source-intake", s.intakeLinkedIssue, write)
+	e.POST(hubapi.NativeBase+"/work-items/:item/workflow", s.transitionNativeIssue, write)
+	e.POST(hubapi.NativeBase+"/work-items/:item/verification", s.verifyNativeIssue, write)
+	e.POST(hubapi.NativeBase+"/work-items/:item/dependencies", s.changeNativeDependency, write)
+	e.POST(hubapi.NativeBase+"/work-items/:item/dependency-reasons", s.updateNativeDependencyReason, write)
+	e.GET(hubapi.NativeBase+"/work-items/:item/comments", s.listNativeComments, read)
+	e.POST(hubapi.NativeBase+"/work-items/:item/comments", s.createNativeComment, write)
+	e.PATCH(hubapi.NativeBase+"/work-items/:item/comments/:comment", s.updateNativeComment, write)
+	e.GET(hubapi.NativeBase+"/work-items/:item/history", s.listNativeHistory, read)
+	e.GET(hubapi.NativeBase+"/work-items/:item/runtime", s.getNativeRuntime, read)
+	e.GET(hubapi.NativeBase+"/work-items/:item/progress", s.getNativeProgress, read)
+	e.POST(hubapi.NativeBase+"/work-items/:item/progress", s.publishNativeProgress, worker)
+	e.GET(hubapi.NativeBase+"/work-items/:item/phases", s.getNativePhaseReceipts, read)
+	e.POST(hubapi.NativeBase+"/work-items/:item/phases", s.publishNativePhaseReceipt, worker)
+	e.GET(hubapi.NativeBase+"/work-items/:item/explanation", s.getNativeExplanation, read)
+	e.GET(hubapi.NativeBase+"/work-items/:item/source-recovery", s.getNativeSourceRecovery, read)
+	e.POST(hubapi.NativeBase+"/work-items/:item/source-recovery", s.transferNativeSource, write)
+	e.GET(hubapi.NativeBase+"/work-items/:item/runtime/github-timings", s.getNativeGitHubTimings, read)
+	e.GET(hubapi.NativeBase+"/work-items/:item/attempts", s.listNativeAttempts, read)
+	e.GET(hubapi.NativeBase+"/work-items/:item/attempts/:attempt", s.getNativeAttempt, read)
+	e.GET(hubapi.NativeBase+"/work-items/:item/versions/:revision", s.getNativeVersion, read)
+	e.GET(hubapi.NativeBase+"/work-items/:item/comments/:comment/versions/:revision", s.getNativeVersion, read)
+	e.POST(hubapi.NativeBase+"/claims", s.claimNativeIssue, worker)
+	e.POST(hubapi.NativeBase+"/claims/preview", s.previewProviderCandidates, worker)
+	e.GET(hubapi.NativeBase+"/claims/wait", s.waitNativeCandidates, worker)
+	e.POST(hubapi.NativeBase+"/leases/:lease/renew", s.renewNativeLease, worker)
+	e.POST(hubapi.NativeBase+"/leases/:lease/release", s.releaseNativeLease, worker)
+	e.POST(hubapi.NativeBase+"/machines/register", s.registerNativeMachine, worker)
+	e.POST(hubapi.NativeBase+"/work-items/:item/events", s.appendNativeRunEvent, worker)
+	e.POST(hubapi.NativeBase+"/go-test-receipts/attestations", s.attestGoTestReceipts, worker)
+	e.GET(hubapi.NativeBase+"/go-test-receipts", s.lookupGoTestReceipts, worker)
+	e.POST(hubapi.NativeBase+"/go-test-receipts", s.recordGoTestReceipt, worker)
+	e.POST(hubapi.NativeBase+"/check-jobs", s.submitRemoteCheckJob, worker)
+	e.POST(hubapi.NativeBase+"/check-jobs/claim", s.claimRemoteCheckJob, worker)
+	e.GET(hubapi.NativeBase+"/check-jobs/:job", s.getRemoteCheckJob, read)
+	e.POST(hubapi.NativeBase+"/check-jobs/:job/renew", s.renewRemoteCheckJob, worker)
+	e.POST(hubapi.NativeBase+"/check-jobs/:job/complete", s.completeRemoteCheckJob, worker)
+	e.POST(hubapi.NativeBase+"/check-jobs/:job/cancel", s.cancelRemoteCheckJob, worker)
 	// Stored attempt diffs and the pull request panel.
 	// The diff write is a worker endpoint fenced by the
 	// producer's lease; every read follows the issue's read rule.
-	e.POST(nativeBase+"/attempts/:attempt/diff", s.postAttemptDiff, worker)
-	e.POST(nativeBase+"/attempts/:attempt/diff/check", s.checkAttemptDiff, worker)
-	e.GET(nativeBase+"/attempts/:attempt/diff", s.getAttemptDiff, read)
-	e.GET(nativeBase+"/work-items/:item/diff", s.getWorkItemDiff, read)
-	e.GET(nativeBase+"/work-items/:item/pull-requests", s.listWorkItemPullRequests, read)
-	e.POST(nativeBase+"/work-items/:item/release-pick", s.associateReleasePick, write)
-	e.GET(nativeBase+"/work-items/:item/release-pick", s.getReleaseDeliveryStatus, read)
-	e.POST(nativeBase+"/work-items/:item/release-pick/publication", s.publishReleasePick, write)
-	// Workspace sessions. The reads follow the
-	// issue's read rule; the writes need write on the project, and a
-	// terminal in requires needs the grant's runners flag on top.
-	e.POST(nativeBase+"/workspaces", s.createWorkspace, write)
-	e.GET(nativeBase+"/workspaces", s.listWorkspaces, read)
-	e.GET(nativeBase+"/workspaces/:workspace", s.getWorkspace, read)
-	e.DELETE(nativeBase+"/workspaces/:workspace", s.deleteWorkspace, write)
-	e.GET(nativeBase+"/work-items/:item/workspace", s.workspaceForWorkItem, worker)
-	e.POST(nativeBase+"/workspaces/:workspace/relay-tickets", s.mintWorkspaceRelayTicket, read)
-	e.GET(nativeBase+"/workspaces/:workspace/relay", s.openWorkspaceRelay, read)
-	e.GET(nativeBase+"/workspaces/:workspace/worker/relay", s.openWorkspaceWorkerRelay, worker)
-	e.POST(nativeBase+"/workspaces/:workspace/worker/bind", s.bindWorkspaceWorker, worker)
-	e.POST(nativeBase+"/workspaces/:workspace/worker/heartbeat", s.heartbeatWorkspaceWorker, worker)
-	e.POST(nativeBase+"/workspaces/:workspace/worker/unbind", s.unbindWorkspaceWorker, worker)
-	e.POST(nativeBase+"/workspaces/:workspace/worker/action-runs", s.reportWorkspaceActionRun, worker)
-	e.GET(nativeBase+"/actions", s.listProjectActions, read)
-	e.POST(nativeBase+"/actions", s.createProjectAction, write)
-	e.PATCH(nativeBase+"/actions/:action", s.patchProjectAction, write)
-	e.DELETE(nativeBase+"/actions/:action", s.deleteProjectAction, write)
-	e.GET(nativeBase+"/actions/:action/runs", s.listProjectActionRuns, read)
-	e.POST(nativeBase+"/actions/:action/runs", s.createProjectActionRun, write)
-	e.GET(nativeBase+"/actions/:action/runs/:run", s.getProjectActionRun, read)
-	e.GET(nativeBase+"/actions/:action/runs/:run/output", s.getProjectActionRunOutput, read)
+	e.POST(hubapi.NativeBase+"/attempts/:attempt/diff", s.postAttemptDiff, worker)
+	e.POST(hubapi.NativeBase+"/attempts/:attempt/diff/check", s.checkAttemptDiff, worker)
+	e.GET(hubapi.NativeBase+"/attempts/:attempt/diff", s.getAttemptDiff, read)
+	e.GET(hubapi.NativeBase+"/work-items/:item/diff", s.getWorkItemDiff, read)
+	e.GET(hubapi.NativeBase+"/work-items/:item/pull-requests", s.listWorkItemPullRequests, read)
+	e.POST(hubapi.NativeBase+"/work-items/:item/release-pick", s.associateReleasePick, write)
+	e.GET(hubapi.NativeBase+"/work-items/:item/release-pick", s.getReleaseDeliveryStatus, read)
+	e.POST(hubapi.NativeBase+"/work-items/:item/release-pick/publication", s.publishReleasePick, write)
+	e.GET(hubapi.NativeBase+"/workspaces", s.listWorkspaces, read)
+	e.GET(hubapi.NativeBase+"/workspaces/:workspace", s.getWorkspace, read)
+	e.GET(hubapi.NativeBase+"/work-items/:item/workspace", s.workspaceForWorkItem, worker)
+	e.POST(hubapi.NativeBase+"/workspaces/:workspace/worker/bind", s.bindWorkspaceWorker, worker)
+	e.POST(hubapi.NativeBase+"/workspaces/:workspace/worker/heartbeat", s.heartbeatWorkspaceWorker, worker)
+	e.POST(hubapi.NativeBase+"/workspaces/:workspace/worker/unbind", s.unbindWorkspaceWorker, worker)
+	e.POST(hubapi.NativeBase+"/workspaces", s.createWorkspace, write)
+	e.DELETE(hubapi.NativeBase+"/workspaces/:workspace", s.deleteWorkspace, write)
+	e.POST(hubapi.NativeBase+"/workspaces/:workspace/relay-tickets", s.mintWorkspaceRelayTicket, read)
+	e.GET(hubapi.NativeBase+"/workspaces/:workspace/relay", s.openWorkspaceRelay, read)
+	e.GET(hubapi.NativeBase+"/workspaces/:workspace/worker/relay", s.openWorkspaceWorkerRelay, worker)
+	e.POST(hubapi.NativeBase+"/workspaces/:workspace/worker/action-runs", s.reportWorkspaceActionRun, worker)
+	e.GET(hubapi.NativeBase+"/actions", s.listProjectActions, read)
+	e.POST(hubapi.NativeBase+"/actions", s.createProjectAction, write)
+	e.PATCH(hubapi.NativeBase+"/actions/:action", s.patchProjectAction, write)
+	e.DELETE(hubapi.NativeBase+"/actions/:action", s.deleteProjectAction, write)
+	e.GET(hubapi.NativeBase+"/actions/:action/runs", s.listProjectActionRuns, read)
+	e.POST(hubapi.NativeBase+"/actions/:action/runs", s.createProjectActionRun, write)
+	e.GET(hubapi.NativeBase+"/actions/:action/runs/:run", s.getProjectActionRun, read)
+	e.GET(hubapi.NativeBase+"/actions/:action/runs/:run/output", s.getProjectActionRunOutput, read)
 	// Terminal recordings. They are mounted under the
 	// project's read scope like everything else, and then narrowed again by the
 	// handler: a recording's audience is the person who ran it plus owners and
 	// admins, and a user-isolation recording's is owners alone, which is
 	// narrower than any scope the router can express.
-	e.GET(nativeBase+"/workspaces/:workspace/terminal-recordings", s.listWorkspaceTerminalRecordings, read)
-	e.GET(nativeBase+"/workspaces/:workspace/terminal-recordings/:recording", s.getWorkspaceTerminalRecording, read)
+	e.GET(hubapi.NativeBase+"/workspaces/:workspace/terminal-recordings", s.listWorkspaceTerminalRecordings, read)
+	e.GET(hubapi.NativeBase+"/workspaces/:workspace/terminal-recordings/:recording", s.getWorkspaceTerminalRecording, read)
 }
 
 func (s *Service) requireInstanceAdmin() echo.MiddlewareFunc {
@@ -308,409 +394,155 @@ func (s *Service) requireInstanceAdmin() echo.MiddlewareFunc {
 		if s.config.Hosted != nil {
 			return s.requireHostedAdministration(next)
 		}
-		return s.requireAPIScope(apiScopeAdmin)(func(c echo.Context) error {
-			credential, ok := c.Get("hub_api_credential").(apiCredential)
+		return s.requireAPIScope(hubapi.APIScopeAdmin)(func(c echo.Context) error {
+			credential, ok := c.Get("hub_api_credential").(hubapi.APICredential)
 			if !ok || credential.NativeOnly {
-				return s.refusedAPIError(c, http.StatusForbidden, "insufficient_scope", "Instance administrator is required", apiErrorResponse{Code: "insufficient_scope", Message: "Instance administrator is required"})
+				return s.RefusedAPIError(c, http.StatusForbidden, "insufficient_scope", "Instance administrator is required", hubapi.APIErrorResponse{Code: "insufficient_scope", Message: "Instance administrator is required"})
 			}
 			return next(c)
 		})
 	}
 }
 
-func (s *Service) requireNativeScope(roles ...apiScope) echo.MiddlewareFunc {
-	return func(next echo.HandlerFunc) echo.HandlerFunc {
-		return s.requireAPIScope(roles...)(func(c echo.Context) error {
-			readCtx, cancelRead := context.WithTimeout(c.Request().Context(), hubReadTimeout)
-			defer cancelRead()
-			credential, ok := c.Get("hub_api_credential").(apiCredential)
-			if !ok {
-				return s.nativeAPIError(c, nativeNotFound())
-			}
-			scope := nativeScope{organization: tracker.OrganizationID(c.Param("organization")), project: tracker.ProjectID(c.Param("project")), credential: credential}
-			if c.Path() == nativeOrganizationIssuePath {
-				err := s.database.auth().QueryRowContext(readCtx, "SELECT project_id FROM issues WHERE organization_id = ? AND native_id = ?", scope.organization, c.Param("item")).Scan(&scope.project)
-				if err != nil {
-					return s.nativeAPIError(c, err)
-				}
-			}
-			runnerHeartbeat := c.Path() == nativeBase+"/machines/:machine/heartbeat" && credential.Runner.RunnerID != ""
-			if runnerHeartbeat {
-				if credential.Runner.OrganizationID != scope.organization {
-					return s.nativeAPIError(c, nativeNotFound())
-				}
-			} else {
-				write := !hostedReadRequest(c) && !artifactReadGrantRequest(c) && !relayTicketRequest(c)
-				if write && credential.HostedRole == "reporter" {
-					switch c.Request().Method + " " + c.Path() {
-					case "POST " + nativeBase + "/release-audits":
-						return s.nativeAPIError(c, nativeNotFound())
-					case "PATCH " + nativeBase + "/work-items/:item":
-						scope.action = operatortool.EditItem
-					case "POST " + nativeBase + "/work-items":
-						scope.action = operatortool.FileIssue
-					case "POST " + nativeBase + "/work-items/:item/comments":
-						scope.action = operatortool.AddComment
-					case "PATCH " + nativeBase + "/work-items/:item/comments/:comment":
-						scope.action = operatortool.EditComment
-					case "POST " + nativeBase + "/work-items/:item/workflow":
-						scope.action = operatortool.MoveItem
-					case "POST " + nativeBase + "/work-items/:item/test-items":
-					case "POST " + nativeBase + "/work-items/:item/verification":
-						scope.action = operatortool.VerifyFix
-					case "POST " + attachmentMetadataBase, "POST " + attachmentMetadataBase + "/check":
-						scope.action = operatortool.UploadAttachment
-					case "POST " + attachmentMetadataBase + "/:attachment/reference":
-						scope.action = operatortool.ReferenceAttachment
-					}
-					if !hostedRoleAllows(credential.HostedRole, apikey.ScopeWrite, scope.action) {
-						return s.nativeAPIError(c, operatortool.ErrAccessDenied)
-					}
-				}
-				if err := s.requireHostedProject(readCtx, s.database.auth(), scope, write); err != nil {
-					return s.nativeAPIError(c, err)
-				}
-				if err := s.database.authorizeNativeProject(readCtx, scope); err != nil {
-					return s.nativeAPIError(c, err)
-				}
-			}
-			if item := c.Param("item"); item != "" {
-				if err := requireReporterItem(readCtx, s.database.reader, scope, item); err != nil {
-					return s.nativeAPIError(c, err)
-				}
-			}
-			c.Set("native_scope", scope)
-			if c.Request().Method == http.MethodGet {
-				ctx := s.archiveRequestContext(c, scope)
-				c.SetRequest(c.Request().WithContext(ctx))
-			}
-			c.Response().Header().Set("Cache-Control", "no-store")
-			if credential.Hosted != nil {
-				if err := s.hostedAudit(c.Request().Context(), credential.Hosted, "action", c.Request().Method+" "+c.Path(), string(scope.project), 0); err != nil {
-					return s.nativeAPIError(c, err)
-				}
-			}
-			return next(c)
-		})
-	}
+func (s *Service) RequireNativeScope(roles ...hubapi.APIScope) echo.MiddlewareFunc {
+	return s.requireHubauthNative(roles...)
 }
 
-func (d *database) authorizeNativeProject(ctx context.Context, scope nativeScope) error {
-	return authorizeNativeProject(ctx, d.auth(), scope)
+func (s *Service) resolveNativeRequestScope(readCtx context.Context, c echo.Context) error {
+	return s.resolveHubauthNativeScope(readCtx, c)
 }
 
-func authorizeNativeProject(ctx context.Context, db nativeQueryer, scope nativeScope) error {
-	if scope.credential.Runner.RunnerID != "" && scope.credential.Runner.OrganizationID != scope.organization {
-		return nativeNotFound()
+func authorizeNativeProject(ctx context.Context, d *database, scope hubscope.NativeScope) error {
+	if d.postgres == nil {
+		return hubapi.NativeNotFound()
 	}
-	var count int
-	query := "SELECT count(*) FROM projects WHERE organization_id = ? AND id = ?"
-	args := []any{scope.organization, scope.project}
-	condition, grantArgs := scope.credential.projectGrantSQL("projects.organization_id", "projects.id")
-	query += " AND (" + condition + ")"
-	args = append(args, grantArgs...)
-	if err := db.QueryRowContext(ctx, query, args...).Scan(&count); err != nil {
-		return err
-	}
-	if count != 1 {
-		return nativeNotFound()
-	}
-	return nil
-}
-
-func nativeRequestScope(c echo.Context) nativeScope {
-	scope, ok := c.Get("native_scope").(nativeScope)
-	if !ok {
-		return nativeScope{}
-	}
-	return scope
+	service := &Service{config: Config{Clock: d.now}}
+	return d.postgres.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
+		if scope.Credential.Runner.RunnerID != "" {
+			if scope.Credential.Runner.OrganizationID != scope.Organization {
+				return hubapi.NativeNotFound()
+			}
+			identity, err := r.RunnerIdentityByCredential(ctx, scope.Credential.ID)
+			if err != nil {
+				return hubapi.ProjectRecordError(err)
+			}
+			if identity.RunnerID != scope.Credential.Runner.RunnerID {
+				return hubapi.NativeNotFound()
+			}
+			allowed, err := r.RunnerProjectAuthorized(ctx, identity.RunnerID, scope.Project, d.now())
+			if err != nil {
+				return err
+			}
+			if !allowed {
+				return hubapi.NativeNotFound()
+			}
+		} else if err := service.AuthorizeAccessScope(ctx, r, scope, false); err != nil {
+			return err
+		}
+		project, err := r.Project(ctx, scope.Project)
+		if err != nil {
+			return hubapi.ProjectRecordError(err)
+		}
+		if project.DeletedAt != nil {
+			return hubapi.NativeNotFound()
+		}
+		return nil
+	})
 }
 
 func nativeIntegrationActor(principalID string) *tracker.Actor {
 	return &tracker.Actor{Kind: "integration", PrincipalID: principalID}
 }
 
-func (scope nativeScope) actor() tracker.Actor {
-	if scope.sourceActor != nil {
-		return *scope.sourceActor
-	}
-	kind := "human"
-	if scope.credential.Scope == apiScopeWorker || scope.credential.Runner.RunnerID != "" {
-		kind = "runner"
-	} else if scope.credential.EntryKey != nil && scope.credential.EntryKey.Kind == "service" || scope.credential.HostedKeyScope != "" && scope.credential.HostedKeyKind == "service" {
-		kind = "integration"
-	}
-	principal := operatorIdentity(scope.credential, string(scope.organization)).PrincipalID
-	if kind == "integration" && scope.credential.HostedKeyKind == "service" {
-		principal = scope.credential.ID
-	}
-	return tracker.Actor{Kind: kind, PrincipalID: principal, ViaKey: scope.credential.viaKey(), Agent: scope.credential.Agent}
-}
-
-func (credential apiCredential) viaKey() string {
-	if credential.EntryKey != nil {
-		return credential.EntryKey.ID
-	}
-	if credential.HostedKeyScope != "" {
-		return credential.ID
-	}
-	return ""
-}
-
-func newNativeID(prefix string) string {
-	return prefix + "_" + strings.ReplaceAll(uuid.NewString(), "-", "")
-}
-
-func marshalNative(value any) (string, error) {
-	encoded, err := json.Marshal(value)
-	return string(encoded), err
-}
-
-func (s *Service) nativeMutation(c echo.Context, command tracker.Mutation, input any, operation func(context.Context, *sql.Tx, nativeScope, time.Time) (any, error)) error {
+func (s *Service) nativeMutation(c echo.Context, command tracker.Mutation, input any, operation func(context.Context, *sql.Tx, hubscope.NativeScope, time.Time) (any, error)) error {
 	return s.nativeMutationStatus(c, http.StatusOK, command, input, operation)
 }
 
 // nativeMutationStatus is nativeMutation with the success status the route
 // reports. A replay answers with the same status as the first call, so a
 // created resource stays 201 on every retry of its key.
-func (s *Service) nativeMutationStatus(c echo.Context, status int, command tracker.Mutation, input any, operation func(context.Context, *sql.Tx, nativeScope, time.Time) (any, error)) error {
-	options := nativeCommandOptions{OperationID: c.Request().Method + " " + c.Request().URL.EscapedPath(), Item: c.Param("item"), ChangeID: c.Param("change"), VersionID: c.Param("version"), CheckPrincipal: changeCheckRequest(c), RequireLease: c.Param("item") != "" && !strings.HasSuffix(c.Path(), "/events") && c.Path() != changeBase+"/:change/versions/:version/checks", Completion: hostedCompletionMutation(c, input), Feature: hostedMutationFeature(c)}
-	result, err := s.executeNativeMutation(c.Request().Context(), nativeRequestScope(c), options, command, input, operation)
+func (s *Service) nativeMutationStatus(c echo.Context, status int, command tracker.Mutation, input any, operation func(context.Context, *sql.Tx, hubscope.NativeScope, time.Time) (any, error)) error {
+	options := hubapi.NativeCommandOptions{OperationID: c.Request().Method + " " + c.Request().URL.EscapedPath(), Item: c.Param("item"), ChangeID: c.Param("change"), VersionID: c.Param("version"), CheckPrincipal: changeCheckRequest(c), RequireLease: c.Param("item") != "" && !strings.HasSuffix(c.Path(), "/events") && c.Path() != changeBase+"/:change/versions/:version/checks", Completion: hostedCompletionMutation(c, input), Feature: hostedMutationFeature(c)}
+	result, err := s.executeNativeMutation(c.Request().Context(), hubscope.NativeRequestScope(c), options, command, input, operation)
 	if err != nil {
 		if request, ok := input.(tracker.NativeRunEvent); ok {
 			return s.nativeRunEventError(c, request, err)
 		}
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	return c.JSONBlob(status, result)
 }
 
-type nativeCommandOptions struct {
-	RunnerAdministration                     bool
-	OperationID, Item, Feature               string
-	ChangeID, VersionID                      string
-	CheckPrincipal, RequireLease, Completion bool
-	ArtifactRead                             bool
+func (s *Service) executeNativeMutation(ctx context.Context, scope hubscope.NativeScope, options hubapi.NativeCommandOptions, command tracker.Mutation, input any, operation func(context.Context, *sql.Tx, hubscope.NativeScope, time.Time) (any, error)) (result json.RawMessage, resultErr error) {
+	if request, ok := input.(projectSpriteAllocationRequest); ok {
+		return s.projectSpriteOps().SetProjectSpriteAllocationRecord(ctx, scope, options.OperationID, request)
+	}
+	if request, ok := input.(CutoverRequest); ok {
+		return s.githubImportService().CutoverProjectRecordCommand(ctx, scope, options, request)
+	}
+	if request, ok := input.(projectNativeSummaryRequest); ok {
+		return s.githubImportService().ProjectNativeSummaryRecordCommand(ctx, scope, options, request)
+	}
+	if request, ok := input.(tracker.GitHubBatchCommand); ok {
+		return s.githubImportService().CommandBatchRecord(ctx, scope, options.OperationID, request)
+	}
+	if request, ok := input.(startGitHubImportRequest); ok {
+		return s.githubImportService().StartImportRecord(ctx, scope, options.OperationID, request)
+	}
+	if s.config.TenantRepository != nil && scope.Project == "" {
+		if request, ok := input.(cloudModelSelectionRequest); ok {
+			scope.RequireHostedAdmin = true
+			return s.updateOrganizationModelRecord(ctx, scope, options.OperationID, request)
+		}
+	}
+	if s.config.TenantRepository != nil && (scope.Project != "" || isProjectCreation(input)) && isProjectRecordCommand(input) {
+		return s.executeProjectRecordMutation(ctx, scope, options, command, input)
+	}
+	return nil, hubapi.NativePublicInvalid("Unsupported project command")
 }
 
-// executeNativeMutation owns the shared transaction, current native authority,
-// hosted allowances, audit history and durable business replay for all callers.
-func (s *Service) executeNativeMutation(ctx context.Context, scope nativeScope, options nativeCommandOptions, command tracker.Mutation, input any, operation func(context.Context, *sql.Tx, nativeScope, time.Time) (any, error)) (result json.RawMessage, resultErr error) {
-	ctx = s.linkedSourceContext(ctx)
-	actor := scope.actor()
-	if metadata, ok := mutation.FromContext(ctx); ok {
-		metadata.ActorKind, metadata.PrincipalID, metadata.ViaKey = actor.Kind, actor.PrincipalID, actor.ViaKey
-		ctx = mutation.WithContext(ctx, metadata)
-	} else if actor.ViaKey != "" {
-		ctx = mutation.WithContext(ctx, mutation.Metadata{PrincipalID: actor.PrincipalID, ActorKind: actor.Kind, ViaKey: actor.ViaKey, OrganizationID: string(scope.organization), ProjectID: string(scope.project), ResourceID: options.Item, Action: options.OperationID, Source: "api", Confirmation: "none", CorrelationID: newNativeID("api")})
-	}
-	if strings.TrimSpace(command.IdempotencyKey) == "" || len(command.IdempotencyKey) > 128 {
-		return nil, nativePublicInvalid("An idempotency key of at most 128 bytes is required")
-	}
-	requestHash, err := nativeCommandHash(input)
-	if err != nil {
-		return nil, err
-	}
-	operationID := options.OperationID
-	preparedCtx, preparationErr := s.prepareHostedImportMutation(ctx, scope, operationID, input)
-	if preparationErr == nil {
-		ctx = preparedCtx
-	}
-	if preparationErr == nil {
-		preparedCtx, preparationErr = s.prepareChangeMutation(ctx, scope, options, command, input, requestHash)
-		if preparationErr == nil {
-			ctx = preparedCtx
-		}
-	}
-	tx, err := s.database.db.BeginTx(ctx, nil)
-	if err != nil {
-		return nil, err
-	}
-	defer func() {
-		if err := tx.Rollback(); err != nil && !errors.Is(err, sql.ErrTxDone) {
-			resultErr = errors.Join(resultErr, err)
-		}
-	}()
-	if options.ArtifactRead {
-		if err := s.recheckHostedArtifactReader(ctx, tx, scope); err != nil {
-			return nil, err
-		}
-	} else if err := s.recheckHostedMutation(ctx, tx, &scope); err != nil {
-		return nil, err
-	}
-	if options.RunnerAdministration {
-		if err := s.requireRunnerAdministration(ctx, tx, scope, s.config.now()); err != nil {
-			return nil, err
-		}
-	}
-	if s.config.Hosted != nil && scope.credential.Hosted == nil && scope.credential.Runner.RunnerID == "" && options.CheckPrincipal {
-		if err := s.requireHostedChangeCheckPrincipal(ctx, tx, scope); err != nil {
-			return nil, err
-		}
-	}
-	// Older hosted receipts included the originating session in operation.
-	// Read those records as the same business operation across reconnects.
-	response, found, err := nativeCommandReceipt(ctx, tx, scope, operationID, command.IdempotencyKey, requestHash)
-	if err != nil {
-		return nil, err
-	}
-	if found {
-		if err := s.database.commit(ctx, tx); err != nil {
-			return nil, err
-		}
-		return json.RawMessage(response), nil
-	}
-	if preparationErr != nil {
-		return nil, preparationErr
-	}
-	now, err := s.database.currentTime()
-	if err != nil {
-		return nil, err
-	}
-	if err := requireRunnerAuthority(ctx, tx, scope, now); err != nil {
-		return nil, err
-	}
-	if scope.credential.Scope == apiScopeWorker && options.RequireLease {
-		if err := requireNativeMutationLease(ctx, tx, scope, options.Item, command, now); err != nil {
-			return nil, err
-		}
-	}
-	if err := recheckChangeMutation(ctx, tx, scope, options); err != nil {
-		return nil, err
-	}
-	metrics := hostedNativeMutationMetrics(input, options.Completion)
-	before, err := s.database.hostedConsumption(ctx, tx, now, metrics...)
-	if err != nil {
-		return nil, err
-	}
-	completion := options.Completion
-	event, runEvent := input.(tracker.NativeRunEvent)
-	consolidateRunEvent := runEvent && !completion && s.database.plans() != nil
-	var runEventState hostedRunEventState
-	if consolidateRunEvent {
-		runEventState, err = readHostedRunEventState(ctx, tx, event)
-		if err != nil {
-			return nil, err
-		}
-	}
-	if !completion && !options.ArtifactRead {
-		if err := s.database.requireHostedFeature(ctx, tx, options.Feature, now); err != nil {
-			return nil, err
-		}
-	}
-	value, err := operation(ctx, tx, scope, now)
-	if err != nil {
-		return nil, err
-	}
-	response, err = marshalNative(value)
-	if err != nil {
-		return nil, err
-	}
-	if _, err := insertNativeCommandReceipt(ctx, tx, scope.organization, scope.credential.ID, operationID, command.IdempotencyKey, requestHash, response, formatHubTime(now)); err != nil {
-		return nil, err
-	}
-	if consolidateRunEvent {
-		after, err := s.database.hostedRunEventConsumption(ctx, tx, now, before, runEventState, event)
-		if err != nil {
-			return nil, err
-		}
-		if err := s.database.checkHostedConsumptionGrowth(ctx, tx, before, after, now, completion); err != nil {
-			return nil, err
-		}
-	} else if err := s.database.checkHostedGrowth(ctx, tx, before, now, completion, metrics...); err != nil {
-		return nil, err
-	}
-	if metadata, ok := mutation.FromContext(ctx); ok && (metadata.Source == "mcp" || metadata.Source == "api") {
-		route := metadata.Action
-		if metadata.Source == "mcp" {
-			route = "mcp " + route
-		}
-		if err := s.hostedAuditWith(ctx, tx, scope.credential.Hosted, "action", route, string(scope.project), http.StatusOK); err != nil {
-			return nil, err
-		}
-	}
-	if err := s.database.commit(ctx, tx); err != nil {
-		return nil, err
-	}
-	select {
-	case s.boardRefresh <- struct{}{}:
-	default:
-	}
-	s.notifyNativeDispatch(ctx, scope, input)
-	return json.RawMessage(response), nil
-}
 func (s *Service) requireCompatibilityResource(c echo.Context) error {
-	ctx, cancel := context.WithTimeout(c.Request().Context(), hubReadTimeout)
-	defer cancel()
-	var query string
 	path := c.Path()
-	switch {
-	case strings.HasPrefix(path, "/api/v1/work-items/:id"):
-		query = "SELECT count(*) FROM issues i JOIN projects p ON p.id = i.project_id WHERE i.id = ? AND p.profile = 'native'"
-	case strings.HasPrefix(path, "/api/v1/leases/:id"):
-		query = "SELECT count(*) FROM leases l JOIN issues i ON i.id = l.issue_id JOIN projects p ON p.id = i.project_id WHERE l.lease_id = ? AND p.profile = 'native'"
-	case strings.HasPrefix(path, "/api/v1/machines/:id"):
-		query = "SELECT count(*) FROM machines WHERE id = ? AND organization_id IS NOT NULL"
-	default:
-		return nil
-	}
-	var count int
-	if err := s.database.reader.QueryRowContext(ctx, query, c.Param("id")).Scan(&count); err != nil {
-		return fmt.Errorf("check compatibility resource: %w", err)
-	}
-	if count != 0 {
-		return echo.NewHTTPError(http.StatusNotFound, apiErrorResponse{Code: "not_found", Message: "Resource was not found"})
+	if strings.HasPrefix(path, "/api/v1/work-items/:id") || strings.HasPrefix(path, "/api/v1/leases/:id") || strings.HasPrefix(path, "/api/v1/machines/:id") {
+		return echo.NewHTTPError(http.StatusNotFound, hubapi.APIErrorResponse{Code: "not_found", Message: "Resource was not found"})
 	}
 	return nil
 }
 
-func nativeCommandHash(input any) (string, error) {
-	encoded, err := json.Marshal(input)
-	if err != nil {
-		return "", err
-	}
-	hash := sha256.Sum256(encoded)
-	return hex.EncodeToString(hash[:]), nil
-}
-
-func nativeCommandReceipt(ctx context.Context, query nativeQueryer, scope nativeScope, operation, key, hash string) (string, bool, error) {
-	var storedHash, response string
-	err := query.QueryRowContext(ctx, `SELECT request_hash, response_json FROM native_commands WHERE organization_id = ? AND actor_id = ? AND command_key = ? AND (operation = ? OR substr(operation, 1, length(?) + 1) = ? || ' ') ORDER BY created_at, operation LIMIT 1`, scope.organization, scope.credential.ID, key, operation, operation, operation).Scan(&storedHash, &response)
-	if errors.Is(err, sql.ErrNoRows) {
-		return "", false, nil
-	}
-	if err != nil {
-		return "", false, err
-	}
-	if storedHash != hash {
-		return "", false, &nativeError{Code: "idempotency_conflict", Message: "Idempotency key has different content", status: http.StatusConflict, publicMessage: true}
-	}
-	return response, true, nil
-}
-
 // External-read commands consult the same receipt before fetching a provider.
 // Current application authority is rechecked even when returning a replay.
-func (s *Service) nativeCommandReplay(ctx context.Context, scope nativeScope, operation, key string, input any) (json.RawMessage, bool, error) {
-	ctx, cancel := context.WithTimeout(ctx, hubReadTimeout)
-	defer cancel()
+func (s *Service) nativeCommandReplay(ctx context.Context, scope hubscope.NativeScope, operation, key string, input any) (json.RawMessage, bool, error) {
 	if strings.TrimSpace(key) == "" || len(key) > 128 {
-		return nil, false, nativePublicInvalid("An idempotency key of at most 128 bytes is required")
+		return nil, false, hubapi.NativePublicInvalid("An idempotency key of at most 128 bytes is required")
 	}
-	hash, err := nativeCommandHash(input)
+	hash, err := hubapi.CommandHash(input)
 	if err != nil {
 		return nil, false, err
 	}
-	tx, err := s.database.reader.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if s.config.TenantRepository == nil || s.config.AccessRepository == nil {
+		return nil, false, hubapi.NativeNotFound()
+	}
+	if err := s.RecheckProjectRecordMutation(ctx, scope); err != nil {
+		return nil, false, err
+	}
+	var receipt eventstore.Receipt
+	err = s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
+		if err := s.AuthorizeAccessScope(ctx, r, scope, true); err != nil {
+			return err
+		}
+		var err error
+		receipt, err = r.ReplayReceipt(ctx, scope.Credential.ID, operation, key)
+		return err
+	})
+	if errors.Is(err, corestore.ErrNotFound) {
+		return nil, false, nil
+	}
 	if err != nil {
-		return nil, false, err
+		return nil, false, hubapi.ProjectRecordError(err)
 	}
-	defer tx.Rollback()
-	if err := s.recheckHostedMutation(ctx, tx, &scope); err != nil {
-		return nil, false, err
+	if receipt.RequestHash != hash {
+		return nil, false, &hubapi.NativeError{Code: "idempotency_conflict", Message: "Idempotency key has different content", Status: http.StatusConflict, PublicMessage: true}
 	}
-	response, found, err := nativeCommandReceipt(ctx, tx, scope, operation, key, hash)
-	if !found || err != nil {
-		return nil, found, err
-	}
-	return json.RawMessage(response), true, nil
+	resolved, err := eventstore.NewContent(s.RunDetailStore()).Receipt(ctx, receipt)
+	return resolved, true, err
 }

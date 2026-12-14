@@ -5,8 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"path/filepath"
+	"net/http/httptest"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -14,8 +15,21 @@ import (
 
 	"github.com/labstack/echo/v4"
 
+	"github.com/digitaldrywood/detent/internal/artifact"
 	chatpkg "github.com/digitaldrywood/detent/internal/chat"
 	workflowconfig "github.com/digitaldrywood/detent/internal/config"
+	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/billingstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/hostedplans"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
+	"github.com/digitaldrywood/detent/internal/hubserver/policystore"
+	"github.com/digitaldrywood/detent/internal/hubserver/postgres"
+	"github.com/digitaldrywood/detent/internal/hubserver/postgres/pgquery"
+	"github.com/digitaldrywood/detent/internal/hubserver/projectstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/mutation"
 	"github.com/digitaldrywood/detent/internal/onboarding"
 	"github.com/digitaldrywood/detent/internal/operatortool"
@@ -44,130 +58,8 @@ func projectAction(t *testing.T, e hubProjectExecutor, ctx context.Context, call
 	return action
 }
 
-func TestBindNativeRepositoryToolReceipts(t *testing.T) {
-	for _, source := range []string{"", "runner_checkout"} {
-		t.Run("source="+source, func(t *testing.T) {
-			t.Parallel()
-			backend := &scriptedReconcileBackend{}
-			for _, name := range []string{"first-project", "second-project"} {
-				backend.steps = append(backend.steps, reconcileStep{snapshot: ReconcileSnapshot{Repository: RepositorySource{NodeID: "R_" + name, Owner: "example-org", Name: name, UpdatedAt: time.Now().UTC()}}})
-			}
-			service := openTestService(t, Config{DatabasePath: filepath.Join(t.TempDir(), "hub.db"), ReconcileBackend: backend})
-			first := newNativeFixture(t, service, "", "first-bind")
-			second := newNativeFixture(t, service, first.project.OrganizationID, "second-bind")
-			path := "/api/v2/organizations/" + string(first.project.OrganizationID) + "/mcp"
-			callTool := func(t *testing.T, call operatortool.Call, conflict bool) chatpkg.Action {
-				t.Helper()
-				response := performHubWorkCall(t, service, path, testHubAdminToken, call.Name, map[string]any{
-					"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-					"params": map[string]any{"name": call.Name, "arguments": call.Arguments, "_meta": json.RawMessage(fleetProtocolMeta)},
-				})
-				requireNativeStatus(t, response, http.StatusOK)
-				var envelope struct {
-					Result struct {
-						Data    json.RawMessage `json:"structuredContent"`
-						IsError bool            `json:"isError"`
-						Content []struct {
-							Text string `json:"text"`
-						} `json:"content"`
-					} `json:"result"`
-				}
-				decodeHubResponse(t, response, &envelope)
-				if envelope.Result.IsError != conflict {
-					t.Fatalf("tool response=%s", response.Body.String())
-				}
-				if conflict {
-					if len(envelope.Result.Content) != 1 || envelope.Result.Content[0].Text != operatortool.ErrInvalidArguments.Error() {
-						t.Fatalf("changed retry=%s", response.Body.String())
-					}
-					return chatpkg.Action{}
-				}
-				var action chatpkg.Action
-				if err := json.Unmarshal(envelope.Result.Data, &action); err != nil || action.Status != chatpkg.ActionSucceeded {
-					t.Fatalf("bind action=%+v, error=%v", action, err)
-				}
-				return action
-			}
-			input := operatortool.RepositoryInput{ExpectedRevision: 1, Repository: "example-org/first-project", Source: source}
-			call := projectCall(t, "bind_native_repository", string(first.project.ID), "first-bind", input)
-			bound := callTool(t, call, false)
-			restPath := first.base + "/integration/repository"
-			if source == "runner_checkout" {
-				restPath = first.base + "/onboarding/repository"
-			}
-			restInput := bindNativeRepositoryRequest{Mutation: tracker.Mutation{IdempotencyKey: "first-bind"}, ExpectedRevision: 1, Repository: input.Repository, Source: source}
-			replayed := performHubAPIRequest(t, service, http.MethodPost, restPath, testHubAdminToken, restInput)
-			requireNativeStatus(t, replayed, http.StatusOK)
-			if strings.TrimSpace(replayed.Body.String()) != bound.Result {
-				t.Fatal("REST replay changed the MCP receipt")
-			}
-			restInput.Repository = "example-org/changed-project"
-			requireNativeStatus(t, performHubAPIRequest(t, service, http.MethodPost, restPath, testHubAdminToken, restInput), http.StatusConflict)
-			for _, test := range []struct {
-				name       string
-				project    tracker.ProjectID
-				key        string
-				repository string
-				conflict   bool
-				replay     bool
-			}{
-				{"same key and content", first.project.ID, "first-bind", input.Repository, false, true},
-				{"same key and different content", first.project.ID, "first-bind", "example-org/changed-project", true, false},
-				{"different key and content", second.project.ID, "second-bind", "example-org/second-project", false, false},
-			} {
-				t.Run(test.name, func(t *testing.T) {
-					testInput := input
-					testInput.Repository = test.repository
-					call := projectCall(t, "bind_native_repository", string(test.project), test.key, testInput)
-					action := callTool(t, call, test.conflict)
-					if test.conflict {
-						return
-					}
-					var integration ProjectIntegration
-					if err := json.Unmarshal([]byte(action.Result), &integration); err != nil {
-						t.Fatal(err)
-					}
-					repository := integration.Repository
-					if source == "runner_checkout" {
-						repository = integration.CheckoutRepository
-					}
-					if repository != test.repository || integration.Revision != 2 {
-						t.Fatalf("integration=%+v", integration)
-					}
-					if test.replay && action.Result != bound.Result {
-						t.Fatal("retry changed the original result")
-					}
-				})
-			}
-			for _, fixture := range []nativeFixture{first, second} {
-				response := performHubAPIRequest(t, service, http.MethodGet, fixture.base+"/integration", testHubAdminToken, nil)
-				requireNativeStatus(t, response, http.StatusOK)
-				var integration ProjectIntegration
-				decodeHubResponse(t, response, &integration)
-				repository := integration.Repository
-				if source == "runner_checkout" {
-					repository = integration.CheckoutRepository
-				}
-				want := "example-org/first-project"
-				if fixture.project.ID == second.project.ID {
-					want = "example-org/second-project"
-				}
-				if repository != want || integration.Revision != 2 {
-					t.Fatalf("persisted binding=%+v, want repository %s at revision 2", integration, want)
-				}
-			}
-			wantFetches := 2
-			if source == "runner_checkout" {
-				wantFetches = 0
-			}
-			if got := len(backend.Requests()); got != wantFetches {
-				t.Fatalf("provider fetches=%d, want %d", got, wantFetches)
-			}
-		})
-	}
-}
-
 func TestBoundedProjectPolicyHistory(t *testing.T) {
+	t.Parallel()
 	descriptor := hubTestPolicy()
 	full := projectPolicyRead{
 		Approval:         policy.Approval{Policy: descriptor, ApprovedBy: "administrator", ApprovedAt: "2026-10-06T21:12:49Z", HistoryNext: "10"},
@@ -203,7 +95,7 @@ func TestBoundedProjectPolicyHistory(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			page, err := boundedProjectPolicyHistory(full, test.budget)
 			if test.fails {
-				if !errors.Is(err, errProjectServiceUnavailable) {
+				if !errors.Is(err, hubapi.ErrProjectServiceUnavailable) {
 					t.Fatalf("unpageable history=%v", err)
 				}
 				return
@@ -224,12 +116,173 @@ func TestBoundedProjectPolicyHistory(t *testing.T) {
 	}
 }
 
+func TestHostedProjectCutoverReceiptReads(t *testing.T) {
+	t.Parallel()
+	for _, deployment := range []string{"dedicated", "shared"} {
+		t.Run(deployment, func(t *testing.T) {
+			objects := &memoryRunDetails{}
+			configure := func(cfg *Config) { cfg.RunDetails = objects }
+			var f hostedSecurityFixture
+			var shared hostedSharedFixture
+			if deployment == "shared" {
+				shared = newHostedSharedFixture(t, configure)
+				f = shared.hostedSecurityFixture
+			} else {
+				f = newHostedSecurityFixture(t, configure)
+			}
+			owner := f.user(t, "cutover-owner", "owner", "cutover-owner@example.test", "write", "")
+			viewer := f.user(t, "cutover-viewer", "member", "cutover-viewer@example.test", "read", "")
+			captured := make(chan context.Context, 1)
+			f.service.echo.GET("/cutover-read-test", func(c echo.Context) error {
+				captured <- context.WithoutCancel(c.Request().Context())
+				return c.NoContent(http.StatusOK)
+			}, f.service.operatorAuthority)
+			connect := func(user hostedSecurityUser, id string) context.Context {
+				t.Helper()
+				if deployment == "shared" {
+					requireNativeStatus(t, shared.serve(t, hostedSharedRequest{user: &user, method: http.MethodGet, target: "/organizations/org_security/cutover-read-test"}), http.StatusOK)
+				} else {
+					requireNativeStatus(t, f.request(t, user, http.MethodGet, "/cutover-read-test", nil), http.StatusOK)
+				}
+				ctx := operatortool.BindConnection(<-captured, id, "cutover receipt fixture")
+				if err := (hubProjectExecutor{f.service}).OpenConnection(ctx); err != nil {
+					t.Fatal(err)
+				}
+				return ctx
+			}
+			ctx, deniedCtx := connect(owner, "cutover-owner"), connect(viewer, "cutover-viewer")
+			repository := f.service.database.postgres
+			organization := tracker.OrganizationID("org_security")
+			create := func(id tracker.ProjectID) {
+				t.Helper()
+				if err := repository.WriteTenant(t.Context(), organization, corestore.Serving, func(w tenantstore.Writer) error {
+					_, err := w.CreateProjectRecord(t.Context(), projectstore.Record{Core: corestore.Project{OrganizationID: organization, ID: id, Name: string(id), Slug: strings.ReplaceAll(string(id), "_", "-"), Profile: "github_compatible"}, States: nativeFixtureStates()})
+					return err
+				}); err != nil {
+					t.Fatal(err)
+				}
+				projectFixture := f
+				projectFixture.project = id
+				projectFixture.grant(t, owner, true, false)
+			}
+			call := func(id tracker.ProjectID) operatortool.Call {
+				return operatortool.Call{Name: "get_cutover_receipt", Arguments: json.RawMessage(`{"project_id":"` + string(id) + `"}`)}
+			}
+			for _, id := range []tracker.ProjectID{"prj_cutover_first", "prj_cutover_second"} {
+				create(id)
+				for _, transport := range []string{"stdio", "http"} {
+					t.Run(string(id)+"/missing/"+transport, func(t *testing.T) {
+						reply := hostedContextProtocol(t, f.service, ctx, transport)("tools/call", "get_cutover_receipt", map[string]any{"project_id": string(id)})
+						var result struct {
+							IsError bool                      `json:"isError"`
+							Failure operatortool.RequestError `json:"structuredContent"`
+							Content []struct {
+								Text string `json:"text"`
+							} `json:"content"`
+						}
+						if err := json.Unmarshal(reply.Result, &result); err != nil {
+							t.Fatal(err)
+						}
+						var content operatortool.RequestError
+						if !result.IsError || result.Failure.Code != "not_found" || result.Failure.Message != "No cutover receipt exists for this project" || len(result.Content) != 1 || json.Unmarshal([]byte(result.Content[0].Text), &content) != nil || content != result.Failure {
+							t.Fatalf("missing cutover receipt=%s", reply.Result)
+						}
+					})
+				}
+				checkpoint := artifact.Digest([]byte("stored-cutover-" + string(id)))
+				expected := CutoverReceipt{Checkpoint: checkpoint, Applied: true, Issues: 2, HistoryLimitations: []string{"Example retained limitation"}}
+				raw, err := json.Marshal(expected)
+				if err != nil {
+					t.Fatal(err)
+				}
+				ref, err := objects.StoreDetail(t.Context(), string(organization), raw)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := repository.WriteCutover(t.Context(), organization, corestore.Serving, func(w postgres.CutoverWriter) error {
+					project, err := w.ProjectRecord(t.Context(), id)
+					if err != nil {
+						return err
+					}
+					_, err = w.CommitProjectCutover(t.Context(), postgres.CutoverCommit{ExpectedContentRevision: project.Core.ContentSettingsRevision, Receipt: pgquery.StoreCutoverReceiptParams{OrganizationID: organization, ProjectID: id, Checkpoint: checkpoint, SourceProfile: "github_compatible", ExpectedRevision: project.Settings.Revision, ReceiptObjectKey: ref.Key, ReceiptSha256: ref.SHA256, ReceiptBytes: ref.CompressedSize, ReceiptContentBytes: ref.UncompressedSize, ActorID: owner.identity.Subject, CreatedAt: f.service.config.Clock().UTC()}})
+					return err
+				}); err != nil {
+					t.Fatal(err)
+				}
+				result, err := (hubProjectExecutor{f.service}).Execute(ctx, call(id))
+				if err != nil || !strings.Contains(string(result.Content), `"observed_at"`) || !strings.Contains(string(result.Content), `"checkpoint":"`+checkpoint+`"`) || !strings.Contains(string(result.Content), `"applied":true`) {
+					t.Fatalf("stored cutover receipt=%s error=%v", result.Content, err)
+				}
+				var page struct {
+					Data CutoverReceipt `json:"data"`
+				}
+				if err := json.Unmarshal(result.Content, &page); err != nil || !reflect.DeepEqual(page.Data, expected) {
+					t.Fatalf("stored cutover payload=%+v error=%v", page.Data, err)
+				}
+				target := "/api/v2/organizations/org_security/projects/" + string(id) + "/integration/cutover"
+				var response *httptest.ResponseRecorder
+				if deployment == "shared" {
+					response = shared.serve(t, hostedSharedRequest{user: &owner, method: http.MethodGet, target: target})
+				} else {
+					response = f.request(t, owner, http.MethodGet, target, nil)
+				}
+				requireNativeStatus(t, response, http.StatusOK)
+				var got CutoverReceipt
+				decodeHubResponse(t, response, &got)
+				if !reflect.DeepEqual(got, expected) {
+					t.Fatalf("HTTP cutover receipt=%+v want=%+v", got, expected)
+				}
+				if _, err := (hubProjectExecutor{f.service}).Execute(deniedCtx, call(id)); !errors.Is(err, operatortool.ErrAccessDenied) {
+					t.Fatalf("ungranted cutover receipt read=%v", err)
+				}
+				scope, err := (hubProjectExecutor{f.service}).projectScope(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				scope.Project = id
+				objects.mu.Lock()
+				retained := append([]byte(nil), objects.data[ref.Key]...)
+				delete(objects.data, ref.Key)
+				objects.mu.Unlock()
+				_, missingErr := f.service.readCutoverReceipt(t.Context(), scope)
+				objects.mu.Lock()
+				objects.data[ref.Key] = retained
+				objects.mu.Unlock()
+				if !errors.Is(missingErr, artifact.ErrIntegrity) {
+					t.Fatalf("missing receipt object error=%v", missingErr)
+				}
+				mismatch := expected
+				mismatch.Checkpoint = strings.Repeat("0", 64)
+				mismatched, err := json.Marshal(mismatch)
+				if err != nil {
+					t.Fatal(err)
+				}
+				objects.mu.Lock()
+				objects.data[ref.Key] = mismatched
+				objects.mu.Unlock()
+				_, mismatchErr := f.service.readCutoverReceipt(t.Context(), scope)
+				objects.mu.Lock()
+				objects.data[ref.Key] = retained
+				objects.mu.Unlock()
+				if !errors.Is(mismatchErr, artifact.ErrIntegrity) {
+					t.Fatalf("mismatched checkpoint receipt error=%v", mismatchErr)
+				}
+			}
+		})
+	}
+}
+
 func TestHostedProjectTools(t *testing.T) {
+	t.Parallel()
 	for _, deployment := range []string{"dedicated", "shared"} {
 		t.Run(deployment, func(t *testing.T) {
 			var f hostedSecurityFixture
 			var shared hostedSharedFixture
-			configure := func(cfg *Config) { cfg.Workspace = &WorkspaceConfig{Enabled: true} }
+			now := time.Now().UTC().Truncate(time.Microsecond)
+			configure := func(cfg *Config) {
+				cfg.Workspace = &WorkspaceConfig{Enabled: true}
+				cfg.Clock = func() time.Time { return now }
+			}
 			if deployment == "shared" {
 				shared = newHostedSharedFixture(t, configure)
 				f = shared.hostedSecurityFixture
@@ -240,7 +293,10 @@ func TestHostedProjectTools(t *testing.T) {
 			f.grant(t, owner, true, true)
 			viewer := f.user(t, "quota-viewer", "member", "quota-viewer@example.test", "read", "")
 			captureds := make(chan context.Context, 1)
-			f.service.echo.GET("/operator-project-test", func(c echo.Context) error { captureds <- c.Request().Context(); return c.NoContent(http.StatusOK) }, f.service.operatorAuthority)
+			f.service.echo.GET("/operator-project-test", func(c echo.Context) error {
+				captureds <- context.WithoutCancel(c.Request().Context())
+				return c.NoContent(http.StatusOK)
+			}, f.service.operatorAuthority)
 			connectAs := func(user hostedSecurityUser, id string) context.Context {
 				t.Helper()
 				if deployment == "shared" {
@@ -259,7 +315,9 @@ func TestHostedProjectTools(t *testing.T) {
 			ctx := connect("project-tools")
 			e := hubProjectExecutor{f.service}
 			id := string(f.project)
-			operatorSQL(t, f, "DELETE FROM project_policies WHERE scope=?", "org_security/"+id)
+			if _, err := hostedPostgresAdmin(t, f.service).ExecContext(t.Context(), "DELETE FROM project_policies WHERE organization_id=$1 AND project_id=$2", "org_security", f.project); err != nil {
+				t.Fatal(err)
+			}
 			read := func(name string) operatortool.Call {
 				return operatortool.Call{Name: name, Arguments: json.RawMessage(`{"project_id":"` + id + `"}`)}
 			}
@@ -267,7 +325,6 @@ func TestHostedProjectTools(t *testing.T) {
 				t.Run("missing reads/"+transport, func(t *testing.T) {
 					call := hostedContextProtocol(t, f.service, ctx, transport)
 					for _, missing := range []struct{ name, code, message string }{
-						{"get_cutover_receipt", "not_found", "No cutover receipt exists for this project"},
 						{operatortool.GetChangeReviewPolicy, "not_found", "No approved Change review policy exists for this project"},
 					} {
 						reply := call("tools/call", missing.name, map[string]any{"project_id": id})
@@ -288,8 +345,7 @@ func TestHostedProjectTools(t *testing.T) {
 					}
 				})
 			}
-			operatorSQL(t, f, "INSERT INTO github_cutovers(project_id,checkpoint,receipt_json,actor_id,created_at) VALUES (?,?,?,?,?)", id, "stored-cutover", `{"checkpoint":"stored-cutover","applied":true}`, owner.identity.Subject, formatHubTime(f.service.config.now()))
-			for _, name := range []string{"get_project_policy", operatortool.LocalProjectConfiguration, "list_projects", "get_native_project", "get_onboarding", "get_project_integration", "project_secret_metadata", "project_setup", "get_cutover_receipt"} {
+			for _, name := range []string{"get_project_policy", operatortool.LocalProjectConfiguration, "list_projects", "get_native_project", "get_onboarding", "get_project_integration", "project_secret_metadata", "project_setup"} {
 				result, err := e.Execute(ctx, read(name))
 				if err != nil || !strings.Contains(string(result.Content), `"observed_at"`) {
 					t.Fatalf("%s=%s %v", name, result.Content, err)
@@ -297,18 +353,38 @@ func TestHostedProjectTools(t *testing.T) {
 				if name == operatortool.LocalProjectConfiguration && (!strings.Contains(string(result.Content), "not installed or is stopped") || strings.Contains(string(result.Content), `"applied":true`)) {
 					t.Fatalf("Cloud fabricated local application: %s", result.Content)
 				}
-				if name == "get_cutover_receipt" && (!strings.Contains(string(result.Content), `"checkpoint":"stored-cutover"`) || !strings.Contains(string(result.Content), `"applied":true`)) {
-					t.Fatalf("stored cutover receipt=%s", result.Content)
-				}
+
 			}
 			ordinary := projectCall(t, "save_onboarding", id, "progress", operatortool.OnboardingInput{Progress: onboarding.Progress{Repository: "existing"}})
+			scope, err := e.projectScope(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			scope.Project = f.project
+			before, err := f.service.readOnboardingProgressRecord(t.Context(), scope)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if raw, err := e.command(ctx, ordinary, projectCommandPreview); err != nil || raw != nil {
+				t.Fatalf("onboarding preview=%s err=%v", raw, err)
+			}
+			if after, err := f.service.readOnboardingProgressRecord(t.Context(), scope); err != nil || !reflect.DeepEqual(after, before) {
+				t.Fatalf("preview changed onboarding: before=%+v after=%+v err=%v", before, after, err)
+			}
 			a := projectAction(t, e, ctx, ordinary)
 			if a.Status != chatpkg.ActionSucceeded {
 				t.Fatalf("ordinary=%+v", a)
 			}
+			saved, err := f.service.readOnboardingProgressRecord(t.Context(), scope)
+			if err != nil || saved.Repository != "existing" || saved.Revision != before.Revision+1 || saved.UpdatedAt == "" {
+				t.Fatalf("operator save missing from typed onboarding owner: progress=%+v err=%v", saved, err)
+			}
 			reconnect := connect("project-reconnect")
 			if replay := projectAction(t, e, reconnect, ordinary); replay.Status != chatpkg.ActionSucceeded || replay.Result != a.Result {
 				t.Fatalf("replay=%+v", replay)
+			}
+			if after, err := f.service.readOnboardingProgressRecord(t.Context(), scope); err != nil || !reflect.DeepEqual(after, saved) {
+				t.Fatalf("replay changed onboarding: saved=%+v after=%+v err=%v", saved, after, err)
 			}
 			changed := projectCall(t, "save_onboarding", id, "progress", operatortool.OnboardingInput{Progress: onboarding.Progress{Repository: "generate"}})
 			if _, err := e.Execute(connect("changed-retry"), changed); !errors.Is(err, mutation.ErrConflict) {
@@ -318,8 +394,63 @@ func TestHostedProjectTools(t *testing.T) {
 			if _, err := e.Execute(ctx, stale); !errors.Is(err, mutation.ErrConflict) {
 				t.Fatalf("stale=%v", err)
 			}
+			t.Run("onboarding requires collaboration", func(t *testing.T) {
+				var original billingstore.Plan
+				if err := f.service.config.TenantRepository.WriteTenant(t.Context(), scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
+					assignment, err := w.BillingAssignment(t.Context())
+					if err != nil {
+						return err
+					}
+					plan := assignment.Base
+					if assignment.Subscription != nil && assignment.ExpiresAt != nil && assignment.ExpiresAt.After(f.service.config.Clock()) {
+						plan = *assignment.Subscription
+					}
+					original, err = w.BillingPlan(t.Context(), plan)
+					if err != nil {
+						return err
+					}
+					withoutCollaboration := original
+					withoutCollaboration.Features = slices.DeleteFunc(slices.Clone(original.Features), func(feature string) bool { return feature == "collaboration" })
+					return w.ReplaceBillingPlan(t.Context(), withoutCollaboration)
+				}); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() {
+					cleanup, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), hubapi.DefaultCleanupBudget)
+					defer cancel()
+					if err := f.service.config.TenantRepository.WriteTenant(cleanup, scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
+						return w.ReplaceBillingPlan(cleanup, original)
+					}); err != nil {
+						t.Error(err)
+					}
+				})
+				if raw, err := e.command(ctx, ordinary, projectCommandReplay); err != nil || raw == nil {
+					t.Fatalf("existing onboarding receipt unavailable after feature removal: replay=%s err=%v", raw, err)
+				}
+				requestID := "onboarding-without-collaboration"
+				denied := projectCall(t, "save_onboarding", id, requestID, operatortool.OnboardingInput{Progress: onboarding.Progress{Revision: saved.Revision, Repository: "generate"}})
+				var limited *hostedplans.LimitError
+				if raw, err := e.command(ctx, denied, projectCommandExecute); !errors.As(err, &limited) || limited.Resource != "collaboration" || raw != nil {
+					t.Fatalf("unentitled onboarding save=%s err=%v", raw, err)
+				}
+				if err := f.service.config.TenantRepository.ReadTenant(t.Context(), scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
+					current, err := r.ProjectOnboardingProgress(t.Context(), scope.Project)
+					if err != nil {
+						return err
+					}
+					if !reflect.DeepEqual(current, saved) {
+						t.Errorf("unentitled onboarding save changed progress: saved=%+v current=%+v", saved, current)
+					}
+					if _, err := r.ReplayReceipt(t.Context(), scope.Credential.ID, projectOperationID(scope, "PUT", "/onboarding"), requestID); !errors.Is(err, corestore.ErrNotFound) {
+						t.Errorf("unentitled onboarding save wrote a receipt: %v", err)
+					}
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+			})
 			policyScope := "org_security/" + id
-			previous, err := f.service.database.approvePolicy(t.Context(), policyScope, operatortool.ConnectionIdentity(ctx).PrincipalID, policy.Change{Policy: hubTestPolicy()})
+			previous, err := f.service.approveTestTenantPolicy(t.Context(), policyScope, operatortool.ConnectionIdentity(ctx).PrincipalID, policy.Change{Policy: hubTestPolicy()})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -337,11 +468,21 @@ func TestHostedProjectTools(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			encoded, err := json.Marshal(candidate)
+			observedRevision, err := eventstore.NewContent(f.service.RunDetailStore()).PrepareProjectPolicy(t.Context(), "org_security", candidate)
 			if err != nil {
 				t.Fatal(err)
 			}
-			operatorSQL(t, f, "INSERT INTO project_observed_policies(scope,policy_id,descriptor_json,runner_id,observed_at) VALUES (?,?,?,?,?)", policyScope, candidate.ID, string(encoded), operatortool.ConnectionIdentity(ctx).PrincipalID, formatHubTime(f.service.config.now()))
+			observedRevision.ProjectID = f.project
+			seedHostedContextRunner(t, f, "observing-runner", "test", f.service.config.Clock(), false)
+			if err := f.service.config.TenantRepository.WriteTenant(t.Context(), "org_security", corestore.Serving, func(w tenantstore.Writer) error {
+				if err := w.CreateAccessTokenGrant(t.Context(), accessstore.TokenGrant{OrganizationID: "org_security", TokenID: "tok_observing-runner", ProjectID: f.project}); err != nil {
+					return err
+				}
+				_, err := w.RecordProjectPolicyObservation(t.Context(), policystore.Observation{OrganizationID: "org_security", ProjectID: f.project, RunnerID: "observing-runner", PolicyID: candidate.ID, ObservedAt: f.service.config.Clock(), Revision: observedRevision})
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
 			observed, err := e.Execute(ctx, read("get_onboarding"))
 			if err != nil {
 				t.Fatal(err)
@@ -353,7 +494,7 @@ func TestHostedProjectTools(t *testing.T) {
 				t.Fatal(err)
 			}
 			setup := onboardingRead.Data
-			if !reflect.DeepEqual([]string{setup.Steps[0].Name, setup.Steps[1].Name, setup.Steps[2].Name, setup.Steps[3].Name}, []string{"Runner", "Repository", "Checkout", "Run files"}) || setup.Policy == nil || setup.Policy.Policy.ID != previous.Policy.ID || len(setup.ObservedPolicies) != 1 || !reflect.DeepEqual(setup.ObservedPolicies[0].Policy, candidate) {
+			if !reflect.DeepEqual([]string{setup.Steps[0].Name, setup.Steps[1].Name, setup.Steps[2].Name}, []string{"Runner", "Repository", "Checkout"}) || setup.Policy == nil || setup.Policy.Policy.ID != previous.Policy.ID || len(setup.ObservedPolicies) != 1 || !reflect.DeepEqual(setup.ObservedPolicies[0].Policy, candidate) {
 				t.Fatalf("observed candidate = %+v", setup)
 			}
 			approve := projectCall(t, "approve_project_policy", id, "approve", operatortool.PolicyApprovalInput{ExpectedID: setup.Policy.Policy.ID, ObservedPolicyID: setup.ObservedPolicies[0].Policy.ID})
@@ -363,7 +504,7 @@ func TestHostedProjectTools(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				created, err := f.service.createNativeIssueCommand(t.Context(), nativeScope{organization: "org_security", project: f.project, credential: credential}, tracker.CreateIssue{Mutation: tracker.Mutation{IdempotencyKey: "quota-issue"}, Title: "Allowance fixture", State: "Todo", Body: "## Acceptance criteria\nPreserve allowance refusal.\n## Must not break\nKeep writes denied.\n## How we know it worked\nAssert no comment is stored."})
+				created, err := f.service.CreateNativeIssueCommand(t.Context(), hubscope.NativeScope{Organization: "org_security", Project: f.project, Credential: credential}, tracker.CreateIssue{Mutation: tracker.Mutation{IdempotencyKey: "quota-issue"}, Title: "Allowance fixture", State: "Todo", Body: "## Acceptance criteria\nPreserve allowance refusal.\n## Must not break\nKeep writes denied.\n## How we know it worked\nAssert no comment is stored."})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -371,7 +512,7 @@ func TestHostedProjectTools(t *testing.T) {
 				if err := json.Unmarshal(created, &issue); err != nil || issue.WorkItemID == "" {
 					t.Fatalf("issue=%s err=%v", created, err)
 				}
-				usage, err := f.service.database.hostedPlanUsage(t.Context(), f.service.config.now())
+				usage, err := hubapi.FeatureResult(f.service.database.plansService().PlanUsage(t.Context(), f.service.config.Clock()))
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -396,18 +537,54 @@ func TestHostedProjectTools(t *testing.T) {
 						} {
 							t.Run(test.name, func(t *testing.T) {
 								consumption := usage.Allowances[test.resource] + 1
-								query := "UPDATE hosted_usage_counters SET value=? WHERE name=?"
-								if test.resource == "api_mutations" {
-									query = "UPDATE hosted_usage_windows SET amount=? WHERE metric=?"
-								}
-								if _, err := f.service.database.db.ExecContext(t.Context(), query, consumption, test.resource); err != nil {
-									t.Fatal(err)
-								}
-								t.Cleanup(func() {
-									if _, err := f.service.database.db.ExecContext(context.WithoutCancel(ctx), query, usage.Usage[test.resource], test.resource); err != nil {
-										t.Error(err)
+								if test.resource == "collaboration_bytes" {
+									var delta int64
+									if err := f.service.config.TenantRepository.WriteTenant(t.Context(), "org_security", corestore.Serving, func(w tenantstore.Writer) error {
+										used, err := w.CollaborationBytes(t.Context())
+										if err != nil {
+											return err
+										}
+										delta = consumption - used
+										result, err := w.AdjustCollaborationBytes(t.Context(), delta, consumption)
+										if err == nil && (!result.Allowed || result.Used != consumption) {
+											return errors.New("collaboration quota fixture was not applied")
+										}
+										return err
+									}); err != nil {
+										t.Fatal(err)
 									}
-								})
+									t.Cleanup(func() {
+										cleanup, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), hubapi.DefaultCleanupBudget)
+										defer cancel()
+										if err := f.service.config.TenantRepository.WriteTenant(cleanup, "org_security", corestore.Serving, func(w tenantstore.Writer) error {
+											_, err := w.AdjustCollaborationBytes(cleanup, -delta, consumption)
+											return err
+										}); err != nil {
+											t.Error(err)
+										}
+									})
+								} else {
+									window := usage.WindowEndsAt.Add(-time.Duration(f.service.database.plansService().Plans().WindowSeconds) * time.Second)
+									admin := hostedPostgresAdmin(t, f.service)
+									var before int64
+									if err := admin.QueryRowContext(t.Context(), "SELECT COALESCE((SELECT amount FROM hosted_usage_windows WHERE organization_id=$1 AND window_start=$2 AND metric=$3),0)", "org_security", window, test.resource).Scan(&before); err != nil {
+										t.Fatal(err)
+									}
+									if _, err := admin.ExecContext(t.Context(), "INSERT INTO hosted_usage_windows(organization_id,window_start,metric,amount) VALUES($1,$2,$3,$4) ON CONFLICT(organization_id,window_start,metric) DO UPDATE SET amount=excluded.amount", "org_security", window, test.resource, consumption); err != nil {
+										t.Fatal(err)
+									}
+									delta := consumption - before
+									t.Cleanup(func() {
+										cleanup, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), hubapi.DefaultCleanupBudget)
+										defer cancel()
+										result, err := admin.ExecContext(cleanup, "UPDATE hosted_usage_windows SET amount=amount-$4 WHERE organization_id=$1 AND window_start=$2 AND metric=$3 AND amount>=$4", "org_security", window, test.resource, delta)
+										if err != nil {
+											t.Error(err)
+										} else if count, err := result.RowsAffected(); err != nil || count != 1 {
+											t.Errorf("usage fixture cleanup rows=%d error=%v", count, err)
+										}
+									})
+								}
 								reply := call("tools/call", test.name, test.arguments)
 								var result struct {
 									IsError bool `json:"isError"`
@@ -438,20 +615,20 @@ func TestHostedProjectTools(t *testing.T) {
 					})
 				}
 				var comments int
-				if err := f.service.database.db.QueryRowContext(t.Context(), "SELECT count(*) FROM native_comments WHERE work_item_id=?", issue.WorkItemID).Scan(&comments); err != nil || comments != 0 {
+				if err := hostedPostgresAdmin(t, f.service).QueryRowContext(t.Context(), "SELECT count(*) FROM native_comments WHERE organization_id=$1 AND project_id=$2 AND work_item_id=$3", "org_security", f.project, issue.WorkItemID).Scan(&comments); err != nil || comments != 0 {
 					t.Fatalf("refused comment effects=%d err=%v", comments, err)
 				}
 				for _, table := range []string{"workspace_sessions", "project_actions"} {
 					var effects int
-					if err := f.service.database.db.QueryRowContext(t.Context(), "SELECT count(*) FROM "+table+" WHERE project_id=?", f.project).Scan(&effects); err != nil || effects != 0 {
+					if err := hostedPostgresAdmin(t, f.service).QueryRowContext(t.Context(), "SELECT count(*) FROM "+table+" WHERE organization_id=$1 AND project_id=$2", "org_security", f.project).Scan(&effects); err != nil || effects != 0 {
 						t.Fatalf("refused %s effects=%d err=%v", table, effects, err)
 					}
 				}
 				var receipts int
-				if err := f.service.database.db.QueryRowContext(t.Context(), "SELECT count(*) FROM native_commands WHERE command_key IN ('quota-comment','quota-approve-stdio','quota-approve-http')").Scan(&receipts); err != nil || receipts != 0 {
+				if err := hostedPostgresAdmin(t, f.service).QueryRowContext(t.Context(), "SELECT count(*) FROM native_commands WHERE organization_id=$1 AND command_key IN ('quota-comment','quota-approve-stdio','quota-approve-http')", "org_security").Scan(&receipts); err != nil || receipts != 0 {
 					t.Fatalf("refused writes persisted receipts=%d err=%v", receipts, err)
 				}
-				unchanged, _, err := readProjectPolicy(t.Context(), f.service.database.db, policyScope)
+				unchanged, err := f.service.ReadTenantProjectPolicy(t.Context(), "org_security", f.project)
 				if err != nil || !reflect.DeepEqual(unchanged.Policy, previous.Policy) {
 					t.Fatalf("refused approval changed policy=%+v err=%v", unchanged, err)
 				}
@@ -480,7 +657,8 @@ func TestHostedProjectTools(t *testing.T) {
 			if len(policyRead.Data.History) != 1 || policyRead.Data.History[0].PreviousDefinitionDigest != previous.Policy.SourceDigest || policyRead.Data.History[0].DefinitionDigest != candidate.SourceDigest || policyRead.Data.History[0].AppliedBy != attribution.ApprovedBy || policyRead.Data.History[0].AppliedAt == "" {
 				t.Fatalf("MCP lost workflow apply history: %+v", policyRead.Data.History)
 			}
-			integration, err := readProjectIntegration(t.Context(), f.service.database.db, nativeScope{organization: "org_security", project: f.project})
+			integrationRecord, err := f.service.ReadProjectRecord(t.Context(), hubscope.NativeScope{Organization: "org_security", Project: f.project})
+			integration := projectIntegrationRecord(integrationRecord)
 			wantStates := append([]tracker.NativeState{{Name: "Triage", Transitions: []string{"Backlog", "Todo", "Cancelled"}}}, candidate.Workflow.States...)
 			if err != nil || integration.Authority["workflow"] != "repository" || integration.WorkflowSource != candidate.Workflow.Source || integration.WorkflowSourceRevision != candidate.SourceRevision || !reflect.DeepEqual(integration.States, wantStates) {
 				t.Fatalf("approved workflow = %+v, %v", integration, err)
@@ -488,6 +666,72 @@ func TestHostedProjectTools(t *testing.T) {
 			if _, err := (hostedOperatorExecutor{f.service}).Execute(ctx, read("get_change_review_policy")); err != nil {
 				t.Fatal(err)
 			}
+			t.Run("same policy reapproval", func(t *testing.T) {
+				committed, err := e.command(ctx, approve, projectCommandExecute)
+				if err != nil || committed == nil {
+					t.Fatalf("committed approval replay=%s err=%v", committed, err)
+				}
+				unchanged := projectCall(t, "approve_project_policy", id, "reapprove-unchanged", operatortool.PolicyApprovalInput{ExpectedID: candidate.ID, ObservedPolicyID: candidate.ID})
+				if raw, err := e.command(ctx, unchanged, projectCommandExecute); err != nil || raw == nil {
+					t.Fatalf("unchanged reapproval=%s err=%v", raw, err)
+				}
+				admin := hostedPostgresAdmin(t, f.service)
+				if _, err := admin.ExecContext(t.Context(), "UPDATE projects SET workflow_source=$3 WHERE organization_id=$1 AND id=$2", "org_security", f.project, "RENAMED-WORKFLOW.md"); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() {
+					cleanup, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), hubapi.DefaultCleanupBudget)
+					defer cancel()
+					if _, err := admin.ExecContext(cleanup, "UPDATE projects SET workflow_source=$3 WHERE organization_id=$1 AND id=$2", "org_security", f.project, candidate.Workflow.Source); err != nil {
+						t.Error(err)
+					}
+				})
+				scope := hubscope.NativeScope{Organization: "org_security", Project: f.project}
+				policyBefore, err := f.service.ReadTenantProjectPolicy(t.Context(), "org_security", f.project)
+				if err != nil {
+					t.Fatal(err)
+				}
+				recordBefore, err := f.service.ReadProjectRecord(t.Context(), scope)
+				if err != nil {
+					t.Fatal(err)
+				}
+				reviewBefore, err := f.service.changeReviewPolicyRecord(t.Context(), scope)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, test := range []struct {
+					name  string
+					input operatortool.PolicyApprovalInput
+				}{
+					{"observed", operatortool.PolicyApprovalInput{ExpectedID: candidate.ID, ObservedPolicyID: candidate.ID}},
+					{"descriptor", operatortool.PolicyApprovalInput{ExpectedID: candidate.ID, Policy: candidate}},
+				} {
+					key := "reapprove-changed-" + test.name
+					var refusal *hubapi.NativeError
+					if raw, err := e.command(ctx, projectCall(t, "approve_project_policy", id, key, test.input), projectCommandExecute); !errors.As(err, &refusal) || refusal.Code != "policy_mismatch" || refusal.Status != http.StatusConflict || raw != nil {
+						t.Fatalf("%s reapproval after workflow change=%s err=%v", test.name, raw, err)
+					}
+					policyAfter, err := f.service.ReadTenantProjectPolicy(t.Context(), "org_security", f.project)
+					if err != nil || !reflect.DeepEqual(policyAfter, policyBefore) {
+						t.Fatalf("%s refusal changed policy=%+v err=%v", test.name, policyAfter, err)
+					}
+					recordAfter, err := f.service.ReadProjectRecord(t.Context(), scope)
+					if err != nil || !reflect.DeepEqual(projectIntegrationRecord(recordAfter), projectIntegrationRecord(recordBefore)) || recordAfter.Core.WorkflowSource != "RENAMED-WORKFLOW.md" {
+						t.Fatalf("%s refusal changed workflow=%+v err=%v", test.name, projectIntegrationRecord(recordAfter), err)
+					}
+					reviewAfter, err := f.service.changeReviewPolicyRecord(t.Context(), scope)
+					if err != nil || !reflect.DeepEqual(reviewAfter, reviewBefore) {
+						t.Fatalf("%s refusal changed review defaults=%+v err=%v", test.name, reviewAfter, err)
+					}
+					var receipts int
+					if err := admin.QueryRowContext(t.Context(), "SELECT count(*) FROM native_commands WHERE organization_id=$1 AND command_key=$2", "org_security", key).Scan(&receipts); err != nil || receipts != 0 {
+						t.Fatalf("%s refusal receipts=%d err=%v", test.name, receipts, err)
+					}
+				}
+				if replay, err := e.command(ctx, approve, projectCommandExecute); err != nil || string(replay) != string(committed) {
+					t.Fatalf("committed approval replay after workflow change=%s want %s err=%v", replay, committed, err)
+				}
+			})
 			sources.Workflow = append(sources.Workflow, []byte("Changed policy.\n")...)
 			sources.ConfigPath = "stale-detent.yaml"
 			workflow, err = workflowconfig.ParseProjectDefinition(sources)
@@ -505,15 +749,16 @@ func TestHostedProjectTools(t *testing.T) {
 			if _, err := e.Execute(ctx, stalePolicy); !errors.Is(err, mutation.ErrConflict) {
 				t.Fatalf("stale expected policy = %v", err)
 			}
-			unchanged, _, err := readProjectPolicy(t.Context(), f.service.database.db, policyScope)
+			unchanged, err := f.service.ReadTenantProjectPolicy(t.Context(), "org_security", f.project)
 			if err != nil || !reflect.DeepEqual(unchanged.Policy, candidate) {
 				t.Fatalf("stale approval changed policy = %+v, %v", unchanged, err)
 			}
-			unchangedIntegration, err := readProjectIntegration(t.Context(), f.service.database.db, nativeScope{organization: "org_security", project: f.project})
+			unchangedRecord, err := f.service.ReadProjectRecord(t.Context(), hubscope.NativeScope{Organization: "org_security", Project: f.project})
+			unchangedIntegration := projectIntegrationRecord(unchangedRecord)
 			if err != nil || !reflect.DeepEqual(unchangedIntegration, integration) {
 				t.Fatalf("stale approval changed workflow = %+v, %v", unchangedIntegration, err)
 			}
-			rules, err := readChangePolicy(t.Context(), f.service.database.db, nativeScope{organization: "org_security", project: f.project})
+			rules, err := f.service.changeReviewPolicyRecord(t.Context(), hubscope.NativeScope{Organization: "org_security", Project: f.project})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -566,12 +811,19 @@ func TestHostedProjectTools(t *testing.T) {
 						t.Fatalf("MCP override refusal = %v", err)
 					}
 				}
-				stored, readErr := readProjectIntegration(t.Context(), f.service.database.db, nativeScope{organization: "org_security", project: newProject.ID})
+				storedRecord, readErr := f.service.ReadProjectRecord(t.Context(), hubscope.NativeScope{Organization: "org_security", Project: newProject.ID})
+				stored := projectIntegrationRecord(storedRecord)
 				if readErr != nil || stored.Authority["workflow"] != "repository" || !reflect.DeepEqual(stored.States, states) || stored.Revision != 2 {
 					t.Fatalf("MCP override changed repository workflow: %#v, %v", stored, readErr)
 				}
 			}
-			operatorSQL(t, f, "DELETE FROM hosted_project_grants WHERE user_id=? AND project_id=?", owner.identity.Subject, newProject.ID)
+			if err := f.service.config.TenantRepository.WriteTenant(t.Context(), "org_security", corestore.Serving, func(w tenantstore.Writer) error {
+				member, err := w.AccessMember(t.Context(), owner.identity.Subject)
+				member.Role = "member"
+				return errors.Join(err, w.UpdateAccessMember(t.Context(), member), w.DeleteAccessProjectGrant(t.Context(), owner.identity.Subject, newProject.ID))
+			}); err != nil {
+				t.Fatal(err)
+			}
 			for _, retryCtx := range []context.Context{ctx, connect("create-revoked")} {
 				if _, err := e.Execute(retryCtx, create); !errors.Is(err, operatortool.ErrAccessDenied) {
 					t.Fatalf("created resource revoked replay=%v", err)
@@ -581,14 +833,39 @@ func TestHostedProjectTools(t *testing.T) {
 				t.Fatalf("created resource revoked action result=%v", err)
 			}
 			revoke := projectCall(t, "revoke_project_policy", id, "revoke", operatortool.PolicyRevokeInput{ExpectedID: candidate.ID})
-			operatorSQL(t, f, "UPDATE hosted_members SET role='viewer' WHERE user_id=?", owner.identity.Subject)
+			if err := f.service.config.TenantRepository.WriteTenant(t.Context(), "org_security", corestore.Serving, func(w tenantstore.Writer) error {
+				member, err := w.AccessMember(t.Context(), owner.identity.Subject)
+				if err != nil {
+					return err
+				}
+				member.Role, member.UpdatedAt = "viewer", f.service.config.Clock()
+				return w.UpdateAccessMember(t.Context(), member)
+			}); err != nil {
+				t.Fatal(err)
+			}
 			if _, err := e.Execute(ctx, revoke); !errors.Is(err, operatortool.ErrAccessDenied) {
 				t.Fatalf("downgraded revoke=%v", err)
 			}
 			if _, err := e.Execute(ctx, ordinary); !errors.Is(err, operatortool.ErrAccessDenied) {
 				t.Fatalf("downgraded replay=%v", err)
 			}
-			operatorSQL(t, f, "DELETE FROM hosted_project_grants WHERE user_id=?", owner.identity.Subject)
+			if err := f.service.config.TenantRepository.WriteTenant(t.Context(), "org_security", corestore.Serving, func(w tenantstore.Writer) error {
+				grants, err := w.AccessProjectGrants(t.Context(), owner.identity.Subject, "", 200)
+				if err != nil {
+					return err
+				}
+				if len(grants) >= 200 {
+					return errors.New("project tool fixture grants exceed one bounded page")
+				}
+				for _, grant := range grants {
+					if err := w.DeleteAccessProjectGrant(t.Context(), owner.identity.Subject, grant.ProjectID); err != nil {
+						return err
+					}
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
 			if _, err := e.Execute(ctx, read("get_native_project")); !errors.Is(err, operatortool.ErrAccessDenied) {
 				t.Fatalf("revoked direct read=%v", err)
 			}
@@ -603,11 +880,15 @@ func TestHostedProjectTools(t *testing.T) {
 
 // Import page retries must reuse the durable receipt and never expose transport errors.
 func TestProjectImportToolReceipts(t *testing.T) {
+	t.Parallel()
 	backend := &importFixtureBackend{}
 	f := newIntegrationFixture(t, backend)
 	captureds := make(chan context.Context, 1)
 	// The resolver derives the organization from the registered native entry path.
-	f.service.echo.GET("/api/v2/organizations/:organization/project-import-test", func(c echo.Context) error { captureds <- c.Request().Context(); return c.NoContent(http.StatusOK) }, f.service.operatorAuthority)
+	f.service.echo.GET("/api/v2/organizations/:organization/project-import-test", func(c echo.Context) error {
+		captureds <- context.WithoutCancel(c.Request().Context())
+		return c.NoContent(http.StatusOK)
+	}, f.service.operatorAuthority)
 	path := "/api/v2/organizations/" + string(f.project.OrganizationID) + "/project-import-test"
 	requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodGet, path, testHubAdminToken, nil), http.StatusOK)
 	captured := <-captureds
@@ -628,7 +909,7 @@ func TestProjectImportToolReceipts(t *testing.T) {
 	if replay := projectAction(t, e, connect("create-native-reconnect"), create); replay.Result != created.Result {
 		t.Fatalf("native create replay=%+v", replay)
 	}
-	approveHubTestPolicy(t, f.service, "/api/v1/repositories/digitaldrywood/detent/policy", hubTestPolicy())
+	approveHubTestPolicy(t, f.service, f.base+"/policy", hubTestPolicy())
 	legacy, err := e.Execute(ctx, operatortool.Call{Name: "get_project_policy", Arguments: json.RawMessage(`{"project_id":"` + string(f.project.ID) + `","repository_policy":true}`)})
 	if err != nil || !strings.Contains(string(legacy.Content), hubTestPolicy().ID) {
 		t.Fatalf("repository policy=%s %v", legacy.Content, err)

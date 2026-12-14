@@ -19,22 +19,23 @@ import (
 	"github.com/digitaldrywood/detent/internal/cloudassert"
 )
 
-const archiveBindingSelect = `SELECT organization_id,id,revision,backend,endpoint,region,bucket,prefix,credential_reference,versioned FROM archive_storage_bindings`
+const archiveBindingSelect = `SELECT organization_id,id,revision,backend,endpoint,region,bucket,prefix,credential_reference,versioned FROM platform.archive_storage_bindings`
 
 const maxArchiveOrigins = 16
 const maxArchiveOriginBytes = 4096
 
-func archiveBindingOrigins(ctx context.Context, q queryer, organization, candidate string) ([]string, error) {
-	rows, err := q.QueryContext(ctx, `WITH RECURSIVE origins(endpoint) AS (
- SELECT (SELECT endpoint FROM archive_storage_bindings WHERE organization_id=? ORDER BY endpoint COLLATE NOCASE LIMIT 1)
+func archiveBindingOrigins(ctx context.Context, q queryer, organization, candidate string) (_ []string, resultErr error) {
+	query := `WITH RECURSIVE origins(endpoint,ordinal) AS (
+ SELECT (SELECT min(lower(endpoint)) FROM platform.archive_storage_bindings WHERE organization_id=$1),1
  UNION ALL
- SELECT (SELECT endpoint FROM archive_storage_bindings WHERE organization_id=? AND endpoint>origins.endpoint COLLATE NOCASE ORDER BY endpoint COLLATE NOCASE LIMIT 1)
- FROM origins WHERE endpoint IS NOT NULL LIMIT ?
-) SELECT substr(endpoint,1,?) FROM origins WHERE endpoint IS NOT NULL`, organization, organization, maxArchiveOrigins+1, maxArchiveOriginBytes+1)
+ SELECT (SELECT min(lower(endpoint)) FROM platform.archive_storage_bindings WHERE organization_id=$2 AND lower(endpoint)>origins.endpoint),ordinal+1
+ FROM origins WHERE endpoint IS NOT NULL AND ordinal<$3
+ ) SELECT substr(endpoint,1,$4) FROM origins WHERE endpoint IS NOT NULL`
+	rows, err := q.QueryContext(ctx, query, organization, organization, maxArchiveOrigins+1, maxArchiveOriginBytes+1)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer closeEntryRows(rows, &resultErr)
 	origins := make([]string, 0, maxArchiveOrigins)
 	total := 0
 	add := func(endpoint string) error {
@@ -95,12 +96,12 @@ func scanArchiveBinding(row rowScanner) (attachment.StorageBinding, error) {
 	return b, err
 }
 
-func (s *Service) ensureLegacyArchiveBinding(ctx context.Context, organization string) error {
+func (s *Service) ensureLegacyArchiveBinding(ctx context.Context, organization string) (resultErr error) {
 	if s.config.Attachments == nil {
 		return nil
 	}
 	var exists bool
-	if err := s.registry.store.reader.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM archive_storage_bindings WHERE organization_id=? AND id='')`, organization).Scan(&exists); err != nil {
+	if err := s.registry.store.reader.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM platform.archive_storage_bindings WHERE organization_id=$1 AND id='')`, organization).Scan(&exists); err != nil {
 		return err
 	}
 	if exists {
@@ -116,31 +117,31 @@ func (s *Service) ensureLegacyArchiveBinding(ctx context.Context, organization s
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer tx.cleanup(ctx, &resultErr)
 	if _, err := archiveBindingOrigins(ctx, tx, organization, b.Endpoint); err != nil {
 		return err
 	}
 
-	_, err = tx.ExecContext(ctx, `INSERT INTO archive_storage_bindings(organization_id,id,revision,backend,endpoint,region,bucket,prefix,credential_reference,versioned)
- SELECT ?,?,0,?,?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM organizations WHERE id=? AND state IN ('ready','deleting')) ON CONFLICT(organization_id,id) DO NOTHING`, organization, "", b.Backend, b.Endpoint, b.Region, b.Bucket, b.Prefix, b.CredentialReference, b.Versioned, organization)
+	_, err = tx.ExecContext(ctx, `INSERT INTO platform.archive_storage_bindings(organization_id,id,revision,backend,endpoint,region,bucket,prefix,credential_reference,versioned)
+ SELECT $1,$2,0,$3,$4,$5,$6,$7,$8,$9 WHERE EXISTS(SELECT 1 FROM platform.organizations WHERE id=$10 AND state IN ('ready','deleting')) ON CONFLICT(organization_id,id) DO NOTHING`, organization, "", b.Backend, b.Endpoint, b.Region, b.Bucket, b.Prefix, b.CredentialReference, b.Versioned, organization)
 	if err != nil {
 		return err
 	}
-	return tx.Commit()
+	return tx.Commit(ctx)
 }
 
 func (s *Service) currentArchiveBinding(ctx context.Context, organization string) (attachment.StorageBinding, error) {
 	if err := s.ensureLegacyArchiveBinding(ctx, organization); err != nil {
 		return attachment.StorageBinding{}, err
 	}
-	b, err := scanArchiveBinding(s.registry.store.reader.QueryRowContext(ctx, archiveBindingSelect+` WHERE organization_id=? ORDER BY revision DESC LIMIT 1`, organization))
+	b, err := scanArchiveBinding(s.registry.store.reader.QueryRowContext(ctx, archiveBindingSelect+` WHERE organization_id=$1 ORDER BY revision DESC LIMIT 1`, organization))
 	if errors.Is(err, sql.ErrNoRows) {
 		return attachment.StorageBinding{}, nil
 	}
 	return b, err
 }
 
-func (s *Service) saveArchiveBinding(ctx context.Context, b attachment.StorageBinding, expected int64) (attachment.StorageBinding, error) {
+func (s *Service) saveArchiveBinding(ctx context.Context, b attachment.StorageBinding, expected int64) (_ attachment.StorageBinding, resultErr error) {
 	if b.Validate() != nil {
 		return b, attachment.ErrInvalid
 	}
@@ -148,9 +149,9 @@ func (s *Service) saveArchiveBinding(ctx context.Context, b attachment.StorageBi
 	if err != nil {
 		return b, err
 	}
-	defer tx.Rollback()
+	defer tx.cleanup(ctx, &resultErr)
 	var current int64
-	if err := tx.QueryRowContext(ctx, `SELECT coalesce(max(revision),0) FROM archive_storage_bindings WHERE organization_id=?`, b.Organization).Scan(&current); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT coalesce(max(revision),0) FROM platform.archive_storage_bindings WHERE organization_id=$1`, b.Organization).Scan(&current); err != nil {
 		return b, err
 	}
 	if current != expected {
@@ -164,8 +165,8 @@ func (s *Service) saveArchiveBinding(ctx context.Context, b attachment.StorageBi
 	b.Revision = current + 1
 	digest := sha256.Sum256([]byte(b.Organization + "\n" + strconv.FormatInt(b.Revision, 10)))
 	b.ID = "asb_" + hex.EncodeToString(digest[:16])
-	result, err := tx.ExecContext(ctx, `INSERT INTO archive_storage_bindings(organization_id,id,revision,backend,endpoint,region,bucket,prefix,credential_reference,versioned)
-SELECT ?,?,?,?,?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM organizations WHERE id=? AND state='ready')`, b.Organization, b.ID, b.Revision, b.Backend, b.Endpoint, b.Region, b.Bucket, b.Prefix, b.CredentialReference, b.Versioned, b.Organization)
+	result, err := tx.ExecContext(ctx, `INSERT INTO platform.archive_storage_bindings(organization_id,id,revision,backend,endpoint,region,bucket,prefix,credential_reference,versioned)
+SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,$10 WHERE EXISTS(SELECT 1 FROM platform.organizations WHERE id=$11 AND state='ready')`, b.Organization, b.ID, b.Revision, b.Backend, b.Endpoint, b.Region, b.Bucket, b.Prefix, b.CredentialReference, b.Versioned, b.Organization)
 	if err != nil {
 		return b, err
 	}
@@ -176,7 +177,7 @@ SELECT ?,?,?,?,?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM organizations WHERE id=? A
 	if count != 1 {
 		return b, ErrOrganizationNotFound
 	}
-	return b, tx.Commit()
+	return b, tx.Commit(ctx)
 }
 
 func (s *Service) bindingStorage(ctx context.Context, b attachment.StorageBinding) (attachment.ArchiveStorage, error) {
@@ -205,7 +206,7 @@ func (s *Service) bindingStorage(ctx context.Context, b attachment.StorageBindin
 	if err != nil {
 		return nil, fmt.Errorf("archive credentials: %w: %w", artifact.ErrStorage, err)
 	}
-	storage, err := attachment.NewBindingStorage(ctx, b, secret, s.config.attachmentTransport)
+	storage, err := attachment.NewBindingStorage(ctx, b, secret, s.config.AttachmentTransport)
 	if err != nil {
 		return nil, fmt.Errorf("archive binding storage: %w: %w", artifact.ErrStorage, err)
 	}
@@ -213,16 +214,20 @@ func (s *Service) bindingStorage(ctx context.Context, b attachment.StorageBindin
 }
 
 func (s *Service) archiveStorageForReference(ctx context.Context, organization string, ref attachment.ArchiveReference) (attachment.ArchiveStorage, error) {
-	if ref.BindingID == "" {
+	return s.archiveStorageForBinding(ctx, organization, ref.BindingID, ref.CustomerOwned)
+}
+
+func (s *Service) archiveStorageForBinding(ctx context.Context, organization, bindingID string, customerOwned bool) (attachment.ArchiveStorage, error) {
+	if bindingID == "" {
 		if err := s.ensureLegacyArchiveBinding(ctx, organization); err != nil {
 			return nil, artifact.ErrStorage
 		}
 	}
-	b, err := scanArchiveBinding(s.registry.store.reader.QueryRowContext(ctx, archiveBindingSelect+` WHERE organization_id=? AND id=?`, organization, ref.BindingID))
-	if errors.Is(err, sql.ErrNoRows) && ref.BindingID == "" {
+	b, err := scanArchiveBinding(s.registry.store.reader.QueryRowContext(ctx, archiveBindingSelect+` WHERE organization_id=$1 AND id=$2`, organization, bindingID))
+	if errors.Is(err, sql.ErrNoRows) && bindingID == "" {
 		return s.bindingStorage(ctx, attachment.StorageBinding{})
 	}
-	if err != nil || (b.Backend == "s3") != ref.CustomerOwned {
+	if err != nil || (b.Backend == "s3") != customerOwned {
 		return nil, artifact.ErrStorage
 	}
 	return s.bindingStorage(ctx, b)

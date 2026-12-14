@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"regexp"
+	"strings"
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/gate"
@@ -26,6 +28,8 @@ const NativeDispatchPriorityCapability = "dispatch_priority"
 const NativeLandingCapacityCapability = "project_landing_capacity"
 
 const NativeDispatchWaitCapability = "native_dispatch_wait"
+const NativeLongPollRequestBudget = 40 * time.Second
+const NativeClaimPreviewCapacityCapability = "native_claim_preview_capacity"
 const NativeHostMetricsCapability = "runner_host_metrics"
 
 const NativeHeartbeatChangesCapability = "native_heartbeat_changes"
@@ -39,6 +43,8 @@ const NativeRunnerUpdateCapability = "runner_installed_update"
 const NativeProjectDiagnosticsCapability = "runner_project_diagnostics"
 
 const NativeProjectConfigurationCapability = "runner_project_configuration"
+
+const NativeHubProjectConfigurationCapability = "runner_hub_project_configuration"
 
 const NativeRunnerCapacityCapability = "runner_capacity_configuration"
 const NativeLocalChecksCapability = "runner_local_checks"
@@ -90,7 +96,16 @@ type Provenance struct {
 	ObservedAt        time.Time `json:"observed_at,omitzero"`
 }
 
+type NativeWorkpad struct {
+	Phase     string    `json:"phase"`
+	Body      string    `json:"body"`
+	SyncState string    `json:"sync_state"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
 type NativeIssue struct {
+	Queue                  *QueueSummary        `json:"queue,omitempty"`
+	Workpad                *NativeWorkpad       `json:"workpad,omitempty"`
 	ChangeSequence         int64                `json:"change_sequence,omitempty"`
 	LatestTransitionReason string               `json:"-"`
 	ReleaseDelivery        *ReleaseDelivery     `json:"release_delivery,omitempty"`
@@ -99,39 +114,41 @@ type NativeIssue struct {
 	LinkedSource           *LinkedIssueSource   `json:"linked_source,omitempty"`
 	IgnoreDependencies     bool                 `json:"ignore_dependencies,omitempty"`
 	NativeReference
-	WebURL             string              `json:"web_url"`
-	PublicationReused  bool                `json:"publication_reused,omitempty"`
-	Type               string              `json:"type,omitempty"`
-	ReportContext      *ReportContext      `json:"report_context,omitempty"`
-	Verification       *NativeVerification `json:"verification,omitempty"`
-	Title              string              `json:"title"`
-	Body               string              `json:"body"`
-	Snippet            string              `json:"snippet,omitempty"`
-	SearchScore        float64             `json:"search_score,omitempty"`
-	State              string              `json:"state"`
-	ReporterStatus     string              `json:"reporter_status,omitempty"`
-	Archived           bool                `json:"archived"`
-	Terminal           bool                `json:"terminal"`
-	SchedulingEligible *bool               `json:"scheduling_eligible,omitempty"`
-	Priority           *int                `json:"priority,omitempty"`
-	Labels             []string            `json:"labels"`
-	Assignees          []string            `json:"assignees"`
-	Actor              Actor               `json:"actor"`
-	Provenance         *Provenance         `json:"provenance,omitempty"`
-	CreatedAt          time.Time           `json:"created_at"`
-	UpdatedAt          time.Time           `json:"updated_at"`
-	ClosedAt           *time.Time          `json:"closed_at,omitempty"`
-	ListChange         *NativeListChange   `json:"list_change,omitempty"`
-	PullRequest        *NativePullRequest  `json:"pull_request,omitempty"`
-	LastActivityAt     time.Time           `json:"last_activity_at"`
-	Dependencies       []NativeWorkItemID  `json:"dependencies"`
-	Blockers           []NativeDependency  `json:"blockers"`
-	Dependents         []NativeDependency  `json:"dependents"`
-	Related            []NativeDependency  `json:"related,omitempty"`
-	DependencyReady    bool                `json:"dependency_ready"`
-	BlockedReason      DependencyReason    `json:"blocked_reason"`
-	UnblocksReason     DependencyReason    `json:"unblocks_reason"`
-	ExternalReferences []ExternalReference `json:"external_references"`
+	WebURL             string                  `json:"web_url"`
+	PublicationReused  bool                    `json:"publication_reused,omitempty"`
+	Type               string                  `json:"type,omitempty"`
+	ReportContext      *ReportContext          `json:"report_context,omitempty"`
+	Verification       *NativeVerification     `json:"verification,omitempty"`
+	Title              string                  `json:"title"`
+	Body               string                  `json:"body"`
+	BodyRead           *NativeRecoveryBodyRead `json:"body_read,omitempty"`
+	Snippet            string                  `json:"snippet,omitempty"`
+	SearchScore        float64                 `json:"search_score,omitempty"`
+	State              string                  `json:"state"`
+	ReporterStatus     string                  `json:"reporter_status,omitempty"`
+	Archived           bool                    `json:"archived"`
+	Terminal           bool                    `json:"terminal"`
+	SchedulingEligible *bool                   `json:"scheduling_eligible,omitempty"`
+	Priority           *int                    `json:"priority,omitempty"`
+	Labels             []string                `json:"labels"`
+	Assignees          []string                `json:"assignees"`
+	Actor              Actor                   `json:"actor"`
+	Provenance         *Provenance             `json:"provenance,omitempty"`
+	CreatedAt          time.Time               `json:"created_at"`
+	UpdatedAt          time.Time               `json:"updated_at"`
+	ClosedAt           *time.Time              `json:"closed_at,omitempty"`
+	ListChange         *NativeListChange       `json:"list_change,omitempty"`
+	PullRequest        *NativePullRequest      `json:"pull_request,omitempty"`
+	LastActivityAt     time.Time               `json:"last_activity_at"`
+	Dependencies       []NativeWorkItemID      `json:"dependencies"`
+	Blockers           []NativeDependency      `json:"blockers"`
+	BlockersTruncated  bool                    `json:"blockers_truncated,omitempty"`
+	Dependents         []NativeDependency      `json:"dependents"`
+	Related            []NativeDependency      `json:"related,omitzero"`
+	DependencyReady    bool                    `json:"dependency_ready"`
+	BlockedReason      DependencyReason        `json:"blocked_reason"`
+	UnblocksReason     DependencyReason        `json:"unblocks_reason"`
+	ExternalReferences []ExternalReference     `json:"external_references"`
 	// Change is the item's change review surface, present only on a resource
 	// the caller asked for it with (include=change). It is null everywhere
 	// else, so the default work item resource is what it always was.
@@ -266,6 +283,7 @@ type CreateIssue struct {
 	Mutation
 	ChallengeToken      string                          `json:"challenge_token,omitempty"`
 	NotDuplicateOf      []int                           `json:"not_duplicate_of,omitempty"`
+	RelatedTo           []int                           `json:"related_to,omitempty"`
 	ScheduledFailure    *ScheduledFailure               `json:"scheduled_failure,omitempty"`
 	ScheduledValidation *gate.ScheduledValidationReport `json:"scheduled_validation,omitempty"`
 	GitHubIssueURL      string                          `json:"github_issue_url,omitempty"`
@@ -417,6 +435,7 @@ type Transition struct {
 	State            string   `json:"state"`
 	Reason           string   `json:"reason"`
 	ReasonDetail     string   `json:"reason_detail,omitempty"`
+	WorkflowLabel    string   `json:"workflow_label,omitempty"`
 }
 
 type DependencyMutation struct {
@@ -449,6 +468,7 @@ type HistoryDataOmission struct {
 }
 
 type CollaborationData struct {
+	CommentCursor     int64                    `json:"comment_cursor,omitempty"`
 	BlockerAttemptID  string                   `json:"blocker_attempt_id,omitempty"`
 	Decision          *NativeSchedulerDecision `json:"decision,omitempty"`
 	Change            *NativeChangeReference   `json:"change,omitempty"`
@@ -479,16 +499,18 @@ type EventCompaction struct {
 	RemovedBytes    int64            `json:"removed_bytes"`
 	RemovedByType   map[string]int64 `json:"removed_by_type"`
 	CompactedAt     time.Time        `json:"compacted_at"`
-
-	CompactedActivityEvents int64 `json:"compacted_activity_events,omitempty"`
 }
 
 type NativeIssuePage struct {
-	ChangeSequence int64 `json:"change_sequence"`
+	ContinuationUnavailable   bool       `json:"continuation_unavailable,omitempty"`
+	Partial                   bool       `json:"partial,omitempty"`
+	ProjectionPending         bool       `json:"projection_pending"`
+	ProjectionOldestPendingAt *time.Time `json:"projection_oldest_pending_at,omitempty"`
+	ChangeSequence            int64      `json:"change_sequence"`
 	Page[NativeIssue]
 	Total        int                `json:"total"`
 	Work         *NativeWorkSummary `json:"work,omitempty"`
-	Cards        []NativeBoardCard  `json:"cards,omitempty"`
+	Cards        []NativeBoardCard  `json:"cards,omitzero"`
 	Sequence     int64              `json:"sequence,omitempty"`
 	GrantVersion string             `json:"grant_version,omitempty"`
 }
@@ -496,7 +518,7 @@ type NativeIssuePage struct {
 type NativeWorkSummary struct {
 	Completed      int                   `json:"completed"`
 	Cancelled      int                   `json:"cancelled"`
-	ShippedWindows []NativeShippedWindow `json:"shipped_windows,omitempty"`
+	ShippedWindows []NativeShippedWindow `json:"shipped_windows,omitzero"`
 	Items          []NativeIssue         `json:"items"`
 	Lanes          []NativeWorkLane      `json:"lanes"`
 	Truncated      bool                  `json:"truncated"`
@@ -533,6 +555,7 @@ type NativeProject struct {
 }
 
 type NativeClaim struct {
+	LegacyPlanStop          string                    `json:"legacy_plan_stop,omitempty"`
 	LandingCapacity         int                       `json:"landing_capacity,omitempty"`
 	DispatchPriorityByState []string                  `json:"dispatch_priority_by_state,omitempty"`
 	DispatchPriorityByLabel []string                  `json:"dispatch_priority_by_label,omitempty"`
@@ -552,7 +575,14 @@ type NativeClaim struct {
 	LabelExclude            []string                  `json:"label_exclude,omitempty"`
 }
 
+type NativeClaimDependencyFacts struct {
+	BlockersTruncated bool               `json:"blockers_truncated,omitempty"`
+	Blockers          []NativeDependency `json:"blockers"`
+	DependencyReady   bool               `json:"dependency_ready"`
+}
+
 type NativeLease struct {
+	*NativeClaimDependencyFacts
 	RunDetailBatching   bool                          `json:"run_detail_batching,omitempty"`
 	IsolationPolicy     *isolation.Policy             `json:"isolation_policy,omitempty"`
 	ProviderReservation *providercapacity.Reservation `json:"provider_reservation,omitempty"`
@@ -576,21 +606,31 @@ type NativeCapacityCandidate struct {
 
 type NativeCapacityPreview struct {
 	NativeClaim
-	After WorkItemID `json:"after,omitempty"`
-	Limit int        `json:"limit,omitempty"`
+	After         WorkItemID `json:"after,omitempty"`
+	Limit         int        `json:"limit,omitempty"`
+	CheckCapacity bool       `json:"check_capacity,omitempty"`
 }
 
 type NativeCapacityPage struct {
-	Items []NativeIssue `json:"items"`
-	Next  WorkItemID    `json:"next,omitempty"`
+	Items        []NativeIssue `json:"items"`
+	Next         WorkItemID    `json:"next,omitempty"`
+	CapacityFull bool          `json:"capacity_full,omitempty"`
 }
 
 type NativeLeaseMutation struct {
-	CancelAttempt   bool         `json:"cancel_attempt,omitempty"`
-	LandingCapacity int          `json:"landing_capacity,omitempty"`
-	FencingToken    FencingToken `json:"fencing_token,string"`
-	TTLSeconds      int64        `json:"ttl_seconds,omitempty"`
-	Reason          string       `json:"reason,omitempty"`
+	ProviderPhase   *NativeProviderPhaseMutation `json:"provider_phase,omitempty"`
+	PreStartRefusal *NativePreStartRefusal       `json:"pre_start_refusal,omitempty"`
+	CancelAttempt   bool                         `json:"cancel_attempt,omitempty"`
+	LandingCapacity int                          `json:"landing_capacity,omitempty"`
+	FencingToken    FencingToken                 `json:"fencing_token,string"`
+	TTLSeconds      int64                        `json:"ttl_seconds,omitempty"`
+	Reason          string                       `json:"reason,omitempty"`
+}
+
+type NativeProviderPhaseMutation struct {
+	Expected    providercapacity.Requirement `json:"expected"`
+	Requirement providercapacity.Requirement `json:"requirement"`
+	Sequence    int64                        `json:"sequence,string"`
 }
 
 type NativeDisposition struct {
@@ -600,6 +640,44 @@ type NativeDisposition struct {
 	ReasonCode      string            `json:"reason_code,omitempty"`
 	FinalSummary    string            `json:"final_summary,omitempty"`
 	BlockerEvidence []workpad.Blocker `json:"blocker_evidence,omitempty"`
+}
+
+const MaxAttemptWorkerStartKeyBytes = 128
+
+type NativeAttemptWorker struct {
+	PID       int32     `json:"pid"`
+	PGID      int32     `json:"pgid"`
+	StartedAt time.Time `json:"started_at"`
+	StartKey  string    `json:"start_key"`
+}
+
+var submicrosecondWorkerStart = regexp.MustCompile(`[.,][0-9]{6}0*[1-9]`)
+
+func (w *NativeAttemptWorker) UnmarshalJSON(data []byte) error {
+	type fields NativeAttemptWorker
+	var wire struct {
+		fields
+		StartedAt json.RawMessage `json:"started_at"`
+	}
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&wire); err != nil {
+		return err
+	}
+	if submicrosecondWorkerStart.Match(wire.StartedAt) {
+		return errors.New("worker start time exceeds microsecond precision")
+	}
+	if err := json.Unmarshal(wire.StartedAt, &wire.fields.StartedAt); err != nil {
+		return err
+	}
+	*w = NativeAttemptWorker(wire.fields)
+	return nil
+}
+
+func (w NativeAttemptWorker) Valid() bool {
+	year := w.StartedAt.UTC().Year()
+	return w.PID > 0 && w.PGID > 0 && !w.StartedAt.IsZero() && year >= 0 && year <= 9999 &&
+		w.StartedAt.Nanosecond()%int(time.Microsecond) == 0 && len(w.StartKey) <= MaxAttemptWorkerStartKeyBytes && strings.TrimSpace(w.StartKey) != ""
 }
 
 type NativeRunData struct {
@@ -637,7 +715,9 @@ type NativeEvidence struct {
 }
 
 type NativeRunEvent struct {
-	PriorEvents []NativeRunEvent `json:"prior_events,omitempty"`
+	Worker        *NativeAttemptWorker `json:"worker,omitempty"`
+	WorkerCleanup *NativeAttemptWorker `json:"worker_cleanup,omitempty"`
+	PriorEvents   []NativeRunEvent     `json:"prior_events,omitempty"`
 	Mutation
 	Type          string        `json:"type"`
 	SchemaVersion int           `json:"schema_version"`

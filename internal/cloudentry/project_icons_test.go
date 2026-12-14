@@ -2,7 +2,6 @@ package cloudentry
 
 import (
 	"bytes"
-	"database/sql"
 	"encoding/json"
 	"fmt"
 	"image"
@@ -23,16 +22,17 @@ func TestProjectIconAttachmentLifecycle(t *testing.T) {
 	t.Parallel()
 	for _, organizationLogo := range []bool{false, true} {
 		t.Run(fmt.Sprintf("organization=%t", organizationLogo), func(t *testing.T) {
+			t.Parallel()
 			store := newSpacesFixture(t, false)
-			storage, err := attachment.NewStorage(t.Context(), store.config(), store.transport)
+			storage, err := attachment.NewStorage(t.Context(), store.Config(), store.Transport)
 			if err != nil {
 				t.Fatal(err)
 			}
 			f := newEntryFixtureWithLogger(t, slog.New(slog.DiscardHandler), func(config *hubserver.Config) { config.Hosted.SharedEntry.Icons = attachment.Icons{Storage: storage} })
 			f.service.attachments = storage
 			alice := newBrowser(t, f.service.Handler())
-			alice.login("/organizations/org_alpha/organization", "user_alice:porg_alpha")
-			_, page := alice.get("/organizations/org_alpha/organization")
+			alice.Login("/organizations/org_alpha/organization", "user_alice:porg_alpha")
+			_, page := alice.Get("/organizations/org_alpha/app/bootstrap")
 			csrf := csrfFrom(t, page)
 			project := attachmentProject(t, alice, "org_alpha")
 			base := "/api/v2/organizations/org_alpha/projects/" + project
@@ -119,7 +119,7 @@ func TestProjectIconAttachmentLifecycle(t *testing.T) {
 				return saved
 			}
 			bob := newBrowser(t, f.service.Handler())
-			bob.login("/organizations/org_beta/organization", "user_bob:porg_beta")
+			bob.Login("/organizations/org_beta/organization", "user_bob:porg_beta")
 			first := save("image")
 			read := attachmentRequest(t, alice, http.MethodGet, first.Icon.URL, nil, nil)
 			if got := attachmentRequest(t, bob, http.MethodGet, first.Icon.URL, nil, nil); got.Code != 404 {
@@ -150,22 +150,15 @@ func TestProjectIconAttachmentLifecycle(t *testing.T) {
 			if got := attachmentRequest(t, alice, http.MethodGet, foreign, nil, nil); got.Code != 404 {
 				t.Fatalf("foreign read=%d", got.Code)
 			}
-			if got := attachmentRequest(t, alice, http.MethodDelete, first.Icon.URL, nil, map[string]string{"X-CSRF-Token": csrf}); got.Code != 404 {
+			deleteURL := "/api/v2/organizations/org_alpha/projects/" + project + "/attachments/" + first.Icon.ImageKey
+			if got := attachmentRequest(t, alice, http.MethodDelete, deleteURL, nil, map[string]string{"X-CSRF-Token": csrf}); got.Code != 404 {
 				t.Fatalf("active icon delete=%d %s", got.Code, got.Body.String())
 			}
-			db, err := sql.Open("sqlite", f.fixtures["org_alpha"].path)
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() {
-				if err := db.Close(); err != nil {
-					t.Error(err)
-				}
-			})
+			db := f.fixtures["org_alpha"].Database
 			used := func() int64 {
 				t.Helper()
 				var n int64
-				if err := db.QueryRowContext(t.Context(), "SELECT value FROM hosted_usage_counters WHERE name='collaboration_bytes'").Scan(&n); err != nil {
+				if err := db.QueryRowContext(t.Context(), "SELECT value FROM hosted_usage_counters WHERE organization_id='org_alpha' AND name='collaboration_bytes'").Scan(&n); err != nil {
 					t.Fatal(err)
 				}
 				return n
@@ -194,9 +187,9 @@ func TestProjectIconAttachmentLifecycle(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				store.mu.Lock()
-				_, exists := store.objects[key]
-				store.mu.Unlock()
+				store.Mu.Lock()
+				_, exists := store.Objects[key]
+				store.Mu.Unlock()
 				if exists {
 					t.Fatal("replaced/reset icon object remains")
 				}
@@ -209,7 +202,7 @@ func TestProjectIconAttachmentLifecycle(t *testing.T) {
 			}
 			if organizationLogo {
 				const exhaustedBytes = 1 << 40
-				if _, err := db.ExecContext(t.Context(), "UPDATE hosted_usage_counters SET value=? WHERE name='collaboration_bytes'", exhaustedBytes); err != nil {
+				if _, err := db.ExecContext(t.Context(), "UPDATE hosted_usage_counters SET value=$1 WHERE organization_id='org_alpha' AND name='collaboration_bytes'", exhaustedBytes); err != nil {
 					t.Fatal(err)
 				}
 				body, err := json.Marshal(map[string]any{"content_base64": buffer.Bytes(), "expected_revision": fmt.Sprint(integration.Revision), "idempotency_key": "quota-logo"})
@@ -220,9 +213,9 @@ func TestProjectIconAttachmentLifecycle(t *testing.T) {
 				if response.Code != http.StatusTooManyRequests {
 					t.Fatalf("quota refusal=%d %s", response.Code, response.Body.String())
 				}
-				store.mu.Lock()
-				objects := len(store.objects)
-				store.mu.Unlock()
+				store.Mu.Lock()
+				objects := len(store.Objects)
+				store.Mu.Unlock()
 				if objects != 0 || used() != exhaustedBytes {
 					t.Fatalf("quota refusal left objects=%d or changed storage usage", objects)
 				}

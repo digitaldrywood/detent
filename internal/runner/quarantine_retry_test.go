@@ -5,25 +5,23 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/digitaldrywood/detent/internal/runner/runworkspace"
+
 	"github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/workspace"
 )
 
 func TestRunnerQuarantinedRebaseReachesFirstTurn(t *testing.T) {
-	if testing.Short() {
-		t.Skip("git subprocess integration")
-	}
-
 	t.Parallel()
 	source := initRunnerSourceRepo(t)
 	root := filepath.Join(t.TempDir(), "workspaces")
-	backend, err := workspace.NewLocalGit(workspace.LocalGitOptions{Root: root, SourceRoot: source, AutoBranch: true})
+	backend, err := workspace.NewLocalGit(workspace.LocalGitOptions{ProcessSource: emptyProcessSource, Root: root, SourceRoot: source, AutoBranch: true})
 	if err != nil {
 		t.Fatal(err)
 	}
 	issue := connector.Issue{ID: "2636", Identifier: "quarantine-retry", BranchName: "detent/quarantine-retry"}
-	first, err := backend.Create(t.Context(), workspaceIssue(defaultProjectID, issue))
+	first, err := backend.Create(t.Context(), runworkspace.Issue(defaultProjectID, issue))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -37,7 +35,7 @@ func TestRunnerQuarantinedRebaseReachesFirstTurn(t *testing.T) {
 		t.Fatal("want conflicted rebase")
 	}
 	agent := &committingAgentBackend{}
-	runner, err := NewRunner(Dependencies{Workflow: config.Workflow{Prompt: "Work on {{ issue.identifier }}"}, Workspace: backend, AgentBackend: agent})
+	runner, err := NewRunner(Dependencies{ProcessSource: emptyProcessSource, Workflow: config.Workflow{Prompt: "Work on {{ issue.identifier }}"}, Workspace: backend, AgentBackend: agent})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -48,8 +46,7 @@ func TestRunnerQuarantinedRebaseReachesFirstTurn(t *testing.T) {
 	if agent.request.Workspace != first.Path || result.FinalState != FinalStateCompleted {
 		t.Fatalf("retry workspace = %q, state = %q", agent.request.Workspace, result.FinalState)
 	}
-	entries, err := os.ReadDir(filepath.Join(root, ".detent", "quarantine"))
-	if err != nil || len(entries) != 1 {
-		t.Fatalf("quarantines = %v, err = %v", entries, err)
+	if _, err := os.Stat(filepath.Join(root, ".detent", "quarantine")); !os.IsNotExist(err) {
+		t.Fatalf("unexpected quarantine directory: err = %v", err)
 	}
 }

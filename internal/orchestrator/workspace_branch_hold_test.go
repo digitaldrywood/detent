@@ -28,15 +28,9 @@ func TestWorkspaceBranchHoldCompletionIsNotWorkFailure(t *testing.T) {
 		ActiveStates:        []string{"In Progress"},
 		TerminalStates:      []string{"Done"},
 		MaxConcurrentAgents: 1,
-		FailureBreaker: FailureBreakerConfig{
-			SameClassLimit: 1,
-			Window:         time.Hour,
-			Cooldown:       time.Hour,
-		},
 	})
 	orch := Orchestrator{cfg: cfg, connector: &terminalRetryConnector{}, workAttempts: attempts, now: func() time.Time { return now }}
 	state := newState(cfg)
-	state.FailureBreaker.Failures["existing"] = []ProjectFailure{{IssueID: "other", At: now.Add(-time.Minute)}}
 	state.Running[issue.ID] = Running{Issue: issue, Attempt: 4, WorkAttemptID: 42, StartedAt: now.Add(-time.Minute)}
 
 	orch.handleRunResult(t.Context(), &state, runpkg.Completion{
@@ -52,9 +46,6 @@ func TestWorkspaceBranchHoldCompletionIsNotWorkFailure(t *testing.T) {
 		RetryDelay:   time.Minute,
 	})
 
-	if got := len(state.FailureBreaker.Failures["existing"]); got != 1 || state.FailureBreaker.Active() {
-		t.Fatalf("FailureBreaker = %#v, want existing evidence unchanged and inactive", state.FailureBreaker)
-	}
 	if _, blocked := state.Blocked[issue.ID]; blocked {
 		t.Fatalf("Blocked[%q] present after branch hold", issue.ID)
 	}
@@ -187,6 +178,22 @@ func TestWorkspaceBranchHoldPollAutoResumesOnRelease(t *testing.T) {
 	}
 	if _, waiting := state.Retry[issue.ID]; waiting {
 		t.Fatalf("Retry[%q] remains after release", issue.ID)
+	}
+}
+
+func TestNativeWorkspaceBranchHoldDoesNotVetoADueRetry(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 8, 24, 14, 0, 0, 0, time.UTC)
+	issue := dispatchTestIssue("issue-example", "In Progress")
+	inspector := &workspaceHoldInspectorStub{results: []runpkg.WorkspaceBranchHold{{Held: true}}}
+	cfg := normalizeConfig(Config{ActiveStates: []string{"In Progress"}, MaxConcurrentAgents: 1})
+	orch := Orchestrator{cfg: cfg, connector: nativeModeStubConnector{}, workspaceHoldInspector: inspector}
+	state := newState(cfg)
+	retry := Retry{Issue: issue, Attempt: 3, DueAt: now, Wait: RetryWait{Kind: retryWaitWorkspaceBranchHeld}}
+	state.Retry[issue.ID] = retry
+	got, skip, reason := orch.pollWorkspaceBranchHold(t.Context(), &state, issue, retry, now)
+	if skip || reason != "" || got.Wait.Kind != "" || state.Retry[issue.ID].Wait.Kind != "" || inspector.calls != 0 {
+		t.Fatalf("historical workspace branch prevented native retry: retry=%+v skip=%t reason=%s inspections=%d", got, skip, reason, inspector.calls)
 	}
 }
 

@@ -4,9 +4,7 @@ import {
 } from "@t3tools/client-runtime/state/threads";
 import { MessageSquareIcon } from "lucide-react";
 
-import { writeTextToClipboard } from "../../hooks/useCopyToClipboard";
-import { Button } from "../ui/button";
-import { toastManager } from "../ui/toast";
+import { CopyButton } from "../CopyButton";
 import type { ComposerBannerStackItem } from "./ComposerBannerStack";
 
 export function feedbackBannerItem(
@@ -24,23 +22,13 @@ export function feedbackBannerItem(
     ...notice,
     actions:
       submission.status === "sent" ? (
-        <Button
+        <CopyButton
+          value={submission.feedbackId}
+          label="Copy ID"
+          buttonText="Copy ID"
           size="xs"
           variant="ghost"
-          onClick={() => {
-            void writeTextToClipboard(submission.feedbackId, "Codex feedback thread ID").catch(
-              (error: unknown) => {
-                toastManager.add({
-                  type: "error",
-                  title: "Could not copy thread ID",
-                  description: error instanceof Error ? error.message : "An error occurred.",
-                });
-              },
-            );
-          }}
-        >
-          Copy ID
-        </Button>
+        />
       ) : undefined,
     ...(submission.status !== "uploading"
       ? { dismissLabel: "Dismiss feedback notice", onDismiss }

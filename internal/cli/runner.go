@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
@@ -15,25 +16,30 @@ import (
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/activehours"
+	"github.com/digitaldrywood/detent/internal/antigravity"
 	"github.com/digitaldrywood/detent/internal/boardsnapshot"
 	"github.com/digitaldrywood/detent/internal/budget"
 	"github.com/digitaldrywood/detent/internal/claudecode"
+	"github.com/digitaldrywood/detent/internal/cli/codexprofile"
 	"github.com/digitaldrywood/detent/internal/codex"
 	workflowconfig "github.com/digitaldrywood/detent/internal/config"
 	globalconfig "github.com/digitaldrywood/detent/internal/config/global"
 	"github.com/digitaldrywood/detent/internal/connector"
+	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/gobudget"
+	"github.com/digitaldrywood/detent/internal/gotestreceipt"
 	"github.com/digitaldrywood/detent/internal/hub"
+	"github.com/digitaldrywood/detent/internal/hubclient/api"
 	"github.com/digitaldrywood/detent/internal/isolation"
 	"github.com/digitaldrywood/detent/internal/observability"
 	"github.com/digitaldrywood/detent/internal/opencode"
 	"github.com/digitaldrywood/detent/internal/orchestrator"
 	"github.com/digitaldrywood/detent/internal/piagent"
-	"github.com/digitaldrywood/detent/internal/procgroup"
 	"github.com/digitaldrywood/detent/internal/project"
 	"github.com/digitaldrywood/detent/internal/projectcolor"
 	"github.com/digitaldrywood/detent/internal/providercapacity"
 	runnerpkg "github.com/digitaldrywood/detent/internal/runner"
+	"github.com/digitaldrywood/detent/internal/runner/remotecheck"
 	"github.com/digitaldrywood/detent/internal/scheduler"
 	"github.com/digitaldrywood/detent/internal/serviceapi"
 	commandshell "github.com/digitaldrywood/detent/internal/shell"
@@ -112,7 +118,7 @@ func withRunnerFactoryWithIsolation(
 			token = githubTokenSource[0]()
 		}
 		return strings.TrimSpace(token), nil
-	}, nil)
+	}, nil, nil)
 }
 
 func withRunnerFactoryWithProjectTokens(
@@ -124,6 +130,7 @@ func withRunnerFactoryWithProjectTokens(
 	serviceTokenSource func(string) string,
 	isolationPolicy func() (isolation.Policy, error),
 	tokenSource func(context.Context, globalconfig.Project, workflowconfig.Config) (string, error),
+	resolveBuildCache func(context.Context, *api.NativeClient) (*runnerBuildCache, error),
 	artifacts *detentupdate.WorkerArtifacts,
 	usage ...*runnerpkg.ProviderUsage,
 ) project.Factory {
@@ -132,7 +139,24 @@ func withRunnerFactoryWithProjectTokens(
 		providerUsage = usage[0]
 	}
 	var hostCache atomic.Pointer[toolcache.Report]
+	activeCheckouts := remotecheck.NewActiveTracker()
 	return func(cfg globalconfig.Project) (*project.Project, error) {
+		projectSessionStore := sessionStore
+		var native *api.NativeClient
+		if projectSessionStore == nil || resolveBuildCache != nil {
+			if source, ok := deps.Scheduling.(interface {
+				NativeClient(string) (*api.NativeClient, bool)
+			}); ok {
+				client, found := source.NativeClient(cfg.ID)
+				if !found {
+					return nil, errors.New("runner project has no Hub session owner")
+				}
+				native = client
+				if projectSessionStore == nil {
+					projectSessionStore = newHubBudgetSessionStore(client, cfg.ID)
+				}
+			}
+		}
 		if preparation, ok := deps.Scheduling.(interface {
 			PrepareProject(context.Context, string) error
 		}); ok {
@@ -161,8 +185,21 @@ func withRunnerFactoryWithProjectTokens(
 		workflow.Config = workflow.Config.WithRuntimeGitHubToken(token)
 		workflow.Config = project.EffectivePolicyConfig(cfg, workflow.Config)
 
-		run := deps.Runner
+		projectDeps := deps
+		run := projectDeps.Runner
 		if run == nil {
+			var buildCache *toolcache.Managed
+			if resolveBuildCache != nil {
+				cache, err := resolveBuildCache(ctx, native)
+				if err != nil && !errors.Is(err, errNativeBuildCache) {
+					return nil, fmt.Errorf("configure project Go build cache: %w", err)
+				}
+				if cache != nil {
+					buildCache = cache.cache
+					projectDeps.HostCacheReport = cache.observe
+					projectDeps.TrimHostCache = cache.maintain
+				}
+			}
 			projectServiceConnection := serviceConnectionForProject(serviceConnection, cfg.ID, serviceTokenSource)
 			var err error
 			identity := workspace.CommitIdentity{}
@@ -171,7 +208,7 @@ func withRunnerFactoryWithProjectTokens(
 			}); ok {
 				identity = reporter.CommitIdentity()
 			}
-			run, err = buildRunnerWithIdentity(ctx, workflow, cfg.ID, cfg.Workdir, cfg.EffectiveMemory(), hostGoBudget(cfg.GlobalCPU.GoBuildBudget), sessionStore, deps.Logger, projectServiceConnection, identity, deps.HostBuildCache, providerUsage, isolationPolicy)
+			run, err = buildRunnerWithIdentity(ctx, workflow, cfg.ID, cfg.Workdir, cfg.EffectiveMemory(), hostGoBudget(cfg.GlobalCPU.GoBuildBudget, cfg.GlobalJobSlots), projectSessionStore, deps.Logger, projectServiceConnection, identity, buildCache, providerUsage, gotestreceipt.Config{}, projectRemoteCheckClient(deps.Scheduling, cfg.ID, isolationPolicy), isolationPolicy)
 			if local, ok := run.(*sshRunner); ok {
 				local.artifacts = artifacts
 			}
@@ -189,7 +226,6 @@ func withRunnerFactoryWithProjectTokens(
 			}
 		}
 
-		projectDeps := deps
 		projectDeps.Runner = run
 		if projectDeps.HostCacheReport == nil {
 			projectDeps.HostCacheReport = func() *toolcache.Report {
@@ -219,6 +255,9 @@ func withRunnerFactoryWithProjectTokens(
 				return tokenSource(ctx, cfg, credentialConfig)
 			}
 		}
+		if projectDeps.CheckWorkerLoop == nil {
+			projectDeps.CheckWorkerLoop, projectDeps.CheckWorkerBeginDrain = projectCheckWorkerLoop(deps.Scheduling, cfg.ID, workflow.Config.Tracker.Repository, cfg.Workdir, gate.Effective(workflow.Config.Gate).Run, isolationPolicy, activeCheckouts, deps.Logger)
+		}
 
 		if load != nil {
 			return load(projectDeps)
@@ -247,7 +286,7 @@ func buildRunner(
 	serviceConnection serviceapi.Connection,
 	isolationPolicies ...func() (isolation.Policy, error),
 ) (orchestrator.Runner, error) {
-	return buildRunnerWithIdentity(context.Background(), workflow, projectID, projectWorkdir, memory, goBudget, sessionStore, logger, serviceConnection, workspace.CommitIdentity{}, nil, nil, isolationPolicies...)
+	return buildRunnerWithIdentity(context.Background(), workflow, projectID, projectWorkdir, memory, goBudget, sessionStore, logger, serviceConnection, workspace.CommitIdentity{}, nil, nil, gotestreceipt.Config{}, nil, isolationPolicies...)
 }
 
 func buildRunnerWithIdentity(
@@ -263,6 +302,8 @@ func buildRunnerWithIdentity(
 	commitIdentity workspace.CommitIdentity,
 	buildCache *toolcache.Managed,
 	providerUsage *runnerpkg.ProviderUsage,
+	goTestReceipts gotestreceipt.Config,
+	remoteCheckClient remotecheck.Client,
 	isolationPolicies ...func() (isolation.Policy, error),
 ) (orchestrator.Runner, error) {
 	deps, err := buildRunnerDependenciesWithIdentity(ctx, workflow, projectID, projectWorkdir, memory, sessionStore, logger, serviceConnection, commitIdentity, isolationPolicies...)
@@ -272,19 +313,175 @@ func buildRunnerWithIdentity(
 	deps.GoBudget = goBudget
 	deps.BuildCache = buildCache
 	deps.ProviderUsage = providerUsage
+	deps.GoTestReceipts = goTestReceipts
+	deps.RemoteCheckClient = remoteCheckClient
 	run, err := runnerpkg.NewRunner(deps)
 	if err != nil {
 		return nil, fmt.Errorf("create runner: %w", err)
 	}
-	return &sshRunner{Runner: run, commitIdentity: commitIdentity, buildCache: buildCache, workdir: projectWorkdir, projectID: projectID, memory: memory, goBuildSlots: goBudget.Slots, connection: serviceConnection, logger: logger, command: sshCommand}, nil
+	built := &sshRunner{Runner: run, commitIdentity: commitIdentity, buildCache: buildCache, workdir: projectWorkdir, projectID: projectID, memory: memory, goBuildSlots: goBudget.Slots, connection: serviceConnection, logger: logger, command: sshCommand}
+	built.goJobSlots.Store(int64(goBudget.Jobs))
+	return built, nil
 }
 
-func hostGoBudget(slots int) gobudget.Budget {
+func allowsNativeTrustedRemoteChecks(scheduling any, isolationPolicy func() (isolation.Policy, error)) bool {
+	if isolationPolicy != nil {
+		if policy, err := isolationPolicy(); err == nil {
+			return policy.Tier == isolation.NativeTrusted
+		}
+	}
+	if tiered, ok := scheduling.(interface{ IsolationTier() string }); ok {
+		return strings.TrimSpace(tiered.IsolationTier()) == isolation.NativeTrusted
+	}
+	return false
+}
+
+func projectRemoteCheckClient(scheduling any, projectID string, isolationPolicy func() (isolation.Policy, error)) remotecheck.Client {
+	if strings.TrimSpace(os.Getenv("DETENT_CHECK_WORKER")) == "1" {
+		return nil
+	}
+	if strings.TrimSpace(os.Getenv("DETENT_REMOTE_CHECKS")) != "1" {
+		return nil
+	}
+	if !allowsNativeTrustedRemoteChecks(scheduling, isolationPolicy) {
+		return nil
+	}
+	source, ok := scheduling.(interface {
+		RemoteCheckClient(string) remotecheck.Client
+	})
+	if !ok {
+		return nil
+	}
+	return source.RemoteCheckClient(projectID)
+}
+
+func projectCheckWorkerLoop(scheduling any, projectID, repository, projectWorkdir, approvedGateCommand string, isolationPolicy func() (isolation.Policy, error), activeCheckouts *remotecheck.ActiveTracker, logger *slog.Logger) (func(context.Context) error, func()) {
+	if strings.TrimSpace(os.Getenv("DETENT_CHECK_WORKER")) != "1" {
+		return nil, nil
+	}
+	approvedGateCommand = strings.TrimSpace(approvedGateCommand)
+	if approvedGateCommand == "" {
+		return nil, nil
+	}
+	if !allowsNativeTrustedRemoteChecks(scheduling, isolationPolicy) {
+		if logger != nil {
+			logger.Warn("refusing remote check-worker loop outside native-trusted isolation tier", "project_id", projectID)
+		}
+		return nil, nil
+	}
+	source, ok := scheduling.(interface {
+		RemoteCheckClient(string) remotecheck.Client
+	})
+	if !ok {
+		return nil, nil
+	}
+	client := source.RemoteCheckClient(projectID)
+	if client == nil {
+		return nil, nil
+	}
+	remoteURL := remoteCheckRepoURL(repository)
+	if remoteURL == "" {
+		return nil, nil
+	}
+	runnerID := ""
+	if ident, ok := scheduling.(interface{ RunnerID() string }); ok {
+		runnerID = strings.TrimSpace(ident.RunnerID())
+	}
+	baseRoot := strings.TrimSpace(projectWorkdir)
+	if baseRoot == "" {
+		return nil, nil
+	}
+	checkRoot := filepath.Join(baseRoot, ".detent", "remote-check")
+	if err := os.MkdirAll(checkRoot, 0o700); err != nil {
+		if logger != nil {
+			logger.Warn("failed to prepare private remote check root", "project_id", projectID, "error", err)
+		}
+		return nil, nil
+	}
+	workspaceRoot := filepath.Dir(filepath.Clean(baseRoot))
+	checkout := &remotecheck.WarmCheckout{
+		Dir:            filepath.Join(checkRoot, "checkout", projectID),
+		RemoteURL:      remoteURL,
+		CacheBaseDir:   filepath.Join(checkRoot, "cache", projectID),
+		WorkspaceRoot:  workspaceRoot,
+		SharedCacheDir: sharedRunnerCacheDir(workspaceRoot),
+		Active:         activeCheckouts,
+		GoMemLimit:     strings.TrimSpace(os.Getenv("DETENT_CHECK_GOMEMLIMIT")),
+		GoGC:           "30",
+	}
+	worker := &remotecheck.Worker{
+		Client:          client,
+		Checkout:        checkout,
+		RunnerID:        runnerID,
+		Capabilities:    []string{"gate", "sprite"},
+		AllowedCommands: []string{approvedGateCommand},
+	}
+	return func(ctx context.Context) error {
+		if logger != nil {
+			logger.Info("starting remote check-worker loop", "project_id", projectID, "checkout_dir", checkout.Dir)
+		}
+		return worker.RunLoop(ctx, 2*time.Second)
+	}, worker.BeginDrain
+}
+
+func sharedRunnerCacheDir(workspaceRoot string) string {
+	cleaned := filepath.Clean(strings.TrimSpace(workspaceRoot))
+	if cleaned == "" || cleaned == "." || cleaned == string(filepath.Separator) {
+		return ""
+	}
+	if filepath.Base(cleaned) != "work" {
+		return ""
+	}
+	parent := filepath.Dir(cleaned)
+	if parent == "" || parent == "." || parent == string(filepath.Separator) || parent == cleaned {
+		return ""
+	}
+	return filepath.Join(parent, "cache")
+}
+
+func remoteCheckRepoURL(repository string) string {
+	trimmed := strings.TrimSpace(repository)
+	if trimmed == "" {
+		return ""
+	}
+	if strings.HasPrefix(trimmed, "https://") || strings.HasPrefix(trimmed, "http://") || strings.HasPrefix(trimmed, "git@") {
+		return trimmed
+	}
+	if strings.Count(trimmed, "/") == 1 && !strings.ContainsAny(trimmed, " \t\r\n") {
+		return "https://github.com/" + trimmed + ".git"
+	}
+	return ""
+}
+
+func goTestReceiptConfig(store gotestreceipt.Store, projectID string, logger *slog.Logger) gotestreceipt.Config {
+	wrapper, err := installGoTestWrapper()
+	if err == nil {
+		return gotestreceipt.Config{Store: store, Wrapper: wrapper}
+	}
+	if logger != nil {
+		logger.Warn("go test receipts unavailable; validation tests execute", "project", projectID, "error", err)
+	}
+	return gotestreceipt.Config{}
+}
+
+func installGoTestWrapper() (string, error) {
+	executable, err := os.Executable()
+	if err != nil {
+		return "", fmt.Errorf("resolve go test wrapper executable: %w", err)
+	}
+	cache, err := os.UserCacheDir()
+	if err != nil {
+		return "", fmt.Errorf("resolve go test wrapper directory: %w", err)
+	}
+	return gotestreceipt.Install(filepath.Join(cache, "detent", gotestreceipt.WrapperName), executable)
+}
+
+func hostGoBudget(slots int, jobs int) gobudget.Budget {
 	executable, err := os.Executable()
 	if err != nil {
 		executable = ""
 	}
-	return gobudget.New(slots, gobudget.HostDir(), executable)
+	return gobudget.New(slots, gobudget.HostDir(), executable).WithJobs(jobs)
 }
 
 // buildRunnerDependencies assembles production wiring independently of runner
@@ -321,9 +518,7 @@ func buildRunnerDependenciesWithIdentity(
 		return runnerpkg.Dependencies{}, err
 	}
 
-	pricing, err := budget.PricingForConfig(budget.Config{
-		PricingPath: cfg.Budget.PricingPath,
-	})
+	pricing, err := resolveStartupPricing(cfg)
 	if err != nil {
 		return runnerpkg.Dependencies{}, fmt.Errorf("load pricing: %w", err)
 	}
@@ -349,6 +544,13 @@ func buildRunnerDependenciesWithIdentity(
 		Logger:             logger,
 		ServiceConnection:  serviceConnection,
 	}, nil
+}
+
+func resolveStartupPricing(cfg workflowconfig.Config) (budget.PricingTable, error) {
+	if cfg.Tracker.Kind == workflowconfig.TrackerHubNative {
+		return budget.DefaultPricingTable(), nil
+	}
+	return budget.PricingForConfig(budget.Config{PricingPath: cfg.Budget.PricingPath})
 }
 
 func buildBudgetDispatchGuards(
@@ -484,6 +686,17 @@ func buildAgentBackendWithIsolation(backend workflowconfig.AgentBackend, policie
 			},
 			TurnTimeout: durationFromMillis(cfg.TurnTimeoutMS), StallTimeout: durationFromMillis(cfg.StallTimeoutMS),
 		})
+	case workflowconfig.AgentBackendAntigravity:
+		cfg := backend.AntigravityOptions()
+		return antigravity.NewAgentBackend(antigravity.Options{
+			BackendID:       backend.ID,
+			IsolationPolicy: firstIsolationPolicy(policies),
+			CommandFactory: func(ctx context.Context, args []string) *exec.Cmd {
+				return buildClaudeCommandFromConfig(ctx, backend.Command, cfg.Shell, args)
+			},
+			Home: cfg.Home, Provider: backend.Provider, Effort: cfg.Effort,
+			TurnTimeout: durationFromMillis(cfg.TurnTimeoutMS), StallTimeout: durationFromMillis(cfg.StallTimeoutMS),
+		})
 	case workflowconfig.AgentBackendCodex:
 		return buildCodexAgentBackend(backend.Command, backend.CodexOptions(), policies...)
 	case workflowconfig.AgentBackendPiAgent:
@@ -500,12 +713,13 @@ func buildAgentBackendWithIsolation(backend workflowconfig.AgentBackend, policie
 	case workflowconfig.AgentBackendClaudeCode:
 		return buildClaudeAgentBackend(backend.Command, backend.ClaudeCodeOptions(), policies...)
 	default:
-		return nil, fmt.Errorf("unsupported agent backend kind %q; supported kinds: %s, %s, %s, %s",
+		return nil, fmt.Errorf("unsupported agent backend kind %q; supported kinds: %s, %s, %s, %s, %s",
 			backend.Kind,
 			workflowconfig.AgentBackendCodex,
 			workflowconfig.AgentBackendClaudeCode,
 			workflowconfig.AgentBackendPiAgent,
 			workflowconfig.AgentBackendOpenCode,
+			workflowconfig.AgentBackendAntigravity,
 		)
 	}
 }
@@ -541,13 +755,13 @@ func buildCodexAgentBackend(command string, cfg workflowconfig.CodexOptions, pol
 	if command == "" {
 		return nil, errors.New("codex command is required")
 	}
-	factory, serviceCommand, err := newCodexTransportFactory(command, cfg.Shell, prepareCodexCommandForRuntime)
+	factory, serviceCommand, err := newCodexTransportFactory(command, cfg.Shell, codexprofile.PrepareCommandForRuntime)
 	if err != nil {
 		return nil, err
 	}
 
 	opts := []codex.AppServerOption{codex.WithThreadPreparation(func(ctx context.Context, threadID string) error {
-		return prepareLegacyCodexRollout(ctx, serviceCommand.Environment["CODEX_HOME"], threadID)
+		return codexprofile.PrepareLegacyRollout(ctx, serviceCommand.Environment["CODEX_HOME"], threadID)
 	}), codex.WithCapacityAccount(serviceCommand.Environment["CODEX_HOME"])}
 	if timeout := durationFromMillis(cfg.ReadTimeoutMS); timeout > 0 {
 		opts = append(opts, codex.WithReadTimeout(timeout))
@@ -569,25 +783,8 @@ func buildCodexAgentBackend(command string, cfg workflowconfig.CodexOptions, pol
 	return backend, nil
 }
 
-func newCodexTransportFactory(command string, shell string, prepare func(string) (codexServiceCommand, error)) (*codex.LocalTransportFactory, codexServiceCommand, error) {
-	serviceCommand, err := prepare(command)
-	if err != nil {
-		return nil, codexServiceCommand{}, fmt.Errorf("prepare Codex service profile: %w", err)
-	}
-	factory, err := codex.NewLocalTransportFactory(func(ctx context.Context) *exec.Cmd {
-		cmd := buildCodexCommandFromConfig(ctx, serviceCommand.Command, shell)
-		procgroup.SetEnvironment(cmd, procgroup.Environment{Variables: serviceCommand.Environment})
-		return cmd
-	}, codex.WithLaunchPreparation(func(context.Context) error {
-		if _, err := prepare(command); err != nil {
-			return fmt.Errorf("prepare Codex worker profile: %w", err)
-		}
-		return nil
-	}))
-	if err != nil {
-		return nil, codexServiceCommand{}, fmt.Errorf("create codex transport factory: %w", err)
-	}
-	return factory, serviceCommand, nil
+func newCodexTransportFactory(command string, shell string, prepare func(string) (codexprofile.ServiceCommand, error)) (*codex.LocalTransportFactory, codexprofile.ServiceCommand, error) {
+	return codexprofile.NewTransportFactory(command, shell, buildCodexCommandFromConfig, prepare)
 }
 
 func buildCodexCommand(ctx context.Context, cfg workflowconfig.Config) *exec.Cmd {
@@ -1339,7 +1536,6 @@ func mergeSnapshot(current, next telemetry.Snapshot) telemetry.Snapshot {
 	current.ForgeUnavailable = append(current.ForgeUnavailable, next.ForgeUnavailable...)
 	current.CIUnavailable = append(current.CIUnavailable, next.CIUnavailable...)
 	current.BackendOutages = append(current.BackendOutages, next.BackendOutages...)
-	current.FailureBreakers = append(current.FailureBreakers, next.FailureBreakers...)
 	current.DispatchRecoveries = append(current.DispatchRecoveries, next.DispatchRecoveries...)
 	current.LaneSignalWarnings = append(current.LaneSignalWarnings, next.LaneSignalWarnings...)
 	current.StalenessWarnings = append(current.StalenessWarnings, next.StalenessWarnings...)
@@ -1832,11 +2028,6 @@ func stampSnapshotProjectID(snapshot telemetry.Snapshot) telemetry.Snapshot {
 	for i := range snapshot.ForgeUnavailable {
 		if strings.TrimSpace(snapshot.ForgeUnavailable[i].ProjectID) == "" {
 			snapshot.ForgeUnavailable[i].ProjectID = projectID
-		}
-	}
-	for i := range snapshot.FailureBreakers {
-		if strings.TrimSpace(snapshot.FailureBreakers[i].ProjectID) == "" {
-			snapshot.FailureBreakers[i].ProjectID = projectID
 		}
 	}
 	for i := range snapshot.DispatchRecoveries {

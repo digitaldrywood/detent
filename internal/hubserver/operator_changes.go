@@ -12,8 +12,12 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/apikey"
 	"github.com/digitaldrywood/detent/internal/chat"
+	"github.com/digitaldrywood/detent/internal/hubserver/hostedplans"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
 	"github.com/digitaldrywood/detent/internal/mutation"
 	"github.com/digitaldrywood/detent/internal/operatortool"
+	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
 type hubOperatorExecutor struct{ service *Service }
@@ -34,7 +38,7 @@ func (e hubOperatorExecutor) ListTools(ctx context.Context) ([]operatortool.Defi
 			continue // The library belongs to the daemon dashboard application.
 		}
 		scope := apikey.ScopeRead
-		if !d.Annotations.ReadOnly && d.Name != operatortool.ArtifactAccess {
+		if !d.Annotations.ReadOnly {
 			scope = apikey.ScopeWrite
 		}
 		if d.Name == operatortool.ApproveChangeReviewPolicy || d.Name == operatortool.BindArtifactService || d.Name == operatortool.ReviewChange && e.service.config.Hosted != nil {
@@ -90,10 +94,10 @@ func (e hubOperatorExecutor) Execute(ctx context.Context, call operatortool.Call
 	if err != nil {
 		return result, err
 	}
-	definition, _ := operatortool.ChangeDefinition(call.Name)
+	read := changeReadDispatch(call.Name)
 	var m mutation.Metadata
 	outcome := "failed"
-	if !definition.Annotations.ReadOnly {
+	if !read {
 		m, err = changeMutationMetadata(ctx, call.Name, args, call.Arguments)
 		if err != nil {
 			return result, err
@@ -104,7 +108,7 @@ func (e hubOperatorExecutor) Execute(ctx context.Context, call operatortool.Call
 	if err != nil {
 		return result, err
 	}
-	if definition.Annotations.ReadOnly {
+	if read {
 		value, err := app.ReadChange(ctx, call.Name, args)
 		if err != nil {
 			return result, hubSafeChangeError(fmt.Errorf("read change: %w", err))
@@ -126,7 +130,7 @@ func (s *Service) hubChangeAuthority(ctx context.Context, name string, raw json.
 	}
 	d, _ := operatortool.ChangeDefinition(name)
 	scope := apikey.ScopeRead
-	if !d.Annotations.ReadOnly && name != operatortool.ArtifactAccess {
+	if !d.Annotations.ReadOnly {
 		scope = apikey.ScopeWrite
 	}
 	if name == operatortool.ApproveChangeReviewPolicy || name == operatortool.BindArtifactService || name == operatortool.ReviewChange && s.config.Hosted != nil {
@@ -151,8 +155,42 @@ func (s *Service) hubChangeAuthority(ctx context.Context, name string, raw json.
 	if name == operatortool.ArtifactAccess {
 		readName = operatortool.GetArtifactReference
 	}
-	if args.ItemID == "" || d.Annotations.ReadOnly {
+	if args.ItemID == "" || changeReadDispatch(name) {
 		return ctx, app, nil
+	}
+	if s.config.TenantRepository != nil && (name == operatortool.CreateChange || name == operatortool.PublishChangeVersion || name == operatortool.ReviewChange) {
+		owner, ok := app.(hubChangeApplication)
+		if !ok {
+			return ctx, nil, operatortool.ErrServiceUnavailable
+		}
+		owner.scope.Action = name
+		if name == operatortool.ReviewChange {
+			if owner.scope.Actor().Kind != "human" {
+				return ctx, nil, operatortool.ErrServiceUnavailable
+			}
+			if owner.scope.Credential.Hosted != nil {
+				owner.scope.RequireHostedAdmin = true
+			}
+		}
+		resolved, err := owner.authorized(ctx, args, true)
+		if err != nil {
+			return ctx, nil, hubSafeChangeError(fmt.Errorf("resolve change authority: %w", err))
+		}
+		if name != operatortool.CreateChange {
+			change, err := s.readChangeRecord(ctx, resolved, args.ItemID, args.ChangeID)
+			if err != nil {
+				return ctx, nil, hubSafeChangeError(fmt.Errorf("resolve change authority: %w", err))
+			}
+			if change.WorkItemID != tracker.NativeWorkItemID(args.ItemID) {
+				return ctx, nil, operatortool.ErrAccessDenied
+			}
+			if name == operatortool.ReviewChange {
+				if _, err := s.readChangeVersionRecord(ctx, resolved.Organization, args.ChangeID, args.VersionID); err != nil {
+					return ctx, nil, hubSafeChangeError(err)
+				}
+			}
+		}
+		return ctx, owner, nil
 	}
 	value, err := app.ReadChange(ctx, readName, args)
 	if err != nil {
@@ -226,24 +264,27 @@ func hubChangeResult(value any) (operatortool.Result, error) {
 	return operatortool.Result{Content: raw}, nil
 }
 func hubSafeChangeError(err error) error {
-	if errors.Is(operatorAuthorizationError(err), operatortool.ErrProviderUnavailable) {
+	if errors.Is(hubscope.OperatorAuthorizationError(err), operatortool.ErrProviderUnavailable) {
 		return operatortool.ErrProviderUnavailable
 	}
-	if errors.Is(err, operatortool.ErrAccessDenied) || errors.Is(err, sql.ErrNoRows) {
+	if errors.Is(hubscope.OperatorAuthorizationError(err), operatortool.ErrAccessDenied) || errors.Is(err, sql.ErrNoRows) {
 		return operatortool.ErrAccessDenied
 	}
-	var failure *nativeError
-	if errors.As(err, &failure) && (failure.status == http.StatusNotFound || failure.status == http.StatusForbidden || failure.status == http.StatusUnauthorized) {
+	var failure *hubapi.NativeError
+	if errors.As(err, &failure) && (failure.Status == http.StatusNotFound || failure.Status == http.StatusForbidden || failure.Status == http.StatusUnauthorized) {
 		return operatortool.ErrAccessDenied
 	}
-	if errors.Is(err, mutation.ErrConflict) || isNativeConflict(err) {
+	if errors.Is(err, mutation.ErrConflict) || hubapi.IsNativeConflict(err) {
 		return mutation.ErrConflict
 	}
 	if errors.Is(err, mutation.ErrUncertain) {
 		return mutation.ErrUncertain
 	}
+	if refusal, ok := hubapi.OperatorSourceRefusal(err); ok {
+		return refusal
+	}
 	if errors.As(err, &failure) {
-		if failure.Code == "invalid_request" && failure.publicMessage {
+		if failure.Code == "invalid_request" && failure.PublicMessage {
 			return &operatortool.RequestError{Code: failure.Code, Message: failure.Message}
 		}
 		if failure.Code == "idempotency_conflict" {
@@ -261,7 +302,7 @@ func hubSafeChangeError(err error) error {
 	if errors.As(err, &allowance) {
 		return allowance
 	}
-	var limit *hostedLimitError
+	var limit *hostedplans.LimitError
 	if errors.As(err, &limit) {
 		return &operatortool.AllowanceError{
 			Code: "allowance_exhausted", HTTPStatus: http.StatusTooManyRequests,
@@ -273,4 +314,9 @@ func hubSafeChangeError(err error) error {
 		return err
 	}
 	return fmt.Errorf("%w: %w", operatortool.ErrServiceUnavailable, err)
+}
+
+func changeReadDispatch(name string) bool {
+	d, _ := operatortool.ChangeDefinition(name)
+	return d.Annotations.ReadOnly && name != operatortool.ArtifactAccess
 }

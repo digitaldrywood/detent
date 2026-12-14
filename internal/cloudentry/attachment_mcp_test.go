@@ -7,11 +7,8 @@ import (
 	"image"
 	"image/png"
 	"net/http"
-	"net/url"
-	"reflect"
 	"strings"
 	"testing"
-	"testing/synctest"
 
 	"github.com/digitaldrywood/detent/internal/apikey"
 	"github.com/digitaldrywood/detent/internal/attachment"
@@ -22,90 +19,10 @@ import (
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
-func attachmentMCPClient(t *testing.T, browser *browser, token, protocol string) func(string, any) (json.RawMessage, bool) {
-	t.Helper()
-	return entryMCPClient(t, browser, token, protocol, "/organizations/org_alpha/mcp")
-}
-
-func entryMCPClient(t *testing.T, browser *browser, token, protocol, path string) func(string, any) (json.RawMessage, bool) {
-	t.Helper()
-	headers := map[string]string{"Content-Type": "application/json", "Authorization": "Bearer " + token, "Mcp-Protocol-Version": protocol}
-	if protocol != "2026-07-28" {
-		initialized := attachmentRequest(t, browser, http.MethodPost, path, strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"`+protocol+`","capabilities":{},"clientInfo":{"name":"attachment-operations","version":"1"}}}`), headers)
-		if initialized.Code != http.StatusOK {
-			t.Fatalf("initialize=%d %s", initialized.Code, initialized.Body.String())
-		}
-		headers["Mcp-Session-Id"] = initialized.Header().Get("Mcp-Session-Id")
-		attachmentRequest(t, browser, http.MethodPost, path, strings.NewReader(`{"jsonrpc":"2.0","method":"notifications/initialized"}`), headers)
-	}
-
-	return func(name string, arguments any) (json.RawMessage, bool) {
-		t.Helper()
-		method, params := "tools/call", map[string]any{"name": name, "arguments": arguments}
-		if name == "tools/list" {
-			method, params = name, map[string]any{}
-		}
-		if protocol == "2026-07-28" {
-			params["_meta"] = map[string]any{"io.modelcontextprotocol/protocolVersion": protocol, "io.modelcontextprotocol/clientCapabilities": map[string]any{}, "io.modelcontextprotocol/clientInfo": map[string]string{"name": "attachment-operations", "version": "1"}}
-			headers["Mcp-Method"] = method
-			headers["Mcp-Name"] = name
-		}
-		raw, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 2, "method": method, "params": params})
-		if err != nil {
-			t.Fatal(err)
-		}
-		response := attachmentRequest(t, browser, http.MethodPost, path, bytes.NewReader(raw), headers)
-		var frame struct {
-			Error  json.RawMessage `json:"error"`
-			Result json.RawMessage `json:"result"`
-		}
-		if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &frame) != nil || len(frame.Error) != 0 {
-			return response.Body.Bytes(), true
-		}
-		if method == "tools/list" {
-			return frame.Result, false
-		}
-		var result struct {
-			ResultType string                     `json:"resultType"`
-			Meta       map[string]json.RawMessage `json:"_meta"`
-			IsError    bool                       `json:"isError"`
-			Content    []struct {
-				Text string `json:"text"`
-			} `json:"content"`
-			Structured json.RawMessage `json:"structuredContent"`
-		}
-		if json.Unmarshal(frame.Result, &result) != nil || len(result.Content) != 1 {
-			t.Fatalf("tool response=%s", response.Body.String())
-		}
-		if protocol == mcp.ProtocolVersion && (result.ResultType != "complete" || len(result.Meta["io.modelcontextprotocol/serverInfo"]) == 0) {
-			t.Fatalf("modern tool result missing protocol envelope=%s", frame.Result)
-		}
-		if protocol != mcp.ProtocolVersion && (result.ResultType != "" || len(result.Meta) != 0) {
-			t.Fatalf("legacy tool result returned modern protocol envelope=%s", frame.Result)
-		}
-		if protocol == "2024-11-05" && len(result.Structured) != 0 {
-			t.Fatal("legacy MCP returned structured content")
-		}
-		if len(result.Content[0].Text) > operatortool.MaxResultBytes {
-			t.Fatal("tool result exceeded its bound")
-		}
-		if strings.Contains(result.Content[0].Text, "authorized_principal") || strings.Contains(result.Content[0].Text, "spaces.test") || strings.Contains(result.Content[0].Text, "private/") {
-			t.Fatal("tool result exposed internal attachment authority or storage")
-		}
-		if len(result.Structured) != 0 {
-			var structured, textual any
-			if json.Unmarshal(result.Structured, &structured) != nil || json.Unmarshal([]byte(result.Content[0].Text), &textual) != nil || !reflect.DeepEqual(structured, textual) {
-				t.Fatal("structured result differs from text")
-			}
-		}
-		return json.RawMessage(result.Content[0].Text), result.IsError
-	}
-}
-
 func exerciseAttachmentMCPOperations(t *testing.T, f entryFixture, store *spacesFixture, browser, anonymous *browser, project, otherProject, writeToken, readToken, foreignToken string, record attachment.Metadata, content string) {
 	t.Helper()
 	personal := createTestAccessKey(t, browser, "project", []keyOrganization{{OrganizationID: "org_alpha", ProjectContext: apikey.ProjectContext{Access: "project", Projects: []string{project}}}}, "")
-	if _, err := f.service.auth.store.db.ExecContext(t.Context(), "UPDATE access_keys SET permission='read' WHERE id=?", personal.ID); err != nil {
+	if _, err := f.service.auth.store.db.ExecContext(t.Context(), "UPDATE platform.access_keys SET permission='read' WHERE id=$1", personal.ID); err != nil {
 		t.Fatal(err)
 	}
 	selector := map[string]any{"project_id": project, "attachment_id": record.ID}
@@ -129,11 +46,11 @@ func exerciseAttachmentMCPOperations(t *testing.T, f entryFixture, store *spaces
 				if failed || !strings.Contains(string(listing), `"name":"read_attachment"`) || strings.Contains(string(listing), `"name":"delete_attachment"`) || strings.Contains(string(listing), `"name":"reference_attachment"`) {
 					t.Fatalf("read-only catalog=%s", listing)
 				}
-				before := len(store.requests())
+				before := len(store.Requests())
 				raw, failed := call(operatortool.ReadAttachmentMetadata, selector)
 				var metadata attachment.Metadata
-				if failed || json.Unmarshal(raw, &metadata) != nil || metadata.ID != record.ID || metadata.Size != record.Size || metadata.SHA256 != record.SHA256 || len(store.requests()) != before {
-					t.Fatalf("metadata=%s storage=%v", raw, len(store.requests()) != before)
+				if failed || json.Unmarshal(raw, &metadata) != nil || metadata.ID != record.ID || metadata.Size != record.Size || metadata.SHA256 != record.SHA256 || len(store.Requests()) != before {
+					t.Fatalf("metadata=%s storage=%v", raw, len(store.Requests()) != before)
 				}
 				for _, part := range []struct {
 					offset int64
@@ -171,8 +88,8 @@ func exerciseAttachmentMCPOperations(t *testing.T, f entryFixture, store *spaces
 					if name == operatortool.DeleteAttachment {
 						delete(input, "work_item_id")
 					}
-					before := len(store.requests())
-					if raw, failed := call(name, input); !failed || len(store.requests()) != before {
+					before := len(store.Requests())
+					if raw, failed := call(name, input); !failed || len(store.Requests()) != before {
 						t.Fatalf("read-only mutation=%s", raw)
 					}
 				}
@@ -183,8 +100,8 @@ func exerciseAttachmentMCPOperations(t *testing.T, f entryFixture, store *spaces
 							{"project_id": otherProject, "attachment_id": record.ID},
 							{"organization_id": "org_beta", "project_id": project, "attachment_id": record.ID},
 						} {
-							before := len(store.requests())
-							if raw, failed := call(name, input); !failed || len(store.requests()) != before {
+							before := len(store.Requests())
+							if raw, failed := call(name, input); !failed || len(store.Requests()) != before {
 								t.Fatalf("missing or forbidden personal read=%s", raw)
 							}
 						}
@@ -195,8 +112,8 @@ func exerciseAttachmentMCPOperations(t *testing.T, f entryFixture, store *spaces
 						{"project_id": project, "attachment_id": record.ID, "offset": -1},
 						{"project_id": project, "attachment_id": record.ID, "offset": record.Size + 1},
 					} {
-						before := len(store.requests())
-						if raw, failed := call(operatortool.ReadAttachment, input); !failed || len(store.requests()) != before {
+						before := len(store.Requests())
+						if raw, failed := call(operatortool.ReadAttachment, input); !failed || len(store.Requests()) != before {
 							t.Fatalf("invalid personal read=%s", raw)
 						}
 					}
@@ -214,8 +131,8 @@ func exerciseAttachmentMCPOperations(t *testing.T, f entryFixture, store *spaces
 		{"project_id": otherProject, "attachment_id": record.ID},
 		{"project_id": project, "attachment_id": "att_00000000000000000000000000000001"},
 	} {
-		before := len(store.requests())
-		if raw, failed := call(operatortool.ReadAttachment, input); !failed || len(store.requests()) != before {
+		before := len(store.Requests())
+		if raw, failed := call(operatortool.ReadAttachment, input); !failed || len(store.Requests()) != before {
 			t.Fatalf("invalid or foreign read=%s", raw)
 		}
 	}
@@ -224,30 +141,39 @@ func exerciseAttachmentMCPOperations(t *testing.T, f entryFixture, store *spaces
 		t.Fatalf("ungranted project read=%s", raw)
 	}
 	betaProject := attachmentProject(t, browser, "org_beta")
-	before := len(store.requests())
-	if raw, failed := call(operatortool.ReadAttachmentMetadata, map[string]string{"project_id": betaProject, "attachment_id": record.ID}); !failed || len(store.requests()) != before {
+	before := len(store.Requests())
+	if raw, failed := call(operatortool.ReadAttachmentMetadata, map[string]string{"project_id": betaProject, "attachment_id": record.ID}); !failed || len(store.Requests()) != before {
 		t.Fatalf("foreign organization project=%s", raw)
 	}
 	objectKey, err := attachment.Key("org_alpha", record.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	store.mu.Lock()
-	stored := store.objects[objectKey]
-	store.objects[objectKey] = spacesObject{content: []byte("short"), created: stored.created}
-	store.mu.Unlock()
-	if raw, failed := call(operatortool.ReadAttachment, selector); !failed {
-		t.Fatalf("incomplete content succeeded=%s", raw)
-	}
+	store.Mu.Lock()
+	stored := store.Objects[objectKey]
+	store.Objects[objectKey] = spacesObject{Content: []byte("short"), Created: stored.Created}
+	store.Mu.Unlock()
 	personalCall := entryMCPClient(t, anonymous, personal.Token, mcp.ProtocolVersion, "/mcp")
-	raw, failed := personalCall(operatortool.ReadAttachment, map[string]any{"organization_id": "org_alpha", "project_id": project, "attachment_id": record.ID})
-	var refusal apikey.Refusal
-	if !failed || json.Unmarshal(raw, &refusal) != nil || refusal.Code != "attachment_unavailable" {
-		t.Fatalf("incomplete personal content=%s failed=%v", raw, failed)
+	for _, test := range []struct {
+		name string
+		read func() (json.RawMessage, bool)
+	}{
+		{name: "service", read: func() (json.RawMessage, bool) { return call(operatortool.ReadAttachment, selector) }},
+		{name: "personal", read: func() (json.RawMessage, bool) {
+			return personalCall(operatortool.ReadAttachment, map[string]any{"organization_id": "org_alpha", "project_id": project, "attachment_id": record.ID})
+		}},
+	} {
+		t.Run("incomplete content "+test.name, func(t *testing.T) {
+			raw, failed := test.read()
+			var refusal apikey.Refusal
+			if !failed || json.Unmarshal(raw, &refusal) != nil || refusal.Code != "attachment_unavailable" {
+				t.Fatalf("incomplete content=%s failed=%v", raw, failed)
+			}
+		})
 	}
-	store.mu.Lock()
-	store.objects[objectKey] = stored
-	store.mu.Unlock()
+	store.Mu.Lock()
+	store.Objects[objectKey] = stored
+	store.Mu.Unlock()
 	client, err := hubclient.New(hubclient.Config{URL: testPublicURL + "/organizations/org_alpha", TokenSource: func() string { return writeToken }, HTTPClient: &http.Client{Transport: handlerTransport{handler: f.service.Handler()}}})
 	if err != nil {
 		t.Fatal(err)
@@ -272,12 +198,12 @@ func exerciseAttachmentMCPOperations(t *testing.T, f entryFixture, store *spaces
 			}
 		}
 	}
-	raw, failed = call(operatortool.ReadAttachmentMetadata, selector)
+	raw, failed := call(operatortool.ReadAttachmentMetadata, selector)
 	var bound attachment.Metadata
 	if failed || json.Unmarshal(raw, &bound) != nil || len(bound.ReferencedBy) != 2 {
 		t.Fatalf("replayed references=%s", raw)
 	}
-	_, page := browser.get("/organizations/org_alpha/organization")
+	_, page := browser.Get("/organizations/org_alpha/app/bootstrap")
 	csrf := csrfFrom(t, page)
 	foreignIssue := attachmentRequest(t, browser, http.MethodPost, "/api/v2/organizations/org_alpha/projects/"+otherProject+"/work-items", strings.NewReader(`{"idempotency_key":"foreign-binding-target","title":"Foreign target","state":"Backlog"}`), map[string]string{"Content-Type": "application/json", "X-CSRF-Token": csrf})
 	var foreignItem tracker.NativeIssue
@@ -296,15 +222,7 @@ func exerciseAttachmentMCPOperations(t *testing.T, f entryFixture, store *spaces
 	}
 	for _, scenario := range []string{"direct", "revoked", "storage unavailable"} {
 		t.Run("attachment deletion "+scenario, func(t *testing.T) {
-			keyRaw, _ := json.Marshal(map[string]any{"name": "attachment-delete-" + scenario, "scope": "write", "expires_days": 1, "project_ids": []string{project}})
-			created := attachmentRequest(t, browser, http.MethodPost, "/api/v2/organizations/org_alpha/api-keys", bytes.NewReader(keyRaw), map[string]string{"Content-Type": "application/json", "X-CSRF-Token": csrf})
-			var credential struct {
-				ID    string `json:"id"`
-				Token string `json:"token"`
-			}
-			if created.Code != 201 || json.Unmarshal(created.Body.Bytes(), &credential) != nil {
-				t.Fatalf("key=%s", created.Body.String())
-			}
+			credential := createTestAccessKey(t, browser, "project", []keyOrganization{{OrganizationID: "org_alpha", ProjectContext: apikey.ProjectContext{Access: "project", Projects: []string{project}}}}, "")
 			invoke := attachmentMCPClient(t, anonymous, credential.Token, "2025-11-25")
 			upload := map[string]string{"request_id": "upload-" + scenario, "project_id": project, "name": "delete.txt", "content_base64": base64.StdEncoding.EncodeToString([]byte("delete evidence"))}
 			raw, failed := invoke(operatortool.UploadAttachment, upload)
@@ -318,22 +236,22 @@ func exerciseAttachmentMCPOperations(t *testing.T, f entryFixture, store *spaces
 			}
 			input := map[string]string{"project_id": project, "attachment_id": uploaded.ID, "request_id": "delete-" + scenario}
 			if scenario == "revoked" {
-				revoked := attachmentRequest(t, browser, http.MethodDelete, "/api/v2/organizations/org_alpha/api-keys/"+credential.ID, nil, map[string]string{"X-CSRF-Token": csrf})
+				revoked := attachmentRequest(t, browser, http.MethodDelete, "/api/cloud/account/api-keys/"+credential.ID, nil, map[string]string{"X-CSRF-Token": csrf})
 				if revoked.Code != 204 {
 					t.Fatalf("revoke=%s", revoked.Body.String())
 				}
-				before := len(store.requests())
-				if raw, failed := invoke(operatortool.DeleteAttachment, input); !failed || len(store.requests()) != before {
+				before := len(store.Requests())
+				if raw, failed := invoke(operatortool.DeleteAttachment, input); !failed || len(store.Requests()) != before {
 					t.Fatalf("revoked deletion=%s", raw)
 				}
-				if _, failed := invoke(operatortool.UploadAttachment, upload); !failed || len(store.requests()) != before {
+				if _, failed := invoke(operatortool.UploadAttachment, upload); !failed || len(store.Requests()) != before {
 					t.Fatal("revoked upload replay touched storage")
 				}
 				return
 			}
-			store.mu.Lock()
-			store.failDelete = scenario == "storage unavailable"
-			store.mu.Unlock()
+			store.Mu.Lock()
+			store.FailDelete = scenario == "storage unavailable"
+			store.Mu.Unlock()
 			raw, failed = invoke(operatortool.DeleteAttachment, input)
 			var receipt struct {
 				Preview        chat.Action `json:"preview"`
@@ -347,10 +265,10 @@ func exerciseAttachmentMCPOperations(t *testing.T, f entryFixture, store *spaces
 				if receipt.ObjectDeletion != "pending" {
 					t.Fatalf("storage pending=%s", raw)
 				}
-				store.mu.Lock()
-				_, retained := store.objects[objectKey]
-				store.failDelete = false
-				store.mu.Unlock()
+				store.Mu.Lock()
+				_, retained := store.Objects[objectKey]
+				store.FailDelete = false
+				store.Mu.Unlock()
 				if !retained {
 					t.Fatal("failed storage deletion removed bytes")
 				}
@@ -369,9 +287,9 @@ func exerciseAttachmentMCPOperations(t *testing.T, f entryFixture, store *spaces
 			if receipt.ObjectDeletion != "confirmed" {
 				t.Fatalf("object deletion=%s", raw)
 			}
-			store.mu.Lock()
-			_, retained := store.objects[objectKey]
-			store.mu.Unlock()
+			store.Mu.Lock()
+			_, retained := store.Objects[objectKey]
+			store.Mu.Unlock()
 			if retained {
 				t.Fatal("completed deletion retained bytes")
 			}
@@ -385,16 +303,16 @@ func exerciseAttachmentMCPOperations(t *testing.T, f entryFixture, store *spaces
 
 func TestAttachmentEntryKeyUploads(t *testing.T) {
 	t.Parallel()
-	synctest.Test(t, func(t *testing.T) {
+	t.Run("postgres", func(t *testing.T) {
 		f := newEntryFixture(t)
 		store := newSpacesFixture(t, false)
-		storage, err := attachment.NewStorage(t.Context(), store.config(), store.transport)
+		storage, err := attachment.NewStorage(t.Context(), store.Config(), store.Transport)
 		if err != nil {
 			t.Fatal(err)
 		}
 		f.service.attachments = storage
 		owner := newBrowser(t, f.service.Handler())
-		owner.login("/organizations/org_alpha/organization", "user_alice:porg_alpha")
+		owner.Login("/organizations/org_alpha/organization", "user_alice:porg_alpha")
 		project := attachmentProject(t, owner, "org_alpha")
 		approveEntryFixturePolicy(t, owner, "org_alpha", project)
 		anonymous := newBrowser(t, f.service.Handler())
@@ -407,17 +325,13 @@ func TestAttachmentEntryKeyUploads(t *testing.T) {
 		scopedPersonal := createTestAccessKey(t, owner, "project", organizations, "")
 		service := createTestAccessKey(t, owner, "selected", organizations, "org_alpha")
 		readOnlyService := createTestAccessKey(t, owner, "selected", organizations, "org_alpha")
-		_, page := owner.get("/organizations/org_alpha/organization")
-		other := owner.do(http.MethodPost, "/organizations/org_alpha/projects", url.Values{"name": {"Other evidence project"}, "grant_access": {"true"}, "csrf": {csrfFrom(t, page)}}, nil)
-		if other.StatusCode != http.StatusSeeOther {
-			t.Fatalf("other project=%d", other.StatusCode)
-		}
-		otherProject := strings.TrimPrefix(other.Header.Get("Location"), "/organizations/org_alpha/projects/")
+		_, page := owner.Get("/organizations/org_alpha/app/bootstrap")
+		otherProject := createEntryTestProject(t, owner, "Other evidence project", csrfFrom(t, page))
 		otherOrganizations := []keyOrganization{{OrganizationID: "org_alpha", ProjectContext: apikey.ProjectContext{Access: "project", Projects: []string{otherProject}}}}
 		otherPersonal := createTestAccessKey(t, owner, "project", otherOrganizations, "")
 		otherService := createTestAccessKey(t, owner, "selected", otherOrganizations, "org_alpha")
 		readOnly := createTestAccessKey(t, owner, "project", organizations, "")
-		if _, err := f.service.auth.store.db.ExecContext(t.Context(), "UPDATE access_keys SET permission='read' WHERE id IN (?,?)", readOnly.ID, readOnlyService.ID); err != nil {
+		if _, err := f.service.auth.store.db.ExecContext(t.Context(), "UPDATE platform.access_keys SET permission='read' WHERE id IN ($1,$2)", readOnly.ID, readOnlyService.ID); err != nil {
 			t.Fatal(err)
 		}
 		for _, credential := range []struct {
@@ -437,7 +351,7 @@ func TestAttachmentEntryKeyUploads(t *testing.T) {
 				t.Logf("credential=%s route=%s", credential.name, route)
 				func() {
 					requestID := strings.ReplaceAll(credential.name+"-"+route, " ", "-")
-					before := len(store.requests())
+					before := len(store.Requests())
 					var uploaded attachment.Metadata
 					var uploadErr error
 					var failed bool
@@ -478,8 +392,8 @@ func TestAttachmentEntryKeyUploads(t *testing.T) {
 						failed = uploadErr != nil
 					}
 					if credential.denied {
-						if !failed || len(store.requests()) != before {
-							t.Fatalf("unauthorized upload refused=%v storage requests=%d want=%d", failed, len(store.requests()), before)
+						if !failed || len(store.Requests()) != before {
+							t.Fatalf("unauthorized upload refused=%v storage requests=%d want=%d", failed, len(store.Requests()), before)
 						}
 						return
 					}
@@ -490,9 +404,9 @@ func TestAttachmentEntryKeyUploads(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					store.mu.Lock()
-					stored := bytes.Equal(store.objects[objectKey].content, pixels.Bytes())
-					store.mu.Unlock()
+					store.Mu.Lock()
+					stored := bytes.Equal(store.Objects[objectKey].Content, pixels.Bytes())
+					store.Mu.Unlock()
 					if !stored {
 						t.Fatal("uploaded object does not contain the PNG")
 					}
@@ -570,30 +484,24 @@ func TestAttachmentEntryKeyUploads(t *testing.T) {
 }
 
 func TestReporterAttachmentMCPRoundTrip(t *testing.T) {
+	t.Parallel()
 	f := newEntryFixture(t)
 	store := newSpacesFixture(t, false)
-	storage, err := attachment.NewStorage(t.Context(), store.config(), store.transport)
+	storage, err := attachment.NewStorage(t.Context(), store.Config(), store.Transport)
 	if err != nil {
 		t.Fatal(err)
 	}
 	f.service.attachments = storage
-	f.provider.member("user_alice", "porg_alpha", "reporter")
+	f.provider.Member("user_alice", "porg_alpha", "reporter")
 	browser := newBrowser(t, f.service.Handler())
-	browser.login("/organizations/org_alpha/organization", "user_alice:porg_alpha")
-	_, body := browser.get("/organizations/org_alpha/organization")
-	csrf := csrfFrom(t, body)
+	browser.Login("/organizations/org_alpha/organization", "user_alice:porg_alpha")
+	for _, statement := range []string{`INSERT INTO public.hosted_project_grants(organization_id,user_id,project_id,can_write,manage_runner,explicit) SELECT organization_id,'user_alice',id,true,false,true FROM public.projects WHERE organization_id='org_alpha' AND deleted_at IS NULL`, `INSERT INTO public.token_grants(organization_id,token_id,project_id) SELECT p.organization_id,m.principal_id,p.id FROM public.projects p JOIN public.hosted_members m ON m.organization_id=p.organization_id AND m.user_id='user_alice' WHERE p.organization_id='org_alpha' AND p.deleted_at IS NULL ON CONFLICT DO NOTHING`} {
+		if _, err := f.fixtures["org_alpha"].Database.ExecContext(t.Context(), statement); err != nil {
+			t.Fatal(err)
+		}
+	}
 	project := attachmentProject(t, browser, "org_alpha")
-	keyRaw, err := json.Marshal(map[string]any{"name": "Reporter screenshot key", "scope": "write", "expires_days": 1, "project_ids": []string{project}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	created := attachmentRequest(t, browser, http.MethodPost, "/api/v2/organizations/org_alpha/api-keys", bytes.NewReader(keyRaw), map[string]string{"Content-Type": "application/json", "X-CSRF-Token": csrf})
-	var key struct {
-		Token string `json:"token"`
-	}
-	if created.Code != http.StatusCreated || json.Unmarshal(created.Body.Bytes(), &key) != nil || key.Token == "" {
-		t.Fatalf("key=%d %s", created.Code, created.Body.String())
-	}
+	key := createTestAccessKey(t, browser, "project", []keyOrganization{{OrganizationID: "org_alpha", ProjectContext: apikey.ProjectContext{Access: "project", Projects: []string{project}}}}, "")
 	anonymous := newBrowser(t, f.service.Handler())
 	call := attachmentMCPClient(t, anonymous, key.Token, mcp.ProtocolVersion)
 	var pixels bytes.Buffer

@@ -9,12 +9,52 @@ import (
 	"os"
 	"regexp"
 	"slices"
+	"strings"
 	"time"
+	"unicode"
 )
 
 const MaxAge = 2 * time.Minute
 
 var ErrCatalogUnavailable = errors.New("agent provider model catalog unavailable")
+var ErrBackendAbsent = errors.New("selected provider backend is absent from the current runner report")
+
+type BackendCatalogFailure struct {
+	Backend string
+	Err     error
+}
+
+func (f BackendCatalogFailure) Error() string {
+	if f.Backend == "" {
+		return f.Err.Error()
+	}
+	return fmt.Sprintf("provider models for backend %s: %v", f.Backend, f.Err)
+}
+
+func (f BackendCatalogFailure) Unwrap() error {
+	return f.Err
+}
+
+type PartialCatalogError struct {
+	Failures []BackendCatalogFailure
+}
+
+func (e *PartialCatalogError) Error() string {
+	parts := make([]string, 0, len(e.Failures))
+	for _, failure := range e.Failures {
+		parts = append(parts, failure.Error())
+	}
+	return fmt.Sprintf("%s: %s", ErrCatalogUnavailable.Error(), strings.Join(parts, "; "))
+}
+
+func (e *PartialCatalogError) Unwrap() []error {
+	errs := make([]error, 0, len(e.Failures)+1)
+	errs = append(errs, ErrCatalogUnavailable)
+	for _, failure := range e.Failures {
+		errs = append(errs, failure)
+	}
+	return errs
+}
 
 var token = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.:/-]{0,127}$`)
 var alias = regexp.MustCompile(`^[a-z0-9][a-z0-9_.-]{0,63}$`)
@@ -67,19 +107,81 @@ func ValidUsageKind(kind string) bool {
 	return slices.Contains([]string{"primary", "secondary", "five_hour", "weekly", "weekly_opus", "weekly_sonnet", "seven_day", "seven_day_opus", "seven_day_sonnet"}, kind)
 }
 
+type LocalBackend struct {
+	Identity string
+	Models   []string
+}
+
+type Declaration struct {
+	Provider           string `json:"provider"`
+	Backend            string `json:"backend"`
+	AccountAlias       string `json:"account_alias,omitempty"`
+	SharedAccountAlias string `json:"shared_account_alias,omitempty"`
+	MaxConcurrent      int    `json:"max_concurrent,omitempty"`
+}
+
+func ValidateDeclarations(declarations []Declaration) error {
+	if len(declarations) > 32 {
+		return errors.New("provider capacity declarations are limited to 32 backends")
+	}
+	seen := make(map[string]bool, len(declarations))
+	for _, d := range declarations {
+		if !token.MatchString(d.Provider) || !token.MatchString(d.Backend) || d.AccountAlias != "" && !alias.MatchString(d.AccountAlias) || d.SharedAccountAlias != "" && !alias.MatchString(d.SharedAccountAlias) {
+			return errors.New("provider capacity declarations need bounded provider/backend identifiers and opaque account aliases")
+		}
+		if seen[d.Backend] {
+			return errors.New("each backend may carry at most one provider capacity declaration")
+		}
+		seen[d.Backend] = true
+		if d.MaxConcurrent < 0 || d.MaxConcurrent > 10000 {
+			return errors.New("provider capacity declarations need a concurrency limit between 0 and 10000")
+		}
+	}
+	return nil
+}
+
+func ApplyDeclarations(reports []Report, declarations []Declaration) []Report {
+	if len(reports) == 0 || len(declarations) == 0 {
+		return reports
+	}
+	byBackend := make(map[string]Declaration, len(declarations))
+	for _, d := range declarations {
+		byBackend[d.Backend] = d
+	}
+	combined := slices.Clone(reports)
+	for i := range combined {
+		decl, ok := byBackend[combined[i].Backend]
+		if !ok || decl.Provider != combined[i].Provider {
+			continue
+		}
+		if decl.AccountAlias != "" {
+			combined[i].AccountAlias = decl.AccountAlias
+		}
+		if decl.SharedAccountAlias != "" {
+			combined[i].SharedAccountAlias = decl.SharedAccountAlias
+		}
+		if decl.MaxConcurrent > 0 {
+			combined[i].MaxConcurrent = decl.MaxConcurrent
+		}
+	}
+	return combined
+}
+
 type Report struct {
-	Billing            string        `json:"billing,omitempty"`
-	UsageWindows       []UsageWindow `json:"usage_windows,omitempty"`
-	Provider           string        `json:"provider"`
-	Backend            string        `json:"backend"`
-	AccountAlias       string        `json:"account_alias"`
-	SharedAccountAlias string        `json:"shared_account_alias,omitempty"`
-	Models             []string      `json:"models"`
-	ModelDetails       []ModelDetail `json:"model_details,omitempty"`
-	MaxConcurrent      int           `json:"max_concurrent,omitempty"`
-	Availability       string        `json:"availability"`
-	ObservedAt         time.Time     `json:"observed_at"`
-	ResetAt            time.Time     `json:"reset_at,omitzero"`
+	LocalBackends      []LocalBackend `json:"-"`
+	Billing            string         `json:"billing,omitempty"`
+	UsageWindows       []UsageWindow  `json:"usage_windows,omitempty"`
+	Provider           string         `json:"provider"`
+	Backend            string         `json:"backend"`
+	AccountAlias       string         `json:"account_alias"`
+	AccountLabel       string         `json:"account_label,omitempty"`
+	SharedAccountAlias string         `json:"shared_account_alias,omitempty"`
+	Models             []string       `json:"models"`
+	ModelDetails       []ModelDetail  `json:"model_details,omitempty"`
+	MaxConcurrent      int            `json:"max_concurrent,omitempty"`
+	Availability       string         `json:"availability"`
+	ObservedAt         time.Time      `json:"observed_at"`
+	ResetAt            time.Time      `json:"reset_at,omitzero"`
 }
 
 type Reservation struct {
@@ -110,6 +212,9 @@ func Validate(reports []Report) error {
 	for _, r := range reports {
 		if !token.MatchString(r.Provider) || !token.MatchString(r.Backend) || !alias.MatchString(r.AccountAlias) || r.SharedAccountAlias != "" && !alias.MatchString(r.SharedAccountAlias) {
 			return errors.New("provider reports need bounded provider/backend identifiers and opaque account aliases")
+		}
+		if !ValidAccountLabel(r.AccountLabel) {
+			return errors.New("provider account label must be a bounded single-line identifier")
 		}
 		if seen[r.Backend] {
 			return errors.New("each backend must identify exactly one local account")
@@ -197,6 +302,9 @@ func (r Report) Detail(model string) (ModelDetail, bool) {
 func Load(path string) (reports []Report, resultErr error) {
 	file, err := os.Open(path)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("provider capacity report file is unavailable: %w", os.ErrNotExist)
+		}
 		return nil, errors.New("provider capacity report file is unavailable")
 	}
 	defer func() { resultErr = errors.Join(resultErr, file.Close()) }()
@@ -230,7 +338,7 @@ func (r Report) State(now time.Time) string {
 }
 
 func (r Report) Supports(requirement Requirement) bool {
-	return r.Backend == requirement.Backend && slices.Contains(r.Models, requirement.Model)
+	return r.Backend != "" && r.Backend == requirement.Backend
 }
 
 func (v View) Summary() string {
@@ -238,7 +346,7 @@ func (v View) Summary() string {
 }
 
 func (v View) Available() bool {
-	return v.State != "exhausted" && (v.MaxConcurrent == 0 || v.Used < v.MaxConcurrent)
+	return v.MaxConcurrent == 0 || v.Used < v.MaxConcurrent
 }
 
 func validateUsageWindows(windows []UsageWindow) error {
@@ -259,6 +367,23 @@ func validateUsageWindows(windows []UsageWindow) error {
 		}
 	}
 	return nil
+}
+
+const maxAccountLabel = 128
+
+func ValidAccountLabel(label string) bool {
+	if label == "" {
+		return true
+	}
+	if strings.TrimSpace(label) != label || len([]rune(label)) > maxAccountLabel {
+		return false
+	}
+	for _, r := range label {
+		if unicode.IsControl(r) {
+			return false
+		}
+	}
+	return true
 }
 
 func ValidBilling(billing string) bool {

@@ -2,21 +2,158 @@ package hubserver
 
 import (
 	"context"
-	"encoding/json"
+	"database/sql"
 	"errors"
-	"fmt"
-	"net/http"
-	"net/http/httptest"
-	"net/url"
-	"reflect"
+	"io"
+	"log/slog"
+	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/attachment"
 	"github.com/digitaldrywood/detent/internal/auth"
-	"github.com/digitaldrywood/detent/internal/cloudassert"
+	"github.com/digitaldrywood/detent/internal/hubserver/accountstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/hostedplans"
+	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
+
+type issueMailerRepository struct {
+	tenantstore.Repository
+	accountstore.SummaryDeliveryRepository
+	accountstore.NotificationRepository
+	reads         chan context.Context
+	notifications chan context.Context
+	summaryDue    bool
+}
+
+func (r *issueMailerRepository) DueSummaries(_ context.Context, org tracker.OrganizationID, now time.Time) ([]accountstore.SummaryRecipient, error) {
+	if !r.summaryDue {
+		return nil, nil
+	}
+	r.summaryDue = false
+	return []accountstore.SummaryRecipient{{Organization: string(org), TimeZone: "UTC", Eligible: true, End: now}}, nil
+}
+
+func (*issueMailerRepository) SummaryStatus(context.Context, tracker.OrganizationID, string, time.Time) (string, error) {
+	return "", nil
+}
+
+func (r *issueMailerRepository) ReadTenant(ctx context.Context, _ tracker.OrganizationID, _ corestore.Workload, _ func(tenantstore.Reader) error) error {
+	r.reads <- ctx
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func (r *issueMailerRepository) NotificationEvents(ctx context.Context, _ tracker.OrganizationID) ([]eventstore.Event, error) {
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case r.notifications <- ctx:
+		return nil, nil
+	}
+}
+
+func (*issueMailerRepository) NotificationSeek(context.Context, tracker.OrganizationID) (accountstore.NotificationCursor, error) {
+	return accountstore.NotificationCursor{}, nil
+}
+
+func (*issueMailerRepository) DueNotification(context.Context, tracker.OrganizationID, time.Time, accountstore.NotificationCursor, []accountstore.NotificationCandidate) (accountstore.NotificationPage, error) {
+	return accountstore.NotificationPage{}, nil
+}
+
+func TestIssueMailerTickDeadline(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		stop    bool
+		wantErr error
+		elapsed time.Duration
+	}{
+		{name: "tick expires and notifications resume", wantErr: context.DeadlineExceeded, elapsed: 10 * time.Second},
+		{name: "shutdown cancels the pending read", stop: true, wantErr: context.Canceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				repo := &issueMailerRepository{reads: make(chan context.Context, 1), notifications: make(chan context.Context, 1), summaryDue: true}
+				s := &Service{config: Config{
+					Hosted: &hostedplans.HostedConfig{OrganizationID: "org_example", EmailSender: healthEmailSenderFunc(func(context.Context, auth.EmailMessage) error {
+						t.Error("mailer sent an email after a failed summary read")
+						return nil
+					})},
+					AccessRepository: repo, TenantRepository: repo, Clock: time.Now, Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+				}}
+				s.startIssueMailer()
+				defer s.stopIssueMailer()
+
+				ctx := <-repo.reads
+				started := time.Now()
+				deadline, ok := ctx.Deadline()
+				if !ok || deadline.Sub(started) != 10*time.Second {
+					t.Fatalf("summary read deadline = %v, present = %t, want 10s from read start", deadline, ok)
+				}
+				if tc.stop {
+					s.stopIssueMailer()
+				}
+				<-ctx.Done()
+				if !errors.Is(ctx.Err(), tc.wantErr) || time.Since(started) != tc.elapsed {
+					t.Fatalf("summary read ended after %s with %v, want %s and %v", time.Since(started), ctx.Err(), tc.elapsed, tc.wantErr)
+				}
+				if !tc.stop {
+					select {
+					case <-s.issueMailer.done:
+						t.Fatal("tick expiry stopped the mail worker")
+					case next := <-repo.notifications:
+						if nextDeadline, ok := next.Deadline(); !ok || nextDeadline.Sub(deadline) != 10*time.Second {
+							t.Fatalf("notification deadline = %v, present = %t, want 10s after summary tick expired", nextDeadline, ok)
+						}
+					}
+				}
+			})
+		})
+	}
+}
+
+type unreadableDetails struct {
+	attachment.DetailStore
+	unreadable bool
+}
+
+func (d *unreadableDetails) ReadDetail(ctx context.Context, organization string, ref attachment.ArchiveReference) ([]byte, error) {
+	if d.unreadable {
+		return nil, errors.New("detail read unavailable")
+	}
+	return d.DetailStore.ReadDetail(ctx, organization, ref)
+}
+
+func TestIssueEmailKeepsNoticeWhenVerificationIsUnreadable(t *testing.T) {
+	t.Parallel()
+	v := newVerificationFixture(t)
+	requests := 0
+	issue := v.file(t, "reporter", "unreadable-verification", nil, "")
+	v.service.config.Hosted.EmailSender = healthEmailSenderFunc(func(_ context.Context, message auth.EmailMessage) error {
+		if message.To == v.users["reporter"].identity.Email && strings.Contains(message.Subject, "Please verify #"+strconv.Itoa(issue.Number)+":") {
+			requests++
+		}
+		return nil
+	})
+	if err := v.service.collectIssueEmails(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	details := &unreadableDetails{DetailStore: v.service.RunDetailStore(), unreadable: true}
+	v.service.config.RunDetails = details
+	due := time.Now().Add(2 * time.Minute)
+	if err := v.service.deliverIssueEmails(t.Context(), t.Context(), due); err == nil || requests != 0 {
+		t.Fatalf("unreadable verification error=%v requests=%d", err, requests)
+	}
+	details.unreadable = false
+	if err := v.service.deliverIssueEmails(t.Context(), t.Context(), due); err != nil || requests != 1 {
+		t.Fatalf("readable verification error=%v requests=%d, want 1", err, requests)
+	}
+}
 
 func TestRenderIssueEmail(t *testing.T) {
 	t.Parallel()
@@ -76,7 +213,7 @@ func TestRenderIssueEmail(t *testing.T) {
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			s := &Service{config: Config{Hosted: &HostedConfig{PublicURL: "https://hub.example.test", OrganizationID: "org_example", SharedEntry: &HostedSharedEntry{}}}}
+			s := &Service{config: Config{Hosted: &hostedplans.HostedConfig{PublicURL: "https://hub.example.test", OrganizationID: "org_example", SharedEntry: &hostedplans.HostedSharedEntry{}}}}
 			message, err := s.renderIssueEmail("member@example.test", link, title, 42, "sub +&", test.notices)
 			if err != nil {
 				t.Fatal(err)
@@ -115,394 +252,157 @@ func TestRenderIssueEmail(t *testing.T) {
 	}
 }
 
-func TestIssueParticipantEmails(t *testing.T) {
+func TestIssueNoticeSelection(t *testing.T) {
+	t.Parallel()
 	for _, test := range []struct {
-		name               string
-		author, eventActor string
-		kind               string
-		data               tracker.CollaborationData
-		commenter          bool
-		commenterKind      string
-		largeParticipants  bool
-		want               int
-		verify             bool
+		name, kind              string
+		data                    tracker.CollaborationData
+		notify, related, verify bool
 	}{
-		{name: "Reporter filer promoted", author: "reporter", eventActor: "member", kind: "workflow.transitioned", data: tracker.CollaborationData{FromState: "Triage", ToState: "Todo"}, want: 1},
-		{name: "large typed participant population", author: "member", eventActor: "runner", commenter: true, largeParticipants: true, kind: "workflow.transitioned", data: tracker.CollaborationData{FromState: "Todo", ToState: "Done"}, want: 3},
-		{name: "large related participant population", author: "reporter", eventActor: "member", largeParticipants: true, kind: "issue.edited", data: tracker.CollaborationData{Operation: "add", Fields: []string{"related"}}, want: 2},
-		{name: "member comment", author: "reporter", eventActor: "member", kind: "comment.created", data: tracker.CollaborationData{CommentID: "cmt_notice"}, want: 1},
-		{name: "Reporter commenter and member filer notified by worker", author: "member", eventActor: "runner", commenter: true, kind: "workflow.transitioned", data: tracker.CollaborationData{FromState: "Todo", ToState: "Done"}, want: 2},
-		{name: "Reporter filer asked to verify", author: "reporter", eventActor: "runner", kind: "workflow.transitioned", data: tracker.CollaborationData{FromState: "Todo", ToState: "Done", Verification: tracker.VerificationPending}, want: 1, verify: true},
-		{name: "only the filer is asked to verify", author: "member", eventActor: "runner", commenter: true, kind: "workflow.transitioned", data: tracker.CollaborationData{FromState: "Todo", ToState: "Done", Verification: tracker.VerificationPending}, want: 2, verify: true},
-		{name: "runner commenter excluded", author: "reporter", eventActor: "member", commenter: true, commenterKind: "runner", kind: "workflow.transitioned", data: tracker.CollaborationData{FromState: "Todo", ToState: "Done"}, want: 1},
-		{name: "service commenter excluded", author: "reporter", eventActor: "member", commenter: true, commenterKind: "integration", kind: "workflow.transitioned", data: tracker.CollaborationData{FromState: "Todo", ToState: "Done"}, want: 1},
-		{name: "own action", author: "reporter", eventActor: "reporter", kind: "workflow.transitioned", data: tracker.CollaborationData{FromState: "Triage", ToState: "Cancelled"}},
-		{name: "related addition", author: "reporter", eventActor: "member", kind: "issue.edited", data: tracker.CollaborationData{Operation: "add", Fields: []string{"related"}}, want: 2},
-		{name: "related removal", author: "reporter", eventActor: "member", kind: "issue.edited", data: tracker.CollaborationData{Operation: "remove", Fields: []string{"related"}}},
-		{name: "body edit", author: "reporter", eventActor: "member", kind: "issue.edited", data: tracker.CollaborationData{Fields: []string{"body"}}},
-		{name: "comment edit", author: "reporter", eventActor: "member", kind: "comment.edited", data: tracker.CollaborationData{CommentID: "cmt_notice"}},
-		{name: "same lane", author: "reporter", eventActor: "member", kind: "workflow.transitioned", data: tracker.CollaborationData{FromState: "Todo", ToState: "Todo"}},
-		{name: "runner filer excluded", author: "runner", eventActor: "member", kind: "workflow.transitioned", data: tracker.CollaborationData{FromState: "Done", ToState: "Todo"}},
-		{name: "service filer excluded", author: "integration", eventActor: "member", kind: "workflow.transitioned", data: tracker.CollaborationData{FromState: "Cancelled", ToState: "Todo"}},
+		{name: "transition", kind: "workflow.transitioned", data: tracker.CollaborationData{FromState: "Todo", ToState: "Done", Verification: tracker.VerificationPending}, notify: true, verify: true},
+		{name: "same lane", kind: "workflow.transitioned", data: tracker.CollaborationData{FromState: "Todo", ToState: "Todo"}},
+		{name: "comment", kind: "comment.created", data: tracker.CollaborationData{CommentID: "comment_example"}, notify: true},
+		{name: "comment edit", kind: "comment.edited", data: tracker.CollaborationData{CommentID: "comment_example"}},
+		{name: "related addition", kind: "issue.edited", data: tracker.CollaborationData{Operation: "add", Fields: []string{"related"}, RelatedWorkItemID: "item_related"}, notify: true, related: true},
+		{name: "related removal", kind: "issue.edited", data: tracker.CollaborationData{Operation: "remove", Fields: []string{"related"}, RelatedWorkItemID: "item_related"}},
+		{name: "body edit", kind: "issue.edited", data: tracker.CollaborationData{Fields: []string{"body"}}},
 	} {
-		for _, projection := range []string{"typed", "unknown", "backfilled", "opaque differs"} {
-			t.Run(test.name+"/"+projection, func(t *testing.T) {
-				f := newHostedSharedFixture(t)
-				reporter := f.user(t, "reporter", "reporter", "reporter@example.test", "write", "")
-				member := f.user(t, "member", "member", "member@example.test", "write", "")
-				f.grant(t, reporter, true, false)
-				f.grant(t, member, true, false)
-				observer := f.user(t, "observer", "member", "observer@example.test", "write", "")
-				f.grant(t, observer, true, false)
-				users := map[string]hostedSecurityUser{"reporter": reporter, "member": member}
-				request := func(user hostedSecurityUser, method, path string, body any) *httptest.ResponseRecorder {
-					raw, err := json.Marshal(body)
-					if err != nil {
-						t.Fatal(err)
-					}
-					return f.serve(t, hostedSharedRequest{user: &user, method: method, target: path, body: string(raw), csrf: cloudassert.CSRFToken("shared-"+user.identity.Subject, "org_security")})
-				}
-				create := func(key string) tracker.NativeIssue {
-					var issue tracker.NativeIssue
-					r := request(member, http.MethodPost, f.base+"/work-items", tracker.CreateIssue{Mutation: tracker.Mutation{IdempotencyKey: key}, Title: "Notification example " + key, Body: "private-issue-body-sentinel" + issueContractTestSections})
-					requireNativeStatus(t, r, http.StatusOK)
-					decodeHubResponse(t, r, &issue)
-					return issue
-				}
-				operatorSQL(t, f.hostedSecurityFixture, "UPDATE projects SET duplicate_challenge=0 WHERE id=?", f.project)
-				issue, other := create("first"), create("second")
-				principal := func(user hostedSecurityUser) string {
-					var id string
-					if err := f.service.database.db.QueryRowContext(t.Context(), "SELECT principal_id FROM hosted_members WHERE user_id=?", user.identity.Subject).Scan(&id); err != nil {
-						t.Fatal(err)
-					}
-					return id
-				}
-				actor := tracker.Actor{Kind: "human", PrincipalID: principal(member)}
-				if user, found := users[test.author]; found {
-					actor.PrincipalID = principal(user)
-				} else {
-					actor.Kind, actor.PrincipalID = test.author, test.author
-				}
-				raw, err := json.Marshal(actor)
-				if err != nil {
-					t.Fatal(err)
-				}
-				operatorSQL(t, f.hostedSecurityFixture, "UPDATE issues SET actor_kind=?,actor_principal_id=?,actor_json=? WHERE native_id IN (?,?)", actor.Kind, actor.PrincipalID, string(raw), issue.WorkItemID, other.WorkItemID)
-				if test.verify {
-					operatorSQL(t, f.hostedSecurityFixture, "UPDATE issues SET verification_state='pending' WHERE native_id=?", issue.WorkItemID)
-				}
-				now := time.Now()
-				appendEvent := func(item tracker.NativeIssue, eventActor tracker.Actor, kind string, data tracker.CollaborationData, at time.Time) {
-					tx, err := f.service.database.db.BeginTx(t.Context(), nil)
-					if err != nil {
-						t.Fatal(err)
-					}
-					defer tx.Rollback()
-					scope := nativeScope{organization: "org_security", project: f.project, sourceActor: &eventActor}
-					if err := appendNativeHistory(t.Context(), tx, scope, string(item.WorkItemID), kind, data, at); err != nil {
-						t.Fatal(err)
-					}
-					if err := tx.Commit(); err != nil {
-						t.Fatal(err)
-					}
-				}
-				if test.commenter {
-					commentActor := tracker.Actor{Kind: "human", PrincipalID: principal(reporter)}
-					if test.commenterKind != "" {
-						commentActor.Kind, commentActor.PrincipalID = test.commenterKind, principal(observer)
-					}
-					storedActor := commentActor
-					if projection == "opaque differs" {
-						storedActor = tracker.Actor{Kind: "integration", PrincipalID: principal(observer)}
-						if test.commenterKind != "" {
-							storedActor.Kind = "human"
-						}
-					}
-					comment := tracker.CollaborationData{CommentID: "cmt_reporter"}
-					if test.largeParticipants {
-						comment.CommentID = ""
-					}
-					appendEvent(issue, storedActor, "comment.created", comment, now)
-					if projection == "opaque differs" {
-						operatorSQL(t, f.hostedSecurityFixture, "UPDATE collaboration_events SET actor_kind=?,actor_principal_id=? WHERE work_item_id=? AND type='comment.created'", commentActor.Kind, commentActor.PrincipalID, issue.WorkItemID)
-					}
-				}
-				switch projection {
-				case "unknown", "backfilled":
-					operatorSQL(t, f.hostedSecurityFixture, "UPDATE issues SET actor_kind=NULL,actor_principal_id=NULL WHERE native_id IN (?,?)", issue.WorkItemID, other.WorkItemID)
-					operatorSQL(t, f.hostedSecurityFixture, "UPDATE collaboration_events SET page_projection_ready=NULL,actor_kind=NULL,actor_principal_id=NULL WHERE work_item_id=? AND type='comment.created'", issue.WorkItemID)
-					if projection == "backfilled" {
-						if err := f.service.convertIssuePageFacts(t.Context()); err != nil {
-							t.Fatal(err)
-						}
-						var unknown int
-						if err := f.service.database.reader.QueryRowContext(t.Context(), "SELECT count(*) FROM collaboration_events WHERE work_item_id=? AND type='comment.created' AND (page_projection_ready IS NULL OR actor_kind IS NULL OR actor_principal_id IS NULL)", issue.WorkItemID).Scan(&unknown); err != nil || unknown != 0 {
-							t.Fatalf("unknown commenters=%d err=%v", unknown, err)
-						}
-					}
-				case "opaque differs":
-					opaque := tracker.Actor{Kind: "human", PrincipalID: principal(observer)}
-					if actor.Kind == "human" {
-						opaque.Kind = "integration"
-					}
-					raw, err := json.Marshal(opaque)
-					if err != nil {
-						t.Fatal(err)
-					}
-					operatorSQL(t, f.hostedSecurityFixture, "UPDATE issues SET actor_json=? WHERE native_id IN (?,?)", string(raw), issue.WorkItemID, other.WorkItemID)
-				}
-				if test.largeParticipants {
-					for n := range storageConversionRows + 1 {
-						commentActor := tracker.Actor{Kind: "human", PrincipalID: fmt.Sprintf("zz_commenter_%03d", n)}
-						appendEvent(issue, commentActor, "comment.created", tracker.CollaborationData{}, now)
-						appendEvent(other, commentActor, "comment.created", tracker.CollaborationData{}, now)
-					}
-				}
-				if test.commenterKind != "" {
-					if err := f.service.collectIssueEmails(t.Context()); err != nil {
-						t.Fatal(err)
-					}
-					operatorSQL(t, f.hostedSecurityFixture, "DELETE FROM issue_notification_batches")
-				}
-				eventActor := tracker.Actor{Kind: "human"}
-				if user, found := users[test.eventActor]; found {
-					eventActor.PrincipalID = principal(user)
-				} else {
-					eventActor.Kind, eventActor.PrincipalID = "runner", "runner_fixture"
-				}
-				data := test.data
-				if len(data.Fields) > 0 && data.Fields[0] == "related" {
-					data.RelatedWorkItemID = other.WorkItemID
-				}
-				data.ReasonDetail = "private-comment-text-sentinel"
-				appendEvent(issue, eventActor, test.kind, data, now.Add(time.Second))
-				if test.largeParticipants && test.kind != "issue.edited" {
-					appendEvent(other, eventActor, test.kind, data, now.Add(time.Second))
-				}
-				messages := []auth.EmailMessage{}
-				f.service.config.Hosted.EmailSender = healthEmailSenderFunc(func(_ context.Context, message auth.EmailMessage) error {
-					messages = append(messages, message)
-					return nil
-				})
-				if err := f.service.deliverIssueEmails(t.Context(), now.Add(30*time.Second)); err != nil {
-					t.Fatal(err)
-				}
-				if len(messages) != 0 {
-					t.Fatal("email sent before debounce")
-				}
-				if err := f.service.deliverIssueEmails(t.Context(), now.Add(2*time.Minute)); err != nil {
-					t.Fatal(err)
-				}
-				if test.largeParticipants {
-					for range 3 {
-						if err := f.service.deliverIssueEmails(t.Context(), now.Add(2*time.Minute)); err != nil {
-							t.Fatal(err)
-						}
-					}
-					var pending int
-					if err := f.service.database.reader.QueryRowContext(t.Context(), "SELECT count(*) FROM issues i LEFT JOIN issue_notification_cursors c ON c.work_item_id=i.native_id WHERE i.native_id IN (?,?) AND i.event_sequence<>COALESCE(c.sequence,0)", issue.WorkItemID, other.WorkItemID).Scan(&pending); err != nil {
-						t.Fatal(err)
-					}
-					if pending != 0 {
-						t.Fatal("notification cursors did not finish both issues")
-					}
-					found := false
-					for _, message := range messages {
-						found = found || strings.Contains(message.Subject, fmt.Sprintf("#%d", other.Number))
-					}
-					if !found {
-						t.Fatal("other issue notification was not delivered")
-					}
-				}
-				if len(messages) != test.want {
-					t.Fatalf("got %d emails, want %d: %+v", len(messages), test.want, messages)
-				}
-				recipients := map[string]int{}
-				for _, message := range messages {
-					recipients[message.To]++
-					if !strings.Contains(message.Body, "https://hub.example.test/local-organization/private-project-sentinel/issues/") || !strings.HasPrefix(message.Subject, "[Detent] ") || !strings.Contains(message.Subject, " #") || !strings.Contains(message.Body, "Unsubscribe from this issue:") {
-						t.Fatalf("incomplete message: %+v", message)
-					}
-					if strings.Contains(message.Body, "private-issue-body-sentinel") || strings.Contains(message.Body, "private-comment-text-sentinel") {
-						t.Fatal("email contains issue or comment text")
-					}
-					if test.kind == "comment.created" && (!strings.Contains(message.Body, member.identity.Email) || !strings.Contains(message.Body, "#issue-comment-cmt_notice")) {
-						t.Fatalf("missing commenter/link: %s", message.Body)
-					}
-					if test.kind == "workflow.transitioned" && !strings.Contains(message.Body, test.data.FromState+" to "+test.data.ToState) {
-						t.Fatalf("missing states: %s", message.Body)
-					}
-					asked := strings.HasPrefix(message.Subject, "[Detent] Please verify #") && strings.Contains(message.Body, "Please verify #")
-					if strings.Contains(message.HTMLBody, "Your issue is Done. Please verify it.") != asked {
-						t.Fatal("HTML verification prompt differs from text")
-					}
-					filer := users[test.author].identity.Email == message.To
-					if asked != (test.verify && filer) {
-						t.Fatalf("verification prompt=%t for filer=%t: %+v", asked, filer, message)
-					}
-				}
-				expectedRecipients := map[string]int{}
-				if test.want > 0 {
-					expectedRecipients[users[test.author].identity.Email] = 1
-					if test.commenter && test.commenterKind == "" {
-						expectedRecipients[reporter.identity.Email] = 1
-					}
-					if test.largeParticipants && test.kind != "issue.edited" {
-						expectedRecipients[users[test.author].identity.Email]++
-					}
-					if test.data.Operation == "add" {
-						expectedRecipients[users[test.author].identity.Email]++
-					}
-				}
-				if !reflect.DeepEqual(recipients, expectedRecipients) {
-					t.Fatalf("recipients=%v want=%v", recipients, expectedRecipients)
-				}
-				if err := f.service.deliverIssueEmails(t.Context(), now.Add(3*time.Minute)); err != nil {
-					t.Fatal(err)
-				}
-				if len(messages) != test.want {
-					t.Fatal("history replay sent more emails")
-				}
-			})
+		t.Run(test.name, func(t *testing.T) {
+			notice, notify := issueNotice(issueEmailEvent{kind: test.kind, data: test.data})
+			if notify != test.notify || notice.Related != test.related || notice.Verify != test.verify {
+				t.Fatalf("notice=%+v notify=%v", notice, notify)
+			}
+		})
+	}
+}
+
+func TestIssueEmailPassesSubscriptionHeldByAnotherWorker(t *testing.T) {
+	t.Parallel()
+	v := newVerificationFixture(t)
+	requests := map[string]int{}
+	v.service.config.Hosted.EmailSender = healthEmailSenderFunc(func(_ context.Context, message auth.EmailMessage) error {
+		if strings.Contains(message.Subject, "Please verify #") {
+			requests[message.To]++
+		}
+		return nil
+	})
+	v.file(t, "reporter", "held-first", nil, "")
+	v.file(t, "tester", "held-second", nil, "")
+	if err := v.service.collectIssueEmails(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	stored, ok := projectRecordDatabases.Load(v.service.config.TenantRepository)
+	if !ok {
+		t.Fatal("verification fixture has no isolated PostgreSQL database")
+	}
+	held, err := stored.(*sql.DB).BeginTx(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Rollback()
+	var first string
+	if err := held.QueryRowContext(t.Context(), `SELECT m.email FROM issue_subscriptions s JOIN hosted_members m ON m.organization_id=s.organization_id AND m.user_id=s.user_id WHERE s.organization_id=$1 ORDER BY s.work_item_id,s.user_id LIMIT 1 FOR UPDATE OF s`, v.service.accessOrganization()).Scan(&first); err != nil {
+		t.Fatal(err)
+	}
+	second := v.users["reporter"].identity.Email
+	if second == first {
+		second = v.users["tester"].identity.Email
+	}
+	due := time.Now().Add(2 * time.Minute)
+	if err := v.service.deliverIssueEmails(t.Context(), t.Context(), due); err != nil || requests[first] != 0 || requests[second] != 1 {
+		t.Fatalf("with %s held: error=%v requests=%v, want only %s", first, err, requests, second)
+	}
+	if err := held.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.service.deliverIssueEmails(t.Context(), t.Context(), due); err != nil || requests[first] != 1 || requests[second] != 1 {
+		t.Fatalf("after release: error=%v requests=%v", err, requests)
+	}
+}
+
+func TestIssueEmailReachesDueNoticeBehindFutureNotices(t *testing.T) {
+	t.Parallel()
+	v := newVerificationFixture(t)
+	requests := map[string]int{}
+	v.service.config.Hosted.EmailSender = healthEmailSenderFunc(func(_ context.Context, message auth.EmailMessage) error {
+		if strings.Contains(message.Subject, "Please verify #") {
+			requests[message.To]++
+		}
+		return nil
+	})
+	v.file(t, "reporter", "future-prefix", nil, "")
+	v.file(t, "tester", "due-tail", nil, "")
+	if err := v.service.collectIssueEmails(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	stored, ok := projectRecordDatabases.Load(v.service.config.TenantRepository)
+	if !ok {
+		t.Fatal("verification fixture has no isolated PostgreSQL database")
+	}
+	admin, organization := stored.(*sql.DB), v.service.accessOrganization()
+	var item, user, waiting string
+	if err := admin.QueryRowContext(t.Context(), `SELECT s.work_item_id,s.user_id,m.email FROM issue_subscriptions s JOIN hosted_members m ON m.organization_id=s.organization_id AND m.user_id=s.user_id WHERE s.organization_id=$1 ORDER BY s.work_item_id,s.user_id LIMIT 1`, organization).Scan(&item, &user, &waiting); err != nil {
+		t.Fatal(err)
+	}
+	due := time.Now().Add(2 * time.Minute)
+	if _, err := admin.ExecContext(t.Context(), `UPDATE issue_notification_notices SET due_at=$4 WHERE organization_id=$1 AND work_item_id=$2 AND user_id=$3`, organization, item, user, due.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := admin.ExecContext(t.Context(), `INSERT INTO issue_notification_notices(organization_id,work_item_id,user_id,event_id,source_item,due_at,state_from,state_to,author,comment_id,related,verify) SELECT $1,$2,$3,'a_'||n,$2,$4,'','','','',false,false FROM generate_series(1,$5::integer) n`, organization, item, user, due.Add(time.Hour), 100*128+200); err != nil {
+		t.Fatal(err)
+	}
+	reached := v.users["reporter"].identity.Email
+	if reached == waiting {
+		reached = v.users["tester"].identity.Email
+	}
+	for tick := range 3 {
+		if err := v.service.deliverIssueEmails(t.Context(), t.Context(), due); err != nil || requests[reached] != 1 || requests[waiting] != 0 {
+			t.Fatalf("tick=%d error=%v requests=%v, want one for %s and none before its time for %s", tick, err, requests, reached, waiting)
 		}
 	}
 }
 
-func TestIssueEmailBatchingAndOptOut(t *testing.T) {
-	for _, test := range []string{"batch", "restart batch", "unsubscribe", "preference", "revoked access", "delivery failure"} {
-		t.Run(test, func(t *testing.T) {
-			f := newHostedSharedFixture(t)
-			reporter := f.user(t, "reporter", "reporter", "reporter@example.test", "write", "")
-			member := f.user(t, "member", "member", "member@example.test", "write", "")
-			f.grant(t, reporter, true, false)
-			f.grant(t, member, true, false)
-			request := func(user hostedSecurityUser, method, path string, body any) *httptest.ResponseRecorder {
-				raw, err := json.Marshal(body)
-				if err != nil {
-					t.Fatal(err)
-				}
-				return f.serve(t, hostedSharedRequest{user: &user, method: method, target: path, body: string(raw), csrf: cloudassert.CSRFToken("shared-"+user.identity.Subject, "org_security")})
-			}
-			owner := f.user(t, "owner", "owner", "owner@example.test", "write", "")
-			r := request(owner, http.MethodPost, "/api/v2/organizations/org_security/projects", map[string]any{"name": "Notification project", "grant_access": true, "idempotency_key": "notification-project"})
-			requireNativeStatus(t, r, http.StatusCreated)
-			var project tracker.NativeProject
-			decodeHubResponse(t, r, &project)
-			f.project = project.ID
-			f.base = "/api/v2/organizations/org_security/projects/" + string(project.ID)
-			seedNativeFixturePolicy(t, f.service, "org_security/"+string(project.ID))
-			f.grant(t, reporter, true, false)
-			f.grant(t, member, true, false)
-			var issue tracker.NativeIssue
-			r = request(reporter, http.MethodPost, f.base+"/work-items", tracker.CreateIssue{Mutation: tracker.Mutation{IdempotencyKey: "file"}, Type: "bug", Title: "Reporter notification example", Body: reporterBugSections + "\nprivate-issue-body-sentinel" + issueContractTestSections})
-			requireNativeStatus(t, r, http.StatusOK)
-			decodeHubResponse(t, r, &issue)
-			if issue.State != "Triage" {
-				t.Fatal("Reporter issue not in Triage")
-			}
-			path := f.base + "/work-items/" + string(issue.WorkItemID)
-			now := time.Now()
-			r = request(member, http.MethodPost, path+"/workflow", tracker.Transition{Mutation: tracker.Mutation{IdempotencyKey: "promote"}, ExpectedRevision: issue.Revision, State: "Todo", Reason: "user_requested"})
-			requireNativeStatus(t, r, http.StatusOK)
-			decodeHubResponse(t, r, &issue)
-			for index := range 9 {
-				r = request(member, http.MethodPost, path+"/comments", tracker.CreateComment{Mutation: tracker.Mutation{IdempotencyKey: fmt.Sprintf("comment-%d", index)}, Body: "private-comment-text-sentinel"})
-				requireNativeStatus(t, r, http.StatusOK)
-			}
-			messages := []auth.EmailMessage{}
-			sender := healthEmailSenderFunc(func(ctx context.Context, message auth.EmailMessage) error {
-				var state string
-				if err := f.service.database.db.QueryRowContext(ctx, "SELECT w.detent_state FROM issues i JOIN workflow_states w ON w.id=i.workflow_state_id WHERE i.native_id=?", issue.WorkItemID).Scan(&state); err != nil {
-					return err
-				}
-				if state != "Todo" {
-					t.Errorf("mail observed uncommitted lane: %s", state)
-				}
-				messages = append(messages, message)
-				if test == "delivery failure" {
-					return errors.New("fixture mail failure")
-				}
-				return nil
-			})
-			f.service.config.Hosted.EmailSender = sender
-			if err := f.service.deliverIssueEmails(t.Context(), now.Add(30*time.Second)); err != nil {
-				t.Fatal(err)
-			}
-			if len(messages) != 0 {
-				t.Fatal("debounce sent early")
-			}
-			prefPath := "/api/v2/organizations/org_security/issue-notification-preference"
-			r = request(reporter, http.MethodGet, prefPath, nil)
-			requireNativeStatus(t, r, http.StatusOK)
-			var preference issueNotificationPreference
-			decodeHubResponse(t, r, &preference)
-			if !preference.Enabled {
-				t.Fatal("preference not on by default")
-			}
-			switch test {
-			case "restart batch":
-				f.service.config.Hosted.EmailSender = nil
-				cfg := f.service.config
-				if err := f.service.Close(); err != nil {
-					t.Fatal(err)
-				}
-				f.service = openTestService(t, cfg)
-				f.service.config.Hosted.EmailSender = sender
-			case "unsubscribe":
-				var token string
-				if err := f.service.database.db.QueryRowContext(t.Context(), "SELECT token FROM issue_subscriptions WHERE work_item_id=? AND user_id=?", issue.WorkItemID, reporter.identity.Subject).Scan(&token); err != nil {
-					t.Fatal(err)
-				}
-				r = f.serve(t, hostedSharedRequest{kind: cloudassert.KindService, method: http.MethodPost, target: "/internal/v1/issue-notifications/unsubscribe", body: `{"token":"` + token + `"}`})
-				requireNativeStatus(t, r, http.StatusNoContent)
-			case "preference":
-				r = request(reporter, http.MethodPut, prefPath, map[string]bool{"enabled": false})
-				requireNativeStatus(t, r, http.StatusOK)
-			case "revoked access":
-				operatorSQL(t, f.hostedSecurityFixture, "DELETE FROM hosted_project_grants WHERE user_id=? AND project_id=?", reporter.identity.Subject, f.project)
-			}
-			err := f.service.deliverIssueEmails(t.Context(), now.Add(2*time.Minute))
-			if (err != nil) != (test == "delivery failure") {
-				t.Fatalf("delivery result %v", err)
-			}
-			want := 0
-			if test == "batch" || test == "restart batch" || test == "delivery failure" {
-				want = 1
-			}
-			if len(messages) != want {
-				t.Fatalf("got %d messages, want %d", len(messages), want)
-			}
-			if want == 1 {
-				message := messages[0]
-				if strings.Count(message.Body, " commented: ") != 9 || !strings.Contains(message.Body, "Triage to Todo") || strings.Contains(message.Body, "private-issue-body-sentinel") || strings.Contains(message.Body, "private-comment-text-sentinel") {
-					t.Fatalf("incorrect batch: %s", message.Body)
-				}
-				if message.To != reporter.identity.Email {
-					t.Fatalf("recipient %s", message.To)
-				}
-				unsubscribe := strings.TrimSpace(strings.Split(message.Body, "Unsubscribe from this issue: ")[1])
-				if _, err := url.ParseRequestURI(unsubscribe); err != nil {
-					t.Fatal(err)
-				}
-			}
-			r = request(member, http.MethodGet, path, nil)
-			requireNativeStatus(t, r, http.StatusOK)
-			decodeHubResponse(t, r, &issue)
-			if issue.State != "Todo" {
-				t.Fatal("mail failure rolled back lane")
-			}
-			r = request(member, http.MethodPost, path+"/comments", tracker.CreateComment{Mutation: tracker.Mutation{IdempotencyKey: "later-comment"}, Body: "Later private observation"})
-			requireNativeStatus(t, r, http.StatusOK)
-			err = f.service.deliverIssueEmails(t.Context(), now.Add(3*time.Minute))
-			if (err != nil) != (test == "delivery failure") {
-				t.Fatalf("later delivery %v", err)
-			}
-			if test == "unsubscribe" || test == "preference" || test == "revoked access" {
-				if len(messages) != 0 {
-					t.Fatal("opted-out participant received later email")
-				}
-			}
-		})
+func TestIssueEmailReachesRecipientBehindFailingSubscriptions(t *testing.T) {
+	t.Parallel()
+	v := newVerificationFixture(t)
+	later := v.users["tester"].identity.Email
+	delivered := map[string]int{}
+	v.service.config.Hosted.EmailSender = healthEmailSenderFunc(func(_ context.Context, message auth.EmailMessage) error {
+		delivered[message.To]++
+		return nil
+	})
+	for index := range 100 {
+		v.file(t, "reporter", "failing-"+strconv.Itoa(index), nil, "")
 	}
+	last := v.file(t, "tester", "later-recipient", nil, "")
+	stored, ok := projectRecordDatabases.Load(v.service.config.TenantRepository)
+	if !ok {
+		t.Fatal("verification fixture has no isolated PostgreSQL database")
+	}
+	admin, organization := stored.(*sql.DB), v.service.accessOrganization()
+	for subscriptions := 0; subscriptions != 101; {
+		if err := v.service.collectIssueEmails(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if err := admin.QueryRowContext(t.Context(), `SELECT count(DISTINCT (work_item_id,user_id)) FROM issue_notification_notices WHERE organization_id=$1`, organization).Scan(&subscriptions); err != nil {
+			t.Fatal(err)
+		}
+	}
+	due := time.Now().Add(2 * time.Minute)
+	if _, err := admin.ExecContext(t.Context(), `UPDATE issue_notification_notices SET verify=false,due_at=$3 WHERE organization_id=$1 AND work_item_id=$2`, organization, last.WorkItemID, due); err != nil {
+		t.Fatal(err)
+	}
+	v.service.config.RunDetails = &unreadableDetails{DetailStore: v.service.RunDetailStore(), unreadable: true}
+	if err := v.service.deliverIssueEmails(t.Context(), t.Context(), due); err == nil || len(delivered) != 0 {
+		t.Fatalf("first run error=%v delivered=%v, want 100 unreadable subscriptions and nothing sent", err, delivered)
+	}
+	if err := v.service.deliverIssueEmails(t.Context(), t.Context(), due); err == nil || delivered[later] != 1 || len(delivered) != 1 {
+		t.Fatalf("second run error=%v delivered=%v, want the later recipient %s once", err, delivered, later)
+	}
+}
+
+type healthEmailSenderFunc func(context.Context, auth.EmailMessage) error
+
+func (f healthEmailSenderFunc) SendEmail(ctx context.Context, message auth.EmailMessage) error {
+	return f(ctx, message)
 }

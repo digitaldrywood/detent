@@ -10,14 +10,13 @@ import (
 )
 
 const (
-	dispatchRecoveryGitHubREST            = "github_rest"
-	dispatchRecoveryGitHubLookup          = "github_lookup"
-	dispatchRecoveryBackendCapacity       = "backend_capacity"
-	dispatchRecoveryTrackerUnavailable    = connector.TrackerUnavailableCondition
-	dispatchRecoveryForgeUnavailable      = "forge_unavailable"
-	dispatchRecoveryProjectFailureBreaker = "project_failure_breaker"
-	dispatchRecoveryStatusWaiting         = "waiting"
-	dispatchRecoveryStatusRamping         = "ramping"
+	dispatchRecoveryGitHubREST         = "github_rest"
+	dispatchRecoveryGitHubLookup       = "github_lookup"
+	dispatchRecoveryBackendCapacity    = "backend_capacity"
+	dispatchRecoveryTrackerUnavailable = connector.TrackerUnavailableCondition
+	dispatchRecoveryForgeUnavailable   = "forge_unavailable"
+	dispatchRecoveryStatusWaiting      = "waiting"
+	dispatchRecoveryStatusRamping      = "ramping"
 )
 
 type DispatchRecovery struct {
@@ -166,13 +165,27 @@ func (o *Orchestrator) activateScopedDispatchRecovery(state *State, kind string,
 	})
 }
 
+func dispatchRecoveryAppliesToScope(recovery DispatchRecovery, scope backendcapacity.Scope) bool {
+	if recovery.Kind != dispatchRecoveryBackendCapacity {
+		return true
+	}
+	if scope == (backendcapacity.Scope{}) || recovery.BackendScope == (backendcapacity.Scope{}) {
+		return true
+	}
+	return scope.Matches(recovery.BackendScope)
+}
+
 func dispatchRecoveryBlockReason(state *State, now time.Time) string {
+	return dispatchRecoveryBlockReasonForScope(state, backendcapacity.Scope{}, now)
+}
+
+func dispatchRecoveryBlockReasonForScope(state *State, scope backendcapacity.Scope, now time.Time) string {
 	if state == nil {
 		return ""
 	}
 	for _, key := range sortedKeys(state.DispatchRecoveries) {
 		recovery := state.DispatchRecoveries[key]
-		if recovery.Status != dispatchRecoveryStatusRamping {
+		if recovery.Status != dispatchRecoveryStatusRamping || !dispatchRecoveryAppliesToScope(recovery, scope) {
 			continue
 		}
 		if now.Before(recovery.ResumeAt) || len(recovery.Admissions) >= max(recovery.Limit, 1) {
@@ -199,14 +212,18 @@ func dispatchRecoveryPollInterval(state *State, now time.Time, interval time.Dur
 }
 
 func tryReserveDispatchRecovery(state *State, issueID string, now time.Time) (bool, bool, string) {
-	if reason := dispatchRecoveryBlockReason(state, now); reason != "" {
+	return tryReserveDispatchRecoveryForScope(state, issueID, backendcapacity.Scope{}, now)
+}
+
+func tryReserveDispatchRecoveryForScope(state *State, issueID string, scope backendcapacity.Scope, now time.Time) (bool, bool, string) {
+	if reason := dispatchRecoveryBlockReasonForScope(state, scope, now); reason != "" {
 		return false, false, reason
 	}
 	issueID = strings.TrimSpace(issueID)
 	reserved := false
 	for _, key := range sortedKeys(state.DispatchRecoveries) {
 		recovery := state.DispatchRecoveries[key]
-		if recovery.Status != dispatchRecoveryStatusRamping {
+		if recovery.Status != dispatchRecoveryStatusRamping || !dispatchRecoveryAppliesToScope(recovery, scope) {
 			continue
 		}
 		if recovery.Admissions == nil {

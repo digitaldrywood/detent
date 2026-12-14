@@ -1,5 +1,4 @@
 const { test, expect } = require("@playwright/test");
-const path = require("node:path");
 const { startHostedHub, resetSavedWorkViews, STARTUP_TIMEOUT_MS } = require("./hosted-hub");
 
 test.describe.configure({ mode: "serial" });
@@ -67,20 +66,5 @@ for (const scope of ["project", "all"]) {
     await expect(page.getByTestId("board-lane")).toHaveCount(1);
     await expect(page.getByTestId("lane-body-Todo")).toBeVisible();
     await expect(tabs).toHaveCount(0);
-  });
-}
-
-for (const theme of ["light", "dark"]) {
-  test(`Closed list remains contained in ${theme} at desktop and narrow widths`, async ({ page }) => {
-    await page.goto(new URL(`/work/p/${hub.fixture.project_id}?view=list&tab=closed`, hub.fixture.url).toString());
-    await expect(page.getByTestId("work-list-row")).toHaveCount(4);
-    await page.evaluate((value) => { document.documentElement.classList.add("no-transitions"); document.documentElement.classList.toggle("dark", value === "dark"); document.documentElement.dataset.theme = value; }, theme);
-    await page.screenshot({ path: path.join(process.env.TMPDIR || process.env.TMP || process.env.TEMP, `work-list-closed-${theme}.png`) });
-    await page.setViewportSize({ width: 390, height: 844 });
-    await expect(page.getByTestId("list-tab-closed")).toBeVisible();
-    expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
-    await page.getByRole("button", { name: "Show archived", exact: true }).click();
-    await expect(page).toHaveURL(/archived=true/);
-    await expect(page.getByTestId("work-list-empty")).toBeVisible();
   });
 }

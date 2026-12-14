@@ -43,11 +43,6 @@ func TestEffectiveSelectsGateDefaults(t *testing.T) {
 			want: Config{Kind: KindCommand, Run: "make verify", ApprovalLabel: DefaultApprovalLabel, RequireAutomatedReview: new(true), CIFailureAction: CIFailureActionRework},
 		},
 		{
-			name: "command can explicitly disable transient ci retries",
-			cfg:  Config{Kind: KindCommand, Run: "make verify", TransientCIRetryLimit: newInt(0)},
-			want: Config{Kind: KindCommand, Run: "make verify", ApprovalLabel: DefaultApprovalLabel, RequireAutomatedReview: new(true), CIFailureAction: CIFailureActionRework, TransientCIRetryLimit: newInt(0)},
-		},
-		{
 			name: "command normalizes required status checks",
 			cfg: Config{
 				Kind:                 KindCommand,
@@ -131,9 +126,6 @@ func TestEffectiveSelectsGateDefaults(t *testing.T) {
 
 			got := Effective(tt.cfg)
 			want := tt.want
-			if want.TransientCIRetryLimit == nil {
-				want.TransientCIRetryLimit = newInt(DefaultTransientCIRetries)
-			}
 			want.Validator = effectiveValidatorConfig(want.Validator)
 			want.Artifact = effectiveArtifactConfig(want.Artifact)
 			if !configsEqual(got, want) {
@@ -370,10 +362,16 @@ func TestEvaluate(t *testing.T) {
 			want: Decision{Action: ActionRework, Reason: ReasonP1Findings},
 		},
 		{
-			name:  "command gate waits for quiet window",
+			name:  "settled review honors configured quiet duration with activity",
 			input: Summary{PullRequestURL: "https://github.test/pull/42", CIStatus: "green", ReviewState: "P2", LastActivityAt: &recentActivity},
 			opts:  EvaluationOptions{QuietDuration: 10 * time.Minute},
 			want:  Decision{Action: ActionWait, Reason: ReasonAutomatedReviewNotQuiet, QuietRemaining: 570 * time.Second},
+		},
+		{
+			name:  "missing activity timestamp creates no artificial quiet window",
+			input: Summary{PullRequestURL: "https://github.test/pull/42", CIStatus: "green", ReviewState: "P2"},
+			opts:  EvaluationOptions{QuietDuration: 10 * time.Minute},
+			want:  Decision{Action: ActionPass, Reason: ReasonReady},
 		},
 		{
 			name:  "command gate passes when ci and automated review pass",
@@ -419,7 +417,7 @@ func TestEvaluate(t *testing.T) {
 			want: Decision{Action: ActionWait, Reason: ReasonValidatorMissing},
 		},
 		{
-			name: "validator gate reworks production errors",
+			name: "validator gate retries production errors",
 			cfg: Config{
 				Kind:      KindCommand,
 				Validator: ValidatorConfig{Enabled: true},
@@ -434,9 +432,8 @@ func TestEvaluate(t *testing.T) {
 				},
 			},
 			want: Decision{
-				Action:   ActionRework,
-				Reason:   ReasonValidatorError,
-				Findings: []Finding{{Attribution: "unknown", Severity: "p1", Body: "validator review production failed"}},
+				Action: ActionWait,
+				Reason: ReasonValidatorError,
 			},
 		},
 		{
@@ -460,7 +457,7 @@ func TestEvaluate(t *testing.T) {
 			want: Decision{Action: ActionPass, Reason: ReasonReady},
 		},
 		{
-			name: "validator gate reworks below score threshold",
+			name: "score below required threshold without findings needs review evidence",
 			cfg: Config{
 				Kind:      KindCommand,
 				Validator: ValidatorConfig{Enabled: true, MinScore: 0.8, BlockOn: []string{"p1"}},
@@ -476,7 +473,7 @@ func TestEvaluate(t *testing.T) {
 					Score:     0.72,
 				},
 			},
-			want: Decision{Action: ActionRework, Reason: ReasonValidatorScoreBelowThreshold},
+			want: Decision{Action: ActionWait, Reason: ReasonValidatorScoreBelowThreshold},
 		},
 		{
 			name: "validator gate reworks blocked severity regardless of score",
@@ -581,91 +578,6 @@ func TestEvaluate(t *testing.T) {
 				got.CIStatus != tt.want.CIStatus ||
 				got.QuietRemaining != tt.want.QuietRemaining {
 				t.Fatalf("Evaluate() = %#v, want %#v", got, tt.want)
-			}
-			if len(got.Findings) != len(tt.want.Findings) {
-				t.Fatalf("Findings len = %d, want %d", len(got.Findings), len(tt.want.Findings))
-			}
-			for i := range tt.want.Findings {
-				if got.Findings[i] != tt.want.Findings[i] {
-					t.Fatalf("Findings[%d] = %#v, want %#v", i, got.Findings[i], tt.want.Findings[i])
-				}
-			}
-		})
-	}
-}
-
-func TestEvaluatePlan(t *testing.T) {
-	t.Parallel()
-
-	finding := Finding{Attribution: "unknown", Body: "Plan misses rollback steps.", URL: "https://github.test/comment/1"}
-
-	tests := []struct {
-		name   string
-		cfg    PlanConfig
-		labels []string
-		input  Summary
-		want   Decision
-	}{
-		{
-			name: "disabled plan gate skips",
-			cfg:  PlanConfig{},
-			want: Decision{Action: ActionSkip, Reason: ReasonPlanDisabled},
-		},
-		{
-			name:   "human plan gate passes with plan approval label",
-			cfg:    PlanConfig{Enabled: true, Review: PlanReviewHuman},
-			labels: []string{" Plan-Approved "},
-			want:   Decision{Action: ActionPass, Reason: ReasonReady},
-		},
-		{
-			name:   "human plan gate ignores final approval label",
-			cfg:    PlanConfig{Enabled: true, Review: PlanReviewHuman, ApprovalLabel: "plan-approved"},
-			labels: []string{"human-approved"},
-			want:   Decision{Action: ActionWait, Reason: ReasonHumanApprovalMissing},
-		},
-		{
-			name: "human plan gate waits without approval label",
-			cfg:  PlanConfig{Enabled: true, Review: PlanReviewHuman},
-			want: Decision{Action: ActionWait, Reason: ReasonHumanApprovalMissing},
-		},
-		{
-			name:  "automated plan gate passes after automated review",
-			cfg:   PlanConfig{Enabled: true, Review: PlanReviewAutomated},
-			input: Summary{ReviewState: "COMMENTED"},
-			want:  Decision{Action: ActionPass, Reason: ReasonReady},
-		},
-		{
-			name: "automated plan gate waits before review",
-			cfg:  PlanConfig{Enabled: true, Review: PlanReviewAutomated},
-			want: Decision{Action: ActionWait, Reason: ReasonAutomatedReviewMissing},
-		},
-		{
-			name:  "automated plan gate routes p1 findings to rework",
-			cfg:   PlanConfig{Enabled: true, Review: PlanReviewAutomated},
-			input: Summary{ReviewState: "P1", P1Findings: []Finding{finding}},
-			want:  Decision{Action: ActionRework, Reason: ReasonP1Findings, Findings: []Finding{finding}},
-		},
-		{
-			name:   "both plan gate accepts human approval",
-			cfg:    PlanConfig{Enabled: true, Review: PlanReviewBoth},
-			labels: []string{"plan-approved"},
-			want:   Decision{Action: ActionPass, Reason: ReasonReady},
-		},
-		{
-			name:  "both plan gate accepts automated approval",
-			cfg:   PlanConfig{Enabled: true, Review: PlanReviewBoth},
-			input: Summary{ReviewState: "APPROVED"},
-			want:  Decision{Action: ActionPass, Reason: ReasonReady},
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-
-			got := EvaluatePlan(tt.cfg, tt.labels, tt.input)
-			if got.Action != tt.want.Action || got.Reason != tt.want.Reason {
-				t.Fatalf("EvaluatePlan() = %#v, want %#v", got, tt.want)
 			}
 			if len(got.Findings) != len(tt.want.Findings) {
 				t.Fatalf("Findings len = %d, want %d", len(got.Findings), len(tt.want.Findings))
@@ -820,59 +732,6 @@ func TestInstructionsDescribeRequiredStatusChecks(t *testing.T) {
 	}
 }
 
-func TestInstructionsDescribeCITriggerLabel(t *testing.T) {
-	t.Parallel()
-
-	got := Instructions(Config{
-		Kind:                         KindCommand,
-		CITriggerLabel:               "ci:ready",
-		CITriggerLabelStaggerSeconds: newInt(20),
-	})
-	for _, want := range []string{
-		"CI trigger label `ci:ready`",
-		"After every push",
-		"after any other CI lane labels",
-		"Detent records successful worker pushes",
-		"merging workers also reapply it immediately after deterministic head-changing pushes",
-		"detent hub ci-trigger-label",
-		"removes the label if present, adds it again",
-		"REST issue-label endpoints",
-		"before waiting for current-head checks",
-		"host-wide lock plus persisted timestamp",
-		"at least 20 seconds apart",
-	} {
-		if !strings.Contains(got, want) {
-			t.Fatalf("Instructions() missing %q:\n%s", want, got)
-		}
-	}
-}
-
-func TestInstructionsEncodeCITriggerLabel(t *testing.T) {
-	t.Parallel()
-
-	got := Instructions(Config{
-		Kind:                         KindCommand,
-		CITriggerLabel:               "team's ci ready",
-		CITriggerLabelStaggerSeconds: newInt(15),
-	})
-	if want := "--label-base64 " + encodeCITriggerLabelArgument("team's ci ready") + " --stagger-seconds 15"; !strings.Contains(got, want) {
-		t.Fatalf("Instructions() missing %q:\n%s", want, got)
-	}
-}
-
-func TestInstructionsIncludeGitHubHostname(t *testing.T) {
-	t.Parallel()
-
-	got := InstructionsForGitHubHost(Config{
-		Kind:                         KindCommand,
-		CITriggerLabel:               "ci:ready",
-		CITriggerLabelStaggerSeconds: newInt(15),
-	}, "github.example.com")
-	if want := "--label-base64 " + encodeCITriggerLabelArgument("ci:ready") + " --hostname-base64 " + encodeCITriggerLabelArgument("github.example.com") + " --stagger-seconds 15"; !strings.Contains(got, want) {
-		t.Fatalf("InstructionsForGitHubHost() missing %q:\n%s", want, got)
-	}
-}
-
 func TestEvaluateAutomatedReviewModes(t *testing.T) {
 	t.Parallel()
 
@@ -888,9 +747,9 @@ func TestEvaluateAutomatedReviewModes(t *testing.T) {
 		want       Decision
 	}{
 		{name: "required absent", mode: AutomatedReviewRequired, want: Decision{Action: ActionWait, Reason: ReasonAutomatedReviewMissing}},
-		{name: "required absent after deadline", mode: AutomatedReviewRequired, expired: true, want: Decision{Action: ActionPass, Reason: ReasonReady}},
+		{name: "required absent after deadline", mode: AutomatedReviewRequired, expired: true, want: Decision{Action: ActionWait, Reason: ReasonAutomatedReviewMissing}},
 		{name: "required pending", mode: AutomatedReviewRequired, pending: true, want: Decision{Action: ActionWait, Reason: ReasonAutomatedReviewMissing}},
-		{name: "required pending after deadline", mode: AutomatedReviewRequired, pending: true, expired: true, want: Decision{Action: ActionPass, Reason: ReasonReady}},
+		{name: "required pending after deadline", mode: AutomatedReviewRequired, pending: true, expired: true, want: Decision{Action: ActionWait, Reason: ReasonAutomatedReviewMissing}},
 		{name: "required present", mode: AutomatedReviewRequired, review: "COMMENTED", want: Decision{Action: ActionPass, Reason: ReasonReady}},
 		{name: "required late review", mode: AutomatedReviewRequired, review: "COMMENTED", expired: true, want: Decision{Action: ActionPass, Reason: ReasonReady}},
 		{name: "optional absent", mode: AutomatedReviewOptional, want: Decision{Action: ActionWait, Reason: ReasonAutomatedReviewMissing}},
@@ -957,7 +816,6 @@ func configsEqual(left Config, right Config) bool {
 		left.CITriggerLabel == right.CITriggerLabel &&
 		slices.Equal(left.RequiredStatusChecks, right.RequiredStatusChecks) &&
 		intPointerEqual(left.CITriggerLabelStaggerSeconds, right.CITriggerLabelStaggerSeconds) &&
-		intPointerEqual(left.TransientCIRetryLimit, right.TransientCIRetryLimit) &&
 		boolPointerEqual(left.RequireAutomatedReview, right.RequireAutomatedReview) &&
 		validatorConfigsEqual(left.Validator, right.Validator) &&
 		artifactConfigsEqual(left.Artifact, right.Artifact)

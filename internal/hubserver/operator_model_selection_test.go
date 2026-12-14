@@ -14,6 +14,8 @@ import (
 	"github.com/digitaldrywood/detent/internal/apikey"
 	chatpkg "github.com/digitaldrywood/detent/internal/chat"
 	"github.com/digitaldrywood/detent/internal/config"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
 	"github.com/digitaldrywood/detent/internal/mutation"
 	"github.com/digitaldrywood/detent/internal/operatortool"
 )
@@ -35,9 +37,10 @@ func modelSelectionCall(t *testing.T, name, project, key string, input operatort
 }
 
 func TestHostedModelSelectionTools(t *testing.T) {
+	t.Parallel()
 	for _, deployment := range []string{"dedicated", "shared"} {
 		t.Run(deployment, func(t *testing.T) {
-			f, ctx := newHostedKeyMCPFixture(t, deployment, "owner")
+			f, ctx := newOperatorKeyFixture(t, deployment, "owner")
 			executor := hostedOperatorExecutor{f.service}
 			definitions, err := executor.ListTools(ctx)
 			if err != nil {
@@ -74,13 +77,13 @@ func TestHostedModelSelectionTools(t *testing.T) {
 			var replayProjectAction chatpkg.Action
 			initial := read("")
 			selection := *initial.Selection
-			selection.NormalModel = new("organization-model")
+			selection.Stages["code"] = config.ModelSelectionStage{Model: new("organization-model"), Effort: new("high")}
 			for _, test := range []struct {
 				name, project, model string
 				selection            *config.ModelSelection
 			}{
 				{"organization", "", "organization-model", &selection},
-				{"override", string(f.project), "project-model", &config.ModelSelection{NormalModel: new("project-model")}},
+				{"override", string(f.project), "project-model", &config.ModelSelection{Stages: map[string]config.ModelSelectionStage{"code": {Model: new("project-model")}}}},
 				{"inherit", string(f.project), "organization-model", nil},
 			} {
 				t.Run(test.name, func(t *testing.T) {
@@ -108,7 +111,7 @@ func TestHostedModelSelectionTools(t *testing.T) {
 						replayProjectCall, replayProjectAction = call, action
 					}
 					saved := read(test.project)
-					if saved.Revision != current.Revision+1 || saved.Effective.Model("normal") != test.model || *saved.Effective.Stages["plan"].Effort != "low" || (saved.Selection == nil) != (test.selection == nil) {
+					if saved.Revision != current.Revision+1 || saved.Effective.Stages["code"].Model == nil || *saved.Effective.Stages["code"].Model != test.model || *saved.Effective.Stages["plan"].Effort != "low" || (saved.Selection == nil) != (test.selection == nil) {
 						t.Fatalf("saved=%+v", saved)
 					}
 					for _, retryCtx := range []context.Context{ctx, operatortool.BindConnection(ctx, "reconnect-"+test.name, "test")} {
@@ -130,7 +133,7 @@ func TestHostedModelSelectionTools(t *testing.T) {
 					if _, err := executor.Execute(ctx, modelSelectionCall(t, name, test.project, test.name+"-stale", input)); !errors.Is(err, mutation.ErrConflict) {
 						t.Fatalf("stale revision=%v", err)
 					}
-					input.Selection = &config.ModelSelection{NormalModel: new("changed")}
+					input.Selection = &config.ModelSelection{Stages: map[string]config.ModelSelectionStage{"code": {Model: new("changed")}}}
 					if _, err := executor.Execute(operatortool.BindConnection(ctx, "changed-"+test.name, "test"), modelSelectionCall(t, name, test.project, test.name, input)); !errors.Is(err, mutation.ErrConflict) {
 						t.Fatalf("changed retry=%v", err)
 					}
@@ -157,12 +160,12 @@ func TestHostedModelSelectionTools(t *testing.T) {
 					project = string(f.project)
 				}
 				current := read(project)
-				_, err := executor.Execute(ctx, modelSelectionCall(t, name, project, "invalid-"+name, operatortool.ModelSelectionInput{ExpectedRevision: current.Revision, Selection: &config.ModelSelection{Enabled: new(true), DefaultLevel: new("missing")}}))
+				_, err := executor.Execute(ctx, modelSelectionCall(t, name, project, "invalid-"+name, operatortool.ModelSelectionInput{ExpectedRevision: current.Revision, Selection: &config.ModelSelection{Enabled: new(true), Stages: map[string]config.ModelSelectionStage{"unknown_stage": {Model: new("m")}}}}))
 				if err == nil || read(project).Revision != current.Revision {
 					t.Fatalf("invalid effective selection saved: %v", err)
 				}
 			}
-			operatorSQL(t, f.hostedSecurityFixture, "DELETE FROM hosted_project_grants WHERE user_id=?", f.user.identity.Subject)
+			operatorPostgresSQL(t, f.operatorSecurityFixture, "WITH demoted AS (UPDATE hosted_members SET role='member' WHERE user_id=$1) DELETE FROM hosted_project_grants WHERE user_id=$1", f.user.identity.Subject)
 			for _, retryCtx := range []context.Context{ctx, operatortool.BindConnection(ctx, "revoked-replay", "test")} {
 				if _, err := executor.Execute(retryCtx, replayProjectCall); !errors.Is(err, operatortool.ErrAccessDenied) {
 					t.Fatalf("revoked replay=%v", err)
@@ -178,7 +181,7 @@ func TestHostedModelSelectionTools(t *testing.T) {
 			if err := f.provider.SetMembershipRole(t.Context(), "membership_"+f.user.identity.Subject, "member"); err != nil {
 				t.Fatal(err)
 			}
-			operatorSQL(t, f.hostedSecurityFixture, "UPDATE hosted_members SET role='member' WHERE user_id=?", f.user.identity.Subject)
+			operatorPostgresSQL(t, f.operatorSecurityFixture, "UPDATE hosted_members SET role='member' WHERE user_id=$1", f.user.identity.Subject)
 			if _, err := executor.Execute(ctx, replayOrganizationCall); !errors.Is(err, operatortool.ErrAccessDenied) {
 				t.Fatalf("downgraded organization replay=%v", err)
 			}
@@ -187,6 +190,7 @@ func TestHostedModelSelectionTools(t *testing.T) {
 }
 
 func TestModelSelectionToolAuthority(t *testing.T) {
+	t.Parallel()
 	for _, deployment := range []string{"dedicated", "shared"} {
 		for _, test := range []struct {
 			name, role                                                     string
@@ -198,24 +202,25 @@ func TestModelSelectionToolAuthority(t *testing.T) {
 			{"admin", "admin", "", false, true, true, true, true},
 			{"member", "member", "", false, true, true, false, false},
 			{"viewer", "viewer", "", false, true, true, false, false},
-			{"no grant", "owner", "", true, true, false, true, false},
+			{"no grant", "owner", "", true, true, true, true, true},
+			{"member no grant", "member", "", true, true, false, false, false},
 			{"read key", "owner", apikey.ScopeRead, false, false, true, false, false},
 			{"write key", "owner", apikey.ScopeWrite, false, false, true, false, false},
 			{"admin key", "owner", apikey.ScopeAdmin, false, false, true, false, true},
 		} {
 			t.Run(deployment+"/"+test.name, func(t *testing.T) {
-				f, ctx := newHostedKeyMCPFixture(t, deployment, test.role)
+				f, ctx := newOperatorKeyFixture(t, deployment, test.role)
 				if test.key != "" {
 					issuer, err := currentHubOperator(ctx)
 					if err != nil {
 						t.Fatal(err)
 					}
 					expiry := time.Now().Add(time.Hour)
-					scope := apiScopeOperator
+					scope := hubapi.APIScopeOperator
 					if test.key == apikey.ScopeAdmin {
-						scope = apiScopeAdmin
+						scope = hubapi.APIScopeAdmin
 					}
-					key, err := f.service.createAPITokenFor(t.Context(), tokenRequest{Name: "model-tools", Scope: scope, Issuer: &issuer, KeyScope: test.key, ExpiresAt: &expiry, ProjectIDs: []string{string(f.project)}})
+					key, err := f.service.createAPITokenFor(t.Context(), hubapi.TokenRequest{Name: "model-tools", Scope: scope, Issuer: &issuer, KeyScope: test.key, ExpiresAt: &expiry, ProjectIDs: []string{string(f.project)}})
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -225,7 +230,7 @@ func TestModelSelectionToolAuthority(t *testing.T) {
 					}
 					connection := operatortool.CurrentConnection(ctx)
 					connection.ID = "key-model-selection"
-					connection.Identity = operatorIdentity(credential, "org_security")
+					connection.Identity = hubscope.OperatorIdentity(credential, "org_security")
 					connection.Resolve = func(ctx context.Context) (operatortool.Authority, error) {
 						current, _, err := f.service.authenticateAPIToken(ctx, key.Token, "", "")
 						if err != nil {
@@ -240,7 +245,7 @@ func TestModelSelectionToolAuthority(t *testing.T) {
 					}
 				}
 				if test.removeGrant {
-					operatorSQL(t, f.hostedSecurityFixture, "DELETE FROM hosted_project_grants WHERE user_id=?", f.user.identity.Subject)
+					operatorPostgresSQL(t, f.operatorSecurityFixture, "DELETE FROM hosted_project_grants WHERE user_id=$1", f.user.identity.Subject)
 				}
 				for _, operation := range []struct {
 					name, project string
@@ -251,7 +256,11 @@ func TestModelSelectionToolAuthority(t *testing.T) {
 					{operatortool.UpdateOrganizationModelSelection, "", false, test.organizationWrite},
 					{operatortool.UpdateProjectModelSelection, string(f.project), false, test.projectWrite},
 				} {
-					call := modelSelectionCall(t, operation.name, operation.project, operation.name, operatortool.ModelSelectionInput{ExpectedRevision: 1, Selection: &config.ModelSelection{Enabled: new(false)}})
+					input := operatortool.ModelSelectionInput{ExpectedRevision: 1, Selection: &config.ModelSelection{Enabled: new(false)}}
+					if operation.project == "" {
+						input.ExpectedRevision = 0
+					}
+					call := modelSelectionCall(t, operation.name, operation.project, operation.name, input)
 					if operation.read {
 						call.Arguments, _ = json.Marshal(operatortool.ModelSelectionReadRequest{ProjectID: operation.project})
 					}
@@ -266,10 +275,11 @@ func TestModelSelectionToolAuthority(t *testing.T) {
 }
 
 func TestNativeModelSelectionTools(t *testing.T) {
+	t.Parallel()
 	f := newDefaultNativeFixture(t, Config{})
 	contexts := make(chan context.Context, 1)
 	f.service.echo.GET("/api/v2/organizations/:organization/model-tool-test", func(c echo.Context) error {
-		ctx := c.Request().Context()
+		ctx := context.WithoutCancel(c.Request().Context())
 		contexts <- operatortool.BindConnection(ctx, "native-model-tools-"+operatortool.ConnectionIdentity(ctx).PrincipalID, "test")
 		return c.NoContent(http.StatusOK)
 	}, f.service.operatorAuthority)
@@ -296,7 +306,7 @@ func TestNativeModelSelectionTools(t *testing.T) {
 			t.Fatalf("project=%s error=%v", project, err)
 		}
 	}
-	call := modelSelectionCall(t, operatortool.UpdateProjectModelSelection, string(f.project.ID), "native-selection", operatortool.ModelSelectionInput{ExpectedRevision: 1, Selection: &config.ModelSelection{NormalModel: new("native-model")}})
+	call := modelSelectionCall(t, operatortool.UpdateProjectModelSelection, string(f.project.ID), "native-selection", operatortool.ModelSelectionInput{ExpectedRevision: 1, Selection: &config.ModelSelection{Stages: map[string]config.ModelSelectionStage{"code": {Model: new("native-model")}}}})
 	result, err := executor.Execute(ctx, call)
 	if err != nil {
 		t.Fatal(err)
@@ -309,14 +319,14 @@ func TestNativeModelSelectionTools(t *testing.T) {
 	if err := json.Unmarshal([]byte(action.Result), &saved); err != nil {
 		t.Fatal(err)
 	}
-	if action.Status != chatpkg.ActionSucceeded || saved.Revision != 2 || saved.Effective.Model("normal") != "native-model" {
+	if action.Status != chatpkg.ActionSucceeded || saved.Revision != 2 || saved.Effective.Stages["code"].Model == nil || *saved.Effective.Stages["code"].Model != "native-model" {
 		t.Fatalf("saved=%+v action=%+v", saved, action)
 	}
-	response := performHubAPIRequest(t, f.service, http.MethodPost, "/api/v1/tokens", testHubAdminToken, map[string]any{"name": "organization-operator", "scope": "operator"})
-	requireNativeStatus(t, response, http.StatusCreated)
-	var operator tokenResponse
-	decodeHubResponse(t, response, &operator)
-	requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodGet, "/api/v2/organizations/missing-organization/model-tool-test", operator.Token, nil), http.StatusForbidden)
+	operator, err := f.service.createAPITokenFor(t.Context(), hubapi.TokenRequest{Name: "organization-operator", Scope: hubapi.APIScopeOperator})
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireNativeError(t, performHubAPIRequest(t, f.service, http.MethodGet, "/api/v2/organizations/missing-organization/model-tool-test", operator.Token, nil), http.StatusUnauthorized, "access_denied")
 	requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodGet, path, operator.Token, nil), http.StatusOK)
 	ctx = <-contexts
 	if err := executor.OpenConnection(ctx); err != nil {
@@ -346,7 +356,7 @@ func TestNativeModelSelectionTools(t *testing.T) {
 		t.Fatal(err)
 	}
 	selection := *organization.Data.Selection
-	selection.NormalModel = new("organization-model")
+	selection.Stages["code"] = config.ModelSelectionStage{Model: new("organization-model"), Effort: new("high")}
 	call = modelSelectionCall(t, operatortool.UpdateOrganizationModelSelection, "", "native-organization-selection", operatortool.ModelSelectionInput{ExpectedRevision: organization.Data.Revision, Selection: &selection})
 	result, err = executor.Execute(ctx, call)
 	if err != nil {
@@ -358,13 +368,13 @@ func TestNativeModelSelectionTools(t *testing.T) {
 	if err := json.Unmarshal([]byte(action.Result), &saved); err != nil {
 		t.Fatal(err)
 	}
-	if action.Status != chatpkg.ActionSucceeded || saved.Revision != organization.Data.Revision+1 || saved.Effective.Model("normal") != "organization-model" {
+	if action.Status != chatpkg.ActionSucceeded || saved.Revision != organization.Data.Revision+1 || saved.Effective.Stages["code"].Model == nil || *saved.Effective.Stages["code"].Model != "organization-model" {
 		t.Fatalf("organization saved=%+v action=%+v", saved, action)
 	}
-	response = performHubAPIRequest(t, f.service, http.MethodGet, f.base+"/model-selection", f.token, nil)
+	response := performHubAPIRequest(t, f.service, http.MethodGet, f.base+"/model-selection", f.token, nil)
 	requireNativeStatus(t, response, http.StatusOK)
 	decodeHubResponse(t, response, &saved)
-	if saved.Effective.Model("normal") != "native-model" {
+	if saved.Effective.Stages["code"].Model == nil || *saved.Effective.Stages["code"].Model != "native-model" {
 		t.Fatalf("organization update replaced project override: %+v", saved)
 	}
 	requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodGet, path, f.token, nil), http.StatusOK)

@@ -2,7 +2,7 @@ package orchestrator
 
 import (
 	"context"
-	"path/filepath"
+	"encoding/json"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -172,7 +172,7 @@ func TestRecordedBlockerPredicateRegistry(t *testing.T) {
 				Fingerprint: "config-a",
 			}),
 			prepare: func(orch *Orchestrator, _ *State, _ *connector.Issue, _ *blockerEvidenceTestConnector) {
-				orch.recoveryInspector = staticBlockedRecoveryInspector{snapshot: blockedRecoverySnapshotWithConfig("config-a")}
+				orch.recoveryInspector = staticBlockedRecoveryInspector{fingerprint: "config-a"}
 			},
 			wantStatus: blockerEvidenceStatusHolds,
 			wantOwner:  workpad.BlockerOwnerOrchestrator,
@@ -184,7 +184,7 @@ func TestRecordedBlockerPredicateRegistry(t *testing.T) {
 				Fingerprint: "config-a",
 			}),
 			prepare: func(orch *Orchestrator, _ *State, _ *connector.Issue, _ *blockerEvidenceTestConnector) {
-				orch.recoveryInspector = staticBlockedRecoveryInspector{snapshot: blockedRecoverySnapshotWithConfig("config-b")}
+				orch.recoveryInspector = staticBlockedRecoveryInspector{fingerprint: "config-b"}
 			},
 			wantStatus: blockerEvidenceStatusCleared,
 			wantOwner:  workpad.BlockerOwnerOrchestrator,
@@ -209,7 +209,7 @@ func TestRecordedBlockerPredicateRegistry(t *testing.T) {
 				return blocker
 			}(),
 			prepare: func(orch *Orchestrator, _ *State, _ *connector.Issue, _ *blockerEvidenceTestConnector) {
-				orch.recoveryInspector = staticBlockedRecoveryInspector{snapshot: blockedRecoverySnapshotWithConfig("config-a")}
+				orch.recoveryInspector = staticBlockedRecoveryInspector{fingerprint: "config-a"}
 			},
 			wantStatus:       blockerEvidenceStatusUnverifiable,
 			wantUnverifiable: true,
@@ -251,10 +251,6 @@ func TestRecordedBlockerPredicateRegistry(t *testing.T) {
 }
 
 func TestRecordedBlockerRecoveryClearsWithinTick(t *testing.T) {
-	if testing.Short() {
-		t.Skip("durable SQLite integration")
-	}
-
 	now := time.Date(2026, 8, 16, 18, 0, 0, 0, time.UTC)
 	tests := []struct {
 		name              string
@@ -277,7 +273,7 @@ func TestRecordedBlockerRecoveryClearsWithinTick(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			tracker := &dependencyAutoUnblockConnector{}
 			orch := blockedCauseTestOrchestrator(tracker)
-			orch.recoveryInspector = staticBlockedRecoveryInspector{snapshot: blockedRecoverySnapshotWithConfig(tt.fingerprint)}
+			orch.recoveryInspector = staticBlockedRecoveryInspector{fingerprint: tt.fingerprint}
 			issue := dependencyAutoUnblockIssue("issue-tick-evidence", blockedStatusState)
 			issue.WorkpadSignal = &workpad.Signal{
 				Source: workpad.SourceStructured,
@@ -309,14 +305,11 @@ func TestRecordedBlockerRecoveryClearsWithinTick(t *testing.T) {
 			state := newState(orch.cfg)
 			state.Blocked[issue.ID] = Blocked{Issue: issue, BlockedAt: now.Add(-time.Hour), Source: BlockedSourceProjectStatus}
 			if tt.priorReworkLimit {
-				orch.workflowMetrics = openWorkAttemptRecoveryStore(t, t.Context())
+				orch.workflowMetrics = &autoPromoteWorkflowMetricsRecorder{}
 				prior := cloneIssue(issue)
 				prior.State = "Rework"
 				prior.PullRequest = &connector.PullRequest{Number: 24, HeadSHA: "unchanged-head"}
 				orch.recordLaneTransition(t.Context(), prior, blockedStatusState, now.Add(-time.Hour), "rework_limit", workflowLaneMetadata{ReworkBreaker: &workflowLaneReworkBreakerMetadata{Reason: string(AutoPromoteReasonCINotGreen)}})
-				if _, found := orch.latestReworkBreakerPark(t.Context(), issue); !found {
-					t.Fatal("fixture must retain the unrelated Rework-limit owner")
-				}
 			}
 
 			transitioned := orch.recoverBlockedIssues(t.Context(), &state, []connector.Issue{issue}, now)
@@ -334,23 +327,11 @@ func TestRecordedBlockerRecoveryClearsWithinTick(t *testing.T) {
 				}
 				return
 			}
-			entry := state.Blocked[issue.ID]
-			if entry.RecoveryAction != "defer" || len(entry.BlockerEvidence) != 1 || entry.BlockerEvidence[0].Status != tt.wantStatus {
-				t.Fatalf("blocked entry = %#v", entry)
-			}
-			snapshot := state.Snapshot(now)
-			if len(snapshot.Blocked) != 1 || len(snapshot.Blocked[0].BlockerEvidence) != 1 || snapshot.Blocked[0].BlockerEvidence[0].Owner != workpad.BlockerOwnerOrchestrator {
-				t.Fatalf("snapshot blocker evidence = %#v", snapshot.Blocked)
-			}
 		})
 	}
 }
 
 func TestWorkpadHumanActionClearanceRecoversBlockedIssue(t *testing.T) {
-	if testing.Short() {
-		t.Skip("durable SQLite integration")
-	}
-
 	now := time.Date(2026, 9, 24, 3, 0, 0, 0, time.UTC)
 	parkedAt := now.Add(-time.Hour).Add(500 * time.Millisecond)
 	const source = "digitaldrywood/detent#685"
@@ -385,7 +366,7 @@ func TestWorkpadHumanActionClearanceRecoversBlockedIssue(t *testing.T) {
 		{name: "legacy unauthorized answer holds", body: "status: in_progress\nblockers: []\nhuman_action: null", commentAt: now, legacyLane: "In Progress", started: true},
 		{name: "legacy stale answer holds", body: "status: in_progress\nblockers: []\nhuman_action: null", authorized: true, commentAt: parkedAt.Add(-time.Minute), legacyLane: "In Progress", started: true},
 		{name: "legacy uncleared action holds", body: "status: blocked\nblockers: []\nhuman_action: approve rehearsal", authorized: true, commentAt: now, legacyLane: "In Progress", started: true},
-		{name: "legacy unresolved dependency holds", body: "status: in_progress\nblockers: []\nhuman_action: null", authorized: true, commentAt: now, legacyLane: "In Progress", started: true, legacyBlocker: true, wantTransition: true, wantState: "In Progress"},
+		{name: "legacy unresolved dependency holds", body: "status: in_progress\nblockers: []\nhuman_action: null", authorized: true, commentAt: now, legacyLane: "In Progress", started: true, legacyBlocker: true},
 		{name: "authorized clearance resumes existing work", body: "status: in_progress\nblockers: []\nhuman_action: null", authorized: true, commentAt: now, parkCause: workpadBlockedUnactionedReason, started: true, wantState: "Rework", wantTransition: true},
 		{name: "authorized clearance queues new work", body: "status: in_progress\nblockers: []\nhuman_action: null", authorized: true, commentAt: now, parkCause: workpadBlockedUnactionedReason, wantState: "Todo", wantTransition: true},
 		{name: "same-second clearance", body: "status: in_progress\nblockers: []\nhuman_action: null", authorized: true, commentAt: parkedAt.Truncate(time.Second), parkCause: workpadBlockedUnactionedReason, wantState: "Todo", wantTransition: true},
@@ -394,7 +375,7 @@ func TestWorkpadHumanActionClearanceRecoversBlockedIssue(t *testing.T) {
 		{name: "human action remains", body: "status: blocked\nblockers: []\nhuman_action: approve release", authorized: true, commentAt: now, parkCause: workpadBlockedUnactionedReason},
 		{name: "converted generated prerequisite stays human held", body: "status: blocked\nblockers: []\nhuman_action: decide whether to publish", authorized: true, commentAt: now, parkCause: workpadBlockedUnactionedReason},
 		{name: "unrelated human park", body: "status: in_progress\nblockers: []\nhuman_action: null", authorized: true, commentAt: now, parkCause: "no_progress_limit", wantTransition: true, wantState: "Todo"},
-		{name: "unmigrated generated prerequisite remains", body: "status: in_progress\nblockers: []\nhuman_action: null", authorized: true, commentAt: now, parkCause: workpadBlockedUnactionedReason, legacyBlocker: true, wantTransition: true, wantState: "Todo"},
+		{name: "unmigrated generated prerequisite remains", body: "status: in_progress\nblockers: []\nhuman_action: null", authorized: true, commentAt: now, parkCause: workpadBlockedUnactionedReason, legacyBlocker: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			tracker := &dependencyAutoUnblockConnector{}
@@ -434,16 +415,16 @@ func TestWorkpadHumanActionClearanceRecoversBlockedIssue(t *testing.T) {
 				blocked := state.Blocked[issue.ID]
 				blocked.Recovery = nil
 				state.Blocked[issue.ID] = blocked
-				backend, err := store.Open(t.Context(), store.Config{Backend: store.BackendSQLite, Path: filepath.Join(t.TempDir(), "detent.db")})
+				backend := &autoPromoteWorkflowMetricsRecorder{}
+				orch.workflowMetrics = backend
+				metadata, err := json.Marshal(workflowLaneMetadata{ReasonDetail: workpad.BlockedDetail("", "Approve requested scope"), TrackerMutationAt: parkedAt.Format(time.RFC3339Nano)})
 				if err != nil {
 					t.Fatal(err)
 				}
-				t.Cleanup(func() { _ = backend.Close() })
-				orch.workflowMetrics = backend
 				_, err = backend.RecordWorkflowPhaseEvent(t.Context(), store.WorkflowPhaseEvent{
 					ProjectID: orch.workflowMetricsProjectID(), IssueID: issue.ID, Identifier: issue.Identifier,
 					PhaseType: store.WorkflowPhaseTypeLane, PhaseName: blockedStatusState, PreviousPhaseName: tt.legacyLane,
-					Reason: string(AutoPromoteReasonWorkpadBlocker), Status: "entered", StartedAt: parkedAt, MetadataJSON: `{"human_action":"Approve requested scope","tracker_mutation_at":"` + parkedAt.Format(time.RFC3339Nano) + `"}`,
+					Reason: string(AutoPromoteReasonWorkpadBlocker), Status: "entered", StartedAt: parkedAt, MetadataJSON: string(metadata),
 				})
 				if err != nil {
 					t.Fatal(err)
@@ -451,12 +432,12 @@ func TestWorkpadHumanActionClearanceRecoversBlockedIssue(t *testing.T) {
 			}
 
 			if tt.parkCause != "" {
-				orch.workflowMetrics = openValidatorMemoStore(t)
+				orch.workflowMetrics = &autoPromoteWorkflowMetricsRecorder{}
 				prior := cloneIssue(issue)
 				prior.State = "In Progress"
 				metadata := workflowLaneMetadata{BlockedRecovery: state.Blocked[issue.ID].Recovery}
 				if tt.parkCause == workpadBlockedUnactionedReason {
-					metadata.HumanAction = "Approve requested scope"
+					metadata.ReasonDetail = workpad.BlockedDetail("", "Approve requested scope")
 				}
 				orch.recordLaneTransition(t.Context(), prior, blockedStatusState, parkedAt, tt.parkCause, metadata)
 			}
@@ -514,14 +495,6 @@ func typedTestBlocker(predicate workpad.Predicate) workpad.Blocker {
 	}
 }
 
-func blockedRecoverySnapshotWithConfig(fingerprint string) runpkg.BlockedRecoverySnapshot {
-	return runpkg.BlockedRecoverySnapshot{
-		ConfigFingerprint: fingerprint,
-		WorkspaceStatus:   "absent",
-		Health:            "ready",
-	}
-}
-
 type blockerEvidenceTestConnector struct {
 	*dependencyAutoUnblockConnector
 	hydratedPullRequest *connector.PullRequest
@@ -544,10 +517,9 @@ func TestSymbolicBlockerCompletion(t *testing.T) {
 				issue.State = "In Progress"
 				issue.AssignedToWorker = true
 				issue.Comments = []connector.IssueComment{{Body: "## Codex Workpad\n```detent-status\nschema: 1\nstatus: blocked\nblockers:\n  - ref: '" + ref + "'\n    reason: tool unavailable\n```"}}
-				tracker := &implementProgressConnector{refreshed: issue, hydrated: issue, relabelStarted: make(chan autoPromoteTickRelabel, 1)}
+				tracker := &implementProgressConnector{refreshed: issue, hydrated: issue}
 				attempts := &implementProgressAttemptStore{}
 				cfg := normalizeConfig(Config{ActiveStates: []string{"In Progress", "Rework"}})
-				cfg.AutoPromote.Gate.CITriggerLabel = "run-ci"
 				cfg.AutoPromote.Gate.RequiredStatusChecks = []string{"new-check"}
 				o := &Orchestrator{cfg: cfg, connector: tracker, workAttempts: attempts}
 				state := newState(cfg)
@@ -557,9 +529,6 @@ func TestSymbolicBlockerCompletion(t *testing.T) {
 				diff := DiffStats{FilesChanged: 2, AddedLines: 12}
 				o.handleRunResult(t.Context(), &state, runpkg.Completion{IssueID: issue.ID, CompletedAt: now, Result: runpkg.RunResult{FinalState: FinalStateCompleted, PullRequestHeadPushed: true, Tokens: tokens, DiffStats: diff}})
 				synctest.Wait()
-				if len(tracker.relabelStarted) != 1 {
-					t.Error("pushed head did not schedule CI label")
-				}
 				if state.TokenTotals != tokens || state.DiffStats[issue.ID].FilesChanged != diff.FilesChanged {
 					t.Errorf("completion usage lost: tokens=%+v diff=%+v", state.TokenTotals, state.DiffStats[issue.ID])
 				}
@@ -573,7 +542,7 @@ func TestSymbolicBlockerCompletion(t *testing.T) {
 				if !evidence.Unverifiable || evidence.HumanOwned || len(evidence.Evidence) != 1 || evidence.Evidence[0].Owner != workpad.BlockerOwnerInstance || evidence.Evidence[0].Reference != ref || !strings.Contains(evidence.Evidence[0].Reason, "tool unavailable") {
 					t.Fatalf("evidence = %#v", evidence)
 				}
-				planner := o.liveDispatchPlanner(t.Context(), nil)
+				planner := o.liveDispatchPlanner(t.Context())
 				decision := planner.dispatchableIssueDecision(issue, &state, false, now, "")
 				if !decision.dispatchable && decision.reason != dispatchSkipRetryPending {
 					t.Fatalf("dispatch = %#v", decision)

@@ -24,10 +24,6 @@ import (
 )
 
 func TestAgentBackendRunTurnSuccess(t *testing.T) {
-	if testing.Short() {
-		t.Skip("process lifecycle integration")
-	}
-
 	t.Parallel()
 
 	backend := newTestBackend(t, Options{
@@ -102,10 +98,6 @@ func TestAgentBackendRunTurnSuccess(t *testing.T) {
 }
 
 func TestAgentBackendEmitsLaterAssistantModelChange(t *testing.T) {
-	if testing.Short() {
-		t.Skip("process lifecycle integration")
-	}
-
 	t.Parallel()
 
 	fixture := strings.Join([]string{
@@ -215,10 +207,6 @@ func TestClaudeUsageAgentUsageNormalizesCacheTokens(t *testing.T) {
 }
 
 func TestAgentBackendRunTurnErrorResult(t *testing.T) {
-	if testing.Short() {
-		t.Skip("process lifecycle integration")
-	}
-
 	t.Parallel()
 
 	backend := newTestBackend(t, Options{
@@ -300,10 +288,6 @@ func TestFinalTurnErrorAfterStreamClose(t *testing.T) {
 }
 
 func TestAgentBackendRunTurnSkipsMalformedLines(t *testing.T) {
-	if testing.Short() {
-		t.Skip("process lifecycle integration")
-	}
-
 	t.Parallel()
 
 	backend := newTestBackend(t, Options{
@@ -328,10 +312,6 @@ func TestAgentBackendRunTurnSkipsMalformedLines(t *testing.T) {
 }
 
 func TestAgentBackendRunTurnReadsOversizedLine(t *testing.T) {
-	if testing.Short() {
-		t.Skip("process lifecycle integration")
-	}
-
 	t.Parallel()
 
 	longText := strings.Repeat("x", 70*1024)
@@ -363,10 +343,6 @@ func TestAgentBackendRunTurnReadsOversizedLine(t *testing.T) {
 }
 
 func TestAgentBackendRunTurnMissingSessionID(t *testing.T) {
-	if testing.Short() {
-		t.Skip("process lifecycle integration")
-	}
-
 	t.Parallel()
 
 	backend := newTestBackend(t, Options{
@@ -396,10 +372,6 @@ func TestAgentBackendRunTurnMissingSessionID(t *testing.T) {
 }
 
 func TestAgentBackendRunTurnPartialMessages(t *testing.T) {
-	if testing.Short() {
-		t.Skip("process lifecycle integration")
-	}
-
 	t.Parallel()
 
 	backend := newTestBackend(t, Options{
@@ -425,10 +397,6 @@ func TestAgentBackendRunTurnPartialMessages(t *testing.T) {
 }
 
 func TestAgentBackendBuildsCommandArgumentsAndWritesPromptToStdin(t *testing.T) {
-	if testing.Short() {
-		t.Skip("process lifecycle integration")
-	}
-
 	t.Parallel()
 
 	observedPath := filepath.Join(t.TempDir(), "observed.json")
@@ -518,10 +486,6 @@ func TestAgentBackendBuildsCommandArgumentsAndWritesPromptToStdin(t *testing.T) 
 }
 
 func TestAgentBackendReadOnlyTurnOverridesWritableConfiguration(t *testing.T) {
-	if testing.Short() {
-		t.Skip("process lifecycle integration")
-	}
-
 	t.Parallel()
 
 	observedPath := filepath.Join(t.TempDir(), "observed.json")
@@ -586,11 +550,123 @@ func TestAgentBackendTextOnlyTurnDisablesTools(t *testing.T) {
 	}
 }
 
-func TestAgentBackendAddsResumeSessionArgument(t *testing.T) {
-	if testing.Short() {
-		t.Skip("process lifecycle integration")
-	}
+func TestAgentBackendReadOnlyExtraArgsAndTurnBudgets(t *testing.T) {
+	t.Parallel()
 
+	for _, tt := range []struct {
+		name      string
+		extraArgs []string
+		req       runner.AgentTurnRequest
+		want      []string
+	}{
+		{
+			name: "plan or review read-only turn honors configured max turns",
+			req:  runner.AgentTurnRequest{ReadOnly: true, MaxTurns: 20},
+			want: []string{
+				"-p", "--output-format", "stream-json", "--verbose",
+				"--max-turns", "20",
+				"--permission-mode", "plan",
+				"--safe-mode", "--strict-mcp-config", "--disable-slash-commands", "--no-chrome",
+				"--tools", "Read", "Glob", "Grep",
+			},
+		},
+		{
+			name:      "read-only turn applies safe extra_args and deduplicates max-turns",
+			extraArgs: []string{"--max-turns", "35", "--max-budget-usd", "4.50", "--fallback-model", "sonnet"},
+			req:       runner.AgentTurnRequest{ReadOnly: true, MaxTurns: 20},
+			want: []string{
+				"-p", "--output-format", "stream-json", "--verbose",
+				"--max-turns", "35",
+				"--permission-mode", "plan",
+				"--safe-mode", "--strict-mcp-config", "--disable-slash-commands", "--no-chrome",
+				"--tools", "Read", "Glob", "Grep",
+				"--max-budget-usd", "4.50",
+				"--fallback-model", "sonnet",
+			},
+		},
+		{
+			name:      "read-only turn supports equals form for safe extra_args",
+			extraArgs: []string{"--max-turns=25", "--max-budget-usd=2.5", "--fallback-model=haiku"},
+			req:       runner.AgentTurnRequest{ReadOnly: true, MaxTurns: 20},
+			want: []string{
+				"-p", "--output-format", "stream-json", "--verbose",
+				"--max-turns", "25",
+				"--permission-mode", "plan",
+				"--safe-mode", "--strict-mcp-config", "--disable-slash-commands", "--no-chrome",
+				"--tools", "Read", "Glob", "Grep",
+				"--max-budget-usd", "2.5",
+				"--fallback-model", "haiku",
+			},
+		},
+		{
+			name:      "read-only turn strips permission tool sandbox and invalid flags while keeping safe max-turns",
+			extraArgs: []string{"--dangerously-skip-permissions", "--permission-mode", "bypassPermissions", "--allowedTools", "Bash", "--disallowedTools", "Read", "--tools", "Bash", "--add-dir", "/tmp/escape", "--settings", `{"sandbox":{"enabled":false}}`, "--setting-sources", "user", "--mcp-config", "/tmp/mcp.json", "--max-turns", "0", "--max-turns", "-5", "--max-turns", "--dangerously-skip-permissions", "--max-turns", "28"},
+			req:       runner.AgentTurnRequest{ReadOnly: true, MaxTurns: 20},
+			want: []string{
+				"-p", "--output-format", "stream-json", "--verbose",
+				"--max-turns", "28",
+				"--permission-mode", "plan",
+				"--safe-mode", "--strict-mcp-config", "--disable-slash-commands", "--no-chrome",
+				"--tools", "Read", "Glob", "Grep",
+			},
+		},
+		{
+			name:      "text-only triage turn keeps single turn and disables tools despite extra max-turns",
+			extraArgs: []string{"--max-turns", "30", "--dangerously-skip-permissions"},
+			req:       runner.AgentTurnRequest{ReadOnly: true, TextOnly: true, MaxTurns: 1},
+			want: []string{
+				"-p", "--output-format", "stream-json", "--verbose",
+				"--max-turns", "1",
+				"--permission-mode", "plan",
+				"--safe-mode", "--strict-mcp-config", "--disable-slash-commands", "--no-chrome",
+				"--tools", "", "--mcp-config", `{"mcpServers":{}}`,
+			},
+		},
+		{
+			name:      "non-native validator disables ambient MCP servers without read-only mode",
+			extraArgs: []string{"--custom", "value"},
+			req:       runner.AgentTurnRequest{DisableMCP: true, MaxTurns: 20},
+			want: []string{
+				"-p", "--output-format", "stream-json", "--verbose",
+				"--max-turns", "20",
+				"--permission-mode", "bypassPermissions",
+				"--allowedTools", "Bash", "Edit", "Write",
+				"--disallowedTools", "Read",
+				"--custom", "value",
+				"--strict-mcp-config", "--mcp-config", `{"mcpServers":{}}`,
+			},
+		},
+		{
+			name:      "writable merge or implement turn deduplicates extra max-turns",
+			extraArgs: []string{"--max-turns", "40", "--custom", "value"},
+			req:       runner.AgentTurnRequest{MaxTurns: 20},
+			want: []string{
+				"-p", "--output-format", "stream-json", "--verbose",
+				"--max-turns", "40",
+				"--permission-mode", "bypassPermissions",
+				"--allowedTools", "Bash", "Edit", "Write",
+				"--disallowedTools", "Read",
+				"--custom", "value",
+			},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			backend := &AgentBackend{options: Options{
+				PermissionMode:  "bypassPermissions",
+				AllowedTools:    []string{"Bash", "Edit", "Write"},
+				DisallowedTools: []string{"Read"},
+				ExtraArgs:       tt.extraArgs,
+			}}
+			got := backend.argv(tt.req)
+			if !reflect.DeepEqual(got, tt.want) {
+				t.Fatalf("argv() = %#v, want %#v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestAgentBackendAddsResumeSessionArgument(t *testing.T) {
 	t.Parallel()
 
 	observedPath := filepath.Join(t.TempDir(), "observed.json")
@@ -640,10 +716,6 @@ func TestAgentBackendAddsResumeSessionArgument(t *testing.T) {
 }
 
 func TestAgentBackendRequestTurnTimeoutOverridesOptions(t *testing.T) {
-	if testing.Short() {
-		t.Skip("process lifecycle integration")
-	}
-
 	t.Parallel()
 
 	observedPath := filepath.Join(t.TempDir(), "observed.json")
@@ -874,4 +946,59 @@ func canonicalPath(t *testing.T, path string) string {
 		t.Fatalf("EvalSymlinks(%q) error = %v", path, err)
 	}
 	return canonical
+}
+
+func TestInvestigationBudgetPreservesFinalDecision(t *testing.T) {
+	for _, fallback := range []bool{false, true} {
+		t.Run(strconv.FormatBool(fallback), func(t *testing.T) {
+			decision := `{"outcome":"reroute","step":"implement","reason":"Repair failure","diagnosis":"failed: observed assertion failure","instruction":"Repair the failing assertion","evidence":["failed"]}`
+			encoded, err := json.Marshal(decision)
+			if err != nil {
+				t.Fatal(err)
+			}
+			header := `{"type":"system","subtype":"init","session_id":"session-investigation"}` + "\n"
+			evidence := `{"type":"assistant","message":{"id":"read-message","content":[{"type":"tool_use","id":"read-1","name":"Read","input":{"file_path":"source.go"}}]}}` + "\n" + `{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"read-1","content":"four"}]}}` + "\n"
+			final := `{"type":"assistant","message":{"id":"final","content":[{"type":"text","text":` + string(encoded) + `}]}}` + "\n" + `{"type":"result","subtype":"success","session_id":"session-investigation","result":` + string(encoded) + `}` + "\n"
+			first := header + evidence + final
+			if fallback {
+				first = header + evidence + `{"type":"result","subtype":"success","session_id":"session-investigation","result":""}` + "\n"
+			}
+			paths := []string{filepath.Join(t.TempDir(), "first.jsonl"), filepath.Join(t.TempDir(), "final.jsonl")}
+			for i, content := range []string{first, header + final} {
+				if err := os.WriteFile(paths[i], []byte(content), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			calls := 0
+			coverDir := t.TempDir()
+			backend := newTestBackend(t, Options{CommandFactoryWithArgs: func(ctx context.Context, args []string) *exec.Cmd {
+				if calls > 1 {
+					t.Error("repeated final turn")
+					return nil
+				}
+				if calls == 1 && (!strings.Contains(strings.Join(args, " "), "--resume session-investigation") || !strings.Contains(strings.Join(args, " "), "--max-turns 1")) {
+					t.Errorf("final turn lost session: %v", args)
+				}
+				cmd := catCommand(paths[calls], "", 0)(ctx)
+				cmd.Env = append(cmd.Env, "GOCOVERDIR="+coverDir)
+				calls++
+				return cmd
+			}})
+			var output strings.Builder
+			ctx := t.Context()
+			result, err := backend.RunTurn(ctx, runner.AgentTurnRequest{Workspace: t.TempDir(), TempDir: t.TempDir(), ReadOnly: true, ToolBudget: runner.NewAgentToolBudget(1, 1000)}, func(update runner.AgentUpdate) error {
+				if update.Type == runner.AgentUpdateMessageDelta {
+					output.WriteString(update.Delta)
+				}
+				return nil
+			})
+			wantCalls := 1
+			if fallback {
+				wantCalls = 2
+			}
+			if err != nil || context.Cause(ctx) != nil || output.String() != decision || result.SessionID != "session-investigation" || calls != wantCalls {
+				t.Fatalf("decision=%q result=%+v calls=%d err=%v cause=%v", output.String(), result, calls, err, context.Cause(ctx))
+			}
+		})
+	}
 }

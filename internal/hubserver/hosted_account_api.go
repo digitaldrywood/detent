@@ -1,7 +1,6 @@
 package hubserver
 
 import (
-	"context"
 	"net/http"
 	"strings"
 	"time"
@@ -9,6 +8,8 @@ import (
 	"github.com/labstack/echo/v4"
 
 	"github.com/digitaldrywood/detent/internal/auth"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
+	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 )
 
 type hostedNextResponse struct {
@@ -30,7 +31,7 @@ type hostedSupportResponse struct {
 // a tenant Hub answers them as absent rather than running a second copy.
 func (s *Service) hostedEntryOwned(c echo.Context) (bool, error) {
 	if s.hostedShared() {
-		return true, s.nativeAPIError(c, nativeNotFound())
+		return true, s.NativeAPIError(c, hubapi.NativeNotFound())
 	}
 	return false, nil
 }
@@ -42,7 +43,7 @@ func (s *Service) hostedPlanJSON(c echo.Context) error {
 	if _, err := s.hostedAdministrator(c); err != nil {
 		return s.hostedJSONError(c, http.StatusForbidden, "Organization plan and usage require owner or admin access")
 	}
-	entitlement, err := s.database.hostedPlanUsage(c.Request().Context(), s.config.now())
+	entitlement, err := s.hostedPlanUsageTenant(c.Request().Context())
 	if err != nil {
 		return s.hostedJSONError(c, http.StatusServiceUnavailable, "Plan information is temporarily unavailable")
 	}
@@ -57,11 +58,11 @@ func (s *Service) switchHostedOrganizationJSON(c echo.Context) error {
 		hostedIdempotent
 		Organization string `json:"organization"`
 	}
-	if err := decodeAPIJSON(c, &request); err != nil {
-		return s.invalidAPIRequest(c, err)
+	if err := hubapi.DecodeAPIJSON(c, &request); err != nil {
+		return s.InvalidAPIRequest(c, err)
 	}
 	if err := request.validate(false); err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	if _, _, err := s.hostedSession(c.Request().Context(), c); err != nil {
 		return s.hostedAPIError(c, err)
@@ -81,11 +82,11 @@ func (s *Service) acceptHostedInvitationJSON(c echo.Context) error {
 		hostedIdempotent
 		Token string `json:"token"`
 	}
-	if err := decodeAPIJSON(c, &request); err != nil {
-		return s.invalidAPIRequest(c, err)
+	if err := hubapi.DecodeAPIJSON(c, &request); err != nil {
+		return s.InvalidAPIRequest(c, err)
 	}
 	if err := request.validate(false); err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	if _, _, err := s.hostedSession(c.Request().Context(), c); err != nil {
 		return s.hostedAPIError(c, err)
@@ -102,12 +103,12 @@ func (s *Service) startHostedSupportJSON(c echo.Context) error {
 	}
 	var request hostedIdempotent
 	if c.Request().ContentLength != 0 {
-		if err := decodeAPIJSON(c, &request); err != nil {
-			return s.invalidAPIRequest(c, err)
+		if err := hubapi.DecodeAPIJSON(c, &request); err != nil {
+			return s.InvalidAPIRequest(c, err)
 		}
 	}
 	if err := request.validate(false); err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	if _, _, err := s.hostedSession(c.Request().Context(), c); err != nil {
 		return s.hostedAPIError(c, err)
@@ -136,9 +137,18 @@ func (s *Service) hostedInvitationAcceptedBySession(c echo.Context, token string
 		return false
 	}
 	var accepted int
-	readCtx, cancelRead := context.WithTimeout(ctx, hubReadTimeout)
-	defer cancelRead()
-	err = s.database.reader.QueryRowContext(readCtx, "SELECT count(*) FROM hosted_invitations WHERE id = ? AND organization_id = ? AND accepted_user_id = ?", invitation.ID, s.config.Hosted.OrganizationID, session.Identity.Subject).Scan(&accepted)
+
+	err = s.AccessRead(ctx, s.accessOrganization(), func(r tenantstore.Reader) error {
+		row, err := r.AccessInvitation(ctx, invitation.ID)
+		if err != nil {
+			return err
+		}
+		if row.AcceptedUserID == session.Identity.Subject {
+			accepted = 1
+		}
+		return nil
+	})
+
 	return err == nil && accepted == 1
 }
 
@@ -152,7 +162,7 @@ func (s *Service) hostedWidgetToken(c echo.Context) error {
 		return s.hostedJSONError(c, http.StatusForbidden, "A personal browser session is required")
 	}
 	var request struct{}
-	if err := decodeAPIJSON(c, &request); err != nil {
+	if err := hubapi.DecodeAPIJSON(c, &request); err != nil {
 		return s.hostedJSONError(c, http.StatusUnprocessableEntity, "Request body is invalid")
 	}
 	provider, ok := s.config.Hosted.Provider.(auth.WidgetTokenProvider)

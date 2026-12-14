@@ -3,9 +3,7 @@ package hubserver
 import (
 	"bytes"
 	"context"
-	"crypto/ed25519"
 	"crypto/subtle"
-	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -15,44 +13,26 @@ import (
 
 	"github.com/labstack/echo/v4"
 
-	"github.com/digitaldrywood/detent/internal/attachment"
 	"github.com/digitaldrywood/detent/internal/auth"
 	"github.com/digitaldrywood/detent/internal/cloudassert"
-	"github.com/digitaldrywood/detent/internal/entryauthority"
+	"github.com/digitaldrywood/detent/internal/hubserver/accessinvites"
+	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/billingstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/hostedplans"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
+	"github.com/digitaldrywood/detent/internal/hubserver/requestmetrics"
+	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
+	"github.com/digitaldrywood/detent/internal/operatortool"
 	"github.com/digitaldrywood/detent/internal/readableurl"
+	"github.com/digitaldrywood/detent/internal/tenantauth"
+	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
 const hostedSharedClaimsKey = "hosted_shared_claims"
 
-type HostedSharedEntry struct {
-	Issuer          string
-	PublicKeys      []ed25519.PublicKey
-	Generation      int64
-	ResolveKey      entryauthority.Resolver
-	ArchiveContents attachment.ArchiveContentStore
-	Content         entryauthority.ContentHandler
-	RunDetails      attachment.DetailStore
-	Icons           attachment.IconStore
-	ReadArchive     entryauthority.ArchiveReader
-
-	verifier *cloudassert.Verifier
-}
-
-func (e *HostedSharedEntry) validate(organization string) error {
-	if e == nil {
-		return nil
-	}
-	if !hostedSafeID(e.Issuer) || e.Generation < 1 || len(e.PublicKeys) == 0 || len(e.PublicKeys) > 4 {
-		return errors.New("shared entry requires an issuer, allocation generation and one to four public keys")
-	}
-	for _, key := range e.PublicKeys {
-		if len(key) != ed25519.PublicKeySize {
-			return errors.New("shared entry public key is invalid")
-		}
-	}
-	e.verifier = &cloudassert.Verifier{PublicKeys: e.PublicKeys, Issuer: e.Issuer, Audience: organization, Generation: e.Generation}
-	return nil
-}
+var errHostedOwnerAlreadyBootstrapped = errors.New("hosted organization already has an owner")
 
 func (s *Service) hostedShared() bool {
 	return s.config.Hosted != nil && s.config.Hosted.SharedEntry != nil
@@ -87,25 +67,16 @@ func (s *Service) hostedSharedEntry(next echo.HandlerFunc) echo.HandlerFunc {
 		request := c.Request()
 		entry := s.config.Hosted.SharedEntry
 		if !cloudassert.CanonicalPath(request.URL) {
-			return s.nativeAPIError(c, nativeNotFound())
+			return s.NativeAPIError(c, hubapi.NativeNotFound())
 		}
-		limit := SharedEntryRequestBodyLimit(request.Method, request.URL.Path)
-		body, err := io.ReadAll(io.LimitReader(request.Body, limit+1))
+		claims, err := entry.Verifier().VerifyHeader(request.Header.Get(cloudassert.Header), request.Method, request.URL.RequestURI())
 		if err != nil {
-			return s.refusedAPIError(c, http.StatusBadRequest, "invalid_request", "Request body could not be read", apiErrorResponse{Code: "invalid_request", Message: "Request body could not be read"})
-		}
-		if int64(len(body)) > limit {
-			return s.refusedAPIError(c, http.StatusRequestEntityTooLarge, "payload_too_large", "Request body is too large", apiErrorResponse{Code: "payload_too_large", Message: "Request body is too large"})
-		}
-		request.Body = io.NopCloser(bytes.NewReader(body))
-		claims, err := entry.verifier.Verify(request.Header.Get(cloudassert.Header), request.Method, request.URL.RequestURI(), body)
-		if err != nil {
-			return c.JSON(http.StatusUnauthorized, apiErrorResponse{Code: "entry_assertion_required", Message: "Requests must arrive through the authenticated shared entry"})
+			return c.JSON(http.StatusUnauthorized, hubapi.APIErrorResponse{Code: "entry_assertion_required", Message: "Requests must arrive through the authenticated shared entry"})
 		}
 		request.Header.Del(cloudassert.Header)
 		bearer := request.Header.Get(echo.HeaderAuthorization) != ""
 		if claims.Kind == cloudassert.KindBrowser && bearer || claims.Kind == cloudassert.KindMachine && !bearer {
-			return c.JSON(http.StatusUnauthorized, apiErrorResponse{Code: "entry_assertion_required", Message: "Requests must arrive through the authenticated shared entry"})
+			return c.JSON(http.StatusUnauthorized, hubapi.APIErrorResponse{Code: "entry_assertion_required", Message: "Requests must arrive through the authenticated shared entry"})
 		}
 		request.Header.Del("Cookie")
 		organization := s.config.Hosted.OrganizationID
@@ -124,38 +95,83 @@ func (s *Service) hostedSharedEntry(next echo.HandlerFunc) echo.HandlerFunc {
 			path = strings.TrimPrefix(path, "/"+first)
 			c.Set("readable_organization_slug", first)
 		default:
-			return s.nativeAPIError(c, nativeNotFound())
+			return s.NativeAPIError(c, hubapi.NativeNotFound())
 		}
 		if path != request.URL.Path {
 			if strings.HasPrefix(path, "/organizations/") || strings.HasPrefix(path, "/internal/") || hostedSharedEntryRoutes[path] {
-				return s.nativeAPIError(c, nativeNotFound())
+				return s.NativeAPIError(c, hubapi.NativeNotFound())
 			}
 			request.URL.Path, request.URL.RawPath = path, ""
 		}
 		internal := strings.HasPrefix(path, "/internal/")
 		keyInternal := claims.Kind == cloudassert.KindKey && (path == "/internal/v1/keys/catalog" || path == "/internal/v1/keys/call")
 		if internal != (claims.Kind == cloudassert.KindService || keyInternal) {
-			return s.nativeAPIError(c, nativeNotFound())
+			return s.NativeAPIError(c, hubapi.NativeNotFound())
 		}
-		if err := s.syncOrganizationSlug(request.Context(), claims.OrganizationSlug); err != nil {
-			return s.nativeAPIError(c, err)
+		if claims.Preflight {
+			if claims.Kind != cloudassert.KindMachine || request.Method != http.MethodGet || path != "/api/v2/capabilities" {
+				return c.JSON(http.StatusUnauthorized, hubapi.APIErrorResponse{Code: "entry_assertion_required", Message: "Requests must arrive through the authenticated shared entry"})
+			}
+			requestmetrics.MarkBudgetExempt(c)
 		}
+		limit := hubapi.SharedEntryRequestBodyLimit(request.Method, request.URL.Path)
+		if hubapi.LargeBodyRequest(request.Method, request.URL.Path, request.ContentLength) {
+			release, ok := s.largeBodyAdmission().Acquire(hostedSharedLargeBodyCaller(claims, request))
+			if !ok {
+				return s.RefusedAPIError(c, http.StatusServiceUnavailable, "large_body_busy", "Large request body admission is busy; retry the request", hubapi.APIErrorResponse{Code: "large_body_busy", Message: "Large request body admission is busy; retry the request"})
+			}
+			defer release()
+			requestmetrics.MarkLargeBodyAdmitted(c)
+		} else if limit > cloudassert.MaxBodyBytes {
+			limit = cloudassert.MaxBodyBytes
+		}
+		body, err := io.ReadAll(io.LimitReader(request.Body, limit+1))
+		if err != nil {
+			return s.RefusedAPIError(c, http.StatusBadRequest, "invalid_request", "Request body could not be read", hubapi.APIErrorResponse{Code: "invalid_request", Message: "Request body could not be read"})
+		}
+		if int64(len(body)) > limit {
+			return s.RefusedAPIError(c, http.StatusRequestEntityTooLarge, "payload_too_large", "Request body is too large", hubapi.APIErrorResponse{Code: "payload_too_large", Message: "Request body is too large"})
+		}
+		if err := entry.Verifier().VerifyBody(claims, body); err != nil {
+			return c.JSON(http.StatusUnauthorized, hubapi.APIErrorResponse{Code: "entry_assertion_required", Message: "Requests must arrive through the authenticated shared entry"})
+		}
+		request.Body = io.NopCloser(bytes.NewReader(body))
 		c.Set(hostedSharedClaimsKey, claims)
+		if claims.Kind == cloudassert.KindKey && claims.Key != nil && !bearer {
+			audit := &hubscope.EntryKeyAudit{Claims: claims, Operation: request.Method + " " + c.Path(), Project: c.Param("project"), Resource: c.Param("item")}
+			if keyInternal {
+				audit.Operation = request.Method + " " + path
+			}
+			if audit.Resource == "" {
+				audit.Resource = audit.Project
+			}
+			c.SetRequest(request.WithContext(context.WithValue(request.Context(), hubscope.EntryKeyAuditContext{}, audit)))
+		}
+		return next(c)
+	}
+}
+
+func (s *Service) hostedSharedAccess(next echo.HandlerFunc) echo.HandlerFunc {
+	return func(c echo.Context) error {
+		claims, ok := hostedSharedClaims(c)
+		if !ok {
+			return s.NativeAPIError(c, hubapi.NativeNotFound())
+		}
+		request := c.Request()
+		path := request.URL.Path
+		healthProbe := claims.Kind == cloudassert.KindService && request.Method == http.MethodPost && path == "/internal/v1/health"
+		if !healthProbe {
+			if err := s.syncOrganizationSlug(request.Context(), claims.OrganizationSlug); err != nil {
+				return s.NativeAPIError(c, err)
+			}
+		}
 		if claims.Kind == cloudassert.KindKey {
-			if claims.Key == nil || bearer {
+			audit := hubscope.EntryKeyAuditFrom(request.Context())
+			if audit == nil {
 				return c.NoContent(http.StatusUnauthorized)
 			}
-			audit := &entryKeyAudit{claims: claims, operation: request.Method + " " + c.Path(), project: c.Param("project"), resource: c.Param("item")}
-			if keyInternal {
-				audit.operation = request.Method + " " + path
-			}
-			if audit.resource == "" {
-				audit.resource = audit.project
-			}
-			request = request.WithContext(context.WithValue(request.Context(), entryKeyAuditContext{}, audit))
-			c.SetRequest(request)
 			if path != "/internal/v1/keys/call" {
-				if err := s.auditEntryKey(request.Context(), s.database.db, audit, 0); err != nil {
+				if err := s.recordEntryAccessKeyAudit(request.Context(), audit, 0); err != nil {
 					return s.internalAPIError(c, "audit_unavailable", "Key audit is unavailable", err)
 				}
 			}
@@ -170,17 +186,38 @@ func (s *Service) hostedSharedEntry(next echo.HandlerFunc) echo.HandlerFunc {
 			}
 			auditCtx, cancelAudit := context.WithTimeout(context.WithoutCancel(request.Context()), 2*time.Second)
 			defer cancelAudit()
-			if err := s.auditEntryKey(auditCtx, s.database.db, audit, status); err != nil {
+			if err := s.recordEntryAccessKeyAudit(auditCtx, audit, status); err != nil {
 				s.config.Logger.Error("Key audit is unavailable", append([]any{"error", err}, s.database.readTimeoutAttributes(err)...)...)
 				if c.Response().Committed || result != nil {
 					return result
 				}
-				return c.JSON(http.StatusInternalServerError, apiErrorResponse{Code: "audit_unavailable", Message: "Key audit is unavailable"})
+				return c.JSON(http.StatusInternalServerError, hubapi.APIErrorResponse{Code: "audit_unavailable", Message: "Key audit is unavailable"})
 			}
 			return result
 		}
 		return next(c)
 	}
+}
+
+func hostedSharedLargeBodyCaller(claims cloudassert.Claims, request *http.Request) string {
+	switch claims.Kind {
+	case cloudassert.KindKey:
+		if claims.Key != nil && claims.Key.ID != "" {
+			return "key:" + claims.Key.ID
+		}
+	case cloudassert.KindBrowser:
+		if claims.Subject != "" {
+			return "browser:" + claims.Subject
+		}
+	case cloudassert.KindService:
+		if claims.Subject != "" {
+			return "service:" + claims.Subject
+		}
+		return "service:" + claims.Issuer
+	case cloudassert.KindMachine:
+		return requestmetrics.LargeBodyCallerFromRequest(request)
+	}
+	return "anonymous"
 }
 
 func hostedSharedClaims(c echo.Context) (cloudassert.Claims, bool) {
@@ -193,50 +230,7 @@ func (s *Service) sharedHostedSession(ctx context.Context, c echo.Context) (auth
 	if !ok || claims.Kind != cloudassert.KindBrowser {
 		return auth.Session{}, "", auth.ErrInvalidSession
 	}
-	identity := auth.HostedIdentity{
-		Subject: claims.Subject, OrganizationID: claims.ProviderOrganization, SessionID: claims.ProviderSession,
-		CreatedAt: claims.SessionCreatedAt, ExpiresAt: claims.SessionExpiresAt, SupportActor: claims.SupportActor, SupportReason: claims.SupportReason,
-	}
-	encoded, err := json.Marshal(identity)
-	if err != nil {
-		return auth.Session{}, "", auth.ErrInvalidSession
-	}
-	now := s.config.now()
-	if !claims.AccessExpiresAt.After(now) || !auth.ValidOrganizationRole(claims.Role) {
-		return auth.Session{}, "", auth.ErrInvalidSession
-	}
-	if identity.SupportActor != "" && !auth.ValidSupportReason(identity.SupportReason) {
-		return auth.Session{}, "", auth.ErrInvalidSession
-	}
-	if session, err := s.storedWebSession(ctx, claims.Binding, now); err == nil && sharedSessionMatches(session, identity, claims.Email) {
-		c.Set("hosted_session", session)
-		return session, claims.Binding, nil
-	}
-	tx, err := s.database.db.BeginTx(ctx, nil)
-	if err != nil {
-		return auth.Session{}, "", auth.ErrInvalidSession
-	}
-	defer tx.Rollback()
-	inserted, err := tx.ExecContext(ctx, "INSERT INTO hosted_sessions (token_hash,email,identity_json,expires_at,created_at,identity_subject) VALUES (?,?,?,?,?,?) ON CONFLICT(token_hash) DO NOTHING", claims.Binding, claims.Email, string(encoded), formatHubTime(claims.SessionExpiresAt), formatHubTime(s.config.now()), identity.Subject)
-	if err != nil {
-		return auth.Session{}, "", auth.ErrInvalidSession
-	}
-	if rows, err := inserted.RowsAffected(); err != nil || rows == 1 && identity.SupportActor != "" && s.hostedAuditWith(ctx, tx, &identity, "session_started", "/auth/oidc/callback", "", http.StatusOK) != nil {
-		return auth.Session{}, "", auth.ErrInvalidSession
-	}
-	if err := tx.Commit(); err != nil {
-		return auth.Session{}, "", auth.ErrInvalidSession
-	}
-	session, err := s.storedWebSession(ctx, claims.Binding, now)
-	if err != nil || !sharedSessionMatches(session, identity, claims.Email) {
-		return auth.Session{}, "", auth.ErrInvalidSession
-	}
-	c.Set("hosted_session", session)
-	return session, claims.Binding, nil
-}
-
-func sharedSessionMatches(session auth.Session, identity auth.HostedIdentity, email string) bool {
-	return session.Identity != nil && session.Identity.Subject == identity.Subject && session.Identity.SessionID == identity.SessionID && session.Identity.OrganizationID == identity.OrganizationID && session.Identity.SupportActor == identity.SupportActor && session.Identity.SupportReason == identity.SupportReason && strings.EqualFold(session.Email, email)
+	return s.sharedAccessSession(ctx, c, claims)
 }
 
 func (s *Service) hostedSharedCSRF(c echo.Context) string {
@@ -253,7 +247,7 @@ func (s *Service) hostedSharedCSRFValid(c echo.Context, value string) bool {
 
 func (s *Service) registerHostedSharedRoutes(e *echo.Echo) {
 	e.POST("/internal/v1/keys/catalog", s.entryKeyCatalog, s.operatorAuthority)
-	e.POST("/internal/v1/keys/call", s.entryKeyCall, s.operatorAuthority)
+	e.POST("/internal/v1/keys/call", s.entryKeyCall, s.entryKeyReadAuthority)
 	e.POST("/internal/v1/keys/admin", s.entryKeyAdmin)
 	e.POST("/internal/v1/keys/context", s.entryKeyContext)
 	e.POST("/internal/v1/keys/audit", s.entryKeyAudit)
@@ -263,15 +257,14 @@ func (s *Service) registerHostedSharedRoutes(e *echo.Echo) {
 	e.POST("/internal/v1/sessions/revoke", s.revokeHostedSharedSessions)
 	e.POST("/internal/v1/invitations/accept", s.acceptHostedSharedInvitation)
 	e.POST("/internal/v1/issue-notifications/unsubscribe", s.unsubscribeIssueEmail)
-	e.POST("/internal/v1/daily-summary/unsubscribe", s.unsubscribeDailySummary)
+	s.registerDailySummarySharedUnsubscribeRoute(e)
 	e.POST("/internal/v1/health", s.hostedSharedHealth)
 	e.POST("/internal/v1/platform/members", s.platformTenantMembers)
 	e.POST("/internal/v1/platform/runners", s.platformTenantRunners)
 	e.POST("/internal/v1/platform/projects", s.platformTenantProjects)
 	e.POST("/internal/v1/platform/usage", s.platformTenantUsage)
 	e.POST("/internal/v1/platform/users", s.hostedPlatformUsers)
-	e.POST("/internal/v1/platform/ai-credits", s.adjustPlatformAICredits)
-	e.POST("/internal/v1/platform/ai-credits/balance", s.platformTenantAICreditBalance)
+	s.registerPlatformCreditRoutes(e)
 	e.POST("/internal/v1/owner/bootstrap", s.bootstrapHostedSharedOwner)
 	e.POST("/internal/v1/billing/binding", s.hostedSharedBillingBinding)
 	e.POST("/internal/v1/billing/events", s.hostedSharedBillingEvent)
@@ -296,33 +289,31 @@ type hostedSharedBillingQuery struct {
 
 func (s *Service) hostedSharedBillingBinding(c echo.Context) error {
 	if claims, ok := hostedSharedClaims(c); !ok || claims.Kind != cloudassert.KindService {
-		return s.nativeAPIError(c, nativeNotFound())
+		return s.NativeAPIError(c, hubapi.NativeNotFound())
 	}
 	ctx := c.Request().Context()
-	readCtx, cancelRead := context.WithTimeout(ctx, hubReadTimeout)
-	defer cancelRead()
 	cfg := s.hostedBillingConfig()
 	result := hostedSharedBilling{Status: "free"}
-	entitlement, err := s.database.hostedEntitlement(readCtx, s.database.reader, s.config.now())
+	entitlement, err := hubapi.FeatureResult(s.database.plansService().Entitlement(ctx, nil, s.config.Clock()))
 	if err != nil {
 		return s.internalAPIError(c, "entitlements_unavailable", "Organization entitlements are unavailable", err)
 	}
 	result.FreeOrganization = entitlement.EffectiveBase.ID == "free"
 	for _, grant := range entitlement.Grants {
-		if grant.RevokedAt == nil && !grant.StartsAt.After(s.config.now()) && (grant.ExpiresAt == nil || grant.ExpiresAt.After(s.config.now())) && grant.Plan.ID != "free" && (slices.Contains(grant.Scope, "projects") || slices.Contains(grant.Scope, "native_execution")) {
+		if grant.RevokedAt == nil && !grant.StartsAt.After(s.config.Clock()) && (grant.ExpiresAt == nil || grant.ExpiresAt.After(s.config.Clock())) && grant.Plan.ID != "free" && (slices.Contains(grant.Scope, "projects") || slices.Contains(grant.Scope, "native_execution")) {
 			result.FreeOrganization = false
 		}
 	}
 	if cfg != nil {
-		result.Enabled, result.AccountID, result.Mode = true, cfg.AccountID, cfg.mode()
-		binding, err := s.database.hostedBillingBinding(ctx, cfg)
-		if err != nil && !errors.Is(err, errHostedBillingUnbound) {
+		result.Enabled, result.AccountID, result.Mode = true, cfg.AccountID, cfg.CreditMode()
+		binding, err := hubapi.FeatureResult(s.database.plansService().BillingBinding(ctx, cfg))
+		if err != nil && !errors.Is(err, hostedplans.ErrBillingUnbound) {
 			return s.internalAPIError(c, "billing_unavailable", "Billing binding is unavailable", err)
 		}
 		result.CustomerID = binding.CustomerID
 		var query hostedSharedBillingQuery
-		if err := decodeAPIJSON(c, &query); err != nil {
-			return s.invalidAPIRequest(c, err)
+		if err := hubapi.DecodeAPIJSON(c, &query); err != nil {
+			return s.InvalidAPIRequest(c, err)
 		}
 		if query.Reconcile && binding.CustomerID != "" && s.billing != nil {
 			s.billing.mu.Lock()
@@ -330,17 +321,22 @@ func (s *Service) hostedSharedBillingBinding(c echo.Context) error {
 			s.billing.mu.Unlock()
 			if reconcileErr != nil {
 				s.logStripeFailure(ctx, reconcileErr)
-				return c.JSON(http.StatusServiceUnavailable, apiErrorResponse{Code: "billing_unavailable", Message: "Billing could not be reconciled"})
+				return c.JSON(http.StatusServiceUnavailable, hubapi.APIErrorResponse{Code: "billing_unavailable", Message: "Billing could not be reconciled"})
 			}
 		}
-		checkoutCtx, cancelCheckout := context.WithTimeout(ctx, hubReadTimeout)
-		defer cancelCheckout()
-		var raw string
-		if err := s.database.reader.QueryRowContext(checkoutCtx, "SELECT checkout_json FROM hosted_billing_accounts WHERE organization_id=?", s.config.Hosted.OrganizationID).Scan(&raw); err == nil {
-			var checkout hostedCheckout
-			result.CheckoutPending = json.Unmarshal([]byte(raw), &checkout) == nil && checkout.ExpiresAt.After(s.config.now())
+		if err := hubapi.FromFeatureError(s.database.plansService().ReadBillingTenant(ctx, func(reader tenantstore.Reader) error {
+			account, err := reader.BillingAccount(ctx)
+			if errors.Is(err, corestore.ErrNotFound) {
+				return nil
+			}
+			if err == nil {
+				result.CheckoutPending = account.Checkout.ExpiresAt.After(s.config.Clock())
+			}
+			return err
+		})); err != nil {
+			return s.internalAPIError(c, "billing_unavailable", "Billing binding is unavailable", err)
 		}
-		state, err := s.database.readHostedBilling(ctx)
+		state, err := hubapi.FeatureResult(s.database.plansService().ReadBilling(ctx))
 		if err != nil {
 			return s.internalAPIError(c, "billing_unavailable", "Billing binding is unavailable", err)
 		}
@@ -364,28 +360,37 @@ type hostedSharedBillingEventRequest struct {
 
 func (s *Service) hostedSharedBillingEvent(c echo.Context) error {
 	if claims, ok := hostedSharedClaims(c); !ok || claims.Kind != cloudassert.KindService {
-		return s.nativeAPIError(c, nativeNotFound())
+		return s.NativeAPIError(c, hubapi.NativeNotFound())
 	}
 	cfg := s.hostedBillingConfig()
 	var request hostedSharedBillingEventRequest
-	if err := decodeAPIJSON(c, &request); err != nil || cfg == nil || !strings.HasPrefix(request.EventID, "evt_") || !hostedSafeID(request.EventID) || request.EventType == "" || len(request.EventType) > 128 {
-		return s.invalidAPIRequest(c, errors.New("invalid billing event"))
+	if err := hubapi.DecodeAPIJSON(c, &request); err != nil || cfg == nil || !strings.HasPrefix(request.EventID, "evt_") || !hostedplans.SafeID(request.EventID) || request.EventType == "" || len(request.EventType) > 128 {
+		return s.InvalidAPIRequest(c, errors.New("invalid billing event"))
 	}
-	binding, err := s.database.hostedBillingBinding(c.Request().Context(), cfg)
+	binding, err := hubapi.FeatureResult(s.database.plansService().BillingBinding(c.Request().Context(), cfg))
+	if err != nil && !errors.Is(err, hostedplans.ErrBillingUnbound) {
+		return s.NativeAPIError(c, hubscope.OperatorAuthorizationError(err))
+	}
 	if err != nil || binding.CustomerID != request.CustomerID {
-		return s.refusedAPIError(c, http.StatusConflict, "customer_mismatch", "The event customer is not bound to this organization", apiErrorResponse{Code: "customer_mismatch", Message: "The event customer is not bound to this organization"})
+		return s.RefusedAPIError(c, http.StatusConflict, "customer_mismatch", "The event customer is not bound to this organization", hubapi.APIErrorResponse{Code: "customer_mismatch", Message: "The event customer is not bound to this organization"})
 	}
-	if _, err := s.database.db.ExecContext(c.Request().Context(), "INSERT INTO hosted_billing_events(event_id,event_type,received_at) VALUES(?,?,?) ON CONFLICT(event_id) DO NOTHING", request.EventID, request.EventType, formatHubTime(s.config.now())); err != nil {
+	err = hubapi.FromFeatureError(s.database.plansService().WriteBillingTenant(c.Request().Context(), func(writer tenantstore.Writer) error {
+		_, err := writer.CreateBillingEvent(c.Request().Context(), billingstore.Event{OrganizationID: s.database.hostedOrganization, ID: request.EventID, Type: request.EventType, ReceivedAt: s.config.Clock().UTC()})
+		return err
+	}))
+	if err != nil {
 		return s.internalAPIError(c, "billing_unavailable", "Billing event could not be recorded", err)
 	}
 	return c.NoContent(http.StatusNoContent)
 }
 
 func (s *Service) hostedSharedHealth(c echo.Context) error {
+	response := MigrationHealth{SchemaVersion: s.database.schemaVersion, SchemaFingerprint: s.database.schemaFingerprint}
 	if !s.ready.Load() || s.database.health(c.Request().Context()) != nil {
-		return c.JSON(http.StatusServiceUnavailable, apiErrorResponse{Code: "not_ready", Message: "Tenant is not ready"})
+		return c.JSON(http.StatusServiceUnavailable, response)
 	}
-	return c.NoContent(http.StatusNoContent)
+	response.SchemaFactsComplete = true
+	return c.JSON(http.StatusOK, response)
 }
 
 type hostedSharedOwner struct {
@@ -395,42 +400,85 @@ type hostedSharedOwner struct {
 func (s *Service) bootstrapHostedSharedOwner(c echo.Context) error {
 	claims, ok := hostedSharedClaims(c)
 	if !ok || claims.Kind != cloudassert.KindService {
-		return s.nativeAPIError(c, nativeNotFound())
+		return s.NativeAPIError(c, hubapi.NativeNotFound())
 	}
 	var request hostedSharedOwner
 	name := ""
-	if err := decodeAPIJSON(c, &request); err == nil {
+	if err := hubapi.DecodeAPIJSON(c, &request); err == nil {
 		name = strings.TrimSpace(request.OrganizationName)
 	}
 	if claims.Subject == "" || claims.Email == "" || name == "" || len(name) > 120 {
-		return s.invalidAPIRequest(c, errors.New("invalid owner bootstrap"))
+		return s.InvalidAPIRequest(c, errors.New("invalid owner bootstrap"))
 	}
 	ctx := c.Request().Context()
-	readCtx, cancelRead := context.WithTimeout(ctx, hubReadTimeout)
-	defer cancelRead()
-	s.hostedMutationMu.Lock()
-	defer s.hostedMutationMu.Unlock()
-	var members int
-	var owner string
-	if err := s.database.reader.QueryRowContext(readCtx, "SELECT count(*), COALESCE(max(CASE WHEN role = 'owner' AND active = 1 THEN user_id END), '') FROM hosted_members").Scan(&members, &owner); err != nil {
-		return s.internalAPIError(c, "bootstrap_unavailable", "Owner bootstrap is unavailable", err)
-	}
-	if members != 0 {
-		if members == 1 && owner == claims.Subject {
-			return c.NoContent(http.StatusNoContent)
-		}
-		return s.refusedAPIError(c, http.StatusConflict, "already_bootstrapped", "This organization already has members", apiErrorResponse{Code: "already_bootstrapped", Message: "This organization already has members"})
-	}
 	provider, err := s.hostedProviderOrganization(ctx)
+	if err != nil && !errors.Is(hubscope.OperatorAuthorizationError(err), operatortool.ErrAccessDenied) {
+		return s.NativeAPIError(c, hubscope.OperatorAuthorizationError(err))
+	}
 	if err != nil || provider == "" {
-		return s.refusedAPIError(c, http.StatusConflict, "unallocated", "The tenant has no provider organization", apiErrorResponse{Code: "unallocated", Message: "The tenant has no provider organization"})
+		return s.RefusedAPIError(c, http.StatusConflict, "unallocated", "The tenant has no provider organization", hubapi.APIErrorResponse{Code: "unallocated", Message: "The tenant has no provider organization"})
 	}
 	membership, err := s.hostedMembership(ctx, &auth.HostedIdentity{Subject: claims.Subject, OrganizationID: provider})
-	if err != nil || membership.Role.Slug != "owner" {
-		return s.refusedAPIError(c, http.StatusForbidden, "owner_unverified", "The provider does not report this identity as an owner", apiErrorResponse{Code: "owner_unverified", Message: "The provider does not report this identity as an owner"})
+	if err != nil && !errors.Is(hubscope.OperatorAuthorizationError(err), operatortool.ErrAccessDenied) {
+		return s.NativeAPIError(c, hubscope.OperatorAuthorizationError(err))
 	}
-	if err := s.storeHostedMember(ctx, auth.Identity{Subject: claims.Subject, Email: claims.Email, EmailVerified: true}, membership, name); err != nil {
-		return s.internalAPIError(c, "bootstrap_unavailable", "Owner bootstrap is unavailable", err)
+	if err != nil || membership.Role.Slug != "owner" {
+		return s.RefusedAPIError(c, http.StatusForbidden, "owner_unverified", "The provider does not report this identity as an owner", hubapi.APIErrorResponse{Code: "owner_unverified", Message: "The provider does not report this identity as an owner"})
+	}
+	if s.config.TenantRepository == nil {
+		return s.internalAPIError(c, "bootstrap_unavailable", "Owner bootstrap is unavailable", hubapi.NativeRunEventStorageUnavailable())
+	}
+	identity := auth.Identity{Subject: claims.Subject, Email: claims.Email, EmailVerified: true}
+	var prepared accessMemberPreparation
+	var members []accessstore.Member
+	err = s.AccessRead(ctx, s.accessOrganization(), func(r tenantstore.Reader) error {
+		var err error
+		members, err = r.AccessMembers(ctx, "", 2)
+		return err
+	})
+	if err != nil {
+		return s.NativeAPIError(c, err)
+	}
+	if len(members) > 0 {
+		if len(members) == 1 && members[0].UserID == claims.Subject && members[0].Role == "owner" && members[0].Active {
+			return c.NoContent(http.StatusNoContent)
+		}
+		return s.RefusedAPIError(c, http.StatusConflict, "already_bootstrapped", "This organization already has members", hubapi.APIErrorResponse{Code: "already_bootstrapped", Message: "This organization already has members"})
+	}
+	prepared, err = s.prepareAccessMember(ctx, identity)
+	if err != nil {
+		return s.NativeAPIError(c, err)
+	}
+	err = s.config.TenantRepository.WriteTenant(ctx, tracker.OrganizationID(s.config.Hosted.OrganizationID), corestore.Serving, func(w tenantstore.Writer) error {
+		if err := w.LockAccessOrganization(ctx); err != nil {
+			return err
+		}
+		members, err := w.AccessMembers(ctx, "", 2)
+		if err != nil {
+			return err
+		}
+		if len(members) > 0 {
+			if len(members) == 1 && members[0].UserID == claims.Subject && members[0].Role == "owner" && members[0].Active {
+				return nil
+			}
+			return errHostedOwnerAlreadyBootstrapped
+		}
+		if err := s.storeAccessMember(ctx, w, identity, membership, prepared); err != nil {
+			return err
+		}
+		if err := w.DeleteAccessMemberReservation(ctx, strings.ToLower(claims.Email)); err != nil {
+			return err
+		}
+		return w.UpdateAccessOrganizationName(ctx, name)
+	})
+	if errors.Is(err, tenantauth.ErrUnavailable) {
+		return s.NativeAPIError(c, err)
+	}
+	if errors.Is(err, errHostedOwnerAlreadyBootstrapped) {
+		return s.RefusedAPIError(c, http.StatusConflict, "already_bootstrapped", "This organization already has members", hubapi.APIErrorResponse{Code: "already_bootstrapped", Message: "This organization already has members"})
+	}
+	if err != nil {
+		return s.NativeAPIError(c, hubscope.OperatorAuthorizationError(err))
 	}
 	return c.NoContent(http.StatusNoContent)
 }
@@ -441,17 +489,17 @@ type hostedSharedRevocation struct {
 
 func (s *Service) revokeHostedSharedSessions(c echo.Context) error {
 	if claims, ok := hostedSharedClaims(c); !ok || claims.Kind != cloudassert.KindService {
-		return s.nativeAPIError(c, nativeNotFound())
+		return s.NativeAPIError(c, hubapi.NativeNotFound())
 	}
 	var request hostedSharedRevocation
-	if err := decodeAPIJSON(c, &request); err != nil || len(request.Bindings) == 0 || len(request.Bindings) > 100 {
-		return s.invalidAPIRequest(c, errors.New("invalid revocation"))
+	if err := hubapi.DecodeAPIJSON(c, &request); err != nil || len(request.Bindings) == 0 || len(request.Bindings) > 100 {
+		return s.InvalidAPIRequest(c, errors.New("invalid revocation"))
 	}
 	ctx := c.Request().Context()
-	now := formatHubTime(s.config.now())
+	now := hubapi.FormatHubTime(s.config.Clock())
 	for _, binding := range request.Bindings {
 		if len(binding) != 64 {
-			return s.invalidAPIRequest(c, errors.New("invalid binding"))
+			return s.InvalidAPIRequest(c, errors.New("invalid binding"))
 		}
 		if err := s.revokeHostedSharedBinding(ctx, binding, now); err != nil {
 			return s.internalAPIError(c, "revocation_unavailable", "Sessions could not be revoked", err)
@@ -461,52 +509,23 @@ func (s *Service) revokeHostedSharedSessions(c echo.Context) error {
 }
 
 func (s *Service) revokeHostedSharedBinding(ctx context.Context, binding, now string) error {
-	tx, err := s.database.db.BeginTx(ctx, nil)
+	at, err := hubapi.ParseTimeValue(now)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
-	var encoded string
-	var identity auth.HostedIdentity
-	active := tx.QueryRowContext(ctx, "SELECT identity_json FROM hosted_sessions WHERE token_hash = ? AND revoked_at IS NULL", binding).Scan(&encoded) == nil
-	if _, err := tx.ExecContext(ctx, "INSERT INTO hosted_sessions (token_hash,email,identity_json,expires_at,created_at,revoked_at,identity_subject) VALUES (?,'','{}',?,?,?,'') ON CONFLICT(token_hash) DO UPDATE SET revoked_at = COALESCE(revoked_at, excluded.revoked_at)", binding, now, now, now); err != nil {
-		return err
-	}
-	if active && json.Unmarshal([]byte(encoded), &identity) == nil && identity.SupportActor != "" {
-		if err := s.hostedAuditWith(ctx, tx, &identity, "session_ended", "/logout", "", http.StatusOK); err != nil {
+	return s.accessWrite(ctx, s.accessOrganization(), func(w tenantstore.Writer) error {
+		ended, active, err := w.EndAccessSession(ctx, binding, at)
+		if err != nil || !active || ended.SupportActor == "" {
 			return err
 		}
-	}
-	return tx.Commit()
-}
-
-type hostedSharedInvitation struct {
-	InvitationID string `json:"invitation_id"`
-	Token        string `json:"token"`
+		_, err = w.RecordAccessAudit(ctx, accessstore.SessionAudit(ended, "session_ended", "/logout", at))
+		return err
+	})
 }
 
 func (s *Service) acceptHostedSharedInvitation(c echo.Context) error {
 	claims, ok := hostedSharedClaims(c)
-	if !ok || claims.Kind != cloudassert.KindService {
-		return s.nativeAPIError(c, nativeNotFound())
-	}
-	var request hostedSharedInvitation
-	if err := decodeAPIJSON(c, &request); err != nil || claims.Subject == "" || claims.Email == "" {
-		return s.invalidAPIRequest(c, errors.New("invalid invitation"))
-	}
-	identity := auth.Identity{Subject: claims.Subject, Email: claims.Email, EmailVerified: true, Hosted: &auth.HostedIdentity{Subject: claims.Subject, SessionID: claims.ProviderSession}}
-	s.hostedMutationMu.Lock()
-	var err error
-	if request.InvitationID != "" && request.Token == "" {
-		err = s.acceptHostedInvitationIDFor(c.Request().Context(), identity, request.InvitationID)
-	} else if request.InvitationID == "" {
-		err = s.acceptHostedInvitationFor(c.Request().Context(), identity, request.Token)
-	} else {
-		err = auth.ErrHostedIdentity
-	}
-	s.hostedMutationMu.Unlock()
-	if err != nil {
-		return s.refusedAPIError(c, http.StatusForbidden, "invitation_unavailable", "This invitation is expired, already used, or intended for another account or organization", apiErrorResponse{Code: "invitation_unavailable", Message: "This invitation is expired, already used, or intended for another account or organization"})
-	}
-	return c.NoContent(http.StatusNoContent)
+	return s.accessInvitesService().AcceptHTTP(c, claims, ok, accessinvites.HTTPOptions{Error: func(c echo.Context, err error) error { return s.NativeAPIError(c, hubapi.FromFeatureError(err)) }, Invalid: s.InvalidAPIRequest, Refuse: func(c echo.Context, status int, code, message string, response any) error {
+		return s.RefusedAPIError(c, status, code, message, response)
+	}})
 }

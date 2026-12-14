@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"strings"
 
 	"github.com/labstack/echo/v4"
 
@@ -13,129 +12,305 @@ import (
 	"github.com/digitaldrywood/detent/internal/auth"
 	"github.com/digitaldrywood/detent/internal/chat"
 	"github.com/digitaldrywood/detent/internal/cloudassert"
+	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
+	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
+	"github.com/digitaldrywood/detent/internal/mutation"
 	"github.com/digitaldrywood/detent/internal/operatortool"
+	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
-func (s *Service) entryKeyCredential(ctx context.Context, claims cloudassert.Claims) (apiCredential, int, error) {
-	readCtx, cancelRead := context.WithTimeout(ctx, hubReadTimeout)
-	defer cancelRead()
-	if !s.hostedShared() || claims.Kind != cloudassert.KindKey || claims.Key == nil || !claims.Key.Valid() || !claims.ExpiresAt.After(s.config.now()) || claims.Audience != s.config.Hosted.OrganizationID {
-		return apiCredential{}, http.StatusUnauthorized, auth.ErrHostedIdentity
+func (s *Service) entryKeyCredential(ctx context.Context, claims cloudassert.Claims) (hubapi.APICredential, int, error) {
+	return s.entryAccessKeyCredential(ctx, claims)
+}
+
+func (s *Service) auditEntryKey(ctx context.Context, _ hostedExecer, audit *hubscope.EntryKeyAudit, status int) error {
+	return s.recordEntryAccessKeyAudit(ctx, audit, status)
+}
+
+func (s *Service) entryKeyTools(ctx context.Context) ([]operatortool.Definition, error) {
+	if s.config.TenantRepository == nil {
+		return (hostedOperatorExecutor{s}).ListTools(ctx)
 	}
-	provider, err := s.hostedProviderOrganization(ctx)
-	if err != nil || provider != claims.ProviderOrganization {
-		return apiCredential{}, http.StatusForbidden, auth.ErrHostedIdentity
+	definitions, err := nativeOperatorExecutor{service: s}.ListTools(ctx)
+	if err != nil {
+		return nil, err
 	}
-	identity := &auth.HostedIdentity{Subject: claims.Subject, OrganizationID: provider, CreatedAt: claims.IssuedAt, ExpiresAt: claims.ExpiresAt, SessionID: claims.Key.ID}
-	credential := apiCredential{EntryKey: claims.Key, Hosted: identity, HostedRole: claims.Role, HostedKeyScope: claims.Key.Permission, HostedProjectAccess: hostedProjectsAll, ID: claims.Key.ID, Hash: apikey.HashToken(claims.Key.ID), NativeOnly: true, Scope: apiScopeOperator}
-	if claims.Key.Permission == apikey.ScopeAdmin {
-		credential.Scope = apiScopeAdmin
+	projects, err := (hubProjectExecutor{service: s}).ListTools(ctx)
+	if err != nil {
+		return nil, err
 	}
-	if claims.Key.Kind == "service" {
-		token, err := s.config.generateToken()
-		if err != nil {
-			return apiCredential{}, http.StatusServiceUnavailable, err
+	fleet, err := (hubFleetExecutor{service: s}).ListTools(ctx)
+	if err != nil {
+		return nil, err
+	}
+	definitions = append(definitions, projects...)
+	definitions = append(definitions, fleet...)
+	workspace, err := (workspaceOperatorExecutor{server: s}).ListTools(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for _, definition := range workspace {
+		if entryKeyWorkspaceTool(definition.Name) {
+			definitions = append(definitions, definition)
 		}
-		credential.ID = "service_" + claims.Key.ID
-		_, err = s.database.db.ExecContext(ctx, "INSERT INTO api_tokens(id,name,token_hash,token_fingerprint,scope,native_only,created_at,updated_at) VALUES(?,?,?,'','operator',1,?,?) ON CONFLICT(id) DO NOTHING", credential.ID, "Organization service principal "+claims.Key.ID, apikey.HashToken(token), formatHubTime(s.config.now()), formatHubTime(s.config.now()))
-		if err != nil {
-			return apiCredential{}, http.StatusServiceUnavailable, err
+	}
+
+	contextTools, err := (hostedContextExecutor{service: s}).listTools(ctx)
+	if err != nil {
+		return nil, err
+	}
+	definitions = append(definitions, contextTools...)
+	if catalog, err := operatorCatalog(ctx); err == nil && catalog.credential.HostedRole != "account" {
+		for _, definition := range operatortool.ThreadCatalog() {
+			required := apikey.ScopeRead
+			if !definition.Annotations.ReadOnly {
+				required = apikey.ScopeWrite
+			}
+			if _, err := s.authorizeCatalog(ctx, operatortool.Requirement{Scope: required, Action: definition.Name}); err == nil {
+				definitions = append(definitions, definition)
+			}
 		}
-		credential.HostedPrincipal = credential.ID
-		return credential, http.StatusOK, nil
 	}
-	var local string
-	err = s.database.auth().QueryRowContext(readCtx, `SELECT m.membership_id,m.principal_id,m.role FROM hosted_members m JOIN api_tokens t ON t.id=m.principal_id WHERE m.user_id=? AND m.active=1 AND t.revoked_at IS NULL`, claims.Subject).Scan(&credential.HostedMembership, &credential.HostedPrincipal, &local)
-	if err != nil || !auth.ValidOrganizationRole(local) {
-		return apiCredential{}, http.StatusForbidden, &apikey.Refusal{Code: "membership_denied", Message: "The key owner is not an active organization member"}
+	changes, err := (hubOperatorExecutor{service: s}).ListTools(ctx)
+	if err != nil {
+		return nil, err
 	}
-	credential.HostedRole = lesserHostedRole(local, claims.Role)
-	credential.ID = credential.HostedPrincipal
-	return credential, http.StatusOK, nil
+	definitions = append(definitions, changes...)
+
+	if s.administration != nil {
+		administration, err := s.administrationCatalog(ctx)
+		if err != nil {
+			return nil, err
+		}
+		definitions = append(definitions, administration...)
+	}
+	definitions = append(definitions, s.entryKeyBillingTools(ctx)...)
+	supported := make([]operatortool.Definition, 0)
+	seen := make(map[string]bool)
+	for _, definition := range definitions {
+		if entryKeyToolSupported(definition.Name) && !seen[definition.Name] {
+			seen[definition.Name] = true
+			supported = append(supported, definition)
+		}
+	}
+	return supported, nil
 }
 
-type entryKeyAuditContext struct{}
-
-type entryKeyAudit struct {
-	claims                       cloudassert.Claims
-	operation, project, resource string
-	rowID                        int64
-}
-
-func entryKeyAuditFrom(ctx context.Context) *entryKeyAudit {
-	audit, ok := ctx.Value(entryKeyAuditContext{}).(*entryKeyAudit)
-	if !ok {
-		return nil
+func (s *Service) entryKeyBillingTools(ctx context.Context) []operatortool.Definition {
+	definitions := []operatortool.Definition{}
+	for _, definition := range operatortool.BillingCatalog() {
+		if !entryKeyToolSupported(definition.Name) {
+			continue
+		}
+		kind := "billing"
+		switch definition.Name {
+		case operatortool.HostedPlan:
+			kind = "plan"
+		case operatortool.HostedUsage:
+			kind = ""
+		}
+		if _, err := s.catalogBillingCredential(ctx, kind, !definition.Annotations.ReadOnly); err != nil {
+			continue
+		}
+		if (definition.Name == operatortool.CreditCheckout || definition.Name == operatortool.CreditAutoFund) && !s.creditAvailable() {
+			continue
+		}
+		if cfg := s.hostedBillingConfig(); definition.Name == operatortool.CreditCheckout && cfg != nil && cfg.CheckoutDisabled {
+			continue
+		}
+		if !definition.Annotations.ReadOnly && s.hostedBillingConfig() == nil {
+			continue
+		}
+		definitions = append(definitions, definition)
 	}
-	return audit
+	return definitions
 }
 
-func (a *entryKeyAudit) readOnly() bool {
-	if a.operation == http.MethodPost+" /internal/v1/keys/catalog" {
+func (s *Service) entryKeyToolAvailable(ctx context.Context, name string) (bool, error) {
+	if s.config.TenantRepository == nil {
+		definitions, err := s.entryKeyTools(ctx)
+		if err != nil {
+			return false, err
+		}
+		return entryKeyHasDefinition(definitions, name), nil
+	}
+	if entryKeyWorkspaceTool(name) {
+		definitions, err := (workspaceOperatorExecutor{server: s}).ListTools(ctx)
+		return entryKeyHasDefinition(definitions, name), err
+	}
+	if operatortool.IsAttachmentTool(name) {
+		required := apikey.ScopeWrite
+		if name == operatortool.ReadAttachment || name == operatortool.ReadAttachmentMetadata {
+			required = apikey.ScopeRead
+		}
+		_, err := s.authorizeCatalog(ctx, operatortool.Requirement{Scope: required, ResourceKind: "work_item", Action: name})
+		return err == nil, hubscope.OperatorAuthorizationError(err)
+	}
+	if !entryKeyToolSupported(name) {
+		return false, nil
+	}
+	if _, err := s.authorizeCatalog(ctx, operatortool.Requirement{Scope: apikey.ScopeRead}); err != nil {
+		return false, err
+	}
+	catalog, err := operatorCatalog(ctx)
+	if err != nil {
+		return false, err
+	}
+	if operatortool.IsAdministration(name) {
+		if s.administration == nil {
+			return false, nil
+		}
+		definitions, err := s.administrationCatalog(ctx)
+		return entryKeyHasDefinition(definitions, name), err
+	}
+	if hubFleetTool(name) {
+		definitions, err := (hubFleetExecutor{service: s}).ListTools(ctx)
+		return entryKeyHasDefinition(definitions, name), err
+	}
+	if definition, ok := operatortool.Lookup(name); ok && (definition.Meta.Toolset == "projects" || definition.Meta.Toolset == "local_projects") {
+		definitions, err := (hubProjectExecutor{service: s}).ListTools(ctx)
+		return entryKeyHasDefinition(definitions, name), err
+	}
+	if _, ok := operatortool.ChangeDefinition(name); ok {
+		definitions, err := (hubOperatorExecutor{service: s}).ListTools(ctx)
+		return entryKeyHasDefinition(definitions, name), err
+	}
+
+	switch name {
+	case operatortool.ExplainItem, operatortool.BoardState, operatortool.Dashboard, operatortool.WorkBoard, operatortool.WaitForChanges:
+		return catalog.credential.HostedRole != "account", nil
+	case operatortool.BillingUsage, operatortool.HostedPlan, operatortool.HostedUsage, operatortool.BillingStatus, operatortool.BillingExport, operatortool.BillingCheckout, operatortool.BillingPortal, operatortool.CreditCheckout, operatortool.CreditAutoFund:
+		return entryKeyHasDefinition(s.entryKeyBillingTools(ctx), name), nil
+	case operatortool.BoardReceipt, operatortool.BoardSession, operatortool.WorkList, operatortool.WorkItem, operatortool.HealthFindings, operatortool.WorkConfig, operatortool.WorkComments, operatortool.WorkHistory, operatortool.WorkVersion, operatortool.WorkRelationships, operatortool.WorkRuns, operatortool.WorkReferences, operatortool.WorkExport, operatortool.WorkBulkExport, operatortool.BoardActivity, operatortool.BoardSessionHistory, operatortool.WorkAttemptReceipt, operatortool.GitHubScopeTimings:
+		_, found := entryKeyDefinition(operatortool.WorkReadCatalog(), name)
+		return found && catalog.credential.HostedRole != "account", nil
+	case operatortool.StopRun, operatortool.OrderItem, operatortool.SetQueuePriority, operatortool.VerifyFix, operatortool.EditComment, operatortool.RestoreItem, operatortool.TransferItem, operatortool.MoveItem, operatortool.FileIssue, operatortool.EditItem, operatortool.AddComment, operatortool.SetDependency:
+		definition, found := entryKeyDefinition(operatortool.CommandCatalog(), name)
+		if !found {
+			return false, nil
+		}
+		_, err := s.authorizeCatalog(ctx, operatortool.Requirement{Scope: projectToolScope(name, definition.Annotations.ReadOnly), ResourceKind: "work_item", Action: name})
+		return err == nil, hubscope.OperatorAuthorizationError(err)
+	case operatortool.AppUpdates, operatortool.AppBootstrapPayload:
+		if s.config.Hosted == nil || s.database == nil || catalog.credential.Hosted == nil || catalog.credential.HostedRole == "account" || hubscope.OperatorIdentity(catalog.credential, s.config.Hosted.OrganizationID) != operatortool.ConnectionIdentity(ctx) {
+			return false, nil
+		}
+		_, found := entryKeyDefinition(operatortool.HostedContextCatalog(), name)
+		if !found {
+			return false, nil
+		}
+		requirement := operatortool.Requirement{Scope: apikey.ScopeRead}
+		if name == operatortool.AppUpdates {
+			requirement.ResourceKind = "runners"
+			allowed, err := s.appAllRunnerGrants(ctx, catalog.credential)
+			if err != nil {
+				return false, hubscope.OperatorAuthorizationError(err)
+			}
+			if !allowed {
+				return false, nil
+			}
+		}
+		_, err := s.authorizeCatalog(ctx, requirement)
+		return err == nil, hubscope.OperatorAuthorizationError(err)
+	case "list_threads", "get_thread", "create_thread", "post_to_thread", "resolve_thread":
+		if catalog.credential.HostedRole == "account" {
+			return false, nil
+		}
+		if _, found := entryKeyDefinition(operatortool.ThreadCatalog(), name); !found {
+			return false, nil
+		}
+		required := apikey.ScopeRead
+		if name != "list_threads" && name != "get_thread" {
+			required = apikey.ScopeWrite
+		}
+		_, err := s.authorizeCatalog(ctx, operatortool.Requirement{Scope: required, Action: name})
+		return err == nil, hubscope.OperatorAuthorizationError(err)
+	case operatortool.ListComments:
+		if _, found := operatortool.Lookup(name); !found {
+			return false, nil
+		}
+		_, err := s.authorizeCatalog(ctx, operatortool.Requirement{Scope: apikey.ScopeRead, ResourceKind: "comment", Action: name})
+		return err == nil, hubscope.OperatorAuthorizationError(err)
+	default:
+		return false, nil
+	}
+}
+
+func entryKeyToolSupported(name string) bool {
+	if operatortool.IsAdministration(name) {
 		return true
 	}
-	if definition, found := operatortool.Lookup(a.operation); found {
-		return definition.Annotations.ReadOnly
+	if hubFleetTool(name) {
+		return true
 	}
-	method, _, _ := strings.Cut(a.operation, " ")
-	return method == http.MethodGet || method == http.MethodHead || method == http.MethodOptions
+	if definition, ok := operatortool.Lookup(name); ok && (definition.Meta.Toolset == "projects" || definition.Meta.Toolset == "local_projects") {
+		return name != "repository_freshness" && name != "revoke_project_policy"
+	}
+	switch name {
+	case operatortool.GetAttemptDiff, operatortool.GetWorkItemDiff, operatortool.GetNativeRun, operatortool.ChangeViewedFiles, operatortool.ViewChangeFile, operatortool.ApproveChangeReviewPolicy, operatortool.GetChange, operatortool.GetChangeVersion, operatortool.DiscussChange, operatortool.ListWorkItemPullRequests, operatortool.GetChangeReviewPolicy, operatortool.ArtifactServices, operatortool.ArtifactReferences, operatortool.GetArtifactReference, operatortool.ArtifactAccess, operatortool.BoardReceipt, operatortool.BoardSession, operatortool.BillingUsage, operatortool.HostedPlan, operatortool.HostedUsage, operatortool.AssociateReleasePick, operatortool.PublishReleasePick, operatortool.BindArtifactService:
+		return true
+	}
+
+	if entryKeyWorkspaceTool(name) || operatortool.IsAttachmentTool(name) {
+		return true
+	}
+	switch name {
+	case operatortool.Reports, operatortool.UpdateApply, operatortool.UpdateRunnerRouting, operatortool.UpdateRunnerCapacity, operatortool.UpdateRunnerHost, operatortool.RevokeRunnerEnrollment, operatortool.RevokeRunnerIdentity:
+		return true
+	case operatortool.BoardState, operatortool.Dashboard, operatortool.WorkBoard, operatortool.WaitForChanges, operatortool.StopRun, operatortool.OrderItem, operatortool.SetQueuePriority, operatortool.VerifyFix:
+		return true
+	case operatortool.OrganizationSession, operatortool.MembershipList, operatortool.InvitationSend, operatortool.InvitationEdit, operatortool.InvitationResend, operatortool.MemberRole, operatortool.MemberGrant:
+		return true
+	case operatortool.WorkAttemptReceipt, operatortool.GitHubScopeTimings, operatortool.BoardSessionHistory, operatortool.ExplainItem, operatortool.CreateRunnerEnrollment, operatortool.MarkUrgentRunnerUpdate, operatortool.TransferItem:
+		return true
+	case operatortool.BillingStatus, operatortool.BillingExport, operatortool.BillingCheckout, operatortool.BillingPortal, operatortool.CreditCheckout, operatortool.CreditAutoFund:
+		return true
+	case "set_project_icon", "set_organization_logo", "approve_project_policy", "import_sprite_usage", "monthly_usage_costs", "sprite_usage_costs", "project_setup", "get_onboarding", "get_git_hub_batch", "get_project_integration", "rename_project", "update_project_integration", "save_onboarding", operatortool.GetOrganizationModelSelection, operatortool.UpdateOrganizationModelSelection, operatortool.GetProjectModelSelection, operatortool.UpdateProjectModelSelection, operatortool.RunnerProjectDiagnostics, operatortool.GetRunnerUpdate, operatortool.GetUrgentRunnerUpdate, operatortool.GetRunnerCapacity, operatortool.ListRunnerRouting, operatortool.Activity:
+		return true
+	case operatortool.EditComment, operatortool.RestoreItem, operatortool.HealthFindings, operatortool.WorkConfig, operatortool.WorkComments, operatortool.WorkHistory, operatortool.WorkVersion, operatortool.WorkRelationships, operatortool.WorkRuns, operatortool.WorkReferences, operatortool.WorkExport, operatortool.WorkBulkExport, operatortool.BoardActivity:
+		return true
+	case "list_projects", "get_native_project", "get_project_policy", operatortool.WorkList, operatortool.WorkItem, operatortool.AppUpdates, operatortool.AppBootstrapPayload, operatortool.MoveItem, operatortool.FileIssue, operatortool.EditItem, operatortool.AddComment, operatortool.SetDependency, operatortool.ListComments, operatortool.ListChanges, operatortool.CreateChange, operatortool.PublishChangeVersion, operatortool.ReviewChange, "list_threads", "get_thread", "create_thread", "post_to_thread", "resolve_thread":
+		return true
+	default:
+		return false
+	}
 }
 
-func (s *Service) auditEntryKey(ctx context.Context, exec hostedExecer, audit *entryKeyAudit, status int) error {
-	if audit.readOnly() && status < http.StatusBadRequest {
-		return nil
-	}
-	claims := audit.claims
-	metadata, err := json.Marshal(struct {
-		KeyID     string `json:"key_id"`
-		Owner     string `json:"owner"`
-		Kind      string `json:"kind"`
-		Operation string `json:"operation"`
-		Resource  string `json:"resource"`
-	}{claims.Key.ID, claims.Subject, claims.Key.Kind, audit.operation, audit.resource})
-	if err != nil {
-		return err
-	}
-	if audit.rowID != 0 {
-		result, err := exec.ExecContext(ctx, `UPDATE hosted_audit SET route=?,project_id=?,status=?,mutation_json=? WHERE id=? AND organization_id=? AND session_id=?`, audit.operation, audit.project, status, string(metadata), audit.rowID, claims.Audience, claims.Key.ID)
-		if err != nil {
-			return err
+func entryKeyDefinition(definitions []operatortool.Definition, name string) (operatortool.Definition, bool) {
+	for _, definition := range definitions {
+		if definition.Name == name {
+			return definition, true
 		}
-		count, err := result.RowsAffected()
-		if err != nil {
-			return err
-		}
-		if count != 1 {
-			return errors.New("key audit record is unavailable")
-		}
-		return nil
 	}
-	now := s.config.now()
-	result, err := exec.ExecContext(ctx, `INSERT INTO hosted_audit(organization_id,session_id,actual_actor,effective_user,reason,event,route,project_id,status,started_at,expires_at,recorded_at,mutation_json,recorded_at_ns,account_kind,account_retry) VALUES(?,?,?,?,'','key_call',?,?,?,?,?,?,?,?,'','')`, claims.Audience, claims.Key.ID, claims.Subject, claims.Subject, audit.operation, audit.project, status, formatHubTime(claims.IssuedAt), formatHubTime(claims.ExpiresAt), formatHubTime(now), string(metadata), now.UnixNano())
-	if err != nil {
-		return err
-	}
-	audit.rowID, err = result.LastInsertId()
-	return err
+	return operatortool.Definition{}, false
+}
+
+func entryKeyHasDefinition(definitions []operatortool.Definition, name string) bool {
+	_, found := entryKeyDefinition(definitions, name)
+	return found
 }
 
 func (s *Service) entryKeyCatalog(c echo.Context) error {
-	definitions, err := (hostedOperatorExecutor{s}).ListTools(c.Request().Context())
+	definitions, err := s.entryKeyTools(c.Request().Context())
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	return c.JSON(http.StatusOK, definitions)
 }
 
 func (s *Service) entryKeyAdmin(c echo.Context) error {
-	ctx, cancel := context.WithTimeout(c.Request().Context(), hubReadTimeout)
-	defer cancel()
+	ctx := c.Request().Context()
 	claims, ok := hostedSharedClaims(c)
 	if !ok || claims.Kind != cloudassert.KindService || claims.Subject == "" || claims.Role != "owner" && claims.Role != "admin" {
 		return s.hostedJSONError(c, http.StatusForbidden, "Organization administrator service access is required")
 	}
-	var role string
-	err := s.database.reader.QueryRowContext(ctx, "SELECT m.role FROM hosted_members m JOIN api_tokens t ON t.id=m.principal_id WHERE m.user_id=? AND m.active=1 AND t.revoked_at IS NULL", claims.Subject).Scan(&role)
+	member, err := s.activeAccessMember(ctx, claims.Subject)
+	if err != nil && !errors.Is(hubscope.OperatorAuthorizationError(err), operatortool.ErrAccessDenied) {
+		return s.NativeAPIError(c, hubscope.OperatorAuthorizationError(err))
+	}
+	role := member.Role
 	if err != nil || role != "owner" && role != "admin" {
 		return s.hostedJSONError(c, http.StatusForbidden, "Active organization administrator membership is required")
 	}
@@ -149,39 +324,41 @@ func (s *Service) entryKeyCall(c echo.Context) error {
 		ConnectionID string          `json:"connection_id"`
 		ClientName   string          `json:"client_name,omitempty"`
 	}
-	if err := decodeAPIJSON(c, &call); err != nil {
-		return s.invalidAPIRequest(c, err)
+	if err := hubapi.DecodeAPIJSON(c, &call); err != nil {
+		return s.InvalidAPIRequest(c, err)
 	}
-	if audit := entryKeyAuditFrom(c.Request().Context()); audit != nil {
-		audit.operation = call.Name
+	if audit := hubscope.EntryKeyAuditFrom(c.Request().Context()); audit != nil {
+		audit.Operation = call.Name
 	}
 	if call.ConnectionID == "" || len(call.ConnectionID) > 256 || len(call.ClientName) > 256 {
-		return s.invalidAPIRequest(c, operatortool.ErrInvalidArguments)
+		return s.InvalidAPIRequest(c, operatortool.ErrInvalidArguments)
 	}
 	if call.ClientName == "" {
 		call.ClientName = "shared-entry"
 	}
 	ctx := operatortool.BindConnection(c.Request().Context(), call.ConnectionID, call.ClientName)
-	if err := (hostedOperatorExecutor{s}).OpenConnection(ctx); err != nil {
-		return s.nativeAPIError(c, err)
+	if call.Name != operatortool.WorkList {
+		if err := (hostedOperatorExecutor{s}).OpenConnection(ctx); err != nil {
+			return s.NativeAPIError(c, err)
+		}
 	}
-	credential, _, err := s.authenticateAPIRequest(c)
+	credential, err := operatorRequestCredential(c)
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	definition, found := operatortool.Lookup(call.Name)
 	if !found {
-		return s.refusedAPIError(c, http.StatusForbidden, "tool_unavailable", "This tool is unavailable in the target organization", apikey.Refusal{Code: "tool_unavailable", Message: "This tool is unavailable in the target organization"})
+		return s.RefusedAPIError(c, http.StatusForbidden, "tool_unavailable", "This tool is unavailable in the target organization", apikey.Refusal{Code: "tool_unavailable", Message: "This tool is unavailable in the target organization"})
 	}
 	permission := projectToolScope(call.Name, definition.Annotations.ReadOnly)
 	if operatortool.IsAdministration(call.Name) {
 		permission = operatortool.AdministrationScope(call.Name)
 	}
-	if !hostedKeyAllows(credential.HostedKeyScope, permission) {
-		return s.refusedAPIError(c, http.StatusForbidden, "key_permission_denied", "The key permission does not allow this call", apikey.Refusal{Code: "key_permission_denied", Message: "The key permission does not allow this call"})
+	if !hubscope.HostedKeyAllows(credential.HostedKeyScope, permission) {
+		return s.RefusedAPIError(c, http.StatusForbidden, "key_permission_denied", "The key permission does not allow this call", apikey.Refusal{Code: "key_permission_denied", Message: "The key permission does not allow this call"})
 	}
-	if !hostedRoleAllows(credential.HostedRole, permission, call.Name) {
-		return s.refusedAPIError(c, http.StatusForbidden, "role_denied", "The current organization role does not allow this call", apikey.Refusal{Code: "role_denied", Message: "The current organization role does not allow this call"})
+	if !hubscope.HostedRoleAllows(credential.HostedRole, permission, call.Name) {
+		return s.RefusedAPIError(c, http.StatusForbidden, "role_denied", "The current organization role does not allow this call", apikey.Refusal{Code: "role_denied", Message: "The current organization role does not allow this call"})
 	}
 	var selector struct {
 		ProjectID  string `json:"project_id"`
@@ -189,90 +366,74 @@ func (s *Service) entryKeyCall(c echo.Context) error {
 		Reference  string `json:"reference"`
 	}
 	if json.Unmarshal(call.Arguments, &selector) != nil {
-		return s.invalidAPIRequest(c, operatortool.ErrInvalidArguments)
+		return s.InvalidAPIRequest(c, operatortool.ErrInvalidArguments)
 	}
 	resource := selector.Identifier
 	if resource == "" {
 		resource = selector.Reference
 	}
-	if audit := entryKeyAuditFrom(ctx); audit != nil {
-		audit.project, audit.resource = selector.ProjectID, resource
+	if audit := hubscope.EntryKeyAuditFrom(ctx); audit != nil {
+		audit.Project, audit.Resource = selector.ProjectID, resource
 	}
 	if selector.ProjectID != "" && !credential.EntryKey.Allows(selector.ProjectID) {
-		return s.refusedAPIError(c, http.StatusForbidden, "key_project_denied", "The project is outside this key's access context", apikey.Refusal{Code: "key_project_denied", Message: "The project is outside this key's access context"})
+		return s.RefusedAPIError(c, http.StatusForbidden, "key_project_denied", "The project is outside this key's access context", apikey.Refusal{Code: "key_project_denied", Message: "The project is outside this key's access context"})
 	}
-	definitions, err := (hostedOperatorExecutor{s}).ListTools(ctx)
+	available, err := s.entryKeyToolAvailable(ctx, call.Name)
 	if err != nil {
-		return s.nativeAPIError(c, err)
-	}
-	available := false
-	for _, d := range definitions {
-		available = available || d.Name == call.Name
+		return s.NativeAPIError(c, err)
 	}
 	if !available {
-		return s.refusedAPIError(c, http.StatusForbidden, "tool_unavailable", "The target organization's role or plan does not provide this tool", apikey.Refusal{Code: "tool_unavailable", Message: "The target organization's role or plan does not provide this tool"})
+		return s.RefusedAPIError(c, http.StatusForbidden, "tool_unavailable", "The target organization's role or plan does not provide this tool", apikey.Refusal{Code: "tool_unavailable", Message: "The target organization's role or plan does not provide this tool"})
 	}
-	if audit := entryKeyAuditFrom(ctx); audit != nil {
-		if err := s.auditEntryKey(ctx, s.database.db, audit, 0); err != nil {
+	if audit := hubscope.EntryKeyAuditFrom(ctx); audit != nil {
+		if err := s.auditEntryKey(ctx, nil, audit, 0); err != nil {
 			return s.internalAPIError(c, "audit_unavailable", "Key audit is unavailable", err)
 		}
 	}
 	result, err := (hostedOperatorExecutor{s}).Execute(ctx, operatortool.Call{Name: call.Name, Arguments: call.Arguments})
 	if err != nil {
+		var allowance *operatortool.AllowanceError
+		if errors.As(err, &allowance) {
+			return s.RefusedAPIError(c, http.StatusTooManyRequests, allowance.Code, allowance.Message, allowance)
+		}
+		var conflict *operatortool.ConflictError
+		if errors.As(err, &conflict) && conflict.Code != "revision_conflict" {
+			return s.RefusedAPIError(c, http.StatusConflict, conflict.Code, conflict.Message, conflict)
+		}
+		if errors.Is(err, mutation.ErrConflict) {
+			var revision tracker.Revision
+			if conflict != nil {
+				revision = tracker.Revision(conflict.CurrentRevision)
+			}
+			return s.NativeAPIError(c, hubapi.NativeConflict(revision))
+		}
 		var request *operatortool.RequestError
 		if errors.As(err, &request) {
-			return s.refusedAPIError(c, http.StatusUnprocessableEntity, request.Code, request.Message, apiErrorResponse{Code: request.Code, Message: request.Message})
+			return s.RefusedAPIError(c, http.StatusUnprocessableEntity, request.Code, request.Message, hubapi.APIErrorResponse{Code: request.Code, Message: request.Message})
 		}
 		if errors.Is(err, operatortool.ErrInvalidArguments) {
-			return s.invalidAPIRequest(c, err)
+			return s.InvalidAPIRequest(c, err)
 		}
 		if errors.Is(err, chat.ErrActionNotFound) {
-			return s.nativeAPIError(c, nativeNotFound())
+			return s.NativeAPIError(c, hubapi.NativeNotFound())
 		}
 		var refusal *apikey.Refusal
 		if errors.As(err, &refusal) {
-			return s.nativeAPIError(c, refusal)
+			return s.NativeAPIError(c, refusal)
 		}
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	return c.Blob(http.StatusOK, echo.MIMEApplicationJSON, result.Content)
-}
-
-func (credential apiCredential) entryKeyGrantSQL(organization, project string) (string, []any) {
-	condition, args := "1=1", []any{}
-	if credential.EntryKey.Kind == "personal" {
-		condition = "EXISTS (SELECT 1 FROM hosted_project_grants h JOIN hosted_members m ON m.user_id=h.user_id JOIN api_tokens t ON t.id=m.principal_id WHERE m.active=1 AND t.revoked_at IS NULL AND h.user_id=? AND h.organization_id=" + organization + " AND h.project_id=" + project + ")"
-		args = append(args, credential.Hosted.Subject)
-	}
-	var query strings.Builder
-	query.WriteString(condition)
-	for _, selection := range []struct {
-		ids      []string
-		excluded bool
-	}{{credential.EntryKey.Projects, false}, {credential.EntryKey.BlockedProjects, true}} {
-		if len(selection.ids) == 0 {
-			continue
-		}
-		operator := " IN "
-		if selection.excluded {
-			operator = " NOT IN "
-		}
-		query.WriteString(" AND " + project + operator + "(" + strings.TrimSuffix(strings.Repeat("?,", len(selection.ids)), ",") + ")")
-		for _, id := range selection.ids {
-			args = append(args, id)
-		}
-	}
-	return query.String(), args
 }
 
 func (s *Service) entryKeyProjects(c echo.Context) error {
 	credential, _, err := s.authenticateAPIRequest(c)
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	projects, err := s.hostedReadableProjects(c.Request().Context(), credential)
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	return c.JSON(http.StatusOK, projects)
 }
@@ -283,24 +444,24 @@ func (s *Service) entryKeyAudit(c echo.Context) error {
 		Owner string `json:"owner"`
 		Event string `json:"event"`
 	}
-	if err := decodeAPIJSON(c, &event); err != nil {
-		return s.invalidAPIRequest(c, err)
+	if err := hubapi.DecodeAPIJSON(c, &event); err != nil {
+		return s.InvalidAPIRequest(c, err)
 	}
 	if len(event.KeyID) > 256 || event.Owner == "" || len(event.Owner) > 256 || event.Event == "" || len(event.Event) > 128 {
-		return s.invalidAPIRequest(c, operatortool.ErrInvalidArguments)
+		return s.InvalidAPIRequest(c, operatortool.ErrInvalidArguments)
 	}
 	claims, ok := hostedSharedClaims(c)
 	if !ok || claims.Kind != cloudassert.KindService {
 		return s.hostedJSONError(c, http.StatusForbidden, "Shared service access is required to record key audit events")
 	}
-	metadata, err := json.Marshal(event)
+	now := s.config.Clock()
+	ctx := c.Request().Context()
+	err := s.accessWrite(ctx, s.accessOrganization(), func(w tenantstore.Writer) error {
+		_, err := w.RecordAccessAudit(ctx, accessstore.Audit{OrganizationID: s.accessOrganization(), SessionID: event.KeyID, ActualActor: event.Owner, EffectiveUser: event.Owner, Event: event.Event, Route: claims.Path, StartedAt: claims.IssuedAt, ExpiresAt: claims.ExpiresAt, RecordedAt: now, RecordedAtNS: now.UnixNano(), KeyID: event.KeyID, KeyOwner: event.Owner})
+		return err
+	})
 	if err != nil {
-		return s.nativeAPIError(c, err)
-	}
-	now := s.config.now()
-	_, err = s.database.db.ExecContext(c.Request().Context(), `INSERT INTO hosted_audit(organization_id,session_id,actual_actor,effective_user,reason,event,route,project_id,status,started_at,expires_at,recorded_at,mutation_json,recorded_at_ns,account_kind,account_retry) VALUES(?,?,?,?,'',?,?,'',0,?,?,?,?,?,'','')`, claims.Audience, event.KeyID, event.Owner, event.Owner, event.Event, claims.Path, formatHubTime(claims.IssuedAt), formatHubTime(claims.ExpiresAt), formatHubTime(now), string(metadata), now.UnixNano())
-	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	return c.NoContent(http.StatusNoContent)
 }
@@ -310,18 +471,29 @@ func (s *Service) entryKeyContext(c echo.Context) error {
 	if !ok || claims.Kind != cloudassert.KindService || claims.Subject == "" {
 		return s.hostedJSONError(c, http.StatusForbidden, "Shared service identity is required to read key context")
 	}
-	var local string
-	err := s.database.auth().QueryRowContext(c.Request().Context(), "SELECT m.role FROM hosted_members m JOIN api_tokens t ON t.id=m.principal_id WHERE m.user_id=? AND m.active=1 AND t.revoked_at IS NULL", claims.Subject).Scan(&local)
+	member, err := s.activeAccessMember(c.Request().Context(), claims.Subject)
+	if err != nil && !errors.Is(hubscope.OperatorAuthorizationError(err), operatortool.ErrAccessDenied) {
+		return s.NativeAPIError(c, hubscope.OperatorAuthorizationError(err))
+	}
+	local := member.Role
 	if err != nil || !auth.ValidOrganizationRole(local) || !auth.ValidOrganizationRole(claims.Role) {
 		return s.hostedJSONError(c, http.StatusForbidden, "Active organization membership and a valid role are required")
 	}
-	credential := apiCredential{Hosted: &auth.HostedIdentity{Subject: claims.Subject}, HostedRole: lesserHostedRole(local, claims.Role)}
+	credential := hubapi.APICredential{Hosted: &auth.HostedIdentity{Subject: claims.Subject}, HostedRole: hubapi.LesserHostedRole(local, claims.Role)}
 	projects, err := s.hostedReadableProjects(c.Request().Context(), credential)
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	return c.JSON(http.StatusOK, struct {
 		Role     string                `json:"role"`
 		Projects []appBootstrapProject `json:"projects"`
 	}{credential.HostedRole, projects})
+}
+
+func entryKeyWorkspaceTool(name string) bool {
+	if name == operatortool.ActionResult || name == operatortool.ConnectionInfo {
+		return true
+	}
+	_, err := operatortool.WorkspaceDefinition(name)
+	return err == nil
 }

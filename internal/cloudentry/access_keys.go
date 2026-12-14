@@ -3,6 +3,7 @@ package cloudentry
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/subtle"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
@@ -19,6 +20,8 @@ import (
 	"github.com/digitaldrywood/detent/internal/apikey"
 	"github.com/digitaldrywood/detent/internal/auth"
 	"github.com/digitaldrywood/detent/internal/cloudassert"
+	"github.com/digitaldrywood/detent/internal/tenantauth"
+	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
 type keyOrganization struct {
@@ -28,6 +31,7 @@ type keyOrganization struct {
 
 type accessKey struct {
 	OAuth               bool              `json:"-"`
+	Resource            string            `json:"-"`
 	ID                  string            `json:"id"`
 	Name                string            `json:"name"`
 	Kind                string            `json:"kind"`
@@ -80,40 +84,7 @@ func (k accessKey) valid() bool {
 }
 
 func (a *authStore) accessKey(ctx context.Context, column, value string) (accessKey, error) {
-	if column != "id" && column != "token_hash" {
-		return accessKey{}, errors.New("invalid key selector")
-	}
-	var k accessKey
-	var organizations, created string
-	var expires, revoked sql.NullString
-	err := a.store.db.QueryRowContext(ctx, `SELECT id,token_hash,name,kind,owner_subject,owner_email,permission,access_context,organizations_json,service_organization_id,created_at,expires_at,revoked_at FROM access_keys WHERE `+column+`=?`, value).Scan(&k.ID, &k.Hash, &k.Name, &k.Kind, &k.Owner, &k.OwnerEmail, &k.Permission, &k.AccessContext, &organizations, &k.ServiceOrganization, &created, &expires, &revoked)
-	if err != nil {
-		return k, err
-	}
-	if err := json.Unmarshal([]byte(organizations), &k.Organizations); err != nil {
-		return k, err
-	}
-	if k.CreatedAt, err = parseTime(created); err != nil {
-		return k, err
-	}
-	if expires.Valid {
-		stamp, err := parseTime(expires.String)
-		if err != nil {
-			return k, err
-		}
-		k.ExpiresAt = &stamp
-	}
-	if revoked.Valid {
-		stamp, err := parseTime(revoked.String)
-		if err != nil {
-			return k, err
-		}
-		k.RevokedAt = &stamp
-	}
-	if !k.valid() {
-		return k, errors.New("stored key context is invalid")
-	}
-	return k, nil
+	return a.postgresKey(ctx, column, value)
 }
 
 func (s *Service) activeAccessKey(ctx context.Context, hash string) (accessKey, error) {
@@ -121,14 +92,14 @@ func (s *Service) activeAccessKey(ctx context.Context, hash string) (accessKey, 
 	if err != nil {
 		return k, err
 	}
-	if !k.active(s.config.now()) {
+	if !k.active(s.config.Now()) {
 		return k, &apikey.Refusal{Code: "key_inactive", Message: "The key is expired or revoked"}
 	}
 	return k, nil
 }
 
 func (k accessKey) active(now time.Time) bool {
-	return k.RevokedAt == nil && (k.ExpiresAt == nil || k.ExpiresAt.After(now)) && !k.CreatedAt.After(now)
+	return k.RevokedAt == nil && (k.ExpiresAt == nil || k.ExpiresAt.After(now))
 }
 
 func (k accessKey) credentialBinding() string {
@@ -139,7 +110,7 @@ func (k accessKey) credentialBinding() string {
 func (s *Service) keyMembership(ctx context.Context, owner string, organization Organization) (auth.Membership, error) {
 	items, err := s.config.Provider.Memberships(ctx, owner, organization.ProviderID)
 	if err != nil {
-		return auth.Membership{}, fmt.Errorf("read current key owner membership: %w", err)
+		return auth.Membership{}, fmt.Errorf("read current key owner membership: %w", errors.Join(tenantauth.ErrUnavailable, err))
 	}
 	for _, item := range items {
 		if item.UserID == owner && item.OrganizationID == organization.ProviderID && item.Status == "active" && auth.ValidOrganizationRole(item.Role.Slug) {
@@ -149,17 +120,13 @@ func (s *Service) keyMembership(ctx context.Context, owner string, organization 
 	return auth.Membership{}, &apikey.Refusal{Code: "membership_denied", Message: "The key owner is not a current organization member"}
 }
 
-func (s *Service) keyClaims(ctx context.Context, k accessKey, organization Organization, method, path string, body []byte) (result cloudassert.Claims, resultErr error) {
-	defer func() {
-		var refusal *apikey.Refusal
-		if errors.As(resultErr, &refusal) {
-			if err := s.keyAudit(ctx, organization, k.ID, k.Owner, refusal.Code); err != nil {
-				resultErr = err
-			}
-		}
-	}()
-	projects, reaches := k.projectContext(organization.ID)
-	if !reaches {
+func (s *Service) keyClaims(ctx context.Context, k accessKey, organization Organization, method, path string, body []byte) (cloudassert.Claims, error) {
+	return s.prepareKeyClaims(ctx, k, organization, method, path, body, false)
+}
+
+func (s *Service) prepareKeyClaims(ctx context.Context, k accessKey, organization Organization, method, path string, body []byte, recordUse bool) (result cloudassert.Claims, resultErr error) {
+	defer s.auditKeyRefusal(ctx, organization, k.ID, k.Owner, &resultErr)
+	if _, reaches := k.projectContext(organization.ID); !reaches {
 		return cloudassert.Claims{}, &apikey.Refusal{Code: "key_organization_denied", Message: "The organization is outside this key's access context"}
 	}
 	role, subject := "admin", "service:"+k.ID
@@ -169,51 +136,52 @@ func (s *Service) keyClaims(ctx context.Context, k accessKey, organization Organ
 			return cloudassert.Claims{}, err
 		}
 		role, subject = member.Role.Slug, k.Owner
-		policy, err := s.personalKeyPolicy(ctx, organization.ID)
-		if err != nil {
-			return cloudassert.Claims{}, err
-		}
-		if policy == "blocked" {
-			return cloudassert.Claims{}, &apikey.Refusal{Code: "organization_key_policy_denied", Message: "This organization blocks personal keys"}
-		}
-		if policy == "approval" {
-			var approved bool
-			err := s.auth.store.db.QueryRowContext(ctx, "SELECT approved_at IS NOT NULL FROM access_key_organizations WHERE key_id=? AND organization_id=?", k.ID, organization.ID).Scan(&approved)
-			if err != nil && !errors.Is(err, sql.ErrNoRows) {
-				return cloudassert.Claims{}, err
-			}
-			if !approved {
-				return cloudassert.Claims{}, &apikey.Refusal{Code: "organization_key_policy_denied", Message: "This personal key requires organization approval"}
-			}
-		}
 	}
-	var blocked bool
-	var blockedJSON string
-	err := s.auth.store.db.QueryRowContext(ctx, "SELECT blocked,blocked_projects_json FROM access_key_organizations WHERE key_id=? AND organization_id=?", k.ID, organization.ID).Scan(&blocked, &blockedJSON)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+	snapshot, err := s.auth.store.db.postgres.PlatformKey(ctx, tenantauth.PlatformKeyRequest{Organization: tracker.OrganizationID(organization.ID), KeyID: k.ID, OAuthExchange: k.OAuth && k.ExpiresAt == nil})
+	if err != nil {
 		return cloudassert.Claims{}, err
 	}
-	if blocked {
-		return cloudassert.Claims{}, &apikey.Refusal{Code: "organization_key_blocked", Message: "An organization administrator blocked this key"}
+	if snapshot.Generation != organization.Generation || snapshot.ProviderID != organization.ProviderID || snapshot.Endpoint != organization.Endpoint || snapshot.OwnerSubject != k.Owner || snapshot.Authority.Kind != k.Kind || subtle.ConstantTimeCompare([]byte(snapshot.Authority.CredentialBinding), []byte(k.credentialBinding())) != 1 || k.OAuth && (!s.validOAuthResource(snapshot.Resource) || snapshot.Resource != k.Resource) {
+		return cloudassert.Claims{}, errors.Join(tenantauth.ErrDenied, &apikey.Refusal{Code: "access_denied", Message: "The key authority changed"})
 	}
-	key := &apikey.KeyAuthority{ID: k.ID, CredentialBinding: k.credentialBinding(), Kind: k.Kind, Permission: k.Permission, ProjectContext: projects}
-	if blockedJSON != "" && json.Unmarshal([]byte(blockedJSON), &key.BlockedProjects) != nil {
-		return cloudassert.Claims{}, errors.New("stored project exclusions are invalid")
+	if recordUse {
+		if err := s.recordCredentialUse(ctx, k, organization.ID); err != nil {
+			return cloudassert.Claims{}, err
+		}
 	}
 	claims, err := s.claims(organization, cloudassert.KindKey, method, path, body)
 	if err != nil {
 		return claims, err
 	}
-	claims.Key, claims.Subject, claims.Email, claims.ProviderOrganization, claims.Role = key, subject, k.OwnerEmail, organization.ProviderID, role
-	if k.ExpiresAt != nil && k.ExpiresAt.Before(claims.ExpiresAt) {
-		claims.ExpiresAt = *k.ExpiresAt
+	claims.Key, claims.Subject, claims.Email, claims.ProviderOrganization, claims.Role = &snapshot.Authority, subject, snapshot.OwnerEmail, snapshot.ProviderID, role
+	if snapshot.ExpiresAt != nil && snapshot.ExpiresAt.Before(claims.ExpiresAt) {
+		claims.ExpiresAt = *snapshot.ExpiresAt
 	}
 	return claims, nil
 }
 
+func (s *Service) auditKeyRefusal(ctx context.Context, organization Organization, key, owner string, resultErr *error) {
+	var refusal *apikey.Refusal
+	event := "access_denied"
+	if errors.As(*resultErr, &refusal) {
+		event = refusal.Code
+	} else if !errors.Is(*resultErr, cloudassert.ErrInvalid) && !errors.Is(*resultErr, tenantauth.ErrDenied) {
+		return
+	}
+	if !safeID(key) {
+		key = ""
+	}
+	if owner == "" || len(owner) > 256 {
+		owner = "unknown"
+	}
+	if err := s.keyAudit(ctx, organization, key, owner, event); err != nil {
+		*resultErr = fmt.Errorf("audit key refusal: %w", errors.Join(tenantauth.ErrUnavailable, err))
+	}
+}
+
 func (s *Service) recordKeyUse(ctx context.Context, key, organization string) error {
-	now := formatTime(s.config.now())
-	_, err := s.auth.store.db.ExecContext(ctx, `INSERT INTO access_key_organizations(key_id,organization_id,reached_at,last_used_at) VALUES(?,?,?,?) ON CONFLICT(key_id,organization_id) DO UPDATE SET reached_at=COALESCE(access_key_organizations.reached_at,excluded.reached_at),last_used_at=excluded.last_used_at`, key, organization, now, now)
+	now := formatTime(s.config.Now())
+	_, err := s.auth.store.db.ExecContext(ctx, `INSERT INTO platform.access_key_organizations(key_id,organization_id,reached_at,last_used_at) VALUES($1,$2,$3,$4) ON CONFLICT(key_id,organization_id) DO UPDATE SET reached_at=COALESCE(platform.access_key_organizations.reached_at,excluded.reached_at),last_used_at=excluded.last_used_at`, key, organization, now, now)
 	return err
 }
 
@@ -230,26 +198,39 @@ func keyBearer(c echo.Context) (string, error) {
 }
 
 func keyError(c echo.Context, err error) error {
+	if errors.Is(err, tenantauth.ErrUnavailable) {
+		return c.JSON(http.StatusServiceUnavailable, apikey.Refusal{Code: "key_authority_unavailable", Message: "Key authorization is temporarily unavailable"})
+	}
+	var pending *tenantPendingError
+	if errors.As(err, &pending) {
+		return c.JSON(pending.Status, &pending.Refusal)
+	}
 	var refusal *apikey.Refusal
 	if errors.As(err, &refusal) {
 		return c.JSON(http.StatusForbidden, refusal)
 	}
-	if errors.Is(err, sql.ErrNoRows) {
+	if errors.Is(err, sql.ErrNoRows) || errors.Is(err, ErrNoSession) {
 		return c.JSON(http.StatusUnauthorized, apikey.Refusal{Code: "key_required", Message: "A valid key is required"})
+	}
+	if errors.Is(err, tenantauth.ErrDenied) || errors.Is(err, cloudassert.ErrInvalid) {
+		return c.JSON(http.StatusForbidden, apikey.Refusal{Code: "access_denied", Message: "Key access is denied"})
 	}
 	return c.JSON(http.StatusServiceUnavailable, apikey.Refusal{Code: "key_authority_unavailable", Message: "Key authorization is temporarily unavailable"})
 }
 
 func (s *Service) accountKeySession(c echo.Context) (accountSession, error) {
 	if c.Request().Header.Get(echo.HeaderAuthorization) != "" {
-		return accountSession{}, errNoSession
+		return accountSession{}, ErrNoSession
 	}
 	if c.Request().Method != http.MethodGet && !s.sameOrigin(c) {
-		return accountSession{}, errNoSession
+		return accountSession{}, ErrNoSession
 	}
 	session, err := s.session(c)
-	if err != nil || session.Identity.SupportActor != "" {
-		return accountSession{}, errNoSession
+	if err != nil {
+		return accountSession{}, err
+	}
+	if session.Identity.SupportActor != "" {
+		return accountSession{}, ErrNoSession
 	}
 	return session, nil
 }
@@ -287,7 +268,7 @@ func (s *Service) createAccountKey(c echo.Context) error {
 	if err := decodeKeyJSON(c, &input); err != nil {
 		return err
 	}
-	k := accessKey{Name: strings.TrimSpace(input.Name), Kind: "personal", Owner: session.Subject, OwnerEmail: session.Email, Permission: input.Permission, AccessContext: input.AccessContext, Organizations: input.Organizations, CreatedAt: s.config.now()}
+	k := accessKey{Name: strings.TrimSpace(input.Name), Kind: "personal", Owner: session.Subject, OwnerEmail: session.Email, Permission: input.Permission, AccessContext: input.AccessContext, Organizations: input.Organizations, CreatedAt: s.config.Now()}
 	if c.Param("organization") != "" {
 		k.Kind, k.ServiceOrganization = "service", c.Param("organization")
 		if _, err := s.keyAdmin(c, session); err != nil {
@@ -298,7 +279,7 @@ func (s *Service) createAccountKey(c echo.Context) error {
 		return c.JSON(http.StatusUnprocessableEntity, apikey.Refusal{Code: "invalid_key_context", Message: "Choose a valid key context, permission and Never or 1–90 days"})
 	}
 	if !input.NeverExpires {
-		expiry := s.config.now().Add(time.Duration(input.ExpiresDays) * 24 * time.Hour)
+		expiry := s.config.Now().Add(time.Duration(input.ExpiresDays) * 24 * time.Hour)
 		k.ExpiresAt = &expiry
 	}
 	for _, item := range k.Organizations {
@@ -315,20 +296,12 @@ func (s *Service) createAccountKey(c echo.Context) error {
 		return keyError(c, err)
 	}
 	k.ID = "key_" + k.ID
-	k.Token, err = s.config.generateToken()
+	k.Token, err = s.config.GenerateToken()
 	if err != nil {
 		return keyError(c, err)
 	}
 	k.Hash = apikey.HashToken(k.Token)
-	organizations, err := json.Marshal(k.Organizations)
-	if err != nil {
-		return keyError(c, err)
-	}
-	var expiry any
-	if k.ExpiresAt != nil {
-		expiry = formatTime(*k.ExpiresAt)
-	}
-	_, err = s.auth.store.db.ExecContext(c.Request().Context(), `INSERT INTO access_keys(id,token_hash,name,kind,owner_subject,owner_email,permission,access_context,organizations_json,service_organization_id,created_at,expires_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`, k.ID, k.Hash, k.Name, k.Kind, k.Owner, k.OwnerEmail, k.Permission, k.AccessContext, string(organizations), k.ServiceOrganization, formatTime(k.CreatedAt), expiry)
+	err = s.auth.postgresCreateKey(c.Request().Context(), k)
 	if err != nil {
 		return keyError(c, err)
 	}
@@ -353,7 +326,7 @@ func (s *Service) accountKeys(c echo.Context) error {
 	if err != nil {
 		return keyError(c, err)
 	}
-	keys, err := s.listAccessKeys(c.Request().Context(), "SELECT id FROM access_keys WHERE owner_subject=? AND kind='personal' ORDER BY created_at DESC,id LIMIT 200", session.Subject)
+	keys, err := s.listAccessKeys(c.Request().Context(), "SELECT id FROM platform.access_keys WHERE owner_subject=$1 AND kind='personal' ORDER BY created_at DESC,id LIMIT 200", session.Subject)
 	if err != nil {
 		return keyError(c, err)
 	}
@@ -383,12 +356,12 @@ func (s *Service) accountKeys(c echo.Context) error {
 	}{views})
 }
 
-func (s *Service) listAccessKeys(ctx context.Context, query string, args ...any) ([]accessKey, error) {
+func (s *Service) listAccessKeys(ctx context.Context, query string, args ...any) (_ []accessKey, resultErr error) {
 	rows, err := s.auth.store.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer closeEntryRows(rows, &resultErr)
 	ids := []string{}
 	for rows.Next() {
 		var id string
@@ -417,7 +390,7 @@ func (s *Service) revokeAccountKey(c echo.Context) error {
 	if err != nil {
 		return keyError(c, err)
 	}
-	result, err := s.auth.store.db.ExecContext(c.Request().Context(), "UPDATE access_keys SET revoked_at=COALESCE(revoked_at,?) WHERE id=? AND owner_subject=? AND kind='personal'", formatTime(s.config.now()), c.Param("key"), session.Subject)
+	result, err := s.auth.store.db.ExecContext(c.Request().Context(), "UPDATE platform.access_keys SET revoked_at=COALESCE(revoked_at,$1) WHERE id=$2 AND owner_subject=$3 AND kind='personal'", formatTime(s.config.Now()), c.Param("key"), session.Subject)
 	if err != nil {
 		return keyError(c, err)
 	}
@@ -449,6 +422,9 @@ func (s *Service) keyAdmin(c echo.Context, session accountSession) (Organization
 	if err != nil {
 		return org, err
 	}
+	if status != http.StatusOK && status != http.StatusUnauthorized && status != http.StatusForbidden {
+		return org, tenantauth.ErrUnavailable
+	}
 	if status != http.StatusOK {
 		return org, &apikey.Refusal{Code: "role_denied", Message: "Current organization administrator authority is required"}
 	}
@@ -464,7 +440,7 @@ func (s *Service) serviceKeys(c echo.Context) error {
 	if err != nil {
 		return keyError(c, err)
 	}
-	keys, err := s.listAccessKeys(c.Request().Context(), "SELECT id FROM access_keys WHERE kind='service' AND service_organization_id=? ORDER BY created_at DESC,id LIMIT 200", org.ID)
+	keys, err := s.listAccessKeys(c.Request().Context(), "SELECT id FROM platform.access_keys WHERE kind='service' AND service_organization_id=$1 ORDER BY created_at DESC,id LIMIT 200", org.ID)
 	if err != nil {
 		return keyError(c, err)
 	}
@@ -475,7 +451,7 @@ func (s *Service) serviceKeys(c echo.Context) error {
 	views := []serviceKeyView{}
 	for _, key := range keys {
 		var last sql.NullString
-		if err := s.auth.store.db.QueryRowContext(c.Request().Context(), "SELECT MAX(last_used_at) FROM access_key_organizations WHERE key_id=? AND organization_id=?", key.ID, org.ID).Scan(&last); err != nil {
+		if err := s.auth.store.db.QueryRowContext(c.Request().Context(), "SELECT MAX(last_used_at) FROM platform.access_key_organizations WHERE key_id=$1 AND organization_id=$2", key.ID, org.ID).Scan(&last); err != nil {
 			return keyError(c, err)
 		}
 		view := serviceKeyView{accessKey: key}
@@ -498,7 +474,7 @@ func (s *Service) revokeServiceKey(c echo.Context) error {
 	if err != nil {
 		return keyError(c, err)
 	}
-	result, err := s.auth.store.db.ExecContext(c.Request().Context(), "UPDATE access_keys SET revoked_at=COALESCE(revoked_at,?) WHERE id=? AND kind='service' AND service_organization_id=?", formatTime(s.config.now()), c.Param("key"), org.ID)
+	result, err := s.auth.store.db.ExecContext(c.Request().Context(), "UPDATE platform.access_keys SET revoked_at=COALESCE(revoked_at,$1) WHERE id=$2 AND kind='service' AND service_organization_id=$3", formatTime(s.config.Now()), c.Param("key"), org.ID)
 	if err != nil {
 		return keyError(c, err)
 	}
@@ -542,7 +518,7 @@ func (s *Service) organizationKeyPolicy(c echo.Context) error {
 		if input.Policy != "allowed" && input.Policy != "approval" && input.Policy != "blocked" {
 			return c.NoContent(http.StatusUnprocessableEntity)
 		}
-		_, err = s.auth.store.db.ExecContext(c.Request().Context(), "INSERT INTO organization_key_policy(organization_id,personal_keys) VALUES(?,?) ON CONFLICT(organization_id) DO UPDATE SET personal_keys=excluded.personal_keys", org.ID, input.Policy)
+		_, err = s.auth.store.db.ExecContext(c.Request().Context(), "INSERT INTO platform.organization_key_policy(organization_id,personal_keys) VALUES($1,$2) ON CONFLICT(organization_id) DO UPDATE SET personal_keys=excluded.personal_keys", org.ID, input.Policy)
 		if err != nil {
 			return keyError(c, err)
 		}
@@ -577,15 +553,7 @@ func (s *Service) organizationKeys(c echo.Context) error {
 			owners = append(owners, member.UserID)
 		}
 	}
-	encoded, err := json.Marshal(owners)
-	if err != nil {
-		return keyError(c, err)
-	}
-	keys, err := s.listAccessKeys(ctx, `SELECT id FROM access_keys INDEXED BY access_keys_owner
-		WHERE owner_subject IN (SELECT value FROM json_each(?)) AND kind='personal'
-		AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at>?) AND id>?
-		AND (access_context='global' OR EXISTS (SELECT 1 FROM json_each(organizations_json) WHERE json_extract(value,'$.organization_id')=?))
-		ORDER BY id LIMIT 51`, string(encoded), formatTime(s.config.now()), cursor, org.ID)
+	keys, err := s.listAccessKeys(ctx, `SELECT id FROM platform.access_keys WHERE owner_subject = ANY($1) AND kind='personal' AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at>$2) AND id>$3 AND (access_context='global' OR EXISTS(SELECT 1 FROM platform.access_key_organizations o WHERE o.key_id=platform.access_keys.id AND o.organization_id=$4 AND o.selected)) ORDER BY id LIMIT 51`, owners, formatTime(s.config.Now()), cursor, org.ID)
 	if err != nil {
 		return keyError(c, err)
 	}
@@ -618,7 +586,7 @@ func (s *Service) organizationKeys(c echo.Context) error {
 	}{result, nextCursor})
 }
 
-func (s *Service) blockOrganizationKey(c echo.Context) error {
+func (s *Service) blockOrganizationKey(c echo.Context) (resultErr error) {
 	session, err := s.accountKeySession(c)
 	if err != nil {
 		return keyError(c, err)
@@ -643,39 +611,7 @@ func (s *Service) blockOrganizationKey(c echo.Context) error {
 	if len(input.ProjectID) > 256 {
 		return c.NoContent(http.StatusBadRequest)
 	}
-	tx, err := s.auth.store.db.BeginTx(c.Request().Context(), nil)
-	if err != nil {
-		return keyError(c, err)
-	}
-	defer tx.Rollback()
-	if _, err := tx.ExecContext(c.Request().Context(), "INSERT INTO access_key_organizations(key_id,organization_id) VALUES(?,?) ON CONFLICT DO NOTHING", k.ID, org.ID); err != nil {
-		return keyError(c, err)
-	}
-	var raw string
-	if err := tx.QueryRowContext(c.Request().Context(), "SELECT blocked_projects_json FROM access_key_organizations WHERE key_id=? AND organization_id=?", k.ID, org.ID).Scan(&raw); err != nil {
-		return keyError(c, err)
-	}
-	var projects []string
-	if err := json.Unmarshal([]byte(raw), &projects); err != nil {
-		return keyError(c, err)
-	}
-	if input.ProjectID != "" && !slices.Contains(projects, input.ProjectID) {
-		projects = append(projects, input.ProjectID)
-	}
-	if len(projects) > 200 {
-		return c.NoContent(http.StatusUnprocessableEntity)
-	}
-	encoded, err := json.Marshal(projects)
-	if err != nil {
-		return keyError(c, err)
-	}
-	if _, err := tx.ExecContext(c.Request().Context(), "UPDATE access_key_organizations SET blocked=CASE WHEN ?='' THEN 1 ELSE blocked END,blocked_projects_json=? WHERE key_id=? AND organization_id=?", input.ProjectID, string(encoded), k.ID, org.ID); err != nil {
-		return keyError(c, err)
-	}
-	if _, err := tx.ExecContext(c.Request().Context(), "INSERT INTO access_key_notifications(owner_subject,key_id,organization_id,project_id,created_at) VALUES(?,?,?,?,?)", k.Owner, k.ID, org.ID, input.ProjectID, formatTime(s.config.now())); err != nil {
-		return keyError(c, err)
-	}
-	if err := tx.Commit(); err != nil {
+	if err := s.auth.store.db.postgres.BlockKey(c.Request().Context(), tracker.OrganizationID(org.ID), k.ID, tracker.ProjectID(input.ProjectID)); err != nil {
 		return keyError(c, err)
 	}
 	if err := s.keyAudit(c.Request().Context(), org, k.ID, session.Subject, "personal_key_blocked"); err != nil {
@@ -684,16 +620,16 @@ func (s *Service) blockOrganizationKey(c echo.Context) error {
 	return c.NoContent(http.StatusNoContent)
 }
 
-func (s *Service) keyNotifications(c echo.Context) error {
+func (s *Service) keyNotifications(c echo.Context) (resultErr error) {
 	session, err := s.accountKeySession(c)
 	if err != nil {
 		return keyError(c, err)
 	}
-	rows, err := s.auth.store.db.QueryContext(c.Request().Context(), "SELECT key_id,organization_id,project_id,created_at FROM access_key_notifications WHERE owner_subject=? ORDER BY id DESC LIMIT 200", session.Subject)
+	rows, err := s.auth.store.db.QueryContext(c.Request().Context(), "SELECT key_id,organization_id,project_id,created_at FROM platform.access_key_notifications WHERE owner_subject=$1 ORDER BY id DESC LIMIT 200", session.Subject)
 	if err != nil {
 		return keyError(c, err)
 	}
-	defer rows.Close()
+	defer closeEntryRows(rows, &resultErr)
 	type notice struct {
 		KeyID          string `json:"key_id"`
 		OrganizationID string `json:"organization_id"`

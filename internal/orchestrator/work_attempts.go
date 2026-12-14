@@ -27,6 +27,7 @@ const (
 	maxRecentWorkAttemptSnapshots   = 50
 	maxRecentSchedulerDecisions     = 500
 	workAttemptErrorRunner          = "runner_error"
+	workAttemptErrorIssue           = "issue_failure"
 	workAttemptErrorInterrupted     = "runner_interrupted"
 	workAttemptErrorPostPushCommand = "post_push_command_failure"
 	workAttemptErrorWorkspace       = "workspace_preparation"
@@ -39,7 +40,6 @@ func (o *Orchestrator) recoverDurableWorkAttempts(ctx context.Context, state *St
 	if o == nil || o.workAttempts == nil {
 		return
 	}
-	o.recoverLocalAdmissions(ctx, state)
 	projectID := strings.TrimSpace(o.cfg.Project.ID)
 	if projectID == "" {
 		return
@@ -503,7 +503,7 @@ func (o *Orchestrator) heartbeatRunningWorkAttempts(ctx context.Context, state *
 			continue
 		}
 		heartbeat := o.runningWorkAttemptHeartbeat(state, running, now)
-		if err := recordWorkAttemptHeartbeat(ctx, o.workAttempts, heartbeat); err != nil {
+		if err := o.workAttempts.RecordWorkAttemptHeartbeat(ctx, heartbeat); err != nil {
 			if o.logger != nil {
 				o.logger.Warn("work attempt heartbeat failed", "attempt_id", running.WorkAttemptID, "issue_id", issueID, "error", err)
 			}
@@ -1013,14 +1013,6 @@ func (o *Orchestrator) capacitySnapshotJSON(state *State, issue connector.Issue)
 		snapshot["pressure_constrained_since"] = constraint.constrainedAt
 		snapshot["pressure_constrained_for_ms"] = constraint.constrainedFor.Milliseconds()
 	}
-	if state != nil && state.FailureBreaker.Active() {
-		snapshot["project_failure_breaker"] = map[string]any{
-			"class":           state.FailureBreaker.Class,
-			"count":           state.FailureBreaker.Count,
-			"resume_at":       state.FailureBreaker.ResumeAt,
-			"canary_issue_id": state.FailureBreaker.CanaryIssueID,
-		}
-	}
 	return marshalWorkAttemptJSON(snapshot)
 }
 
@@ -1097,9 +1089,6 @@ func workAttemptWorkerType(issue connector.Issue, mode string) string {
 	if mergeWorkerIssue(issue) {
 		return "merge"
 	}
-	if strings.TrimSpace(mode) == runpkg.RunModePlan {
-		return "planner"
-	}
 	return "agent"
 }
 
@@ -1119,9 +1108,6 @@ func runningWorkAttemptPhase(running Running, state *State) string {
 	}
 	if mergeWorkerIssue(running.Issue) {
 		return "merging"
-	}
-	if strings.TrimSpace(running.Mode) == runpkg.RunModePlan {
-		return "reviewing"
 	}
 	text := strings.ToLower(strings.TrimSpace(running.LastEvent + " " + running.LastMessage))
 	message := strings.TrimRight(strings.ToLower(strings.TrimSpace(running.LastMessage)), ".:;") + " "
@@ -1172,8 +1158,6 @@ func runningWorkAttemptNextAction(running Running, phase string) string {
 		return "wait for CI"
 	case "merging":
 		return "continue merge worker"
-	case "reviewing":
-		return "continue plan review"
 	default:
 		return "continue worker"
 	}
@@ -1216,7 +1200,7 @@ func runningWorkAttemptMetadataJSON(running Running, metadata map[string]any) st
 	if running.Cancellation != nil {
 		out["cancellation"] = running.Cancellation
 	}
-	if strings.TrimSpace(running.Mode) == runpkg.RunModeImplement || running.CompletionSourceStart.PRDiffFingerprint != "" {
+	if strings.TrimSpace(running.Mode) == runpkg.RunModeImplement || running.CompletionSourceStart.PRDiffFingerprint != "" || running.CompletionSourceStart.Captured {
 		out[completionSourceStartMetadataKey] = running.CompletionSourceStart
 	}
 	for key, value := range metadata {
@@ -1275,7 +1259,9 @@ func terminalStateForRun(err error, finalState string) store.WorkAttemptTerminal
 		return store.WorkAttemptTerminalSuccess
 	case errors.Is(err, context.Canceled), errors.Is(err, runpkg.ErrNativeRecoveryRequired):
 		return store.WorkAttemptTerminalCancelled
-	case errors.Is(err, context.DeadlineExceeded):
+	case errors.Is(err, runpkg.ErrSessionMemoryCeilingExceeded):
+		return store.WorkAttemptTerminalMemoryCeiling
+	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, runpkg.ErrSessionDurationExceeded):
 		return store.WorkAttemptTerminalTimedOut
 	default:
 		return store.WorkAttemptTerminalFailure
@@ -1283,6 +1269,12 @@ func terminalStateForRun(err error, finalState string) store.WorkAttemptTerminal
 }
 
 func runnerWorkAttemptErrorClass(err error) string {
+	if decision, ok := runpkg.FailureDecision(err); ok {
+		if decision.Outcome == "instance" {
+			return workAttemptErrorWorkspace
+		}
+		return workAttemptErrorIssue
+	}
 	if errors.Is(err, runpkg.ErrNativeRecoveryRequired) {
 		return workAttemptErrorWorkspace
 	}
@@ -1290,7 +1282,7 @@ func runnerWorkAttemptErrorClass(err error) string {
 	if errors.As(err, &deliverableErr) && deliverableErr != nil && deliverableErr.OperationClass == "post_push" {
 		return workAttemptErrorPostPushCommand
 	}
-	if errors.Is(err, runpkg.ErrWorkerProcessReap) || errors.Is(err, runpkg.ErrWorkspacePreparation) || err != nil && strings.HasPrefix(err.Error(), "workspace diff stat: git add intent to add: git ") {
+	if errors.Is(err, runpkg.ErrWorkerProcessReap) || errors.Is(err, runpkg.ErrWorkspacePreparation) {
 		return workAttemptErrorWorkspace
 	}
 	var statusCarrier interface {

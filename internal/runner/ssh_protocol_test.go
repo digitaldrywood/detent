@@ -7,22 +7,28 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
-
+	"testing/synctest"
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/artifact"
 	"github.com/digitaldrywood/detent/internal/backendcapacity"
 	"github.com/digitaldrywood/detent/internal/compute"
 	"github.com/digitaldrywood/detent/internal/config"
+	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/connector/github"
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/procgroup"
+	"github.com/digitaldrywood/detent/internal/runtimeoutput"
 	"github.com/digitaldrywood/detent/internal/shell"
 	"github.com/digitaldrywood/detent/internal/store"
+	"github.com/digitaldrywood/detent/internal/testenv"
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workspace"
 )
@@ -43,6 +49,7 @@ func TestSSHErrorRoundTrip(t *testing.T) {
 			return err.Error() == "setup: "+ErrWorkspacePreparation.Error()
 		}},
 		{"not found", store.ErrNotFound, store.ErrNotFound, nil},
+		{"unsupported phase receipts", ErrPhaseReceiptsUnsupported, ErrPhaseReceiptsUnsupported, nil},
 		{"superseded Change source", ErrChangeSourceVersionSuperseded, ErrChangeSourceVersionSuperseded, nil},
 		{"superseded Change source identities", fmt.Errorf("%w (Change %q, selected version %q, current version %q)", ErrChangeSourceVersionSuperseded, "change_example", "version_selected", "version_current"), ErrChangeSourceVersionSuperseded, func(err error) bool {
 			return strings.Contains(err.Error(), `Change "change_example", selected version "version_selected", current version "version_current"`)
@@ -101,6 +108,198 @@ func TestSSHErrorRoundTrip(t *testing.T) {
 			if test.check != nil && !test.check(got) {
 				t.Fatalf("lost structured error: %T %v", got, got)
 			}
+		})
+	}
+}
+
+type sshTestWriter func([]byte) (int, error)
+
+func (write sshTestWriter) Write(data []byte) (int, error) { return write(data) }
+
+type sshDeadlineObservedContext struct {
+	context.Context
+	observed chan struct{}
+}
+
+func (ctx sshDeadlineObservedContext) Deadline() (time.Time, bool) {
+	select {
+	case ctx.observed <- struct{}{}:
+	default:
+	}
+	return ctx.Context.Deadline()
+}
+
+func TestSSHCheckpointLeavesWriterQueueOnCancellation(t *testing.T) {
+	t.Parallel()
+	a, b := net.Pipe()
+	defer a.Close()
+	defer b.Close()
+	writing, release := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	var writes atomic.Int32
+	writer := sshTestWriter(func(data []byte) (int, error) {
+		if writes.Add(1) == 1 {
+			close(writing)
+			<-release
+		}
+		return a.Write(data)
+	})
+	central := NewSSHPeer(t.Context(), a, writer, nil)
+	defer central.Close()
+	worker := NewSSHPeer(t.Context(), b, b, func(context.Context, string, []json.RawMessage) (any, error) {
+		return nil, nil
+	})
+	defer worker.Close()
+
+	first := make(chan error, 1)
+	go func() { first <- central.Call(t.Context(), "hold_writer", nil) }()
+	<-writing
+
+	budget, stop := context.WithTimeout(t.Context(), time.Minute)
+	defer stop()
+	ctx, cancel := context.WithCancelCause(budget)
+	defer cancel(nil)
+	queued := make(chan error, 1)
+	observed := make(chan struct{}, 1)
+	go func() {
+		queued <- (&sshExecution{peer: central}).Checkpoint(sshDeadlineObservedContext{ctx, observed}, tracker.NativeCheckpoint{})
+	}()
+	<-observed
+	want := errors.New("checkpoint cancelled while queued")
+	cancel(want)
+
+	select {
+	case err := <-queued:
+		if !errors.Is(err, want) {
+			t.Errorf("queued checkpoint error = %v, want %v", err, want)
+		}
+	case <-time.After(3 * time.Second):
+		t.Error("checkpoint remained queued after its context ended")
+		unblock()
+		<-queued
+	}
+	unblock()
+	if err := <-first; err != nil {
+		t.Fatal(err)
+	}
+	if got := writes.Load(); got != 1 {
+		t.Fatalf("SSH writer received %d frames, want the original frame only", got)
+	}
+}
+
+func TestSSHCheckpointReceiverRejectsExpiredRequest(t *testing.T) {
+	t.Parallel()
+	for _, method := range []string{"execution.Validate", "execution.Checkpoint", "execution.ObserveRuntime"} {
+		t.Run(method, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				a, b := net.Pipe()
+				defer a.Close()
+				defer b.Close()
+				ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+				defer cancel()
+				writer := sshTestWriter(func(data []byte) (int, error) {
+					<-ctx.Done()
+					return a.Write(data)
+				})
+				received := make(chan string, 1)
+				worker := NewSSHPeer(t.Context(), a, writer, nil)
+				defer worker.Close()
+				owner := NewSSHPeer(t.Context(), b, b, func(_ context.Context, method string, _ []json.RawMessage) (any, error) {
+					received <- method
+					return nil, nil
+				})
+				defer owner.Close()
+
+				if err := worker.Call(ctx, method, nil); !errors.Is(err, context.DeadlineExceeded) {
+					t.Errorf("expired request error = %v, want deadline exceeded", err)
+				}
+				synctest.Wait()
+				select {
+				case method := <-received:
+					t.Errorf("receiver handled expired %q", method)
+				default:
+				}
+			})
+		})
+	}
+}
+
+func TestSSHCheckpointDeadlineReachesSource(t *testing.T) {
+	t.Parallel()
+	for _, sourceMethod := range []string{"source.diff", "source.change"} {
+		t.Run(sourceMethod, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				a, b := net.Pipe()
+				defer a.Close()
+				defer b.Close()
+				ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+				defer cancel()
+				wantDeadline, _ := ctx.Deadline()
+				sourceDone := make(chan error, 1)
+				delayed := func(conn net.Conn) sshTestWriter {
+					return func(data []byte) (int, error) {
+						var frame sshMessage
+						if err := json.Unmarshal(data, &frame); err != nil {
+							return 0, err
+						}
+						if frame.Method != "" {
+							<-time.After(time.Second)
+						}
+						return conn.Write(data)
+					}
+				}
+				var owner *SSHPeer
+				owner = NewSSHPeer(t.Context(), a, delayed(a), func(ctx context.Context, method string, _ []json.RawMessage) (any, error) {
+					if got, _ := ctx.Deadline(); !got.Equal(wantDeadline) {
+						return nil, fmt.Errorf("%s deadline = %v, want %v", method, got, wantDeadline)
+					}
+					switch method {
+					case "execution.Validate":
+						return nil, nil
+					case "execution.Checkpoint":
+						return nil, owner.Call(ctx, sourceMethod, nil)
+					default:
+						return nil, fmt.Errorf("unexpected owner method %q", method)
+					}
+				})
+				defer owner.Close()
+				child := NewSSHPeer(t.Context(), b, delayed(b), func(ctx context.Context, method string, _ []json.RawMessage) (any, error) {
+					if method != sourceMethod {
+						return nil, fmt.Errorf("unexpected source method %q", method)
+					}
+					if got, _ := ctx.Deadline(); !got.Equal(wantDeadline) {
+						return nil, fmt.Errorf("checkpoint source deadline = %v, want %v", got, wantDeadline)
+					}
+					<-ctx.Done()
+					sourceDone <- context.Cause(ctx)
+					return nil, context.Cause(ctx)
+				})
+				defer child.Close()
+
+				execution := &sshExecution{peer: child}
+				if err := execution.Validate(ctx); err != nil {
+					t.Errorf("checkpoint validation: %v", err)
+				}
+				if err := recordExecutionCheckpoint(ctx, execution, tracker.NativeCheckpoint{}); !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("checkpoint error = %v, want deadline exceeded", err)
+				} else {
+					wireErr := NewSSHRunResponse(RunResult{}, err).Err()
+					var cause *CancellationCause
+					if !errors.Is(wireErr, context.DeadlineExceeded) || !errors.As(wireErr, &cause) || cause.Source != "runner.checkpoint" {
+						t.Fatalf("worker response lost checkpoint cancellation: %v", wireErr)
+					}
+				}
+				synctest.Wait()
+				select {
+				case err := <-sourceDone:
+					if !errors.Is(err, context.DeadlineExceeded) {
+						t.Fatalf("checkpoint source error = %v, want deadline exceeded", err)
+					}
+				default:
+					t.Fatal("checkpoint source outlived its deadline")
+				}
+			})
 		})
 	}
 }
@@ -200,9 +399,55 @@ func TestSSHPeerConcurrentCallbacksAndDisconnect(t *testing.T) {
 		return identity, nil
 	})
 	var privateOwner sync.Mutex
-	for _, mode := range []string{"confirmed", "nested callback", "retained branch", "wrong head", "wrong base", "wrong repository", "wrong branch", "wrong version", "stale invocation", "merge", "cancelled", "lost authority", "ambiguous", "disconnect"} {
+	for _, mode := range []string{"pending empty", "pending previous", "invalid state", "invalid kind", "expected PR", "expected confirmed", "effect head", "effect branch", "effect repository", "effect base", "confirmed", "nested callback", "retained branch", "wrong head", "wrong base", "wrong repository", "wrong branch", "wrong expected ref", "wrong version", "stale invocation", "merge", "cancelled", "lost authority", "ambiguous", "disconnect"} {
 		t.Run("publication/"+mode, func(t *testing.T) {
-			identity.Branch = "detent/rework"
+			identity = workspace.GitHubPublication{Repository: version.Repository, HeadSHA: version.HeadSHA, Branch: "detent/rework", BaseRef: "develop"}
+			pending := strings.HasPrefix(mode, "pending ")
+			checkpointErr := errors.New("checkpoint stored; publication interrupted")
+			expected := ""
+			var producer func(context.Context, tracker.ChangeVersion, workspace.LandOptions) (workspace.GitHubPublication, error)
+			if pending {
+				source := initRunnerSourceRepo(t)
+				previous := strings.TrimSpace(runRunnerGit(t, source, "rev-parse", "HEAD"))
+				remoteDir := filepath.Join(t.TempDir(), "remote.git")
+				runRunnerGit(t, source, "init", "--bare", remoteDir)
+				runRunnerGit(t, remoteDir, "symbolic-ref", "HEAD", "refs/heads/develop")
+				runRunnerGit(t, source, "remote", "add", "origin", remoteDir)
+				testenv.UseGitHubFixtureRemote(t, source, remoteDir, identity.Repository)
+				runRunnerGit(t, source, "push", "origin", "HEAD:refs/heads/develop")
+				local, err := workspace.NewLocalGit(workspace.LocalGitOptions{Root: filepath.Join(t.TempDir(), "workspaces"), SourceRoot: source, AutoBranch: true})
+				if err != nil {
+					t.Fatal(err)
+				}
+				issue := workspace.Issue{ProjectID: "prj_example", ID: "wi_example", Identifier: "prj_example#1", BranchName: identity.Branch}
+				info, err := local.Create(t.Context(), issue)
+				if err != nil {
+					t.Fatal(err)
+				}
+				runRunnerGit(t, info.Path, "-c", "user.name=Test User", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", "immutable source")
+				version.HeadSHA = strings.TrimSpace(runRunnerGit(t, info.Path, "rev-parse", "HEAD"))
+				identity.HeadSHA = version.HeadSHA
+				if mode == "pending previous" {
+					expected = previous
+					runRunnerGit(t, source, "push", "origin", previous+":refs/heads/"+identity.Branch)
+				}
+				client, err := github.NewClient(github.ClientConfig{TokenSource: github.StaticTokenSource("test"), HTTPClient: &http.Client{Transport: nativeExecutionTransport(func(req *http.Request) (*http.Response, error) {
+					if req.Method != http.MethodGet || req.URL.Path != "/repos/example/repo/pulls" {
+						return nil, fmt.Errorf("unexpected publication request: %s %s", req.Method, req.URL.Path)
+					}
+					return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("[]"))}, nil
+				})}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				producer = func(ctx context.Context, received tracker.ChangeVersion, opts workspace.LandOptions) (workspace.GitHubPublication, error) {
+					if received.ID != version.ID || received.HeadSHA != version.HeadSHA {
+						return workspace.GitHubPublication{}, errors.New("retry changed version")
+					}
+					opts.GitHubClient, opts.PublicationRepository = client, remoteDir
+					return local.PrepareGitHubPublication(ctx, info, issue, opts)
+				}
+			}
 			if mode == "retained branch" {
 				identity.Branch = "manual/recovery"
 			}
@@ -221,6 +466,14 @@ func TestSSHPeerConcurrentCallbacksAndDisconnect(t *testing.T) {
 				return nil
 			}, PublicationEffect: func(_ context.Context, kind, state string, value workspace.GitHubPublication) error {
 				effects.Add(1)
+				if pending {
+					want := identity
+					want.ExpectedHeadSHA = expected
+					if kind != "git_push" || state != "pending" || value != want {
+						t.Errorf("pending checkpoint changed: %s %s %+v; want %+v", kind, state, value, want)
+					}
+					return checkpointErr
+				}
 				if mode == "nested callback" {
 					var result int
 					if err := central.Call(ctx, "nested", &result); err != nil {
@@ -247,6 +500,9 @@ func TestSSHPeerConcurrentCallbacksAndDisconnect(t *testing.T) {
 				if mode == "retained branch" && (opts.External == nil || opts.External.ID != "7" || opts.ExternalHeadSHA != strings.Repeat("b", 40) || len(opts.PublicationPushes) != 1 || opts.PublicationPushes[0] != pushed) {
 					return workspace.GitHubPublication{}, errors.New("publication forwarding lost the retained PR identity")
 				}
+				if producer != nil {
+					return producer(ctx, received, opts)
+				}
 				if mode == "cancelled" {
 					cancel()
 				}
@@ -271,12 +527,42 @@ func TestSSHPeerConcurrentCallbacksAndDisconnect(t *testing.T) {
 						target.Branch += "-other"
 					case "wrong base":
 						target.BaseRef = "main"
+					case "wrong expected ref":
+						target.ExpectedHeadSHA = strings.Repeat("b", 40)
 					case "wrong version":
 						versionID = "replaced"
 					case "stale invocation":
 						id++
 					}
 					return workspace.GitHubPublication{}, remote.Call(ctx, "publication.effect", nil, id, versionID, target, "git_push", "pending", target)
+				}
+				if mode == "invalid state" || mode == "invalid kind" || strings.HasPrefix(mode, "expected ") || strings.HasPrefix(mode, "effect ") {
+					result := identity
+					kind, state := "git_push", "pending"
+					if strings.HasPrefix(mode, "effect ") {
+						result.ExpectedHeadSHA = strings.Repeat("b", 40)
+					}
+					switch mode {
+					case "invalid state":
+						state = "invalid"
+					case "invalid kind":
+						kind = "invalid"
+					case "expected PR":
+						kind = "pr_create"
+						result.ExpectedHeadSHA = strings.Repeat("b", 40)
+					case "expected confirmed":
+						state = "confirmed"
+						result.ExpectedHeadSHA = strings.Repeat("b", 40)
+					case "effect head":
+						result.HeadSHA = strings.Repeat("b", 40)
+					case "effect branch":
+						result.Branch += "-other"
+					case "effect repository":
+						result.Repository += "-other"
+					case "effect base":
+						result.BaseRef = "main"
+					}
+					return workspace.GitHubPublication{}, opts.PublicationEffect(ctx, kind, state, result)
 				}
 				if err := opts.PublicationEffect(ctx, "git_push", "confirmed", identity); err != nil {
 					return workspace.GitHubPublication{}, err
@@ -297,7 +583,18 @@ func TestSSHPeerConcurrentCallbacksAndDisconnect(t *testing.T) {
 			privateOwner.Lock()
 			result, err := publicationOwner.publicationSource(ctx, version, opts)
 			privateOwner.Unlock()
-			if mode == "confirmed" || mode == "nested callback" || mode == "retained branch" {
+			if pending {
+				if err == nil || !strings.Contains(err.Error(), checkpointErr.Error()) || effects.Load() != 1 {
+					t.Fatalf("pending checkpoint refused: effects=%d error=%v", effects.Load(), err)
+				}
+				firstInvocation := invocation.Load()
+				privateOwner.Lock()
+				_, err = publicationOwner.publicationSource(ctx, version, opts)
+				privateOwner.Unlock()
+				if err == nil || !strings.Contains(err.Error(), checkpointErr.Error()) || effects.Load() != 2 || invocation.Load() == firstInvocation {
+					t.Fatalf("checkpoint retry changed source or operation: effects=%d error=%v", effects.Load(), err)
+				}
+			} else if mode == "confirmed" || mode == "nested callback" || mode == "retained branch" {
 				if err != nil || result.External.ID != "7" || effects.Load() != 2 {
 					t.Fatalf("SSH held publication=%s effects=%d error=%v", result.External.ID, effects.Load(), err)
 				}
@@ -341,6 +638,199 @@ func TestSSHCallbackDoesNotPublishRemotePID(t *testing.T) {
 	}
 	if _, ok := any(SSHSessionStore{}).(sessionWorkerProcessReaper); ok {
 		t.Fatal("remote store exposes the local process registry")
+	}
+
+	t.Run("combined process lifecycle", func(t *testing.T) {
+		sessions := &fakeSessionStore{sessionID: 77}
+		r := &Runner{store: sessions}
+		remote, local, other := r.SSHRunCallbacks(RunRequest{}), r.LocalRunCallbacks(RunRequest{}), r.LocalRunCallbacks(RunRequest{})
+		call := func(callbacks *SSHCallbacks, method string, values ...any) error {
+			t.Helper()
+			args := make([]json.RawMessage, len(values))
+			for i, value := range values {
+				raw, err := json.Marshal(value)
+				if err != nil {
+					t.Fatal(err)
+				}
+				args[i] = raw
+			}
+			_, err := callbacks.Handle(t.Context(), method, args)
+			return err
+		}
+		root, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		start := store.SessionStart{Worker: &store.WorkerProcessRegistration{
+			WorkerProcessIdentity: store.WorkerProcessIdentity{PID: 12345},
+			CleanupRoot:           root, CleanupPath: filepath.Join(root, "scratch"),
+		}}
+		finish := store.SessionFinish{Reap: &store.WorkerProcessReap{Outcome: "already_exited"}}
+		const launchKey = "00000000-0000-4000-8000-000000000001"
+		for _, test := range []struct {
+			name      string
+			callbacks *SSHCallbacks
+			method    string
+			values    []any
+		}{
+			{"remote generic registration", remote, "store.StartSession", []any{start}},
+			{"remote generic reap", remote, "store.FinishSession", []any{int64(77), finish}},
+			{"local generic registration", local, "store.StartSession", []any{start}},
+			{"local generic reap", local, "store.FinishSession", []any{int64(77), finish}},
+			{"remote local registration", remote, "local.start", []any{start, launchKey}},
+			{"remote local reap", remote, "local.finish", []any{int64(77), finish}},
+		} {
+			t.Run(test.name, func(t *testing.T) {
+				if err := call(test.callbacks, test.method, test.values...); err == nil {
+					t.Errorf("accepted process payload via %s", test.method)
+				}
+			})
+		}
+		escaped := start
+		worker := *start.Worker
+		worker.CleanupPath = filepath.Join(t.TempDir(), "scratch")
+		escaped.Worker = &worker
+		if err := call(local, "local.start", escaped, launchKey); err == nil || sessions.startCalls != 0 || sessions.finishCalls != 0 {
+			t.Fatalf("rejected payload reached session store: starts=%d finishes=%d cleanup error=%v", sessions.startCalls, sessions.finishCalls, err)
+		}
+
+		a, b := net.Pipe()
+		controller := NewSSHPeer(t.Context(), a, a, local.Handle)
+		client := NewSSHPeer(t.Context(), b, b, nil)
+		t.Cleanup(func() {
+			a.Close()
+			b.Close()
+			<-controller.Context().Done()
+			<-client.Context().Done()
+		})
+		workerStore := LocalSessionStore{SSHSessionStore: SSHSessionStore{Peer: client}, Combined: true}
+		id, err := workerStore.StartSession(t.Context(), start)
+		if err != nil || id != 77 || sessions.startCalls != 1 || sessions.started.Worker == nil || sessions.started.Worker.CleanupRoot != root {
+			t.Fatalf("local registration failed: id=%d calls=%d error=%v", id, sessions.startCalls, err)
+		}
+		if err := call(other, "local.finish", id, finish); err == nil {
+			t.Fatal("another local channel reaped the session")
+		}
+		if err := workerStore.FinishSession(t.Context(), id, finish); err != nil || sessions.finishCalls != 1 || sessions.finished.Reap == nil {
+			t.Fatalf("local reap failed: calls=%d error=%v", sessions.finishCalls, err)
+		}
+		if err := call(local, "local.finish", id, finish); err == nil {
+			t.Fatal("closed local session retained process ownership")
+		}
+
+		sessions.sessionID, sessions.startErr = 78, context.DeadlineExceeded
+		recovered, err := workerStore.StartSession(t.Context(), start)
+		if recovered != 78 || !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("local launch did not receive the recovered ID and failure: id=%d error=%v", recovered, err)
+		}
+		if err := workerStore.FinishSession(t.Context(), recovered, finish); err != nil || sessions.finishCalls != 2 {
+			t.Fatalf("recovering channel could not reap its refused worker: calls=%d error=%v", sessions.finishCalls, err)
+		}
+	})
+}
+
+func TestSSHDisconnectKeepsLatestSessionObservation(t *testing.T) {
+	sessions := &fakeSessionStore{sessionID: 41}
+	callbacks := (&Runner{store: sessions}).SSHRunCallbacks(RunRequest{})
+	args, err := json.Marshal(store.SessionStart{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := callbacks.Handle(t.Context(), "store.StartSession", []json.RawMessage{args}); err != nil {
+		t.Fatal(err)
+	}
+	at := time.Unix(200, 0).UTC()
+	request := RunRequest{Admission: &AdmissionRequest{}, OnUsageUpdate: func(update UsageUpdate) error {
+		if update.SessionID == update.ProviderThreadID {
+			t.Fatalf("usage failed to distinguish session and thread: %+v", update)
+		}
+		data, err := json.Marshal(update)
+		if err != nil {
+			return err
+		}
+		_, err = callbacks.Handle(t.Context(), "usage", []json.RawMessage{data})
+		return err
+	}}
+	r := &Runner{}
+	for _, observation := range []struct {
+		thread string
+		at     time.Time
+		tokens int64
+	}{
+		{"current", at, 73},
+		{"stale", at.Add(-time.Second), 12},
+	} {
+		progress := newAgentRunProgress(runtimeoutput.Policy{}, "", 1)
+		progress.apply(AgentUpdate{Type: AgentUpdateTurnStarted, ThreadID: observation.thread, TurnID: "turn-2"}, observation.at)
+		if err := r.publishRunUpdate(t.Context(), request, workspace.Info{}, workspace.Issue{}, progress,
+			RunResult{Tokens: TokenTotals{TotalTokens: observation.tokens}}, observation.at, observation.at, 41, false, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := callbacks.Finish(t.Context(), at.Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if sessions.finishCalls != 1 || sessions.finished.ProviderThreadID != "current" || sessions.finished.TotalTokens != 73 || sessions.finished.Turns != 2 {
+		t.Fatalf("disconnect finalization = %+v", sessions.finished)
+	}
+}
+
+func TestSSHWorkerSessionFinalizationReachesOwner(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name      string
+		callbacks func(*Runner) *SSHCallbacks
+		worker    func(*SSHPeer) SessionStore
+	}{
+		{
+			name:      "remote",
+			callbacks: func(run *Runner) *SSHCallbacks { return run.SSHRunCallbacks(RunRequest{}) },
+			worker:    func(peer *SSHPeer) SessionStore { return SSHSessionStore{Peer: peer} },
+		},
+		{
+			name:      "local",
+			callbacks: func(run *Runner) *SSHCallbacks { return run.LocalRunCallbacks(RunRequest{}) },
+			worker: func(peer *SSHPeer) SessionStore {
+				return LocalSessionStore{SSHSessionStore: SSHSessionStore{Peer: peer}}
+			},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			sessions := &fakeSessionStore{sessionID: 41}
+			callbacks := test.callbacks(&Runner{store: sessions})
+			left, right := net.Pipe()
+			central := NewSSHPeer(t.Context(), left, left, callbacks.Handle)
+			remote := NewSSHPeer(t.Context(), right, right, nil)
+			t.Cleanup(func() {
+				central.Close()
+				remote.Close()
+				left.Close()
+				right.Close()
+			})
+			worker := &Runner{store: test.worker(remote), projectID: "project"}
+			id, err := worker.store.StartSession(t.Context(), store.SessionStart{AgentRole: string(RoleValidator)})
+			if err != nil || id != 41 {
+				t.Fatalf("start validator session = %d, %v", id, err)
+			}
+			finishedAt := time.Unix(200, 0).UTC()
+			finalization := worker.sessionFinalization(t.Context(), id, connector.Issue{ID: "issue", Identifier: "owner/repository#1"}, time.Unix(100, 0).UTC(), finishedAt, RunResult{Tokens: TokenTotals{TotalTokens: 73}}, "example-model", "codex", 1, AgentTurnResult{ThreadID: "thread"}, 0)
+			if finalization.Phase == nil {
+				t.Fatal("worker session store dropped the agent phase owner")
+			}
+			if err := worker.reconcileSessionFinalization(t.Context(), nil, id, finalization); err != nil {
+				t.Fatalf("worker validator finalization did not reach the owner: %v", err)
+			}
+			if sessions.finishCalls != 1 || sessions.usageCalls != 1 || sessions.finished.TotalTokens != 73 || !sessions.finished.CompletedAt.Equal(finishedAt) || sessions.usage.SessionID != id || sessions.phase.PhaseName != "agent_active" {
+				t.Fatalf("owner finalization = finish %d %+v, usage %d %+v, phase %+v", sessions.finishCalls, sessions.finished, sessions.usageCalls, sessions.usage, sessions.phase)
+			}
+			if err := callbacks.Finish(t.Context(), time.Unix(300, 0).UTC()); err != nil {
+				t.Fatal(err)
+			}
+			if sessions.finishCalls != 1 || sessions.finished.FinalState != FinalStateCompleted {
+				t.Fatalf("channel close overwrote finalized session: %d %+v", sessions.finishCalls, sessions.finished)
+			}
+		})
 	}
 }
 
@@ -388,6 +878,36 @@ func TestResolveSSHWorkflowPreservesHookShell(t *testing.T) {
 	}
 }
 
+func TestSSHArtifactSpoolingFollowsExecution(t *testing.T) {
+	for _, test := range []struct {
+		name  string
+		owner Execution
+		spool bool
+	}{
+		{name: "legacy owner", owner: &finalizingTestExecution{}},
+		{name: "spool-capable owner", owner: &spooledRoundExecution{}, spool: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			wire := NewSSHRunRequest(RunRequest{Execution: test.owner})
+			wire.Native = true
+			wire.SourceIteration = true
+			payload, err := json.Marshal(wire)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var received SSHRunRequest
+			if err := json.Unmarshal(payload, &received); err != nil {
+				t.Fatal(err)
+			}
+			execution := received.Bind(t.Context(), nil).Execution
+			request := RunRequest{Execution: execution, Mode: RunModeImplement}
+			if got := spoolsArtifactLog(request.Execution); got != test.spool {
+				t.Fatalf("spool capability after rebinding request = %t, want %t", got, test.spool)
+			}
+		})
+	}
+}
+
 type sshReleaseDeliveryTestExecution struct {
 	*readToolTestExecution
 	result ReleaseDeliveryResult
@@ -405,6 +925,37 @@ func (e *sshReleaseDeliveryTestExecution) ReconcileReleaseDelivery(ctx context.C
 		return ReleaseDeliveryResult{}, ErrExecutionAuthorityUnavailable
 	}
 	return e.result, nil
+}
+
+type sshMergeResolutionExecution struct {
+	testExecution
+	publication bool
+}
+
+func (e *sshMergeResolutionExecution) PrepareMergeResolution(context.Context) error {
+	e.publication = true
+	return nil
+}
+
+func TestSSHWorkerPreparesMergeResolutionPublication(t *testing.T) {
+	t.Parallel()
+	owner := &sshMergeResolutionExecution{}
+	request := RunRequest{Execution: owner}
+	wire := NewSSHRunRequest(request)
+	wire.Native = true
+	left, right := net.Pipe()
+	t.Cleanup(func() { left.Close(); right.Close() })
+	central := NewSSHPeer(t.Context(), left, left, NewSSHCallbackHandler(request, nil, nil, nil))
+	t.Cleanup(central.Close)
+	remote := NewSSHPeer(t.Context(), right, right, nil)
+	t.Cleanup(remote.Close)
+	execution, ok := wire.Bind(t.Context(), remote).Execution.(MergeResolutionExecution)
+	if !ok {
+		t.Fatal("worker has no merge resolution publication authority")
+	}
+	if err := execution.PrepareMergeResolution(t.Context()); err != nil || !owner.publication {
+		t.Fatalf("worker did not prepare publication on the lease owner: prepared=%t, error=%v", owner.publication, err)
+	}
 }
 
 func TestSSHReleaseDeliveryReconciliation(t *testing.T) {
@@ -528,5 +1079,23 @@ func TestSSHWorkerSourceIterationCompatibility(t *testing.T) {
 				t.Fatalf("worker did not complete through compatible callbacks: %+v", owner)
 			}
 		})
+	}
+}
+
+func TestSSHExecutionSourcesEvidence(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	outside := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "verification.log"), []byte("browser verification passed\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	remote := SSHExecutionSources{evidence: workspaceEvidenceSource(dir), directory: outside}
+	path, err := json.Marshal("verification.log")
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := remote.Handle(t.Context(), "source.evidence", []json.RawMessage{path})
+	if err != nil || string(result.(ValidationEvidence).Content) != "browser verification passed\n" {
+		t.Fatalf("remote workspace evidence = %+v, %v", result, err)
 	}
 }

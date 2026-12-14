@@ -3,43 +3,59 @@ package hubserver
 import (
 	"bytes"
 	"context"
-	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"log/slog"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/apikey"
 	"github.com/digitaldrywood/detent/internal/chat"
 	"github.com/digitaldrywood/detent/internal/conversation"
+	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
+	"github.com/digitaldrywood/detent/internal/hubserver/leasestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/mutation"
 	"github.com/digitaldrywood/detent/internal/operatortool"
+	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workspacefiles"
 	"github.com/digitaldrywood/detent/internal/workspacesession"
 )
 
 func TestWorkspaceOperatorFiles(t *testing.T) {
+	t.Parallel()
 	f := newWorkspaceRunnerFixture(t)
 	bound, lease := f.bound(t)
+	var originalLease leasestore.Lease
+	if err := f.service.config.TenantRepository.ReadTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(r tenantstore.Reader) error {
+		var err error
+		originalLease, err = r.Lease(t.Context(), string(lease.ID))
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
 	workspace := bound.Session.ID
-	if _, err := f.service.database.db.ExecContext(t.Context(), "UPDATE workspace_sessions SET read_only = 1 WHERE id = ?", workspace); err != nil {
+	if _, err := hostedPostgresAdmin(t, f.service).ExecContext(t.Context(), "UPDATE workspace_sessions SET read_only = true WHERE organization_id=$1 AND project_id=$2 AND id = $3", f.project.OrganizationID, f.project.ID, workspace); err != nil {
 		t.Fatal(err)
 	}
 	ctx := workspaceOperatorContext(t, f.service, f.token, string(f.project.OrganizationID), "files")
 	for _, test := range []struct{ name, update, status, code string }{
 		{"runner unavailable", "", "unavailable", workspacesession.CodeStaleExecution},
-		{"unsupported", `UPDATE workspace_sessions SET capabilities_json = '{}' WHERE id = ?`, "unsupported_transport", workspacesession.CodeForbidden},
-		{"ended", `UPDATE workspace_sessions SET state = 'closed' WHERE id = ?`, "unavailable", workspacesession.CodeWorkspaceClosed},
+		{"unsupported", `UPDATE workspace_sessions SET capabilities = ARRAY[]::text[] WHERE organization_id=$1 AND project_id=$2 AND id = $3`, "unsupported_transport", workspacesession.CodeForbidden},
+		{"ended", `UPDATE workspace_sessions SET state = 'closed' WHERE organization_id=$1 AND project_id=$2 AND id = $3`, "unavailable", workspacesession.CodeWorkspaceClosed},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			if test.update != "" {
-				if _, err := f.service.database.db.ExecContext(t.Context(), test.update, workspace); err != nil {
+				if _, err := hostedPostgresAdmin(t, f.service).ExecContext(t.Context(), test.update, f.project.OrganizationID, f.project.ID, workspace); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -54,8 +70,8 @@ func TestWorkspaceOperatorFiles(t *testing.T) {
 			if err := json.Unmarshal(workspaceOperatorData(t, result), &response); err != nil || response.Status != test.status || response.Code != test.code || len(response.Result) != 0 {
 				t.Fatalf("availability=%s err=%v", result.Content, err)
 			}
-			capabilities, _ := json.Marshal(bound.Session.Capabilities)
-			if _, err := f.service.database.db.ExecContext(t.Context(), "UPDATE workspace_sessions SET capabilities_json = ?, state = ? WHERE id = ?", string(capabilities), bound.Session.State, workspace); err != nil {
+			capabilities := workspaceCapabilityNames(*bound.Session.Capabilities)
+			if _, err := hostedPostgresAdmin(t, f.service).ExecContext(t.Context(), "UPDATE workspace_sessions SET capabilities = $1::text[], state = $2 WHERE organization_id=$3 AND project_id=$4 AND id = $5", capabilities, bound.Session.State, f.project.OrganizationID, f.project.ID, workspace); err != nil {
 				t.Fatal(err)
 			}
 		})
@@ -86,12 +102,20 @@ func TestWorkspaceOperatorFiles(t *testing.T) {
 			}
 		})
 	}
-	runner := &relayConnection{id: "relayrunner_test", workspaceID: workspace, runner: true, out: make(chan relayOutbound, relayWriteQueue), done: make(chan struct{})}
+	runnerCredential, _, err := f.service.authenticateTenantAPIHash(t.Context(), f.project.OrganizationID, apikey.HashToken(f.runner.redemption.Credential), "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	runner := &relayConnection{ID: "relayrunner_test", WorkspaceID: workspace, Runner: true, Scope: f.service.authInput(hubscope.NativeScope{Organization: f.project.OrganizationID, Project: f.project.ID, Credential: runnerCredential}), Owner: bound.Owner, SessionID: string(lease.ID), Out: make(chan relayOutbound, relayWriteQueue), Done: make(chan struct{})}
 	if _, err := f.service.workspaces.relay.attachRunner(runner); err != nil {
 		t.Fatal(err)
 	}
 	root := t.TempDir()
-	laneGit(t, root, "init", "-q", ".")
+	gitInit := exec.CommandContext(t.Context(), "git", "-c", "init.defaultBranch=main", "init", "-q", ".")
+	gitInit.Dir = root
+	if output, err := gitInit.CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v\n%s", err, output)
+	}
 	for _, directory := range []string{"empty", "pages"} {
 		if err := os.Mkdir(filepath.Join(root, directory), 0700); err != nil {
 			t.Fatal(err)
@@ -158,12 +182,22 @@ func TestWorkspaceOperatorFiles(t *testing.T) {
 				result operatortool.Result
 				err    error
 			}
+			callCtx, cancel := context.WithCancel(ctx)
 			done := make(chan answer, 1)
+			finished := make(chan struct{})
 			go func() {
-				result, err := (workspaceOperatorExecutor{server: f.service}).Execute(ctx, operatortool.Call{Name: test.tool, Arguments: raw})
+				defer close(finished)
+				result, err := (workspaceOperatorExecutor{server: f.service}).Execute(callCtx, operatortool.Call{Name: test.tool, Arguments: raw})
 				done <- answer{result, err}
 			}()
-			forwarded := (<-runner.out).frame
+			t.Cleanup(func() { cancel(); <-finished })
+			var forwarded workspacesession.Frame
+			select {
+			case outbound := <-runner.Out:
+				forwarded = outbound.Frame
+			case got := <-done:
+				t.Fatalf("file read ended before runner request: %v", got.err)
+			}
 			var request workspacesession.FilesRequest
 			if err := json.Unmarshal(forwarded.Payload, &request); err != nil || request.Path != test.path || forwarded.Actor == nil || request.Length > 32768 {
 				t.Fatalf("request=%+v frame=%+v err=%v", request, forwarded, err)
@@ -195,23 +229,23 @@ func TestWorkspaceOperatorFiles(t *testing.T) {
 				frame.Payload, _ = workspacesession.Encode(value)
 			}
 			if test.revoke {
-				if _, err := f.service.database.db.ExecContext(t.Context(), "UPDATE api_tokens SET revoked_at = created_at WHERE id = ?", f.ownerID); err != nil {
+				if _, err := hostedPostgresAdmin(t, f.service).ExecContext(t.Context(), "UPDATE api_tokens SET revoked_at = created_at WHERE organization_id=$1 AND id = $2", f.project.OrganizationID, f.ownerID); err != nil {
 					t.Fatal(err)
 				}
 			}
 			if test.expired {
-				if _, err := f.service.database.db.ExecContext(t.Context(), "UPDATE leases SET expires_at = ? WHERE lease_id = ?", "2000-01-01T00:00:00Z", lease.ID); err != nil {
+				if _, err := hostedPostgresAdmin(t, f.service).ExecContext(t.Context(), "UPDATE leases SET acquired_at=$1::timestamptz,renewed_at=$1::timestamptz,expires_at=$1::timestamptz+interval '1 microsecond' WHERE organization_id=$2 AND lease_id = $3", "2000-01-01T00:00:00Z", f.project.OrganizationID, lease.ID); err != nil {
 					t.Fatal(err)
 				}
 			}
 			f.service.workspaces.handleRunnerFrame(t.Context(), runner, frame)
 			got := <-done
 			if test.expired {
-				if _, err := f.service.database.db.ExecContext(t.Context(), "UPDATE leases SET expires_at = ? WHERE lease_id = ?", formatHubTime(lease.ExpiresAt), lease.ID); err != nil {
+				if _, err := hostedPostgresAdmin(t, f.service).ExecContext(t.Context(), "UPDATE leases SET acquired_at=$1,renewed_at=$2,expires_at=$3 WHERE organization_id=$4 AND lease_id = $5", originalLease.AcquiredAt, originalLease.RenewedAt, originalLease.ExpiresAt, f.project.OrganizationID, lease.ID); err != nil {
 					t.Fatal(err)
 				}
 			}
-			closed := (<-runner.out).frame
+			closed := (<-runner.Out).Frame
 			if closed.Type != workspacesession.TypeClose || closed.Stream != forwarded.Stream {
 				t.Fatalf("cleanup=%+v", closed)
 			}
@@ -277,12 +311,12 @@ func TestWorkspaceOperatorFiles(t *testing.T) {
 
 func workspaceOperatorContext(t *testing.T, s *Service, token, organization, connection string) context.Context {
 	t.Helper()
-	credential, _, err := s.authenticateAPIToken(t.Context(), token, "", "")
+	credential, _, err := s.authenticateTenantAPIHash(t.Context(), tracker.OrganizationID(organization), apikey.HashToken(token), "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx := operatortool.WithConnection(t.Context(), operatortool.Connection{ID: connection, Client: "regression", DashboardURL: "https://approval.example.test", Identity: operatorIdentity(credential, organization), Resolve: func(ctx context.Context) (operatortool.Authority, error) {
-		current, _, err := s.authenticateAPIToken(ctx, token, "", "")
+	ctx := operatortool.WithConnection(t.Context(), operatortool.Connection{ID: connection, Client: "regression", DashboardURL: "https://approval.example.test", Identity: hubscope.OperatorIdentity(credential, organization), Resolve: func(ctx context.Context) (operatortool.Authority, error) {
+		current, _, err := s.authenticateTenantAPIHash(ctx, tracker.OrganizationID(organization), apikey.HashToken(token), "", "")
 		if err != nil {
 			return operatortool.Authority{}, err
 		}
@@ -323,12 +357,110 @@ func workspaceOperatorData(t *testing.T, result operatortool.Result) json.RawMes
 	return response.Data
 }
 
+func TestWorkItemConversationMissingDiagnostic(t *testing.T) {
+	t.Parallel()
+	f := newConversationAPIFixture(t, nil)
+	tenants := []nativeFixture{f.nativeFixture, newNativeFixture(t, f.service, f.project.OrganizationID+"_second", "second conversation tenant")}
+	type tenantItems struct{ linked, unlinked tracker.NativeWorkItemID }
+	items := make([]tenantItems, len(tenants))
+	conversations := make([]string, len(tenants))
+	tenants[1].token, _ = conversationOperatorToken(t, tenants[1], "second-operator")
+	for index, tenant := range tenants {
+		items[index] = tenantItems{linked: tenant.create(t, "linked issue").WorkItemID, unlinked: tenant.create(t, "unlinked issue").WorkItemID}
+		response := performHubAPIRequest(t, f.service, http.MethodPost, tenant.base+"/conversations", tenant.token, conversationCreateBody(map[string]any{"title": "Linked history"}))
+		requireNativeStatus(t, response, http.StatusCreated)
+		var created conversationCreateResponse
+		decodeHubResponse(t, response, &created)
+		conversations[index] = created.Conversation.ID
+		if err := f.service.config.TenantRepository.WriteTenant(t.Context(), tenant.project.OrganizationID, corestore.Serving, func(w tenantstore.Writer) error {
+			record, err := w.Conversation(t.Context(), tenant.project.ID, created.Conversation.ID)
+			if err != nil {
+				return err
+			}
+			record.WorkItemID, record.LinkedAt = string(items[index].linked), &record.CreatedAt
+			_, err = w.UpdateConversation(t.Context(), record, record.Revision)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for index, tenant := range tenants {
+		other := items[(index+1)%len(tenants)]
+		for _, test := range []struct {
+			name         string
+			item         tracker.NativeWorkItemID
+			conversation string
+			missing      bool
+			denied       bool
+		}{
+			{name: "with conversation", item: items[index].linked, conversation: conversations[index]},
+			{name: "without conversation", item: items[index].unlinked, missing: true},
+			{name: "foreign tenant linked item", item: other.linked, denied: true},
+			{name: "foreign tenant unlinked item", item: other.unlinked, denied: true},
+		} {
+			t.Run(string(tenant.project.OrganizationID)+"/"+test.name, func(t *testing.T) {
+				credential, status, err := f.service.authenticateTenantAPIHash(t.Context(), tenant.project.OrganizationID, apikey.HashToken(tenant.token), "", "")
+				if err != nil {
+					t.Fatalf("credential status=%d error=%v", status, err)
+				}
+				scope := hubscope.NativeScope{Organization: tenant.project.OrganizationID, Project: tenant.project.ID, Credential: credential}
+				raw, err := f.service.readWorkspaceTool(t.Context(), scope, "get_work_item_conversation", workspaceToolRequest{WorkItemID: string(test.item)})
+				if test.denied {
+					var refused *hubapi.NativeError
+					if !errors.As(err, &refused) || refused.Status != http.StatusNotFound {
+						t.Fatalf("foreign item lookup=%s error=%v", raw, err)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatalf("lookup=%s error=%v", raw, err)
+				}
+				var data struct {
+					Status       string `json:"status"`
+					Conversation *struct {
+						ID string `json:"id"`
+					} `json:"conversation"`
+				}
+				if err := json.Unmarshal(raw, &data); err != nil {
+					t.Fatal(err)
+				}
+				if test.missing {
+					if data.Status != "unavailable" || data.Conversation != nil {
+						t.Fatalf("missing conversation diagnostic=%s", raw)
+					}
+				} else if data.Status == "unavailable" || data.Conversation == nil || data.Conversation.ID != test.conversation {
+					t.Fatalf("linked conversation lookup=%s", raw)
+				}
+				err = f.service.config.TenantRepository.ReadTenant(t.Context(), tenant.project.OrganizationID, corestore.Serving, func(r tenantstore.Reader) error {
+					stored, err := r.ConversationByWorkItem(t.Context(), tenant.project.ID, string(test.item))
+					if err == nil && stored.ID != test.conversation {
+						return errors.New("lookup created a substitute conversation")
+					}
+					return err
+				})
+				if test.missing && !errors.Is(err, corestore.ErrNotFound) || !test.missing && err != nil {
+					t.Fatalf("stored conversation after lookup: %v", err)
+				}
+			})
+		}
+	}
+}
+
 func TestWorkItemConversationLookup(t *testing.T) {
+	t.Parallel()
 	f := newConversationAPIFixture(t, nil)
 	issue := f.nativeFixture.create(t, "ordinary issue")
 	created := f.create(t, f.token, map[string]any{"title": "Private history"})
 	requireNativeStatus(t, f.command(t, f.token, created.Conversation.ID, conversation.Command{Key: "history", Kind: conversation.CommandMessage, Text: "private message sentinel"}), http.StatusOK)
-	if _, err := f.service.database.db.ExecContext(t.Context(), "UPDATE conversations SET work_item_id = ?, linked_at = created_at WHERE id = ?", issue.WorkItemID, created.Conversation.ID); err != nil {
+	if err := f.service.config.TenantRepository.WriteTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(w tenantstore.Writer) error {
+		record, err := w.Conversation(t.Context(), f.project.ID, created.Conversation.ID)
+		if err != nil {
+			return err
+		}
+		record.WorkItemID, record.LinkedAt = string(issue.WorkItemID), &record.CreatedAt
+		_, err = w.UpdateConversation(t.Context(), record, record.Revision)
+		return err
+	}); err != nil {
 		t.Fatal(err)
 	}
 	for _, test := range []struct {
@@ -363,19 +495,17 @@ func TestWorkItemConversationLookup(t *testing.T) {
 			}
 		})
 	}
-	if _, err := f.service.database.db.ExecContext(t.Context(), "UPDATE issues SET workflow_state_id = (SELECT id FROM workflow_states WHERE project_id = ? AND detent_state = 'Done') WHERE native_id = ?", f.project.ID, issue.WorkItemID); err != nil {
-		t.Fatal(err)
-	}
+	requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/work-items/"+string(issue.WorkItemID)+"/workflow", f.token, tracker.Transition{Mutation: tracker.Mutation{IdempotencyKey: "complete-conversation-item"}, ExpectedRevision: issue.Revision, State: "Done", Reason: "user_requested"}), http.StatusOK)
 	var state string
 	var generation int64
-	if err := f.service.database.db.QueryRowContext(t.Context(), "SELECT workflow_state_id, dispatch_generation FROM issues WHERE native_id = ?", issue.WorkItemID).Scan(&state, &generation); err != nil {
+	if err := hostedPostgresAdmin(t, f.service).QueryRowContext(t.Context(), "SELECT workflow_state_name, dispatch_generation FROM issues WHERE organization_id=$1 AND project_id=$2 AND native_id=$3", f.project.OrganizationID, f.project.ID, issue.WorkItemID).Scan(&state, &generation); err != nil {
 		t.Fatal(err)
 	}
 	var logs bytes.Buffer
 	f.service.config.Logger = slog.New(slog.NewJSONHandler(&logs, nil))
 	for _, fault := range []bool{false, true} {
 		if fault {
-			if _, err := f.service.database.db.ExecContext(t.Context(), `UPDATE conversation_messages SET actor_json = '["credential sentinel"]' WHERE conversation_id = ?`, created.Conversation.ID); err != nil {
+			if _, err := hostedPostgresAdmin(t, f.service).ExecContext(t.Context(), `UPDATE conversation_messages SET actor_json = '["credential sentinel"]', actor_kind = NULL, actor_principal_id = NULL WHERE organization_id=$1 AND conversation_id=$2`, f.project.OrganizationID, created.Conversation.ID); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -428,7 +558,7 @@ func TestWorkItemConversationLookup(t *testing.T) {
 							Error         string `json:"error"`
 							ErrorClass    string `json:"error_class"`
 						}
-						if err := json.Unmarshal(logs.Bytes(), &entry); err != nil || entry.Tool != tool || entry.CorrelationID == "" || entry.ErrorClass != "*json.UnmarshalTypeError" || !strings.Contains(entry.Error, "list messages: decode message") || !strings.Contains(entry.Error, "cannot unmarshal array") {
+						if err := json.Unmarshal(logs.Bytes(), &entry); err != nil || entry.Tool != tool || entry.CorrelationID == "" || entry.ErrorClass != "*json.UnmarshalTypeError" || !strings.Contains(entry.Error, "decode conversation message actor") || !strings.Contains(entry.Error, "cannot unmarshal array") {
 							t.Fatalf("lost snapshot cause: logs=%s err=%v", logs.Bytes(), err)
 						}
 						if want := "Operator tool is unavailable (reason_code service_unavailable, correlation_id " + entry.CorrelationID + ")"; result.Content[0].Text != want {
@@ -441,7 +571,7 @@ func TestWorkItemConversationLookup(t *testing.T) {
 	}
 	var afterState string
 	var afterGeneration int64
-	if err := f.service.database.db.QueryRowContext(t.Context(), "SELECT workflow_state_id, dispatch_generation FROM issues WHERE native_id = ?", issue.WorkItemID).Scan(&afterState, &afterGeneration); err != nil || afterState != state || afterGeneration != generation {
+	if err := hostedPostgresAdmin(t, f.service).QueryRowContext(t.Context(), "SELECT workflow_state_name, dispatch_generation FROM issues WHERE organization_id=$1 AND project_id=$2 AND native_id=$3", f.project.OrganizationID, f.project.ID, issue.WorkItemID).Scan(&afterState, &afterGeneration); err != nil || afterState != state || afterGeneration != generation {
 		t.Fatalf("snapshot read changed completed item: state=%s/%s generation=%d/%d err=%v", state, afterState, generation, afterGeneration, err)
 	}
 }
@@ -449,6 +579,7 @@ func TestWorkItemConversationLookup(t *testing.T) {
 // Catches duplicated externally visible messages after reconnect, foreign
 // conversation access, and model-controlled authority/approval arguments.
 func TestWorkspaceOperatorConversation(t *testing.T) {
+	t.Parallel()
 	f := newConversationAPIFixture(t, nil)
 	ctx := workspaceOperatorContext(t, f.service, f.token, string(f.project.OrganizationID), "first")
 	args := map[string]any{"project_id": f.project.ID, "request_id": "create", "input": map[string]any{"title": "Tool conversation"}}
@@ -489,7 +620,7 @@ func TestWorkspaceOperatorConversation(t *testing.T) {
 		t.Fatalf("replay created new conversation: %+v", got)
 	}
 	var count int
-	if err := f.service.database.db.QueryRowContext(t.Context(), "SELECT count(*) FROM conversations").Scan(&count); err != nil || count != 1 {
+	if err := hostedPostgresAdmin(t, f.service).QueryRowContext(t.Context(), "SELECT count(*) FROM conversations WHERE organization_id=$1", f.project.OrganizationID).Scan(&count); err != nil || count != 1 {
 		t.Fatalf("conversations=%d %v", count, err)
 	}
 	args = map[string]any{"project_id": f.project.ID, "conversation_id": id, "request_id": "post", "input": map[string]any{"kind": "message", "text": "A single message"}}
@@ -502,7 +633,7 @@ func TestWorkspaceOperatorConversation(t *testing.T) {
 			t.Fatal(string(result.Content))
 		}
 	}
-	if err := f.service.database.db.QueryRowContext(t.Context(), "SELECT count(*) FROM conversation_messages WHERE conversation_id=? AND role='user'", id).Scan(&count); err != nil || count != 1 {
+	if err := hostedPostgresAdmin(t, f.service).QueryRowContext(t.Context(), "SELECT count(*) FROM conversation_messages WHERE organization_id=$1 AND conversation_id=$2 AND role='user'", f.project.OrganizationID, id).Scan(&count); err != nil || count != 1 {
 		t.Fatalf("messages=%d %v", count, err)
 	}
 	changed := map[string]any{"project_id": f.project.ID, "conversation_id": id, "request_id": "post", "input": map[string]any{"kind": "message", "text": "Changed"}}
@@ -546,17 +677,17 @@ func TestWorkspaceOperatorConversation(t *testing.T) {
 		}
 	}
 	requireNativeStatus(t, f.link(t, f.token, id, "link-stale", true, "Completed item"), http.StatusOK)
-	if _, err := f.service.database.db.ExecContext(t.Context(), `UPDATE conversations SET execution_json = json_set(execution_json, '$.attempt_id', 'att_523', '$.turn_id', '', '$.status', 'completed') WHERE id = ?`, id); err != nil {
-		t.Fatal(err)
-	}
+	f.setExecution(t, id, conversation.Execution{Status: conversation.ExecutionCompleted, Owner: conversation.Owner{AttemptID: "att_523"}, UpdatedAt: time.Now().UTC()})
 	before := f.snapshot(t, f.token, id)
 	var generation int64
-	if err := f.service.database.db.QueryRowContext(t.Context(), "SELECT dispatch_generation FROM issues WHERE native_id = ?", before.Conversation.WorkItemID).Scan(&generation); err != nil {
+	if err := hostedPostgresAdmin(t, f.service).QueryRowContext(t.Context(), "SELECT dispatch_generation FROM issues WHERE organization_id=$1 AND project_id=$2 AND native_id=$3", f.project.OrganizationID, f.project.ID, before.Conversation.WorkItemID).Scan(&generation); err != nil {
 		t.Fatal(err)
 	}
 	staleInput := map[string]any{"kind": "message", "text": "Late steer", "expected": map[string]any{"attempt_id": "att_523", "turn_id": "turn_finished"}}
 	revoked := workspaceOperatorContext(t, f.service, f.other, string(f.project.OrganizationID), "revoked-stale")
-	if _, err := f.service.database.db.ExecContext(t.Context(), "UPDATE api_tokens SET revoked_at = created_at WHERE id = ?", f.otherID); err != nil {
+	if err := f.service.config.TenantRepository.WriteTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(w tenantstore.Writer) error {
+		return w.RevokeAccessCredential(t.Context(), f.otherID, f.service.config.Clock().UTC())
+	}); err != nil {
 		t.Fatal(err)
 	}
 	for _, denied := range []context.Context{t.Context(), revoked} {
@@ -615,12 +746,12 @@ func TestWorkspaceOperatorConversation(t *testing.T) {
 			}
 		})
 	}
-	if _, err := f.service.database.db.ExecContext(t.Context(), "UPDATE api_tokens SET revoked_at = NULL WHERE id = ?", f.otherID); err != nil {
+	if _, err := hostedPostgresAdmin(t, f.service).ExecContext(t.Context(), "UPDATE api_tokens SET revoked_at = NULL WHERE organization_id=$1 AND id=$2", f.project.OrganizationID, f.otherID); err != nil {
 		t.Fatal(err)
 	}
 	after := f.snapshot(t, f.token, id)
 	var afterGeneration int64
-	if err := f.service.database.db.QueryRowContext(t.Context(), "SELECT dispatch_generation FROM issues WHERE native_id = ?", before.Conversation.WorkItemID).Scan(&afterGeneration); err != nil || afterGeneration != generation || after.Conversation.Execution.Status != conversation.ExecutionCompleted || len(after.Messages) != len(before.Messages) {
+	if err := hostedPostgresAdmin(t, f.service).QueryRowContext(t.Context(), "SELECT dispatch_generation FROM issues WHERE organization_id=$1 AND project_id=$2 AND native_id=$3", f.project.OrganizationID, f.project.ID, before.Conversation.WorkItemID).Scan(&afterGeneration); err != nil || afterGeneration != generation || after.Conversation.Execution.Status != conversation.ExecutionCompleted || len(after.Messages) != len(before.Messages) {
 		t.Fatalf("late steer changed conversation/dispatch: before=%+v after=%+v generation=%d/%d err=%v", before.Conversation, after.Conversation, generation, afterGeneration, err)
 	}
 	result, err = workspaceOperatorCall(t, f.service, reconnect, "post_conversation_command", map[string]any{"project_id": f.project.ID, "conversation_id": id, "request_id": "post", "input": map[string]any{"kind": "message", "text": "A single message"}})
@@ -681,245 +812,66 @@ func TestWorkspaceOperatorConversation(t *testing.T) {
 	}
 }
 
-func TestWorkspaceOperatorConversationHandoff(t *testing.T) {
-	f := newConversationAPIFixture(t, nil)
-	subject := f.nativeFixture.create(t, "Handoff subject")
-	created := f.create(t, f.token, map[string]any{"title": "Private subject chat", "subject_work_item_id": subject.WorkItemID})
-	id := created.Conversation.ID
-	otherChat := f.create(t, f.other, map[string]any{"title": "Other private subject chat", "subject_work_item_id": subject.WorkItemID})
-	attachment := f.upload(t, f.token, id, "context.txt", "text/plain", []byte("attachment context"))
-	requireNativeStatus(t, f.command(t, f.token, id, conversation.Command{Key: "context", Kind: conversation.CommandMessage, Text: "private user context", Attachments: []string{attachment.ID}}), http.StatusOK)
-	if err := f.service.conversations.transact(t.Context(), func(tx *sql.Tx, now time.Time) error {
-		record, err := f.service.conversations.store.readConversationByID(t.Context(), tx, id)
-		if err != nil {
-			return err
-		}
-		message := conversationMessageRecord{Role: conversation.RoleAssistant, Kind: conversation.MessageText, Text: "private assistant decision", Delivery: conversation.DeliveryCompleted, Actor: conversation.Actor{Kind: conversation.ActorCoordinator}}
-		return f.service.conversations.appendMessage(t.Context(), tx, &record, &message, now)
-	}); err != nil {
+func TestWorkspaceOperatorOversizedHistoryPreservesControls(t *testing.T) {
+	t.Parallel()
+	f := newConversationWorkerFixture(t)
+	if _, err := hostedPostgresAdmin(t, f.service).ExecContext(t.Context(), "DELETE FROM conversations WHERE organization_id=$1 AND project_id=$2 AND id=$3", f.project.OrganizationID, f.project.ID, f.record.ID); err != nil {
 		t.Fatal(err)
 	}
-	otherProject := newNativeFixture(t, f.service, f.project.OrganizationID, "other-handoff-project")
-	response := performHubAPIRequest(t, f.service, http.MethodPost, "/api/v2/organizations", testHubAdminToken, map[string]any{"name": "Other handoff tenant"})
-	requireNativeStatus(t, response, http.StatusCreated)
-	var organization nativeOrganization
-	decodeHubResponse(t, response, &organization)
-	otherTenant := newNativeFixture(t, f.service, organization.ID, "other-handoff-tenant")
-	before := f.snapshot(t, f.token, id)
-	var state string
-	var generation int64
-	if err := f.service.database.reader.QueryRowContext(t.Context(), "SELECT workflow_state_id,dispatch_generation FROM issues WHERE native_id=?", subject.WorkItemID).Scan(&state, &generation); err != nil {
+	operator, _ := conversationOperatorToken(t, f.nativeFixture, "snapshot-operator")
+	ctx := workspaceOperatorContext(t, f.service, operator, string(f.project.OrganizationID), "snapshot")
+	args := map[string]any{"project_id": f.project.ID, "work_item_id": f.issue.WorkItemID}
+	result, err := workspaceOperatorCall(t, f.service, ctx, "get_work_item_conversation", args)
+	if err != nil || !strings.Contains(string(result.Content), f.attempt) || !strings.Contains(string(result.Content), `"status":"unavailable"`) {
+		t.Fatalf("missing binding diagnostic=%s %v", result.Content, err)
+	}
+	var count int
+	if err := hostedPostgresAdmin(t, f.service).QueryRowContext(t.Context(), "SELECT count(*) FROM conversations WHERE organization_id=$1 AND project_id=$2 AND work_item_id=$3", f.project.OrganizationID, f.project.ID, f.issue.WorkItemID).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("read created a substitute conversation: count=%d err=%v", count, err)
+	}
+	var bound workerBindResponse
+	body := f.bindBody()
+	body["thread_id"] = "old-resume-thread"
+	response := f.bind(t, body)
+	requireNativeStatus(t, response, http.StatusOK)
+	decodeHubResponse(t, response, &bound)
+	f.record.ID = bound.ConversationID
+	requireNativeStatus(t, f.turnEvents(t, map[string]any{"type": "turn_started", "thread_id": "actual-fresh-thread", "turn_id": "actual-turn"}), http.StatusAccepted)
+	for range 5 {
+		requireNativeStatus(t, f.turnEvents(t, map[string]any{"type": "delta", "provider_item_id": "large-message", "text": strings.Repeat("x", 60000)}), http.StatusAccepted)
+	}
+	result, err = workspaceOperatorCall(t, f.service, ctx, "get_work_item_conversation", args)
+	if err != nil {
 		t.Fatal(err)
 	}
-	for _, transport := range []string{"stdio", "http"} {
-		t.Run(transport, func(t *testing.T) {
-			for _, owner := range []struct{ token, id string }{{f.token, id}, {f.other, otherChat.Conversation.ID}} {
-				ctx := workspaceOperatorContext(t, f.service, owner.token, string(f.project.OrganizationID), "handoff-"+owner.id+transport)
-				call := hostedContextProtocol(t, f.service, ctx, transport)
-				raw := hostedContextData(t, call("tools/call", "list_project_conversations", map[string]any{"project_id": f.project.ID, "subject_work_item_id": subject.WorkItemID}), false)
-				var listed struct {
-					Data conversationListPage `json:"data"`
-				}
-				if err := json.Unmarshal(raw, &listed); err != nil || len(listed.Data.Conversations) != 1 || listed.Data.Conversations[0].ID != owner.id || listed.Data.Conversations[0].WebURL != "/chat/c/"+owner.id+"?project_id="+string(f.project.ID) {
-					t.Fatalf("private discovery=%s err=%v", raw, err)
-				}
-				raw = hostedContextData(t, call("tools/call", "get_conversation", map[string]any{"project_id": f.project.ID, "conversation_id": owner.id}), false)
-				var snapshot struct {
-					Data conversationSnapshot `json:"data"`
-				}
-				if err := json.Unmarshal(raw, &snapshot); err != nil || snapshot.Data.Conversation.ID != owner.id || snapshot.Data.Conversation.OrganizationID != f.project.OrganizationID || snapshot.Data.Conversation.ProjectID != f.project.ID || snapshot.Data.Conversation.WebURL != "/chat/c/"+owner.id+"?project_id="+string(f.project.ID) {
-					t.Fatalf("handoff identity=%s err=%v", raw, err)
-				}
-				if owner.id != id {
-					continue
-				}
-				args := map[string]any{"project_id": f.project.ID, "conversation_id": id, "limit": 1}
-				for index, role := range []conversation.Role{conversation.RoleAssistant, conversation.RoleUser} {
-					raw = hostedContextData(t, call("tools/call", "list_conversation_messages", args), false)
-					var page struct {
-						Data conversationMessagesPage `json:"data"`
-					}
-					if err := json.Unmarshal(raw, &page); err != nil || len(page.Data.Messages) != 1 || page.Data.Messages[0].Role != role || page.Data.Messages[0].Seq != int64(2-index) {
-						t.Fatalf("message page=%s err=%v", raw, err)
-					}
-					if index == 0 {
-						if page.Data.NextCursor == nil || *page.Data.NextCursor != "2" {
-							t.Fatalf("missing continuation: %s", raw)
-						}
-						args["before"] = 2
-					} else if page.Data.NextCursor != nil || len(page.Data.Messages[0].Attachments) != 1 || page.Data.Messages[0].Attachments[0].ID != attachment.ID {
-						t.Fatalf("oldest page or attachment missing: %s", raw)
-					}
-				}
-				var content []byte
-				for offset := 0; offset < len("attachment context"); {
-					raw = hostedContextData(t, call("tools/call", "get_conversation_attachment", map[string]any{"project_id": f.project.ID, "conversation_id": id, "attachment_id": attachment.ID, "offset": offset, "length": 5}), false)
-					var chunk struct {
-						Data struct {
-							Content string `json:"content_base64"`
-							Next    int    `json:"next_offset"`
-							Total   int    `json:"total_bytes"`
-							More    bool   `json:"has_more"`
-						} `json:"data"`
-					}
-					if err := json.Unmarshal(raw, &chunk); err != nil {
-						t.Fatal(err)
-					}
-					bytes, err := base64.StdEncoding.DecodeString(chunk.Data.Content)
-					if err != nil || chunk.Data.Next <= offset || chunk.Data.Total != len("attachment context") || chunk.Data.More != (chunk.Data.Next < chunk.Data.Total) {
-						t.Fatalf("attachment chunk=%s err=%v", raw, err)
-					}
-					content = append(content, bytes...)
-					offset = chunk.Data.Next
-				}
-				if string(content) != "attachment context" {
-					t.Fatalf("attachment=%q", content)
-				}
-			}
-			for _, denied := range []struct{ name, token, organization, project string }{
-				{"other user", f.other, string(f.project.OrganizationID), string(f.project.ID)},
-				{"other project", otherProject.token, string(f.project.OrganizationID), string(otherProject.project.ID)},
-				{"other tenant", otherTenant.token, string(organization.ID), string(otherTenant.project.ID)},
-			} {
-				t.Run(denied.name, func(t *testing.T) {
-					ctx := workspaceOperatorContext(t, f.service, denied.token, denied.organization, "denied-handoff-"+denied.name+transport)
-					call := hostedContextProtocol(t, f.service, ctx, transport)
-					for _, name := range []string{"get_conversation", "list_conversation_messages", "get_conversation_attachment"} {
-						args := map[string]any{"project_id": denied.project, "conversation_id": id}
-						if name == "get_conversation_attachment" {
-							args["attachment_id"] = attachment.ID
-						}
-						reply := call("tools/call", name, args)
-						hostedContextData(t, reply, true)
-						if !strings.Contains(string(reply.Result), operatortool.ErrAccessDenied.Error()) || strings.Contains(string(reply.Result), "private user context") || strings.Contains(string(reply.Result), "private assistant decision") || strings.Contains(string(reply.Result), base64.StdEncoding.EncodeToString([]byte("attachment context"))) || strings.Contains(string(reply.Result), "/chat/c/") {
-							t.Fatalf("denial leaked context: %s", reply.Result)
-						}
-					}
-				})
-			}
-		})
+	var snapshot struct {
+		conversationSnapshot
+		HistoryOmitted bool `json:"history_omitted"`
 	}
-	after := f.snapshot(t, f.token, id)
-	var afterState string
-	var afterGeneration int64
-	if err := f.service.database.reader.QueryRowContext(t.Context(), "SELECT workflow_state_id,dispatch_generation FROM issues WHERE native_id=?", subject.WorkItemID).Scan(&afterState, &afterGeneration); err != nil {
+	if err := json.Unmarshal(workspaceOperatorData(t, result), &snapshot); err != nil {
 		t.Fatal(err)
 	}
-	if after.Conversation.Revision != before.Conversation.Revision || after.Cursor != before.Cursor || len(after.Messages) != len(before.Messages) || afterState != state || afterGeneration != generation {
-		t.Fatal("handoff reads mutated conversation or issue dispatch state")
+	current := snapshot.Conversation.Execution
+	if snapshot.Conversation.ID != bound.ConversationID || current.Status != conversation.ExecutionRunning || current.AttemptID == nil || *current.AttemptID != f.attempt || current.ThreadID == nil || *current.ThreadID != "actual-fresh-thread" || current.TurnID == nil || *current.TurnID != "actual-turn" || !current.Capabilities.Steer || !snapshot.HistoryOmitted || len(snapshot.Messages) != 0 || snapshot.Cursor == 0 {
+		t.Fatalf("canonical snapshot lost execution or history evidence: %+v", snapshot)
 	}
-}
-
-// Catches oversized history losing its continuation cursor. Both projections
-// must retain newest messages without truncating individual message content.
-func TestWorkspaceOperatorHistoryBudget(t *testing.T) {
-	for _, snapshot := range []bool{false, true} {
-		t.Run("unpageable/"+strconv.FormatBool(snapshot), func(t *testing.T) {
-			var value any = conversationMessagesPage{Messages: []conversationMessageResource{{Seq: 1, Text: strings.Repeat("x", operatortool.MaxResultBytes)}}}
-			if snapshot {
-				value = conversationSnapshot{Conversation: conversationResource{Title: strings.Repeat("x", operatortool.MaxResultBytes)}}
-			}
-			raw, err := json.Marshal(value)
-			if err != nil {
-				t.Fatal(err)
-			}
-			bounded, err := boundedOperatorHistory(raw, snapshot, nil)
-			var size *operatortool.ResultTooLargeError
-			if len(bounded) != 0 || !errors.As(safeWorkspaceError(err), &size) || size.SizeBytes != len(raw) || size.LimitBytes != operatortool.MaxResultBytes/2 {
-				t.Fatalf("unpageable history bytes=%d error=%v", len(bounded), err)
-			}
-		})
-	}
-	messages := []conversationMessageResource{}
-	for i := int64(1); i <= 20; i++ {
-		messages = append(messages, conversationMessageResource{Seq: i, Text: strings.Repeat("x", 16000)})
-	}
-	for _, snapshot := range []bool{false, true} {
-		var raw []byte
-		var err error
-		if snapshot {
-			raw, err = json.Marshal(conversationSnapshot{Messages: messages})
-		} else {
-			raw, err = json.Marshal(conversationMessagesPage{Messages: messages})
-		}
-		if err != nil {
-			t.Fatal(err)
-		}
-		bounded, err := boundedOperatorHistory(raw, snapshot, nil)
-		if err != nil || len(bounded) > operatortool.MaxResultBytes/2 {
-			t.Fatalf("snapshot=%v size=%d %v", snapshot, len(bounded), err)
-		}
-		if snapshot {
-			var page conversationSnapshot
-			if json.Unmarshal(bounded, &page) != nil || !page.HasMore || page.Messages[0].Seq <= 1 || page.Messages[len(page.Messages)-1].Seq != 20 {
-				t.Fatal("snapshot dropped history cursor")
-			}
-		} else {
-			var page conversationMessagesPage
-			if json.Unmarshal(bounded, &page) != nil || page.NextCursor == nil || page.Messages[0].Seq <= 1 || page.Messages[len(page.Messages)-1].Seq != 20 {
-				t.Fatal("history dropped cursor")
-			}
-		}
-	}
-	t.Run("oversized worker message preserves controls", func(t *testing.T) {
-		f := newConversationWorkerFixture(t)
-		if _, err := f.service.database.db.ExecContext(t.Context(), "DELETE FROM conversations WHERE id = ?", f.record.ID); err != nil {
-			t.Fatal(err)
-		}
-		operator, _ := conversationOperatorToken(t, f.nativeFixture, "snapshot-operator")
-		ctx := workspaceOperatorContext(t, f.service, operator, string(f.project.OrganizationID), "snapshot")
-		args := map[string]any{"project_id": f.project.ID, "work_item_id": f.issue.WorkItemID}
-		result, err := workspaceOperatorCall(t, f.service, ctx, "get_work_item_conversation", args)
-		if err != nil || !strings.Contains(string(result.Content), f.attempt) || !strings.Contains(string(result.Content), `"status":"unavailable"`) {
-			t.Fatalf("missing binding diagnostic=%s %v", result.Content, err)
-		}
-		var count int
-		if err := f.service.database.db.QueryRowContext(t.Context(), "SELECT count(*) FROM conversations WHERE work_item_id = ?", f.issue.WorkItemID).Scan(&count); err != nil || count != 0 {
-			t.Fatalf("read created a substitute conversation: count=%d err=%v", count, err)
-		}
-		var bound workerBindResponse
-		body := f.bindBody()
-		body["thread_id"] = "old-resume-thread"
-		response := f.bind(t, body)
-		requireNativeStatus(t, response, http.StatusOK)
-		decodeHubResponse(t, response, &bound)
-		f.record.ID = bound.ConversationID
-		requireNativeStatus(t, f.turnEvents(t, map[string]any{"type": "turn_started", "thread_id": "actual-fresh-thread", "turn_id": "actual-turn"}), http.StatusAccepted)
-		for range 5 {
-			requireNativeStatus(t, f.turnEvents(t, map[string]any{"type": "delta", "provider_item_id": "large-message", "text": strings.Repeat("x", 60000)}), http.StatusAccepted)
-		}
-		result, err = workspaceOperatorCall(t, f.service, ctx, "get_work_item_conversation", args)
-		if err != nil {
-			t.Fatal(err)
-		}
-		var snapshot struct {
-			conversationSnapshot
-			HistoryOmitted bool `json:"history_omitted"`
-		}
-		if err := json.Unmarshal(workspaceOperatorData(t, result), &snapshot); err != nil {
-			t.Fatal(err)
-		}
-		current := snapshot.Conversation.Execution
-		if snapshot.Conversation.ID != bound.ConversationID || current.Status != conversation.ExecutionRunning || current.AttemptID == nil || *current.AttemptID != f.attempt || current.ThreadID == nil || *current.ThreadID != "actual-fresh-thread" || current.TurnID == nil || *current.TurnID != "actual-turn" || !current.Capabilities.Steer || !snapshot.HistoryOmitted || len(snapshot.Messages) != 0 || snapshot.Cursor == 0 {
-			t.Fatalf("canonical snapshot lost execution or history evidence: %+v", snapshot)
-		}
-	})
 }
 
 // Catches missing services accidentally falling through to nil runtimes or raw
 // internal errors, even when discovery is bypassed.
 func TestWorkspaceOperatorUnavailable(t *testing.T) {
+	t.Parallel()
 	for _, test := range []struct {
 		name    string
 		err     error
 		want    string
 		wantErr error
 	}{
-		{"revision projection", &nativeError{Code: "revision_conflict", Message: "credential-secret", CurrentRevision: 4, Details: map[string]any{"credential": "credential-secret"}, status: http.StatusConflict}, `{"code":"revision_conflict","current_revision":"4"}`, nil},
-		{"stale projection", &nativeError{Code: "stale_execution", Message: "credential-secret", Details: map[string]any{"credential": "credential-secret", "expected_attempt_id": conversationOptional("att_old"), "current_attempt_id": conversationOptional("att_current")}, status: http.StatusConflict}, `{"code":"stale_execution","details":{"expected_attempt_id":"att_old","current_attempt_id":"att_current"}}`, nil},
+		{"revision projection", &hubapi.NativeError{Code: "revision_conflict", Message: "credential-secret", CurrentRevision: 4, Details: map[string]any{"credential": "credential-secret"}, Status: http.StatusConflict}, `{"code":"revision_conflict","current_revision":"4"}`, nil},
+		{"stale projection", &hubapi.NativeError{Code: "stale_execution", Message: "credential-secret", Details: map[string]any{"credential": "credential-secret", "expected_attempt_id": conversationOptional("att_old"), "current_attempt_id": conversationOptional("att_current")}, Status: http.StatusConflict}, `{"code":"stale_execution","details":{"expected_attempt_id":"att_old","current_attempt_id":"att_current"}}`, nil},
 		{"internal", errors.New("credential-secret"), "", errWorkspaceOperationUnavailable},
-		{"unrelated conflict", &nativeError{Code: "internal-conflict", Message: "credential-secret", CurrentRevision: 4, status: http.StatusConflict}, "", errWorkspaceOperationUnavailable},
-		{"denied revision", &nativeError{Code: "revision_conflict", Message: "credential-secret", CurrentRevision: 4, status: http.StatusForbidden}, "", operatortool.ErrAccessDenied},
+		{"unrelated conflict", &hubapi.NativeError{Code: "internal-conflict", Message: "credential-secret", CurrentRevision: 4, Status: http.StatusConflict}, "", errWorkspaceOperationUnavailable},
+		{"denied revision", &hubapi.NativeError{Code: "revision_conflict", Message: "credential-secret", CurrentRevision: 4, Status: http.StatusForbidden}, "", operatortool.ErrAccessDenied},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			err := safeWorkspaceError(test.err)

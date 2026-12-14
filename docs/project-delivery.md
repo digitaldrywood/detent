@@ -6,7 +6,7 @@ This page describes the path a native Cloud issue takes from dispatch to a lande
 
 ## Workspaces
 
-Runners are stateless. Every job starts in a fresh workspace from an exact commit or a Hub-stored source bundle, and work that must survive is published to the Hub. A runner depends only on its install configuration, so nothing a later job needs is kept on one machine.
+The current runner restores work from an exact commit or a Hub-stored source bundle and can reuse a matching local worktree. The target is one retained worktree per item lease, with phase commits in Git and commit-bound receipts in the Hub. See [INV-17](invariants.md#inv-17--hub-owned-assignment-and-retained-item-worktrees) for the migration contract.
 
 Project setup runs from repository files:
 
@@ -38,7 +38,7 @@ After the agent finishes, the runner publishes an immutable Change version and r
 | Security audit | `gate.security_audit.enabled` (default `true`) | A review of the exact base and head; confirmed P1/P2 findings return the work. |
 | Human review | `review.human` (default `false`) | When true, the Change waits in `Human Review` for a person to approve or request changes. |
 
-A `rework` verdict returns the issue to the project's rework lane on the same source. Missing review evidence defers completion and retries with backoff; it never moves the issue to `Blocked`. See [native review](native-review.md) and the [per-change security audit](config.md#per-change-security-audit).
+A `rework` verdict returns the issue to the project's rework lane on the same source. Missing review evidence defers completion and retries with backoff; it never moves the issue to `Blocked`. See [native review](native-review.md), [cross-model work and review](cross-model-review.md) (for assigning separate work and review backends/models and enabling in-session `request_review`), and the [per-change security audit](config.md#per-change-security-audit).
 
 ## Landing
 

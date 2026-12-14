@@ -80,7 +80,6 @@ type Config struct {
 
 type Connector struct {
 	localStatus         string
-	triggerLabelDir     string
 	branchMergePolicies map[string]branchMergePolicySnapshot
 	client              *Client
 	repository          pullRequestRepo
@@ -310,5 +309,4 @@ var _ connector.PullRequestCommentReader = (*Connector)(nil)
 var _ connector.PullRequestDiffFingerprintReader = (*Connector)(nil)
 var _ connector.PullRequestHydrator = (*Connector)(nil)
 var _ connector.PullRequestReviewThreadHydrator = (*Connector)(nil)
-var _ connector.PullRequestMerger = (*Connector)(nil)
 var _ connector.PullRequestMergeQueue = (*Connector)(nil)

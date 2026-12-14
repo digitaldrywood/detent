@@ -9,6 +9,7 @@ import (
 	runpkg "github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/store"
 	"github.com/digitaldrywood/detent/internal/telemetry"
+	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workpad"
 	"github.com/digitaldrywood/detent/internal/workspace"
 )
@@ -18,18 +19,6 @@ import (
 func (o *Orchestrator) nativeWorkflow() bool {
 	_, ok := o.connector.(connector.WorkflowStateReader)
 	return ok
-}
-
-// withNativeLandingLane makes the landing lane an active state of a
-// hub-native project whether or not the configuration lists it: the hub
-// names the lane, a reviewed Change Request waits there for the runner that
-// lands it, and every dispatch decision reads the active states.
-func withNativeLandingLane(cfg Config, tracker connector.Connector) Config {
-	if _, ok := tracker.(connector.WorkflowStateReader); !ok || stateIn(autoPromoteMergingState, cfg.ActiveStates) {
-		return cfg
-	}
-	cfg.ActiveStates = append(append([]string(nil), cfg.ActiveStates...), normalizeState(autoPromoteMergingState))
-	return cfg
 }
 
 func (o *Orchestrator) completeNativeLandingRun(
@@ -45,15 +34,34 @@ func (o *Orchestrator) completeNativeLandingRun(
 	}
 	issue := running.Issue
 	issueID := strings.TrimSpace(event.IssueID)
-	if !landing.Landed && !landing.RequiresRework() && landing.RefusalKind == workspace.LandRefusalProtected {
+	protected := !landing.RequiresRework() && landing.RefusalKind == workspace.LandRefusalProtected
+	unresolved := landing.Path == "merge_resolution_failed" && landing.RefusalKind == workspace.LandRefusalConflict && !landing.GateFailed
+	if !landing.Landed && (protected || unresolved) {
 		if wait, reported := terminalPermissionWait(event.Result.FinalMessage); reported && wait.Source == "terminal_detent_status" && permissionWaitCompletionAllowed(event) {
 			running.Issue = cloneIssue(issue)
 			running.Issue.NativeLandingHeadSHA = landing.HeadSHA
 			return o.parkPermissionWait(ctx, state, event, running, wait)
 		}
 	}
-	if !landing.Landed && (landing.Waiting || (landing.Path == "batch_member" || landing.Path == "merge_resolution_pending") && landing.RefusalKind == workspace.LandRefusalConflict || landing.RefusalKind == "" && landing.CI != nil && landing.CI.State == "pending" || landing.RefusalKind == workspace.LandRefusalBaseMoved) {
-		if landing.Waiting && !mergeWorkerIssue(issue) {
+	pendingResolution := landing.Path == "merge_resolution_pending" && landing.RefusalKind == workspace.LandRefusalConflict
+	if !landing.Landed && pendingResolution {
+		if running.CompletionLane != "" || running.Cancellation != nil {
+			return false
+		}
+		if !state.Draining && event.Request.DeferExecutionFinish && event.Request.RetainItemWorkspace && o.supervisor != nil {
+			err := o.continueNativeRun(ctx, state, event, running, false)
+			if err == nil {
+				return true
+			}
+			o.warnNativeCompletion(issue, err)
+		}
+	}
+	ciState := ""
+	if landing.CI != nil {
+		ciState = landing.CI.State
+	}
+	if tracker.NativeLandingPendingWait(landing.Landed, landing.Waiting, landing.RefusalKind, ciState) {
+		if landing.HeadSHA != "" {
 			issue.NativeLandingHeadSHA = landing.HeadSHA
 		}
 		o.waitForMergeWorkerRetry(ctx, state, event, running, issue, landing.Refusal,
@@ -69,6 +77,7 @@ func (o *Orchestrator) completeNativeLandingRun(
 	if finalState == "" {
 		finalState = FinalStateCompleted
 	}
+	refusalDetail := nativeLandingRefusalDetail(landing)
 	target := ""
 	if landing.Landed {
 		current, err := o.connector.FetchIssueStatesByIDs(ctx, []string{issueID})
@@ -99,12 +108,18 @@ func (o *Orchestrator) completeNativeLandingRun(
 				from.State = target
 				lane, allowed := connector.CompletionLane(states, target, "", false)
 				if !allowed {
-					return handoff(fmt.Errorf("native workflow allows no move from %s to a terminal lane", target))
+					o.warnNativeCompletion(issue, fmt.Errorf("landed work has no terminal transition from %s", target))
+				} else {
+					if execution := o.nativeCompletionExecution(event); execution != nil && execution.Recovery().Issue.ReleaseDelivery != nil {
+						if err := execution.Finish(ctx, "succeeded"); err != nil {
+							return handoff(fmt.Errorf("record reconciled release delivery: %w", err))
+						}
+					}
+					if err := o.updateIssueStateByIDStrictWithMetadata(ctx, state, issueID, from, lane, event.CompletedAt, "completed_active_review_transition", workflowLaneMetadata{}); err != nil {
+						return handoff(fmt.Errorf("complete landed native item: %w", err))
+					}
+					target = lane
 				}
-				if err := o.updateIssueStateByIDStrictWithMetadata(ctx, state, issueID, from, lane, event.CompletedAt, "completed_active_review_transition", workflowLaneMetadata{}); err != nil {
-					return handoff(fmt.Errorf("complete landed native item: %w", err))
-				}
-				target = lane
 			}
 		}
 	} else {
@@ -113,37 +128,39 @@ func (o *Orchestrator) completeNativeLandingRun(
 			return handoff(fmt.Errorf("read native workflow states: %w", err))
 		}
 		cfg := normalizeAutoPromoteConfig(o.cfg.AutoPromote)
-		destination := cfg.ReworkState
-		lane, ok := nativeRetryLane(states, issue.State, destination)
-		if !ok && destination != autoPromoteReworkState {
-			lane, ok = nativeRetryLane(states, issue.State, autoPromoteReworkState)
-		}
+		lane, ok := nativeRetryLane(states, issue.State, cfg.ReworkState)
 		if !ok {
 			for _, candidate := range states {
-				if candidate.Terminal || candidate.OperatorOnly || !candidate.Dispatchable || normalizeState(candidate.Name) == normalizeState(issue.State) || normalizeState(candidate.Name) == normalizeState(blockedStatusState) {
+				if normalizeState(candidate.Name) == normalizeState(issue.State) {
 					continue
 				}
-				lane, ok = nativeRetryLane(states, issue.State, candidate.Name)
-				if ok {
+				if lane, ok = nativeRetryLane(states, issue.State, candidate.Name); ok {
 					break
 				}
 			}
 		}
 		if !ok {
-			return handoff(fmt.Errorf("native workflow allows no move from %s to the landing refusal lane %s", strings.TrimSpace(issue.State), destination))
+			o.warnNativeCompletion(issue, fmt.Errorf("native workflow allows no dispatchable landing repair lane from %s", strings.TrimSpace(issue.State)))
+			lane = issue.State
 		}
-		if err := o.updateIssueStateByIDWithMetadata(ctx, state, issueID, issue, lane, event.CompletedAt, "completed_active_review_transition", workflowLaneMetadata{ReasonDetail: workpad.FinalSummary(landing.Refusal)}); err != nil {
-			return handoff(fmt.Errorf("move native item to %s: %w", lane, err))
+		if normalizeState(lane) != normalizeState(issue.State) {
+			if err := o.updateIssueStateByIDWithMetadata(ctx, state, issueID, issue, lane, event.CompletedAt, "completed_active_review_transition", workflowLaneMetadata{ReasonDetail: workpad.FinalSummary(refusalDetail)}); err != nil {
+				return handoff(fmt.Errorf("move native item to %s: %w", lane, err))
+			}
 		}
 		target = lane
 	}
-	if err := o.connector.CreateComment(ctx, issueID, nativeLandingComment(landing, issue.State, target)); err != nil {
+	comment := nativeLandingComment(landing, issue.State, target)
+	message := nativeLandingEventMessage(landing, issue, target)
+	metadata := nativeLandingMetadata(landing)
+
+	if err := o.connector.CreateComment(ctx, issueID, comment); err != nil {
 		o.warnNativeCompletion(issue, fmt.Errorf("comment on the landing: %w", err))
 	}
 	if err := o.abandonClaim(ctx, issueID); err != nil {
 		return handoff(err)
 	}
-	attemptCompleted := o.completeDurableWorkAttemptWithMetadata(ctx, state, running, event.CompletedAt, store.WorkAttemptTerminalSuccess, "", "", "completed", "worker completed", nativeLandingMetadata(landing))
+	attemptCompleted := o.completeDurableWorkAttemptWithMetadata(ctx, state, running, event.CompletedAt, store.WorkAttemptTerminalSuccess, "", "", "completed", "worker completed", metadata)
 	completed := Completed{
 		Issue:                      cloneIssue(issue),
 		SessionID:                  running.SessionID,
@@ -158,14 +175,15 @@ func (o *Orchestrator) completeNativeLandingRun(
 	o.recordCompletedActiveReviewTransition(state, issue, completed, target)
 	if !landing.Landed {
 		issue.State = target
+		issue.NativeLandingHeadSHA = ""
 		delete(state.Completed, issueID)
 		attempt := nextAttempt(running.Attempt)
-		o.scheduleRetryAfter(state, issue, attempt, event.CompletedAt, o.machineRetryDelay(attempt), landing.Refusal, running.WorkerHost)
+		o.scheduleRetryAfter(state, issue, attempt, event.CompletedAt, o.machineRetryDelay(attempt), refusalDetail, running.WorkerHost)
 	}
 	recordStateEvent(state, telemetry.ActivityEvent{
 		At:      event.CompletedAt,
 		Event:   "completed_native_landing",
-		Message: nativeLandingEventMessage(landing, issue, target),
+		Message: message,
 	})
 	if o.logger != nil {
 		o.logger.Info("completed native landing",
@@ -206,6 +224,39 @@ func nativeLandingMetadata(landing *runpkg.NativeLanding) map[string]any {
 	return metadata
 }
 
+func nativeLandingRefusalDetail(landing *runpkg.NativeLanding) string {
+	reason := strings.TrimSpace(landing.Refusal)
+	parts := make([]string, 0, 5)
+	if reason != "" {
+		parts = append(parts, reason)
+	}
+	if len(landing.ConflictFiles) > 0 {
+		missing := make([]string, 0, len(landing.ConflictFiles))
+		for _, file := range landing.ConflictFiles {
+			if file != "" && !strings.Contains(reason, file) {
+				missing = append(missing, file)
+			}
+		}
+		if len(missing) > 0 {
+			parts = append(parts, "conflict files: "+strings.Join(missing, ", "))
+		}
+	}
+	if landing.ChangeID != "" && !strings.Contains(reason, landing.ChangeID) {
+		id := "change " + landing.ChangeID
+		if landing.VersionID != "" {
+			id += " version " + landing.VersionID
+		}
+		if landing.HeadSHA != "" {
+			id += " head " + shortCommit(landing.HeadSHA)
+		}
+		parts = append(parts, id)
+	}
+	if landing.BaseSHA != "" && !strings.Contains(reason, landing.BaseSHA) && !strings.Contains(reason, shortCommit(landing.BaseSHA)) {
+		parts = append(parts, "base "+shortCommit(landing.BaseSHA))
+	}
+	return strings.Join(parts, "; ")
+}
+
 func nativeLandingComment(landing *runpkg.NativeLanding, from, to string) string {
 	from, to = displayStateName(from), displayStateName(to)
 	if landing.Landed {
@@ -215,8 +266,13 @@ func nativeLandingComment(landing *runpkg.NativeLanding, from, to string) string
 		return fmt.Sprintf("Landed Change Request %s (head %s) on %s as %s by %s. Moved from %s to %s.",
 			landing.ChangeID, shortCommit(landing.HeadSHA), landing.BaseRef, shortCommit(landing.MergeSHA), landing.Method, from, to)
 	}
+	detail := nativeLandingRefusalDetail(landing)
+	if landing.VersionID != "" {
+		return fmt.Sprintf("Change Request %s version %s (head %s) was not landed: %s Moved from %s to %s.",
+			landing.ChangeID, landing.VersionID, shortCommit(landing.HeadSHA), detail, from, to)
+	}
 	return fmt.Sprintf("Change Request %s (head %s) was not landed: %s Moved from %s to %s.",
-		landing.ChangeID, shortCommit(landing.HeadSHA), strings.TrimSpace(landing.Refusal), from, to)
+		landing.ChangeID, shortCommit(landing.HeadSHA), detail, from, to)
 }
 
 func nativeLandingEventMessage(landing *runpkg.NativeLanding, issue connector.Issue, target string) string {

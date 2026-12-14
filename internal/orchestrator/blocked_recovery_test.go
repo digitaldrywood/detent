@@ -9,6 +9,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/provenance"
+	runpkg "github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/store"
 	"github.com/digitaldrywood/detent/internal/workpad"
 )
@@ -258,22 +259,6 @@ func TestObservedStructuredBlockedRecoveryReasonAuthorizesRecovery(t *testing.T)
 	t.Fatal("Blocked entry event not found")
 }
 
-func TestBlockedRecoverySignatureUsesDiffFingerprintAndBaseOID(t *testing.T) {
-	t.Parallel()
-
-	issue := blockedRecoverySignatureIssue("issue-signature-shape", "agent-controlled-head", "stable-diff", "base-oid", "dirty")
-	got := mustBlockedRecoverySignature(t, issue)
-	want := "pr=418;fingerprint=stable-diff;base=base-oid"
-	if got != want {
-		t.Fatalf("blockedRecoverySignature() = %q, want %q", got, want)
-	}
-	for _, excluded := range []string{"kind=", "head="} {
-		if strings.Contains(got, excluded) {
-			t.Fatalf("blockedRecoverySignature() = %q, must not include %q", got, excluded)
-		}
-	}
-}
-
 func latestEnteredLaneReason(events []store.WorkflowPhaseEvent, lane string) (string, bool) {
 	for index := len(events) - 1; index >= 0; index-- {
 		event := events[index]
@@ -440,36 +425,55 @@ func recordBlockedRecoveryReasonEvent(
 	}
 }
 
-func mustBlockedRecoverySignature(t *testing.T, issue connector.Issue) string {
-	t.Helper()
-
-	signature, ok := blockedRecoverySignature(issue)
-	if !ok {
-		t.Fatalf("blockedRecoverySignature() unavailable for %#v", issue.PullRequest)
-	}
-	return signature
+func blockedCauseTestOrchestrator(tracker *dependencyAutoUnblockConnector) *Orchestrator {
+	orch := dependencyAutoUnblockOrchestrator(tracker, DependencyAutoUnblockConfig{})
+	orch.cfg.BlockedRecovery.Enabled = false
+	orch.cfg.StatusLabelPrefix = "detent:"
+	return orch
 }
 
-func assertWorkflowActionSignature(
-	t *testing.T,
-	metrics *autoPromoteWorkflowMetricsRecorder,
-	issue connector.Issue,
-	action string,
-	signature string,
-) {
-	t.Helper()
+type staticBlockedRecoveryInspector struct {
+	fingerprint string
+	present     bool
+	changed     bool
+}
 
-	for _, event := range metrics.snapshot() {
-		if event.IssueID != issue.ID {
-			continue
-		}
-		metadata, ok := workflowLaneMetadataFromJSON(event.MetadataJSON)
-		if !ok {
-			continue
-		}
-		if workflowLaneMetadataHasActionSignature(metadata, action, signature) {
-			return
-		}
+func (i staticBlockedRecoveryInspector) BlockedRecoveryWorkspace(context.Context, runpkg.RunRequest) (bool, bool) {
+	return i.present, i.changed
+}
+
+func (i staticBlockedRecoveryInspector) BlockedRecoveryConfigFingerprint() string {
+	return i.fingerprint
+}
+
+func TestCurrentWorkpadActionSurvivesUnrelatedMalformedComment(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name    string
+		current string
+		want    string
+	}{
+		{name: "closed stays closed", current: "in_progress"},
+		{name: "open stays open", current: "blocked", want: "Choose default visibility"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			earlier := time.Now().UTC()
+			current := earlier.Add(time.Minute)
+			malformed := current.Add(time.Minute)
+			detail := workpad.BlockedDetail("", "Choose default visibility")
+			currentBody := detail
+			if test.current == "in_progress" {
+				currentBody = "~~~detent-status\nschema: 1\nstatus: in_progress\nblockers: []\nhuman_action: null\n~~~"
+				currentBody = strings.ReplaceAll(currentBody, "~~~", strings.Repeat("`", 3))
+			}
+			issue := connector.Issue{State: "Blocked", Comments: []connector.IssueComment{
+				{Body: "## Codex Workpad\n\n" + detail, AuthorAuthorized: true, UpdatedAt: &earlier},
+				{Body: "## Codex Workpad\n\n" + currentBody, AuthorAuthorized: true, UpdatedAt: &current},
+				{Body: "## Codex Workpad\n\nOther notes with an incomplete status block.\n" + strings.Repeat("`", 3) + "detent-status\nhuman_action: [", UpdatedAt: &malformed},
+			}}
+			if got := explicitHumanAction(issue); got != test.want {
+				t.Fatalf("human action = %q, want %q", got, test.want)
+			}
+		})
 	}
-	t.Fatalf("missing workflow action signature action=%q signature=%q in events %#v", action, signature, metrics.snapshot())
 }

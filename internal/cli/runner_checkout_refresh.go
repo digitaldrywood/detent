@@ -61,7 +61,7 @@ func createRunnerStarterFiles(selected globalconfig.Project, repository string) 
 	}
 	files := []struct{ path, content string }{
 		{filepath.Join(filepath.Dir(workflow), "detent.yaml"), "schema: 1\ntracker:\n  kind: hub_native\n  repository: " + repository + "\n"},
-		{workflow, "Implement the assigned issue. Follow AGENTS.md and the repository's development instructions.\nRun the project's focused checks before handing off your changes.\n"},
+		{workflow, "Implement the assigned issue. Follow AGENTS.md and the repository's development instructions.\nRun the project's focused checks, request an in-session cross-model review via `request_review` when configured, and stage your finished changes.\n"},
 	}
 	for _, file := range files {
 		out, err := os.OpenFile(file.path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)

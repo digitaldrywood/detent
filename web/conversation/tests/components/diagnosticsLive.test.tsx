@@ -103,7 +103,8 @@ it("puts shared host totals and every runner before grouped typed findings witho
   }
   expect(within(live).getByText("3 of 20 slots occupied")).toBeTruthy();
   expect(within(live).getByText("10 free")).toBeTruthy();
-  expect(within(live).getByText("Finishing work before updating")).toBeTruthy();
+  const drainingDot = within(live).getByRole("img", { name: "Finishing work before updating" });
+  expect(drainingDot.querySelector("span")?.className).toContain("border-primary");
   const settings = within(attention).getByText("Project settings could not be loaded").closest("article")!;
   expect(within(settings).getByText("Optional project", { exact: false })).toBeTruthy();
   expect(within(settings).getAllByRole("link").map((link) => link.textContent)).toEqual(["Example desktop"]);
@@ -141,6 +142,14 @@ it("joins reported versions by runner ID and keeps capacity and slot tones intac
   expect(screen.getByText("1 runner behind the Hub")).toBeTruthy();
   expect(screen.queryByText("unused fleet version")).toBeNull();
   const slots = [...view.container.querySelectorAll("[data-slot-state]")].map((slot) => slot.getAttribute("data-slot-state"));
+  const freeSlot = view.container.querySelector('[data-slot-state="free"]')!;
+  const freeLegendSwatch = within(screen.getByLabelText("Slot legend")).getByText("Free").querySelector("span")!;
+  for (const indicator of [freeSlot, freeLegendSwatch]) {
+    expect(indicator.className).toContain("border-muted-foreground");
+    expect(indicator.className).toContain("bg-muted-foreground/20");
+    expect(indicator.className).not.toContain("border-border");
+    expect(indicator.className).not.toContain("bg-background");
+  }
   view.rerender(<CapacityPanel runners={capacityRunners} appUpdates={null} />);
   expect(screen.queryByText("v1.2.3")).toBeNull();
   expect(screen.queryByText(/behind the Hub/)).toBeNull();
@@ -234,10 +243,10 @@ it.each([
 ] as const)("keeps %s runner observations honest", (health, label) => {
   render(<DiagnosticsView {...viewProps} runners={[{ ...runners[0]!, health, capacity_health: health, connection_health: health, problems: [] }]} />);
   const live = screen.getByRole("region", { name: "Capacity right now" });
-  expect(within(live).getByText(label)).toBeTruthy();
+  expect(within(live).getByRole("img", { name: label })).toBeTruthy();
   expect(within(live).getByText("1 of 8 slots occupied")).toBeTruthy();
   expect(within(live).getByText("0 free")).toBeTruthy();
-  expect(within(live).queryByText("Online")).toBeNull();
+  expect(within(live).queryByRole("img", { name: "Online" })).toBeNull();
 });
 
 it("removes resolved findings on live updates and restores reopened findings", async () => {
@@ -336,7 +345,8 @@ it("keeps Ask visible but unavailable when the viewer cannot write project chat"
 
 
 it("shares one findings read per project and detector tick between Diagnostics and the sidebar", async () => {
-  vi.useFakeTimers();
+  vi.useFakeTimers({ now: new Date(health.last_tick_at) });
+  vi.spyOn(Math, "random").mockReturnValue(0);
   const projects = ["prj_first", "prj_second", "prj_third", "prj_fourth"].map((id) => ({ id, name: `Project ${id}`, profile: "native", can_write: true }));
   mocks.bootstrap.projects = projects;
   const finding = { ...original, id: "shared_finding", severity: "attention", summary: "Shared project finding", subject: { kind: "project", id: "prj_first" }, resolved_at: null as string | null };
@@ -401,12 +411,18 @@ it("shares one findings read per project and detector tick between Diagnostics a
   expectReads(4);
   expect(screen.getByText(/Unable to refresh findings/)).toBeTruthy();
   at = "2026-10-07T10:04:00Z";
-  await act(async () => emit(at));
+  await act(async () => {
+    emit(at);
+    await vi.advanceTimersByTimeAsync(500);
+  });
   expectReads(5);
   expect(screen.getByText(/Unable to refresh findings/)).toBeTruthy();
   unavailable = false;
   at = "2026-10-07T10:05:00Z";
-  await act(async () => emit(at));
+  await act(async () => {
+    emit(at);
+    await vi.advanceTimersByTimeAsync(1_000);
+  });
   expectReads(6);
   expect(screen.queryByText(/Unable to refresh findings/)).toBeNull();
   expect(screen.queryByText("Resolved")).toBeNull();
@@ -427,20 +443,28 @@ it.each([
   ["api_key", 95, 30_000, null],
   ["unknown", 95, 30_000, null],
   [undefined, 95, 30_000, null],
-] as const)("shows capacity billing and quota risk: %s %s %s", (billing, percent, age, status) => {
+] as const)("shows capacity billing and quota risk: %s %s %s", async (billing, percent, age, status) => {
   const now = Date.parse("2026-10-15T12:00:00Z");
   const capacity = { ...base.provider_capacity[0]!, billing, usage_windows: [{ kind: "weekly", percent_used: percent, observed_at: age === undefined ? undefined : new Date(now - age).toISOString(), reset_at: new Date(now + 3_600_000).toISOString() }] };
   render(<CapacityPanel runners={[{ ...base, provider_capacity: [capacity] }]} now={now} />);
   const panel = within(screen.getByRole("region", { name: "Capacity right now" }));
-  expect(panel.getByLabelText(`${capacity.backend} · ${billing === "subscription" ? "Subscription" : billing === "api_key" ? "API key" : "Billing unknown"}`)).toBeTruthy();
+  const trigger = panel.getByLabelText(`${capacity.backend} · ${billing === "subscription" ? "Subscription" : billing === "api_key" ? "API key" : "Billing unknown"}`);
+  expect(trigger).toBeTruthy();
   if (billing === "api_key") {
     expect(panel.getByRole("link", { name: "View runner-reported API spend in Usage" }).getAttribute("href")).toBe("/usage");
     expect(panel.queryByRole("meter")).toBeNull();
   } else {
-    const meter = panel.getByRole("meter");
-    expect(meter.getAttribute("aria-label")).toBe(`weekly · ${percent === undefined ? "Usage unknown" : `${percent}% used`}${status ? ` · ${status}` : ""}`);
-    expect(panel.getByLabelText(/^Resets /)).toBeTruthy();
-    expect(panel.getByLabelText(age === undefined ? "Observation unknown" : status === "Stale" ? /^Stale · observed/ : /^Observed/)).toBeTruthy();
+    const expectedLabel = `weekly · ${percent === undefined ? "Usage unknown" : `${percent}% used`}${status ? ` · ${status}` : ""}`;
+    if (percent === undefined) {
+      expect(panel.queryByRole("meter")).toBeNull();
+      expect(panel.getByLabelText(expectedLabel)).toBeTruthy();
+    } else {
+      const meter = panel.getByRole("meter");
+      expect(meter.getAttribute("aria-label")).toBe(expectedLabel);
+    }
+    fireEvent.focus(trigger);
+    expect(await screen.findByText(/^Resets in /)).toBeTruthy();
+    expect(screen.getByText(age === undefined ? "Observation unknown" : status === "Stale" ? /^Stale · observed/ : /^Observed/)).toBeTruthy();
   }
 });
 
@@ -449,6 +473,50 @@ it("clears subscription risk at reset", () => {
   render(<CapacityPanel runners={[{ ...base, provider_capacity: [{ ...base.provider_capacity[0]!, billing: "subscription", usage_windows: [{ kind: "five_hour", percent_used: 85, observed_at: new Date(now - 30_000).toISOString(), reset_at: new Date(now).toISOString() }] }] }]} now={now} />);
   const panel = within(screen.getByRole("region", { name: "Capacity right now" }));
   expect(panel.getByRole("meter").getAttribute("aria-label")).toBe("five hour · 85% used · Stale");
+});
+
+it("deduplicates aliased providers into dynamic columns, exposes account_label on hover, and renders CI-only runners compactly", async () => {
+  const now = Date.parse("2026-10-15T12:00:00Z");
+  const observed = new Date(now - 30_000).toISOString();
+  const reset = new Date(now + 3_600_000).toISOString();
+  const agentRunner = {
+    ...runners[0]!,
+    provider_capacity: [
+      { ...base.provider_capacity[0]!, provider: "anthropic", backend: "claude", account_alias: "default", account_label: "operator@example.com", billing: "subscription" as const, usage_windows: [{ kind: "five_hour", percent_used: 40, observed_at: observed, reset_at: reset }] },
+      { ...base.provider_capacity[0]!, provider: "anthropic", backend: "claude-alt", account_alias: "default", account_label: "operator@example.com", billing: "subscription" as const, usage_windows: [{ kind: "weekly", percent_used: 60, observed_at: observed, reset_at: reset }] },
+    ],
+  };
+  const ciRunner = {
+    ...runners[1]!,
+    health: "asleep",
+    connection_health: "offline",
+    check_only: true,
+    provider_capacity: [base.provider_capacity[0]!],
+  };
+  const updatingRunner = {
+    ...runners[2]!,
+    state: "active",
+    health: "online",
+    connection_health: "online",
+    update: { status: "applying", desired: { version: "v1.2.4" } },
+    problems: [],
+  };
+  render(<CapacityPanel runners={[agentRunner, ciRunner, updatingRunner]} now={now} />);
+  expect(screen.getByRole("columnheader", { name: "claude" })).toBeTruthy();
+  expect(screen.queryByRole("columnheader", { name: "claude-alt" })).toBeNull();
+  const rows = screen.getAllByTestId("runner-capacity");
+  expect(rows).toHaveLength(3);
+  const items = within(rows[0]!).getAllByTestId("provider-capacity-item");
+  expect(items).toHaveLength(1);
+  expect(items[0]!.getAttribute("aria-label")).toBe("claude · Subscription · operator@example.com · Alias: claude-alt");
+  fireEvent.focus(items[0]!);
+  expect(await screen.findByText("operator@example.com")).toBeTruthy();
+  expect(within(rows[1]!).getByRole("img", { name: "Asleep" })).toBeTruthy();
+  expect(within(rows[1]!).queryByRole("img", { name: "Offline" })).toBeNull();
+  expect(within(rows[1]!).getByText("CI checks only")).toBeTruthy();
+  expect(within(rows[1]!).queryByTestId("provider-capacity-item")).toBeNull();
+  const updatingDot = within(rows[2]!).getByRole("img", { name: "Updating" });
+  expect(updatingDot.querySelector("span")?.className).toContain("bg-warning");
 });
 
 it("renders runner capacity while the diagnostics report is pending", async () => {
@@ -481,4 +549,52 @@ it.each(["success", "failure"] as const)("keeps pending fleet capacity out of th
   } else {
     expect(await screen.findByText("Runner capacity is unavailable. Refresh to try again.")).toBeTruthy();
   }
+});
+
+it("keeps sidebar badge and Diagnostics page in sync when last_tick_at is null or partial across projects", async () => {
+  const twoProjects = [
+    { id: "prj_ticked", name: "Ticked project", profile: "native", can_write: true },
+    { id: "prj_unticked", name: "Unticked project", profile: "native", can_write: true },
+  ];
+  mocks.bootstrap.projects = twoProjects;
+  const tickedFinding = { ...original, id: "hf_ticked", severity: "attention", summary: "Ticked attention finding", subject: { kind: "project", id: "prj_ticked", project_id: "prj_ticked" }, resolved_at: null };
+  const staleFinding = { ...original, id: "hf_stale", severity: "attention", summary: "Unticked stale finding", subject: { kind: "project", id: "prj_unticked", project_id: "prj_unticked" }, resolved_at: null };
+
+  // Case 1: every project has last_tick_at: null — neither Diagnostics nor sidebar shows findings.
+  mocks.http.listHealthFindings.mockImplementation(async (projectId: string) => ({
+    items: projectId === "prj_ticked" ? [tickedFinding] : [staleFinding],
+    last_tick_at: null,
+    change_sequence: 1,
+  }));
+  function SidebarBadgeProbe() {
+    const items = useSidebarFindings(twoProjects);
+    return <span data-testid="sidebar-badge-count">{items.length}</span>;
+  }
+  const view = render(
+    <HealthFindingsProvider projects={twoProjects}>
+      <SidebarBadgeProbe />
+      <DiagnosticsRoute />
+    </HealthFindingsProvider>,
+  );
+  await screen.findByText(/Findings have not been checked yet\./);
+  expect(screen.getByTestId("sidebar-badge-count").textContent).toBe("0");
+  expect(screen.queryByText(tickedFinding.summary)).toBeNull();
+  expect(screen.queryByText(staleFinding.summary)).toBeNull();
+  view.unmount();
+
+  // Case 2: one project has a tick and another has last_tick_at: null — both show the ticked project's finding.
+  mocks.http.listHealthFindings.mockImplementation(async (projectId: string) => ({
+    items: projectId === "prj_ticked" ? [tickedFinding] : [staleFinding],
+    last_tick_at: projectId === "prj_ticked" ? health.last_tick_at : null,
+    change_sequence: 2,
+  }));
+  render(
+    <HealthFindingsProvider projects={twoProjects}>
+      <SidebarBadgeProbe />
+      <DiagnosticsRoute />
+    </HealthFindingsProvider>,
+  );
+  await screen.findByText(tickedFinding.summary);
+  await waitFor(() => expect(screen.getByTestId("sidebar-badge-count").textContent).toBe("1"));
+  expect(screen.queryByText(staleFinding.summary)).toBeNull();
 });

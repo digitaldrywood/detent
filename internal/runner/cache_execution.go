@@ -9,19 +9,27 @@ import (
 	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/gobudget"
+	"github.com/digitaldrywood/detent/internal/gotestreceipt"
 	"github.com/digitaldrywood/detent/internal/toolcache"
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workspace"
 )
 
+func (r *Runner) WorkerCommandContext(ctx context.Context, req RunRequest) context.Context {
+	ctx = bindSessionExecution(ctx, r.store, req.Execution)
+	ctx = workspace.WithAttemptWorkspace(ctx, req.AttemptWorkspace)
+	return r.withValidationProcessOwner(ctx, req.Issue, req.WorkAttemptID)
+}
+
 func (r *Runner) Run(ctx context.Context, req RunRequest) (result RunResult, err error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	ctx = gobudget.WithContext(ctx, r.goBudget)
+	ctx = gobudget.WithContext(ctx, r.currentGoBudget())
 	ctx = r.buildCache.WithContext(ctx)
+	ctx = r.WorkerCommandContext(ctx, req)
 	ctx = r.withCacheWaitObserver(ctx, req)
-	ctx = r.withValidationProcessOwner(ctx, req.Issue, req.WorkAttemptID)
+	ctx = gotestreceipt.WithContext(ctx, r.goTestReceipts)
 	return r.runExecution(ctx, req)
 }
 
@@ -63,10 +71,12 @@ func (r *Runner) Validate(ctx context.Context, req ValidatorRequest) (result gat
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	ctx = gobudget.WithContext(ctx, r.goBudget)
+	ctx = bindSessionExecution(ctx, r.store, req.usageExecution)
+	ctx = gobudget.WithContext(ctx, r.currentGoBudget())
 	ctx = r.buildCache.WithContext(ctx)
 	ctx = r.withCacheWaitObserver(ctx, RunRequest{Issue: req.Issue})
 	ctx = r.withValidationProcessOwner(ctx, req.Issue, 0)
+	ctx = gotestreceipt.WithContext(ctx, r.goTestReceipts)
 	return r.validate(ctx, req)
 }
 
@@ -74,21 +84,30 @@ func (r *Runner) Audit(ctx context.Context, req SecurityAuditRequest) (result Se
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	ctx = gobudget.WithContext(ctx, r.goBudget)
+	ctx = bindSessionExecution(ctx, r.store, req.usageExecution)
+	ctx = gobudget.WithContext(ctx, r.currentGoBudget())
 	ctx = r.buildCache.WithContext(ctx)
 	ctx = r.withCacheWaitObserver(ctx, RunRequest{Issue: req.Issue})
 	ctx = r.withValidationProcessOwner(ctx, req.Issue, 0)
 	return r.audit(ctx, req)
 }
 
+func bindSessionExecution(ctx context.Context, sessions SessionStore, execution Execution) context.Context {
+	if owner, ok := sessions.(interface {
+		BindExecution(context.Context, Execution) context.Context
+	}); ok {
+		return owner.BindExecution(ctx, execution)
+	}
+	return ctx
+}
+
 func (r *Runner) withCacheWaitObserver(ctx context.Context, req RunRequest) context.Context {
 	return toolcache.WithWaitObserver(ctx, func(lock string, waiting bool) {
 		if profile := req.activityProfile; profile != nil {
-			profile.runtimeMu.Lock()
-			defer profile.runtimeMu.Unlock()
-			profile.cacheWait = ""
 			if waiting {
-				profile.cacheWait = lock
+				profile.SetCacheWait(lock)
+			} else {
+				profile.SetCacheWait("")
 			}
 		}
 		phase := nativeRuntimePhase(req)

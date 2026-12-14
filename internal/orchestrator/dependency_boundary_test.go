@@ -20,30 +20,6 @@ import (
 
 func TestDependencySectionAndReferenceBoundaries(t *testing.T) {
 	t.Parallel()
-	for _, tt := range []struct {
-		line, title string
-		valid       bool
-	}{
-		{line: "## Dependencies", title: "Dependencies", valid: true},
-		{line: "###### Dependencies ###", title: "Dependencies", valid: true},
-		{line: "####### Dependencies"}, {line: "###"}, {line: "#123"}, {line: "prose"},
-	} {
-		t.Run(tt.line, func(t *testing.T) {
-			title, ok := dependencyMarkdownHeadingTitle(tt.line)
-			if title != tt.title || ok != tt.valid {
-				t.Fatalf("heading = %q %v", title, ok)
-			}
-		})
-	}
-	if got := dependencyMarkdownSectionText("# Task\nText\n## Dependencies\nDepends on: #1\n## Criteria\nIndependent work", "Dependencies"); got != "Depends on: #1" {
-		t.Fatalf("section = %q", got)
-	}
-	if got := dependencyIssueIdentifiersInText("https://github.com/owner/repo/issues/1 owner/repo#1 #2 #2", "owner/repo"); !reflect.DeepEqual(got, []string{"owner/repo#1", "owner/repo#2"}) {
-		t.Fatalf("refs = %v", got)
-	}
-	if dependencyBlockerIdentifier("", "", "") != "" || dependencyBlockerIdentifier("", "1", "") != "#1" {
-		t.Fatal("invalid local reference normalization")
-	}
 	if !sameIssueIdentity(connector.Issue{Identifier: "OWNER/REPO#1"}, connector.Issue{Identifier: "owner/repo#1"}) {
 		t.Fatal("canonical identity mismatch")
 	}
@@ -156,12 +132,12 @@ func TestDependencyRetryPreservesParks(t *testing.T) {
 	if !state.Retry[issue.ID].DueAt.Equal(now) {
 		t.Fatal("negative delay not bounded")
 	}
-	state.Blocked[issue.ID] = Blocked{Issue: issue, Reason: "repeated_failure_circuit_breaker"}
-	p.parkBudgetHardHold(&state, issue.ID)
+	state.Blocked[issue.ID] = Blocked{Issue: issue, Source: BlockedSourceOperatorStop}
+	p.rescheduleRetry(&state, state.Retry[issue.ID], now, dispatchSkipBudgetHardHold, false)
 	if _, ok := state.Blocked[issue.ID]; !ok {
 		t.Fatal("budget hold discarded independent park")
 	}
-	if p.hardAvailableSlots(nil) != 0 || p.providerModelPermitSlots(nil) != 0 || p.rateWindowBackpressureActive(nil) || modelPermitsUsed(nil) != 0 {
+	if p.hardAvailableSlots(nil) != 0 || p.providerModelPermitSlots(nil) != 0 || modelPermitsUsed(nil) != 0 {
 		t.Fatal("missing capacity admitted a worker")
 	}
 	if got := p.retryDelay(100, false); got != time.Minute {
@@ -281,11 +257,6 @@ func TestDependencyCompletionDoesNotBypassDispatchRefusals(t *testing.T) {
 		}},
 		{name: "draining", lane: "Todo", want: dispatchIssueFailureDraining, prepare: func(_ *Orchestrator, s *State) { s.Draining = true }},
 		{name: "tracker unavailable", lane: "Todo", want: dispatchIssueFailureTrackerUnavailable, prepare: func(_ *Orchestrator, s *State) { s.TrackerUnavailable = &TrackerCondition{} }},
-		{name: "CI unavailable", lane: "Merging", want: dispatchIssueFailureCIUnavailable, prepare: func(_ *Orchestrator, s *State) { s.CIUnavailable = &CICondition{} }},
-		{name: "breaker", lane: "Todo", want: projectFailureBreakerDispatchPaused, prepare: func(_ *Orchestrator, s *State) {
-			s.FailureBreaker.Class = "test"
-			s.FailureBreaker.ResumeAt = time.Now().Add(time.Hour)
-		}},
 		{name: "host full", lane: "In Progress", want: dispatchIssueFailureWorkerHostUnavailable, prepare: func(o *Orchestrator, s *State) {
 			o.cfg.WorkerHosts = []string{"one"}
 			o.cfg.MaxConcurrentAgentsPerHost = 1
@@ -397,13 +368,12 @@ func TestDependencyResumeFailureReleasesReservations(t *testing.T) {
 				o.connector = &dependencyResumeStateFailure{Connector: tracker}
 			}
 			state := newState(cfg)
-			state.FailureBreaker.Class = "test"
 			state.DispatchRecoveries["test"] = DispatchRecovery{Kind: "test", Status: dispatchRecoveryStatusRamping, Limit: 1}
 			got := o.dispatchIssueWithOutcome(t.Context(), &state, issue, 0, time.Now(), "")
 			if got.dispatched || got.reason != tt.want {
 				t.Fatalf("dispatch = %+v, want %s", got, tt.want)
 			}
-			if len(state.Running) != 0 || state.FailureBreaker.CanaryIssueID != "" || len(state.DispatchRecoveries["test"].Admissions) != 0 {
+			if len(state.Running) != 0 || len(state.DispatchRecoveries["test"].Admissions) != 0 {
 				t.Fatal("failed resume leaked a worker or recovery reservation")
 			}
 			if snapshot := gate.PoolSnapshot(); snapshot.Available != 1 {

@@ -2,16 +2,15 @@ package orchestrator
 
 import (
 	"context"
-	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math/big"
 	"strings"
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/backendcapacity"
 	"github.com/digitaldrywood/detent/internal/connector"
+	"github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/store"
 	"github.com/digitaldrywood/detent/internal/telemetry"
 )
@@ -25,23 +24,18 @@ func (o *Orchestrator) demoteTerminalAttemptRetry(
 	state *State,
 	issue connector.Issue,
 	workProductPushed bool,
-	retryCause string,
-	durable bool,
-	runMode string,
-	diffStats DiffStats,
 	at time.Time,
-	currentAttempts ...telemetry.WorkAttempt,
-) (connector.Issue, bool, bool) {
-	if o == nil || o.connector == nil ||
+) (connector.Issue, bool) {
+	if o == nil || o.connector == nil || o.scheduling != nil && o.nativeWorkflow() ||
 		normalizeState(issue.State) != normalizeState(planImplementationState) ||
 		terminalAttemptHasWorkProduct(issue, workProductPushed) ||
 		pullRequestHydrationBlocksProgress(issue.PullRequest) ||
 		o.terminalAttemptClaimBlocksDemotion(ctx, issue, at) {
-		return issue, false, false
+		return issue, false
 	}
 	targetState := terminalAttemptTodoState(o.cfg.ActiveStates)
 	if targetState == "" {
-		return issue, false, false
+		return issue, false
 	}
 	if err := o.updateIssueState(ctx, state, issue, targetState, at, terminalAttemptWithoutWorkProductReason); err != nil {
 		if o.logger != nil {
@@ -59,7 +53,7 @@ func (o *Orchestrator) demoteTerminalAttemptRetry(
 			Event:   "terminal_attempt_retry_demotion_failed",
 			Message: "failed to move " + issueLabel(issue) + " to " + targetState + " after a terminal attempt without pushed work",
 		})
-		return issue, false, false
+		return issue, false
 	}
 
 	fromState := issue.State
@@ -87,33 +81,11 @@ func (o *Orchestrator) demoteTerminalAttemptRetry(
 			"reason", terminalAttemptWithoutWorkProductReason,
 		)
 	}
-	return issue, true, false
-}
-
-func terminalAttemptFailureEvidence(running Running, terminalState store.WorkAttemptTerminalState, errorClass, errorMessage string, at time.Time) telemetry.WorkAttempt {
-	return telemetry.WorkAttempt{
-		AttemptID:          running.WorkAttemptID,
-		AttemptNumber:      running.Attempt,
-		IssueID:            running.Issue.ID,
-		Identifier:         running.Issue.Identifier,
-		Status:             string(store.WorkAttemptStatusTerminal),
-		TerminalState:      string(terminalState),
-		ErrorClass:         errorClass,
-		ErrorMessage:       errorMessage,
-		CompletedAt:        &at,
-		WorkerMetadataJSON: runningWorkAttemptMetadataJSON(running, nil),
-	}
-}
-
-func retryCycleCauseForAttempt(attempt telemetry.WorkAttempt) string {
-	if strings.TrimSpace(attempt.ErrorClass) == workAttemptErrorWorkspace {
-		return workAttemptErrorWorkspace
-	}
-	return workAttemptErrorRunner
+	return issue, true
 }
 
 func (o *Orchestrator) releaseTerminalAttemptClaim(ctx context.Context, state *State, issue connector.Issue, at time.Time) {
-	if err := o.abandonClaim(ctx, issue.ID); err != nil {
+	if err := o.releaseClaimWithRetry(ctx, state, issue, issue.ID, "orchestrator_release"); err != nil {
 		if o.logger != nil {
 			o.logger.Warn("terminal attempt claim release failed", "issue_id", issue.ID, "identifier", issue.Identifier, "error", err)
 		}
@@ -123,7 +95,6 @@ func (o *Orchestrator) releaseTerminalAttemptClaim(ctx context.Context, state *S
 			Message: "claim lease release failed for " + issueLabel(issue) + " after terminal attempt: " + err.Error(),
 		})
 	}
-	delete(state.Claimed, issue.ID)
 }
 
 func (o *Orchestrator) reconcileTerminalAttemptRetryStates(
@@ -132,7 +103,7 @@ func (o *Orchestrator) reconcileTerminalAttemptRetryStates(
 	issues []connector.Issue,
 	now time.Time,
 ) []connector.Issue {
-	if state == nil || len(issues) == 0 || len(state.WorkAttempts) == 0 {
+	if state == nil || len(issues) == 0 || len(state.WorkAttempts) == 0 || o.scheduling != nil && o.nativeWorkflow() {
 		return nil
 	}
 	latestByIssue := latestTerminalAttemptsByIssue(state.WorkAttempts)
@@ -189,17 +160,7 @@ func (o *Orchestrator) reconcileTerminalAttemptRetryStates(
 		}) || !terminalAttemptRetryableFailure(attempt) {
 			continue
 		}
-		updated, changed, _ := o.demoteTerminalAttemptRetry(
-			ctx,
-			state,
-			issue,
-			workAttemptHasPushedProduct(attempt),
-			retryCycleCauseForAttempt(attempt),
-			true,
-			workAttemptRunMode(attempt),
-			DiffStats{},
-			now,
-		)
+		updated, changed := o.demoteTerminalAttemptRetry(ctx, state, issue, workAttemptHasPushedProduct(attempt), now)
 		if changed {
 			transitions = append(transitions, updated)
 		}
@@ -320,6 +281,10 @@ func workAttemptMetadataHasPushedProduct(raw string) bool {
 }
 
 func (o *Orchestrator) retryMachineFailure(ctx context.Context, state *State, issue connector.Issue, attempt int, at time.Time, detail, host string) error {
+	return o.retryMachineFailureWithReceipt(ctx, state, issue, attempt, at, detail, host, nil)
+}
+
+func (o *Orchestrator) retryMachineFailureWithReceipt(ctx context.Context, state *State, issue connector.Issue, attempt int, at time.Time, detail, host string, execution runner.Execution) error {
 	if state == nil || o.connector == nil {
 		return errors.New("retry machine failure requires state and connector")
 	}
@@ -342,19 +307,7 @@ func (o *Orchestrator) retryMachineFailure(ctx context.Context, state *State, is
 			return fmt.Errorf("read retry workflow: %w", err)
 		}
 		var allowed bool
-		preferred := target
-		target, allowed = nativeRetryLane(states, issue.State, issue.State)
-		if !allowed {
-			target, allowed = nativeRetryLane(states, issue.State, preferred)
-		}
-		if !allowed {
-			for _, candidate := range states {
-				target, allowed = nativeRetryLane(states, issue.State, candidate.Name)
-				if allowed {
-					break
-				}
-			}
-		}
+		target, allowed = nativeMachineRetryLane(states, issue.State, issue.State, target)
 		if !allowed {
 			return errors.New("no dispatchable retry lane is reachable")
 		}
@@ -369,37 +322,42 @@ func (o *Orchestrator) retryMachineFailure(ctx context.Context, state *State, is
 	}
 	issue.State = target
 	retry := Retry{Issue: cloneIssue(issue), Attempt: max(attempt, 1), DueAt: at.Add(o.machineRetryDelay(attempt)), Error: o.operatorText(detail), WorkerHost: host}
-	if o.workflowMetrics != nil {
-		data, err := json.Marshal(retry)
-		if err != nil {
-			return fmt.Errorf("encode machine retry: %w", err)
-		}
-		if _, err := o.workflowMetrics.RecordWorkflowPhaseEvent(ctx, store.WorkflowPhaseEvent{
-			ProjectID: o.workflowMetricsProjectID(), IssueID: issue.ID, Identifier: issue.Identifier, IssueURL: issue.URL,
-			PhaseType: store.WorkflowPhaseTypeRecovery, PhaseName: "machine_retry", Status: "queued", StartedAt: at, FinishedAt: at, MetadataJSON: string(data),
-		}); err != nil {
-			return fmt.Errorf("persist machine retry: %w", err)
-		}
+	if receipt := runner.ExecutionRetryReceipt(execution); receipt != nil && !receipt.RetryEligibleAt.IsZero() {
+		retry.Attempt = max(receipt.Attempt, 1)
+		retry.DueAt = receipt.RetryEligibleAt
 	}
-	o.releaseTerminalAttemptClaim(ctx, state, issue, at)
-	delete(state.Blocked, issue.ID)
-	delete(state.Completed, issue.ID)
+	if err := o.persistMachineRetry(ctx, at, retry); err != nil {
+		return err
+	}
 	if state.Retry == nil {
 		state.Retry = make(map[string]Retry)
 	}
 	state.Retry[issue.ID] = retry
+	o.releaseTerminalAttemptClaim(ctx, state, issue, at)
+	delete(state.Blocked, issue.ID)
+	delete(state.Completed, issue.ID)
+	return nil
+}
+
+func (o *Orchestrator) persistMachineRetry(ctx context.Context, at time.Time, retry Retry) error {
+	if o.workflowMetrics == nil {
+		return nil
+	}
+	data, err := json.Marshal(retry)
+	if err != nil {
+		return fmt.Errorf("encode machine retry: %w", err)
+	}
+	if _, err := o.workflowMetrics.RecordWorkflowPhaseEvent(ctx, store.WorkflowPhaseEvent{
+		ProjectID: o.workflowMetricsProjectID(), IssueID: retry.Issue.ID, Identifier: retry.Issue.Identifier, IssueURL: retry.Issue.URL,
+		PhaseType: store.WorkflowPhaseTypeRecovery, PhaseName: "machine_retry", Status: "queued", StartedAt: at, FinishedAt: at, MetadataJSON: string(data),
+	}); err != nil {
+		return fmt.Errorf("persist machine retry: %w", err)
+	}
 	return nil
 }
 
 func (o *Orchestrator) machineRetryDelay(attempt int) time.Duration {
-	delay := o.retryDelay(attempt, false)
-	if delay > 0 {
-		offset, err := rand.Int(rand.Reader, big.NewInt(int64(delay/8)+1))
-		if err == nil {
-			delay -= time.Duration(offset.Int64())
-		}
-	}
-	return delay
+	return runner.JitteredFailureRetryDelay(o.retryDelay(attempt, false))
 }
 
 func (o *Orchestrator) restoreMachineRetry(ctx context.Context, state *State, issue connector.Issue) {

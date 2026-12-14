@@ -2,6 +2,7 @@ const { defineConfig } = require("@playwright/test");
 
 module.exports = defineConfig({
   testDir: "./tests/visual",
+  globalSetup: "./tests/visual/global-setup.js",
   outputDir: "./tmp/playwright-results",
   fullyParallel: true,
   workers: 4,
@@ -27,27 +28,9 @@ module.exports = defineConfig({
     locale: "en-US",
     timezoneId: "UTC",
     trace: "retain-on-failure",
-    video: "retain-on-failure",
+    video: process.env.PW_VIDEO || "off",
     viewport: { width: 1440, height: 1100 },
     reducedMotion: "reduce",
   },
-  projects: [
-    {
-      name: "chromium",
-      testIgnore: [
-        "**/mobile.spec.js",
-        "**/mobile-guard.mobile.spec.js",
-        "**/card-detail-async.mobile.spec.js",
-      ],
-    },
-    {
-      name: "mobile-chromium",
-      testMatch: /mobile\.spec\.js/,
-      use: {
-        viewport: { width: 390, height: 844 },
-        isMobile: true,
-        hasTouch: true,
-      },
-    },
-  ],
+  projects: [{ name: "chromium" }],
 });

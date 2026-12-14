@@ -10,6 +10,7 @@ import (
 )
 
 func TestCompletionRefillsProjectSlotWithoutRefresh(t *testing.T) {
+	t.Parallel()
 	for _, tt := range []struct {
 		name       string
 		staleKind  string
@@ -18,7 +19,7 @@ func TestCompletionRefillsProjectSlotWithoutRefresh(t *testing.T) {
 		{name: "ready next candidate", wantNextID: "second"},
 		{name: "new candidate identity", staleKind: "identity", wantNextID: "newly-ready"},
 		{name: "changed lane skipped", staleKind: "lane", wantNextID: "third"},
-		{name: "changed Workpad skipped", staleKind: "workpad", wantNextID: "third"},
+		{name: "changed Workpad alone permits repair", staleKind: "workpad", wantNextID: "second"},
 		{name: "changed dependency skipped", staleKind: "dependency", wantNextID: "third"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -39,7 +40,7 @@ func TestCompletionRefillsProjectSlotWithoutRefresh(t *testing.T) {
 				if request.Issue.ID != first.ID {
 					t.Fatalf("first run = %q, want %q", request.Issue.ID, first.ID)
 				}
-			case <-time.After(time.Second):
+			case <-t.Context().Done():
 				t.Fatal("first run did not start")
 			}
 			tracker.mu.Lock()
@@ -71,6 +72,7 @@ func TestCompletionRefillsProjectSlotWithoutRefresh(t *testing.T) {
 }
 
 func TestCapacityIncreaseRefillsWithoutRefresh(t *testing.T) {
+	t.Parallel()
 	first := testIssue("first", "digitaldrywood/detent#10", "Todo")
 	second := testIssue("second", "digitaldrywood/detent#11", "Todo")
 	tracker := newFakeConnector(first, second)
@@ -85,7 +87,7 @@ func TestCapacityIncreaseRefillsWithoutRefresh(t *testing.T) {
 		if request.Issue.ID != first.ID {
 			t.Fatalf("first run = %q, want %q", request.Issue.ID, first.ID)
 		}
-	case <-time.After(time.Second):
+	case <-t.Context().Done():
 		t.Fatal("first run did not start")
 	}
 	if err := orch.UpdateConfig(context.Background(), orchestrator.Config{

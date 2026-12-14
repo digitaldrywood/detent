@@ -18,10 +18,6 @@ import (
 )
 
 func TestWindowsInspectAndTerminate(t *testing.T) {
-	if testing.Short() {
-		t.Skip("process lifecycle integration")
-	}
-
 	for _, normalExit := range []bool{false, true} {
 		name := "terminated"
 		if normalExit {
@@ -111,7 +107,7 @@ func TestWindowsProcessHelper(t *testing.T) {
 }
 
 func TestWindowsJobTree(t *testing.T) {
-	for _, mode := range []string{"terminate", "cleanup", "cleanup after parent exit", "wait", "cancel", "identity"} {
+	for _, mode := range []string{"terminate", "cleanup", "cleanup after parent exit", "wait", "owned wait", "cancel", "identity"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 			defer cancel()
@@ -174,6 +170,16 @@ func TestWindowsJobTree(t *testing.T) {
 					t.Fatal(err)
 				}
 				err = Wait(cmd)
+			case "owned wait":
+				identity, inspectErr := Inspect(cmd)
+				if inspectErr != nil {
+					t.Fatal(inspectErr)
+				}
+				if err := input.Close(); err != nil {
+					t.Fatal(err)
+				}
+				waitErr, cleanupErr := WaitOwned(ctx, cmd, identity)
+				err = errors.Join(waitErr, cleanupErr)
 			case "cancel":
 				cancel()
 			case "identity":
@@ -186,7 +192,11 @@ func TestWindowsJobTree(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if event, err := windows.WaitForSingleObject(grandchild, 5000); err != nil || event != windows.WAIT_OBJECT_0 {
+			waitMillis := uint32(0)
+			if mode == "cancel" {
+				waitMillis = 5000
+			}
+			if event, err := windows.WaitForSingleObject(grandchild, waitMillis); err != nil || event != windows.WAIT_OBJECT_0 {
 				t.Fatalf("grandchild survived %s: event=%d, error=%v", mode, event, err)
 			}
 			if cmd.ProcessState == nil {

@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"sync"
 
 	"github.com/digitaldrywood/detent/internal/artifact"
@@ -24,6 +25,7 @@ type sshNativeProbe struct {
 	capture                func(context.Context, string, string) (artifact.GitCapture, error)
 	diff                   runner.AttemptDiffSource
 	lastDiff               tracker.AttemptDiffRequest
+	sourceValidation       gate.CommandResult
 	bundle                 artifact.GitCapture
 	producerFailure        bool
 	outcome, finalMessage  string
@@ -106,6 +108,23 @@ func (e *sshNativeProbe) PrepareFinish(_ context.Context, _, finalMessage string
 	defer e.mu.Unlock()
 	e.finalMessage = finalMessage
 	return nil
+}
+
+func (e *sshNativeProbe) RecordSourceValidation(_ context.Context, result gate.CommandResult) error {
+	if result.HeadSHA == "" || result.TreeSHA == "" || result.ExitCode != 0 {
+		return errors.New("source gate receipt is missing its successful commit and tree")
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.sourceValidation = result
+	return nil
+}
+
+func (*sshNativeProbe) PublishValidationEvidence(ctx context.Context, evidence []runner.ValidationEvidence) error {
+	if len(evidence) != 0 {
+		return errors.New("fixture unexpectedly produced validation artifacts")
+	}
+	return ctx.Err()
 }
 
 func (e *sshNativeProbe) ReviewVersion(context.Context) (runner.NativeValidation, error) {

@@ -22,7 +22,7 @@ import { usageLimitsBannerItem } from "../../../components/chat/ComposerUsageLim
 import { DiffStatLabel } from "../../../components/chat/DiffStatLabel.tsx";
 import { ExpandedImageDialog } from "../../../components/chat/ExpandedImageDialog.tsx";
 import type { ExpandedImagePreview } from "../../../components/chat/ExpandedImagePreview.tsx";
-import { MessageCopyButton } from "../../../components/chat/MessageCopyButton.tsx";
+import { CopyButton } from "../../../components/CopyButton.tsx";
 import { OpenInPicker } from "../../../components/chat/OpenInPicker.tsx";
 import { PanelLayoutControls, RightPanelMaximizeControl } from "../../../components/chat/PanelLayoutControls.tsx";
 import { PierreEntryIcon } from "../../../components/chat/PierreEntryIcon.tsx";
@@ -360,24 +360,29 @@ const changedFilesCard: GalleryDoc = {
   ],
 };
 
-const messageCopyButton: GalleryDoc = {
+const copyButton: GalleryDoc = {
   meta: {
-    name: "Message copy button",
+    name: "Copy button",
     kind: "composition",
     group: "Conversation",
-    source: "src/components/chat/MessageCopyButton.tsx",
+    source: "src/components/CopyButton.tsx",
   },
   specimens: [
     {
       id: "matrix",
-      title: "Sizes × variants",
-      note: "Press one to see the copied state: a check, disabled, and an anchored toast.",
+      title: "Icon and labelled copy buttons",
       render: () => (
         <Matrix
-          rows={["xs", "icon-xs"] as const}
-          columns={["outline", "ghost"] as const}
-          render={(size, variant) => (
-            <MessageCopyButton text="The lock renewal now waits on a healthy handoff." size={size} variant={variant} />
+          rows={["Icon only", "Labelled"] as const}
+          columns={["outline", "ghost-muted"] as const}
+          render={(form, variant) => (
+            <CopyButton
+              value="Example message"
+              label="Copy example message"
+              buttonText={form === "Labelled" ? "Copy" : undefined}
+              size={form === "Labelled" ? "sm" : "icon-sm"}
+              variant={variant}
+            />
           )}
         />
       ),
@@ -1456,7 +1461,7 @@ export const SHARED: Readonly<Record<string, GalleryDoc>> = {
   "composer-notices": composerNotices,
   "diff-stat-label": diffStatLabel,
   "changed-files-card": changedFilesCard,
-  "message-copy-button": messageCopyButton,
+  "copy-button": copyButton,
   "skill-inline-text": skillInlineText,
   "terminal-context-chip": terminalContextChip,
   "assistant-citation-chip": assistantCitationChip,

@@ -28,7 +28,7 @@ import { WorkTopBar } from "../../src/app/work/components/WorkTopBar.tsx";
 import { WorkToolbar } from "../../src/app/work/components/WorkToolbar.tsx";
 import { CompletedCounter } from "../../src/app/work/components/CompletedCounter.tsx";
 import { LiveCounter } from "../../src/app/work/components/LiveCounter.tsx";
-import { toAttemptView, toBoardCardView, toWorkItemView, transitionsFrom } from "../../src/app/work/lib/fromWire.ts";
+import { retainOmittedRelations, toAttemptView, toBoardCardView, toWorkItemView, transitionsFrom } from "../../src/app/work/lib/fromWire.ts";
 import { boardStats, isBlocked, isLive, type Lane, type WorkItemView } from "../../src/app/work/lib/model.ts";
 
 import { createMemoryHistory, createRootRoute, createRoute, createRouter, Outlet, RouterProvider } from "@tanstack/react-router";
@@ -48,6 +48,7 @@ import { useBoard, useNow } from "../../src/app/work/lib/useWork.ts";
 import { resetRunnerNamesForTests } from "../../src/app/work/lib/runnerNames.ts";
 import { workPaginationFixture } from "../workPaginationFixture.ts";
 import { plainSearchOptions } from "../../src/app/lib/searchParams.ts";
+import { makeWorkHttp } from "../../src/app/work/lib/workHttp.ts";
 
 const clockRenders = vi.hoisted(() => ({ card: 0, toolbar: 0, list: 0 }));
 
@@ -102,7 +103,7 @@ const LANES: readonly Lane[] = PROJECT.states.map((state) => ({
 describe("the board card", () => {
   it.each([null, 1, 4])("enforces INV-13 identity, status and compact metadata (attempt %s)", (attemptNumber) => {
     const value = item({
-      priority: "High", blockedBy: [], updatedAt: "2026-09-09T10:00:00Z",
+      priority: "High", assignees: [], blockedBy: [], updatedAt: "2026-09-09T10:00:00Z",
       attempt: attemptNumber === null ? null : {
         ...toAttemptView([ATTEMPTS[0]!])!, attemptNumber, status: "failed", running: false,
       },
@@ -188,6 +189,42 @@ describe("the board card", () => {
     expect(screen.queryByTestId("worker-strip")).toBeNull();
   });
 
+  it("renders a human assignee avatar and resolved name on board cards when not live", () => {
+    const members = [
+      { id: "owner@example.test", label: "Example Owner", email: "owner@example.test", userId: "user_01EXAMPLE" },
+    ];
+    const { unmount } = render(
+      <IssueCard
+        item={item({ assignees: ["user_01EXAMPLE"] })}
+        showProject={false}
+        members={members}
+        now={NOW}
+        onOpen={vi.fn()}
+        moves={[]}
+        onMove={vi.fn()}
+      />,
+    );
+    const badge = screen.getByTestId("issue-card-assignee");
+    expect(badge.textContent).toContain("Example Owner");
+    expect(badge.textContent).not.toContain("user_01EXAMPLE");
+    expect(badge.getAttribute("title")).toBe("Assigned to Example Owner · held from automated dispatch");
+    expect(within(badge).getByTestId("assignee-avatar").textContent).toBe("EO");
+    unmount();
+
+    render(
+      <IssueCard
+        item={item({ assignees: ["user_01EXAMPLE"], attempt: toAttemptView(ATTEMPTS) })}
+        showProject={false}
+        members={members}
+        now={NOW}
+        onOpen={vi.fn()}
+        moves={[]}
+        onMove={vi.fn()}
+      />,
+    );
+    expect(screen.queryByTestId("issue-card-assignee")).toBeNull();
+  });
+
   it.each([
     { effort: "high", label: "gpt-6-astra · high" },
     { effort: null, label: "gpt-6-astra" },
@@ -266,6 +303,24 @@ describe("the board card", () => {
   ])("names only open blockers: $expected", ({ blockers, expected }) => {
     const view = toWorkItemView({ ...itemFixture as unknown as NativeIssue, blockers }, "Example");
     expect(statusPill(view)?.label ?? null).toBe(expected);
+  });
+
+  it("keeps known relations and readiness when a mutation response declares them omitted", () => {
+    const blocker = { work_item_id: "wi_one", project_id: "prj_example", number: 7, title: "Foundation", state: "Todo", terminal: false };
+    const previous = { ...itemFixture as unknown as NativeIssue, dependencies: [blocker.work_item_id], blockers: [blocker], dependents: [blocker], related: [blocker], dependency_ready: undefined };
+    const response = { ...previous, dependencies: [], blockers: [], dependents: [], related: undefined, dependency_ready: false, omitted_fields: ["dependencies", "blockers", "dependents", "related", "dependency_ready", "blocked_reason", "unblocks_reason"] } as unknown as NativeIssue;
+    const kept = retainOmittedRelations(previous as unknown as NativeIssue, response);
+    expect(kept.dependencies).toEqual([blocker.work_item_id]);
+    expect(kept.blockers).toEqual([blocker]);
+    expect(kept.dependents).toEqual([blocker]);
+    expect(kept.related).toEqual([blocker]);
+    expect(kept.dependency_ready).toBeUndefined();
+    expect(statusPill(toWorkItemView(kept, "Example"))?.label ?? null).toBe("Waiting on #7");
+    const authoritative = retainOmittedRelations(previous as unknown as NativeIssue, { ...response, omitted_fields: undefined } as unknown as NativeIssue);
+    expect(authoritative.dependencies).toEqual([]);
+    expect(authoritative.blockers).toEqual([]);
+    expect(authoritative.dependency_ready).toBe(false);
+    expect(statusPill(toWorkItemView(authoritative, "Example"))?.label ?? null).toBeNull();
   });
 
   it("keeps the dependency popover open while live chips update", async () => {
@@ -452,10 +507,6 @@ describe("the board card", () => {
     fireEvent.click(screen.getByTestId("lane-menu-item-In Review"));
     expect(onMove).toHaveBeenCalledWith(expect.objectContaining({ id: item().id }), "In Review");
   });
-
-  // Escape and focus return are asserted in a real browser
-  // (tests/visual/work.spec.js): while a Base UI menu is open, jsdom spends
-  // seconds per frame on its positioner, so a wait inside it times out.
 
   it("has no move menu at all when the workflow allows none", () => {
     render(
@@ -707,16 +758,16 @@ describe("completed counts", () => {
     vi.stubGlobal("fetch", async (...args: Parameters<typeof fixture.fetch>) => {
       const response = await fixture.fetch(...args);
       const url = new URL(args[0], "http://fixture.test");
-      if (url.pathname.endsWith("/projects/proj_alpha")) {
-        return Response.json({ ...await response.json(), states });
-      }
-      if (url.pathname.endsWith("/work-items")) {
-        return Response.json({ ...await response.json(), work: {
+      if (!url.pathname.endsWith("/work-board")) return response;
+      const body = await response.json();
+      for (const entry of body.projects) {
+        entry.project = { ...entry.project, states };
+        entry.work = {
           lanes, completed: 9, cancelled: 2, total: 43, as_of: "2026-10-07T12:00:00Z", truncated: false, items: [],
           shipped_windows: [{ window: "1h", shipped: 1, cancelled: 0 }, { window: "24h", shipped: 9, cancelled: 2 }, { window: "7d", shipped: 30, cancelled: 5 }],
-        } });
+        };
       }
-      return response;
+      return Response.json(body);
     });
     let current!: ReturnType<typeof useBoard>;
     function Probe() { current = useBoard("proj_alpha", { ...DEFAULT_VIEW_STATE, completedWindow: "24h" }); return <div />; }
@@ -948,9 +999,11 @@ vi.mock("../../src/app/App.tsx", () => ({
   useShell: () => ({ conversations: [], connection: { tone: "dc-ok", label: "Connected", detail: null, tooltip: "Fixture" } }),
 }));
 
+const workspacePanelState = vi.hoisted(() => ({ open: false, active: null as string | null }));
+
 vi.mock("../../src/app/components/ChatWorkspace.tsx", () => ({
   ChatWorkspace: ({ children }: { children: React.ReactNode }) => <>{children}</>,
-  useWorkspacePanel: () => ({ open: false, active: null, activate: vi.fn(), close: vi.fn() }),
+  useWorkspacePanel: () => ({ open: workspacePanelState.open, active: workspacePanelState.active, activate: vi.fn(), close: vi.fn() }),
 }));
 
 vi.mock("../../src/app/work/IssueAsk.tsx", () => ({
@@ -958,7 +1011,7 @@ vi.mock("../../src/app/work/IssueAsk.tsx", () => ({
   IssueAskPanel: () => null,
 }));
 
-afterEach(() => { vi.unstubAllGlobals(); globalThis.localStorage.clear(); resetRunnerNamesForTests(); });
+afterEach(() => { workspacePanelState.open = false; workspacePanelState.active = null; vi.unstubAllGlobals(); globalThis.localStorage.clear(); resetRunnerNamesForTests(); });
 
 async function pagedWork(path = "/work", wrapFetch?: (fetch: ReturnType<typeof workPaginationFixture>["fetch"]) => ReturnType<typeof workPaginationFixture>["fetch"]) {
   const fixture = workPaginationFixture();
@@ -1219,16 +1272,15 @@ describe("the cached Work read", () => {
     let perCardReads = 0;
     let revision = "1";
     const fixture = await pagedWork("/work", (fetch) => async (input, init) => {
-      if (String(input).includes("/work-items?") || /\/projects\/[^/]+$/.test(String(input))) await base;
+      if (String(input).includes("/work-board?")) await base;
       if (/\/(attempts|changes)(\?|$)/.test(String(input))) {
         perCardReads++;
         throw new Error("Unexpected per-card read");
       }
       const response = await fetch(input, init);
-      if (!String(input).includes("/work-items?")) return response;
+      if (!String(input).includes("/work-board?")) return response;
       const body = await response.json();
-      body.items = body.items.map((issue: NativeIssue) => ({ ...issue, revision }));
-      if (body.work) body.work.items = body.work.items.map((issue: NativeIssue) => ({ ...issue, revision }));
+      body.cards = body.cards.map((card: { issue: NativeIssue }) => ({ ...card, issue: { ...card.issue, revision } }));
       return Response.json(body);
     });
     const spinner = await screen.findByText("Loading work…");
@@ -1257,6 +1309,7 @@ describe("the cached Work read", () => {
     expect(perCardReads).toBe(0);
     expect(within(screen.getByRole("region", { name: "In Progress" })).getByText("1 live")).not.toBeNull();
     expect(screen.getAllByText("Running")).toHaveLength(1);
+    const boardReads = fixture.requests.filter((request) => request.url.pathname.endsWith("/work-board")).length;
     for (const [query, count] of [["state=Todo", 0], ["state=In+Progress", 1], ["lanes=Todo", 0]] as const) {
       await act(async () => { await fixture.router.navigate({ to: `/work?${query}` }); });
       await settledWork();
@@ -1265,9 +1318,10 @@ describe("the cached Work read", () => {
       expect(screen.queryAllByText("1 live")).toHaveLength(count);
       expect(perCardReads).toBe(0);
     }
+    expect(fixture.requests.filter((request) => request.url.pathname.endsWith("/work-board"))).toHaveLength(boardReads);
   });
 
-  it.each([false, true])("shares base reads and refreshes memory cards on return (working set: %s)", async (workingSet) => {
+  it.each([false, true])("shares one board read and renders memory cards on return without a request (working set: %s)", async (workingSet) => {
     const fixture = workPaginationFixture();
     await fixture.control();
     let hold = false;
@@ -1286,22 +1340,24 @@ describe("the cached Work read", () => {
     }
     const mounted = render(<ClientContext.Provider value={fixture.client}><Probe /><Probe /></ClientContext.Provider>);
     await waitFor(() => expect(snapshots.at(-1)!.resolved).toBe(true));
-    expect(fixture.requests.filter((request) => request.url.pathname.endsWith("/proj_alpha/work-items"))).toHaveLength(6);
-    expect(fixture.requests.filter((request) => request.url.pathname.endsWith("/proj_alpha"))).toHaveLength(1);
+    const boards = fixture.requests.filter((request) => request.url.pathname.endsWith("/work-board"));
+    expect(boards).toHaveLength(1);
+    expect(boards[0]!.url.searchParams.getAll("project")).toEqual(["proj_alpha", "proj_beta"]);
+    expect(fixture.requests.filter((request) => /\/projects\/[^/]+(\/work-items|\/board\/counts)?$/.test(request.url.pathname))).toHaveLength(0);
     mounted.unmount();
     hold = true;
     const requestCount = fixture.requests.length;
     const before = snapshots.length;
     render(<ClientContext.Provider value={fixture.client}><Probe /></ClientContext.Provider>);
     expect(snapshots[before]!.items.length).toBeGreaterThan(0);
+    expect(snapshots[before]!.items).toEqual(snapshots[before - 1]!.items);
     expect(snapshots[before]!.loading).toBe(false);
-    expect(snapshots[before]!.live).toBe(false);
-    expect(snapshots.at(-1)!.items.length).toBeGreaterThan(0);
-    await act(async () => { release(); });
-    await waitFor(() => expect(fixture.requests.length).toBeGreaterThan(requestCount));
+    expect(snapshots[before]!.refreshing).toBe(false);
+    await act(async () => { release(); await new Promise((resolve) => setTimeout(resolve, 0)); });
+    expect(fixture.requests).toHaveLength(requestCount);
   });
 
-  it("patches pushed cards across working-set focus without new requests or streams", async () => {
+  it("patches a pushed card across working-set focus with one item request and no new streams", async () => {
     const sources: EventTarget[] = [];
     vi.stubGlobal("EventSource", class extends EventTarget {
       readyState = 1;
@@ -1311,6 +1367,7 @@ describe("the cached Work read", () => {
     const fixture = workPaginationFixture();
     await fixture.control();
     vi.stubGlobal("fetch", fixture.fetch);
+    const direct = makeWorkHttp({ ...fixture.client.http, fetch: fixture.fetch });
     let current!: ReturnType<typeof useBoard>;
     let focus!: (project: string | null) => void;
     function Probe() {
@@ -1321,10 +1378,8 @@ describe("the cached Work read", () => {
     }
     render(<ClientContext.Provider value={fixture.client}><Probe /></ClientContext.Provider>);
     await waitFor(() => expect(current.resolved).toBe(true));
-    const response = await fixture.fetch("/api/v2/organizations/org_mock/projects/proj_alpha/work-items?include=board&state=Todo");
-    const page = await response.json();
-    const card = page.cards[0];
-    const unchanged = current.items.find((item) => item.id !== card.issue.work_item_id)!;
+    const target = current.items.find((item) => item.projectId === "proj_alpha" && item.state === "Todo")!;
+    const unchanged = current.items.find((item) => item.id !== target.id)!;
     const before = fixture.requests.length;
     expect(sources).toHaveLength(2);
     act(() => focus("proj_alpha"));
@@ -1332,54 +1387,80 @@ describe("the cached Work read", () => {
     act(() => focus("proj_beta"));
     expect(current.items.every((item) => item.projectId === "proj_beta")).toBe(true);
     expect(fixture.requests).toHaveLength(before);
-    expect(sources).toHaveLength(2);
-    const emit = (data: unknown) => act(() => sources[0]!.dispatchEvent(new MessageEvent("activity", { data: JSON.stringify(data) })));
-    emit({ sequence: 0, gap: false, deltas: [] });
-    expect(fixture.requests).toHaveLength(before);
-    emit({ sequence: 1, gap: false, deltas: [{ sequence: 1, previous: card,
-      current: { ...card, attempt: { ...ATTEMPTS[0]!, count: 4 }, issue: { ...card.issue, title: "Pushed title", revision: "900" } } }], work: page.work });
-    expect(current.items.some((item) => item.id === card.issue.work_item_id)).toBe(false);
+    const issue = await direct.getWorkItem("proj_alpha", target.id);
+    await direct.transition({ projectId: "proj_alpha", itemId: target.id, key: "pushed-move", expectedRevision: issue.revision!, state: "In Progress", reason: "user_requested" });
+    const pushed = fixture.requests.length;
+    act(() => sources[0]!.dispatchEvent(new MessageEvent("work_item", { data: JSON.stringify({ entity_id: target.id, kind: "upsert" }), lastEventId: "1" })));
+    await waitFor(() => expect(fixture.requests.length).toBe(pushed + 1));
+    expect(fixture.requests.at(-1)!.url.searchParams.getAll("item")).toEqual([target.id]);
     act(() => focus(null));
-    expect(current.items.find((item) => item.id === card.issue.work_item_id)?.title).toBe("Pushed title");
+    await waitFor(() => expect(current.items.find((item) => item.id === target.id)?.state).toBe("In Progress"));
     expect(sources).toHaveLength(2);
-    expect(current.items.find((item) => item.id === card.issue.work_item_id)?.attempt?.attemptNumber).toBe(4);
     expect(current.items.find((item) => item.id === unchanged.id)).toBe(unchanged);
     expect(current.refreshing).toBe(false);
-    expect(fixture.requests).toHaveLength(before);
+    expect(fixture.requests).toHaveLength(pushed + 1);
   });
 
 });
 
 describe("the live Work continuation intent", () => {
-  it.each(["board", "list"] as const)("cancels a %s continuation when the actual filter selection changes", async (mode) => {
+  it("cancels a list continuation when the actual filter selection changes", async () => {
     const fixture = workPaginationFixture();
-    await fixture.control(mode === "board" ? { backlogOverflow: true } : {});
+    await fixture.control();
     vi.stubGlobal("fetch", fixture.fetch);
     let current!: ReturnType<typeof useBoard>;
     let changeView!: React.Dispatch<React.SetStateAction<typeof DEFAULT_VIEW_STATE>>;
     function Probe() {
-      const [view, setView] = React.useState<typeof DEFAULT_VIEW_STATE>({ ...DEFAULT_VIEW_STATE, view: mode, tab: "all" });
+      const [view, setView] = React.useState<typeof DEFAULT_VIEW_STATE>({ ...DEFAULT_VIEW_STATE, view: "list", tab: "all" });
       changeView = setView;
       current = useBoard(null, view);
       return <div>{current.items.length}</div>;
     }
     render(<ClientContext.Provider value={fixture.client}><Probe /></ClientContext.Provider>);
     await waitFor(() => expect(current.loading).toBe(false));
-    expect(current.totals).toMatchObject(mode === "board"
-      ? { running: 1, waiting: 8, needAttention: 1, backlog: 405, open: 415, completed: 131, total: 546 }
-      : { running: 1, waiting: 8, needAttention: 1, backlog: 0, open: 10, completed: 131, total: 141 });
+    expect(current.totals).toMatchObject({ running: 1, waiting: 8, needAttention: 1, backlog: 0, open: 10, completed: 131, total: 141 });
     const deferred = fixture.deferPage();
-    act(() => mode === "board" ? current.loadBacklog() : current.loadMore());
+    act(() => current.loadMore());
     await deferred.waiting;
     const continuation = fixture.requests.findLast((request) => request.url.searchParams.has("cursor"))!;
-    const label = mode === "board" ? "overflow" : "older-label";
-    const count = mode === "board" ? 200 : 2;
-    act(() => changeView({ ...DEFAULT_VIEW_STATE, view: mode, tab: "all", q: label }));
-    await waitFor(() => expect(current.items).toHaveLength(count));
+    act(() => changeView({ ...DEFAULT_VIEW_STATE, view: "list", tab: "all", q: "older-label" }));
+    await waitFor(() => expect(current.items).toHaveLength(2));
     expect(continuation.signal?.aborted).toBe(true);
-    expect(current.items.every((item) => item.labels.includes(label))).toBe(true);
+    expect(current.items.every((item) => item.labels.includes("older-label"))).toBe(true);
     await act(async () => { deferred.release(); });
-    expect(current.items).toHaveLength(count);
+    expect(current.items).toHaveLength(2);
+  });
+
+  it("serves every open card of an overflowing board, then searches every page of it per project", async () => {
+    const fixture = workPaginationFixture();
+    await fixture.control({ backlogOverflow: true });
+    vi.stubGlobal("fetch", (input: string, init?: RequestInit) => {
+      const url = new URL(input, "http://fixture.test");
+      if (url.pathname.endsWith("/work-items")) url.searchParams.set("limit", "100");
+      return fixture.fetch(url.pathname + url.search, init);
+    });
+    let current!: ReturnType<typeof useBoard>;
+    let changeView!: React.Dispatch<React.SetStateAction<typeof DEFAULT_VIEW_STATE>>;
+    function Probe() {
+      const [view, setView] = React.useState<typeof DEFAULT_VIEW_STATE>(DEFAULT_VIEW_STATE);
+      changeView = setView;
+      current = useBoard(null, view);
+      return <div>{current.items.length}</div>;
+    }
+    render(<ClientContext.Provider value={fixture.client}><Probe /></ClientContext.Provider>);
+    await waitFor(() => expect(current.loading).toBe(false));
+    expect(current.totals).toMatchObject({ running: 1, waiting: 8, needAttention: 1, backlog: 405, open: 415, completed: 131, total: 546 });
+    expect(current.items.filter((item) => item.state === "Backlog")).toHaveLength(405);
+    const matching = current.items.filter((item) => item.labels.includes("overflow")).map((item) => item.id).toSorted();
+    expect(matching.length).toBeGreaterThan(100);
+    const before = fixture.requests.length;
+    act(() => changeView({ ...DEFAULT_VIEW_STATE, q: "overflow" }));
+    await waitFor(() => expect(current.items.length).toBeGreaterThan(0));
+    await waitFor(() => expect(current.refreshing).toBe(false));
+    expect(current.items.map((item) => item.id).toSorted()).toEqual(matching);
+    const searches = fixture.requests.slice(before).filter((request) => request.url.pathname.endsWith("/work-items"));
+    expect(searches.map((request) => request.url.searchParams.get("q"))).toEqual(searches.map(() => "overflow"));
+    expect(searches.every((request) => request.url.searchParams.get("open") === "true" && !request.url.searchParams.has("state"))).toBe(true);
   });
 
 
@@ -1630,7 +1711,7 @@ describe("the filter-first Work surface", () => {
       await waitFor(() => expect((search as HTMLInputElement).value).toBe(value));
       await settledWork();
       expect(new URLSearchParams(fixture.router.state.location.searchStr).get("q") ?? "").toBe(value);
-      expect(fixture.requests.findLast((request) => request.url.pathname.endsWith("/proj_alpha/work-items"))?.url.searchParams.get("q") ?? "").toBe(value);
+      if (value !== "") expect(fixture.requests.findLast((request) => request.url.pathname.endsWith("/proj_alpha/work-items"))?.url.searchParams.get("q")).toBe(value);
     }
   });
 
@@ -1677,11 +1758,12 @@ describe("the filter-first Work surface", () => {
     expect(within(screen.getByTestId("work-toolbar")).queryByText(/Completed/)).toBeNull();
     expect(screen.getByTestId("stat-completed").tagName).toBe("BUTTON");
     fireEvent.click(screen.getByTestId("stat-completed"));
+    const before = requests.length;
     fireEvent.click(await screen.findByRole("menuitemradio", { name: /^7 days/ }));
     await settledWork();
     expect(parseViewState(router.state.location.searchStr).completedWindow).toBe("7d");
-    expect(requests.filter((request) => request.url.pathname.endsWith("/work-items")).some((request) => request.url.searchParams.get("completed_window") === "7d")).toBe(true);
     expect(screen.getByTestId("stat-completed").textContent).toContain("shipped · 7d");
+    expect(requests.slice(before).filter((request) => /\/(work-board|work-items|board\/counts)$/.test(request.url.pathname))).toHaveLength(0);
   });
 
   it.each(["Todo", ""])("ignores the %s board lane scope in the Active list", async (lanes) => {
@@ -1966,7 +2048,7 @@ describe("the filter-first Work surface", () => {
     await fixture.control();
     let accessStatus = 200;
     vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
-      if (String(input).endsWith("/projects/proj_alpha") && accessStatus !== 200) {
+      if ((String(input).endsWith("/projects/proj_alpha") || String(input).includes("/work-board?")) && accessStatus !== 200) {
         return Response.json({ code: "unauthorized", message: "Project access ended" }, { status: accessStatus });
       }
       return fixture.fetch(String(input), init);
@@ -2171,5 +2253,208 @@ describe("the pull requests page", () => {
     expect(screen.queryByText("No open pull requests")).toBeNull();
     expect(screen.queryByRole("tab")).toBeNull();
     expect(screen.queryByRole("button", { name: "Reload" })).toBeNull();
+  });
+});
+
+describe("board pagination per-lane requests, Backlog Show more, and connection states", () => {
+  it("loads all 79 open cards through /work-board with zero attempt/change fan-out", async () => {
+    clearBoardCache();
+    const fixture = workPaginationFixture();
+    await fixture.control({ open79: true });
+    vi.stubGlobal("fetch", fixture.fetch);
+    const root = createRootRoute({
+      component: () => (
+        <SidebarProvider>
+          <SidebarSearchProvider work>
+            <Outlet />
+          </SidebarSearchProvider>
+        </SidebarProvider>
+      ),
+    });
+    const all = createRoute({ getParentRoute: () => root, path: "/work", component: () => <WorkBoard projectId={null} /> });
+    const router = createRouter({
+      routeTree: root.addChildren([all]),
+      history: createMemoryHistory({ initialEntries: ["/work"] }),
+      ...plainSearchOptions,
+    });
+    render(
+      <ClientContext.Provider value={fixture.client}>
+        <RouterProvider router={router} />
+      </ClientContext.Provider>,
+    );
+    await settledWork();
+    expect(screen.getAllByTestId("issue-card")).toHaveLength(79);
+    expect(screen.queryByText(/Load more/)).toBeNull();
+    const boardRequests = fixture.requests.filter(({ url }) => url.pathname.endsWith("/work-board"));
+    expect(boardRequests.length).toBeGreaterThan(0);
+    expect(boardRequests[0]!.url.searchParams.getAll("project").toSorted()).toEqual(["proj_alpha", "proj_beta"]);
+    expect(fixture.requests.filter(({ url }) => /\/work-items\/[^/]+\/(attempts|changes)/.test(url.pathname))).toHaveLength(0);
+  });
+
+  it("expands overflowing Backlog and retains the 405 server count without global Load more", async () => {
+    clearBoardCache();
+    const fixture = workPaginationFixture();
+    await fixture.control({ backlogOverflow: true });
+    vi.stubGlobal("fetch", fixture.fetch);
+    const root = createRootRoute({
+      component: () => (
+        <SidebarProvider>
+          <SidebarSearchProvider work>
+            <Outlet />
+          </SidebarSearchProvider>
+        </SidebarProvider>
+      ),
+    });
+    const all = createRoute({ getParentRoute: () => root, path: "/work", component: () => <WorkBoard projectId={null} /> });
+    const router = createRouter({
+      routeTree: root.addChildren([all]),
+      history: createMemoryHistory({ initialEntries: ["/work"] }),
+      ...plainSearchOptions,
+    });
+    render(
+      <ClientContext.Provider value={fixture.client}>
+        <RouterProvider router={router} />
+      </ClientContext.Provider>,
+    );
+    await settledWork();
+    expect(screen.getByTestId("lane-count-Backlog").textContent).toBe("405");
+    expect(screen.queryByRole("button", { name: "Show more" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Expand Backlog" }));
+    const backlog = await screen.findByTestId("lane-body-Backlog");
+    await waitFor(() => expect(within(backlog).getAllByTestId("issue-card")).toHaveLength(405));
+    expect(screen.getByTestId("lane-count-Backlog").textContent).toBe("405");
+    expect(screen.queryByText(/Load more/)).toBeNull();
+  });
+
+  it.each(["Loading", "Live", "Updating", "Cached", "Reconnecting", "Not streaming"] as const)(
+    "renders WorkTopBar connection status %s with and without Reload",
+    (label) => {
+      for (const reload of [false, true]) {
+        const { unmount } = render(
+          <WorkTopBar
+            context="Work"
+            title="Board"
+            connection={{
+              tone: label === "Live" ? "dc-ok" : "dc-warn",
+              label,
+              detail: "",
+              tooltip: label,
+              ...(reload ? { action: { label: "Reload", onClick: vi.fn() } } : {}),
+            }}
+            actions={<button>New issue</button>}
+          />,
+        );
+        expect(screen.getByRole("status").textContent).toContain(label);
+        expect(screen.queryAllByRole("button", { name: "Reload" })).toHaveLength(reload ? 1 : 0);
+        expect(screen.getByRole("button", { name: "New issue" })).toBeTruthy();
+        unmount();
+      }
+    },
+  );
+});
+
+describe("issue layout aside, diff surface yield, and GitHub triage holding lane", () => {
+  it.each([0, 1, 3])("retains the Properties aside with %d change requests and omits review dock", async (count) => {
+    clearBoardCache();
+    const changes = Array.from({ length: count }, (_, index) => ({
+      ...changeFixture.change,
+      change_id: `chg_${index}`,
+      title: `Change ${index}`,
+    }));
+    const issueItem: NativeIssue = { ...(itemFixture as unknown as NativeIssue), work_item_id: "wi_layout_1", project_id: "proj_alpha" };
+    await pagedWork("/work/i/wi_layout_1", (inner) => async (input, init) => {
+      const url = new URL(String(input), "http://fixture.test");
+      if (url.pathname.endsWith("/work-items/wi_layout_1")) return Response.json(issueItem);
+      if (url.pathname.endsWith("/work-items/wi_layout_1/changes")) return Response.json(changes);
+      if (url.pathname.endsWith("/work-items/wi_layout_1/history")) return Response.json(historyFixture);
+      if (url.pathname.endsWith("/work-items/wi_layout_1/attempts")) return Response.json(attemptsFixture);
+      if (url.pathname.endsWith("/work-items/wi_layout_1/comments")) return Response.json(commentsFixture);
+      return inner(input, init);
+    });
+    await screen.findByTestId("issue-body");
+    const aside = screen.getByRole("complementary", { name: "Properties" });
+    expect(within(aside).getByTestId("issue-properties")).toBeTruthy();
+    expect(screen.queryByTestId("issue-review-dock")).toBeNull();
+    expect(screen.queryByRole("tablist", { name: "Issue review" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Open review" })).toBeNull();
+    expect(screen.getByTestId("issue-activity")).toBeTruthy();
+  });
+
+  it("yields the Properties aside when the Diff surface opens and exposes properties-disclosure", async () => {
+    clearBoardCache();
+    workspacePanelState.open = true;
+    workspacePanelState.active = "diff";
+    const issueItem: NativeIssue = { ...(itemFixture as unknown as NativeIssue), work_item_id: "wi_layout_2", project_id: "proj_alpha" };
+    await pagedWork("/work/i/wi_layout_2", (inner) => async (input, init) => {
+      const url = new URL(String(input), "http://fixture.test");
+      if (url.pathname.endsWith("/work-items/wi_layout_2")) return Response.json(issueItem);
+      if (url.pathname.endsWith("/work-items/wi_layout_2/diff")) return Response.json({ diff: attemptDiffFixture });
+      if (url.pathname.endsWith("/work-items/wi_layout_2/changes")) return Response.json([]);
+      if (url.pathname.endsWith("/work-items/wi_layout_2/history")) return Response.json(historyFixture);
+      if (url.pathname.endsWith("/work-items/wi_layout_2/attempts")) return Response.json(attemptsFixture);
+      if (url.pathname.endsWith("/work-items/wi_layout_2/comments")) return Response.json(commentsFixture);
+      return inner(input, init);
+    });
+    await screen.findByTestId("issue-body");
+    expect(screen.queryByRole("complementary", { name: "Properties" })).toBeNull();
+    fireEvent.click(screen.getByTestId("properties-disclosure"));
+    expect(screen.getByTestId("issue-properties")).toBeTruthy();
+  });
+
+  it("renders Triage holding lane first (non-terminal) and GitHub source link on issue detail", async () => {
+    clearBoardCache();
+    const triageIssue: NativeIssue = {
+      ...(itemFixture as unknown as NativeIssue),
+      work_item_id: "wi_triage_1",
+      project_id: "proj_alpha",
+      title: "Public GitHub report awaiting triage",
+      state: "Triage",
+      terminal: false,
+      linked_source: {
+        url: "https://github.com/acme/orders/issues/12",
+        status: "complete",
+      },
+    };
+    await pagedWork("/work/p/proj_alpha", (inner) => async (input, init) => {
+      const url = new URL(String(input), "http://fixture.test");
+      if (url.pathname.endsWith("/work-board")) {
+        const response = await inner(input, init);
+        const body = (await response.json()) as {
+          projects: Array<{ project: NativeProject }>;
+          lanes: Array<{ state: string }>;
+        };
+        return Response.json({
+          ...body,
+          projects: body.projects.map((entry) => ({
+            ...entry,
+            project: {
+              ...entry.project,
+              states: [
+                { name: "Triage", dispatchable: false, terminal: false, transitions: ["Todo"] },
+                ...entry.project.states,
+              ],
+            },
+          })),
+          lanes: [{ state: "Triage" }, ...body.lanes],
+          cards: [{ issue: triageIssue, attempt: null, change: null }],
+        });
+      }
+      if (url.pathname.endsWith("/work-items/wi_triage_1")) return Response.json(triageIssue);
+      if (url.pathname.endsWith("/work-items/wi_triage_1/changes")) return Response.json([]);
+      if (url.pathname.endsWith("/work-items/wi_triage_1/history")) return Response.json(historyFixture);
+      if (url.pathname.endsWith("/work-items/wi_triage_1/attempts")) return Response.json(attemptsFixture);
+      if (url.pathname.endsWith("/work-items/wi_triage_1/comments")) return Response.json(commentsFixture);
+      return inner(input, init);
+    });
+    const lanes = await screen.findAllByTestId("board-lane");
+    expect(lanes[0]!.getAttribute("data-lane")).toBe("Triage");
+    expect(lanes[0]!.getAttribute("data-terminal")).not.toBe("true");
+    expect(lanes[0]!.textContent).toContain("Public GitHub report awaiting triage");
+
+    fireEvent.click(within(lanes[0]!).getByText("Public GitHub report awaiting triage"));
+    await screen.findByTestId("issue-body");
+    expect(screen.getByRole("complementary", { name: "Properties" }).textContent).toContain("Triage");
+    const link = within(screen.getByTestId("issue-linked-source")).getByRole("link", { name: "GitHub source" });
+    expect(link.getAttribute("href")).toBe("https://github.com/acme/orders/issues/12");
   });
 });

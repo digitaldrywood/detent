@@ -2,13 +2,25 @@ package orchestrator
 
 import (
 	"context"
-	"fmt"
+	"log/slog"
 	"strings"
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/connector"
+	"github.com/digitaldrywood/detent/internal/provenance"
+	runpkg "github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/store"
+	"github.com/digitaldrywood/detent/internal/telemetry"
 	"github.com/digitaldrywood/detent/internal/workpad"
+)
+
+const (
+	blockedRecoveryOwnerOrchestrator               = "orchestrator"
+	blockedRecoveryOwnerHuman                      = "human"
+	blockedRecoveryOwnerOperator                   = "operator"
+	blockedRecoveryPredicateManaged                = "managed"
+	blockedReadyPullRequestLookupNoneReason        = "ready_pr_lookup_none"
+	blockedReadyPullRequestLookupUnavailableReason = "ready_pr_lookup_unavailable"
 )
 
 const reworkBreakerStageUpdateSkew = time.Second
@@ -54,15 +66,6 @@ type BlockedRecoveryDecision struct {
 	Detail      string
 }
 
-type reworkBreakerPark struct {
-	Event     store.WorkflowPhaseEvent
-	Reason    AutoPromoteReason
-	PRNumber  int64
-	HeadSHA   string
-	Signature string
-	Timeline  store.WorkflowTimeline
-}
-
 func EvaluateBlockedRecovery(issue connector.Issue) BlockedRecoveryDecision {
 	return evaluateBlockedRecovery(issue, normalizeBlockedRecoveryConfig(BlockedRecoveryConfig{
 		Enabled:      true,
@@ -80,7 +83,7 @@ func EvaluateBlockedRecoveryWithConfig(issue connector.Issue, cfg BlockedRecover
 }
 
 func evaluateBlockedRecovery(issue connector.Issue, cfg BlockedRecoveryConfig, terminalStates []string) BlockedRecoveryDecision {
-	issue = issueWithTextDependencyRefs(issue)
+	issue = issueWithoutSelfDependencies(issue)
 	cfg = normalizeBlockedRecoveryConfig(cfg)
 	if !stateIn(issue.State, cfg.SourceStates) {
 		return blockedRecoveryDecision(BlockedRecoveryActionNone, BlockedRecoveryReasonNotBlocked, "")
@@ -180,69 +183,369 @@ func (o *Orchestrator) recoverBlockedIssues(
 ) map[string]struct{} {
 	transitioned := map[string]struct{}{}
 	for _, issue := range issues {
-		if issue.ID != "" && o.recoverCauseBlockedIssue(ctx, state, issue, now) {
+		if issue.ID != "" && o.recoverBlockedIssue(ctx, state, issue, now) {
 			transitioned[issue.ID] = struct{}{}
 		}
 	}
 	return transitioned
 }
 
-func (o *Orchestrator) resolveBlockedRecoveryDependencies(ctx context.Context, state *State, issues []connector.Issue) map[string]*blockedRecoveryDependencyEvidence {
-	if _, ok := o.connector.(connector.IssueReferenceResolver); !ok {
-		return nil
+func (o *Orchestrator) recoverBlockedIssue(
+	ctx context.Context,
+	state *State,
+	issue connector.Issue,
+	now time.Time,
+) bool {
+	if normalizeState(issue.State) != normalizeState(blockedStatusState) && (issue.IssueContract == nil || issue.IssueContract.ReturnState == "" || normalizeState(issue.State) != normalizeState(o.cfg.StopRunTargetState)) {
+		return false
 	}
-	cohort := make(map[string]*blockedRecoveryDependencyEvidence)
-	var refs []connector.BlockedRef
-	for _, issue := range issues {
-		if strings.TrimSpace(issue.ID) == "" || normalizeState(issue.State) != normalizeState(blockedStatusState) || o.currentBlockedOperatorStop(ctx, state, issue) {
-			continue
+	if o.nativeWorkflow() || o.currentBlockedOperatorStop(ctx, state, issue) || explicitHumanAction(issue) != "" {
+		return false
+	}
+	if reader, ok := o.connector.(connector.CurrentLaneEntryReader); ok {
+		entry, found, err := reader.CurrentLaneEntry(ctx, issue)
+		if err != nil {
+			o.recordDependencyAutoUnblockError(state, issue, err, now)
+			return false
 		}
-		original := issue
-		issue, workpadRefs, current := o.issueWithCurrentWorkpadDependencyRefs(ctx, o.issueWithDependencyRefs(issue))
-		cohort[issue.ID] = &blockedRecoveryDependencyEvidence{issue: issue, workpadRefs: workpadRefs, workpadCurrent: current}
-		refs = append(refs, issue.BlockedBy...)
-		if signal, _ := rawIssueWorkpadSignal(issue); signal != nil && signal.Invalid == nil && signal.Status == workpad.StatusBlocked && (original.WorkpadSignal == nil || len(original.WorkpadSignal.Blockers) == 0 || current) {
-			authority := issue
-			authority.WorkpadSignal = signal
-			for _, blocker := range authority.WithNativeWorkpadAuthority().WorkpadSignal.Blockers {
-				if blocker.Predicate != nil && normalizedIssueIdentifier(blocker.Predicate.Identifier) != normalizedIssueIdentifier(issue.Identifier) {
-					refs = append(refs, connector.BlockedRef{Identifier: blocker.Predicate.Identifier})
-				}
+		if found && entry.Actor.Kind == "human" {
+			return false
+		}
+	}
+	issue = issueWithoutSelfDependencies(issue)
+	if issueBlockedByNonTerminal(issue, o.cfg.TerminalStates) {
+		return false
+	}
+	if o.currentBlockedHumanIntent(ctx, state, issue) {
+		parkedAt, found := o.currentBlockedRecoveryParkedAt(ctx, state, issue)
+		if !found {
+			return false
+		}
+		evidence := clearedHumanActionEvidence(issue, parkedAt, now)
+		if evidence == nil {
+			return false
+		}
+		return o.applyRecordedBlockerRecovery(ctx, state, issue, nil, []telemetry.BlockerEvidence{*evidence}, now)
+	}
+	if err := o.retryMachineFailure(ctx, state, issue, nextAttempt(state.Retry[issue.ID].Attempt), now, issue.BlockerReason, ""); err != nil {
+		if o.logger != nil {
+			o.logger.Warn("blocked recovery retry failed", "issue_id", issue.ID, "error", err)
+		}
+		return false
+	}
+	return true
+}
+
+func (o *Orchestrator) newBlockedRecoveryMetadata(
+	ctx context.Context,
+	issue connector.Issue,
+	runMode string,
+	cause string,
+	targetState string,
+	fallback DiffStats,
+) workflowLaneMetadata {
+	resumable := dependencyAutoUnblockStartedSignal(issue)
+	if !resumable {
+		var present bool
+		if o.recoveryInspector != nil {
+			inspectionIssue := cloneIssue(issue)
+			if strings.TrimSpace(targetState) != "" {
+				inspectionIssue.State = targetState
+			}
+			present, resumable = o.recoveryInspector.BlockedRecoveryWorkspace(ctx, runpkg.RunRequest{
+				Issue: inspectionIssue,
+			})
+		}
+		if !present {
+			resumable = fallback.UnpushedCommits > 0 || fallback.FilesChanged > 0
+		}
+	}
+	if resumable {
+		targetState = autoPromoteReworkState
+	}
+	return workflowLaneMetadata{
+		BlockedRecovery: &workflowLaneBlockedRecoveryMetadata{
+			Owner:           blockedRecoveryOwnerOrchestrator,
+			SourceRevision:  holdSourceRevision(issue),
+			ExpiresAt:       time.Now().UTC().Add(o.cfg.MaxRetryBackoff),
+			Cause:           strings.TrimSpace(cause),
+			Predicate:       blockedRecoveryPredicateManaged,
+			TargetState:     firstNonBlank(targetState, "Todo"),
+			RunMode:         strings.TrimSpace(runMode),
+			IntentResumable: resumable,
+		},
+	}
+}
+
+func BlockedRecoveryHumanHoldReason(issue connector.Issue, optoutLabel string) string {
+	if explicitHumanAction(issue) != "" {
+		return "human_action"
+	}
+	configuredOptout := normalizeLabel(optoutLabel)
+	for _, label := range issue.Labels {
+		normalized := normalizeLabel(label)
+		if normalized == "requires-human-review" || configuredOptout != "" && normalized == configuredOptout {
+			return "human_action"
+		}
+	}
+	return ""
+}
+
+func (o *Orchestrator) currentBlockedOperatorStop(ctx context.Context, state *State, issue connector.Issue) bool {
+	if issue.Metadata["hub_profile"] == "native" && strings.EqualFold(issue.State, blockedStatusState) && issue.Metadata["hub_operator_stop"] == "true" {
+		return true
+	}
+	if state != nil {
+		if intent := state.Blocked[issue.ID]; intent.Source == BlockedSourceOperatorStop && blockedEntryMatchesCurrent(issue, intent.BlockedAt) {
+			return true
+		}
+	}
+	entry, ok := o.latestWorkflowLaneEntry(ctx, issue)
+	if !ok || normalizeState(entry.Event.PhaseName) != normalizeState(blockedStatusState) || !workflowLaneEntryMatchesCurrent(issue, entry.Event) {
+		return false
+	}
+	switch strings.TrimSpace(entry.Event.Reason) {
+	case string(store.WorkAttemptTerminalOperatorStopped):
+		return strings.TrimSpace(entry.Metadata.HumanAction) != "" || entry.Metadata.BlockedRecovery != nil && entry.Metadata.BlockedRecovery.Owner == blockedRecoveryOwnerOperator
+	case "operator_move":
+		return entry.Metadata.Provenance.Basis == provenance.BasisAuthenticatedHuman
+	}
+	return false
+}
+
+func (o *Orchestrator) currentBlockedRecoveryPark(
+	ctx context.Context,
+	state *State,
+	issue connector.Issue,
+) (workflowLaneBlockedRecoveryMetadata, bool) {
+	issueID := strings.TrimSpace(issue.ID)
+	if state != nil && issueID != "" {
+		if blocked, ok := state.Blocked[issueID]; ok &&
+			blocked.Recovery != nil &&
+			blockedEntryMatchesCurrent(issue, blocked.BlockedAt) && blocked.Recovery.validate(issue, time.Now()) == nil {
+			return *blocked.Recovery, true
+		}
+	}
+	entry, ok := o.latestWorkflowLaneEntry(ctx, issue)
+	if !ok ||
+		normalizeState(entry.Event.PhaseName) != normalizeState(blockedStatusState) ||
+		!workflowLaneEntryMatchesCurrent(issue, entry.Event) {
+		return workflowLaneBlockedRecoveryMetadata{}, false
+	}
+	if entry.Metadata.BlockedRecovery != nil && entry.Metadata.BlockedRecovery.validate(issue, time.Now()) == nil {
+		return *entry.Metadata.BlockedRecovery, true
+	}
+	return workflowLaneBlockedRecoveryMetadata{}, false
+}
+
+func (o *Orchestrator) currentBlockedHumanIntent(ctx context.Context, _ *State, issue connector.Issue) bool {
+	if explicitHumanAction(issue) != "" {
+		return true
+	}
+	entry, ok := o.latestWorkflowLaneEntry(ctx, issue)
+	if !ok || normalizeState(entry.Event.PhaseName) != normalizeState(blockedStatusState) || !workflowLaneEntryMatchesCurrent(issue, entry.Event) {
+		return false
+	}
+	_, typed := terminalPermissionWait(entry.Metadata.ReasonDetail)
+	return typed
+}
+
+func (o *Orchestrator) currentBlockedRecoveryParkedAt(
+	ctx context.Context,
+	state *State,
+	issue connector.Issue,
+) (time.Time, bool) {
+	issueID := strings.TrimSpace(issue.ID)
+	if state != nil && issueID != "" {
+		if blocked, ok := state.Blocked[issueID]; ok &&
+			blocked.Recovery != nil &&
+			blockedEntryMatchesCurrent(issue, blocked.BlockedAt) &&
+			!blocked.BlockedAt.IsZero() {
+			return blocked.BlockedAt.UTC(), true
+		}
+	}
+	entry, ok := o.latestWorkflowLaneEntry(ctx, issue)
+	parkedAt := workflowLaneTransitionAt(entry.Event)
+	target := blockedStatusState
+	if issue.IssueContract != nil && issue.IssueContract.ReturnState != "" {
+		target = firstNonBlank(o.cfg.StopRunTargetState, blockedStatusState)
+	}
+	if ok &&
+		normalizeState(entry.Event.PhaseName) == normalizeState(target) &&
+		workflowLaneEntryMatchesCurrent(issue, entry.Event) &&
+		!parkedAt.IsZero() {
+		return parkedAt, true
+	}
+	if issue.StageUpdatedAt != nil && !issue.StageUpdatedAt.IsZero() {
+		return issue.StageUpdatedAt.UTC(), true
+	}
+	return time.Time{}, false
+}
+
+func BlockedRecoveryOperatorRemedy(issue connector.Issue, reason string) string {
+	switch strings.ToLower(strings.TrimSpace(reason)) {
+	case "invalid_workpad_signal":
+		if issue.PullRequest == nil && issue.PRNumber == nil {
+			return "Move the issue to Todo or another fresh-work lane; no pull request exists to resume."
+		}
+		return "Correct the latest Codex Workpad detent-status block, or move the issue to a fresh-work lane."
+	case "human_action":
+		if issue.WorkpadSignal != nil && strings.TrimSpace(issue.WorkpadSignal.HumanAction) != "" {
+			return strings.TrimSpace(issue.WorkpadSignal.HumanAction)
+		}
+		return "Complete the requested human action, then update the Workpad."
+	case "unverifiable_blocker":
+		return "Replace the free-text blocker with a typed predicate, or resolve it and update the Workpad."
+	case "recorded_blocker_holds":
+		return "Detent will re-check the recorded blocker predicate on the next tick."
+	case "recorded_blocker":
+		return "Detent is retaining the issue while its recorded blocker predicate is active."
+	case "workpad_blocker":
+		return "Resolve or remove the current Workpad blocker references."
+	case "operator_stop":
+		return "Review the operator stop and route the issue to its intended lane."
+	case "cause_unchanged":
+		return "Change the blocking cause, or move the issue to a lane that starts fresh work."
+	case "transition_failed":
+		return "Retry the lane transition after restoring tracker write access."
+	case githubRESTBudgetWaitingReason, githubRESTBudgetObservationPendingReason:
+		return "Detent will return the issue to its prior lane after the matching GitHub REST budget rises above the worker reserve."
+	case blockedReadyPullRequestLookupNoneReason:
+		return "No PR found for the current workspace branch and head."
+	case blockedReadyPullRequestLookupUnavailableReason:
+		return "Retry exact-head pull request lookup after connector access recovers."
+	case "no_recovery_predicate":
+		return "Add a durable recovery predicate or move the issue to a lane that starts fresh work."
+	default:
+		return "Review the blocked recovery reason and move the issue to an appropriate lane."
+	}
+}
+
+func explicitHumanAction(issue connector.Issue) string {
+	if issue.IssueContract != nil && strings.TrimSpace(issue.IssueContract.HumanAction) != "" {
+		return strings.TrimSpace(issue.IssueContract.HumanAction)
+	}
+	if signal := currentWorkpadHumanAction(issue); signal != nil {
+		return strings.TrimSpace(signal.HumanAction)
+	}
+	return ""
+}
+
+func currentWorkpadHumanAction(issue connector.Issue) *workpad.Signal {
+	signal := issue.WorkpadSignal
+	if issue.Metadata["hub_profile"] != "native" {
+		if index := latestWorkpadCommentIndex(issue.Comments, true); index >= 0 {
+			comment := issue.Comments[index]
+			parsed, _ := workpad.SignalFromComment(comment.Body, comment.URL, dependencyIssueRepo(issue.Identifier))
+			if parsed != nil && parsed.Invalid == nil && parsed.Source == workpad.SourceStructured {
+				parsed.RecordedAt = autoPromoteWorkpadRecordedAt(comment)
+				signal = parsed
 			}
 		}
 	}
-	pending := connector.Issue{}
-	for _, ref := range refs {
-		if identifier := strings.TrimSpace(ref.Identifier); identifier != "" {
-			pending.BlockedBy = append(pending.BlockedBy, connector.BlockedRef{Identifier: identifier})
+	if signal != nil && signal.Invalid == nil && signal.Source == workpad.SourceStructured && signal.Status == workpad.StatusBlocked && strings.TrimSpace(signal.HumanAction) != "" {
+		return signal
+	}
+	return nil
+}
+
+func (o *Orchestrator) blockHumanOwnedWorkerFailure(
+	ctx context.Context,
+	state *State,
+	event runpkg.Completion,
+	running Running,
+	cause string,
+	detail string,
+	eventName string,
+	eventAttrs ...any,
+) bool {
+	if state == nil || event.Err == nil || strings.TrimSpace(cause) == "" {
+		return false
+	}
+	humanAction := explicitHumanAction(running.Issue)
+	if wait, ok := terminalPermissionWait(event.Result.FinalMessage); ok {
+		humanAction = wait.Question
+	}
+	humanAction = strings.TrimSpace(o.operatorText(humanAction))
+	if humanAction == "" {
+		return o.retryMachineCompletion(ctx, state, event, running, nextAttempt(running.Attempt), detail)
+	}
+
+	issue := cloneIssue(running.Issue)
+	metadata := o.newBlockedRecoveryMetadata(
+		ctx,
+		issue,
+		running.Mode,
+		cause,
+		autoPromoteReworkState,
+		running.DiffStats,
+	)
+	metadata.BlockedRecovery.Owner = blockedRecoveryOwnerHuman
+	metadata.BlockedRecovery.HoldReason = cause
+	metadata.BlockedRecovery.OperatorRemedy = humanAction
+	if issue.NativeLandingHeadSHA != "" {
+		metadata.BlockedRecovery.TargetState = autoPromoteMergingState
+	}
+	metadata.ReasonDetail = workpad.BlockedDetail("", humanAction)
+	metadata.BlockedRecovery.WorkAttemptID = running.WorkAttemptID
+	metadata.BlockedRecovery.AttemptNumber = running.Attempt
+	metadata.BlockedRecovery.AttemptError = detail
+	if err := o.updateIssueStateByIDWithMetadata(ctx, state, issue.ID, issue, blockedStatusState, event.CompletedAt, cause, metadata); err != nil {
+		if o.logger != nil {
+			o.logger.Warn(eventName+" state transition failed", "issue_id", issue.ID, "identifier", issue.Identifier, "error", err)
+		}
+		return false
+	}
+	issue.State = blockedStatusState
+	issue.BlockerReason = cause
+	blockedAt := event.CompletedAt.UTC()
+	issue.StageUpdatedAt = &blockedAt
+	issue.WorkpadSignal = &workpad.Signal{Source: workpad.SourceStructured, Status: workpad.StatusBlocked, HumanAction: humanAction, RecordedAt: &blockedAt}
+	if o.connector != nil {
+		comment := "Detent parked this issue after a non-retryable worker safety failure.\n\n" +
+			"- cause: `" + cause + "`\n" +
+			"- detail: " + detail + "\n" +
+			"- human_action: " + humanAction + "\n\n" + metadata.ReasonDetail
+		if err := o.connector.CreateComment(ctx, issue.ID, comment); err != nil && o.logger != nil {
+			o.logger.Warn(eventName+" comment failed", "issue_id", issue.ID, "identifier", issue.Identifier, "error", err)
 		}
 	}
-	resolved, err := o.resolveDependencyBlockersWithError(ctx, pending)
-	if err != nil {
-		return nil
+	if err := o.releaseClaimWithRetry(ctx, state, issue, issue.ID, "orchestrator_release"); err != nil && o.logger != nil {
+		o.logger.Warn(eventName+" claim release failed", "issue_id", issue.ID, "identifier", issue.Identifier, "error", err)
 	}
-	var fresh []connector.Issue
-	references := make(map[string]connector.Issue)
-	for _, blocker := range resolved {
-		if blocker.Resolved {
-			fresh = append(fresh, blocker.Issue)
-			references[normalizedIssueIdentifier(blocker.Issue.Identifier)] = blocker.Issue
-		}
+	delete(state.Retry, issue.ID)
+	delete(state.BudgetRefusals, issue.ID)
+	delete(state.PriorAttempts, issue.ID)
+
+	if state.Blocked == nil {
+		state.Blocked = map[string]Blocked{}
 	}
-	for _, evidence := range cohort {
-		evidence.references = references
-		for _, ref := range evidence.issue.BlockedBy {
-			ref.Identifier = strings.TrimSpace(ref.Identifier)
-			ref.ID = strings.TrimSpace(ref.ID)
-			ref.State = strings.TrimSpace(ref.State)
-			if strings.TrimSpace(ref.Identifier) == "" && strings.TrimSpace(ref.ID) == "" {
-				continue
-			}
-			evidence.blockers = append(evidence.blockers, dependencyBlocker{Ref: ref})
-		}
-		evidence.blockers = dependencyBlockersWithIssues(evidence.blockers, fresh)
+	state.Blocked[issue.ID] = Blocked{
+		Issue:               issue,
+		Reason:              cause,
+		AttemptError:        detail,
+		WorkAttemptID:       running.WorkAttemptID,
+		RecoveryReason:      humanAction,
+		RecoveryTarget:      metadata.BlockedRecovery.TargetState,
+		RecoveryRemedy:      humanAction,
+		NeedsHumanAttention: true,
+		BlockedAt:           event.CompletedAt,
+		Source:              BlockedSourceProjectStatus,
+		Recovery:            metadata.BlockedRecovery,
 	}
-	return cohort
+	recordStateEvent(state, telemetry.ActivityEvent{
+		At:      event.CompletedAt,
+		Event:   eventName,
+		Message: "parked " + issueLabel(issue) + ": " + detail,
+	})
+	attrs := []any{
+		"cause", cause,
+		"human_action", humanAction,
+		"error", event.Err,
+	}
+	attrs = append(attrs, eventAttrs...)
+	telemetry.LogLifecycleMessage(o.logger, slog.LevelError, telemetry.LifecycleSafetyControl, eventName, detail, o.runningLifecycleCorrelation(issue, running), attrs...)
+	return true
 }
 
 func blockedRecoveryReasonAllowed(cfg BlockedRecoveryConfig, reasonCode string) bool {
@@ -292,101 +595,6 @@ func evaluateStructuredBlockedRecovery(
 	return decision, reasonCode, true
 }
 
-func (o *Orchestrator) latestReworkBreakerPark(ctx context.Context, issue connector.Issue) (reworkBreakerPark, bool) {
-	timeline, ok := o.issueWorkflowTimeline(ctx, issue)
-	if !ok {
-		return reworkBreakerPark{}, false
-	}
-	for index := len(timeline.Events) - 1; index >= 0; index-- {
-		event := timeline.Events[index]
-		if event.PhaseType != store.WorkflowPhaseTypeLane || !strings.EqualFold(strings.TrimSpace(event.Status), "entered") {
-			continue
-		}
-		if normalizeState(event.PhaseName) != normalizeState(blockedStatusState) || !strings.EqualFold(strings.TrimSpace(event.Reason), "rework_limit") {
-			return reworkBreakerPark{}, false
-		}
-		metadata, ok := workflowLaneMetadataFromJSON(event.MetadataJSON)
-		if !ok || metadata.PullRequest == nil {
-			return reworkBreakerPark{}, false
-		}
-		reason, ok := reworkBreakerParkReason(timeline.Events, index, metadata)
-		if !ok {
-			return reworkBreakerPark{}, false
-		}
-		prNumber := metadata.PullRequest.Number
-		headSHA := strings.TrimSpace(metadata.PullRequest.HeadSHA)
-		if prNumber <= 0 || headSHA == "" {
-			return reworkBreakerPark{}, false
-		}
-		return reworkBreakerPark{
-			Event:     event,
-			Reason:    reason,
-			PRNumber:  prNumber,
-			HeadSHA:   headSHA,
-			Signature: fmt.Sprintf("pr=%d;head=%s", prNumber, headSHA),
-			Timeline:  timeline,
-		}, true
-	}
-	return reworkBreakerPark{}, false
-}
-
-func reworkBreakerParkReason(
-	events []store.WorkflowPhaseEvent,
-	parkIndex int,
-	parkMetadata workflowLaneMetadata,
-) (AutoPromoteReason, bool) {
-	if parkMetadata.ReworkBreaker != nil {
-		reason := AutoPromoteReason(strings.TrimSpace(parkMetadata.ReworkBreaker.Reason))
-		return reason, reworkBreakerReasonEligible(reason)
-	}
-	for index := parkIndex - 1; index >= 0; index-- {
-		event := events[index]
-		if event.PhaseType != store.WorkflowPhaseTypeLane || !strings.EqualFold(strings.TrimSpace(event.Status), "entered") {
-			continue
-		}
-		if normalizeState(event.PhaseName) == normalizeState(blockedStatusState) {
-			return "", false
-		}
-		if normalizeState(event.PhaseName) != normalizeState(autoPromoteReworkState) {
-			continue
-		}
-		reason := AutoPromoteReason(strings.TrimSpace(event.Reason))
-		if !reworkBreakerReasonEligible(reason) {
-			continue
-		}
-		metadata, ok := workflowLaneMetadataFromJSON(event.MetadataJSON)
-		if !ok || !reworkBreakerPullRequestMetadataEqual(metadata.PullRequest, parkMetadata.PullRequest) {
-			continue
-		}
-		return reason, true
-	}
-	return "", false
-}
-
-func reworkBreakerReasonEligible(reason AutoPromoteReason) bool {
-	switch reason {
-	case AutoPromoteReasonCINotGreen, AutoPromoteReasonMergeConflicts:
-		return true
-	default:
-		return false
-	}
-}
-
-func reworkBreakerPullRequestMetadataEqual(left, right *workflowLanePullRequestMetadata) bool {
-	return left != nil && right != nil &&
-		left.Number > 0 && left.Number == right.Number &&
-		strings.TrimSpace(left.HeadSHA) != "" && strings.TrimSpace(left.HeadSHA) == strings.TrimSpace(right.HeadSHA)
-}
-
-func reworkBreakerIssueHeld(issue connector.Issue, terminalStates []string) bool {
-	issue = issueWithTextDependencyRefs(issue.WithNativeWorkpadAuthority())
-	if blockedRefsUnresolved(issue.BlockedBy, terminalStates) || blockedRecoveryHumanOnly(issue) {
-		return true
-	}
-	signal := issue.WorkpadSignal
-	return signal != nil && (signal.Invalid != nil || strings.TrimSpace(signal.HumanAction) != "" || len(signal.Blockers) > 0)
-}
-
 func blockedRefsUnresolved(refs []connector.BlockedRef, terminalStates []string) bool {
 	for _, ref := range refs {
 		switch strings.ToLower(strings.TrimSpace(ref.TrackerState)) {
@@ -402,28 +610,8 @@ func blockedRefsUnresolved(refs []connector.BlockedRef, terminalStates []string)
 	return false
 }
 
-func blockedRecoverySignature(issue connector.Issue) (string, bool) {
-	prNumber := 0
-	fingerprint := ""
-	baseSHA := ""
-	if issue.PRNumber != nil {
-		prNumber = *issue.PRNumber
-	}
-	if pr := issue.PullRequest; pr != nil {
-		if pr.Number > 0 {
-			prNumber = pr.Number
-		}
-		fingerprint = strings.TrimSpace(pr.DiffFingerprint)
-		baseSHA = strings.TrimSpace(pr.BaseSHA)
-	}
-	if prNumber <= 0 || fingerprint == "" || baseSHA == "" {
-		return "", false
-	}
-	return fmt.Sprintf("pr=%d;fingerprint=%s;base=%s", prNumber, fingerprint, baseSHA), true
-}
-
 func blockedRecoveryHumanOnly(issue connector.Issue) bool {
-	return BlockedRecoveryHumanHoldReason(issue, "") == "human_action" || issue.WorkpadSignal != nil && issue.WorkpadSignal.ReasonCode == "permission_wait"
+	return BlockedRecoveryHumanHoldReason(issue, "") == "human_action"
 }
 
 func blockedRecoveryNoCurrentHeadCI(pr *connector.PullRequest) bool {
@@ -431,12 +619,4 @@ func blockedRecoveryNoCurrentHeadCI(pr *connector.PullRequest) bool {
 		return false
 	}
 	return pr.CheckRunCount == 0 && pr.StatusContextCount == 0
-}
-
-type blockedRecoveryDependencyEvidence struct {
-	issue          connector.Issue
-	workpadRefs    []connector.BlockedRef
-	workpadCurrent bool
-	blockers       []dependencyBlocker
-	references     map[string]connector.Issue
 }

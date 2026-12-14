@@ -23,7 +23,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/digitaldrywood/detent/internal/apikey"
 	"github.com/digitaldrywood/detent/internal/attachment"
 	"github.com/digitaldrywood/detent/internal/claudecode"
 	"github.com/digitaldrywood/detent/internal/hubclient"
@@ -37,20 +36,17 @@ import (
 )
 
 func TestNativeAgentEvidence(t *testing.T) {
-	if testing.Short() {
-		t.Skip("durable SQLite integration")
-	}
-
+	t.Parallel()
 	f := newEntryFixture(t)
 	store := newSpacesFixture(t, false)
-	storage, err := attachment.NewStorage(t.Context(), store.config(), store.transport)
+	storage, err := attachment.NewStorage(t.Context(), store.Config(), store.Transport)
 	if err != nil {
 		t.Fatal(err)
 	}
 	f.service.attachments = storage
 	owner := newBrowser(t, f.service.Handler())
-	owner.login("/organizations/org_alpha/organization", "user_alice:porg_alpha")
-	_, page := owner.get("/organizations/org_alpha/organization")
+	owner.Login("/organizations/org_alpha/organization", "user_alice:porg_alpha")
+	_, page := owner.Get("/organizations/org_alpha/app/bootstrap")
 	o := pilotOrganization{id: "org_alpha", project: attachmentProject(t, owner, "org_alpha"), ownerCSRF: csrfFrom(t, page)}
 	var previousIssue tracker.NativeIssue
 	var previousAttempt string
@@ -70,17 +66,25 @@ func TestNativeAgentEvidence(t *testing.T) {
 			machine := func(method, path, token string, input any) pilotResponse {
 				return request(method, path, jsonBody(t, input), map[string]string{"Content-Type": "application/json", "Authorization": "Bearer " + token})
 			}
-			binding := runnerauth.NewBinding()
+			identityPath := filepath.Join(t.TempDir(), "private", "runner.json")
+			file, err := runnerauth.Initialize(identityPath, testPublicURL+"/organizations/"+o.id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			binding := file.Identity.Binding
 			enrollment := ownerJSON(http.MethodPost, o.api()+"/runner-enrollments", o.ownerCSRF, runnerauth.EnrollmentRequest{Binding: binding, ProjectIDs: []tracker.ProjectID{tracker.ProjectID(o.project)}, Operations: []string{runnerauth.Read, runnerauth.Claim, runnerauth.Heartbeat, runnerauth.Events}, TTLSeconds: 900})
 			pilotStatus(t, "enrollment", enrollment, http.StatusCreated)
 			var issued runnerauth.Enrollment
 			pilotDecode(t, enrollment, &issued)
-			credential, err := apikey.GenerateToken()
-			if err != nil {
+			credential := file.Credential
+			redemption := runnerauth.Redemption{BackendIsolation: isolation.Report{"codex": {isolation.Sandbox, isolation.NativeTrusted}, "claude": {isolation.Sandbox, isolation.NativeTrusted}}, Binding: binding, Credential: credential, Hostname: "evidence-runner", DisplayName: "evidence-runner", Capacity: 1, Version: "test", OS: "linux", Architecture: "amd64"}
+			redeemed := machine(http.MethodPost, o.api()+"/runner-enrollments/redeem", issued.Token, redemption)
+			pilotStatus(t, "redemption", redeemed, http.StatusCreated)
+			var identity runnerauth.Identity
+			pilotDecode(t, redeemed, &identity)
+			if err := runnerauth.Save(identityPath, runnerauth.File{Schema: 1, HubURL: file.HubURL, Identity: identity, Credential: credential}); err != nil {
 				t.Fatal(err)
 			}
-			redemption := runnerauth.Redemption{BackendIsolation: isolation.Report{"codex": {isolation.Sandbox, isolation.NativeTrusted}, "claude": {isolation.Sandbox, isolation.NativeTrusted}}, Binding: binding, Credential: credential, Hostname: "evidence-runner", DisplayName: "evidence-runner", Capacity: 1, Version: "test", OS: "linux", Architecture: "amd64"}
-			pilotStatus(t, "redemption", machine(http.MethodPost, o.api()+"/runner-enrollments/redeem", issued.Token, redemption), http.StatusCreated)
 			descriptor := pilotPolicy()
 			pilotStatus(t, "policy", ownerJSON(http.MethodPut, o.projectAPI()+"/onboarding/policy", o.ownerCSRF, policy.Change{Policy: descriptor}), http.StatusOK)
 			var issue tracker.NativeIssue
@@ -105,11 +109,13 @@ func TestNativeAgentEvidence(t *testing.T) {
 			pilotDecode(t, inputUpload, &inputAttachment)
 			inputComment := ownerJSON(http.MethodPost, o.projectAPI()+"/work-items/"+string(issue.WorkItemID)+"/comments", o.ownerCSRF, tracker.CreateComment{Mutation: tracker.Mutation{IdempotencyKey: "input-comment"}, Body: inputAttachment.Reference})
 			pilotStatus(t, "human input comment", inputComment, http.StatusOK)
-			client, err := hubclient.New(hubclient.Config{URL: testPublicURL + "/organizations/" + o.id, TokenSource: func() string { return credential }, HTTPClient: &http.Client{Transport: handlerTransport{f.service.Handler()}}})
+			client, err := hubclient.New(hubclient.Config{URL: file.HubURL, IdentityFile: identityPath, HTTPClient: &http.Client{Transport: handlerTransport{f.service.Handler()}}})
 			if err != nil {
 				t.Fatal(err)
 			}
-			scheduler, err := hubclient.NewScheduler(client, hubclient.SchedulerConfig{OrganizationID: tracker.OrganizationID(o.id), NativeProjects: map[string]tracker.ProjectID{"local": tracker.ProjectID(o.project)}, Machine: hubclient.Machine{ID: binding.MachineID, Hostname: "evidence-runner", Capacity: 1, Version: "test", BackendIsolation: redemption.BackendIsolation}, LeaseTTL: 90 * time.Second, HeartbeatInterval: time.Second})
+			scheduler, err := hubclient.NewScheduler(client, hubclient.SchedulerConfig{CapacityConfiguration: func(context.Context, *runnerauth.CapacityRequest) *runnerauth.CapacityConfig {
+				return &runnerauth.CapacityConfig{Revision: strings.Repeat("a", 64), LocalLimit: 1, ClientLimit: 1, RuntimeLimit: 1, ObservedAt: time.Now()}
+			}, OrganizationID: tracker.OrganizationID(o.id), NativeProjects: map[string]tracker.ProjectID{"local": tracker.ProjectID(o.project)}, Machine: hubclient.Machine{ID: binding.MachineID, Hostname: "evidence-runner", DisplayName: "evidence-runner", Capacity: 1, Version: "test", BackendIsolation: redemption.BackendIsolation}, LeaseTTL: 90 * time.Second, HeartbeatInterval: time.Second})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -157,11 +163,16 @@ func TestNativeAgentEvidence(t *testing.T) {
 				return runner.ValidationEvidence{Name: path, ContentType: media, Content: content}, err
 			})
 			tools, handler := execution.(runner.ToolExecution).AgentTools()
+			deadline, ok := t.Deadline()
+			if !ok {
+				t.Fatal("missing process deadline")
+			}
+			coverDir := t.TempDir()
 			backend, err := claudecode.NewAgentBackend(claudecode.Options{IsolationPolicy: func() (isolation.Policy, error) {
 				return isolation.Policy{Tier: test.tier}, nil
 			}, CommandFactoryWithArgs: func(ctx context.Context, args []string) *exec.Cmd {
-				cmd := exec.CommandContext(ctx, os.Args[0], append([]string{"-test.run=^TestClaudeEvidenceWorkerProcess$", "--"}, args...)...)
-				cmd.Env = append(os.Environ(), "DETENT_CLAUDE_EVIDENCE_HELPER=1")
+				cmd := exec.CommandContext(ctx, os.Args[0], append([]string{"-test.run=^TestClaudeEvidenceWorkerProcess$", "-test.timeout=" + time.Until(deadline).String(), "--"}, args...)...)
+				cmd.Env = append(os.Environ(), "DETENT_CLAUDE_EVIDENCE_HELPER=1", "GOCOVERDIR="+coverDir)
 				return cmd
 			}})
 			if err != nil {
@@ -237,9 +248,9 @@ func TestNativeAgentEvidence(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				before := len(store.requests())
+				before := len(store.Requests())
 				result, err := handler(t.Context(), runner.AgentToolCall{Name: refusal.name, Arguments: raw})
-				if !errors.Is(err, refusal.want) || result.Success || len(store.requests()) != before {
+				if !errors.Is(err, refusal.want) || result.Success || len(store.Requests()) != before {
 					t.Fatalf("worker input refusal %s %s: %+v, %v, want %v", refusal.name, raw, result, err, refusal.want)
 				}
 			}
@@ -252,9 +263,9 @@ func TestNativeAgentEvidence(t *testing.T) {
 				query string
 				want  int
 			}{{"?offset=invalid", http.StatusBadRequest}, {"?offset=-1", http.StatusBadRequest}, {"?length=1.5", http.StatusBadRequest}, {"?length=32769", http.StatusBadRequest}, {"?length=1&length=2", http.StatusNotFound}} {
-				before := len(store.requests())
+				before := len(store.Requests())
 				read := request(http.MethodGet, inputPath+"/"+inputAttachment.ID+bounds.query, nil, map[string]string{"Authorization": "Bearer " + credential})
-				if read.status != bounds.want || len(store.requests()) != before {
+				if read.status != bounds.want || len(store.Requests()) != before {
 					t.Fatalf("invalid worker read bounds %s: %+v", bounds.query, read)
 				}
 			}
@@ -266,22 +277,22 @@ func TestNativeAgentEvidence(t *testing.T) {
 				missing bool
 				want    error
 			}{{want: operatortool.ErrReadUnavailable}, {missing: true, want: operatortool.ErrAccessDenied}} {
-				store.mu.Lock()
-				object := store.objects[inputKey]
+				store.Mu.Lock()
+				object := store.Objects[inputKey]
 				if unavailable.missing {
-					delete(store.objects, inputKey)
+					delete(store.Objects, inputKey)
 				} else {
-					store.objects[inputKey] = spacesObject{content: []byte("short"), created: object.created}
+					store.Objects[inputKey] = spacesObject{Content: []byte("short"), Created: object.Created}
 				}
-				store.mu.Unlock()
+				store.Mu.Unlock()
 				raw, err := json.Marshal(map[string]string{"project_id": o.project, "attachment_id": inputAttachment.ID})
 				if err != nil {
 					t.Fatal(err)
 				}
 				result, err := handler(t.Context(), runner.AgentToolCall{Name: operatortool.ReadAttachment, Arguments: raw})
-				store.mu.Lock()
-				store.objects[inputKey] = object
-				store.mu.Unlock()
+				store.Mu.Lock()
+				store.Objects[inputKey] = object
+				store.Mu.Unlock()
 				if !errors.Is(err, unavailable.want) || result.Success {
 					t.Fatalf("unavailable worker input: %+v, %v", result, err)
 				}
@@ -361,7 +372,11 @@ func TestNativeAgentEvidence(t *testing.T) {
 			if !ok {
 				t.Fatal("native client unavailable")
 			}
-			pending, err := native.RuntimeEvidence(t.Context(), issue.WorkItemID, "")
+			activeAttempts, err := native.Attempts(t.Context(), issue.WorkItemID, "")
+			if err != nil || len(activeAttempts.Items) != 1 {
+				t.Fatalf("active attempt: %+v, %v", activeAttempts, err)
+			}
+			pending, err := native.RuntimeEvidence(t.Context(), issue.WorkItemID, activeAttempts.Items[0].AttemptID)
 			if err != nil || pending.Attempt == nil || len(pending.Attempt.Evidence) != len(published) || pending.Attempt.Evidence[0].AttachmentID != uploads[0].ID {
 				t.Fatalf("authenticated upload unavailable before finish: %+v, %v", pending.Attempt, err)
 			}
@@ -415,8 +430,8 @@ func TestNativeAgentEvidence(t *testing.T) {
 				want          int
 			}{
 				{"wrong fence", pending.Attempt.AttemptID, issue.WorkItemID, lease.FencingToken + 1, http.StatusConflict},
-				{"wrong attempt", "attempt_missing", issue.WorkItemID, lease.FencingToken, http.StatusConflict},
-				{"cross item", pending.Attempt.AttemptID, previousIssue.WorkItemID, lease.FencingToken, http.StatusNotFound},
+				{"wrong attempt", "attempt_missing", issue.WorkItemID, lease.FencingToken, http.StatusNotFound},
+				{"cross item", pending.Attempt.AttemptID, previousIssue.WorkItemID, lease.FencingToken, http.StatusConflict},
 				{"cross attempt", previousAttempt, issue.WorkItemID, lease.FencingToken, http.StatusConflict},
 			} {
 				if refusal.item == "" || refusal.attempt == "" {
@@ -431,8 +446,8 @@ func TestNativeAgentEvidence(t *testing.T) {
 					t.Fatalf("%s: %+v", refusal.name, response)
 				}
 			}
-			_, organizationPage := owner.get("/organizations/" + o.id + "/organization")
-			other := owner.do(http.MethodPost, "/organizations/"+o.id+"/projects", url.Values{"name": {fmt.Sprintf("Other evidence project %d", index)}, "grant_access": {"true"}, "csrf": {csrfFrom(t, organizationPage)}}, nil)
+			_, organizationPage := owner.Get("/organizations/" + o.id + "/app/bootstrap")
+			other := owner.Do(http.MethodPost, "/organizations/"+o.id+"/projects", url.Values{"name": {fmt.Sprintf("Other evidence project %d", index)}, "grant_access": {"true"}, "csrf": {csrfFrom(t, organizationPage)}}, nil)
 			if other.StatusCode != http.StatusSeeOther {
 				t.Fatalf("other project: %d", other.StatusCode)
 			}
@@ -532,9 +547,9 @@ func TestNativeAgentEvidence(t *testing.T) {
 			if stale.status != http.StatusConflict || !strings.Contains(stale.body, "stale_execution") {
 				t.Fatalf("stale upload: %+v", stale)
 			}
-			store.mu.Lock()
-			objects := len(store.objects)
-			store.mu.Unlock()
+			store.Mu.Lock()
+			objects := len(store.Objects)
+			store.Mu.Unlock()
 			if objects != (index+1)*14 {
 				t.Fatalf("replay or stale upload created extra storage objects: %d", objects)
 			}

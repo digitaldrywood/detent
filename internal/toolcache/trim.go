@@ -2,6 +2,7 @@ package toolcache
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -56,6 +57,12 @@ func (p Policy) NormalizedForCapacity(capacity uint64) Policy {
 	}
 	return p
 }
+
+const (
+	sizeEvictionWindow       = 3 * time.Hour
+	nativeSizeEvictionWindow = 25 * time.Hour
+	trimMarkerName           = "detent-trim.txt"
+)
 
 var cacheEntryName = regexp.MustCompile(`^[0-9a-f]{64}-[ad]$`)
 var cacheStagingName = regexp.MustCompile(`^[0-9a-f]{64}-[ad]\.[A-Z2-7]{26}$`)
@@ -116,6 +123,10 @@ func trim(ctx context.Context, root string, policy Policy, now time.Time, report
 		slog.Warn("skip host Go cache trim: cache marker absent", "path", root)
 		return 0, nil
 	}
+	evictionWindow := nativeSizeEvictionWindow
+	if managed {
+		evictionWindow = sizeEvictionWindow
+	}
 	var total int64
 	defer func() { report.BuildBytes = total }()
 	var candidates []trimEntry
@@ -155,7 +166,7 @@ func trim(ctx context.Context, root string, policy Policy, now time.Time, report
 			}
 		}
 		total += bytes
-		if candidate && (managed || info.ModTime().Before(now.Add(-policy.MaxAge))) {
+		if candidate && info.ModTime().Before(now.Add(-evictionWindow)) {
 			candidates = append(candidates, trimEntry{name: name, bytes: bytes, modified: info.ModTime(), directory: entry.IsDir()})
 		}
 		if entry.IsDir() {
@@ -167,22 +178,19 @@ func trim(ctx context.Context, root string, policy Policy, now time.Time, report
 		return reclaimed, err
 	}
 	report.RetainedBytes = total
-	if managed {
-		if policy.reclaimBytes > 0 {
-			retained := total
-			for _, candidate := range candidates {
-				if candidate.modified.Before(now.Add(-policy.MaxAge)) {
-					retained -= candidate.bytes
-				}
+	if policy.reclaimBytes > 0 {
+		retained := total
+		for _, candidate := range candidates {
+			if candidate.modified.Before(now.Add(-policy.MaxAge)) {
+				retained -= candidate.bytes
 			}
-			policy.MaxBytes = min(policy.MaxBytes, max(1, retained-policy.reclaimBytes))
 		}
-		slices.SortFunc(candidates, func(a, b trimEntry) int { return a.modified.Compare(b.modified) })
+		policy.MaxBytes = min(policy.MaxBytes, max(1, retained-policy.reclaimBytes))
 	}
+	slices.SortFunc(candidates, func(a, b trimEntry) int { return a.modified.Compare(b.modified) })
 	stamp := now.UTC().Format(time.RFC3339Nano)
-	marker := "detent-trim.txt"
 	var previousMarkerBytes int64
-	if info, err := cache.Lstat(marker); err == nil && info.Mode().IsRegular() {
+	if info, err := cache.Lstat(trimMarkerName); err == nil && info.Mode().IsRegular() {
 		previousMarkerBytes = info.Size()
 	}
 	metadata := func(retained int64) string {
@@ -193,7 +201,7 @@ func trim(ctx context.Context, root string, policy Policy, now time.Time, report
 			return reclaimed, err
 		}
 		aged := candidate.modified.Before(now.Add(-policy.MaxAge))
-		if !aged && (!managed || total-previousMarkerBytes+int64(len(metadata(0))) <= policy.MaxBytes) {
+		if !aged && total-previousMarkerBytes+int64(len(metadata(0))) <= policy.MaxBytes {
 			continue
 		}
 		current, err := cache.Lstat(candidate.name)
@@ -237,11 +245,34 @@ func trim(ctx context.Context, root string, policy Policy, now time.Time, report
 	}
 	total -= previousMarkerBytes
 	data := metadata(total + int64(len(metadata(0))))
-	err = cache.WriteFile(marker, []byte(data), 0o600)
+	if err := ctx.Err(); err != nil {
+		return reclaimed, err
+	}
+	err = writeTrimMarker(cache, data)
 	if err == nil {
 		total += int64(len(data))
 		report.LastTrim = stamp
 		report.RetainedBytes = total
 	}
 	return reclaimed, err
+}
+
+func writeTrimMarker(cache *os.Root, data string) (err error) {
+	staged := trimMarkerName + "." + rand.Text()
+	file, err := cache.OpenFile(staged, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err != nil {
+			if removeErr := cache.Remove(staged); !errors.Is(removeErr, os.ErrNotExist) {
+				err = errors.Join(err, removeErr)
+			}
+		}
+	}()
+	_, writeErr := file.WriteString(data)
+	if err := errors.Join(writeErr, file.Close()); err != nil {
+		return err
+	}
+	return cache.Rename(staged, trimMarkerName)
 }

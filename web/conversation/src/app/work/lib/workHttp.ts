@@ -1,3 +1,5 @@
+import { BoardViewWire, decodeBoardView, type BoardView } from "./boardSchema.ts";
+import type { WorkViewState } from "./viewState.ts";
 import { ArchiveUnavailable } from "../../../runtime/archiveDecode.ts";
 import { invalidateArchiveAccess, resolveArchivedResponse } from "../../../runtime/archive.ts";
 import { SavedWorkView, type SavedView, type SavedViewInput } from "./savedViewSchema.ts";
@@ -38,6 +40,7 @@ import {
   NativeIssue,
   NativeLabelList,
   NativeProject,
+  priorityValue,
   PullRequestActionAccepted,
   RelayTicket,
   REVISION_CONFLICT,
@@ -52,6 +55,7 @@ import {
   WorkItemDiff,
 } from "../../../contracts/work.ts";
 import { hubPath } from "../../../runtime/basePath.ts";
+import { currentEpoch } from "../../lib/queryCache.ts";
 
 /**
  * A failed request.
@@ -62,6 +66,8 @@ import { hubPath } from "../../../runtime/basePath.ts";
  * there. `conflict` is the one distinction the board acts on.
  */
 export class WorkApiError extends Error {
+  authorizationConfirmed = false;
+  authorizationProjects: readonly string[] | undefined;
   readonly status: number;
   readonly code: string;
   readonly currentRevision: string | null;
@@ -97,6 +103,14 @@ function messageForStatus(status: number): string {
   return `The request failed (${status}).`;
 }
 
+export function workApiErrorForStatus(status: number, notFoundMessage?: string): WorkApiError {
+  return new WorkApiError({
+    status,
+    code: status === 404 ? "not_found" : "invalid",
+    message: status === 404 && notFoundMessage !== undefined ? notFoundMessage : messageForStatus(status),
+  });
+}
+
 const decodeError = Schema.decodeUnknownSync(NativeError);
 
 function errorFromBody(status: number, body: unknown): WorkApiError {
@@ -117,11 +131,7 @@ function errorFromBody(status: number, body: unknown): WorkApiError {
   } catch {
     // Echo's own 404 and 405 are `{"message": "Not Found"}` with no code, and
     // the hosted event stream answers with no body at all.
-    return new WorkApiError({
-      status,
-      code: status === 404 ? "not_found" : "invalid",
-      message: messageForStatus(status),
-    });
+    return workApiErrorForStatus(status);
   }
 }
 
@@ -134,7 +144,7 @@ export interface WorkHttpOptions {
   readonly apiBase: string;
   readonly csrfToken: string;
   readonly fetch?: FetchLike;
-  readonly onAuthorizationRejected?: () => void;
+  readonly onAuthorizationRejected?: (projectId?: string) => void;
   readonly onConfirmed?: (issue: NativeIssue) => void;
 }
 
@@ -162,7 +172,17 @@ export interface ListWorkItemsInput {
   readonly createdBy?: string | undefined;
 }
 
+const BoardCountSchema = Schema.Struct({
+  kind: Schema.optional(Schema.String), state: Schema.String, total: Schema.Number, running: Schema.Number,
+  shipped_1h: Schema.Number, shipped_24h: Schema.Number, shipped_7d: Schema.Number,
+  cancelled_1h: Schema.Number, cancelled_24h: Schema.Number, cancelled_7d: Schema.Number,
+  projected_at: Schema.String, sequence: Schema.Number,
+});
+export type BoardCount = typeof BoardCountSchema.Type;
+
 export interface WorkHttp {
+  readonly getBoardCounts: (input: Pick<ListWorkItemsInput, "projectId" | "archived" | "includeCoordinator" | "signal">) => Promise<readonly BoardCount[]>;
+  readonly readBoard: (input: { readonly projectIds: readonly string[]; readonly state: WorkViewState; readonly items?: readonly string[]; readonly lane?: string; readonly cursor?: string; readonly signal?: AbortSignal }) => Promise<BoardView>;
   readonly getSourceRecovery: (projectId: string, itemId: string) => Promise<SourceRecovery>;
   readonly transferSource: (input: { projectId: string; itemId: string; key: string; expectedRevision: string; versionId: string; destinationRunnerId: string }) => Promise<SourceRecovery>;
   readonly listSavedViews: (signal?: AbortSignal) => Promise<{ readonly views: readonly SavedView[] }>;
@@ -184,7 +204,7 @@ export interface WorkHttp {
   readonly listWorkItems: (input: ListWorkItemsInput) => Promise<WorkItemPage>;
   /** The compact issue-picker projection, searched and paged by the hub. */
   readonly listIssuePicker: (input: { readonly projectId: string; readonly q?: string; readonly cursor?: string; readonly limit?: number; readonly signal?: AbortSignal }) => Promise<IssuePickerPage>;
-  readonly getWorkItem: (projectId: string, itemId: string) => Promise<NativeIssue>;
+  readonly getWorkItem: (projectId: string, itemId: string, signal?: AbortSignal) => Promise<NativeIssue>;
   readonly getWorkItemById: (itemId: string, signal?: AbortSignal) => Promise<NativeIssue>;
   readonly getWorkItemConversation: (projectId: string, itemId: string, metadata?: boolean) => Promise<ConversationSnapshot>;
   readonly patchWorkItem: (input: {
@@ -244,6 +264,7 @@ export interface WorkHttp {
     signal?: AbortSignal,
     cursor?: string,
     direction?: "newest",
+    view?: "detail",
   ) => Promise<AttemptPage>;
   readonly getExplanation: (projectId: string, itemId: string) => Promise<IssueExplanation>;
   /**
@@ -478,6 +499,60 @@ function actionFields(input: {
 
 export function makeWorkHttp(options: WorkHttpOptions): WorkHttp {
   const doFetch: FetchLike = options.fetch ?? ((input, init) => globalThis.fetch(input, init));
+  const requestAuthorization = (path: string) => doFetch(`${options.origin}${path}`, {
+    credentials: "same-origin", cache: "no-store", headers: { Accept: "application/json" },
+  });
+  const checkAuthorization = async () => {
+    const owner = currentEpoch();
+    let denied = false;
+    let projects: readonly { readonly id: string }[] | undefined;
+    try {
+      let response = await requestAuthorization(hubPath("/app/bootstrap"));
+      if (response.status === 404) response = await requestAuthorization(hubPath("/chat/bootstrap"));
+      denied = [401, 403].includes(response.status);
+      if (response.ok) projects = Schema.decodeUnknownSync(Schema.Struct({ projects: Schema.Array(Schema.Struct({ id: Schema.String })) }))(await response.json()).projects;
+    } catch { projects = undefined; }
+    return { owner, denied, projects, checks: new Map<string, Promise<number>>(), notified: new Set<string>() };
+  };
+  let authorizationCheck: ReturnType<typeof checkAuthorization> | undefined;
+  let authorizationWaiters = 0;
+  const confirmDenial = async (target: string, requestedProjects?: readonly string[]) => {
+    authorizationWaiters++;
+    try {
+      const confirmation = await (authorizationCheck ??= checkAuthorization());
+      let denied = confirmation.denied;
+      let projectIds: string[] | undefined;
+      const match = new URL(target, globalThis.location?.origin ?? "http://localhost").pathname.match(/\/projects\/([^/]+)/);
+      const scope = requestedProjects ?? (match === null ? [] : [decodeURIComponent(match[1]!)]);
+      if (!denied && confirmation.projects !== undefined) {
+        const authorized = new Set(confirmation.projects.map((project) => project.id));
+        const statuses = await Promise.all([...new Set(scope)].map(async (projectId) => {
+          if (!authorized.has(projectId)) return { projectId, status: 403 };
+          let check = confirmation.checks.get(projectId);
+          if (check === undefined) {
+            check = requestAuthorization(projectBase(projectId)).then((response) => response.status, () => 0);
+            confirmation.checks.set(projectId, check);
+          }
+          return { projectId, status: await check };
+        }));
+        if (statuses.some(({ status }) => status === 401)) denied = true;
+        else {
+          projectIds = statuses.filter(({ status }) => status === 403).map(({ projectId }) => projectId);
+          denied = projectIds.length > 0;
+        }
+      }
+      if (confirmation.owner !== currentEpoch()) return { denied: false, projectIds: undefined };
+      for (const projectId of denied ? projectIds ?? [undefined] : []) {
+        if (confirmation.notified.has(projectId ?? "")) continue;
+        confirmation.notified.add(projectId ?? "");
+        invalidateArchiveAccess(target, 403);
+        options.onAuthorizationRejected?.(projectId);
+      }
+      return { denied, projectIds };
+    } finally {
+      if (--authorizationWaiters === 0) authorizationCheck = undefined;
+    }
+  };
   const projectBase = (projectId: string) =>
     `${options.apiBase}/projects/${encodeURIComponent(projectId)}`;
   const viewPreferenceUrl = (projectId: string | null) =>
@@ -507,7 +582,9 @@ export function makeWorkHttp(options: WorkHttpOptions): WorkHttp {
     body?: unknown,
     signal?: AbortSignal,
     keepalive = false,
+    requestedProjects?: readonly string[],
   ): Promise<A> {
+    const owner = currentEpoch();
     const headers: Record<string, string> = { Accept: "application/json", "X-Detent-Archive-Read": "1" };
     if (body !== undefined) headers["Content-Type"] = "application/json";
     if (MUTATIONS.has(method)) headers["X-CSRF-Token"] = options.csrfToken;
@@ -538,9 +615,12 @@ export function makeWorkHttp(options: WorkHttpOptions): WorkHttp {
       }
     }
     if (!response.ok) {
-      if (!signal?.aborted) invalidateArchiveAccess(target, response.status);
-      if (!signal?.aborted && [401, 403].includes(response.status)) options.onAuthorizationRejected?.();
       const failure = errorFromBody(response.status, parsed);
+      if (!signal?.aborted && owner === currentEpoch() && [401, 403].includes(response.status)) {
+        const confirmation = await confirmDenial(target, requestedProjects);
+        failure.authorizationConfirmed = confirmation.denied;
+        failure.authorizationProjects = confirmation.projectIds;
+      } else if (!signal?.aborted && owner === currentEpoch()) invalidateArchiveAccess(target, response.status);
       if (failure.code === "archive_unavailable") throw new ArchiveUnavailable("missing section");
       throw failure;
     }
@@ -597,9 +677,28 @@ export function makeWorkHttp(options: WorkHttpOptions): WorkHttp {
     throw errorFromBody(response.status, parsed);
   }
 
+  async function sourceRecoveryPages(projectId: string, itemId: string, first: SourceRecovery): Promise<SourceRecovery> {
+    const destinations = [...first.destinations];
+    const seen = new Set<string>();
+    let cursor = first.destinations_next;
+    while (cursor !== undefined && cursor !== "") {
+      if (seen.has(cursor)) throw new WorkApiError({ status: 502, code: "invalid_response", message: "Source recovery destination cursor did not advance" });
+      seen.add(cursor);
+      const page = await send(SourceRecovery, "GET", url(`${itemBase(projectId, itemId)}/source-recovery`, { destinations_after: cursor }));
+      if (page.work_item_id !== first.work_item_id || page.revision !== first.revision || page.version_id !== first.version_id || page.head_sha !== first.head_sha || page.destination_runner_id !== first.destination_runner_id) {
+        throw new WorkApiError({ status: 409, code: "revision_conflict", message: "Source recovery changed while reading destinations" });
+      }
+      destinations.push(...page.destinations);
+      cursor = page.destinations_next;
+    }
+    return { ...first, destinations, destinations_next: "" };
+  }
+
   return {
     origin: options.origin,
     apiBase: options.apiBase,
+    readBoard: async (input) => decodeBoardView(await send(BoardViewWire, "GET", url(`${options.apiBase}/work-board`, { project: input.projectIds, item: input.items, lane: input.lane, cursor: input.cursor,
+      state: JSON.stringify({ ...input.state, priority: input.state.priority.map((name) => String(priorityValue(name) ?? name)) }) }), undefined, input.signal, false, input.projectIds), { partial: (input.items?.length ?? 0) > 0 }),
     listSavedViews: async (signal) => {
       const schema = Schema.Struct({ views: Schema.Array(SavedWorkView), next_cursor: Schema.optional(Schema.String) });
       const views: SavedView[] = [];
@@ -626,6 +725,16 @@ export function makeWorkHttp(options: WorkHttpOptions): WorkHttp {
         completed_window: board?.filters.completedWindow }),
     listHealthFindings: (projectId, cursor, signal, options) => send(HealthFindingsRead, "GET", url(`${projectBase(projectId)}/health/findings`, { cursor, ...options }), undefined, signal),
     getProject: (projectId, signal) => send(NativeProject, "GET", url(projectBase(projectId)), undefined, signal),
+    getBoardCounts: (input) => send(Schema.Union([Schema.Array(BoardCountSchema), Schema.Struct({ projection_pending: Schema.Boolean, rows: Schema.Array(BoardCountSchema) })]), "GET", url(`${projectBase(input.projectId)}/board/counts`, {
+      archived: input.archived === "all" ? "all" : input.archived === true ? "true" : undefined,
+      include: input.includeCoordinator === true ? "workspace" : undefined,
+    }), undefined, input.signal).then((response) => {
+      if ("rows" in response) {
+        if (response.projection_pending) throw new WorkApiError({ status: 503, code: "not_ready", message: "Board projection is pending" });
+        return response.rows;
+      }
+      return response;
+    }),
     listWorkItems: (input) =>
       send(
         WorkItemPage,
@@ -654,8 +763,8 @@ export function makeWorkHttp(options: WorkHttpOptions): WorkHttp {
       send(IssuePickerPage, "GET", url(`${projectBase(input.projectId)}/work-items`, {
         fields: "picker", q: input.q?.trim() || undefined, cursor: input.cursor, limit: input.limit,
       }), undefined, input.signal),
-    getWorkItem: (projectId, itemId) =>
-      send(NativeIssue, "GET", url(itemBase(projectId, itemId))),
+    getWorkItem: (projectId, itemId, signal) =>
+      send(NativeIssue, "GET", url(itemBase(projectId, itemId)), undefined, signal),
     getWorkItemById: (itemId, signal) =>
       send(NativeIssue, "GET", url(`${options.apiBase}/work-items/${encodeURIComponent(itemId)}`), undefined, signal),
     getWorkItemConversation: (projectId, itemId, metadata) =>
@@ -701,17 +810,17 @@ export function makeWorkHttp(options: WorkHttpOptions): WorkHttp {
         related_work_item_id: input.relatedWorkItemId,
         operation: input.operation,
       }),
-    listAttempts: (projectId, itemId, limit, signal, cursor, direction) =>
-      send(AttemptPage, "GET", url(`${itemBase(projectId, itemId)}/attempts`, { limit, cursor, direction }), undefined, signal),
+    listAttempts: (projectId, itemId, limit, signal, cursor, direction, view) =>
+      send(AttemptPage, "GET", url(`${itemBase(projectId, itemId)}/attempts`, { limit, cursor, direction, view }), undefined, signal),
     getExplanation: (projectId, itemId) =>
       send(IssueExplanation, "GET", url(`${itemBase(projectId, itemId)}/explanation`)),
-    getSourceRecovery: (projectId, itemId) =>
-      send(SourceRecovery, "GET", url(`${itemBase(projectId, itemId)}/source-recovery`)),
-    transferSource: (input) =>
-      send(SourceRecovery, "POST", url(`${itemBase(input.projectId, input.itemId)}/source-recovery`), {
+    getSourceRecovery: async (projectId, itemId) =>
+      sourceRecoveryPages(projectId, itemId, await send(SourceRecovery, "GET", url(`${itemBase(projectId, itemId)}/source-recovery`))),
+    transferSource: async (input) =>
+      sourceRecoveryPages(input.projectId, input.itemId, await send(SourceRecovery, "POST", url(`${itemBase(input.projectId, input.itemId)}/source-recovery`), {
         idempotency_key: input.key, expected_revision: input.expectedRevision,
         version_id: input.versionId, destination_runner_id: input.destinationRunnerId,
-      }),
+      })),
     getWorkItemDiff: (projectId, itemId) =>
       send(WorkItemDiff, "GET", url(`${itemBase(projectId, itemId)}/diff`)),
     listHistory: (input) =>

@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
@@ -917,7 +916,7 @@ func (o *Orchestrator) blockImplementProgress(
 	if action := explicitHumanAction(decision.Issue); action != "" {
 		running.Issue = decision.Issue
 		event.Err = errors.New(action)
-		return o.blockHumanOwnedWorkerFailure(ctx, state, event, running, workpadBlockedUnactionedReason, action, action, "worker_permission_wait")
+		return o.blockHumanOwnedWorkerFailure(ctx, state, event, running, workpadBlockedUnactionedReason, action, "worker_permission_wait")
 	}
 	running.Issue = decision.Issue
 	return o.retryMachineCompletion(ctx, state, event, running, nextAttempt(running.Attempt), decision.Reason)
@@ -938,7 +937,7 @@ func (o *Orchestrator) finishImplementDependencyDeferral(
 			}
 		}
 	}
-	if err := o.abandonClaim(ctx, issue.ID); err != nil && o.logger != nil {
+	if err := o.releaseClaimWithRetry(ctx, state, issue, issue.ID, "orchestrator_release"); err != nil && o.logger != nil {
 		o.logger.Warn("implement dependency deferral claim release failed", "issue_id", issue.ID, "identifier", issue.Identifier, "error", err)
 	}
 	o.releaseClaim(state, issue.ID)
@@ -948,19 +947,4 @@ func (o *Orchestrator) finishImplementDependencyDeferral(
 		Event:   "implement_dependency_deferred",
 		Message: "deferred " + issueLabel(issue) + " while declared dependencies remain unresolved",
 	})
-}
-
-func appendQuotedEvidence(b *strings.Builder, label string, values []string) {
-	if len(values) == 0 {
-		return
-	}
-	b.WriteString("\n- ")
-	b.WriteString(label)
-	b.WriteString(": ")
-	for index, value := range values {
-		if index > 0 {
-			b.WriteString(", ")
-		}
-		b.WriteString(strconv.Quote(value))
-	}
 }

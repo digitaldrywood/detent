@@ -17,8 +17,22 @@ func NativeRuntimeResult(name string, request WorkReadRequest, evidence tracker.
 		}
 		return nativeRuntimeEnvelope(request, evidence, data)
 	}
-	if name == WorkAttemptReceipt && (evidence.Attempt == nil || request.NativeAttemptID != "" && evidence.Attempt.AttemptID != request.NativeAttemptID || request.AttemptID != 0 && (evidence.Attempt.Runtime == nil || evidence.Attempt.Runtime.LocalAttemptID != request.AttemptID)) {
+	localAttemptID := int64(0)
+	if evidence.Attempt != nil {
+		localAttemptID = evidence.Attempt.LocalAttemptID
+		if localAttemptID == 0 && evidence.Attempt.Runtime != nil {
+			localAttemptID = evidence.Attempt.Runtime.LocalAttemptID
+		}
+	}
+	if name == WorkAttemptReceipt && (evidence.Attempt == nil || request.NativeAttemptID != "" && evidence.Attempt.AttemptID != request.NativeAttemptID || request.AttemptID != 0 && localAttemptID != request.AttemptID) {
 		return Result{}, explain.ErrNotFound
+	}
+	if name == WorkAttemptReceipt && request.Cursor != "" {
+		return nativeRuntimeEnvelope(request, evidence, struct {
+			AttemptID  string                   `json:"native_attempt_id"`
+			Evidence   []tracker.NativeEvidence `json:"evidence"`
+			NextCursor string                   `json:"next_cursor,omitempty"`
+		}{evidence.Attempt.AttemptID, evidence.Attempt.Evidence, evidence.Attempt.NextEvidenceAfter})
 	}
 	if name == BoardSessionHistory {
 		if evidence.Attempt == nil || evidence.Attempt.Runtime == nil || evidence.Attempt.Runtime.Activity == nil {

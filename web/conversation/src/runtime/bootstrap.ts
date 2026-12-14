@@ -3,6 +3,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
+import * as SubscriptionRef from "effect/SubscriptionRef";
 import { Atom } from "effect/unstable/reactivity";
 
 import { AccountBootstrap } from "../contracts/account.ts";
@@ -21,9 +22,10 @@ import { PrimaryConnectionRegistration } from "./connection/catalog.ts";
 import { Connectivity } from "./connection/connectivity.ts";
 import { ConnectionCredentialStore } from "./connection/credentialStore.ts";
 import { ConnectionDriver } from "./connection/driver.ts";
-import { ConnectionBlockedError, PrimaryConnectionTarget } from "./connection/model.ts";
+import { AVAILABLE_CONNECTION_STATE, ConnectionBlockedError, PrimaryConnectionTarget } from "./connection/model.ts";
 import { ConnectionProfileStore } from "./connection/profileStore.ts";
 import * as Registry from "./connection/registry.ts";
+import { EnvironmentSupervisor } from "./connection/supervisor.ts";
 import { ConnectionWakeups } from "./connection/wakeups.ts";
 import { SshEnvironmentGateway } from "./platform/capabilities.ts";
 import * as Persistence from "./platform/persistence.ts";
@@ -50,6 +52,7 @@ import {
 import { conversationKey, createConversationDetailAtoms } from "./state/conversations.ts";
 import { DraftStore } from "./state/drafts.ts";
 import { ConversationHandles } from "./state/handles.ts";
+import { followStreamInEnvironment } from "./state/runtime.ts";
 import { applyHubPaths, hubPath } from "./basePath.ts";
 
 export interface ClientOptions {
@@ -244,6 +247,19 @@ export function makeClient(options: ClientOptions) {
 
   const runtime = Atom.runtime(registered);
   const handles = new ConversationHandles();
+  const connectionState = runtime
+    .atom(
+      followStreamInEnvironment(
+        HUB_ENVIRONMENT_ID,
+        Stream.unwrap(
+          Effect.map(EnvironmentSupervisor, (supervisor) =>
+            SubscriptionRef.changes(supervisor.state),
+          ),
+        ),
+      ),
+      { initialValue: AVAILABLE_CONNECTION_STATE },
+    )
+    .pipe(Atom.withLabel(`connection-state:${HUB_ENVIRONMENT_ID}`));
   const list = createConversationListAtoms(runtime, {
     enabled: options.bootstrap.feature.conversation,
   });
@@ -636,6 +652,10 @@ export function makeClient(options: ClientOptions) {
         return handle === undefined ? Effect.void : handle.loadOlder;
       }),
     refreshList: () => refreshConversationList,
+    retryConnection: () =>
+      Effect.flatMap(Registry.EnvironmentRegistry, (registry) =>
+        registry.retryNow(HUB_ENVIRONMENT_ID),
+      ),
     searchConversations: (input: { query: string }) =>
       http.listOrganizationConversations({ q: input.query, limit: 30 }).pipe(Effect.result),
     /**
@@ -678,6 +698,7 @@ export function makeClient(options: ClientOptions) {
     bootstrap: options.bootstrap,
     account: options.account ?? latestAccount,
     drafts,
+    connectionState,
     list,
     conversations,
     keyOf,
@@ -700,6 +721,7 @@ export function makeClient(options: ClientOptions) {
     createConversation: runtime.fn(effects.createConversation),
     loadOlder: runtime.fn(effects.loadOlder),
     refreshList: runtime.fn(effects.refreshList),
+    retryConnection: runtime.fn(effects.retryConnection),
     archiveConversation: runtime.fn(effects.archiveConversation),
     deleteConversation: runtime.fn(effects.deleteConversation),
     searchConversations: runtime.fn(effects.searchConversations),

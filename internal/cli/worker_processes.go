@@ -68,12 +68,12 @@ func reapWorkerProcesses(
 			if _, err := workspace.ReapWorkerArtifactPathProcesses(ctx, process.CleanupRoot, process.CleanupPath, grace); err != nil {
 				return &workerProcessTerminationError{err: fmt.Errorf("reap host validation processes: %w", err)}
 			}
-			return cleanupWorkerProcessArtifacts(process)
+			return cleanupWorkerProcessArtifacts(ctx, process)
 		}
 		if _, err := workspace.ReapWorkerArtifactProcesses(ctx, process.CleanupRoot, process.CleanupPath, grace); err != nil {
 			return &workerProcessTerminationError{err: fmt.Errorf("reap worker artifact processes: %w", err)}
 		}
-		return cleanupWorkerProcessArtifacts(process)
+		return cleanupWorkerProcessArtifacts(ctx, process)
 	})
 }
 
@@ -260,8 +260,8 @@ func retryWorkerProcessArtifactCleanup(ctx context.Context, process store.Worker
 	}
 }
 
-func cleanupWorkerProcessArtifacts(process store.WorkerProcess) error {
-	if err := workspace.CleanupOwnedPath(process.CleanupRoot, process.CleanupPath); err != nil {
+func cleanupWorkerProcessArtifacts(ctx context.Context, process store.WorkerProcess) error {
+	if err := workspace.CleanupOwnedPath(ctx, process.CleanupRoot, process.CleanupPath); err != nil {
 		return fmt.Errorf("clean worker process artifacts: %w", err)
 	}
 	return nil

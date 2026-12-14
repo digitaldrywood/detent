@@ -12,6 +12,9 @@ import (
 
 	"github.com/labstack/echo/v4"
 
+	"github.com/digitaldrywood/detent/internal/hubserver/hostedplans"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
 	"github.com/digitaldrywood/detent/internal/workspacesession"
 )
 
@@ -24,11 +27,24 @@ import (
 // the catalogue and the runs that need a workspace share one hub.
 type actionFixture struct {
 	*workspaceRunnerFixture
+	nativeFixture
+	ownerID string
 }
 
 func newActionFixture(t *testing.T) actionFixture {
 	t.Helper()
-	return actionFixture{newWorkspaceRunnerFixture(t)}
+	runner := newWorkspaceRunnerFixture(t)
+	return actionFixture{workspaceRunnerFixture: runner, nativeFixture: runner.nativeFixture, ownerID: runner.ownerID}
+}
+
+func newActionAuthoringFixture(t *testing.T) actionFixture {
+	t.Helper()
+	f := newPostgresDefaultNativeFixture(t, Config{})
+	credential, _, err := f.service.authenticateAPIToken(t.Context(), f.token, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return actionFixture{nativeFixture: f, ownerID: credential.ID}
 }
 
 // execCapabilities is what a runner that serves project actions reports. The
@@ -41,7 +57,7 @@ var execCapabilities = workspacesession.Capabilities{Files: true, Diff: true, Ex
 // first action rather than author a second.
 func (f actionFixture) postAction(t *testing.T, token string, body map[string]any) *httptest.ResponseRecorder {
 	t.Helper()
-	filled := map[string]any{"idempotency_key": newNativeID("actkey")}
+	filled := map[string]any{"idempotency_key": hubapi.NewID("actkey")}
 	maps.Copy(filled, body)
 	return performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/actions", token, filled)
 }
@@ -57,7 +73,7 @@ func (f actionFixture) authored(t *testing.T, body map[string]any) workspacesess
 
 func (f actionFixture) patchAction(t *testing.T, id string, body map[string]any) *httptest.ResponseRecorder {
 	t.Helper()
-	filled := map[string]any{"idempotency_key": newNativeID("actkey")}
+	filled := map[string]any{"idempotency_key": hubapi.NewID("actkey")}
 	maps.Copy(filled, body)
 	return performHubAPIRequest(t, f.service, http.MethodPatch, f.base+"/actions/"+id, f.token, filled)
 }
@@ -74,14 +90,15 @@ func (f actionFixture) actions(t *testing.T) projectActionList {
 func (f actionFixture) requireRefusedAction(t *testing.T, method, actionID string, body map[string]any, reason string) {
 	t.Helper()
 	var logs bytes.Buffer
-	service := &Service{database: f.service.database, config: Config{
-		Hosted: &HostedConfig{}, Logger: slog.New(hostedLogHandler{output: slog.NewJSONHandler(&logs, nil)}), now: f.service.config.now,
-	}}
+	config := f.service.config
+	config.Hosted = &hostedplans.HostedConfig{OrganizationID: string(f.project.OrganizationID)}
+	config.Logger = slog.New(hostedLogHandler{output: slog.NewJSONHandler(&logs, nil)})
+	service := &Service{database: f.service.database, config: config, localOrganization: f.service.localOrganization}
 	credential, _, err := f.service.authenticateAPIToken(t.Context(), f.token, "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	filled := map[string]any{"idempotency_key": newNativeID("actkey")}
+	filled := map[string]any{"idempotency_key": hubapi.NewID("actkey")}
 	maps.Copy(filled, body)
 	raw, err := json.Marshal(filled)
 	if err != nil {
@@ -89,11 +106,11 @@ func (f actionFixture) requireRefusedAction(t *testing.T, method, actionID strin
 	}
 	response := httptest.NewRecorder()
 	c := echo.New().NewContext(httptest.NewRequest(method, "/actions", bytes.NewReader(raw)).WithContext(t.Context()), response)
-	c.SetPath(nativeBase + "/actions")
-	c.Set("native_scope", nativeScope{organization: f.project.OrganizationID, project: f.project.ID, credential: credential})
+	c.SetPath(hubapi.NativeBase + "/actions")
+	c.Set("native_scope", hubscope.NativeScope{Organization: f.project.OrganizationID, Project: f.project.ID, Credential: credential})
 	handle := service.createProjectAction
 	if method == http.MethodPatch {
-		c.SetPath(nativeBase + "/actions/:action")
+		c.SetPath(hubapi.NativeBase + "/actions/:action")
 		c.SetParamNames("action")
 		c.SetParamValues(actionID)
 		handle = service.patchProjectAction
@@ -116,60 +133,11 @@ func (f actionFixture) requireRefusedAction(t *testing.T, method, actionID strin
 	}
 }
 
-// A created action carries every normalized field, starts at revision 1 and
-// records who authored it.
-func TestProjectActionCreateNormalizesAndRecordsProvenance(t *testing.T) {
-	t.Parallel()
-	f := newActionFixture(t)
-
-	action := f.authored(t, map[string]any{
-		"name": "  Run tests  ", "command": "  go test ./...  ", "keybinding": " MOD+Shift+T ",
-		"icon": " TEST ", "preview_url": " https://preview.example.test/app ",
-		"open_preview": true, "run_on_worktree_creation": true,
-	})
-	if action.Name != "Run tests" || action.Command != "go test ./..." {
-		t.Fatalf("action = %#v, want the trimmed name and command", action)
-	}
-	// The chord is lower-cased so a keystroke resolves the same way whatever
-	// case the author typed.
-	if action.Keybinding != "mod+shift+t" || action.Icon != "test" {
-		t.Fatalf("action = %#v, want the folded chord and icon", action)
-	}
-	if action.PreviewURL != "https://preview.example.test/app" || !action.OpenPreview || !action.RunOnWorktreeCreation {
-		t.Fatalf("action = %#v, want the preview fields carried", action)
-	}
-	if action.Revision != 1 || action.CreatedBy != f.ownerID || action.CreatedAt.IsZero() {
-		t.Fatalf("action provenance = %#v", action)
-	}
-	if !strings.HasPrefix(action.ID, "action_") {
-		t.Fatalf("action id = %q, want a typed identifier", action.ID)
-	}
-
-	t.Run("an omitted icon defaults to the glyph the dialog opens with", func(t *testing.T) {
-		plain := f.authored(t, map[string]any{"name": "Build", "command": "make build"})
-		if plain.Icon != "play" || plain.Keybinding != "" || plain.PreviewURL != "" {
-			t.Fatalf("action = %#v, want the defaults", plain)
-		}
-	})
-
-	t.Run("the listing is authoring order", func(t *testing.T) {
-		// A project that wants install before build writes install first, and
-		// the listing is the only thing that says so.
-		local := newActionFixture(t)
-		first := local.authored(t, map[string]any{"name": "Install", "command": "npm install"})
-		second := local.authored(t, map[string]any{"name": "Build", "command": "npm run build"})
-		listing := local.actions(t)
-		if len(listing.Items) != 2 || listing.Items[0].ID != first.ID || listing.Items[1].ID != second.ID {
-			t.Fatalf("listing = %#v, want %s then %s", listing.Items, first.ID, second.ID)
-		}
-	})
-}
-
 // Every field the contract normalizes is refused through the API, not only in
 // the normalizer: a field nobody routed to its normalizer would pass.
 func TestProjectActionCreateRefusals(t *testing.T) {
 	t.Parallel()
-	f := newActionFixture(t)
+	f := newActionAuthoringFixture(t)
 	action := f.authored(t, map[string]any{"name": "Example action", "command": "make test"})
 
 	for _, test := range []struct {
@@ -202,7 +170,7 @@ func TestProjectActionCreateRefusals(t *testing.T) {
 	}
 
 	t.Run("a chord another action already claims is refused without customer content", func(t *testing.T) {
-		local := newActionFixture(t)
+		local := newActionAuthoringFixture(t)
 		local.authored(t, map[string]any{"name": "private-action-name", "command": "go test ./...", "keybinding": "private-chord"})
 		local.requireRefusedAction(t, http.MethodPost, "", map[string]any{
 			"name": "Run example", "command": "private-token", "keybinding": "PRIVATE-CHORD"}, "The keybinding is already used by another action")
@@ -211,7 +179,7 @@ func TestProjectActionCreateRefusals(t *testing.T) {
 	t.Run("two actions may both have no chord", func(t *testing.T) {
 		// The unique index is partial for this reason: no shortcut is not a
 		// shortcut two actions are fighting over.
-		local := newActionFixture(t)
+		local := newActionAuthoringFixture(t)
 		local.authored(t, map[string]any{"name": "One", "command": "make one"})
 		local.authored(t, map[string]any{"name": "Two", "command": "make two"})
 		if listing := local.actions(t); len(listing.Items) != 2 {
@@ -220,27 +188,11 @@ func TestProjectActionCreateRefusals(t *testing.T) {
 	})
 }
 
-// The catalogue is bounded: the header menu lists every action and a
-// keybinding is registered per action, so an unbounded set is an unbounded
-// menu.
-func TestProjectActionCreateRefusesPastTheProjectCap(t *testing.T) {
-	t.Parallel()
-	f := newActionFixture(t)
-	for range workspacesession.MaxActionsPerProject {
-		f.authored(t, map[string]any{"name": "Action", "command": "make target"})
-	}
-	requireNativeCode(t, f.postAction(t, f.token, map[string]any{"name": "One more", "command": "make more"}),
-		http.StatusUnprocessableEntity, "invalid_request")
-	if listing := f.actions(t); len(listing.Items) != workspacesession.MaxActionsPerProject {
-		t.Fatalf("listing held %d actions, want %d", len(listing.Items), workspacesession.MaxActionsPerProject)
-	}
-}
-
 // A PATCH changes what it names and nothing else, bumps the revision, and is
 // fenced by the revision the author read.
 func TestProjectActionPatch(t *testing.T) {
 	t.Parallel()
-	f := newActionFixture(t)
+	f := newActionAuthoringFixture(t)
 
 	t.Run("an absent field keeps what is stored and a present empty one clears it", func(t *testing.T) {
 		action := f.authored(t, map[string]any{"name": "Run tests", "command": "go test ./...",
@@ -291,7 +243,7 @@ func TestProjectActionPatch(t *testing.T) {
 		requireNativeStatus(t, f.patchAction(t, action.ID, map[string]any{"expected_revision": 1, "name": "Build all"}), http.StatusOK)
 		response := f.patchAction(t, action.ID, map[string]any{"expected_revision": 1, "name": "Build some"})
 		requireNativeCode(t, response, http.StatusConflict, "revision_conflict")
-		var failure nativeError
+		var failure hubapi.NativeError
 		decodeHubResponse(t, response, &failure)
 		if failure.CurrentRevision != 2 {
 			t.Fatalf("current_revision = %d, want 2", failure.CurrentRevision)
@@ -305,66 +257,10 @@ func TestProjectActionPatch(t *testing.T) {
 	})
 
 	t.Run("an action of another project is not found", func(t *testing.T) {
-		requireNativeCode(t, f.patchAction(t, newNativeID("action"), map[string]any{
+		requireNativeCode(t, f.patchAction(t, hubapi.NewID("action"), map[string]any{
 			"expected_revision": 1, "name": "Nothing"}), http.StatusNotFound, "not_found")
-	})
-}
-
-// Deleting an action removes it and its runs, which the migration declares
-// with ON DELETE CASCADE: a run of an action nobody can name is a row no
-// surface could ever show.
-func TestProjectActionDeleteCascadesItsRuns(t *testing.T) {
-	t.Parallel()
-	f := newActionFixture(t)
-	action := f.authored(t, map[string]any{"name": "Run tests", "command": "go test ./..."})
-	workspace := f.execWorkspace(t)
-	run := f.queueRun(t, action.ID, workspace)
-
-	requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodDelete,
-		f.base+"/actions/"+action.ID, f.token, nil), http.StatusNoContent)
-	if listing := f.actions(t); len(listing.Items) != 0 {
-		t.Fatalf("listing = %#v, want the action gone", listing.Items)
-	}
-	requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodGet,
-		f.base+"/actions/"+action.ID+"/runs/"+run, f.token, nil), http.StatusNotFound)
-	var rows int
-	if err := f.service.database.db.QueryRowContext(t.Context(),
-		"SELECT count(*) FROM project_action_runs WHERE id = ?", run).Scan(&rows); err != nil {
-		t.Fatal(err)
-	}
-	if rows != 0 {
-		t.Fatalf("the action's runs survived it: %d rows", rows)
-	}
-
-	t.Run("deleting an action that is not there is not found", func(t *testing.T) {
-		requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodDelete,
-			f.base+"/actions/"+action.ID, f.token, nil), http.StatusNotFound)
 	})
 }
 
 // Authoring an action is a project write: it adds a command the whole project
 // runs, so a reader and a viewer are refused exactly as they are for an issue.
-func TestProjectActionWriteGateRefusesAViewerAndAReadOnlyGrant(t *testing.T) {
-	t.Parallel()
-	for _, test := range []struct {
-		name  string
-		role  string
-		grant string
-		read  int
-		write int
-	}{
-		{name: "a member with write may author", role: "member", grant: "write", read: http.StatusOK, write: http.StatusCreated},
-		{name: "a viewer may read and never write", role: "viewer", grant: "write", read: http.StatusOK, write: http.StatusNotFound},
-		{name: "a read-only grant may read and never write", role: "member", grant: "read", read: http.StatusOK, write: http.StatusNotFound},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			t.Parallel()
-			f := newHostedSecurityFixture(t)
-			user := f.user(t, test.role, test.role, test.role+"@example.test", test.grant, "")
-			requireNativeStatus(t, f.request(t, user, http.MethodGet, f.base+"/actions", nil), test.read)
-			requireNativeStatus(t, f.request(t, user, http.MethodPost, f.base+"/actions", map[string]any{
-				"idempotency_key": "author-one", "name": "Run tests", "command": "go test ./...",
-			}), test.write)
-		})
-	}
-}

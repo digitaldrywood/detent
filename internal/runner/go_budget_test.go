@@ -34,7 +34,7 @@ func TestManagedCacheWorkerAdmission(t *testing.T) {
 			t.Fatal(err)
 		}
 		backend := &fakeCodexClient{}
-		r, err := NewRunner(Dependencies{BuildCache: cache, Workflow: config.Workflow{Prompt: "Work"}, Workspace: &fakeWorkspaceBackend{info: workspace.Info{Path: t.TempDir()}}, AgentBackend: backend})
+		r, err := NewRunner(Dependencies{ProcessSource: emptyProcessSource, BuildCache: cache, Workflow: config.Workflow{Prompt: "Work"}, Workspace: &fakeWorkspaceBackend{info: workspace.Info{Path: t.TempDir()}}, AgentBackend: backend})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -62,6 +62,10 @@ func TestManagedCacheWorkerAdmission(t *testing.T) {
 			if err := os.WriteFile(entry, make([]byte, 2048), 0600); err != nil {
 				t.Fatal(err)
 			}
+			old := time.Now().Add(-26 * time.Hour)
+			if err := os.Chtimes(entry, old, old); err != nil {
+				t.Fatal(err)
+			}
 			pin := filepath.Join(t.TempDir(), "active-output")
 			if err := os.Link(entry, pin); err != nil {
 				t.Fatal(err)
@@ -71,7 +75,7 @@ func TestManagedCacheWorkerAdmission(t *testing.T) {
 			secondWorkspace := &cacheAdmissionWorkspace{fakeWorkspaceBackend: &fakeWorkspaceBackend{info: workspace.Info{Path: t.TempDir()}}, created: make(chan struct{})}
 			newRunner := func(ws workspace.Backend, backend AgentBackend) *Runner {
 				t.Helper()
-				r, err := NewRunner(Dependencies{BuildCache: cache, Workflow: config.Workflow{Prompt: "Work"}, Workspace: ws, AgentBackend: backend})
+				r, err := NewRunner(Dependencies{ProcessSource: emptyProcessSource, BuildCache: cache, Workflow: config.Workflow{Prompt: "Work"}, Workspace: ws, AgentBackend: backend})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -263,6 +267,7 @@ func TestWithGoBudgetMergesWorkerEnvironment(t *testing.T) {
 		budget    gobudget.Budget
 		hostFlags string
 		hostProcs string
+		hostTests string
 		variables map[string]string
 		want      map[string]string
 		managed   bool
@@ -315,6 +320,25 @@ func TestWithGoBudgetMergesWorkerEnvironment(t *testing.T) {
 			},
 		},
 		{
+			name:      "job slots share the host test budget",
+			workspace: goModule,
+			budget:    budget.WithJobs(3),
+			want: map[string]string{
+				"GOFLAGS": "-p=2 -trimpath " + toolexec, "GOMAXPROCS": "2",
+				gobudget.DirEnvironment: dir, gobudget.SlotsEnvironment: "8", gobudget.TestProcsEnvironment: "2",
+			},
+		},
+		{
+			name:      "host test budget is preserved",
+			workspace: goModule,
+			budget:    budget.WithJobs(1),
+			hostTests: "3",
+			want: map[string]string{
+				"GOFLAGS": "-p=2 -trimpath " + toolexec, "GOMAXPROCS": "2",
+				gobudget.DirEnvironment: dir, gobudget.SlotsEnvironment: "8", gobudget.TestProcsEnvironment: "3",
+			},
+		},
+		{
 			name:      "workspace without root module retains budget for subprocesses",
 			workspace: nonGo,
 			budget:    budget,
@@ -361,7 +385,7 @@ func TestWithGoBudgetMergesWorkerEnvironment(t *testing.T) {
 				goBudget: tt.budget,
 				logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
 				lookupEnv: func(key string) string {
-					return map[string]string{"GOFLAGS": tt.hostFlags, "GOMAXPROCS": tt.hostProcs}[key]
+					return map[string]string{"GOFLAGS": tt.hostFlags, "GOMAXPROCS": tt.hostProcs, gobudget.TestProcsEnvironment: tt.hostTests}[key]
 				},
 			}
 			input := procgroup.Environment{Variables: tt.variables, PathPrefixes: []string{"/shim"}}
@@ -369,6 +393,9 @@ func TestWithGoBudgetMergesWorkerEnvironment(t *testing.T) {
 			ctx := t.Context()
 			if tt.managed {
 				ctx = managedContext
+				if runtime.GOOS == "darwin" || runtime.GOOS == "linux" {
+					tt.want["GOMODCACHE"] = filepath.Join(cacheRoot, "modules")
+				}
 			}
 			got := r.withGoBudget(ctx, tt.workspace, input)
 
@@ -411,5 +438,29 @@ func TestWithGoBudgetMergesWorkerEnvironment(t *testing.T) {
 				t.Fatalf("PathPrefixes = %v, want preserved", got.PathPrefixes)
 			}
 		})
+	}
+}
+
+func TestGoJobSlotUpdatesReachLaterCommands(t *testing.T) {
+	budget := gobudget.New(8, filepath.Join(t.TempDir(), "budget"), "/opt/detent").WithJobs(1)
+	r := &Runner{goBudget: budget, logger: slog.New(slog.NewTextHandler(io.Discard, nil)), lookupEnv: func(string) string { return "" }}
+	workspace := t.TempDir()
+	read := func() string {
+		return r.withGoBudget(t.Context(), workspace, procgroup.Environment{}).Variables[gobudget.TestProcsEnvironment]
+	}
+	if got := read(); got != "8" {
+		t.Fatalf("TEST_PROCS before reload = %q, want 8", got)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range 100 {
+			read()
+		}
+	}()
+	r.SetGoJobSlots(4)
+	<-done
+	if got := read(); got != "2" {
+		t.Fatalf("TEST_PROCS after reload = %q, want 2", got)
 	}
 }

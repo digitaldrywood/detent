@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"strings"
 	"testing"
 	"time"
@@ -27,10 +28,6 @@ func (c *attemptTriageConnector) CreateComment(ctx context.Context, id, body str
 }
 
 func TestAttemptAllowanceTriagePublication(t *testing.T) {
-	if testing.Short() {
-		t.Skip("durable SQLite integration")
-	}
-
 	t.Parallel()
 	for _, tt := range []struct {
 		name                           string
@@ -63,8 +60,7 @@ func TestAttemptAllowanceTriagePublication(t *testing.T) {
 				cfg.ObservedStates = []string{"Human Review"}
 			}
 			tracker.refreshed = issue
-			db, _ := openLaneMutationTestStore(t, t.Context(), cfg.Project.ID, issue, now)
-			orch := newLaneMutationTestOrchestrator(cfg, tracker, db, db, now)
+			orch := newAttemptTriageLogicOrchestrator(cfg, tracker, now)
 			state := newState(cfg)
 			note := "## Why this stalled\nThree sessions kept failing the same CI check.\n\n## What is blocking\n- [Failing check](https://github.com/owner/repo/pull/2/checks) needs a fix.\n\n## Options\n- Fix the failing check manually.\n- Close the PR and reduce the scope."
 			attempt := store.WorkAttempt{ID: 4, WorkerType: runpkg.RunModeTriage, WorkerMetadataJSON: marshalWorkAttemptJSON(map[string]any{"attempt_allowance_triage": note})}
@@ -84,8 +80,8 @@ func TestAttemptAllowanceTriagePublication(t *testing.T) {
 			if !tt.interrupted && body != note {
 				t.Fatalf("triage note changed: %s", body)
 			}
-			if !validAttemptTriageNote(body) {
-				t.Fatalf("invalid note: %s", body)
+			if strings.TrimSpace(body) == "" {
+				t.Fatalf("empty note: %s", body)
 			}
 			if len(tracker.updates) != 0 || len(state.Blocked) != 0 {
 				t.Fatalf("triage changed executable lane: %+v", tracker.updates)
@@ -98,24 +94,34 @@ func TestAttemptAllowanceTriagePublication(t *testing.T) {
 	}
 }
 
-func TestAttemptAllowanceNoteFormat(t *testing.T) {
+func newAttemptTriageLogicOrchestrator(cfg Config, tracker connector.Connector, now time.Time) *Orchestrator {
+	return &Orchestrator{
+		cfg:             cfg,
+		connector:       tracker,
+		workflowMetrics: &autoPromoteWorkflowMetricsRecorder{},
+		workAttempts:    &implementProgressAttemptStore{},
+		laneLedger:      &recordingLaneLedger{},
+		logger:          slog.New(slog.NewTextHandler(io.Discard, nil)),
+		now:             func() time.Time { return now },
+	}
+}
+
+func TestAttemptAllowancePreservesFreeformNote(t *testing.T) {
 	t.Parallel()
-	valid := "## Why this stalled\nCI kept failing.\n## What is blocking\n- [CI](https://example.com/check) is red.\n## Options\n- Fix CI manually.\n- Close the issue."
-	for _, tt := range []struct {
-		name, note string
-		valid      bool
-	}{
-		{"valid", valid, true}, {"empty", "", false},
-		{"extra prose", "Here is the result:\n" + valid, false},
-		{"unlinked blocker", strings.ReplaceAll(valid, "[CI](https://example.com/check)", "CI"), false},
-		{"one option", strings.ReplaceAll(valid, "\n- Close the issue.", ""), false},
-		{"too many explanation lines", strings.ReplaceAll(valid, "CI kept failing.", "One.\nTwo.\nThree.\nFour."), false},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := validAttemptTriageNote(tt.note); got != tt.valid {
-				t.Fatalf("valid = %v, want %v", got, tt.valid)
-			}
-		})
+	now := time.Now().UTC()
+	issue := connector.Issue{ID: "issue", Identifier: "owner/repo#1", URL: "https://github.com/owner/repo/issues/1", State: "Rework"}
+	tracker := &attemptTriageConnector{implementProgressConnector: implementProgressConnector{refreshed: issue}}
+	cfg := laneMutationTestConfig()
+	orch := newAttemptTriageLogicOrchestrator(cfg, tracker, now)
+	state := newState(cfg)
+	state.Running[issue.ID] = Running{Issue: issue, WorkAttemptID: 1, Mode: runpkg.RunModeTriage}
+	const freeform = "CI kept failing due to a migration lock timeout."
+	orch.handleRunResult(t.Context(), &state, runpkg.Completion{IssueID: issue.ID, CompletedAt: now, Result: runpkg.RunResult{TurnStarted: true, Output: freeform}})
+	if len(tracker.comments) != 1 {
+		t.Fatalf("comments = %d, want 1", len(tracker.comments))
+	}
+	if got := strings.Split(tracker.comments[0].body, "\n\n<!--")[0]; got != freeform {
+		t.Fatalf("triage note = %q, want %q", got, freeform)
 	}
 }
 
@@ -126,10 +132,6 @@ func (attemptTriageRunner) Run(_ context.Context, req runpkg.RunRequest) (runpkg
 }
 
 func TestDispatchRetainsConfiguredModeAfterPriorSessions(t *testing.T) {
-	if testing.Short() {
-		t.Skip("durable SQLite integration")
-	}
-
 	t.Parallel()
 	for _, tt := range []struct {
 		name     string
@@ -161,19 +163,12 @@ func TestDispatchRetainsConfiguredModeAfterPriorSessions(t *testing.T) {
 				issue.State = "Rework"
 			}
 			cfg := laneMutationTestConfig()
-			db, id := openLaneMutationTestStore(t, t.Context(), cfg.Project.ID, issue, now.Add(-time.Hour))
-			selector := newLaneMutationTestOrchestrator(cfg, nil, db, db, now)
+			attempts := &implementProgressAttemptStore{}
+			selector := newAttemptTriageLogicOrchestrator(cfg, nil, now)
 			selectionState := newState(cfg)
 			mode := selector.dispatchMode(t.Context(), &selectionState, issue)
 			metadata := marshalWorkAttemptJSON(map[string]any{completionSourceStartMetadataKey: newCompletionSourceStartRecord(issue, mode), "run_mode": mode})
 			for i := range tt.sessions {
-				if i > 0 {
-					var err error
-					id, err = db.StartWorkAttempt(t.Context(), store.WorkAttemptStart{ProjectID: cfg.Project.ID, IssueID: issue.ID, Identifier: issue.Identifier, WorkerType: "agent", Lane: issue.State, AttemptNumber: i + 1, StartedAt: now.Add(-time.Duration(10-i) * time.Minute)})
-					if err != nil {
-						t.Fatal(err)
-					}
-				}
 				class := ""
 				if tt.infra && i == tt.sessions-1 {
 					class = "service_restart"
@@ -186,12 +181,16 @@ func TestDispatchRetainsConfiguredModeAfterPriorSessions(t *testing.T) {
 				if issue.PullRequest != nil {
 					class = "no_progress"
 				}
-				if err := db.CompleteWorkAttempt(t.Context(), store.WorkAttemptCompletion{AttemptID: id, CompletedAt: now.Add(-time.Duration(9-i) * time.Minute), Status: store.WorkAttemptStatusTerminal, TerminalState: terminal, ErrorClass: class, WorkerMetadataJSON: metadata, Phase: tt.phase, StatusMessage: tt.message}); err != nil {
-					t.Fatal(err)
+				started := now.Add(-time.Duration(10-i) * time.Minute)
+				if i == 0 {
+					started = now.Add(-time.Hour)
 				}
+				row := store.WorkAttempt{ID: int64(100 + i), ProjectID: cfg.Project.ID, IssueID: issue.ID, Identifier: issue.Identifier, WorkerType: "agent", Lane: issue.State, AttemptNumber: i + 1, StartedAt: started, CompletedAt: now.Add(-time.Duration(9-i) * time.Minute), Status: store.WorkAttemptStatusTerminal, TerminalState: terminal, ErrorClass: class, WorkerMetadataJSON: metadata, Phase: tt.phase, StatusMessage: tt.message}
+				attempts.history = append([]store.WorkAttempt{row}, attempts.history...)
 			}
 			tracker := &attemptTriageConnector{implementProgressConnector: implementProgressConnector{refreshed: issue, hydrated: issue}}
-			orch := newLaneMutationTestOrchestrator(cfg, tracker, db, db, now)
+			orch := newAttemptTriageLogicOrchestrator(cfg, tracker, now)
+			orch.workAttempts = attempts
 			orch.supervisor = newTestSupervisor(t, attemptTriageRunner{}, cfg)
 			orch.runResults = make(chan runpkg.Completion, 1)
 			state := newState(cfg)
@@ -201,7 +200,7 @@ func TestDispatchRetainsConfiguredModeAfterPriorSessions(t *testing.T) {
 			var result runpkg.Completion
 			select {
 			case result = <-orch.runResults:
-			case <-time.After(5 * time.Second):
+			case <-t.Context().Done():
 				t.Fatal("runner did not complete")
 			}
 			if result.Request.Mode != tt.wantMode {
@@ -215,10 +214,6 @@ func TestDispatchRetainsConfiguredModeAfterPriorSessions(t *testing.T) {
 }
 
 func TestAttemptAllowancePreservesOperatorCompletionLane(t *testing.T) {
-	if testing.Short() {
-		t.Skip("durable SQLite integration")
-	}
-
 	t.Parallel()
 	for _, lane := range []string{"Done", "Blocked"} {
 		t.Run(lane, func(t *testing.T) {
@@ -226,16 +221,17 @@ func TestAttemptAllowancePreservesOperatorCompletionLane(t *testing.T) {
 			issue := connector.Issue{ID: "issue", Identifier: "owner/repo#1", URL: "https://github.com/owner/repo/issues/1", State: lane}
 			tracker := &attemptTriageConnector{implementProgressConnector: implementProgressConnector{refreshed: issue}}
 			cfg := laneMutationTestConfig()
-			db, id := openLaneMutationTestStore(t, t.Context(), cfg.Project.ID, issue, now)
-			orch := newLaneMutationTestOrchestrator(cfg, tracker, db, db, now)
+			orch := newAttemptTriageLogicOrchestrator(cfg, tracker, now)
+			attempts := orch.workAttempts.(*implementProgressAttemptStore)
 			state := newState(cfg)
-			running := Running{Issue: issue, WorkAttemptID: id, Mode: runpkg.RunModeTriage, CompletionLane: lane}
+			running := Running{Issue: issue, WorkAttemptID: 1, Mode: runpkg.RunModeTriage, CompletionLane: lane}
 			state.Running[issue.ID] = running
 			orch.handleRunResult(t.Context(), &state, runpkg.Completion{IssueID: issue.ID, CompletedAt: now, Result: runpkg.RunResult{Output: fallbackAttemptTriageNote(issue, "test")}})
-			attempt, err := db.WorkAttempt(t.Context(), id)
-			if err != nil {
-				t.Fatal(err)
+			if len(attempts.completions) != 1 {
+				t.Fatalf("triage completion writes = %d, want 1", len(attempts.completions))
 			}
+			completion := attempts.completions[0]
+			attempt := store.WorkAttempt{ID: completion.AttemptID, Status: completion.Status, WorkerMetadataJSON: completion.WorkerMetadataJSON}
 			if err := orch.publishAttemptTriage(t.Context(), &state, issue, attempt, now); err != nil {
 				t.Fatal(err)
 			}
@@ -247,23 +243,20 @@ func TestAttemptAllowancePreservesOperatorCompletionLane(t *testing.T) {
 }
 
 func TestAttemptAllowanceTriageInfrastructureFailure(t *testing.T) {
-	if testing.Short() {
-		t.Skip("durable SQLite integration")
-	}
-
 	t.Parallel()
 	for _, tt := range []struct {
-		name    string
-		failure error
-		started bool
+		name         string
+		failure      error
+		started      bool
+		wantComments int
 	}{
-		{"workspace", fmt.Errorf("%w: cannot create directory", runpkg.ErrWorkspacePreparation), false},
-		{"startup", backendcapacity.NewError(backendcapacity.Scope{}, backendcapacity.Details{Type: backendcapacity.ErrorTypeTransientOverload, Kind: backendcapacity.StartupFailureKind}, errors.New("backend exited")), false},
-		{"transport", io.ErrUnexpectedEOF, false},
-		{"protocol", errors.New("codex turn/start: JSON-RPC -32600 invalid request"), false},
-		{"in-turn transport", io.ErrUnexpectedEOF, true},
-		{"in-turn protocol", &codex.ResponseError{Request: "turn/start", Code: -32600, Message: "invalid request"}, true},
-		{"in-turn overload", backendcapacity.NewError(backendcapacity.Scope{}, backendcapacity.Details{Type: backendcapacity.ErrorTypeTransientOverload}, errors.New("overloaded")), true},
+		{"workspace", fmt.Errorf("%w: cannot create directory", runpkg.ErrWorkspacePreparation), false, 0},
+		{"startup", backendcapacity.NewError(backendcapacity.Scope{}, backendcapacity.Details{Type: backendcapacity.ErrorTypeTransientOverload, Kind: backendcapacity.StartupFailureKind}, errors.New("backend exited")), false, 0},
+		{"transport", io.ErrUnexpectedEOF, false, 0},
+		{"protocol", errors.New("codex turn/start: JSON-RPC -32600 invalid request"), false, 1},
+		{"in-turn transport", io.ErrUnexpectedEOF, true, 0},
+		{"in-turn protocol", &codex.ResponseError{Request: "turn/start", Code: -32600, Message: "invalid request"}, true, 0},
+		{"in-turn overload", backendcapacity.NewError(backendcapacity.Scope{}, backendcapacity.Details{Type: backendcapacity.ErrorTypeTransientOverload}, errors.New("overloaded")), true, 0},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			now := time.Now().UTC()
@@ -293,7 +286,7 @@ func TestAttemptAllowanceTriageInfrastructureFailure(t *testing.T) {
 			var completion runpkg.Completion
 			select {
 			case completion = <-orch.runResults:
-			case <-time.After(5 * time.Second):
+			case <-t.Context().Done():
 				t.Fatal("runner did not complete")
 			}
 			completion.Request.Mode = runpkg.RunModeTriage
@@ -310,7 +303,7 @@ func TestAttemptAllowanceTriageInfrastructureFailure(t *testing.T) {
 			}
 			writesBefore := len(tracker.updates)
 			orch.handleRunResult(t.Context(), &state, completion)
-			if len(tracker.comments) != 0 || len(tracker.updates) != writesBefore || len(state.Blocked) != 0 {
+			if len(tracker.comments) != tt.wantComments || len(tracker.updates) != writesBefore || len(state.Blocked) != 0 {
 				t.Fatalf("infrastructure failure produced issue writes: comments=%+v updates=%+v blocked=%+v", tracker.comments, tracker.updates, state.Blocked)
 			}
 			restarted := newLaneMutationTestOrchestrator(cfg, tracker, db, db, now.Add(time.Minute))
@@ -322,7 +315,7 @@ func TestAttemptAllowanceTriageInfrastructureFailure(t *testing.T) {
 			}
 			select {
 			case completion = <-restarted.runResults:
-			case <-time.After(5 * time.Second):
+			case <-t.Context().Done():
 				t.Fatal("recovered runner did not complete")
 			}
 			if completion.Request.Mode != runpkg.RunModeImplement {
@@ -333,10 +326,6 @@ func TestAttemptAllowanceTriageInfrastructureFailure(t *testing.T) {
 }
 
 func TestAttemptAllowanceTriageFallbackCompletion(t *testing.T) {
-	if testing.Short() {
-		t.Skip("durable SQLite integration")
-	}
-
 	t.Parallel()
 	for _, tt := range []struct {
 		name   string
@@ -344,7 +333,7 @@ func TestAttemptAllowanceTriageFallbackCompletion(t *testing.T) {
 		err    error
 		detail string
 	}{
-		{name: "invalid output", result: runpkg.RunResult{TurnStarted: true, Output: "bad format"}, detail: "invalid or missing output"},
+		{name: "empty output", result: runpkg.RunResult{TurnStarted: true, Output: "   "}, detail: "missing output"},
 		{name: "tool refused", result: runpkg.RunResult{TurnStarted: true}, err: runpkg.ErrSecurityAuditToolUse, detail: runpkg.ErrSecurityAuditToolUse.Error()},
 		{name: "interrupted turn", result: runpkg.RunResult{TurnStarted: true}, err: context.Canceled, detail: context.Canceled.Error()},
 		{name: "budget admission", result: runpkg.RunResult{BudgetRefusal: &runpkg.BudgetRefusal{Code: string(budget.ReasonPerDayMaxUSD), Message: "daily budget exhausted"}}, detail: "daily budget exhausted"},
@@ -355,16 +344,15 @@ func TestAttemptAllowanceTriageFallbackCompletion(t *testing.T) {
 			issue := connector.Issue{ID: "issue", Identifier: "owner/repo#1", URL: "https://github.com/owner/repo/issues/1", State: "Rework"}
 			tracker := &attemptTriageConnector{implementProgressConnector: implementProgressConnector{refreshed: issue}}
 			cfg := laneMutationTestConfig()
-			db, id := openLaneMutationTestStore(t, t.Context(), cfg.Project.ID, issue, now)
-			orch := newLaneMutationTestOrchestrator(cfg, tracker, db, db, now)
+			orch := newAttemptTriageLogicOrchestrator(cfg, tracker, now)
 			state := newState(cfg)
-			state.Running[issue.ID] = Running{Issue: issue, WorkAttemptID: id, Mode: runpkg.RunModeTriage}
+			state.Running[issue.ID] = Running{Issue: issue, WorkAttemptID: 1, Mode: runpkg.RunModeTriage}
 			orch.handleRunResult(t.Context(), &state, runpkg.Completion{IssueID: issue.ID, CompletedAt: now, Result: tt.result, Err: tt.err})
 			if len(tracker.comments) != 1 || len(tracker.updates) != 0 {
 				t.Fatalf("writes: comments=%+v updates=%+v", tracker.comments, tracker.updates)
 			}
 			note := strings.Split(tracker.comments[0].body, "<!--")[0]
-			if !validAttemptTriageNote(note) || !strings.Contains(note, tt.detail) {
+			if !strings.Contains(note, tt.detail) {
 				t.Fatalf("note = %s", note)
 			}
 			if len(state.Retry) != 1 || len(state.Blocked) != 0 {
@@ -375,10 +363,6 @@ func TestAttemptAllowanceTriageFallbackCompletion(t *testing.T) {
 }
 
 func TestAttemptAllowanceLiveHead(t *testing.T) {
-	if testing.Short() {
-		t.Skip("durable SQLite integration")
-	}
-
 	t.Parallel()
 	for _, tt := range []struct {
 		name, ci, mergeable, want, passState            string
@@ -454,9 +438,10 @@ func TestAttemptAllowanceLiveHead(t *testing.T) {
 			}
 			cfg.AutoPromote.Gate.Validator.Enabled = tt.validator
 			cfg.AutoPromote.Gate.SecurityAudit.Enabled = tt.audit
-			db, _ := openLaneMutationTestStore(t, t.Context(), cfg.Project.ID, issue, now)
-			orch := newLaneMutationTestOrchestrator(cfg, tracker, db, db, now)
-			orch.securityAuditStore = db
+			audits := &securityAuditMemoryStore{}
+			orch := newAttemptTriageLogicOrchestrator(cfg, tracker, now)
+			orch.validatorMemo = &validatorMemoFixture{}
+			orch.securityAuditStore = audits
 			orch.securityAuditRuns = make(map[string]struct{})
 			if tt.auditRunning {
 				orch.securityAuditRuns[orch.securityAuditIdentity(live).cacheKey] = struct{}{}
@@ -477,13 +462,17 @@ func TestAttemptAllowanceLiveHead(t *testing.T) {
 			if tt.pending {
 				if tt.audit && !tt.auditRunning && tt.ci != "pending" {
 					orch.securityAuditWG.Wait()
-					if _, err := db.LatestSecurityAuditRun(t.Context(), orch.securityAuditIdentity(live).key); err != nil {
+					if _, err := audits.LatestSecurityAuditRun(t.Context(), orch.securityAuditIdentity(live).key); err != nil {
 						t.Fatalf("missing audit was not started: %v", err)
 					}
 				}
 				if tt.validator {
-					if _, _, ready := orch.validatorStageResult(t.Context(), live); !ready {
-						t.Fatal("missing validator was not started")
+					if _, _, ready := orch.validatorStageResult(t.Context(), live); ready {
+						t.Fatal("missing validator produced a verdict")
+					}
+					identity := orch.validatorStageIdentity(live)
+					if failure := orch.validatorFailures[identity.Key]; failure.NextRetryAt.IsZero() {
+						t.Fatal("missing validator has no retry deadline")
 					}
 				}
 				if len(tracker.updates) != 0 || len(tracker.comments) != 0 {

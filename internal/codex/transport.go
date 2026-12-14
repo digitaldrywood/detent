@@ -7,6 +7,8 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -14,6 +16,7 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/backendcapacity"
 	"github.com/digitaldrywood/detent/internal/procgroup"
+	"github.com/digitaldrywood/detent/internal/runner"
 )
 
 const defaultStderrTailBytes = 64 * 1024
@@ -133,6 +136,13 @@ func (f *LocalTransportFactory) NewTransport(ctx context.Context) (Transport, er
 	if cmd == nil {
 		return nil, errors.New("command factory returned nil command")
 	}
+	if runtime.GOOS == "darwin" {
+		path, err := filepath.EvalSymlinks(cmd.Path)
+		if err != nil {
+			return nil, fmt.Errorf("resolve codex executable: %w", err)
+		}
+		cmd.Path = path
+	}
 	workspace := workerWorkspace(ctx)
 	if workspace != "" {
 		cmd.Dir = workspace
@@ -172,7 +182,7 @@ func (f *LocalTransportFactory) NewTransport(ctx context.Context) (Transport, er
 	cmd.Stderr = stderrWriter
 
 	procgroup.Configure(ctx, cmd)
-	if err := procgroup.Start(cmd); err != nil {
+	if err := procgroup.StartAuthorized(ctx, cmd); err != nil {
 		return nil, errors.Join(
 			fmt.Errorf("start command: %w", err),
 			stdin.Close(),
@@ -183,11 +193,13 @@ func (f *LocalTransportFactory) NewTransport(ctx context.Context) (Transport, er
 		)
 	}
 	processStartedAt := time.Now().UTC()
+	groupID := procgroup.GroupID(cmd)
 	if err := errors.Join(stdoutWriter.Close(), stderrWriter.Close()); err != nil {
-		terminateErr := procgroup.TerminateTree(cmd, procgroup.GroupID(cmd))
+		terminateErr := procgroup.TerminateTree(cmd, groupID)
 		waitErr := cmd.Wait()
 		procgroup.RecordUsage(procgroup.UsageHandler(ctx), cmd.ProcessState, processStartedAt)
-		cleanupErr := procgroup.Cleanup(procgroup.GroupID(cmd))
+		terminateErr = procgroup.ReapedGroupSignalError(cmd.ProcessState, groupID, terminateErr)
+		cleanupErr := procgroup.ReapedGroupSignalError(cmd.ProcessState, groupID, procgroup.Cleanup(groupID))
 		return nil, errors.Join(
 			fmt.Errorf("close parent output writers: %w", err),
 			terminateErr,
@@ -201,7 +213,7 @@ func (f *LocalTransportFactory) NewTransport(ctx context.Context) (Transport, er
 
 	transport := &localTransport{
 		cmd:            cmd,
-		processGroupID: procgroup.GroupID(cmd),
+		processGroupID: groupID,
 		startedAt:      processStartedAt,
 		usageHandler:   procgroup.UsageHandler(ctx),
 		stdin:          stdin,
@@ -322,9 +334,12 @@ func (t *localTransport) Send(ctx context.Context, msg Message) error {
 		}
 
 		closeErr := t.closeStdin()
-		<-writeDone
+		writeErr := <-writeDone
 		if closeErr != nil {
 			return transportContextError(ctx.Err(), "close stdin", closeErr)
+		}
+		if writeErr != nil {
+			return transportContextError(ctx.Err(), "write stdin", writeErr)
 		}
 		return ctx.Err()
 	}
@@ -377,13 +392,14 @@ func (t *localTransport) Close(ctx context.Context) error {
 		}
 
 		if killErr != nil {
-			return errors.Join(transportContextError(ctx.Err(), "kill process", killErr), closeErr)
+			return errors.Join(runner.ErrWorkerProcessReap, transportContextError(ctx.Err(), "kill process", killErr), closeErr)
 		}
-		return errors.Join(ctx.Err(), closeErr)
+		return errors.Join(runner.ErrWorkerProcessReap, ctx.Err(), closeErr)
 	}
 }
 
 func (t *localTransport) closeAfterTermination(cause, killErr, closeErr error) error {
+	killErr = procgroup.ReapedGroupSignalError(t.cmd.ProcessState, t.processGroupID, killErr)
 	waitErr := t.waitError()
 	process := t.StartupProcessEvidence()
 	var exitErr *exec.ExitError
@@ -538,7 +554,10 @@ func (t *localTransport) wait() {
 		t.exitStatus = t.cmd.ProcessState.String()
 	}
 	t.waitMu.Unlock()
-	cleanupErr := procgroup.Cleanup(t.processGroupID)
+	cleanupErr := procgroup.ReapedGroupSignalError(t.cmd.ProcessState, t.processGroupID, procgroup.Cleanup(t.processGroupID))
+	if cleanupErr != nil {
+		cleanupErr = errors.Join(runner.ErrWorkerProcessReap, cleanupErr)
+	}
 	<-t.readDone
 	cleanupErr = errors.Join(cleanupErr, t.readDrainErr)
 	if stderrErr := <-t.stderrDone; stderrErr != nil {
@@ -561,7 +580,8 @@ func (t *localTransport) abortStart(cause error) error {
 	terminateErr := procgroup.TerminateTree(t.cmd, t.processGroupID)
 	waitErr := t.cmd.Wait()
 	procgroup.RecordUsage(t.usageHandler, t.cmd.ProcessState, t.startedAt)
-	cleanupErr := procgroup.Cleanup(t.processGroupID)
+	terminateErr = procgroup.ReapedGroupSignalError(t.cmd.ProcessState, t.processGroupID, terminateErr)
+	cleanupErr := procgroup.ReapedGroupSignalError(t.cmd.ProcessState, t.processGroupID, procgroup.Cleanup(t.processGroupID))
 	<-t.readDone
 	stderrErr := <-t.stderrDone
 	pipeCloseErr := errors.Join(t.stdout.Close(), t.stderr.Close())

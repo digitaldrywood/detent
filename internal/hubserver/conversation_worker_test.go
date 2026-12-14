@@ -10,7 +10,6 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -22,6 +21,12 @@ import (
 	"github.com/digitaldrywood/detent/internal/attachment"
 	"github.com/digitaldrywood/detent/internal/budget"
 	"github.com/digitaldrywood/detent/internal/conversation"
+	"github.com/digitaldrywood/detent/internal/hubserver/conversationstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/coordinator"
+	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
+	"github.com/digitaldrywood/detent/internal/hubserver/leasestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
 	"github.com/digitaldrywood/detent/internal/testenv"
 	"github.com/digitaldrywood/detent/internal/tracker"
@@ -35,6 +40,7 @@ type conversationWorkerFixture struct {
 	mu        sync.Mutex
 	now       time.Time
 	chat      *conversationService
+	runner    runnerFixture
 	worker    string
 	principal string
 	issue     tracker.NativeIssue
@@ -42,21 +48,41 @@ type conversationWorkerFixture struct {
 	lease     tracker.NativeLease
 	attempt   string
 	run       string
+	started   tracker.NativeExecutionIdentity
 	record    conversationRecord
 }
 
 func newConversationWorkerFixture(t *testing.T, contents ...attachment.ArchiveContentStore) *conversationWorkerFixture {
 	t.Helper()
+	return newConversationWorkerFixtureWithAdmin(t, nil, contents...)
+}
+
+func newConversationWorkerFixtureWithAdmin(t *testing.T, admin *sql.DB, contents ...attachment.ArchiveContentStore) *conversationWorkerFixture {
+	t.Helper()
 	fixture := &conversationWorkerFixture{now: time.Now().UTC().Truncate(time.Second)}
-	config := Config{DatabasePath: filepath.Join(t.TempDir(), "hub.db"), Conversation: &ConversationConfig{Enabled: true, QuestionTimeout: time.Hour}, now: func() time.Time {
+	config := Config{RunDetails: &verifiedAttemptDetails{}, Conversation: &ConversationConfig{Enabled: true, QuestionTimeout: time.Hour}, Clock: func() time.Time {
 		fixture.mu.Lock()
 		defer fixture.mu.Unlock()
 		return fixture.now
 	}}
+	var logs bytes.Buffer
+	config.Logger = slog.New(slog.NewTextHandler(&logs, nil))
+	t.Cleanup(func() {
+		if t.Failed() {
+			t.Log(logs.String())
+		}
+	})
+	config.Conversation.ArchiveContents = &conversationContentFixture{}
 	if len(contents) > 0 {
 		config.Conversation.ArchiveContents = contents[0]
 	}
-	f := newNativeFixture(t, openTestService(t, config), "", "conversation-worker")
+	var f nativeFixture
+	if admin != nil {
+		f = newNativeFixture(t, newClockedPostgresNativeServiceWithAdmin(t, config, admin), "", "Example project")
+	} else {
+		f = newDefaultNativeFixture(t, config)
+	}
+	f.service.registerConversationRoutes(f.service.echo)
 	fixture.nativeFixture = f
 	fixture.chat = f.service.conversations
 	if fixture.chat == nil {
@@ -66,12 +92,9 @@ func newConversationWorkerFixture(t *testing.T, contents ...attachment.ArchiveCo
 	approveHubTestPolicy(t, f.service, f.base+"/policy", policy)
 	fixture.policy = policy.ID
 	fixture.issue = f.create(t, "conversation-work")
-	fixture.worker = f.worker(t, "conversation-worker")
-	requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/machines/register", fixture.worker, map[string]any{"id": "conversation-machine", "hostname": "fixture", "display_name": "Fixture", "version": "test", "capacity": 1}), http.StatusOK)
-	response := performHubAPIRequest(t, f.service, http.MethodPost, "/api/v1/tokens", testHubAdminToken, map[string]any{"name": "conversation-owner", "scope": "operator"})
-	requireNativeStatus(t, response, http.StatusCreated)
-	var token tokenResponse
-	decodeHubResponse(t, response, &token)
+	fixture.runner = conversationWorkerRunner(t, f)
+	fixture.worker = fixture.runner.redemption.Credential
+	token := conversationFixturePrincipal(t, f, "Example conversation owner")
 	fixture.principal = token.ID
 	linked := fixture.now
 	record := conversationRecord{
@@ -81,11 +104,12 @@ func newConversationWorkerFixture(t *testing.T, contents ...attachment.ArchiveCo
 		Execution: conversation.Execution{Status: conversation.ExecutionWaitingForRunner, UpdatedAt: fixture.now},
 		CreatedAt: fixture.now, UpdatedAt: fixture.now,
 	}
-	tx := fixture.tx(t)
-	if err := fixture.chat.store.createConversation(t.Context(), tx, &record); err != nil {
-		t.Fatalf("createConversation() error = %v", err)
-	}
-	if err := tx.Commit(); err != nil {
+	record.Origin, record.Revision, record.Preferences = conversationOriginUser, 1, conversation.DefaultPreferences()
+	if err := f.service.config.TenantRepository.WriteTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(w tenantstore.Writer) error {
+		stored, err := w.CreateConversation(t.Context(), conversationRecordToStore(record))
+		record = conversationRecordFromStore(stored)
+		return err
+	}); err != nil {
 		t.Fatal(err)
 	}
 	fixture.record = record
@@ -99,25 +123,30 @@ func (f *conversationWorkerFixture) advance(d time.Duration) {
 	f.now = f.now.Add(d)
 }
 
-func (f *conversationWorkerFixture) tx(t *testing.T) *sql.Tx {
+// claim claims a fresh lease for the issue and starts a new attempt on it.
+func (f *conversationWorkerFixture) claim(t *testing.T, start ...bool) {
 	t.Helper()
-	tx, err := f.service.database.db.BeginTx(t.Context(), nil)
-	if err != nil {
-		t.Fatalf("BeginTx() error = %v", err)
+	if f.lease.ID != "" && !f.lease.ExpiresAt.After(f.now) {
+		if _, err := conversationTestAdmin(t, f.service).ExecContext(t.Context(), "UPDATE leases SET expires_at=$1 WHERE organization_id=$2 AND lease_id=$3 AND released_at IS NULL", f.now.Add(-time.Microsecond), f.project.OrganizationID, f.lease.ID); err != nil {
+			t.Fatal(err)
+		}
 	}
-	t.Cleanup(func() { _ = tx.Rollback() })
-	return tx
+	f.lease = nativeAttemptFixtureLease(t, f.runner, f.issue, hubapi.NewID("session"))
+	f.lease.ExpiresAt = f.now.Add(10 * time.Minute)
+	if _, err := conversationTestAdmin(t, f.service).ExecContext(t.Context(), "UPDATE leases SET acquired_at=$1,renewed_at=$1,expires_at=$2 WHERE organization_id=$3 AND lease_id=$4", f.now, f.lease.ExpiresAt, f.project.OrganizationID, f.lease.ID); err != nil {
+		t.Fatal(err)
+	}
+	f.attempt = hubapi.NewID("attempt")
+	f.run = hubapi.NewID("run")
+	if len(start) == 0 || start[0] {
+		f.startAttempt(t, tracker.NativeExecutionIdentity{Role: "implement", Backend: "codex", Model: "gpt-6-astra"})
+	}
 }
 
-// claim claims a fresh lease for the issue and starts a new attempt on it.
-func (f *conversationWorkerFixture) claim(t *testing.T) {
+func (f *conversationWorkerFixture) startAttempt(t *testing.T, identity tracker.NativeExecutionIdentity) {
 	t.Helper()
-	response := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/claims", f.worker, tracker.NativeClaim{PolicyID: f.policy, WorkItemID: f.issue.WorkItemID, MachineID: "conversation-machine", SessionID: newNativeID("session"), TTLSeconds: 600, ProtocolMajor: 2, Capabilities: []string{"native_issues", "scoped_collaboration"}})
-	requireNativeStatus(t, response, http.StatusOK)
-	decodeHubResponse(t, response, &f.lease)
-	f.attempt = newNativeID("attempt")
-	f.run = newNativeID("run")
-	event := tracker.NativeRunEvent{Mutation: tracker.Mutation{IdempotencyKey: newNativeID("start")}, Type: "run.started", SchemaVersion: 1, Data: tracker.NativeRunData{Sequence: 1, Identity: &tracker.NativeExecutionIdentity{Role: "implement", Backend: "codex", Model: "gpt-6-astra"}, LeaseID: f.lease.ID, FencingToken: f.lease.FencingToken, RunID: f.run, AttemptID: f.attempt, PolicyID: f.policy}}
+	f.started = identity
+	event := tracker.NativeRunEvent{Mutation: tracker.Mutation{IdempotencyKey: hubapi.NewID("start")}, Type: "run.started", SchemaVersion: 1, Data: tracker.NativeRunData{Sequence: 1, Identity: &identity, LeaseID: f.lease.ID, FencingToken: f.lease.FencingToken, RunID: f.run, AttemptID: f.attempt, PolicyID: f.policy}}
 	requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/work-items/"+string(f.issue.WorkItemID)+"/events", f.worker, event), http.StatusOK)
 }
 
@@ -161,7 +190,7 @@ func (f *conversationWorkerFixture) turnEvents(t *testing.T, events ...map[strin
 
 func (f *conversationWorkerFixture) controls(t *testing.T, after int64, wait int) *httptest.ResponseRecorder {
 	t.Helper()
-	request := httptest.NewRequest(http.MethodGet, f.base+"/conversations/"+f.record.ID+"/controls?after="+strconv.FormatInt(after, 10)+"&wait="+strconv.Itoa(wait), nil)
+	request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, f.base+"/conversations/"+f.record.ID+"/controls?after="+strconv.FormatInt(after, 10)+"&wait="+strconv.Itoa(wait), nil)
 	request.Header.Set("Authorization", "Bearer "+f.worker)
 	request.Header.Set("X-Detent-Lease", string(f.lease.ID))
 	request.Header.Set("X-Detent-Fencing-Token", strconv.FormatInt(int64(f.lease.FencingToken), 10))
@@ -176,9 +205,7 @@ func (f *conversationWorkerFixture) controls(t *testing.T, after int64, wait int
 func (f *conversationWorkerFixture) awaitControlSubscribers(t *testing.T, want int) {
 	t.Helper()
 	testenv.WaitUntil(t, t.Context(), func() error {
-		f.chat.broker.mu.Lock()
-		got := len(f.chat.broker.subscribers[f.record.ID])
-		f.chat.broker.mu.Unlock()
+		got := f.chat.Broker.Subscribers(f.record.ID)
 		if got >= want {
 			return nil
 		}
@@ -191,53 +218,85 @@ func (f *conversationWorkerFixture) awaitControlSubscribers(t *testing.T, want i
 func (f *conversationWorkerFixture) queue(t *testing.T, kind conversation.MessageKind, key, text string, data map[string]any) conversationMessageRecord {
 	t.Helper()
 	ctx := t.Context()
-	tx := f.tx(t)
-	record, err := f.chat.store.readConversation(ctx, tx, f.record.OrganizationID, f.record.ProjectID, f.record.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
+	record := f.load(t)
 	commandKind := map[conversation.MessageKind]conversation.CommandKind{conversation.MessageText: conversation.CommandMessage, conversation.MessageAnswer: conversation.CommandAnswer, conversation.MessageInterrupt: conversation.CommandInterrupt, conversation.MessageContinue: conversation.CommandContinue}[kind]
-	now := f.service.config.now()
-	if _, _, err := f.chat.store.reserveCommand(ctx, tx, record.ID, key, commandKind, "hash-"+key, now); err != nil {
-		t.Fatalf("reserveCommand() error = %v", err)
-	}
+	now := f.service.config.Clock()
 	encoded, err := json.Marshal(data)
 	if err != nil {
 		t.Fatal(err)
 	}
 	message := conversationMessageRecord{Role: conversation.RoleUser, Kind: kind, Text: text, Data: encoded, Delivery: conversation.DeliveryQueued, Actor: conversation.Actor{Kind: conversation.ActorHuman, PrincipalID: f.principal}, CommandKey: key}
-	if err := f.chat.appendMessage(ctx, tx, &record, &message, now); err != nil {
-		t.Fatalf("appendMessage() error = %v", err)
-	}
-	receipt := conversation.Receipt{Key: key, Kind: commandKind, Status: conversation.DeliveryQueued, MessageID: message.ID}
-	if data != nil {
-		receipt.QuestionID, _ = data["question_id"].(string)
-	}
-	if err := f.chat.recordReceipt(ctx, tx, record.ID, record.Execution.Owner.AttemptID, receipt, now); err != nil {
-		t.Fatalf("recordReceipt() error = %v", err)
-	}
-	if err := f.chat.saveConversation(ctx, tx, &record, now); err != nil {
-		t.Fatalf("saveConversation() error = %v", err)
-	}
-	if err := tx.Commit(); err != nil {
+	plan := &conversationPublicationPlan{Service: f.chat, Record: record, Original: record, Now: now, Coordinator: true}
+	if err := plan.AppendMessage(t.Context(), &message); err != nil {
 		t.Fatal(err)
 	}
-	f.chat.committed(record)
+	receiptPlan := conversation.Receipt{Key: key, Kind: commandKind, Status: conversation.DeliveryQueued, MessageID: message.ID}
+	if data != nil {
+		receiptPlan.QuestionID, _ = data["question_id"].(string)
+	}
+	if err := plan.RecordReceipt(t.Context(), receiptPlan); err != nil {
+		t.Fatal(err)
+	}
+	if err := plan.SaveConversation(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	initial, err := json.Marshal(conversation.Receipt{Key: key, Kind: commandKind, Status: conversation.DeliverySaved, UpdatedAt: now.UTC()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := plan.PrepareValue(t.Context(), initial); err != nil {
+		t.Fatal(err)
+	}
+	for _, body := range plan.Events {
+		raw, err := json.Marshal(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := plan.PrepareValue(t.Context(), raw); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx = plan.Context(t.Context())
+	f.writeTenant(t, func(w tenantstore.Writer) error {
+		if err := registerPreparedConversationObjects(ctx, w, f.project.OrganizationID, plan.Prepared, now); err != nil {
+			return err
+		}
+		if _, _, err := w.ReserveCommand(ctx, conversationstore.Command{OrganizationID: f.project.OrganizationID, ConversationID: record.ID, Key: key, Kind: commandKind, RequestHash: "hash-" + key, Receipt: conversation.Receipt{Key: key, Kind: commandKind, Status: conversation.DeliverySaved, UpdatedAt: now}, CreatedAt: now, UpdatedAt: now}); err != nil {
+			return err
+		}
+		if err := coordinator.AppendMessage(ctx, w, &record, &message, now); err != nil {
+			return err
+		}
+		receipt := conversation.Receipt{Key: key, Kind: commandKind, Status: conversation.DeliveryQueued, MessageID: message.ID, UpdatedAt: now}
+		if data != nil {
+			receipt.QuestionID, _ = data["question_id"].(string)
+		}
+		if err := w.UpdateCommand(ctx, conversationstore.Command{OrganizationID: f.project.OrganizationID, ConversationID: record.ID, Key: key, Kind: commandKind, RequestHash: "hash-" + key, Receipt: receipt, UpdatedAt: now}); err != nil {
+			return err
+		}
+		if err := appendCoordinatorEvent(ctx, w, f.project.OrganizationID, record.ID, conversation.EventCommandReceipt, receipt, now); err != nil {
+			return err
+		}
+		return coordinator.SaveConversation(ctx, w, &record, now)
+	})
+	f.chat.Committed(record)
 	return message
 }
 
 func (f *conversationWorkerFixture) load(t *testing.T) conversationRecord {
 	t.Helper()
-	record, err := f.chat.store.readConversation(t.Context(), f.service.database.db, f.record.OrganizationID, f.record.ProjectID, f.record.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
+	var record conversationRecord
+	f.readTenant(t, func(r tenantstore.Reader) error {
+		stored, err := r.Conversation(t.Context(), f.project.ID, f.record.ID)
+		record = conversationRecordFromStore(stored)
+		return err
+	})
 	return record
 }
 
 func (f *conversationWorkerFixture) messages(t *testing.T) map[string]conversationMessageRecord {
 	t.Helper()
-	list, err := f.chat.store.listMessages(t.Context(), f.service.database.db, f.record.ID, 0, 500)
+	list, err := f.chat.Coordinator.(*coordinator.Coordinator).Messages(t.Context(), conversationstore.MessageFilter{ConversationID: f.record.ID, Limit: 200})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -250,46 +309,84 @@ func (f *conversationWorkerFixture) messages(t *testing.T) map[string]conversati
 
 func (f *conversationWorkerFixture) receipt(t *testing.T, key string) conversation.Receipt {
 	t.Helper()
-	var encoded string
-	if err := f.service.database.db.QueryRowContext(t.Context(), "SELECT receipt_json FROM conversation_commands WHERE conversation_id = ? AND key = ?", f.record.ID, key).Scan(&encoded); err != nil {
-		t.Fatal(err)
-	}
 	var receipt conversation.Receipt
-	if err := json.Unmarshal([]byte(encoded), &receipt); err != nil {
-		t.Fatal(err)
-	}
+	f.readTenant(t, func(r tenantstore.Reader) error {
+		command, found, err := r.Command(t.Context(), f.record.ID, key)
+		if err != nil {
+			return err
+		}
+		if !found {
+			return errors.New("missing command receipt")
+		}
+		receipt = command.Receipt
+		return nil
+	})
 	return receipt
 }
 
 func (f *conversationWorkerFixture) questions(t *testing.T) []conversationQuestionRecord {
 	t.Helper()
-	rows, err := f.service.database.db.QueryContext(t.Context(), "SELECT "+conversationQuestionColumns+" FROM conversation_questions WHERE conversation_id = ? ORDER BY created_at, id", f.record.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = rows.Close() }()
 	records := []conversationQuestionRecord{}
-	for rows.Next() {
-		record, err := scanConversationQuestion(rows)
-		if err != nil {
+	objects := map[string]attachment.ArchiveReference{}
+	f.readTenant(t, func(r tenantstore.Reader) error {
+		questions, err := r.Questions(t.Context(), f.record.ID, "", 200)
+		for _, question := range questions {
+			if question.ContentReference != "" {
+				object, err := r.ConversationContent(t.Context(), question.ContentReference)
+				if err != nil {
+					return err
+				}
+				objects[question.ContentReference] = object.Reference
+			}
+			records = append(records, conversationQuestionRecord{Question: question.Question, RequestID: question.RequestID, ContentID: question.ContentReference})
+		}
+		return err
+	})
+	for index := range records {
+		record := &records[index]
+		if record.ContentID == "" {
+			continue
+		}
+		var payload conversationContent
+		if err := f.service.readConversationObject(t.Context(), string(f.project.OrganizationID), objects[record.ContentID], &payload); err != nil {
 			t.Fatal(err)
 		}
-		records = append(records, record)
+		var content conversationQuestionContent
+		if err := json.Unmarshal(payload.Data, &content); err != nil {
+			t.Fatal(err)
+		}
+		record.Prompts, record.Answers = content.Prompts, content.Answers
 	}
 	return records
 }
 
 func (f *conversationWorkerFixture) eventTypes(t *testing.T, after int64) []string {
 	t.Helper()
-	events, err := f.chat.store.listEvents(t.Context(), f.service.database.db, f.record.ID, after, 1000)
+	events, err := f.replay(t)
 	if err != nil {
 		t.Fatal(err)
 	}
-	types := make([]string, 0, len(events))
+	types := []string{}
 	for _, event := range events {
-		types = append(types, string(event.Type))
+		if event.Seq > after {
+			types = append(types, string(event.Type))
+		}
 	}
 	return types
+}
+
+func (f *conversationWorkerFixture) readTenant(t *testing.T, fn func(tenantstore.Reader) error) {
+	t.Helper()
+	if err := f.service.config.TenantRepository.ReadTenant(t.Context(), f.project.OrganizationID, corestore.Serving, fn); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (f *conversationWorkerFixture) writeTenant(t *testing.T, fn func(tenantstore.Writer) error) {
+	t.Helper()
+	if err := f.service.config.TenantRepository.WriteTenant(t.Context(), f.project.OrganizationID, corestore.Serving, fn); err != nil {
+		t.Fatal(err)
+	}
 }
 
 type workerControlEnvelope struct {
@@ -321,6 +418,38 @@ type workerControlsResponse struct {
 	Cursor   int64                   `json:"cursor"`
 }
 
+type conversationStartupInterleaveRepository struct {
+	tenantstore.Repository
+	afterMissing func()
+	latest       *leasestore.Attempt
+}
+
+func (r conversationStartupInterleaveRepository) ReadTenant(ctx context.Context, organization tracker.OrganizationID, workload corestore.Workload, read func(tenantstore.Reader) error) error {
+	return r.Repository.ReadTenant(ctx, organization, workload, func(reader tenantstore.Reader) error {
+		return read(conversationStartupInterleaveReader{Reader: reader, afterMissing: r.afterMissing, latest: r.latest})
+	})
+}
+
+type conversationStartupInterleaveReader struct {
+	tenantstore.Reader
+	afterMissing func()
+	latest       *leasestore.Attempt
+}
+
+func (w conversationStartupInterleaveReader) Attempt(ctx context.Context, id string) (leasestore.Attempt, error) {
+	attempt, err := w.Reader.Attempt(ctx, id)
+	if errors.Is(err, corestore.ErrNotFound) || errors.Is(err, sql.ErrNoRows) {
+		w.afterMissing()
+	}
+	return attempt, err
+}
+
+func (w conversationStartupInterleaveReader) LatestAttempt(ctx context.Context, id int64) (leasestore.Attempt, error) {
+	attempt, err := w.Reader.LatestAttempt(ctx, id)
+	*w.latest = attempt
+	return attempt, err
+}
+
 func requireConversationErrorCode(t *testing.T, response *httptest.ResponseRecorder, status int, code string) {
 	t.Helper()
 	requireNativeStatus(t, response, status)
@@ -335,19 +464,145 @@ func requireConversationErrorCode(t *testing.T, response *httptest.ResponseRecor
 
 func TestConversationWorkerBind(t *testing.T) {
 	t.Parallel()
+	t.Run("startup commits between reconciliation reads", func(t *testing.T) {
+		for _, test := range []struct {
+			name       string
+			different  string
+			terminal   string
+			wantActive bool
+		}{
+			{name: "exact running owner", wantActive: true},
+			{name: "different attempt", different: "attempt_id"},
+			{name: "different run", different: "run_id"},
+			{name: "succeeded owner", terminal: "succeeded"},
+			{name: "failed owner", terminal: "failed"},
+			{name: "cancelled owner", terminal: "cancelled"},
+			{name: "interrupted owner", terminal: "interrupted"},
+		} {
+			t.Run(test.name, func(t *testing.T) {
+				f := newConversationWorkerFixture(t)
+				f.release(t)
+				f.claim(t, false)
+				body := f.bindBody()
+				if test.different != "" {
+					body[test.different] = hubapi.NewID(strings.TrimSuffix(test.different, "_id"))
+				}
+				requireNativeStatus(t, f.bind(t, body), http.StatusOK)
+				before := f.load(t)
+				started := 0
+				var latest leasestore.Attempt
+				repository := conversationStartupInterleaveRepository{
+					Repository: f.service.config.TenantRepository,
+					afterMissing: func() {
+						started++
+						f.startAttempt(t, tracker.NativeExecutionIdentity{Role: "implement", Backend: "codex", Model: "example-model"})
+						if test.terminal != "" {
+							if _, err := conversationTestAdmin(t, f.service).ExecContext(t.Context(), "UPDATE native_attempts SET status=$1 WHERE organization_id=$2 AND id=$3", test.terminal, f.project.OrganizationID, f.attempt); err != nil {
+								t.Fatal(err)
+							}
+						}
+					},
+					latest: &latest,
+				}
+				if err := repository.ReadTenant(t.Context(), f.project.OrganizationID, corestore.Background, func(reader tenantstore.Reader) error {
+					current, err := conversationLeaseCurrentPG(t.Context(), reader, before, f.now)
+					if err == nil && current != test.wantActive {
+						t.Fatalf("interleaved startup ownership=%t, want %t", current, test.wantActive)
+					}
+					return err
+				}); err != nil {
+					t.Fatal(err)
+				}
+				reconciler := &conversationService{Server: (&Service{config: f.service.config}).conversationServer()}
+				changed, err := reconciler.ReconcileExecutionPG(t.Context(), f.project.OrganizationID, conversationRecordToStore(before))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if started != 1 || latest.ID != f.attempt || latest.LeaseID != string(f.lease.ID) || latest.RunID != f.run {
+					t.Fatalf("startup interleave: starts=%d latest=%+v", started, latest)
+				}
+				after := f.load(t)
+				if test.wantActive {
+					if changed || after.Execution != before.Execution || after.Revision != before.Revision || after.EventSeq != before.EventSeq {
+						t.Fatalf("live startup reconciled: changed=%t execution=%+v revision=%d events=%d", changed, after.Execution, after.Revision, after.EventSeq)
+					}
+				} else if !changed || after.Execution.Status != conversation.ExecutionInterrupted || !after.Execution.Settled {
+					t.Fatalf("stale startup remained live: changed=%t execution=%+v", changed, after.Execution)
+				}
+			})
+		}
+	})
+	t.Run("failed setup unbinds before provider start", func(t *testing.T) {
+		f := newConversationWorkerFixture(t)
+		f.release(t)
+		f.claim(t, false)
+		requireNativeStatus(t, f.bind(t, nil), http.StatusOK)
+		requireConversationErrorCode(t, f.controls(t, 0, 0), http.StatusConflict, "stale_execution")
+		body := f.identity()
+		body["batch_key"] = "setup-status"
+		body["events"] = []map[string]any{{"type": "execution_status", "status": conversation.ExecutionStarting}}
+		publish := func() *httptest.ResponseRecorder {
+			return performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/conversations/"+f.record.ID+"/turn-events", f.worker, body)
+		}
+		first := publish()
+		requireNativeStatus(t, first, http.StatusAccepted)
+		var receipt conversationTurnEventsResponse
+		decodeHubResponse(t, first, &receipt)
+		replayed := publish()
+		requireNativeStatus(t, replayed, http.StatusAccepted)
+		var replay conversationTurnEventsResponse
+		decodeHubResponse(t, replayed, &replay)
+		if replay.EventSeq != receipt.EventSeq {
+			t.Fatalf("pre-start replay sequence = %d, want %d", replay.EventSeq, receipt.EventSeq)
+		}
+		requireNativeStatus(t, f.unbind(t, "failed"), http.StatusOK)
+		requireNativeStatus(t, f.unbind(t, "failed"), http.StatusOK)
+		requireConversationErrorCode(t, f.controls(t, 0, 0), http.StatusConflict, "stale_execution")
+		if record := f.load(t); record.Execution.Status != conversation.ExecutionFailed || !record.Execution.Settled {
+			t.Fatalf("pre-start binding did not settle: %+v", record.Execution)
+		}
+	})
+	t.Run("bind before provider identity is persisted", func(t *testing.T) {
+		f := newConversationWorkerFixture(t)
+		f.release(t)
+		f.claim(t, false)
+		body := f.bindBody()
+		body["fencing_token"] = f.lease.FencingToken + 1
+		requireConversationErrorCode(t, f.bind(t, body), http.StatusConflict, "stale_execution")
+		requireNativeStatus(t, f.bind(t, nil), http.StatusOK)
+		if err := f.chat.ReconcileExecutions(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if record := f.load(t); record.Execution.Status != conversation.ExecutionStarting {
+			t.Fatalf("pre-start binding lost its current lease: %+v", record.Execution)
+		}
+		body = f.bindBody()
+		body["attempt_id"] = hubapi.NewID("attempt")
+		requireConversationErrorCode(t, f.bind(t, body), http.StatusConflict, "stale_execution")
+		identity := tracker.NativeExecutionIdentity{Role: "implement", Backend: "codex", Model: "example-model", ReasoningEffort: "high"}
+		f.startAttempt(t, identity)
+		data, err := f.service.readNativeAttemptTenant(t.Context(), nativeAttemptListingScope(t, f.nativeFixture), string(f.issue.WorkItemID), f.attempt)
+		if err != nil || data.Identity == nil || *data.Identity != identity {
+			t.Fatalf("started identity=%+v, error=%v", data.Identity, err)
+		}
+		requireNativeStatus(t, f.controls(t, 0, 0), http.StatusOK)
+		body = f.bindBody()
+		body["attempt_id"] = hubapi.NewID("attempt")
+		requireConversationErrorCode(t, f.bind(t, body), http.StatusConflict, "stale_execution")
+	})
 	for _, test := range []struct{ confirmed, legacy bool }{{false, false}, {true, false}, {false, true}, {true, true}} {
 		confirmed := test.confirmed
 		t.Run("ordinary Continue lease loss confirmed="+strconv.FormatBool(confirmed)+" legacy="+strconv.FormatBool(test.legacy), func(t *testing.T) {
 			f := newConversationWorkerFixture(t)
 			bind := func() *httptest.ResponseRecorder {
 				if test.legacy {
-					if _, err := f.service.database.db.ExecContext(t.Context(), `UPDATE conversation_events SET query_metadata_version=0,message_role=NULL,message_kind=NULL,attempt_id=NULL,execution_status=NULL WHERE conversation_id=?`, f.record.ID); err != nil {
+					if _, err := conversationTestAdmin(t, f.service).ExecContext(t.Context(), `UPDATE conversation_events SET query_metadata_version=0,message_role=NULL,message_kind=NULL,attempt_id=NULL,execution_status=NULL WHERE conversation_id=$1`, f.record.ID); err != nil {
 						t.Fatal(err)
 					}
 				}
 				return f.bind(t, nil)
 			}
-			if _, err := f.service.database.db.ExecContext(t.Context(), "DELETE FROM conversations WHERE id = ?", f.record.ID); err != nil {
+			if _, err := conversationTestAdmin(t, f.service).ExecContext(t.Context(), "DELETE FROM conversations WHERE id = $1", f.record.ID); err != nil {
 				t.Fatal(err)
 			}
 			var bound workerBindResponse
@@ -448,14 +703,14 @@ func TestConversationWorkerBind(t *testing.T) {
 	}
 	t.Run("ordinary issue", func(t *testing.T) {
 		f := newConversationWorkerFixture(t)
-		if _, err := f.service.database.db.ExecContext(t.Context(), "DELETE FROM conversations WHERE id = ?", f.record.ID); err != nil {
+		if _, err := conversationTestAdmin(t, f.service).ExecContext(t.Context(), "DELETE FROM conversations WHERE id = $1", f.record.ID); err != nil {
 			t.Fatal(err)
 		}
 		body := f.bindBody()
 		body["fencing_token"] = f.lease.FencingToken + 1
 		requireConversationErrorCode(t, f.bind(t, body), http.StatusConflict, "stale_execution")
 		var count int
-		if err := f.service.database.db.QueryRowContext(t.Context(), "SELECT count(*) FROM conversations").Scan(&count); err != nil || count != 0 {
+		if err := conversationTestAdmin(t, f.service).QueryRowContext(t.Context(), "SELECT count(*) FROM conversations").Scan(&count); err != nil || count != 0 {
 			t.Fatalf("stale owner created conversation: %d, %v", count, err)
 		}
 		response := f.bind(t, nil)
@@ -471,28 +726,28 @@ func TestConversationWorkerBind(t *testing.T) {
 			t.Fatalf("ordinary binding = %#v, pending = %#v", record, bound.Pending)
 		}
 		requireConversationErrorCode(t, f.bind(t, nil), http.StatusConflict, "stale_execution")
-		if err := f.service.database.db.QueryRowContext(t.Context(), "SELECT count(*) FROM conversations").Scan(&count); err != nil || count != 1 {
+		if err := conversationTestAdmin(t, f.service).QueryRowContext(t.Context(), "SELECT count(*) FROM conversations").Scan(&count); err != nil || count != 1 {
 			t.Fatalf("duplicate conversations: %d, %v", count, err)
 		}
 		before := f.load(t)
 		if before.Execution.Owner != record.Execution.Owner || before.EventSeq != record.EventSeq {
 			t.Fatal("repeated binding changed the selected execution")
 		}
-		if _, err := f.service.database.db.ExecContext(t.Context(), "UPDATE conversations SET visibility = 'private' WHERE id = ?", f.record.ID); err != nil {
+		if _, err := conversationTestAdmin(t, f.service).ExecContext(t.Context(), "UPDATE conversations SET visibility = 'private' WHERE id = $1", f.record.ID); err != nil {
 			t.Fatal(err)
 		}
 		requireNativeStatus(t, f.bind(t, nil), http.StatusNotFound)
-		if err := f.service.database.db.QueryRowContext(t.Context(), "SELECT count(*) FROM conversations").Scan(&count); err != nil || count != 1 {
+		if err := conversationTestAdmin(t, f.service).QueryRowContext(t.Context(), "SELECT count(*) FROM conversations").Scan(&count); err != nil || count != 1 {
 			t.Fatalf("private history replaced: %d, %v", count, err)
 		}
 	})
 
 	t.Run("imported issue with integration actor", func(t *testing.T) {
 		f := newConversationWorkerFixture(t)
-		if _, err := f.service.database.db.ExecContext(t.Context(), "DELETE FROM conversations WHERE id = ?", f.record.ID); err != nil {
+		if _, err := conversationTestAdmin(t, f.service).ExecContext(t.Context(), "DELETE FROM conversations WHERE id = $1", f.record.ID); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := f.service.database.db.ExecContext(t.Context(), `UPDATE issues SET actor_json = '{"kind":"integration","principal_id":"github"}' WHERE native_id = ?`, f.issue.WorkItemID); err != nil {
+		if _, err := conversationTestAdmin(t, f.service).ExecContext(t.Context(), "UPDATE issues SET actor_kind='integration',actor_principal_id='github' WHERE organization_id=$1 AND project_id=$2 AND native_id=$3", f.project.OrganizationID, f.project.ID, f.issue.WorkItemID); err != nil {
 			t.Fatal(err)
 		}
 		response := f.bind(t, nil)
@@ -501,7 +756,7 @@ func TestConversationWorkerBind(t *testing.T) {
 		decodeHubResponse(t, response, &bound)
 		f.record.ID = bound.ConversationID
 		var tokens int
-		if err := f.service.database.db.QueryRowContext(t.Context(), "SELECT count(*) FROM api_tokens WHERE id = ?", f.load(t).OwnerPrincipalID).Scan(&tokens); err != nil || tokens != 1 {
+		if err := conversationTestAdmin(t, f.service).QueryRowContext(t.Context(), "SELECT count(*) FROM api_tokens WHERE id = $1", f.load(t).OwnerPrincipalID).Scan(&tokens); err != nil || tokens != 1 {
 			t.Fatalf("integration-authored binding owner is not a token: %d, %v", tokens, err)
 		}
 	})
@@ -530,7 +785,7 @@ func TestConversationWorkerBind(t *testing.T) {
 	if record.Origin != conversationOriginUser {
 		t.Fatalf("linked user conversation origin = %q, want user", record.Origin)
 	}
-	if record.Execution.Status != conversation.ExecutionStarting || record.Execution.Owner.AttemptID != f.attempt || record.Execution.Owner.LeaseID != string(f.lease.ID) || record.Execution.Owner.FencingToken != int64(f.lease.FencingToken) || record.Execution.Owner.RunID != f.run || record.Execution.Owner.MachineID != "conversation-machine" {
+	if record.Execution.Status != conversation.ExecutionStarting || record.Execution.Owner.AttemptID != f.attempt || record.Execution.Owner.LeaseID != string(f.lease.ID) || record.Execution.Owner.FencingToken != int64(f.lease.FencingToken) || record.Execution.Owner.RunID != f.run || record.Execution.Owner.MachineID != string(f.runner.binding.MachineID) {
 		t.Fatalf("execution = %#v", record.Execution)
 	}
 	if !record.Execution.Capabilities.Steer || !record.Execution.Capabilities.Answer {
@@ -552,12 +807,12 @@ func TestConversationWorkerBind(t *testing.T) {
 	t.Run("stale fencing token", func(t *testing.T) {
 		body := f.bindBody()
 		body["fencing_token"] = f.lease.FencingToken + 1
-		body["attempt_id"] = newNativeID("attempt")
+		body["attempt_id"] = hubapi.NewID("attempt")
 		requireConversationErrorCode(t, f.bind(t, body), http.StatusConflict, "stale_execution")
 	})
 	t.Run("unknown attempt", func(t *testing.T) {
 		body := f.bindBody()
-		body["attempt_id"] = newNativeID("attempt")
+		body["attempt_id"] = hubapi.NewID("attempt")
 		requireConversationErrorCode(t, f.bind(t, body), http.StatusConflict, "stale_execution")
 	})
 	t.Run("missing identity is invalid", func(t *testing.T) {
@@ -572,155 +827,58 @@ func TestConversationWorkerBind(t *testing.T) {
 	})
 	t.Run("foreign project worker", func(t *testing.T) {
 		foreign := newNativeFixture(t, f.service, f.project.OrganizationID, "foreign-project")
-		token := foreign.worker(t, "foreign-worker")
+		token := conversationWorkerRunner(t, foreign).redemption.Credential
 		requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/work-items/"+string(f.issue.WorkItemID)+"/conversation/bind", token, f.bindBody()), http.StatusNotFound)
+		requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, foreign.base+"/work-items/"+string(f.issue.WorkItemID)+"/conversation/bind", token, f.bindBody()), http.StatusNotFound)
 		requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, foreign.base+"/conversations/"+f.record.ID+"/turn-events", token, map[string]any{"lease_id": f.lease.ID, "fencing_token": f.lease.FencingToken, "attempt_id": f.attempt, "events": []map[string]any{}}), http.StatusNotFound)
-	})
-}
-
-func TestConversationWorkerControlsLongPoll(t *testing.T) {
-	t.Parallel()
-	f := newConversationWorkerFixture(t)
-	requireNativeStatus(t, f.bind(t, nil), http.StatusOK)
-
-	first := f.queue(t, conversation.MessageText, "steer-1", "Also do this", nil)
-	response := f.controls(t, 0, 5)
-	requireNativeStatus(t, response, http.StatusOK)
-	var page workerControlsResponse
-	decodeHubResponse(t, response, &page)
-	if len(page.Controls) != 1 || page.Controls[0].MessageID != first.ID || page.Controls[0].Cursor != first.Seq || page.Cursor != first.Seq {
-		t.Fatalf("controls = %#v", page)
-	}
-	if f.messages(t)[first.ID].Delivery != conversation.DeliverySending {
-		t.Fatal("handed-off control must be sending")
-	}
-
-	t.Run("acknowledge marks sent once", func(t *testing.T) {
-		before := f.load(t).EventSeq
-		response := f.controls(t, first.Seq, 0)
-		requireNativeStatus(t, response, http.StatusOK)
-		var page workerControlsResponse
-		decodeHubResponse(t, response, &page)
-		if len(page.Controls) != 0 || page.Cursor != first.Seq {
-			t.Fatalf("controls after ack = %#v", page)
-		}
-		if got := f.messages(t)[first.ID].Delivery; got != conversation.DeliverySent {
-			t.Fatalf("delivery = %s, want sent", got)
-		}
-		if receipt := f.receipt(t, "steer-1"); receipt.Status != conversation.DeliverySent {
-			t.Fatalf("receipt = %#v", receipt)
-		}
-		types := f.eventTypes(t, before)
-		if len(types) != 2 || types[0] != "message.updated" || types[1] != "command.receipt" {
-			t.Fatalf("ack events = %v", types)
-		}
-		after := f.load(t).EventSeq
-		requireNativeStatus(t, f.controls(t, first.Seq, 0), http.StatusOK)
-		if f.load(t).EventSeq != after {
-			t.Fatal("a repeated acknowledgement must not emit events")
-		}
-	})
-
-	t.Run("waits for a queued control", func(t *testing.T) {
-		done := make(chan workerControlsResponse, 1)
-		go func() {
-			response := f.controls(t, first.Seq, 10)
-			var page workerControlsResponse
-			_ = json.Unmarshal(response.Body.Bytes(), &page)
-			done <- page
-		}()
-		f.awaitControlSubscribers(t, 1)
-		started := time.Now()
-		second := f.queue(t, conversation.MessageInterrupt, "stop-1", "", nil)
-		select {
-		case page := <-done:
-			if len(page.Controls) != 1 || page.Controls[0].MessageID != second.ID || page.Controls[0].Kind != "interrupt" {
-				t.Fatalf("controls = %#v", page)
-			}
-			if time.Since(started) > 5*time.Second {
-				t.Fatal("poll did not return promptly after the control committed")
-			}
-		case <-testenv.WaitContext(t, t.Context()).Done():
-			t.Fatal("long poll did not return after a control was queued")
-		}
-	})
-
-	t.Run("returns empty after the wait", func(t *testing.T) {
-		messages := f.messages(t)
-		var cursor int64
-		for _, message := range messages {
-			cursor = max(cursor, message.Seq)
-		}
-		started := time.Now()
-		response := f.controls(t, cursor, 1)
-		requireNativeStatus(t, response, http.StatusOK)
-		var page workerControlsResponse
-		decodeHubResponse(t, response, &page)
-		if len(page.Controls) != 0 || page.Cursor != cursor {
-			t.Fatalf("controls = %#v", page)
-		}
-		if elapsed := time.Since(started); elapsed < 900*time.Millisecond {
-			t.Fatalf("poll returned after %s without waiting", elapsed)
-		}
-	})
-
-	t.Run("wrong attempt is stale", func(t *testing.T) {
-		attempt := f.attempt
-		f.attempt = newNativeID("attempt")
-		defer func() { f.attempt = attempt }()
-		requireConversationErrorCode(t, f.controls(t, 0, 0), http.StatusConflict, "stale_execution")
-	})
-
-	t.Run("shutdown drains a waiting poll", func(t *testing.T) {
-		var cursor int64
-		for _, message := range f.messages(t) {
-			cursor = max(cursor, message.Seq)
-		}
-		pollResult := make(chan *httptest.ResponseRecorder, 1)
-		go func() { pollResult <- f.controls(t, cursor, 30) }()
-
-		waitContext := testenv.WaitContext(t, t.Context())
-		ticker := time.NewTicker(time.Millisecond)
-		defer ticker.Stop()
-		for {
-			f.chat.broker.mu.Lock()
-			waiting := len(f.chat.broker.subscribers[f.record.ID]) > 0
-			f.chat.broker.mu.Unlock()
-			if waiting {
-				break
-			}
-			select {
-			case <-ticker.C:
-			case response := <-pollResult:
-				t.Fatalf("poll returned before shutdown: %s", response.Body.String())
-			case <-waitContext.Done():
-				t.Fatal("poll did not subscribe")
-			}
-		}
-		shutdownContext := testenv.WaitContext(t, context.Background())
-		if err := f.service.Shutdown(shutdownContext); err != nil {
-			t.Fatalf("Shutdown() with waiting poll: %v", err)
-		}
-		select {
-		case response := <-pollResult:
-			requireNativeStatus(t, response, http.StatusOK)
-			var result workerControlsResponse
-			decodeHubResponse(t, response, &result)
-			if len(result.Controls) != 0 || result.Cursor != cursor {
-				t.Fatalf("shutdown poll = %+v", result)
-			}
-		case <-shutdownContext.Done():
-			t.Fatal("Shutdown() left the control poll waiting")
-		}
 	})
 }
 
 func TestConversationWorkerTurnEvents(t *testing.T) {
 	t.Parallel()
+	for _, metadataVersion := range []int{0, 1} {
+		t.Run("active legacy tool history metadata="+strconv.Itoa(metadataVersion), func(t *testing.T) {
+			f := newConversationWorkerFixture(t)
+			requireNativeStatus(t, f.bind(t, nil), http.StatusOK)
+			requireNativeStatus(t, f.turnEvents(t, map[string]any{"type": "turn_started", "thread_id": "thread-legacy", "turn_id": "turn-legacy"}), http.StatusAccepted)
+			f.writeTenant(t, func(w tenantstore.Writer) error {
+				for range 101 {
+					_, err := w.CreateMessage(t.Context(), conversationstore.Message{OrganizationID: f.project.OrganizationID, ConversationID: f.record.ID, ID: conversation.NewMessageID(), Role: conversation.RoleSystem, Kind: conversation.MessageTool, Text: "historical tool output", Data: json.RawMessage(`{"tool":"example","item_id":"item","status":"completed"}`), Delivery: conversation.DeliveryCompleted, Actor: conversation.Actor{Kind: conversation.ActorCoordinator}, Revision: 1, CreatedAt: f.now, UpdatedAt: f.now})
+					if err != nil {
+						return err
+					}
+				}
+				return nil
+			})
+			if _, err := conversationTestAdmin(t, f.service).ExecContext(t.Context(), "UPDATE conversation_messages SET query_metadata_version=$1 WHERE organization_id=$2 AND conversation_id=$3", metadataVersion, f.project.OrganizationID, f.record.ID); err != nil {
+				t.Fatal(err)
+			}
+			requireNativeStatus(t, f.turnEvents(t,
+				map[string]any{"type": "delta", "provider_item_id": "assistant-legacy", "text": "finished"},
+				map[string]any{"type": "turn_completed", "turn_id": "turn-legacy", "status": "completed"},
+			), http.StatusAccepted)
+			if record := f.load(t); record.Execution.Owner.TurnID != "" {
+				t.Fatalf("completed turn remained active: %s", record.Execution.Owner.TurnID)
+			}
+			requireNativeStatus(t, f.unbind(t, "succeeded"), http.StatusOK)
+			if record := f.load(t); record.Execution.Status != conversation.ExecutionCompleted {
+				t.Fatalf("execution did not complete: %s", record.Execution.Status)
+			}
+			var untouched int
+			if err := conversationTestAdmin(t, f.service).QueryRowContext(t.Context(), "SELECT count(*) FROM conversation_messages WHERE conversation_id=$1 AND kind='tool' AND content_attachment_id='' AND revision=1", f.record.ID).Scan(&untouched); err != nil || untouched != 101 {
+				t.Fatalf("unrelated legacy messages changed: untouched=%d err=%v", untouched, err)
+			}
+			var inline int
+			if err := conversationTestAdmin(t, f.service).QueryRowContext(t.Context(), "SELECT count(*) FROM conversation_messages WHERE conversation_id=$1 AND role='assistant' AND (content_attachment_id='' OR text<>'' OR data_json<>'{}' OR actor_json<>'{}')", f.record.ID).Scan(&inline); err != nil || inline != 0 {
+				t.Fatalf("new assistant payload stayed inline: count=%d err=%v", inline, err)
+			}
+		})
+	}
 	t.Run("immutable content and compact replay", func(t *testing.T) {
 		objects := &conversationContentFixture{}
 		f := newConversationWorkerFixture(t, objects)
 		requireNativeStatus(t, f.bind(t, nil), http.StatusOK)
+		f.advance(123 * time.Nanosecond)
 		var logs bytes.Buffer
 		f.service.config.Logger = slog.New(slog.NewTextHandler(&logs, nil))
 		user := f.queue(t, conversation.MessageText, "inline-user", "user text", nil)
@@ -747,7 +905,7 @@ func TestConversationWorkerTurnEvents(t *testing.T) {
 		if response.Code != http.StatusAccepted {
 			t.Fatalf("turn response=%d logs=%s", response.Code, logs.String())
 		}
-		messages, err := f.chat.store.listMessages(t.Context(), f.service.database.reader, f.record.ID, 0, 500)
+		messages, err := f.chat.Coordinator.(*coordinator.Coordinator).Messages(t.Context(), conversationstore.MessageFilter{ConversationID: f.record.ID, Limit: 200})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -760,19 +918,39 @@ func TestConversationWorkerTurnEvents(t *testing.T) {
 			}
 		}
 		var largeEvents, bodyCopies, inlineTools int
-		if err := f.service.database.reader.QueryRowContext(t.Context(), `SELECT count(*) FROM conversation_events WHERE conversation_id=? AND length(CAST(body_json AS BLOB))+length(conversation_id)+length(type)+length(created_at)+8>2048`, f.record.ID).Scan(&largeEvents); err != nil {
+		if err := conversationTestAdmin(t, f.service).QueryRowContext(t.Context(), `SELECT count(*) FROM conversation_events WHERE conversation_id=$1 AND octet_length(body_json::text)+octet_length(conversation_id)+octet_length(type)+octet_length(created_at::text)+8>2048`, f.record.ID).Scan(&largeEvents); err != nil {
 			t.Fatal(err)
 		}
-		if err := f.service.database.reader.QueryRowContext(t.Context(), `SELECT count(*) FROM conversation_events WHERE conversation_id=? AND (json_type(body_json,'$.text') IS NOT NULL OR json_type(body_json,'$.data') IS NOT NULL)`, f.record.ID).Scan(&bodyCopies); err != nil {
+		rows, err := conversationTestAdmin(t, f.service).QueryContext(t.Context(), "SELECT body_json FROM conversation_events WHERE organization_id=$1 AND conversation_id=$2", f.project.OrganizationID, f.record.ID)
+		if err != nil {
 			t.Fatal(err)
 		}
-		if err := f.service.database.reader.QueryRowContext(t.Context(), `SELECT count(*) FROM conversation_messages WHERE conversation_id=? AND role='system' AND (length(text)>256 OR data_json<>'{}' OR content_attachment_id='')`, f.record.ID).Scan(&inlineTools); err != nil {
+		for rows.Next() {
+			var raw []byte
+			if err := rows.Scan(&raw); err != nil {
+				rows.Close()
+				t.Fatal(err)
+			}
+			var body map[string]json.RawMessage
+			if err := json.Unmarshal(raw, &body); err != nil {
+				rows.Close()
+				t.Fatal(err)
+			}
+			if body["text"] != nil || body["data"] != nil {
+				bodyCopies++
+			}
+		}
+		if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := conversationTestAdmin(t, f.service).QueryRowContext(t.Context(), `SELECT count(*) FROM conversation_messages WHERE conversation_id=$1 AND role='system' AND (length(text)>256 OR data_json<>'{}' OR content_attachment_id='')`, f.record.ID).Scan(&inlineTools); err != nil {
 			t.Fatal(err)
 		}
 		if largeEvents != 0 || bodyCopies != 0 || inlineTools != 0 {
 			t.Fatalf("large events=%d body copies=%d inline tools=%d", largeEvents, bodyCopies, inlineTools)
 		}
-		replay, err := f.chat.store.replayEvents(t.Context(), f.service.database.reader, f.record.ID, 0)
+		replay, err := f.replay(t)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -850,45 +1028,66 @@ func TestConversationWorkerTurnEvents(t *testing.T) {
 		}
 
 		output := httptest.NewRecorder()
-		stream := &conversationStream{response: echo.NewResponse(output, echo.New())}
+		stream := &conversationStream{Response: echo.NewResponse(output, echo.New())}
 		head := f.load(t).EventSeq
-		cursor, err := stream.replay(t.Context(), f.chat.store, f.service.database.reader, f.record.ID, 0, head)
+		cursor, err := f.service.replayPGConversationEvents(t.Context(), nativeAttemptListingScope(t, f.nativeFixture), stream, f.record.ID, 0, head)
 		if err != nil || cursor != head || !strings.Contains(output.Body.String(), toolText) || !strings.Contains(output.Body.String(), second) {
 			t.Fatalf("SSE replay lost content: cursor=%d head=%d error=%v", cursor, head, err)
 		}
 
 	})
 
+	t.Run("message page spans typed reader batches", checkPGWorkerMessagePage)
+	t.Run("completion ignores unrelated assistant history", checkPGWorkerCompletionHistory)
+
 	t.Run("registered runner middleware and fencing", func(t *testing.T) {
 		f := newConversationWorkerFixture(t)
 		f.release(t)
+		if err := f.service.config.TenantRepository.WriteTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(writer tenantstore.Writer) error {
+			if err := f.service.config.ConversationDispatch.RequestDispatch(t.Context(), writer, f.project.ID, string(f.issue.WorkItemID), leasestore.Fence{}, f.now); err != nil {
+				return err
+			}
+			item, err := writer.WorkItem(t.Context(), f.project.ID, f.issue.WorkItemID)
+			f.issue.Revision = tracker.Revision(item.Revision)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
 		r := prepareRunner(t, f.nativeFixture, runnerauth.Read, runnerauth.Claim, runnerauth.Heartbeat, runnerauth.Collaborate, runnerauth.Events)
 		r.enroll(t)
+		if err := f.service.config.TenantRepository.WriteTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(writer tenantstore.Writer) error {
+			return writer.UpdateRunnerCapacityConfig(t.Context(), r.binding.RunnerID, runnerauth.CapacityConfig{Revision: strings.Repeat("c", 64), LocalLimit: 1, ClientLimit: 1, RuntimeLimit: 1, Manageable: true, ObservedAt: f.now})
+		}); err != nil {
+			t.Fatal(err)
+		}
 		publishCapacity(t, f.nativeFixture, r, capacityReport(f.now))
 		f.worker = r.redemption.Credential
 		response := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/claims", f.worker, providerClaim(r, f.issue, "conversation-registered"))
 		requireNativeStatus(t, response, http.StatusOK)
 		decodeHubResponse(t, response, &f.lease)
-		f.attempt, f.run = newNativeID("attempt"), newNativeID("run")
-		event := tracker.NativeRunEvent{Mutation: tracker.Mutation{IdempotencyKey: newNativeID("start")}, Type: "run.started", SchemaVersion: 1, Data: tracker.NativeRunData{Sequence: 1, Identity: &tracker.NativeExecutionIdentity{Role: "implement", Backend: "codex", Model: "test-model"}, LeaseID: f.lease.ID, FencingToken: f.lease.FencingToken, RunID: f.run, AttemptID: f.attempt, PolicyID: f.policy}}
+		f.attempt, f.run = hubapi.NewID("attempt"), hubapi.NewID("run")
+		event := tracker.NativeRunEvent{Mutation: tracker.Mutation{IdempotencyKey: hubapi.NewID("start")}, Type: "run.started", SchemaVersion: 1, Data: tracker.NativeRunData{Sequence: 1, Identity: &tracker.NativeExecutionIdentity{Role: "implement", Backend: "codex", Model: "test-model"}, LeaseID: f.lease.ID, FencingToken: f.lease.FencingToken, RunID: f.run, AttemptID: f.attempt, PolicyID: f.policy}}
 		requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/work-items/"+string(f.issue.WorkItemID)+"/events", f.worker, event), http.StatusOK)
 		requireNativeStatus(t, f.bind(t, nil), http.StatusOK)
 		foreign := newNativeFixture(t, f.service, f.project.OrganizationID, "foreign-registered")
-		other := prepareRunner(t, f.nativeFixture, runnerauth.Read, runnerauth.Events)
+		foreignRunner := prepareRunner(t, foreign, runnerauth.Read, runnerauth.Collaborate, runnerauth.Events)
+		foreignRunner.enroll(t)
+		requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, foreign.base+"/conversations/"+f.record.ID+"/turn-events", f.worker, map[string]any{"lease_id": f.lease.ID, "fencing_token": f.lease.FencingToken, "attempt_id": f.attempt, "events": []map[string]any{}}), http.StatusNotFound)
+		other := prepareRunner(t, f.nativeFixture, runnerauth.Read, runnerauth.Claim, runnerauth.Collaborate, runnerauth.Events)
 		other.enroll(t)
-		unpermitted := prepareRunner(t, f.nativeFixture, runnerauth.Read, runnerauth.Collaborate)
+		unpermitted := prepareRunner(t, f.nativeFixture, runnerauth.Read, runnerauth.Claim, runnerauth.Collaborate)
 		unpermitted.enroll(t)
 		for _, test := range []struct {
 			name, base, token string
 			change            func(map[string]any)
 			status            int
 		}{
-			{name: "wrong project", base: foreign.base, token: f.worker, status: http.StatusNotFound},
+			{name: "wrong project", base: foreign.base, token: foreignRunner.redemption.Credential, status: http.StatusNotFound},
 			{name: "wrong runner", token: other.redemption.Credential, status: http.StatusNotFound},
 			{name: "missing events operation", token: unpermitted.redemption.Credential, status: http.StatusForbidden},
-			{name: "wrong lease", change: func(body map[string]any) { body["lease_id"] = newNativeID("lease") }, status: http.StatusConflict},
+			{name: "wrong lease", change: func(body map[string]any) { body["lease_id"] = hubapi.NewID("lease") }, status: http.StatusConflict},
 			{name: "wrong fence", change: func(body map[string]any) { body["fencing_token"] = f.lease.FencingToken + 1 }, status: http.StatusConflict},
-			{name: "wrong attempt", change: func(body map[string]any) { body["attempt_id"] = newNativeID("attempt") }, status: http.StatusConflict},
+			{name: "wrong attempt", change: func(body map[string]any) { body["attempt_id"] = hubapi.NewID("attempt") }, status: http.StatusConflict},
 		} {
 			t.Run(test.name, func(t *testing.T) {
 				body := f.identity()
@@ -923,10 +1122,15 @@ func TestConversationWorkerTurnEvents(t *testing.T) {
 		if !found {
 			t.Fatal("registered event did not persist authentic transcript")
 		}
+		oldExpiry := f.lease.ExpiresAt
+		renewConversationFixtureLease(t, f, 1800)
 		f.advance(11 * time.Minute)
+		if !f.now.After(oldExpiry) {
+			t.Fatal("fixture did not cross the original registered lease expiry")
+		}
 		publishCapacity(t, f.nativeFixture, r, capacityReport(f.now))
 		before := f.load(t)
-		if err := f.chat.reconcileExecutions(t.Context()); err != nil {
+		if err := f.chat.ReconcileExecutions(t.Context()); err != nil {
 			t.Fatal(err)
 		}
 		if after := f.load(t); after.Execution != before.Execution || after.EventSeq != before.EventSeq {
@@ -941,13 +1145,13 @@ func TestConversationWorkerTurnEvents(t *testing.T) {
 		}
 		requireNativeStatus(t, f.controls(t, 0, 0), http.StatusOK)
 		requireNativeStatus(t, f.turnEvents(t, map[string]any{"type": "delta", "provider_item_id": "item-registered", "text": " after restart"}), http.StatusAccepted)
-		if _, err := f.service.database.db.ExecContext(t.Context(), "UPDATE api_tokens SET revoked_at = ? WHERE id = (SELECT token_id FROM runner_identities WHERE id = ?)", formatHubTime(f.now), r.binding.RunnerID); err != nil {
+		if _, err := conversationTestAdmin(t, f.service).ExecContext(t.Context(), "UPDATE api_tokens SET revoked_at=$1 WHERE organization_id=$2 AND id=(SELECT token_id FROM runner_identities WHERE organization_id=$2 AND runner_id=$3)", f.now, f.project.OrganizationID, r.binding.RunnerID); err != nil {
 			t.Fatal(err)
 		}
 		requireNativeStatus(t, f.controls(t, 0, 0), http.StatusUnauthorized)
 		requireNativeStatus(t, f.turnEvents(t, map[string]any{"type": "delta", "provider_item_id": "item-registered", "text": " revoked"}), http.StatusUnauthorized)
 		requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/leases/"+string(f.lease.ID)+"/renew", f.worker, tracker.NativeLeaseMutation{FencingToken: f.lease.FencingToken, TTLSeconds: 90}), http.StatusUnauthorized)
-		if err := f.chat.reconcileExecutions(t.Context()); err != nil {
+		if err := f.chat.ReconcileExecutions(t.Context()); err != nil {
 			t.Fatal(err)
 		}
 		if execution := f.load(t).Execution; execution.Status != conversation.ExecutionInterrupted || execution.Owner != owner {
@@ -1020,7 +1224,7 @@ func TestConversationWorkerTurnEvents(t *testing.T) {
 		}
 		question := questions[0]
 		questionID = question.ID
-		expected := f.service.config.now().Add(time.Hour)
+		expected := f.service.config.Clock().Add(time.Hour)
 		if question.Status != conversation.QuestionPending || question.RequestID != "req-1" || question.Owner.AttemptID != f.attempt || question.Owner.TurnID != "turn-1" || question.ExpiresAt == nil || !question.ExpiresAt.Equal(expected) || len(question.Prompts) != 1 {
 			t.Fatalf("question = %#v", question)
 		}
@@ -1173,13 +1377,14 @@ func TestConversationWorkerUnbind(t *testing.T) {
 			requireNativeStatus(t, f.unbind(t, test.outcome), http.StatusOK)
 			requireConversationErrorCode(t, f.turnEvents(t, map[string]any{"type": "delta", "provider_item_id": "item-1", "text": "late"}), http.StatusConflict, "stale_execution")
 			if test.outcome == "succeeded" {
-				// A finishing worker may release its lease before unbinding.
 				g := newConversationWorkerFixture(t)
 				requireNativeStatus(t, g.bind(t, nil), http.StatusOK)
+				requireNativeStatus(t, g.turnEvents(t,
+					map[string]any{"type": "turn_started", "thread_id": "thread-finished", "turn_id": "turn-finished"},
+					map[string]any{"type": "turn_completed", "turn_id": "turn-finished", "status": "completed"},
+				), http.StatusAccepted)
+				requireNativeStatus(t, g.unbind(t, "succeeded"), http.StatusOK)
 				g.release(t)
-				if record := g.load(t); record.Execution.Status != conversation.ExecutionInterrupted || record.Execution.Error != "runner lease lost" {
-					t.Fatalf("execution after release = %#v", record.Execution)
-				}
 				requireNativeStatus(t, g.unbind(t, "succeeded"), http.StatusOK)
 				if record := g.load(t); record.Execution.Status != conversation.ExecutionCompleted || record.Execution.Error != "" {
 					t.Fatalf("execution after late unbind = %#v", record.Execution)
@@ -1194,6 +1399,45 @@ func TestConversationWorkerUnbind(t *testing.T) {
 }
 
 func TestConversationReconcileLeaseLoss(t *testing.T) {
+	t.Run("expired and released owners cannot execute", func(t *testing.T) {
+		for _, released := range []bool{false, true} {
+			t.Run(strconv.FormatBool(released), func(t *testing.T) {
+				f := newConversationWorkerFixture(t)
+				requireNativeStatus(t, f.bind(t, nil), http.StatusOK)
+				if released {
+					f.release(t)
+					if err := f.service.config.TenantRepository.ReadTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(reader tenantstore.Reader) error {
+						attempt, err := reader.Attempt(t.Context(), f.attempt)
+						if err == nil && (attempt.Status != "cancelled" || attempt.LeaseID != string(f.lease.ID) || attempt.FencingToken != int64(f.lease.FencingToken)) {
+							t.Fatalf("release did not durably cancel the exact attempt: %+v", attempt)
+						}
+						return err
+					}); err != nil {
+						t.Fatal(err)
+					}
+					if record := f.load(t); record.Execution.Status != conversation.ExecutionInterrupted || record.Execution.Error != "runner lease lost" {
+						t.Fatalf("execution after release = %#v", record.Execution)
+					}
+				} else {
+					f.advance(11 * time.Minute)
+				}
+				before := f.load(t)
+				requireConversationErrorCode(t, f.controls(t, 0, 0), http.StatusConflict, "stale_execution")
+				requireConversationErrorCode(t, f.turnEvents(t, map[string]any{"type": "delta", "provider_item_id": "expired-item", "text": "refused"}), http.StatusConflict, "stale_execution")
+				requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/leases/"+string(f.lease.ID)+"/renew", f.worker, tracker.NativeLeaseMutation{FencingToken: f.lease.FencingToken, TTLSeconds: 90}), http.StatusConflict)
+				if after := f.load(t); after.Execution != before.Execution || after.EventSeq != before.EventSeq || after.Revision != before.Revision {
+					t.Fatalf("refused owner changed execution: %+v", after.Execution)
+				}
+				if released {
+					requireNativeStatus(t, f.unbind(t, "succeeded"), http.StatusOK)
+					requireNativeStatus(t, f.unbind(t, "failed"), http.StatusOK)
+					if after := f.load(t); after.Execution != before.Execution || after.EventSeq != before.EventSeq || after.Revision != before.Revision {
+						t.Fatalf("cancelled owner cleanup changed terminal result: %+v", after.Execution)
+					}
+				}
+			})
+		}
+	})
 	t.Parallel()
 	for _, test := range []struct {
 		name         string
@@ -1211,9 +1455,16 @@ func TestConversationReconcileLeaseLoss(t *testing.T) {
 			requireNativeStatus(t, f.bind(t, nil), http.StatusOK)
 			requireNativeStatus(t, f.turnEvents(t, map[string]any{"type": "turn_started", "thread_id": "thread-budget", "turn_id": "turn-budget"}), http.StatusAccepted)
 			before := f.load(t)
-			setMonthlyBudgetFixture(t, f.nativeFixture, test.organization, budget.MonthlyPolicy{Enabled: true, Mode: test.mode, RunnerMicros: new(int64)})
+			f.monthlyBudget(t, test.organization, budget.MonthlyPolicy{Enabled: true, Mode: test.mode, RunnerMicros: new(int64)})
 			if test.expired {
+				oldExpiry := f.lease.ExpiresAt
+				if test.mode == budget.DrainIssue {
+					renewConversationFixtureLease(t, f, 1800)
+				}
 				f.advance(11 * time.Minute)
+				if !f.now.After(oldExpiry) {
+					t.Fatal("fixture did not cross the original lease expiry")
+				}
 			}
 			renewalStatus, controlStatus, eventStatus := http.StatusOK, http.StatusOK, http.StatusAccepted
 			if test.mode == budget.HardStop {
@@ -1227,7 +1478,7 @@ func TestConversationReconcileLeaseLoss(t *testing.T) {
 					t.Fatalf("refused requests changed the execution: %+v", after.Execution)
 				}
 			}
-			if err := f.chat.reconcileExecutions(t.Context()); err != nil {
+			if err := f.chat.ReconcileExecutions(t.Context()); err != nil {
 				t.Fatal(err)
 			}
 			after := f.load(t)
@@ -1252,14 +1503,19 @@ func TestConversationReconcileLeaseLoss(t *testing.T) {
 		before := f.load(t)
 		observation, cancel := context.WithCancel(t.Context())
 		cancel()
-		if err := f.chat.reconcileExecutions(observation); !errors.Is(err, context.Canceled) {
+		if err := f.chat.ReconcileExecutions(observation); !errors.Is(err, context.Canceled) {
 			t.Fatalf("canceled observation = %v", err)
 		}
 		if after := f.load(t); after.Execution != before.Execution || after.EventSeq != before.EventSeq {
 			t.Fatalf("failed observation changed the live execution: %+v", after.Execution)
 		}
+		oldExpiry := f.lease.ExpiresAt
+		renewConversationFixtureLease(t, f, 1800)
 		f.advance(11 * time.Minute)
-		if err := f.chat.reconcileExecutions(t.Context()); err != nil {
+		if !f.now.After(oldExpiry) {
+			t.Fatal("fixture did not cross the original lease expiry")
+		}
+		if err := f.chat.ReconcileExecutions(t.Context()); err != nil {
 			t.Fatal(err)
 		}
 		if after := f.load(t); after.Execution != before.Execution || after.EventSeq != before.EventSeq {
@@ -1271,11 +1527,15 @@ func TestConversationReconcileLeaseLoss(t *testing.T) {
 		requireConversationDelivery(t, f, handed, "renew-control", conversation.DeliverySending)
 		requireNativeStatus(t, f.controls(t, 0, 0), http.StatusOK)
 		requireNativeStatus(t, f.turnEvents(t, map[string]any{"type": "delta", "provider_item_id": "item-renew", "text": "during expiry"}), http.StatusAccepted)
+		var databaseNow time.Time
+		if err := conversationTestAdmin(t, f.service).QueryRowContext(t.Context(), "SELECT clock_timestamp()").Scan(&databaseNow); err != nil {
+			t.Fatal(err)
+		}
 		response := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/leases/"+string(f.lease.ID)+"/renew", f.worker, tracker.NativeLeaseMutation{FencingToken: f.lease.FencingToken, TTLSeconds: 90})
 		requireNativeStatus(t, response, http.StatusOK)
 		var renewed tracker.NativeLease
 		decodeHubResponse(t, response, &renewed)
-		if renewed.ID != f.lease.ID || renewed.FencingToken != f.lease.FencingToken || !renewed.ExpiresAt.After(f.now) {
+		if renewed.ID != f.lease.ID || renewed.FencingToken != f.lease.FencingToken || !renewed.ExpiresAt.After(databaseNow) {
 			t.Fatalf("renewed authority = %+v", renewed)
 		}
 		requireNativeStatus(t, f.controls(t, 0, 0), http.StatusOK)
@@ -1284,7 +1544,7 @@ func TestConversationReconcileLeaseLoss(t *testing.T) {
 			t.Fatalf("renewal changed the live execution: %+v", after.Execution)
 		}
 		var attempts int
-		if err := f.service.database.db.QueryRowContext(t.Context(), "SELECT count(*) FROM native_attempts WHERE work_item_id = ?", f.issue.WorkItemID).Scan(&attempts); err != nil || attempts != 1 {
+		if err := conversationTestAdmin(t, f.service).QueryRowContext(t.Context(), "SELECT count(*) FROM native_attempts a JOIN issues i ON i.organization_id=a.organization_id AND i.id=a.issue_id WHERE i.organization_id=$1 AND i.native_id=$2", f.project.OrganizationID, f.issue.WorkItemID).Scan(&attempts); err != nil || attempts != 1 {
 			t.Fatalf("renewal created another attempt: count=%d err=%v", attempts, err)
 		}
 		oldLease, oldAttempt, oldRun := f.lease, f.attempt, f.run
@@ -1314,13 +1574,13 @@ func TestConversationReconcileLeaseLoss(t *testing.T) {
 	waiting := f.queue(t, conversation.MessageText, "text-2", "And this one", nil)
 
 	t.Run("released lease is reconciled", func(t *testing.T) {
-		if _, err := f.service.database.db.ExecContext(t.Context(), "UPDATE leases SET released_at = ? WHERE lease_id = ?", formatHubTime(f.now), f.lease.ID); err != nil {
+		if _, err := conversationTestAdmin(t, f.service).ExecContext(t.Context(), "UPDATE leases SET released_at = $1 WHERE lease_id = $2", hubapi.FormatHubTime(f.now), f.lease.ID); err != nil {
 			t.Fatal(err)
 		}
 		f.advance(11 * time.Minute)
 		requireConversationErrorCode(t, f.turnEvents(t, map[string]any{"type": "delta", "provider_item_id": "item-1", "text": "late"}), http.StatusConflict, "stale_execution")
 		requireConversationErrorCode(t, f.controls(t, 0, 0), http.StatusConflict, "stale_execution")
-		if err := f.chat.reconcileExecutions(t.Context()); err != nil {
+		if err := f.chat.ReconcileExecutions(t.Context()); err != nil {
 			t.Fatalf("reconcileExecutions() error = %v", err)
 		}
 		record := f.load(t)
@@ -1339,7 +1599,7 @@ func TestConversationReconcileLeaseLoss(t *testing.T) {
 		if question := f.questions(t)[0]; question.Status != conversation.QuestionExpired {
 			t.Fatalf("question = %#v", question)
 		}
-		if err := f.chat.reconcileExecutions(t.Context()); err != nil {
+		if err := f.chat.ReconcileExecutions(t.Context()); err != nil {
 			t.Fatalf("second reconcileExecutions() error = %v", err)
 		}
 	})
@@ -1369,7 +1629,7 @@ func TestConversationReconcileLeaseLoss(t *testing.T) {
 		f.claim(t)
 		requireNativeStatus(t, f.bind(t, nil), http.StatusOK)
 		requireNativeStatus(t, f.turnEvents(t, map[string]any{"type": "turn_started", "thread_id": "thread-1", "turn_id": "turn-3"}), http.StatusAccepted)
-		if err := f.chat.start(t.Context()); err != nil {
+		if err := f.chat.Start(t.Context()); err != nil {
 			t.Fatal(err)
 		}
 		if record := f.load(t); record.Execution.Status != conversation.ExecutionRunning {
@@ -1388,9 +1648,9 @@ func TestConversationReconcileLeaseLoss(t *testing.T) {
 func TestConversationControlRouterWakeAndStop(t *testing.T) {
 	t.Parallel()
 	f := newConversationWorkerFixture(t)
-	subscription, cancel := f.chat.broker.subscribe(f.record.ID)
+	subscription, cancel := conversationSubscribe(f.chat.Broker, f.record.ID)
 	defer cancel()
-	f.chat.controls.Wake(f.record.ID)
+	f.chat.Controls.Wake(f.record.ID)
 	select {
 	case <-subscription.wake:
 	case <-testenv.WaitContext(t, t.Context()).Done():
@@ -1400,7 +1660,7 @@ func TestConversationControlRouterWakeAndStop(t *testing.T) {
 	done := make(chan int, 1)
 	go func() { done <- f.controls(t, 0, 10).Code }()
 	f.awaitControlSubscribers(t, 2)
-	f.chat.controls.Stop()
+	f.chat.Controls.Stop()
 	select {
 	case code := <-done:
 		if code != http.StatusOK {
@@ -1435,7 +1695,7 @@ func TestConversationWorkerQuestionSnapshot(t *testing.T) {
 	if questions[0].Prompts[1].Question != strings.Repeat("Details? ", 400) {
 		t.Fatal("pending prompt was truncated")
 	}
-	replay, err := f.chat.store.replayEvents(t.Context(), f.service.database.reader, f.record.ID, 0)
+	replay, err := f.replay(t)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1479,7 +1739,7 @@ func TestConversationWorkerQuestionSnapshot(t *testing.T) {
 		answer := strings.Repeat("Detailed answer ", 200)
 		response := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/conversations/"+f.record.ID+"/commands", f.token, conversation.Command{Key: "answer-1", Kind: conversation.CommandAnswer, QuestionID: question.ID, Answers: map[string][]string{"surfaces": {"Checkout lock"}, "notes": {answer}}, Expected: conversation.Expected{AttemptID: f.attempt}})
 		requireNativeStatus(t, response, http.StatusOK)
-		if err := f.service.maintainNativeRetention(t.Context(), f.now); err != nil {
+		if err := f.service.expireNativeRecords(t.Context(), f.now); err != nil {
 			t.Fatal(err)
 		}
 		controls := f.controls(t, 0, 0)
@@ -1500,29 +1760,32 @@ func TestConversationWorkerQuestionSnapshot(t *testing.T) {
 		}
 
 		requireNativeStatus(t, f.turnEvents(t, map[string]any{"type": "control_result", "key": "answer-1", "status": "delivered"}), http.StatusAccepted)
-		ctx := t.Context()
-		db := f.service.database.db
-		pending, err := f.chat.store.listPendingQuestions(ctx, db, f.record.ID)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if len(pending) != 0 {
-			t.Fatalf("pending questions = %#v, want none once answered", pending)
-		}
-		snapshot, err := f.chat.store.listSnapshotQuestions(ctx, db, f.record.ID, f.attempt, conversationSnapshotQuestions)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if len(snapshot) != 1 || snapshot[0].ID != question.ID || snapshot[0].Status != conversation.QuestionAnswered {
-			t.Fatalf("snapshot questions = %#v", snapshot)
-		}
-		other, err := f.chat.store.listSnapshotQuestions(ctx, db, f.record.ID, "att_other", conversationSnapshotQuestions)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if len(other) != 0 {
-			t.Fatalf("settled questions of another attempt = %#v, want none", other)
-		}
+		f.readTenant(t, func(r tenantstore.Reader) error {
+			pending, err := r.Questions(t.Context(), f.record.ID, "", conversationSnapshotQuestions)
+			if err != nil {
+				return err
+			}
+			for _, q := range pending {
+				if q.Status == conversation.QuestionPending || q.Status == conversation.QuestionSending || q.Status == conversation.QuestionSent {
+					t.Fatalf("pending question=%#v", q)
+				}
+			}
+			snapshot, err := r.Questions(t.Context(), f.record.ID, f.attempt, conversationSnapshotQuestions)
+			if err != nil {
+				return err
+			}
+			if len(snapshot) != 1 || snapshot[0].ID != question.ID || snapshot[0].Status != conversation.QuestionAnswered {
+				t.Fatalf("snapshot questions=%#v", snapshot)
+			}
+			other, err := r.Questions(t.Context(), f.record.ID, "att_other", conversationSnapshotQuestions)
+			if err != nil {
+				return err
+			}
+			if len(other) != 0 {
+				t.Fatalf("settled questions of another attempt=%#v, want none", other)
+			}
+			return nil
+		})
 	})
 }
 
@@ -1557,11 +1820,11 @@ func TestConversationBindReportsResume(t *testing.T) {
 
 			// The hub forgets which runner produced the thread, which is what a
 			// hub-side coordinator turn looks like to the next runner.
-			if _, err := f.service.database.db.ExecContext(t.Context(), "UPDATE conversations SET provider_thread_runner_id = 'rnr_elsewhere' WHERE id = ?", f.record.ID); err != nil {
+			if _, err := conversationTestAdmin(t, f.service).ExecContext(t.Context(), "UPDATE conversations SET provider_thread_runner_id = 'rnr_elsewhere' WHERE id = $1", f.record.ID); err != nil {
 				t.Fatal(err)
 			}
 			if protected {
-				if _, err := f.service.database.db.ExecContext(t.Context(), "UPDATE conversations SET read_audience='protected-screen-audience' WHERE id=?", f.record.ID); err != nil {
+				if _, err := conversationTestAdmin(t, f.service).ExecContext(t.Context(), "UPDATE conversations SET read_audience='protected-screen-audience' WHERE id=$1", f.record.ID); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -1670,7 +1933,8 @@ func TestConversationInterruptedTurnStaysInterrupted(t *testing.T) {
 // item twice.
 func TestConversationTurnEventBatchIsIdempotent(t *testing.T) {
 	t.Parallel()
-	f := newConversationWorkerFixture(t)
+	objects := &conversationContentFixture{}
+	f := newConversationWorkerFixture(t, objects)
 	requireNativeStatus(t, f.bind(t, nil), http.StatusOK)
 	batch := func(key string, events ...map[string]any) *httptest.ResponseRecorder {
 		t.Helper()
@@ -1725,14 +1989,38 @@ func TestConversationTurnEventBatchIsIdempotent(t *testing.T) {
 		}
 	})
 
+	t.Run("a replay survives the next turn", func(t *testing.T) {
+		requireNativeStatus(t, f.turnEvents(t,
+			map[string]any{"type": "turn_completed", "turn_id": "turn-1", "status": "completed"},
+			map[string]any{"type": "turn_started", "turn_id": "turn-2"},
+		), http.StatusAccepted)
+		before := f.load(t)
+		objects.mu.Lock()
+		publications := objects.publications
+		objects.mu.Unlock()
+		replay := batch("batch-1", events...)
+		requireNativeStatus(t, replay, http.StatusAccepted)
+		var again conversationTurnEventsResponse
+		decodeHubResponse(t, replay, &again)
+		after := f.load(t)
+		if again.EventSeq != applied.EventSeq || after.EventSeq != before.EventSeq || after.Execution.Owner.TurnID != "turn-2" {
+			t.Fatalf("replay after next turn changed state: response=%+v before=%+v after=%+v", again, before.Execution, after.Execution)
+		}
+		objects.mu.Lock()
+		defer objects.mu.Unlock()
+		if objects.publications != publications {
+			t.Fatalf("replayed batch published %d objects; want 0", objects.publications-publications)
+		}
+	})
+
 	t.Run("retired receipts reject late batches", func(t *testing.T) {
 		requireNativeStatus(t, f.unbind(t, "succeeded"), http.StatusOK)
 		f.release(t)
-		if err := f.service.maintainNativeRetention(t.Context(), f.now); err != nil {
+		if err := f.service.expireNativeRecords(t.Context(), f.now); err != nil {
 			t.Fatal(err)
 		}
 		var remaining int
-		if err := f.service.database.reader.QueryRowContext(t.Context(), "SELECT count(*) FROM conversation_turn_batches WHERE attempt_id=?", f.attempt).Scan(&remaining); err != nil {
+		if err := conversationTestAdmin(t, f.service).QueryRowContext(t.Context(), "SELECT count(*) FROM conversation_turn_batches WHERE attempt_id=$1", f.attempt).Scan(&remaining); err != nil {
 			t.Fatal(err)
 		}
 		if remaining != 0 {
@@ -1764,14 +2052,14 @@ func TestConversationReconcileSettlesTerminalTurnAfterLeaseLoss(t *testing.T) {
 	handed := f.queue(t, conversation.MessageText, "text-1", "Handed over", nil)
 	requireNativeStatus(t, f.controls(t, 0, 0), http.StatusOK)
 	requireNativeStatus(t, f.turnEvents(t, map[string]any{"type": "execution_status", "status": "failed", "error": "provider crashed"}), http.StatusAccepted)
-	if _, err := f.service.database.db.ExecContext(t.Context(), "UPDATE leases SET released_at = ? WHERE lease_id = ?", formatHubTime(f.now), f.lease.ID); err != nil {
+	if _, err := conversationTestAdmin(t, f.service).ExecContext(t.Context(), "UPDATE leases SET released_at = $1 WHERE lease_id = $2", hubapi.FormatHubTime(f.now), f.lease.ID); err != nil {
 		t.Fatal(err)
 	}
 	if record := f.load(t); record.Execution.Status != conversation.ExecutionFailed || record.Execution.Settled {
 		t.Fatalf("execution before reconciliation = %#v", record.Execution)
 	}
 
-	if err := f.chat.reconcileExecutions(t.Context()); err != nil {
+	if err := f.chat.ReconcileExecutions(t.Context()); err != nil {
 		t.Fatalf("reconcileExecutions() error = %v", err)
 	}
 	record := f.load(t)
@@ -1782,7 +2070,7 @@ func TestConversationReconcileSettlesTerminalTurnAfterLeaseLoss(t *testing.T) {
 		t.Fatalf("handed control = %s, want unknown", delivery)
 	}
 	seq := record.EventSeq
-	if err := f.chat.reconcileExecutions(t.Context()); err != nil {
+	if err := f.chat.ReconcileExecutions(t.Context()); err != nil {
 		t.Fatalf("second reconcileExecutions() error = %v", err)
 	}
 	if again := f.load(t); again.EventSeq != seq {
@@ -1808,12 +2096,60 @@ func TestConversationAnswerRefusesExpiredQuestion(t *testing.T) {
 		})
 	}
 	setExpiry := func(at time.Time) {
-		if _, err := f.service.database.db.ExecContext(t.Context(), "UPDATE conversation_questions SET expires_at = ? WHERE id = ?", conversationTime(at), question.ID); err != nil {
+		if _, err := conversationTestAdmin(t, f.service).ExecContext(t.Context(), "UPDATE conversation_questions SET expires_at = $1 WHERE id = $2", conversationTime(at), question.ID); err != nil {
 			t.Fatal(err)
 		}
 	}
-	setExpiry(f.service.config.now().Add(-time.Second))
+	setExpiry(f.service.config.Clock().Add(-time.Second))
 	requireConversationErrorCode(t, answer("late"), http.StatusConflict, "stale_execution")
-	setExpiry(f.service.config.now().Add(time.Hour))
+	setExpiry(f.service.config.Clock().Add(time.Hour))
 	requireNativeStatus(t, answer("in-time"), http.StatusOK)
+}
+
+func TestConversationControlRejectionDoesNotPublish(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name       string
+		invalidate func(*testing.T, *conversationWorkerFixture)
+	}{
+		{name: "unknown lease", invalidate: func(t *testing.T, f *conversationWorkerFixture) { f.lease.ID = "lease_unknown" }},
+		{name: "stale fencing token", invalidate: func(t *testing.T, f *conversationWorkerFixture) { f.lease.FencingToken++ }},
+		{name: "wrong runner", invalidate: func(t *testing.T, f *conversationWorkerFixture) {
+			f.worker = conversationWorkerRunner(t, f.nativeFixture).redemption.Credential
+		}},
+	} {
+		for _, acknowledge := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/acknowledge=%t", test.name, acknowledge), func(t *testing.T) {
+				objects := &conversationContentFixture{}
+				f := newConversationWorkerFixture(t, objects)
+				requireNativeStatus(t, f.bind(t, nil), http.StatusOK)
+				response := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/conversations/"+f.record.ID+"/commands", f.token,
+					conversation.Command{Key: "queued-message", Kind: conversation.CommandMessage, Text: "pending control"})
+				requireNativeStatus(t, response, http.StatusOK)
+				var receipt conversation.Receipt
+				decodeHubResponse(t, response, &receipt)
+				var after int64
+				if acknowledge {
+					requireNativeStatus(t, f.controls(t, 0, 0), http.StatusOK)
+					if err := conversationTestAdmin(t, f.service).QueryRowContext(t.Context(), "SELECT seq FROM conversation_messages WHERE id=$1", receipt.MessageID).Scan(&after); err != nil {
+						t.Fatal(err)
+					}
+				}
+				test.invalidate(t, f)
+				objects.mu.Lock()
+				before := objects.publications
+				objects.mu.Unlock()
+				response = f.controls(t, after, 0)
+				if response.Code < 400 || response.Code >= 500 {
+					t.Fatalf("invalid worker status=%d; want rejection: %s", response.Code, response.Body)
+				}
+				objects.mu.Lock()
+				afterPublications := objects.publications
+				objects.mu.Unlock()
+				if afterPublications != before {
+					t.Fatalf("rejected control poll published %d objects; want 0", afterPublications-before)
+				}
+			})
+		}
+	}
 }

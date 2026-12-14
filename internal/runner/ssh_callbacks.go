@@ -5,31 +5,31 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
-	"github.com/digitaldrywood/detent/internal/agentidentity"
-	"github.com/digitaldrywood/detent/internal/budget"
 	"github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/isolation"
-	"github.com/digitaldrywood/detent/internal/policy"
 	"github.com/digitaldrywood/detent/internal/procgroup"
 	"github.com/digitaldrywood/detent/internal/providercapacity"
+	"github.com/digitaldrywood/detent/internal/runner/sshexec"
+	"github.com/digitaldrywood/detent/internal/runner/workergithub"
+	sessionmodel "github.com/digitaldrywood/detent/internal/runnersession/model"
 	"github.com/digitaldrywood/detent/internal/store"
 	"github.com/digitaldrywood/detent/internal/tracker"
-	"github.com/digitaldrywood/detent/internal/workflowmetrics"
 )
 
 type SSHRunRequest struct {
 	SourceIteration bool
 	StepReceipts    bool
 	IsolationPolicy *isolation.Policy
-	BatchedLanding  bool
 	ExecutionTools  []AgentTool
 	Request         RunRequest
 	Callbacks       []string
 	Recovery        *tracker.NativeRecovery
 	Native          bool
+	AttemptWorker   bool
 	Capacity        *providercapacity.Reservation
 	Sources         *SSHExecutionSources `json:"-"`
 }
@@ -50,12 +50,12 @@ func (r *Runner) SSHHosts() []string {
 }
 
 func NewSSHRunRequest(request RunRequest) SSHRunRequest {
-	wire := SSHRunRequest{IsolationPolicy: request.Issue.IsolationPolicy, Request: request, BatchedLanding: request.LandingBatch != nil}
+	wire := SSHRunRequest{IsolationPolicy: request.Issue.IsolationPolicy, Request: request}
 	callbacks := map[string]bool{
 		"usage": true, "activity": request.OnActivityUpdate != nil,
 		"override": request.OnOverrideRejected != nil, "progress": request.ProgressProbe != nil,
 		"checkpoint": request.CheckpointValidate != nil, "tools": request.AgentToolHandler != nil,
-		"model_permit": request.AcquireModelPermit != nil,
+		"model_permit": request.AcquireModelPermit != nil, "artifact_spool": spoolsArtifactLog(request.Execution),
 	}
 	for name, enabled := range callbacks {
 		if enabled {
@@ -68,6 +68,7 @@ func NewSSHRunRequest(request RunRequest) SSHRunRequest {
 		recovery := request.Execution.Recovery()
 		wire.Recovery = &recovery
 		_, wire.Native = request.Execution.(ArtifactSourceExecution)
+		_, wire.AttemptWorker = request.Execution.(AttemptWorkerExecution)
 		if source, ok := request.Execution.(ToolExecution); ok {
 			wire.ExecutionTools, _ = source.AgentTools()
 		}
@@ -80,6 +81,7 @@ func NewSSHRunRequest(request RunRequest) SSHRunRequest {
 
 func (wire SSHRunRequest) Bind(ctx context.Context, peer *SSHPeer) RunRequest {
 	request := wire.Request
+	request.observationPeer = peer
 	request.Issue.IsolationPolicy = wire.IsolationPolicy
 	for _, name := range wire.Callbacks {
 		switch name {
@@ -115,7 +117,10 @@ func (wire SSHRunRequest) Bind(ctx context.Context, peer *SSHPeer) RunRequest {
 			if sources == nil {
 				sources = &SSHExecutionSources{}
 			}
-			native := &sshNativeExecution{batchedLanding: wire.BatchedLanding, sshExecution: execution, sources: sources, capacity: wire.Capacity, tools: wire.ExecutionTools}
+			native := &sshNativeExecution{
+				spoolArtifacts: slices.Contains(wire.Callbacks, "artifact_spool"),
+				sshExecution:   execution, sources: sources, capacity: wire.Capacity, tools: wire.ExecutionTools,
+			}
 			request.Execution = native
 			if wire.SourceIteration {
 				request.Execution = &sshSourceIterationExecution{sshNativeExecution: native}
@@ -129,10 +134,33 @@ func (wire SSHRunRequest) Bind(ctx context.Context, peer *SSHPeer) RunRequest {
 // orchestrator. Remote PIDs are deliberately absent from central usage updates.
 func NewSSHCallbackHandler(request RunRequest, sessions SessionStore, checker BudgetChecker, estimator DispatchEstimator) func(context.Context, string, []json.RawMessage) (any, error) {
 	return func(ctx context.Context, method string, arguments []json.RawMessage) (any, error) {
+		ctx = bindSessionExecution(ctx, sessions, request.Execution)
 		if strings.HasPrefix(method, "store.") {
 			name := strings.TrimPrefix(method, "store.")
 			switch name {
-			case "StartSession", "FinishSession", "RecordUsageEvent", "UpdateSessionIdentity", "UpdateSessionProviderIdentity", "UpdateSessionResumeState", "RecordWorkflowPhaseEvent", "SaveWorkflowActivityProfile", "SessionProgress", "SaveSessionProgress", "SessionPolicy":
+			case "StartSession":
+				return invokeSSHMethod(ctx, func(ctx context.Context, start store.SessionStart) (int64, error) {
+					if start.Worker != nil || sessions == nil {
+						return 0, errors.New("generic SSH session start cannot register a worker")
+					}
+					return sessions.StartSession(ctx, start)
+				}, "", arguments)
+			case "FinishSession":
+				return invokeSSHMethod(ctx, func(ctx context.Context, id int64, finish store.SessionFinish) error {
+					if finish.Reap != nil || sessions == nil {
+						return errors.New("generic SSH session finish cannot reap a worker")
+					}
+					return sessions.FinishSession(ctx, id, finish)
+				}, "", arguments)
+			case "ReconcileSessionFinalization":
+				return invokeSSHMethod(ctx, func(ctx context.Context, id int64, value *sessionmodel.Finalization) error {
+					owner, ok := sessions.(sessionFinalizationStore)
+					if !ok || value != nil && value.Finish.Reap != nil {
+						return errors.New("generic SSH session finalization cannot reap a worker")
+					}
+					return owner.ReconcileSessionFinalization(ctx, id, value)
+				}, "", arguments)
+			case "RecordUsageEvent", "UpdateSessionIdentity", "UpdateSessionProviderIdentity", "UpdateSessionResumeState", "RecordWorkflowPhaseEvent", "SaveWorkflowActivityProfile", "SessionProgress", "SaveSessionProgress", "SessionPolicy", "LatestAgentResumeState", "LatestIssueAgentResumeState", "ListSecurityAuditDispositions":
 				return invokeSSHMethod(ctx, sessions, name, arguments)
 			default:
 				return nil, errors.New("unsupported SSH store method")
@@ -178,7 +206,36 @@ func NewSSHCallbackHandler(request RunRequest, sessions SessionStore, checker Bu
 					return NativeValidation{}, nil
 				}
 				return invokeSSHMethod(ctx, request.Execution, name, arguments)
-			case "SourceReview", "PrepareSourceIteration", "PrepareReview", "RecordSourceValidation", "Validate", "Start", "Checkpoint", "RecordValidator", "RecordReview", "RecordSecurityAudit", "PrepareArtifacts", "ArtifactLog", "FinalizeArtifacts", "PublishValidationEvidence", "SetRepository", "LandingTarget", "RecordLanding", "RecordUsage", "AvailabilityDeadline", "ObserveRuntime", "StartLanding", "ObserveLanding", "RecoverChangeSource", "ReconcileReleaseDelivery":
+			case "PrepareNoChange":
+				execution, ok := request.Execution.(NoChangeExecution)
+				if !ok {
+					return struct {
+						Message  string
+						Eligible bool
+					}{}, nil
+				}
+				if len(arguments) != 1 {
+					return nil, errors.New("invalid no-change source arguments")
+				}
+				var base string
+				if err := json.Unmarshal(arguments[0], &base); err != nil {
+					return nil, err
+				}
+				message, eligible, err := execution.PrepareNoChange(ctx, base)
+				return struct {
+					Message  string
+					Eligible bool
+				}{message, eligible}, err
+			case "FreezeExecutionChecklist":
+				return nil, nil
+			case "ExecutionChecklist":
+				return (*tracker.ExecutionChecklist)(nil), nil
+			case "PhaseReceipts", "VerifyPhaseAuthority", "RecordPhaseReceipt", "StartPhased", "SetPhaseProvider", "LatestRoundVerdict", "RecordRoundVerdict":
+				if _, ok := request.Execution.(PhaseReceiptExecution); !ok && name == "PhaseReceipts" {
+					return (*tracker.NativePhaseContinuation)(nil), nil
+				}
+				return invokeSSHMethod(ctx, request.Execution, name, arguments)
+			case "SourceReview", "PrepareSourceIteration", "PrepareMergeResolution", "PrepareReview", "RecordSourceValidation", "Validate", "Start", "Checkpoint", "RecordValidator", "RecordReview", "RecordSecurityAudit", "PrepareArtifacts", "ArtifactLog", "SpoolArtifactLog", "FinalizeArtifacts", "FinalizeArtifactsWithSpoolCount", "PublishValidationEvidence", "SetRepository", "LandingTarget", "RecordLanding", "RecordUsage", "AvailabilityDeadline", "ObserveRuntime", "StartLanding", "ObserveLanding", "RecoverChangeSource", "ReconcileReleaseDelivery", "ReconcilePublication", "RefreshRecovery":
 				return invokeSSHMethod(ctx, request.Execution, name, arguments)
 			}
 			return nil, errors.New("unsupported SSH execution method")
@@ -256,29 +313,18 @@ func (e *sshExecution) Step(ctx context.Context, binding tracker.NativeStepRecei
 func (*sshExecution) Finish(context.Context, string) error { return nil }
 func (e *sshExecution) Recovery() tracker.NativeRecovery   { return e.recovery }
 
-type SSHBudgetGuard struct{ Peer *SSHPeer }
-
-func (b SSHBudgetGuard) CheckDispatch(ctx context.Context, request budget.DispatchRequest) (budget.Decision, error) {
-	var result budget.Decision
-	err := b.Peer.Call(ctx, "budget.check", &result, request)
-	return result, err
-}
-func (b SSHBudgetGuard) EstimateDispatch(ctx context.Context, project string) (budget.TokenEstimate, error) {
-	var result budget.TokenEstimate
-	err := b.Peer.Call(ctx, "budget.estimate", &result, project)
-	return result, err
-}
+type SSHBudgetGuard = sshexec.BudgetGuard
 
 // ResolveSSHWorkflow resolves the selected credentials on the orchestrator,
 // before crossing SSH. Configuration and secrets are sent only over stdin.
 func ResolveSSHWorkflow(ctx context.Context, workflow config.Workflow) (config.Workflow, error) {
 	cfg := &workflow.Config
-	token, err := resolveWorkerGitHubSecret(ctx, cfg.Worker.GitHubToken, os.Getenv, defaultWorkerGitHubToken, workerGitHubTokenResolutionOptions{Timeout: time.Duration(cfg.Worker.GitHubTokenResolutionTimeoutMS) * time.Millisecond, MaxAttempts: workerGitHubTokenResolutionDefaultAttempts, RetryBackoff: workerGitHubTokenResolutionDefaultRetryDelay})
+	token, err := workergithub.ResolveSecret(ctx, cfg.Worker.GitHubToken, os.Getenv, workergithub.DefaultToken, workergithub.TokenResolutionOptions{Timeout: time.Duration(cfg.Worker.GitHubTokenResolutionTimeoutMS) * time.Millisecond, MaxAttempts: workergithub.TokenResolutionDefaultAttempts, RetryBackoff: workergithub.TokenResolutionDefaultRetryDelay})
 	if err != nil {
 		return config.Workflow{}, err
 	}
 	cfg.Worker.GitHubToken = token
-	credential, err := resolveWorkerGitHubSecretReference(cfg.Tracker.APIKey, os.Getenv)
+	credential, err := workergithub.ResolveSecretReference(cfg.Tracker.APIKey, os.Getenv)
 	if err != nil {
 		return config.Workflow{}, err
 	}
@@ -287,10 +333,15 @@ func ResolveSSHWorkflow(ctx context.Context, workflow config.Workflow) (config.W
 	return workflow, nil
 }
 
-func (r *Runner) SSHWorkflow(ctx context.Context) (config.Workflow, bool, bool, error) {
+func (r *Runner) WorkerWorkflowSnapshot() (config.Workflow, bool, bool) {
 	workflow, _, checker, estimator := r.runtimeSnapshot()
+	return workflow, checker != nil, estimator != nil
+}
+
+func (r *Runner) SSHWorkflow(ctx context.Context) (config.Workflow, bool, bool, error) {
+	workflow, checker, estimator := r.WorkerWorkflowSnapshot()
 	resolved, err := ResolveSSHWorkflow(ctx, workflow)
-	return resolved, checker != nil, estimator != nil, err
+	return resolved, checker, estimator, err
 }
 
 func (r *Runner) SSHCallbackHandler(request RunRequest) func(context.Context, string, []json.RawMessage) (any, error) {
@@ -303,63 +354,47 @@ func (r *Runner) SSHCallbackHandler(request RunRequest) func(context.Context, st
 		}
 		return forward(update)
 	}
-	return NewSSHCallbackHandler(request, r.store, checker, estimator)
+	handler := NewSSHCallbackHandler(request, r.store, checker, estimator)
+	receipts := r.goTestReceipts.Store
+	remoteChecks := r.remoteCheckClient
+	return func(ctx context.Context, method string, arguments []json.RawMessage) (any, error) {
+		switch method {
+		case sshGoTestReceiptAttest:
+			return invokeSSHMethod(ctx, receipts, "Attest", arguments)
+		case sshGoTestReceiptLookup:
+			return invokeSSHMethod(ctx, receipts, "Lookup", arguments)
+		case sshGoTestReceiptRecord:
+			return invokeSSHMethod(ctx, receipts, "Record", arguments)
+		case sshRemoteCheckSubmit:
+			return invokeSSHMethod(ctx, remoteChecks, "SubmitRemoteCheckJob", arguments)
+		case sshRemoteCheckGet:
+			return invokeSSHMethod(ctx, remoteChecks, "GetRemoteCheckJob", arguments)
+		case sshRemoteCheckCancel:
+			return invokeSSHMethod(ctx, remoteChecks, "CancelRemoteCheckJob", arguments)
+		}
+		return handler(ctx, method, arguments)
+	}
 }
 
-// SSHSessionStore forwards session data, but has no local process-registration
-// interface: numeric PIDs from another host are never local reap authorities.
-type SSHSessionStore struct{ Peer *SSHPeer }
+const (
+	sshGoTestReceiptAttest = sshexec.GoTestReceiptAttest
+	sshGoTestReceiptLookup = sshexec.GoTestReceiptLookup
+	sshGoTestReceiptRecord = sshexec.GoTestReceiptRecord
+	sshRemoteCheckSubmit   = sshexec.RemoteCheckSubmit
+	sshRemoteCheckGet      = sshexec.RemoteCheckGet
+	sshRemoteCheckCancel   = sshexec.RemoteCheckCancel
+)
 
-func (s SSHSessionStore) StartSession(ctx context.Context, input store.SessionStart) (int64, error) {
-	var result int64
-	err := s.Peer.Call(ctx, "store.StartSession", &result, input)
-	return result, err
-}
-func (s SSHSessionStore) FinishSession(ctx context.Context, id int64, input store.SessionFinish) error {
-	return s.Peer.Call(ctx, "store.FinishSession", nil, id, input)
-}
-func (s SSHSessionStore) RecordUsageEvent(ctx context.Context, input store.UsageEvent) (int64, error) {
-	var result int64
-	err := s.Peer.Call(ctx, "store.RecordUsageEvent", &result, input)
-	return result, err
+type SSHGoTestReceipts = sshexec.GoTestReceipts
+
+func (r *Runner) GoTestReceiptsEnabled() bool {
+	return r.goTestReceipts.Store != nil
 }
 
-func (s SSHSessionStore) UpdateSessionIdentity(ctx context.Context, id int64, input agentidentity.Identity) error {
-	return s.Peer.Call(ctx, "store.UpdateSessionIdentity", nil, id, input)
+type SSHRemoteCheckClient = sshexec.RemoteCheckClient
+
+func (r *Runner) RemoteChecksEnabled() bool {
+	return r.remoteCheckClient != nil
 }
 
-func (s SSHSessionStore) UpdateSessionProviderIdentity(ctx context.Context, id int64, input store.SessionProviderIdentity) error {
-	return s.Peer.Call(ctx, "store.UpdateSessionProviderIdentity", nil, id, input)
-}
-
-func (s SSHSessionStore) UpdateSessionResumeState(ctx context.Context, id int64, input store.SessionResumeState) error {
-	return s.Peer.Call(ctx, "store.UpdateSessionResumeState", nil, id, input)
-}
-
-func (s SSHSessionStore) RecordWorkflowPhaseEvent(ctx context.Context, input store.WorkflowPhaseEvent) (int64, error) {
-	var result int64
-	err := s.Peer.Call(ctx, "store.RecordWorkflowPhaseEvent", &result, input)
-	return result, err
-}
-
-func (s SSHSessionStore) SaveWorkflowActivityProfile(ctx context.Context, id int64, input store.WorkflowPhaseEvent, profile workflowmetrics.ActivityProfile) (int64, error) {
-	var result int64
-	err := s.Peer.Call(ctx, "store.SaveWorkflowActivityProfile", &result, id, input, profile)
-	return result, err
-}
-
-func (s SSHSessionStore) SessionProgress(ctx context.Context, id int64) (store.SessionProgress, error) {
-	var result store.SessionProgress
-	err := s.Peer.Call(ctx, "store.SessionProgress", &result, id)
-	return result, err
-}
-
-func (s SSHSessionStore) SaveSessionProgress(ctx context.Context, id int64, input store.SessionProgress) error {
-	return s.Peer.Call(ctx, "store.SaveSessionProgress", nil, id, input)
-}
-
-func (s SSHSessionStore) SessionPolicy(ctx context.Context, project string, id int64) (policy.Descriptor, error) {
-	var result policy.Descriptor
-	err := s.Peer.Call(ctx, "store.SessionPolicy", &result, project, id)
-	return result, err
-}
+type SSHSessionStore = sshexec.SessionStore

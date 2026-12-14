@@ -5,184 +5,36 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
-	"encoding/xml"
 	"errors"
 	"image"
 	"image/png"
-	"io"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
-	"sort"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/apikey"
 	"github.com/digitaldrywood/detent/internal/attachment"
 	"github.com/digitaldrywood/detent/internal/cloudassert"
+	"github.com/digitaldrywood/detent/internal/entryauthority"
 	"github.com/digitaldrywood/detent/internal/hubclient"
+	"github.com/digitaldrywood/detent/internal/hubclient/api/validationclient"
 	"github.com/digitaldrywood/detent/internal/runner"
+	"github.com/digitaldrywood/detent/internal/testenv"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
-type spacesObject struct {
-	content []byte
-	created time.Time
-}
-type spacesFixture struct {
-	mu              sync.Mutex
-	objects         map[string]spacesObject
-	keys            []string
-	public          bool
-	failDelete      bool
-	failPutResponse bool
-	denyArchive     bool
-	transport       http.RoundTripper
-}
-
-func newSpacesFixture(t *testing.T, public bool) *spacesFixture {
-	t.Helper()
-	f := &spacesFixture{objects: map[string]spacesObject{}, public: public}
-	f.transport = handlerTransport{http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		f.mu.Lock()
-		defer f.mu.Unlock()
-		key := strings.TrimPrefix(r.URL.Path, "/private/")
-		if r.Header.Get("Authorization") == "" && !f.public {
-			w.WriteHeader(http.StatusForbidden)
-			return
-		}
-		if f.denyArchive && (r.URL.Query().Has("lifecycle") || r.URL.Query().Has("cors")) {
-			w.WriteHeader(http.StatusForbidden)
-			if _, err := io.WriteString(w, `<Error><Code>AccessDenied</Code></Error>`); err != nil {
-				t.Error(err)
-			}
-			return
-		}
-		if r.URL.Query().Has("lifecycle") {
-			w.WriteHeader(http.StatusNotFound)
-			_, err := io.WriteString(w, `<Error><Code>NoSuchLifecycleConfiguration</Code></Error>`)
-			if err != nil {
-				t.Error(err)
-			}
-			return
-		}
-		if r.URL.Query().Has("cors") && r.Method == http.MethodPut {
-			w.WriteHeader(http.StatusOK)
-			return
-		}
-		if !strings.HasPrefix(r.URL.Path, "/private/") && r.URL.Path != "/private" {
-			w.WriteHeader(http.StatusNotFound)
-			return
-		}
-		if r.Method == http.MethodGet && r.URL.Query().Get("list-type") == "2" {
-			type item struct {
-				Key          string
-				LastModified string
-				Size         int
-			}
-			result := struct {
-				XMLName   xml.Name `xml:"ListBucketResult"`
-				Truncated bool     `xml:"IsTruncated"`
-				Items     []item   `xml:"Contents"`
-			}{}
-			var keys []string
-			for key := range f.objects {
-				if strings.HasPrefix(key, r.URL.Query().Get("prefix")) {
-					keys = append(keys, key)
-				}
-			}
-			sort.Strings(keys)
-			for _, key := range keys {
-				object := f.objects[key]
-				result.Items = append(result.Items, item{Key: key, LastModified: object.created.UTC().Format(time.RFC3339), Size: len(object.content)})
-			}
-			if err := xml.NewEncoder(w).Encode(result); err != nil {
-				t.Error(err)
-			}
-			return
-		}
-		if r.Method == http.MethodGet && r.URL.Query().Has("versioning") {
-			w.Header().Set("Content-Type", "application/xml")
-			if _, err := io.WriteString(w, `<VersioningConfiguration/>`); err != nil {
-				t.Error(err)
-			}
-			return
-		}
-		f.keys = append(f.keys, r.Method+" "+key)
-		switch r.Method {
-		case http.MethodPut:
-			if r.Header.Get("Content-Type") != "application/gzip" && r.Header.Get("If-None-Match") != "*" {
-				t.Error("upload lacks conditional put")
-			}
-			content, err := io.ReadAll(r.Body)
-			if err != nil {
-				t.Error(err)
-				w.WriteHeader(500)
-				return
-			}
-			if previous, exists := f.objects[key]; exists && (r.Header.Get("Content-Type") != "application/gzip" || !bytes.Equal(content, previous.content)) {
-				w.WriteHeader(http.StatusPreconditionFailed)
-				return
-			}
-			f.objects[key] = spacesObject{content: content, created: time.Now()}
-			if f.failPutResponse {
-				w.WriteHeader(http.StatusInternalServerError)
-				return
-			}
-			w.Header().Set("ETag", `"test"`)
-		case http.MethodGet:
-			object, ok := f.objects[key]
-			if !ok {
-				w.WriteHeader(http.StatusNotFound)
-				return
-			}
-			if _, err := w.Write(object.content); err != nil {
-				t.Error(err)
-			}
-		case http.MethodHead:
-			object, ok := f.objects[key]
-			if !ok {
-				w.WriteHeader(http.StatusNotFound)
-				return
-			}
-			w.Header().Set("Last-Modified", object.created.UTC().Format(http.TimeFormat))
-		case http.MethodDelete:
-			if f.failDelete {
-				w.WriteHeader(http.StatusServiceUnavailable)
-				return
-			}
-			delete(f.objects, key)
-			w.WriteHeader(http.StatusNoContent)
-		default:
-			w.WriteHeader(http.StatusMethodNotAllowed)
-		}
-	})}
-	return f
-}
-
-func (f *spacesFixture) config() attachment.Config {
-	return attachment.Config{Endpoint: "http://127.0.0.1", Region: "test", Bucket: "private", AccessKeyID: "test-key", SecretAccessKey: "test-secret"}
-}
-func (f *spacesFixture) requests() []string {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return append([]string{}, f.keys...)
-}
-
 func TestAttachmentStorageProbe(t *testing.T) {
-	if testing.Short() {
-		t.Skip("durable SQLite integration")
-	}
 
 	t.Parallel()
 	f := newEntryFixture(t)
 	store := newSpacesFixture(t, true)
 	cfg := f.service.config
 	cfg.StateDir = t.TempDir()
-	settings := store.config()
+	settings := store.Config()
 	cfg.Attachments = &settings
-	cfg.attachmentTransport = store.transport
+	cfg.AttachmentTransport = store.Transport
 	if service, err := Open(t.Context(), cfg); err == nil {
 		if err := service.Close(); err != nil {
 			t.Fatal(err)
@@ -192,19 +44,16 @@ func TestAttachmentStorageProbe(t *testing.T) {
 }
 
 func TestAttachmentArchiveConfigurationRefusalKeepsEntryRunning(t *testing.T) {
-	if testing.Short() {
-		t.Skip("durable SQLite integration")
-	}
 
 	t.Parallel()
 	f := newEntryFixture(t)
 	store := newSpacesFixture(t, false)
-	store.denyArchive = true
+	store.DenyArchive = true
 	cfg := f.service.config
 	cfg.StateDir = t.TempDir()
-	settings := store.config()
+	settings := store.Config()
 	cfg.Attachments = &settings
-	cfg.attachmentTransport = store.transport
+	cfg.AttachmentTransport = store.Transport
 	service, err := Open(t.Context(), cfg)
 	if err != nil {
 		t.Fatalf("entry refused to start when archive configuration was denied: %v", err)
@@ -214,52 +63,19 @@ func TestAttachmentArchiveConfigurationRefusalKeepsEntryRunning(t *testing.T) {
 	}
 }
 
-func attachmentProject(t *testing.T, browser *browser, org string) string {
-	t.Helper()
-	response, body := browser.get("/api/v2/organizations/" + org + "/projects")
-	var result []struct {
-		ID string `json:"id"`
-	}
-	if err := json.Unmarshal([]byte(body), &result); err != nil || response.StatusCode != http.StatusOK || len(result) == 0 {
-		t.Fatalf("projects=%d %s", response.StatusCode, body)
-	}
-	return result[0].ID
-}
-
-func attachmentRequest(t *testing.T, b *browser, method, target string, body io.Reader, headers map[string]string) *httptest.ResponseRecorder {
-	t.Helper()
-	r := httptest.NewRequest(method, testPublicURL+target, body)
-	if method != http.MethodGet {
-		r.Header.Set("Origin", testPublicURL)
-	}
-	for key, value := range headers {
-		r.Header.Set(key, value)
-	}
-	base, _ := url.Parse(testPublicURL)
-	for _, cookie := range b.jar.Cookies(base) {
-		r.AddCookie(cookie)
-	}
-	recorder := httptest.NewRecorder()
-	b.entry.ServeHTTP(recorder, r)
-	return recorder
-}
-
 func TestAttachmentRoutesIsolation(t *testing.T) {
-	if testing.Short() {
-		t.Skip("durable SQLite integration")
-	}
 
 	t.Parallel()
 	f := newEntryFixture(t)
 	store := newSpacesFixture(t, false)
-	storage, err := attachment.NewStorage(t.Context(), store.config(), store.transport)
+	storage, err := attachment.NewStorage(t.Context(), store.Config(), store.Transport)
 	if err != nil {
 		t.Fatal(err)
 	}
 	f.service.attachments = storage
 	alice := newBrowser(t, f.service.Handler())
-	alice.login("/organizations/org_alpha/organization", "user_alice:porg_alpha")
-	_, body := alice.get("/organizations/org_alpha/organization")
+	alice.Login("/organizations/org_alpha/organization", "user_alice:porg_alpha")
+	_, body := alice.Get("/organizations/org_alpha/app/bootstrap")
 	csrf := csrfFrom(t, body)
 	project := attachmentProject(t, alice, "org_alpha")
 	base := "/organizations/org_alpha/api/v2/projects/" + project + "/attachments"
@@ -275,10 +91,10 @@ func TestAttachmentRoutesIsolation(t *testing.T) {
 	if record.ProjectID != project || record.Name != "secret.txt" || record.Size <= cloudassert.MaxBodyBytes {
 		t.Fatalf("metadata=%+v", record)
 	}
-	beforeMetadata := len(store.requests())
+	beforeMetadata := len(store.Requests())
 	metadata := attachmentRequest(t, alice, http.MethodGet, base+"/"+record.ID+"/metadata", nil, nil)
-	if metadata.Code != http.StatusOK || metadata.Header().Get("Cache-Control") != "private, no-store" || len(store.requests()) != beforeMetadata {
-		t.Fatalf("metadata read=%d %s touched storage=%v", metadata.Code, metadata.Body.String(), len(store.requests()) != beforeMetadata)
+	if metadata.Code != http.StatusOK || metadata.Header().Get("Cache-Control") != "private, no-store" || len(store.Requests()) != beforeMetadata {
+		t.Fatalf("metadata read=%d %s touched storage=%v", metadata.Code, metadata.Body.String(), len(store.Requests()) != beforeMetadata)
 	}
 	var public attachment.Metadata
 	if err := json.Unmarshal(metadata.Body.Bytes(), &public); err != nil {
@@ -297,17 +113,17 @@ func TestAttachmentRoutesIsolation(t *testing.T) {
 		if err := json.Unmarshal(upload.Body.Bytes(), &created); err != nil || created.ID == "" || created.ProjectID != project {
 			t.Fatalf("canonical upload metadata=%+v %v", created, err)
 		}
-		before := len(store.requests())
+		before := len(store.Requests())
 		metadataPath := canonical + "/" + created.ID + "/metadata"
 		metadata := attachmentRequest(t, alice, http.MethodGet, metadataPath, nil, nil)
 		var public attachment.Metadata
-		if metadata.Code != http.StatusOK || json.Unmarshal(metadata.Body.Bytes(), &public) != nil || public.ID != created.ID || public.ProjectID != project || public.AuthorizedPrincipal != "" || metadata.Header().Get("Cache-Control") != "private, no-store" || len(store.requests()) != before {
-			t.Fatalf("canonical metadata=%d %s touched storage=%v", metadata.Code, metadata.Body.String(), len(store.requests()) != before)
+		if metadata.Code != http.StatusOK || json.Unmarshal(metadata.Body.Bytes(), &public) != nil || public.ID != created.ID || public.ProjectID != project || public.AuthorizedPrincipal != "" || metadata.Header().Get("Cache-Control") != "private, no-store" || len(store.Requests()) != before {
+			t.Fatalf("canonical metadata=%d %s touched storage=%v", metadata.Code, metadata.Body.String(), len(store.Requests()) != before)
 		}
 		anonymous := newBrowser(t, f.service.Handler())
 		denied := attachmentRequest(t, anonymous, http.MethodGet, metadataPath, nil, nil)
-		if denied.Code != http.StatusNotFound || len(store.requests()) != before {
-			t.Fatalf("anonymous canonical metadata=%d touched storage=%v", denied.Code, len(store.requests()) != before)
+		if denied.Code != http.StatusNotFound || len(store.Requests()) != before {
+			t.Fatalf("anonymous canonical metadata=%d touched storage=%v", denied.Code, len(store.Requests()) != before)
 		}
 	})
 	key, err := attachment.Key("org_alpha", record.ID)
@@ -327,11 +143,7 @@ func TestAttachmentRoutesIsolation(t *testing.T) {
 		t.Fatal("download rendered inline")
 	}
 	anonymous := newBrowser(t, f.service.Handler())
-	other := alice.do(http.MethodPost, "/organizations/org_alpha/projects", url.Values{"name": {"Other attachment project"}, "grant_access": {"true"}, "csrf": {csrf}}, nil)
-	if other.StatusCode != http.StatusSeeOther {
-		t.Fatalf("other project=%d", other.StatusCode)
-	}
-	otherProject := strings.TrimPrefix(other.Header.Get("Location"), "/organizations/org_alpha/projects/")
+	otherProject := createEntryTestProject(t, alice, "Other attachment project", csrf)
 	var writeToken string
 	var readToken, foreignToken string
 	for _, test := range []struct {
@@ -341,30 +153,17 @@ func TestAttachmentRoutesIsolation(t *testing.T) {
 		{"read", project, 200, 404}, {"write", project, 200, 201}, {"write", otherProject, 404, 404},
 	} {
 		scope := test.scope
-		keyRequest, err := json.Marshal(map[string]any{"name": "attachment-key-" + scope + test.project, "scope": scope, "expires_days": 1, "project_ids": []string{test.project}})
-		if err != nil {
-			t.Fatal(err)
-		}
-		created := attachmentRequest(t, alice, http.MethodPost, "/api/v2/organizations/org_alpha/api-keys", bytes.NewReader(keyRequest), map[string]string{"Content-Type": "application/json", "X-CSRF-Token": csrf})
-		if created.Code != http.StatusCreated {
-			t.Fatalf("key=%d %s", created.Code, created.Body.String())
-		}
-		var token struct {
-			Token string `json:"token"`
-		}
-		if err := json.Unmarshal(created.Body.Bytes(), &token); err != nil {
-			t.Fatal(err)
-		}
+		token := createTestAccessKey(t, alice, "project", []keyOrganization{{OrganizationID: "org_alpha", ProjectContext: apikey.ProjectContext{Access: "project", Projects: []string{test.project}}}}, "", scope)
 		headers := map[string]string{"Authorization": "Bearer " + token.Token, "Content-Type": "text/plain", "X-Attachment-Name": "token.txt"}
 		read := attachmentRequest(t, anonymous, http.MethodGet, base+"/"+record.ID, nil, headers)
 		if read.Code != test.wantRead {
 			t.Fatalf("%s token read=%d %s", scope, read.Code, read.Body.String())
 		}
-		before := len(store.requests())
+		before := len(store.Requests())
 		upload := attachmentRequest(t, anonymous, http.MethodPost, base, strings.NewReader("token data"), headers)
-		if test.wantUpload == 404 {
-			if upload.Code != http.StatusNotFound || len(store.requests()) != before {
-				t.Fatalf("read token upload=%d touched storage=%v", upload.Code, len(store.requests()) != before)
+		if test.wantUpload != http.StatusCreated {
+			if upload.Code != test.wantUpload || len(store.Requests()) != before {
+				t.Fatalf("read token upload=%d touched storage=%v", upload.Code, len(store.Requests()) != before)
 			}
 		} else if upload.Code != http.StatusCreated {
 			t.Fatalf("write token upload=%d %s", upload.Code, upload.Body.String())
@@ -390,18 +189,18 @@ func TestAttachmentRoutesIsolation(t *testing.T) {
 		{name: "oversized", media: "text/plain", content: bytes.Repeat([]byte("a"), attachment.MaxBytes+1), status: 413},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			before := len(store.requests())
+			before := len(store.Requests())
 			r := attachmentRequest(t, alice, http.MethodPost, base, bytes.NewReader(test.content), map[string]string{"Content-Type": test.media, "X-Attachment-Name": "file", "X-CSRF-Token": csrf})
-			if r.Code != test.status || len(store.requests()) != before {
-				t.Fatalf("upload=%d %s touched storage=%v", r.Code, r.Body.String(), len(store.requests()) != before)
+			if r.Code != test.status || len(store.Requests()) != before {
+				t.Fatalf("upload=%d %s touched storage=%v", r.Code, r.Body.String(), len(store.Requests()) != before)
 			}
 		})
 	}
-	alice.login("/organizations/org_beta/organization", "user_alice:porg_beta")
+	alice.Login("/organizations/org_beta/organization", "user_alice:porg_beta")
 	betaProject := attachmentProject(t, alice, "org_beta")
-	_, betaBody := alice.get("/organizations/org_beta/organization")
+	_, betaBody := alice.Get("/organizations/org_beta/app/bootstrap")
 	betaCSRF := csrfFrom(t, betaBody)
-	_, body = alice.get("/organizations/org_alpha/organization")
+	_, body = alice.Get("/organizations/org_alpha/app/bootstrap")
 	csrf = csrfFrom(t, body)
 	for _, test := range []struct {
 		name, method, path string
@@ -430,28 +229,28 @@ func TestAttachmentRoutesIsolation(t *testing.T) {
 		{name: "private metadata read", method: http.MethodGet, path: "/api/v2/organizations/org_alpha/projects/" + project + "/attachment-metadata/" + record.ID, client: alice, want: 404},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			before := len(store.requests())
+			before := len(store.Requests())
 			r := attachmentRequest(t, test.client, test.method, test.path, strings.NewReader("hi"), test.headers)
 			if r.Code != test.want {
 				t.Fatalf("status=%d body=%s", r.Code, r.Body.String())
 			}
-			if len(store.requests()) != before {
+			if len(store.Requests()) != before {
 				t.Fatal("unauthorized request touched storage")
 			}
 		})
 	}
-	for _, request := range store.requests() {
+	for _, request := range store.Requests() {
 		if strings.Contains(request, "orgs/org_beta/") {
 			t.Fatalf("org alpha request touched org beta: %s", request)
 		}
 	}
-	store.mu.Lock()
-	if _, ok := store.objects[key]; !ok {
+	store.Mu.Lock()
+	if _, ok := store.Objects[key]; !ok {
 		t.Error("authenticated org key missing")
 	}
-	store.mu.Unlock()
+	store.Mu.Unlock()
 	var audits int
-	if err := f.service.auth.store.db.QueryRowContext(t.Context(), "SELECT count(*) FROM audit WHERE event IN ('attachment_uploaded','attachment_read') AND organization_id='org_alpha'").Scan(&audits); err != nil {
+	if err := f.service.auth.store.db.QueryRowContext(t.Context(), "SELECT count(*) FROM platform.audit WHERE event IN ('attachment_uploaded','attachment_read') AND organization_id='org_alpha'").Scan(&audits); err != nil {
 		t.Fatal(err)
 	}
 	if audits != 3 {
@@ -466,22 +265,22 @@ func TestAttachmentRoutesIsolation(t *testing.T) {
 	if read := attachmentRequest(t, alice, http.MethodGet, base+"/"+record.ID, nil, nil); read.Code != 404 {
 		t.Fatalf("deleted read=%d", read.Code)
 	}
-	store.mu.Lock()
-	defer store.mu.Unlock()
-	if _, ok := store.objects[key]; ok {
+	store.Mu.Lock()
+	defer store.Mu.Unlock()
+	if _, ok := store.Objects[key]; ok {
 		t.Fatal("deleted object remains")
 	}
 }
 
 func TestAttachmentOrphanSweepAndDeprovision(t *testing.T) {
-	if testing.Short() {
-		t.Skip("durable SQLite integration")
-	}
 
 	t.Parallel()
 	f := newEntryFixture(t)
+	if err := f.service.closeAllocator(); err != nil {
+		t.Fatal(err)
+	}
 	store := newSpacesFixture(t, false)
-	storage, err := attachment.NewStorage(t.Context(), store.config(), store.transport)
+	storage, err := attachment.NewStorage(t.Context(), store.Config(), store.Transport)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -496,25 +295,25 @@ func TestAttachmentOrphanSweepAndDeprovision(t *testing.T) {
 			t.Fatal(err)
 		}
 		stamp := old
-		if i == 1 {
+		if i != 0 {
 			stamp = time.Now()
 		}
-		store.mu.Lock()
-		store.objects[key] = spacesObject{content: []byte("orphan"), created: stamp}
-		store.mu.Unlock()
+		store.Mu.Lock()
+		store.Objects[key] = spacesObject{Content: []byte("orphan"), Created: stamp}
+		store.Mu.Unlock()
 		keys = append(keys, key)
 	}
 	reused, err := attachment.Key("org_alpha", "att_00000000000000000000000000000004")
 	if err != nil {
 		t.Fatal(err)
 	}
-	store.mu.Lock()
-	store.objects[reused] = spacesObject{content: []byte("reused"), created: old}
-	store.mu.Unlock()
+	store.Mu.Lock()
+	store.Objects[reused] = spacesObject{Content: []byte("reused"), Created: old}
+	store.Mu.Unlock()
 	walks.refresh[reused] = func() {
-		store.mu.Lock()
-		store.objects[reused] = spacesObject{content: []byte("reused"), created: time.Now()}
-		store.mu.Unlock()
+		store.Mu.Lock()
+		store.Objects[reused] = spacesObject{Content: []byte("reused"), Created: time.Now()}
+		store.Mu.Unlock()
 	}
 	organization, err := f.service.readyOrganization(t.Context(), "org_alpha")
 	if err != nil {
@@ -523,17 +322,17 @@ func TestAttachmentOrphanSweepAndDeprovision(t *testing.T) {
 	if err := f.service.sweepOrganizationAttachments(t.Context(), organization); err != nil {
 		t.Fatal(err)
 	}
-	store.mu.Lock()
-	_, reusedExists := store.objects[reused]
-	store.mu.Unlock()
+	store.Mu.Lock()
+	_, reusedExists := store.Objects[reused]
+	store.Mu.Unlock()
 	if !reusedExists {
 		t.Fatal("sweep deleted an object refreshed after it was listed")
 	}
-	store.mu.Lock()
-	_, oldExists := store.objects[keys[0]]
-	_, newExists := store.objects[keys[1]]
-	_, betaExists := store.objects[keys[2]]
-	store.mu.Unlock()
+	store.Mu.Lock()
+	_, oldExists := store.Objects[keys[0]]
+	_, newExists := store.Objects[keys[1]]
+	_, betaExists := store.Objects[keys[2]]
+	store.Mu.Unlock()
 	if oldExists || !newExists || !betaExists {
 		t.Fatalf("old=%v new=%v other org=%v", oldExists, newExists, betaExists)
 	}
@@ -542,32 +341,19 @@ func TestAttachmentOrphanSweepAndDeprovision(t *testing.T) {
 	}
 	f.service.attachments = storage
 	f.service.config.Allocation = &AllocationConfig{Launcher: &silentLauncher{running: map[string]bool{}}}
-	if _, err := f.service.registry.store.db.ExecContext(t.Context(), "UPDATE organizations SET state='deleting' WHERE id='org_alpha'"); err != nil {
+	if _, err := f.service.registry.store.db.ExecContext(t.Context(), "UPDATE platform.organizations SET state='deleting' WHERE id='org_alpha'"); err != nil {
 		t.Fatal(err)
 	}
 	if err := f.service.finishDeletion(t.Context(), "org_alpha"); err != nil {
 		t.Fatal(err)
 	}
-	store.mu.Lock()
-	defer store.mu.Unlock()
-	if _, ok := store.objects[keys[1]]; ok {
+	store.Mu.Lock()
+	defer store.Mu.Unlock()
+	if _, ok := store.Objects[keys[1]]; ok {
 		t.Fatal("deprovisioning retained tenant objects")
 	}
-	if _, ok := store.objects[keys[2]]; !ok {
+	if _, ok := store.Objects[keys[2]]; !ok {
 		t.Fatal("deprovisioning deleted another tenant")
-	}
-}
-
-func TestAttachmentRoutesDisabled(t *testing.T) {
-	if testing.Short() {
-		t.Skip("durable SQLite integration")
-	}
-
-	t.Parallel()
-	f := newEntryFixture(t)
-	r := attachmentRequest(t, newBrowser(t, f.service.Handler()), http.MethodPost, "/organizations/org_alpha/api/v2/projects/prj_any/attachments", bytes.NewReader(nil), nil)
-	if r.Code != 503 || !strings.Contains(r.Body.String(), "attachments_not_configured") {
-		t.Fatalf("response=%d %s", r.Code, r.Body.String())
 	}
 }
 
@@ -584,9 +370,6 @@ func (t attachmentTenantTransport) RoundTrip(request *http.Request) (*http.Respo
 }
 
 func TestAttachmentMetadataSettlement(t *testing.T) {
-	if testing.Short() {
-		t.Skip("durable SQLite integration")
-	}
 
 	t.Parallel()
 	for _, test := range []struct {
@@ -598,16 +381,17 @@ func TestAttachmentMetadataSettlement(t *testing.T) {
 		status      int
 	}{{name: "lost committed response", status: http.StatusCreated}, {name: "quota race", quota: true, status: http.StatusTooManyRequests}, {name: "keyed lost committed response", keyed: true, status: http.StatusCreated}, {name: "concurrent keyed uploads", keyed: true, concurrent: true, status: http.StatusCreated}, {name: "stored object response loss", keyed: true, storageLoss: true, status: http.StatusCreated}} {
 		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
 			f := newEntryFixture(t)
 			store := newSpacesFixture(t, false)
-			storage, err := attachment.NewStorage(t.Context(), store.config(), store.transport)
+			storage, err := attachment.NewStorage(t.Context(), store.Config(), store.Transport)
 			if err != nil {
 				t.Fatal(err)
 			}
-			store.failPutResponse = test.storageLoss
+			store.FailPutResponse = test.storageLoss
 			f.service.attachments = storage
-			baseTransport := f.service.config.transport
-			f.service.config.transport = func(org Organization) (http.RoundTripper, error) {
+			baseTransport := f.service.config.Transport
+			f.service.config.Transport = func(org Organization) (http.RoundTripper, error) {
 				base, err := baseTransport(org)
 				if err != nil {
 					return nil, err
@@ -633,8 +417,8 @@ func TestAttachmentMetadataSettlement(t *testing.T) {
 				}}, nil
 			}
 			alice := newBrowser(t, f.service.Handler())
-			alice.login("/organizations/org_alpha/organization", "user_alice:porg_alpha")
-			_, body := alice.get("/organizations/org_alpha/organization")
+			alice.Login("/organizations/org_alpha/organization", "user_alice:porg_alpha")
+			_, body := alice.Get("/organizations/org_alpha/app/bootstrap")
 			csrf := csrfFrom(t, body)
 			project := attachmentProject(t, alice, "org_alpha")
 			path := "/organizations/org_alpha/api/v2/projects/" + project + "/attachments"
@@ -666,9 +450,9 @@ func TestAttachmentMetadataSettlement(t *testing.T) {
 			if response.Code != test.status {
 				t.Fatalf("settlement=%d %s", response.Code, response.Body.String())
 			}
-			store.mu.Lock()
-			count := len(store.objects)
-			store.mu.Unlock()
+			store.Mu.Lock()
+			count := len(store.Objects)
+			store.Mu.Unlock()
 			if test.quota {
 				if count != 0 {
 					t.Fatal("quota race retained uploaded object")
@@ -713,7 +497,7 @@ func exerciseAttachmentClients(t *testing.T, f entryFixture, browser, anonymous 
 			var uploaded attachment.Metadata
 			switch mode {
 			case "worker":
-				err = native.PublishValidationEvidence(t.Context(), issue.WorkItemID, tracker.Mutation{IdempotencyKey: "worker-evidence"}, []runner.ValidationEvidence{{Name: "test.png", ContentType: "image/png", Content: pixels.Bytes()}})
+				err = validationclient.New(native).PublishValidationEvidence(t.Context(), issue.WorkItemID, tracker.Mutation{IdempotencyKey: "worker-evidence"}, []runner.ValidationEvidence{{Name: "test.png", ContentType: "image/png", Content: pixels.Bytes()}})
 			case "API":
 				uploaded, err = native.UploadAttachment(t.Context(), bytes.NewReader(pixels.Bytes()), "test.png", "image/png")
 			default:
@@ -796,22 +580,248 @@ type lockProbeStorage struct {
 	blocked      int
 }
 
+type deleteLockProbeStorage struct {
+	attachment.ArchiveStorage
+	locks            *attachmentLocks
+	organization     string
+	deletes          int
+	deleteWriteLocks int
+}
+
+func (s *deleteLockProbeStorage) Delete(ctx context.Context, key string) error {
+	s.deletes++
+	s.locks.mu.Lock()
+	entry := s.locks.entries[attachmentLockKey(s.organization, attachmentNamespaceBlobs)]
+	s.locks.mu.Unlock()
+	if entry != nil {
+		if entry.TryRLock() {
+			entry.RUnlock()
+		} else {
+			s.deleteWriteLocks++
+		}
+	}
+	return s.ArchiveStorage.Delete(ctx, key)
+}
+
+func TestTenantContentDeleteLocking(t *testing.T) {
+	t.Parallel()
+	f := newEntryFixture(t)
+	if err := f.service.closeAllocator(); err != nil {
+		t.Fatal(err)
+	}
+	store := newSpacesFixture(t, false)
+	storage, err := attachment.NewStorage(t.Context(), store.Config(), store.Transport)
+	if err != nil {
+		t.Fatal(err)
+	}
+	probe := &deleteLockProbeStorage{ArchiveStorage: storage.(attachment.ArchiveStorage), locks: &f.service.attachmentLocks, organization: "org_alpha"}
+	f.service.attachments = probe
+	org, err := f.service.readyOrganization(t.Context(), "org_alpha")
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := []byte("tenant content delete payload")
+	ref, compressed, err := attachment.PrepareArchive(org.ID, 1, bytes.NewReader(payload))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.service.tenantContent(t.Context(), org, entryauthority.ContentRequest{Organization: org.ID, Reference: ref, Data: compressed, Write: true}); err != nil {
+		t.Fatalf("write tenant content: %v", err)
+	}
+	if _, err := f.service.tenantContent(t.Context(), org, entryauthority.ContentRequest{Organization: org.ID, Reference: ref, Write: true, Delete: true}); !errors.Is(err, attachment.ErrInvalid) {
+		t.Fatalf("write+delete error = %v; want ErrInvalid", err)
+	}
+	stale := org
+	stale.Generation++
+	if _, err := f.service.tenantContent(t.Context(), stale, entryauthority.ContentRequest{Organization: org.ID, Reference: ref, Delete: true}); !errors.Is(err, attachment.ErrInvalid) {
+		t.Fatalf("stale generation delete error = %v; want ErrInvalid", err)
+	}
+	if _, err := f.service.tenantContent(t.Context(), org, entryauthority.ContentRequest{Organization: org.ID, Reference: ref, Delete: true}); err != nil {
+		t.Fatalf("delete tenant content: %v", err)
+	}
+	if probe.deletes != 1 || probe.deleteWriteLocks != 1 {
+		t.Fatalf("delete lock observations = (deletes=%d, writeLocks=%d); want (1, 1)", probe.deletes, probe.deleteWriteLocks)
+	}
+	if _, err := f.service.tenantContent(t.Context(), org, entryauthority.ContentRequest{Organization: org.ID, Reference: ref}); err == nil {
+		t.Fatal("deleted tenant content remained readable")
+	}
+}
+
 func (s *lockProbeStorage) Walk(ctx context.Context, prefix string, visit func(attachment.Object) error) error {
 	return s.Storage.Walk(ctx, prefix, func(object attachment.Object) error {
 		s.visits++
 		s.locks.mu.Lock()
-		entry := s.locks.entries[s.organization]
-		s.locks.mu.Unlock()
-		if entry != nil {
-			if entry.TryRLock() {
-				entry.RUnlock()
-			} else {
-				s.blocked++
+		for _, ns := range attachmentNamespaces {
+			if entry := s.locks.entries[attachmentLockKey(s.organization, ns)]; entry != nil {
+				if entry.TryRLock() {
+					entry.RUnlock()
+				} else {
+					s.blocked++
+				}
 			}
 		}
+		s.locks.mu.Unlock()
 		if refresh := s.refresh[object.Key]; refresh != nil {
 			refresh()
 		}
 		return visit(object)
+	})
+}
+
+func TestAttachmentLocksNamespaceIsolationPreventsReentrantDeadlock(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name   string
+		writer func(*attachmentLocks, string) func()
+	}{
+		{
+			name: "attachments namespace sweep writer does not deadlock upload calling StoreDetail",
+			writer: func(l *attachmentLocks, org string) func() {
+				return l.lockNamespace(org, attachmentNamespaceAttachments, true)
+			},
+		},
+		{
+			name: "org-wide writer does not deadlock upload calling StoreDetail",
+			writer: func(l *attachmentLocks, org string) func() {
+				return l.lock(org, true)
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var locks attachmentLocks
+			org := "org_example"
+
+			releaseUpload := locks.lockNamespace(org, attachmentNamespaceAttachments, false)
+			uploadReleased := false
+
+			writerAcquired := make(chan struct{})
+			writerDone := make(chan struct{})
+			t.Cleanup(func() {
+				if !uploadReleased {
+					releaseUpload()
+				}
+				<-writerDone
+			})
+			go func() {
+				defer close(writerDone)
+				unlockWriter := tc.writer(&locks, org)
+				close(writerAcquired)
+				unlockWriter()
+			}()
+
+			testenv.WaitUntil(t, t.Context(), func() error {
+				locks.mu.Lock()
+				entry := locks.entries[attachmentLockKey(org, attachmentNamespaceAttachments)]
+				locks.mu.Unlock()
+				if entry == nil {
+					return errors.New("lock entry not yet created")
+				}
+				if entry.TryRLock() {
+					entry.RUnlock()
+					return errors.New("writer not yet queued")
+				}
+				return nil
+			})
+
+			select {
+			case <-writerAcquired:
+				t.Fatal("writer acquired lock while upload reader held attachments namespace")
+			default:
+			}
+
+			blobDone := make(chan struct{})
+			t.Cleanup(func() {
+				if !uploadReleased {
+					uploadReleased = true
+					releaseUpload()
+				}
+				<-blobDone
+			})
+			go func() {
+				defer close(blobDone)
+				releaseBlob := locks.lockNamespace(org, attachmentNamespaceBlobs, false)
+				releaseBlob()
+			}()
+			waitCtx := testenv.WaitContext(t, t.Context())
+			select {
+			case <-blobDone:
+			case <-waitCtx.Done():
+				t.Fatal("StoreDetail blobs namespace lock deadlocked behind queued attachments writer")
+			}
+
+			uploadReleased = true
+			releaseUpload()
+			<-writerDone
+		})
+	}
+	t.Run("archive deletion receipt locks blobs namespace against concurrent blob publication", func(t *testing.T) {
+		var locks attachmentLocks
+		org := "org_example"
+		ns := attachmentDeletionNamespace(attachment.AttachmentDeletionReceipt{
+			Archive: &attachment.ArchiveDeletionTarget{Key: "orgs/org_example/blobs/sha256/aa/bb"},
+		})
+		if ns != attachmentNamespaceBlobs {
+			t.Fatalf("archive deletion namespace = %q, want %q", ns, attachmentNamespaceBlobs)
+		}
+		if got := attachmentDeletionNamespace(attachment.AttachmentDeletionReceipt{ID: "att_1"}); got != attachmentNamespaceAttachments {
+			t.Fatalf("attachment deletion namespace = %q, want %q", got, attachmentNamespaceAttachments)
+		}
+		releaseDelete := locks.lockNamespace(org, ns, true)
+		deleteReleased := false
+		pubAcquired := make(chan struct{})
+		pubDone := make(chan struct{})
+		t.Cleanup(func() {
+			if !deleteReleased {
+				releaseDelete()
+			}
+			<-pubDone
+		})
+		go func() {
+			defer close(pubDone)
+			releasePub := locks.lockNamespace(org, attachmentNamespaceBlobs, false)
+			close(pubAcquired)
+			releasePub()
+		}()
+		testenv.WaitUntil(t, t.Context(), func() error {
+			locks.mu.Lock()
+			entry := locks.entries[attachmentLockKey(org, attachmentNamespaceBlobs)]
+			users := 0
+			if entry != nil {
+				users = entry.users
+			}
+			locks.mu.Unlock()
+			if users < 2 {
+				return errors.New("publisher not yet waiting on blobs namespace lock")
+			}
+			return nil
+		})
+		select {
+		case <-pubAcquired:
+			t.Fatal("blob publication acquired lock while archive deletion held blobs write lock")
+		default:
+		}
+		uploadDone := make(chan struct{})
+		t.Cleanup(func() {
+			if !deleteReleased {
+				deleteReleased = true
+				releaseDelete()
+			}
+			<-uploadDone
+		})
+		go func() {
+			defer close(uploadDone)
+			releaseUpload := locks.lockNamespace(org, attachmentNamespaceAttachments, false)
+			releaseUpload()
+		}()
+		waitCtx := testenv.WaitContext(t, t.Context())
+		select {
+		case <-uploadDone:
+		case <-waitCtx.Done():
+			t.Fatal("attachments upload lock blocked behind archive deletion blobs write lock")
+		}
+		deleteReleased = true
+		releaseDelete()
+		<-pubDone
 	})
 }

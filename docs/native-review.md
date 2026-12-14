@@ -97,24 +97,11 @@ older runners. A runner that records `implementation_review` needs a Hub that
 accepts it, and an SSH worker needs a host that supports the `ReviewVersion` and
 `RecordReview` callbacks.
 
-## Vendored viewer components
+## Viewer assets
 
-Browser assets are vendored into local static assets; the viewer has no
-CDN/runtime package dependency.
-
-| Component | Version | License | Purpose |
-| --- | --- | --- | --- |
-| [diff2html](https://github.com/rtfpessoa/diff2html) | 3.4.56 | MIT | Git/unified-diff parser and renderer |
-| [highlight.js](https://github.com/highlightjs/highlight.js) | 11.12.0 | BSD-3-Clause | Common-language highlighting without autodetection |
-| diff, bundled by diff2html | 8.0.3 | BSD-3-Clause | Intraline dependency; comparison disabled here |
-| @profoundlogic/hogan, bundled by diff2html | 3.0.4 | Apache-2.0 | Fixed renderer templates; no caller-supplied templates |
-
-License notices are retained under `static/vendor/diff2html` and
-`static/vendor/highlight`. Vendored SHA-256 digests:
-
-```text
-a2110a09cee157bd5466da77be02107ac81a0baa2bc1f3fe81aac8183314598e  diff2html.min.js
-8ab71eb09c51f501e5e25157d9cff100e46cc29bcbfc744d0b746d451fca7f53  highlight.min.js
-```
+The hosted web application (`web/conversation`) bundles its diff viewer assets
+into the static conversation app bundle with no CDN/runtime package dependency.
+Third-party license notices are emitted into
+`static/app/conversation/THIRD_PARTY_LICENSES.txt` during the app build.
 
 Patch semantics: [Git diff](https://git-scm.com/docs/git-diff).

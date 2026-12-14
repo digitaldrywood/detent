@@ -12,11 +12,9 @@ import (
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/connector"
-	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/provenance"
 	runpkg "github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/scheduler"
-	"github.com/digitaldrywood/detent/internal/staleness"
 	"github.com/digitaldrywood/detent/internal/store"
 	"github.com/digitaldrywood/detent/internal/workpad"
 )
@@ -48,6 +46,7 @@ func TestTickReconcilesRunningIssueTrackerState(t *testing.T) {
 		name       string
 		tracker    []connector.Issue
 		err        error
+		laneErr    error
 		wantState  string
 		wantTitle  string
 		wantURL    string
@@ -69,6 +68,12 @@ func TestTickReconcilesRunningIssueTrackerState(t *testing.T) {
 			wantTitle:  "Live title",
 			wantURL:    "https://github.com/digitaldrywood/detent/issues/225#live",
 			wantLabels: []string{"bug", "live"},
+		},
+		{
+			name:      "retains previous running issue on canonical lane failure",
+			tracker:   []connector.Issue{{ID: prior.ID, State: "Rework", Title: "Unobserved human move"}},
+			laneErr:   errors.New("canonical lane history unavailable"),
+			wantState: "Todo", wantTitle: prior.Title, wantURL: prior.URL, wantLabels: prior.Labels,
 		},
 		{
 			name:       "retains previous running issue on fetch error",
@@ -104,6 +109,13 @@ func TestTickReconcilesRunningIssueTrackerState(t *testing.T) {
 				logger:    slog.New(slog.NewTextHandler(io.Discard, nil)),
 			}
 
+			if tt.laneErr != nil {
+				priorAt := now.Add(-time.Hour)
+				running := state.Running[prior.ID]
+				running.Issue.StageUpdatedAt = &priorAt
+				state.Running[prior.ID] = running
+				orch.connector = &runningLaneEntryConnector{runningStateConnector: tracker, laneErr: tt.laneErr}
+			}
 			orch.tick(context.Background(), &state, now)
 
 			snapshot := state.Snapshot(now)
@@ -228,10 +240,10 @@ func TestTrackBlockedStatusIssuesResolvesCauseByPrecedence(t *testing.T) {
 				Identifier: "digitaldrywood/detent#1996",
 				State:      blockedStatusState,
 			},
-			runtimeCause:   staleness.ReasonBlockedOutsideDetent,
+			runtimeCause:   reasonBlockedOutsideDetent,
 			recoveryAction: "hold",
 			recoveryReason: "no_recovery_predicate",
-			wantReason:     staleness.ReasonBlockedOutsideDetent,
+			wantReason:     reasonBlockedOutsideDetent,
 			wantOldAbsent:  true,
 		},
 		{
@@ -383,126 +395,6 @@ func TestTrackBlockedStatusIssuesResolvesCauseByPrecedence(t *testing.T) {
 			}
 			if tt.wantOldAbsent && strings.Contains(got[0].Error, "cause unrecorded") {
 				t.Fatalf("rendered blocked card reason = %q, want recorded cause", got[0].Error)
-			}
-		})
-	}
-}
-
-func TestReconcileRunningIssuesRevokesIneligibleMerge(t *testing.T) {
-	t.Parallel()
-
-	now := time.Date(2026, 7, 18, 10, 0, 0, 0, time.UTC)
-	base := connector.Issue{
-		ID:         "issue-merge-revoked",
-		Identifier: "digitaldrywood/detent#1434",
-		State:      "Merging",
-		Labels:     []string{"Ready to Merge"},
-		PullRequest: &connector.PullRequest{
-			Number: 1435,
-			State:  "OPEN",
-			Labels: []string{"Ready to Merge"},
-		},
-	}
-	tests := []struct {
-		name     string
-		tracker  connector.Issue
-		hydrated *connector.Issue
-		reason   string
-	}{
-		{
-			name: "board state changed",
-			tracker: func() connector.Issue {
-				issue := cloneIssue(base)
-				issue.State = "Blocked"
-				return issue
-			}(),
-			reason: mergeRevocationStateChanged,
-		},
-		{
-			name: "approval label removed",
-			tracker: func() connector.Issue {
-				issue := cloneIssue(base)
-				issue.Labels = []string{"bug"}
-				return issue
-			}(),
-			reason: mergeRevocationApprovalLabelRemoved,
-		},
-		{
-			name:    "pull request converted to draft",
-			tracker: cloneIssue(base),
-			hydrated: func() *connector.Issue {
-				issue := cloneIssue(base)
-				issue.PullRequest.Draft = true
-				return &issue
-			}(),
-			reason: mergeRevocationDraftPullRequest,
-		},
-		{
-			name:    "CI trigger label removed from pull request",
-			tracker: cloneIssue(base),
-			hydrated: func() *connector.Issue {
-				issue := cloneIssue(base)
-				issue.PullRequest.Labels = []string{}
-				return &issue
-			}(),
-			reason: mergeRevocationCITriggerLabelRemoved,
-		},
-		{
-			name:    "pull request closed",
-			tracker: cloneIssue(base),
-			hydrated: func() *connector.Issue {
-				issue := cloneIssue(base)
-				issue.PullRequest.State = "CLOSED"
-				return &issue
-			}(),
-			reason: mergeRevocationPullRequestNotOpen,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-
-			runCtx, stop := context.WithCancelCause(context.Background())
-			cfg := normalizeConfig(Config{
-				PollInterval:        time.Minute,
-				MaxConcurrentAgents: 1,
-				AutoPromote: AutoPromoteConfig{Gate: gate.Config{
-					Kind:           gate.KindHumanReview,
-					ApprovalLabel:  "Ready to Merge",
-					CITriggerLabel: "Ready to Merge",
-				}},
-				ActiveStates:   []string{"Todo", "In Progress", "Rework", "Merging"},
-				TerminalStates: []string{"Done", "Cancelled"},
-			})
-			state := newState(cfg)
-			state.Running[base.ID] = Running{Issue: cloneIssue(base), stop: stop}
-			state.Claimed[base.ID] = Claimed{Issue: cloneIssue(base)}
-			tracker := &runningStateConnector{issues: []connector.Issue{tt.tracker}, hydratedIssue: tt.hydrated}
-			orch := &Orchestrator{
-				cfg:       cfg,
-				connector: tracker,
-				logger:    slog.New(slog.NewTextHandler(io.Discard, nil)),
-			}
-
-			orch.reconcileRunningIssues(t.Context(), &state, now)
-			if tt.reason == mergeRevocationStateChanged {
-				if context.Cause(runCtx) != nil {
-					t.Fatal("lane change stopped merge worker")
-				}
-				return
-			}
-
-			select {
-			case <-runCtx.Done():
-			default:
-				t.Fatal("merge worker context remains active after eligibility was revoked")
-			}
-			if !errors.Is(context.Cause(runCtx), runpkg.ErrMergeRevoked) {
-				t.Fatalf("context cause = %v, want ErrMergeRevoked", context.Cause(runCtx))
-			}
-			if got := orch.pendingMergeRevocations[base.ID].reason; got != tt.reason {
-				t.Fatalf("revocation reason = %q, want %q", got, tt.reason)
 			}
 		})
 	}
@@ -724,8 +616,8 @@ func TestTickCancelledRunningIssueAuditsWorkspaceCleanupAndReleasesLease(t *test
 	default:
 		t.Fatal("running context was not cancelled")
 	}
-	if !tracker.hasSetField(issue.ID, "Lease", "") {
-		t.Fatalf("SetField(%q, Lease, empty) not recorded; calls = %#v", issue.ID, tracker.setFieldCalls)
+	if tracker.hasSetField(issue.ID, "Lease", "") {
+		t.Fatalf("cancellation cleared the tracker lease: %#v", tracker.setFieldCalls)
 	}
 	if len(reaper.issues) != 1 || reaper.issues[0].ID != issue.ID {
 		t.Fatalf("reaped issues = %#v, want cancelled issue", reaper.issues)
@@ -1212,7 +1104,9 @@ func TestTerminalCompletedAtUsesTerminalConditionTimestamp(t *testing.T) {
 func TestMergeIssueTrackerFieldsDistinguishesMissingAndEmptyMetadata(t *testing.T) {
 	t.Parallel()
 
+	stageAt := time.Date(2026, 11, 1, 12, 0, 0, 0, time.UTC)
 	current := connector.Issue{
+		State: "Human Review", StageUpdatedAt: &stageAt, StageUpdatedActor: connector.IssueActor{Kind: "human", Login: "example-user"},
 		ID:            "issue-running",
 		Assignees:     []string{"worker-1"},
 		Fields:        map[string]string{"Status": "Todo"},
@@ -1222,10 +1116,11 @@ func TestMergeIssueTrackerFieldsDistinguishesMissingAndEmptyMetadata(t *testing.
 	}
 
 	tests := []struct {
-		name          string
-		refreshed     connector.Issue
-		wantAssignees []string
-		wantFields    map[string]string
+		name             string
+		refreshed        connector.Issue
+		wantAssignees    []string
+		wantFields       map[string]string
+		wantStageCleared bool
 	}{
 		{
 			name:          "missing metadata preserves current values",
@@ -1240,17 +1135,20 @@ func TestMergeIssueTrackerFieldsDistinguishesMissingAndEmptyMetadata(t *testing.
 			wantFields:    map[string]string{},
 		},
 		{
-			name:          "interrupted native attempt clears earlier disposition",
-			refreshed:     connector.Issue{ID: current.ID, Metadata: map[string]string{"hub_profile": "native", "hub_revision": "6"}},
-			wantAssignees: []string{"worker-1"},
-			wantFields:    map[string]string{"Status": "Todo"},
+			name:             "interrupted native attempt clears earlier disposition",
+			wantStageCleared: true,
+			refreshed:        connector.Issue{ID: current.ID, Metadata: map[string]string{"hub_profile": "native", "hub_revision": "6"}},
+			wantAssignees:    []string{"worker-1"},
+			wantFields:       map[string]string{"Status": "Todo"},
 		},
 		{
-			name:          "new native attempt replaces earlier disposition",
-			refreshed:     connector.Issue{ID: current.ID, Metadata: map[string]string{"hub_profile": "native", "hub_revision": "7", "hub_disposition_attempt_id": "new-attempt", "hub_disposition_return_state": "Rework"}, WorkpadSignal: &workpad.Signal{Source: workpad.SourceStructured, Status: workpad.StatusBlocked, ReasonCode: "permission_wait"}, BlockerReason: "operator approval"},
-			wantAssignees: []string{"worker-1"},
-			wantFields:    map[string]string{"Status": "Todo"},
+			name:             "new native attempt replaces earlier disposition",
+			wantStageCleared: true,
+			refreshed:        connector.Issue{ID: current.ID, Metadata: map[string]string{"hub_profile": "native", "hub_revision": "7", "hub_disposition_attempt_id": "new-attempt", "hub_disposition_return_state": "Rework"}, WorkpadSignal: &workpad.Signal{Source: workpad.SourceStructured, Status: workpad.StatusBlocked, ReasonCode: "permission_wait"}, BlockerReason: "operator approval"},
+			wantAssignees:    []string{"worker-1"},
+			wantFields:       map[string]string{"Status": "Todo"},
 		},
+		{name: "changed state drops obsolete stage hint", refreshed: connector.Issue{ID: current.ID, State: "Rework"}, wantAssignees: []string{"worker-1"}, wantFields: map[string]string{"Status": "Todo"}, wantStageCleared: true},
 	}
 
 	for _, tt := range tests {
@@ -1258,6 +1156,13 @@ func TestMergeIssueTrackerFieldsDistinguishesMissingAndEmptyMetadata(t *testing.
 			t.Parallel()
 
 			got := mergeIssueTrackerFields(current, tt.refreshed)
+			if tt.wantStageCleared {
+				if got.StageUpdatedAt != nil || got.StageUpdatedActor != (connector.IssueActor{}) {
+					t.Fatalf("fresh lane inherited obsolete stage evidence: %+v", got)
+				}
+			} else if got.StageUpdatedAt == nil || !got.StageUpdatedAt.Equal(stageAt) || got.StageUpdatedActor != current.StageUpdatedActor {
+				t.Fatalf("unchanged lane lost its stage evidence: %+v", got)
+			}
 			if tt.refreshed.Metadata["hub_profile"] == "native" {
 				if !reflect.DeepEqual(got.WorkpadSignal, workpad.CloneSignal(tt.refreshed.WorkpadSignal)) || !reflect.DeepEqual(got.Metadata, tt.refreshed.Metadata) || got.BlockerReason != tt.refreshed.BlockerReason {
 					t.Fatalf("fresh native snapshot inherited blocked disposition: %+v", got)
@@ -1315,6 +1220,15 @@ func TestMergeIssueTrackerFieldsUpdatesMappedPriorityName(t *testing.T) {
 
 func reconcilePriorityPointer(value int) *int {
 	return &value
+}
+
+type runningLaneEntryConnector struct {
+	*runningStateConnector
+	laneErr error
+}
+
+func (c *runningLaneEntryConnector) CurrentLaneEntry(context.Context, connector.Issue) (connector.IssueStateTransition, bool, error) {
+	return connector.IssueStateTransition{}, false, c.laneErr
 }
 
 type runningStateConnector struct {
@@ -1524,5 +1438,17 @@ func TestClearBlockedStatusIssueFollowsTrackerLane(t *testing.T) {
 				t.Fatalf("held = %t, want %t", held, test.wantHeld)
 			}
 		})
+	}
+}
+
+func TestCloneIssueHeadCommitEvidence(t *testing.T) {
+	t.Parallel()
+	at := time.Date(2026, 9, 14, 12, 0, 0, 0, time.UTC)
+	issue := connector.Issue{PRHeadCommittedAt: &at, PullRequest: &connector.PullRequest{HeadCommittedAt: &at}}
+	cloned := cloneIssue(issue)
+	*cloned.PRHeadCommittedAt = at.Add(time.Hour)
+	*cloned.PullRequest.HeadCommittedAt = at.Add(2 * time.Hour)
+	if !issue.PRHeadCommittedAt.Equal(at) || !issue.PullRequest.HeadCommittedAt.Equal(at) {
+		t.Fatal("clone shares head-commit evidence")
 	}
 }

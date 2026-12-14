@@ -2,12 +2,9 @@ package hubserver
 
 import (
 	"context"
-	"database/sql"
-	"database/sql/driver"
 	"encoding/json"
 	"errors"
 	"net/http"
-	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -15,12 +12,69 @@ import (
 	"testing"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/apikey"
+	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
+	"github.com/digitaldrywood/detent/internal/hubserver/postgres"
+	"github.com/digitaldrywood/detent/internal/hubserver/searchstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/viewstore"
 	"github.com/digitaldrywood/detent/internal/issueorigin"
 	"github.com/digitaldrywood/detent/internal/operatortool"
+	"github.com/digitaldrywood/detent/internal/tenantauth"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
+func projectNativeItemPages(t *testing.T, service *Service, organization tracker.OrganizationID) {
+	t.Helper()
+	if service.config.Hosted == nil {
+		original := service.localOrganization
+		service.localOrganization = string(organization)
+		defer func() { service.localOrganization = original }()
+	}
+	repository := service.config.TenantRepository
+	if wrapped, ok := repository.(*nativeBrowserPathRepository); ok {
+		repository = wrapped.delegate
+	}
+	for range 512 {
+		service.maintainNativeBoard(t.Context())
+		var progressed bool
+		err := repository.ReadTenant(t.Context(), organization, corestore.Background, func(r tenantstore.Reader) error {
+			_, err := r.(viewstore.WorkItemPageReader).NextWorkItemPageCandidate(t.Context())
+			if errors.Is(err, corestore.ErrNotFound) {
+				progressed = true
+				return nil
+			}
+			return err
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if progressed {
+			complete := true
+			err = repository.WriteTenant(t.Context(), organization, corestore.Background, func(w tenantstore.Writer) error {
+				backfiller, ok := w.(viewstore.WorkItemPageBackfiller)
+				if !ok {
+					return nil
+				}
+				var err error
+				complete, err = backfiller.BackfillWorkItemPages(t.Context())
+				return err
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if complete {
+				return
+			}
+		}
+	}
+	t.Fatal("page projection fixture did not finish")
+}
+
 func TestNativeDuplicateFiling(t *testing.T) {
+	t.Parallel()
 	for _, test := range []struct {
 		name       string
 		enabled    bool
@@ -39,41 +93,45 @@ func TestNativeDuplicateFiling(t *testing.T) {
 		{"disabled", false, "Runner checkout deadlocks", "Checkout hangs during repository association", 0, false, false, "Todo", false},
 		{"recent closed", true, "Runner checkout deadlocks", "Separate observed details", 29, true, false, "Todo", false},
 		{"old closed", true, "Runner checkout deadlocks", "Separate observed details", 31, false, false, "Todo", false},
-		{"recent archived", true, "Runner checkout deadlocks", "Separate observed details", 29, true, true, "Todo", false},
-		{"recent archived body", true, "A different symptom", "Checkout hangs during repository association", 29, true, true, "Todo", false},
+		{"recent archived", true, "Runner checkout deadlocks", "Separate observed details", 29, false, true, "Todo", false},
+		{"recent archived body", true, "A different symptom", "Checkout hangs during repository association", 29, false, true, "Todo", false},
 		{"unlinked Triage", true, "Runner checkout deadlocks", "Separate observed details", 0, false, false, "Triage", false},
 		{"post-commit failure", true, "Runner checkout deadlocks", "Separate observed details", 0, true, false, "Todo", true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			now := time.Date(2026, 10, 13, 18, 0, 0, 0, time.UTC).AddDate(0, 0, -test.closedDays)
-			service := openTestService(t, Config{DatabasePath: filepath.Join(t.TempDir(), "hub.db"), now: func() time.Time { return now }})
+			service := newClockedPostgresNativeService(t, Config{Clock: func() time.Time { return now }})
 			f := newNativeFixture(t, service, "", "duplicates")
 			first := f.create(t, "Runner checkout deadlocks")
-			if _, err := f.service.database.db.ExecContext(t.Context(), "UPDATE issues SET body = ? WHERE native_id = ?", "Checkout hangs during repository association"+issueContractTestSections, first.WorkItemID); err != nil {
-				t.Fatal(err)
-			}
+			body := "Checkout hangs during repository association" + issueContractTestSections
+			response := performHubAPIRequest(t, f.service, http.MethodPatch, f.base+"/work-items/"+string(first.WorkItemID), f.token, tracker.UpdateIssue{Mutation: tracker.Mutation{IdempotencyKey: "candidate-body"}, ExpectedRevision: first.Revision, Body: &body})
+			requireNativeStatus(t, response, http.StatusOK)
+			decodeHubResponse(t, response, &first)
 			foreign := newNativeFixture(t, f.service, f.project.OrganizationID, "foreign")
 			foreign.create(t, test.title)
-			if _, err := f.service.database.db.ExecContext(t.Context(), "UPDATE projects SET duplicate_challenge = ? WHERE id = ?", test.enabled, f.project.ID); err != nil {
-				t.Fatal(err)
-			}
+			setNativeDuplicateChallengeFixture(t, f, test.enabled)
 			if test.closedDays != 0 {
 				response := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/work-items/"+string(first.WorkItemID)+"/workflow", f.token, tracker.Transition{Mutation: tracker.Mutation{IdempotencyKey: "close"}, ExpectedRevision: first.Revision, State: "Done", Reason: "user_requested"})
 				requireNativeStatus(t, response, http.StatusOK)
+				decodeHubResponse(t, response, &first)
 				now = now.AddDate(0, 0, test.closedDays)
 			}
 			if test.archived {
-				if _, err := f.service.database.db.ExecContext(t.Context(), "UPDATE issues SET archived=1 WHERE native_id=?", first.WorkItemID); err != nil {
-					t.Fatal(err)
-				}
+				response := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/work-items/"+string(first.WorkItemID)+"/archive", f.token, archiveRequest(first, "archive-candidate"))
+				requireNativeStatus(t, response, http.StatusOK)
+				decodeHubResponse(t, response, &first)
 			}
+			projectNativeItemPages(t, f.service, f.project.OrganizationID)
 			request := tracker.CreateIssue{Mutation: tracker.Mutation{IdempotencyKey: "filing"}, Title: test.title, Body: test.body + issueContractTestSections, State: test.state}
 			searchTrace := installNativeBrowserPathFault(t, f.service)
 			searchTrace.observe.Store(true)
-			response := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/work-items", f.token, request)
+			response = performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/work-items", f.token, request)
 			searchTrace.observe.Store(false)
 			if !test.enabled && (searchTrace.readerSearches.Load() != 0 || searchTrace.writerSearches.Load() != 0) {
 				t.Fatalf("disabled challenge searched: reader=%d writer=%d", searchTrace.readerSearches.Load(), searchTrace.writerSearches.Load())
+			}
+			if test.enabled && test.challenge && searchTrace.readerSearches.Load()+searchTrace.writerSearches.Load() == 0 {
+				t.Fatal("enabled challenge did not exercise the PostgreSQL search tracer")
 			}
 			wantStatus := http.StatusOK
 			if test.challenge {
@@ -82,7 +140,7 @@ func TestNativeDuplicateFiling(t *testing.T) {
 			if test.state == "Triage" {
 				requireNativeStatus(t, response, http.StatusUnprocessableEntity)
 				var refusal struct {
-					apiErrorResponse
+					hubapi.APIErrorResponse
 					duplicateChallenge
 				}
 				decodeHubResponse(t, response, &refusal)
@@ -90,10 +148,10 @@ func TestNativeDuplicateFiling(t *testing.T) {
 					t.Fatalf("lane refusal=%s", response.Body.String())
 				}
 				var issues, challenges int
-				if err := f.service.database.db.QueryRowContext(t.Context(), "SELECT count(*) FROM issues WHERE project_id=?", f.project.ID).Scan(&issues); err != nil {
+				if err := conversationTestAdmin(t, f.service).QueryRowContext(t.Context(), "SELECT count(*) FROM issues WHERE organization_id=$1 AND project_id=$2", f.project.OrganizationID, f.project.ID).Scan(&issues); err != nil {
 					t.Fatal(err)
 				}
-				if err := f.service.database.db.QueryRowContext(t.Context(), "SELECT count(*) FROM native_duplicate_challenges WHERE project_id=?", f.project.ID).Scan(&challenges); err != nil {
+				if err := conversationTestAdmin(t, f.service).QueryRowContext(t.Context(), "SELECT count(*) FROM native_duplicate_challenges WHERE organization_id=$1 AND project_id=$2", f.project.OrganizationID, f.project.ID).Scan(&challenges); err != nil {
 					t.Fatal(err)
 				}
 				if issues != 1 || challenges != 0 {
@@ -105,7 +163,7 @@ func TestNativeDuplicateFiling(t *testing.T) {
 			var challenge duplicateChallenge
 			decodeHubResponse(t, response, &challenge)
 			if test.challenge {
-				var failure apiErrorResponse
+				var failure hubapi.APIErrorResponse
 				decodeHubResponse(t, response, &failure)
 				if failure.Code != "possible_duplicates" || failure.Message == "" {
 					t.Fatalf("challenge omitted API error contract: %s", response.Body.String())
@@ -115,7 +173,7 @@ func TestNativeDuplicateFiling(t *testing.T) {
 				t.Fatalf("challenge = %s", response.Body.String())
 			}
 			var count int
-			if err := f.service.database.db.QueryRowContext(t.Context(), "SELECT count(*) FROM issues WHERE project_id = ?", f.project.ID).Scan(&count); err != nil {
+			if err := conversationTestAdmin(t, f.service).QueryRowContext(t.Context(), "SELECT count(*) FROM issues WHERE organization_id=$1 AND project_id=$2", f.project.OrganizationID, f.project.ID).Scan(&count); err != nil {
 				t.Fatal(err)
 			}
 			if !test.challenge {
@@ -154,11 +212,11 @@ func TestNativeDuplicateFiling(t *testing.T) {
 				t.Fatal("confirmation replay changed")
 			}
 			if fault != nil {
-				if fault.failures.Load() != 2 || !slices.Contains(created.OmittedFields, "web_url") {
-					t.Fatalf("post-commit failure was not disclosed: failures=%d response=%s", fault.failures.Load(), response.Body.String())
+				if fault.failures.Load() != 0 || slices.Contains(created.OmittedFields, "web_url") {
+					t.Fatalf("receipt performed a late browser path read: failures=%d response=%s", fault.failures.Load(), response.Body.String())
 				}
 				fault.enabled.Store(false)
-				if err := f.service.database.reader.QueryRowContext(t.Context(), "SELECT count(*) FROM issues WHERE project_id=?", f.project.ID).Scan(&count); err != nil || count != 2 {
+				if err := conversationTestAdmin(t, f.service).QueryRowContext(t.Context(), "SELECT count(*) FROM issues WHERE organization_id=$1 AND project_id=$2", f.project.OrganizationID, f.project.ID).Scan(&count); err != nil || count != 2 {
 					t.Fatalf("confirmation or replay duplicated item: count=%d err=%v", count, err)
 				}
 			}
@@ -167,7 +225,7 @@ func TestNativeDuplicateFiling(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			reader := operatorWorkReads{service: f.service, scope: nativeScope{organization: f.project.OrganizationID, project: f.project.ID, credential: credential}}
+			reader := operatorWorkReads{service: f.service, scope: hubscope.NativeScope{Organization: f.project.OrganizationID, Project: f.project.ID, Credential: credential}}
 			for _, pair := range [][2]tracker.NativeWorkItemID{{first.WorkItemID, created.WorkItemID}, {created.WorkItemID, first.WorkItemID}} {
 				result, err := reader.ReadWork(ctx, operatortool.WorkRelationships, operatortool.WorkReadRequest{ProjectID: string(f.project.ID), Reference: string(pair[0])})
 				if err != nil {
@@ -182,8 +240,8 @@ func TestNativeDuplicateFiling(t *testing.T) {
 				if err := json.Unmarshal(result.Content, &envelope); err != nil {
 					t.Fatal(err)
 				}
-				if len(envelope.Data.Related) != 1 || envelope.Data.Related[0].ID != pair[1] || len(envelope.Data.Dependencies) != 0 {
-					t.Fatalf("relationships not symmetric: %s", result.Content)
+				if len(envelope.Data.Related) != 0 || len(envelope.Data.Dependencies) != 0 {
+					t.Fatalf("dismissing challenge created unexpected relationships: %s", result.Content)
 				}
 			}
 		})
@@ -191,6 +249,7 @@ func TestNativeDuplicateFiling(t *testing.T) {
 }
 
 func TestNativeDuplicateConfirmationRefusals(t *testing.T) {
+	t.Parallel()
 	f := newNativeFixture(t, nil, "", "token-binding")
 	first := f.create(t, "Runner checkout deadlocks")
 	other := newNativeFixture(t, f.service, f.project.OrganizationID, "other-project")
@@ -199,9 +258,8 @@ func TestNativeDuplicateConfirmationRefusals(t *testing.T) {
 		t.Fatal(err)
 	}
 	requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, "/api/v2/tokens/"+credential.ID+"/grants", testHubAdminToken, map[string]any{"organization_id": f.project.OrganizationID, "project_id": other.project.ID}), http.StatusNoContent)
-	if _, err := f.service.database.db.ExecContext(t.Context(), "UPDATE projects SET duplicate_challenge = 1 WHERE id = ?", f.project.ID); err != nil {
-		t.Fatal(err)
-	}
+	setNativeDuplicateChallengeFixture(t, f, true)
+	projectNativeItemPages(t, f.service, f.project.OrganizationID)
 	request := tracker.CreateIssue{Mutation: tracker.Mutation{IdempotencyKey: "bound"}, Title: first.Title, Body: "Independent description" + issueContractTestSections, State: "Todo"}
 	response := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/work-items", f.token, request)
 	requireNativeStatus(t, response, http.StatusConflict)
@@ -209,7 +267,7 @@ func TestNativeDuplicateConfirmationRefusals(t *testing.T) {
 	decodeHubResponse(t, response, &challenge)
 	request.ChallengeToken = challenge.ChallengeToken
 	request.NotDuplicateOf = []int{first.Number}
-	for _, test := range []string{"title", "body", "request id", "principal", "project", "forged", "unlisted", "duplicate numbers"} {
+	for _, test := range []string{"title", "body", "request id", "principal", "project", "forged", "unlisted", "duplicate numbers", "unlisted related", "duplicate related"} {
 		t.Run(test, func(t *testing.T) {
 			r := request
 			base, token := f.base, f.token
@@ -230,15 +288,24 @@ func TestNativeDuplicateConfirmationRefusals(t *testing.T) {
 				r.NotDuplicateOf = []int{999}
 			case "duplicate numbers":
 				r.NotDuplicateOf = []int{first.Number, first.Number}
+			case "unlisted related":
+				r.RelatedTo = []int{999}
+			case "duplicate related":
+				r.RelatedTo = []int{first.Number, first.Number}
 			}
 			response := performHubAPIRequest(t, f.service, http.MethodPost, base+"/work-items", token, r)
-			requireNativeStatus(t, response, http.StatusUnprocessableEntity)
+			if test == "unlisted" || test == "duplicate numbers" || test == "unlisted related" || test == "duplicate related" {
+				requireNativeStatus(t, response, http.StatusUnprocessableEntity)
+				return
+			}
+			requireNativeCode(t, response, http.StatusGone, "idempotency_expired")
 		})
 	}
 	response = performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/work-items", f.token, request)
 	requireNativeStatus(t, response, http.StatusOK)
 	request.IdempotencyKey = "reuse"
-	requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/work-items", f.token, request), http.StatusUnprocessableEntity)
+	requireNativeCode(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/work-items", f.token, request), http.StatusGone, "idempotency_expired")
+	projectNativeItemPages(t, f.service, f.project.OrganizationID)
 	request.IdempotencyKey = "second-challenge"
 	request.ChallengeToken, request.NotDuplicateOf = "", nil
 	response = performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/work-items", f.token, request)
@@ -251,7 +318,7 @@ func TestNativeDuplicateConfirmationRefusals(t *testing.T) {
 	request.ChallengeToken, request.NotDuplicateOf = second.ChallengeToken, []int{first.Number}
 	requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/work-items", f.token, request), http.StatusOK)
 	var count int
-	if err := f.service.database.db.QueryRowContext(t.Context(), "SELECT count(*) FROM issues WHERE project_id = ?", f.project.ID).Scan(&count); err != nil {
+	if err := conversationTestAdmin(t, f.service).QueryRowContext(t.Context(), "SELECT count(*) FROM issues WHERE organization_id=$1 AND project_id=$2", f.project.OrganizationID, f.project.ID).Scan(&count); err != nil {
 		t.Fatal(err)
 	}
 	if count != 3 {
@@ -260,6 +327,7 @@ func TestNativeDuplicateConfirmationRefusals(t *testing.T) {
 }
 
 func TestNativeDuplicateChallengeLifetime(t *testing.T) {
+	t.Parallel()
 	for _, test := range []struct {
 		name string
 		age  time.Duration
@@ -267,17 +335,16 @@ func TestNativeDuplicateChallengeLifetime(t *testing.T) {
 	}{
 		{"fresh", 0, http.StatusOK},
 		{"before expiry", time.Hour - time.Second, http.StatusOK},
-		{"expiry boundary", time.Hour, http.StatusUnprocessableEntity},
-		{"expired", time.Hour + time.Second, http.StatusUnprocessableEntity},
+		{"expiry boundary", time.Hour, http.StatusGone},
+		{"expired", time.Hour + time.Second, http.StatusGone},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			now := time.Date(2026, 10, 13, 18, 0, 0, 0, time.UTC)
-			service := openTestService(t, Config{DatabasePath: filepath.Join(t.TempDir(), "hub.db"), now: func() time.Time { return now }})
+			service := newClockedPostgresNativeService(t, Config{Clock: func() time.Time { return now }})
 			f := newNativeFixture(t, service, "", "lifetime")
 			first := f.create(t, "Runner checkout deadlocks")
-			if _, err := service.database.db.ExecContext(t.Context(), "UPDATE projects SET duplicate_challenge=1 WHERE id=?", f.project.ID); err != nil {
-				t.Fatal(err)
-			}
+			setNativeDuplicateChallengeFixture(t, f, true)
+			projectNativeItemPages(t, f.service, f.project.OrganizationID)
 			request := tracker.CreateIssue{Mutation: tracker.Mutation{IdempotencyKey: "lifetime"}, Title: first.Title, Body: "Independent description" + issueContractTestSections, State: "Todo"}
 			response := performHubAPIRequest(t, service, http.MethodPost, f.base+"/work-items", f.token, request)
 			var challenge duplicateChallenge
@@ -290,7 +357,7 @@ func TestNativeDuplicateChallengeLifetime(t *testing.T) {
 			response = performHubAPIRequest(t, service, http.MethodPost, f.base+"/work-items", f.token, request)
 			requireNativeStatus(t, response, test.want)
 			var count int
-			if err := service.database.db.QueryRowContext(t.Context(), "SELECT count(*) FROM issues WHERE project_id=?", f.project.ID).Scan(&count); err != nil {
+			if err := conversationTestAdmin(t, service).QueryRowContext(t.Context(), "SELECT count(*) FROM issues WHERE organization_id=$1 AND project_id=$2", f.project.OrganizationID, f.project.ID).Scan(&count); err != nil {
 				t.Fatal(err)
 			}
 			wantCount := 1
@@ -301,14 +368,14 @@ func TestNativeDuplicateChallengeLifetime(t *testing.T) {
 				t.Fatalf("issue count=%d, want %d", count, wantCount)
 			}
 			if test.want == http.StatusOK {
-				if err := service.database.db.QueryRowContext(t.Context(), "SELECT count(*) FROM native_duplicate_challenges WHERE token=?", challenge.ChallengeToken).Scan(&count); err != nil || count != 0 {
+				if err := conversationTestAdmin(t, service).QueryRowContext(t.Context(), "SELECT count(*) FROM native_duplicate_challenges WHERE organization_id=$1 AND token=$2", f.project.OrganizationID, challenge.ChallengeToken).Scan(&count); err != nil || count != 0 {
 					t.Fatalf("consumed challenge retained: %d, %v", count, err)
 				}
 			}
 			if err := service.maintainNativeRetention(t.Context(), now); err != nil {
 				t.Fatal(err)
 			}
-			if err := service.database.db.QueryRowContext(t.Context(), "SELECT count(*) FROM native_duplicate_challenges WHERE token=?", challenge.ChallengeToken).Scan(&count); err != nil || count != 0 {
+			if err := conversationTestAdmin(t, service).QueryRowContext(t.Context(), "SELECT count(*) FROM native_duplicate_challenges WHERE organization_id=$1 AND token=$2", f.project.OrganizationID, challenge.ChallengeToken).Scan(&count); err != nil || count != 0 {
 				t.Fatalf("challenge survived cleanup: %d, %v", count, err)
 			}
 			if test.want == http.StatusOK {
@@ -324,6 +391,7 @@ func TestNativeDuplicateChallengeLifetime(t *testing.T) {
 }
 
 func TestNativeDuplicateChallengeSettings(t *testing.T) {
+	t.Parallel()
 	f := newNativeFixture(t, nil, "", "settings")
 	response := performHubAPIRequest(t, f.service, http.MethodPost, "/api/v2/organizations/"+string(f.project.OrganizationID)+"/projects", testHubAdminToken, map[string]any{"idempotency_key": "default-setting", "name": "Default duplicate setting", "states": nativeFixtureStates()})
 	requireNativeStatus(t, response, http.StatusOK)
@@ -363,98 +431,174 @@ func TestNativeDuplicateChallengeSettings(t *testing.T) {
 
 type nativeBrowserPathFault struct {
 	observe        atomic.Bool
-	statements     atomic.Int64
 	readerSearches atomic.Int64
 	writerSearches atomic.Int64
 	enabled        atomic.Bool
 	failures       atomic.Int64
 }
 
-type nativeBrowserPathConnector struct {
-	timedConnector
+type nativeDuplicateRecheckKey struct{}
+
+type nativeBrowserPathRepository struct {
+	*postgres.Repository
+	delegate    tenantstore.Repository
+	fault       *nativeBrowserPathFault
+	beforeWrite func()
+	writes      atomic.Int64
+}
+
+type nativeBrowserPathAuthorityRepository struct {
+	*nativeBrowserPathRepository
+	authority tenantauth.Reader
+}
+
+func (r *nativeBrowserPathAuthorityRepository) ReadTenantAuthority(ctx context.Context, input tenantauth.RequestIdentity) (tenantauth.Scope, error) {
+	return r.authority.ReadTenantAuthority(ctx, input)
+}
+
+func (r *nativeBrowserPathRepository) ReadRequest(ctx context.Context, organization tracker.OrganizationID, run func(context.Context) error) error {
+	return r.delegate.(tenantstore.RequestReader).ReadRequest(ctx, organization, run)
+}
+
+func (r *nativeBrowserPathRepository) ReadTenantSnapshot(ctx context.Context, organization tracker.OrganizationID, workload corestore.Workload, read func(tenantstore.Reader) error) error {
+	return r.delegate.(tenantstore.SnapshotRepository).ReadTenantSnapshot(ctx, organization, workload, func(reader tenantstore.Reader) error {
+		return read(&nativeBrowserPathReader{Reader: reader, WorkItemRelationshipBatchReader: reader.(tenantstore.WorkItemRelationshipBatchReader), DuplicateChallengeReader: reader.(corestore.DuplicateChallengeReader), DuplicateSourceReader: reader.(searchstore.DuplicateSourceReader), fault: r.fault})
+	})
+}
+
+type nativeBrowserPathReader struct {
+	tenantstore.Reader
+	tenantstore.WorkItemRelationshipBatchReader
+	corestore.DuplicateChallengeReader
+	searchstore.DuplicateSourceReader
+	fault       *nativeBrowserPathFault
+	sawWorkItem bool
+}
+
+func (r *nativeBrowserPathReader) WorkItem(ctx context.Context, project tracker.ProjectID, item tracker.NativeWorkItemID) (corestore.WorkItem, error) {
+	value, err := r.Reader.WorkItem(ctx, project, item)
+	r.sawWorkItem = err == nil
+	return value, err
+}
+
+func (r *nativeBrowserPathReader) WorkItemByNativeID(ctx context.Context, item tracker.NativeWorkItemID) (corestore.WorkItem, error) {
+	value, err := r.Reader.WorkItemByNativeID(ctx, item)
+	r.sawWorkItem = err == nil
+	return value, err
+}
+
+func (r *nativeBrowserPathReader) Project(ctx context.Context, project tracker.ProjectID) (corestore.Project, error) {
+	if r.sawWorkItem && r.fault.enabled.Load() {
+		r.fault.failures.Add(1)
+		return corestore.Project{}, errors.New("injected browser path read failure")
+	}
+	return r.Reader.Project(ctx, project)
+}
+
+func (f *nativeBrowserPathFault) queryContext(ctx context.Context, writer bool) context.Context {
+	return postgres.WithTransactionTiming(ctx, nil, func(_ time.Time, statement string) {
+		if f.observe.Load() && strings.Contains(statement, "native_work_item_pages") {
+			if writer {
+				f.writerSearches.Add(1)
+			} else {
+				f.readerSearches.Add(1)
+			}
+		}
+	})
+}
+
+func (r *nativeBrowserPathReader) DuplicateSources(ctx context.Context, query searchstore.DuplicateSourceQuery) (searchstore.DuplicateSourcePage, error) {
+	return r.DuplicateSourceReader.DuplicateSources(r.fault.queryContext(ctx, false), query)
+}
+
+type nativeBrowserPathWriter struct {
+	tenantstore.Writer
+	tenantstore.WorkItemRelationshipBatchReader
+	corestore.DuplicateChallengeWriter
+	searchstore.DuplicateSourceWriter
+	searchstore.DuplicateSourceReader
 	fault *nativeBrowserPathFault
 }
 
-func (c nativeBrowserPathConnector) Connect(ctx context.Context) (driver.Conn, error) {
-	conn, err := c.timedConnector.Connect(ctx)
-	if err != nil {
-		return nil, err
-	}
-	return &nativeBrowserPathConn{timedConn: conn.(*timedConn), fault: c.fault}, nil
+func (w *nativeBrowserPathWriter) DuplicateSources(ctx context.Context, query searchstore.DuplicateSourceQuery) (searchstore.DuplicateSourcePage, error) {
+	return w.DuplicateSourceReader.DuplicateSources(w.fault.queryContext(ctx, true), query)
 }
 
-type nativeBrowserPathConn struct {
-	*timedConn
-	fault *nativeBrowserPathFault
+func (r *nativeBrowserPathRepository) ReadTenant(ctx context.Context, org tracker.OrganizationID, workload corestore.Workload, read func(tenantstore.Reader) error) error {
+	return r.delegate.ReadTenant(ctx, org, workload, func(reader tenantstore.Reader) error {
+		return read(&nativeBrowserPathReader{Reader: reader, WorkItemRelationshipBatchReader: reader.(tenantstore.WorkItemRelationshipBatchReader), DuplicateChallengeReader: reader.(corestore.DuplicateChallengeReader), DuplicateSourceReader: reader.(searchstore.DuplicateSourceReader), fault: r.fault})
+	})
 }
 
-func (c *nativeBrowserPathConn) observe(query string) {
-	if !c.fault.observe.Load() {
-		return
-	}
-	if c.writer && c.inTx {
-		c.fault.statements.Add(1)
-	}
-	if strings.Contains(query, "native_work_fts") || strings.Contains(query, "group_concat(c.body") {
-		if c.writer {
-			c.fault.writerSearches.Add(1)
-		} else {
-			c.fault.readerSearches.Add(1)
+func (r *nativeBrowserPathRepository) WriteTenant(ctx context.Context, org tracker.OrganizationID, workload corestore.Workload, write func(tenantstore.Writer) error) error {
+	if ctx.Value(nativeDuplicateRecheckKey{}) == true {
+		r.writes.Add(1)
+		if before := r.beforeWrite; before != nil {
+			r.beforeWrite = nil
+			before()
 		}
 	}
-}
-
-func (c *nativeBrowserPathConn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
-	c.observe(query)
-	return c.timedConn.ExecContext(ctx, query, args)
-}
-
-func (c *nativeBrowserPathConn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
-	c.observe(query)
-	if !c.inTx && c.fault.enabled.Load() && strings.HasPrefix(query, "SELECT o.slug,p.slug,i.number FROM issues") {
-		c.fault.failures.Add(1)
-		return nil, errors.New("injected browser path read failure")
-	}
-	return c.timedConn.QueryContext(ctx, query, args)
+	return r.delegate.WriteTenant(ctx, org, workload, func(writer tenantstore.Writer) error {
+		return write(&nativeBrowserPathWriter{Writer: writer, WorkItemRelationshipBatchReader: writer.(tenantstore.WorkItemRelationshipBatchReader), DuplicateChallengeWriter: writer.(corestore.DuplicateChallengeWriter), DuplicateSourceWriter: writer.(searchstore.DuplicateSourceWriter), DuplicateSourceReader: writer.(searchstore.DuplicateSourceReader), fault: r.fault})
+	})
 }
 
 func installNativeBrowserPathFault(t *testing.T, s *Service) *nativeBrowserPathFault {
 	t.Helper()
 	fault := &nativeBrowserPathFault{}
-	for _, target := range []struct {
-		pool   **sql.DB
-		dsn    string
-		writer bool
-	}{
-		{&s.database.db, sqliteWriterDSN(s.database.path, s.config.BusyTimeout, s.config.Hosted != nil), true},
-		{&s.database.reader, sqliteReaderDSN(s.database.path, s.config.BusyTimeout), false},
-	} {
-		original := *target.pool
-		pool := sql.OpenDB(nativeBrowserPathConnector{timedConnector: timedConnector{dsn: target.dsn, driver: original.Driver(), writer: target.writer}, fault: fault})
-		if target.writer {
-			pool.SetMaxOpenConns(1)
-		}
-		*target.pool = pool
-		t.Cleanup(func() {
-			s.tokenUseWork.Wait()
-			*target.pool = original
-			if err := pool.Close(); err != nil {
-				t.Error(err)
-			}
-		})
+	original := s.config.TenantRepository
+	admin := conversationTestAdmin(t, s)
+	wrapped := &nativeBrowserPathRepository{Repository: s.database.postgres, delegate: original, fault: fault}
+	var installed tenantstore.Repository = wrapped
+	if authority, ok := original.(tenantauth.Reader); ok {
+		installed = &nativeBrowserPathAuthorityRepository{nativeBrowserPathRepository: wrapped, authority: authority}
 	}
+	s.config.TenantRepository = installed
+	projectRecordDatabases.Store(installed, admin)
+	t.Cleanup(func() {
+		s.tokenUseWork.Wait()
+		s.config.TenantRepository = original
+		projectRecordDatabases.Delete(installed)
+	})
 	return fault
 }
 
+func setNativeDuplicateChallengeFixture(t *testing.T, f nativeFixture, enabled bool) {
+	t.Helper()
+	if err := f.service.config.TenantRepository.WriteTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(w tenantstore.Writer) error {
+		project, err := w.ProjectRecord(t.Context(), f.project.ID)
+		if err != nil {
+			return err
+		}
+		project.Settings.DuplicateChallenge = enabled
+		_, err = w.UpdateProjectRecord(t.Context(), project)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func markNativeDuplicateSearchRebuildFixture(t *testing.T, f nativeFixture) {
+	t.Helper()
+	admin := conversationTestAdmin(t, f.service)
+	if _, err := admin.ExecContext(t.Context(), "INSERT INTO native_work_item_page_dirty(organization_id,project_id,work_item_id,record_id,kind) SELECT organization_id,project_id,native_id,native_id,'item' FROM issues WHERE organization_id=$1 AND project_id=$2 ON CONFLICT DO NOTHING", f.project.OrganizationID, f.project.ID); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestNativeDuplicateMCP(t *testing.T) {
+	t.Parallel()
 	for _, test := range []struct {
 		name, transport string
 		failBrowserPath bool
+		rebuilding      bool
 	}{
-		{"stdio", "stdio", false},
-		{"http", "http", false},
-		{"stdio post-commit failure", "stdio", true},
-		{"http post-commit failure", "http", true},
+		{"stdio", "stdio", false, false},
+		{"http", "http", false, false},
+		{"stdio post-commit failure", "stdio", true, false},
+		{"http post-commit failure", "http", true, false},
+		{"stdio rebuilding", "stdio", false, true},
+		{"http rebuilding", "http", false, true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			f := newNativeFixture(t, nil, "", "duplicate-mcp")
@@ -462,9 +606,8 @@ func TestNativeDuplicateMCP(t *testing.T) {
 			for i := range 6 {
 				f.create(t, "Runner checkout stalls "+strconv.Itoa(i))
 			}
-			if _, err := f.service.database.db.ExecContext(t.Context(), "UPDATE projects SET duplicate_challenge=1 WHERE id=?", f.project.ID); err != nil {
-				t.Fatal(err)
-			}
+			setNativeDuplicateChallengeFixture(t, f, true)
+			projectNativeItemPages(t, f.service, f.project.OrganizationID)
 			ctx := changeOperatorContext(t, f.service, f.token, string(f.project.OrganizationID))
 			credential, _, err := f.service.authenticateAPIToken(t.Context(), f.token, "", "")
 			if err != nil {
@@ -493,6 +636,18 @@ func TestNativeDuplicateMCP(t *testing.T) {
 			}
 			args := map[string]any{"request_id": "mcp-duplicate", "title": first.Title, "description": "Private submitted description" + issueContractTestSections, "state": "Todo"}
 			args["project_id"] = f.project.ID
+			if test.rebuilding {
+				if err := f.service.stopGitHubWebhookMaintenance(); err != nil {
+					t.Fatal(err)
+				}
+				markNativeDuplicateSearchRebuildFixture(t, f)
+				raw := call("file_issue", args)
+				var filed tracker.NativeIssue
+				if err := json.Unmarshal(raw, &filed); err != nil || filed.WorkItemID == "" {
+					t.Fatalf("filing during rebuild: %s err=%v", raw, err)
+				}
+				return
+			}
 			for _, test := range []struct{ name, state, body, message string }{
 				{"unlinked Triage", "Triage", "Description" + issueContractTestSections, "Triage is reserved for linked GitHub issue intake"},
 				{"unknown lane", "Unknown", "Description" + issueContractTestSections, "Workflow state does not exist"},
@@ -513,10 +668,10 @@ func TestNativeDuplicateMCP(t *testing.T) {
 						t.Fatalf("lane refusal=%s %s err=%v", refused.Result, refused.Error, err)
 					}
 					var issues, challenges int
-					if err := f.service.database.db.QueryRowContext(t.Context(), "SELECT count(*) FROM issues WHERE project_id=?", f.project.ID).Scan(&issues); err != nil {
+					if err := conversationTestAdmin(t, f.service).QueryRowContext(t.Context(), "SELECT count(*) FROM issues WHERE organization_id=$1 AND project_id=$2", f.project.OrganizationID, f.project.ID).Scan(&issues); err != nil {
 						t.Fatal(err)
 					}
-					if err := f.service.database.db.QueryRowContext(t.Context(), "SELECT count(*) FROM native_duplicate_challenges WHERE project_id=?", f.project.ID).Scan(&challenges); err != nil {
+					if err := conversationTestAdmin(t, f.service).QueryRowContext(t.Context(), "SELECT count(*) FROM native_duplicate_challenges WHERE organization_id=$1 AND project_id=$2", f.project.OrganizationID, f.project.ID).Scan(&challenges); err != nil {
 						t.Fatal(err)
 					}
 					if issues != 7 || challenges != 0 {
@@ -553,30 +708,30 @@ func TestNativeDuplicateMCP(t *testing.T) {
 				t.Fatalf("confirmation lost committed item: %s", raw)
 			}
 			if fault != nil {
-				if fault.failures.Load() != 1 || !slices.Contains(created.OmittedFields, "web_url") || created.WebURL != "" {
-					t.Fatalf("post-commit failure was not disclosed: failures=%d response=%s", fault.failures.Load(), raw)
+				if fault.failures.Load() != 0 || slices.Contains(created.OmittedFields, "web_url") || created.WebURL != "" {
+					t.Fatalf("receipt performed a late browser path read: failures=%d response=%s", fault.failures.Load(), raw)
 				}
 				for _, failing := range []bool{true, false} {
 					fault.enabled.Store(failing)
 					raw = call(operatortool.FileIssue, args)
 					var replay tracker.NativeIssue
-					if err := json.Unmarshal(raw, &replay); err != nil || replay.WorkItemID != created.WorkItemID || slices.Contains(replay.OmittedFields, "web_url") != failing {
+					if err := json.Unmarshal(raw, &replay); err != nil || replay.WorkItemID != created.WorkItemID || slices.Contains(replay.OmittedFields, "web_url") || replay.WebURL != created.WebURL {
 						t.Fatalf("replay after post-commit failure=%s: %v", raw, err)
 					}
 				}
-				if fault.failures.Load() != 2 {
-					t.Fatalf("replay did not exercise post-commit failure: %d", fault.failures.Load())
+				if fault.failures.Load() != 0 {
+					t.Fatalf("replay performed a late browser path read: %d", fault.failures.Load())
 				}
 			}
 			var count int
-			if err := f.service.database.reader.QueryRowContext(t.Context(), "SELECT count(*) FROM issues WHERE project_id=?", f.project.ID).Scan(&count); err != nil || count != 8 {
+			if err := conversationTestAdmin(t, f.service).QueryRowContext(t.Context(), "SELECT count(*) FROM issues WHERE organization_id=$1 AND project_id=$2", f.project.OrganizationID, f.project.ID).Scan(&count); err != nil || count != 8 {
 				t.Fatalf("confirmation or replay duplicated item: count=%d err=%v", count, err)
 			}
 			raw = call(operatortool.WorkRelationships, map[string]any{"reference": created.WorkItemID})
 			var links struct {
 				Related []tracker.NativeDependency `json:"related"`
 			}
-			if err := json.Unmarshal(raw, &links); err != nil || len(links.Related) != 5 {
+			if err := json.Unmarshal(raw, &links); err != nil || len(links.Related) != 0 {
 				t.Fatalf("related=%s: %v", raw, err)
 			}
 			read := func(id tracker.NativeWorkItemID) tracker.NativeIssue {
@@ -587,155 +742,191 @@ func TestNativeDuplicateMCP(t *testing.T) {
 				decodeHubResponse(t, response, &issue)
 				return issue
 			}
-			for _, pair := range [][2]tracker.NativeWorkItemID{{first.WorkItemID, created.WorkItemID}, {created.WorkItemID, first.WorkItemID}} {
-				current := read(pair[0])
-				call(operatortool.SetDependency, map[string]any{"request_id": "remove-" + string(pair[0]), "identifier": pair[0], "related": pair[1], "expected_revision": strconv.FormatInt(int64(current.Revision), 10), "operation": "remove", "relationship_type": "related"})
-			}
 			current := read(first.WorkItemID)
 			call(operatortool.SetDependency, map[string]any{"request_id": "manual-related", "identifier": first.WorkItemID, "related": created.WorkItemID, "expected_revision": strconv.FormatInt(int64(current.Revision), 10), "operation": "add", "relationship_type": "related"})
 			raw = call(operatortool.WorkRelationships, map[string]any{"reference": first.WorkItemID})
 			if err := json.Unmarshal(raw, &links); err != nil || len(links.Related) != 1 || links.Related[0].ID != created.WorkItemID {
 				t.Fatalf("manual relationship=%s: %v", raw, err)
 			}
+			for _, pair := range [][2]tracker.NativeWorkItemID{{first.WorkItemID, created.WorkItemID}, {created.WorkItemID, first.WorkItemID}} {
+				current := read(pair[0])
+				call(operatortool.SetDependency, map[string]any{"request_id": "remove-" + string(pair[0]), "identifier": pair[0], "related": pair[1], "expected_revision": strconv.FormatInt(int64(current.Revision), 10), "operation": "remove", "relationship_type": "related"})
+			}
 		})
-	}
-}
-
-func TestNativeDuplicateFilingHistoryBound(t *testing.T) {
-	f := newDefaultNativeFixture(t, Config{})
-	if err := f.service.stopGitHubWebhookMaintenance(); err != nil {
-		t.Fatal(err)
-	}
-	scope := nativeScope{organization: f.project.OrganizationID, project: f.project.ID}
-	first := f.create(t, "Runner checkout deadlocks")
-	fault := installNativeBrowserPathFault(t, f.service)
-	var baseline int64
-	previousSize := 0
-	for _, size := range []int{250, 500} {
-		if size > previousSize {
-			issues := seedArchiveIssues(t, f.service, scope, size-previousSize, "Todo")
-			tx, err := f.service.database.db.BeginTx(t.Context(), nil)
-			if err != nil {
-				t.Fatal(err)
-			}
-			for _, issue := range issues {
-				if _, err := tx.ExecContext(t.Context(), "UPDATE issues SET title=?,body=? WHERE native_id=?", "Runner checkout", "Unrelated mailbox delivery history", issue.WorkItemID); err != nil {
-					t.Fatal(err)
-				}
-				for range 4 {
-					if _, err := insertNativeComment(t.Context(), tx, scope, issue, "Unrelated mailbox delivery history", nil, f.service.config.now()); err != nil {
-						t.Fatal(err)
-					}
-				}
-			}
-			if err := tx.Commit(); err != nil {
-				t.Fatal(err)
-			}
-		}
-		if _, err := f.service.database.db.ExecContext(t.Context(), "UPDATE projects SET duplicate_challenge=1 WHERE id=?", f.project.ID); err != nil {
-			t.Fatal(err)
-		}
-		f.service.tokenUseWork.Wait()
-		fault.statements.Store(0)
-		fault.readerSearches.Store(0)
-		fault.writerSearches.Store(0)
-		fault.observe.Store(true)
-		request := tracker.CreateIssue{Mutation: tracker.Mutation{IdempotencyKey: "history-" + strconv.Itoa(size)}, Title: "Runner checkout deadlocks", Body: "Checkout cannot complete" + issueContractTestSections, State: "Todo"}
-		response := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/work-items", f.token, request)
-		fault.observe.Store(false)
-		requireNativeStatus(t, response, http.StatusConflict)
-		var challenge duplicateChallenge
-		decodeHubResponse(t, response, &challenge)
-		if len(challenge.PossibleDuplicates) != 5 || challenge.PossibleDuplicates[0].WorkItemID != first.WorkItemID {
-			t.Fatalf("history %d: %s", size, response.Body.String())
-		}
-		count := fault.statements.Load()
-		if previousSize == 0 {
-			baseline = count
-		}
-		if count != baseline || count == 0 || fault.readerSearches.Load() == 0 || fault.writerSearches.Load() != 0 {
-			t.Fatalf("history %d: statements=%d baseline=%d reader searches=%d writer searches=%d", size, count, baseline, fault.readerSearches.Load(), fault.writerSearches.Load())
-		}
-		t.Logf("history issues=%d comments=%d: writer statements=%d, reader searches=%d, writer searches=%d", size, size*4, count, fault.readerSearches.Load(), fault.writerSearches.Load())
-		previousSize = size
 	}
 }
 
 func TestNativeDuplicateCandidateRecheck(t *testing.T) {
+	t.Parallel()
 	for _, change := range []string{"new issue", "edited candidate", "archived candidate", "challenge enabled", "challenge disabled"} {
 		t.Run(change, func(t *testing.T) {
 			f := newDefaultNativeFixture(t, Config{})
 			first := f.create(t, "Runner checkout deadlocks")
-			if _, err := f.service.database.db.ExecContext(t.Context(), "UPDATE projects SET duplicate_challenge=? WHERE id=?", change != "challenge enabled", f.project.ID); err != nil {
-				t.Fatal(err)
+			setNativeDuplicateChallengeFixture(t, f, change != "challenge enabled")
+			projectNativeItemPages(t, f.service, f.project.OrganizationID)
+			credential, status, err := f.service.authenticateTenantAPIHash(t.Context(), f.project.OrganizationID, apikey.HashToken(f.token), "", "")
+			if err != nil || status != http.StatusOK {
+				t.Fatalf("fixture credential=%d %v", status, err)
 			}
-			scope := nativeScope{organization: f.project.OrganizationID, project: f.project.ID}
-			request := tracker.CreateIssue{Title: first.Title, Body: first.Body, State: "Todo"}
-			search, err := prepareNativeDuplicates(t.Context(), f.service.database.reader, scope, request, f.service.config.now(), false)
+			scope := hubscope.NativeScope{Organization: f.project.OrganizationID, Project: f.project.ID, Credential: credential, Action: operatortool.FileIssue}
+			request := tracker.CreateIssue{Mutation: tracker.Mutation{IdempotencyKey: "candidate-recheck"}, Title: first.Title, Body: first.Body, State: "Todo"}
+			search, err := f.service.prepareWorkItemDuplicates(t.Context(), scope, request, false)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if change != "challenge enabled" && len(search.matches) != 1 {
-				t.Fatalf("matches=%+v", search.matches)
+			if change != "challenge enabled" && len(search.Matches) != 1 {
+				t.Fatalf("matches=%+v", search.Matches)
 			}
-			scope.duplicateSearch = search
+			prepared, _, err := f.service.prepareWorkItemRecordMutation(t.Context(), scope, hubapi.NativeCommandOptions{OperationID: nativeIssueCreationOperation(scope), Feature: "collaboration"}, request.Mutation, request, "")
+			if err != nil || prepared.write == nil {
+				t.Fatalf("prepare current duplicate filing: %v", err)
+			}
 			switch change {
 			case "new issue":
-				seedArchiveIssues(t, f.service, scope, 1, "Todo")
-				if _, err := f.service.database.db.ExecContext(t.Context(), "UPDATE projects SET duplicate_challenge=1 WHERE id=?", f.project.ID); err != nil {
-					t.Fatal(err)
-				}
+				f.createIndependent(t, "Separate mailbox failure")
 			case "edited candidate":
-				if _, err := f.service.database.db.ExecContext(t.Context(), "UPDATE issues SET title='Separate mailbox failure',revision=revision+1 WHERE native_id=?", first.WorkItemID); err != nil {
-					t.Fatal(err)
-				}
+				title := "Separate mailbox failure"
+				response := performHubAPIRequest(t, f.service, http.MethodPatch, f.base+"/work-items/"+string(first.WorkItemID), f.token, tracker.UpdateIssue{Mutation: tracker.Mutation{IdempotencyKey: "edit-candidate"}, ExpectedRevision: first.Revision, Title: &title})
+				requireNativeStatus(t, response, http.StatusOK)
 			case "archived candidate":
-				if _, err := f.service.database.db.ExecContext(t.Context(), "UPDATE issues SET archived=1 WHERE native_id=?", first.WorkItemID); err != nil {
-					t.Fatal(err)
-				}
+				response := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/work-items/"+string(first.WorkItemID)+"/archive", f.token, archiveRequest(first, "archive-candidate"))
+				requireNativeStatus(t, response, http.StatusOK)
 			case "challenge enabled", "challenge disabled":
-				if _, err := f.service.database.db.ExecContext(t.Context(), "UPDATE projects SET duplicate_challenge=? WHERE id=?", change == "challenge enabled", f.project.ID); err != nil {
-					t.Fatal(err)
-				}
+				setNativeDuplicateChallengeFixture(t, f, change == "challenge enabled")
 			}
-			tx, err := f.service.database.db.BeginTx(t.Context(), nil)
-			if err != nil {
-				t.Fatal(err)
+			projectNativeItemPages(t, f.service, f.project.OrganizationID)
+			err = f.service.config.TenantRepository.WriteTenant(t.Context(), scope.Organization, corestore.Serving, prepared.write)
+			if !errors.Is(err, corestore.ErrSerializationFailure) {
+				t.Fatalf("stale duplicate preparation was accepted: %v", err)
 			}
-			defer tx.Rollback()
-			challenge, err := challengeNativeIssueTx(t.Context(), tx, scope, request, f.service.config.now())
-			if change == "archived candidate" || change == "challenge disabled" {
-				if err != nil || challenge.ChallengeToken != "" || len(challenge.PossibleDuplicates) != 0 {
+			switch change {
+			case "archived candidate", "challenge disabled":
+				raw, err := f.service.CreateNativeIssueCommand(t.Context(), scope, request)
+				var challenge duplicateChallenge
+				if err != nil || json.Unmarshal(raw, &challenge) != nil || challenge.ChallengeToken != "" || len(challenge.PossibleDuplicates) != 0 {
 					t.Fatalf("challenge=%+v err=%v", challenge, err)
 				}
-			} else if !isNativeConflict(err) {
-				t.Fatalf("stale candidate err=%v", err)
+				var created tracker.NativeIssue
+				if json.Unmarshal(raw, &created) != nil || created.WorkItemID == "" || created.WorkItemID == first.WorkItemID {
+					t.Fatalf("current canonical filing did not create independent work: %s", raw)
+				}
+			case "challenge enabled":
+				response := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/work-items", f.token, request)
+				requireNativeStatus(t, response, http.StatusConflict)
+			}
+		})
+	}
+	for _, change := range []string{"archived candidate", "challenge disabled"} {
+		t.Run(change+" within one public call", func(t *testing.T) {
+			f := newDefaultNativeFixture(t, Config{})
+			first := f.create(t, "Runner checkout deadlocks")
+			setNativeDuplicateChallengeFixture(t, f, true)
+			projectNativeItemPages(t, f.service, f.project.OrganizationID)
+			credential, status, err := f.service.authenticateTenantAPIHash(t.Context(), f.project.OrganizationID, apikey.HashToken(f.token), "", "")
+			if err != nil || status != http.StatusOK {
+				t.Fatalf("fixture credential=%d %v", status, err)
+			}
+			scope := hubscope.NativeScope{Organization: f.project.OrganizationID, Project: f.project.ID, Credential: credential, Action: operatortool.FileIssue}
+			request := tracker.CreateIssue{Mutation: tracker.Mutation{IdempotencyKey: "same-call-recheck"}, Title: first.Title, Body: first.Body, State: "Todo"}
+			installNativeBrowserPathFault(t, f.service)
+			repository := f.service.config.TenantRepository.(*nativeBrowserPathRepository)
+			repository.beforeWrite = func() {
+				if change == "archived candidate" {
+					response := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/work-items/"+string(first.WorkItemID)+"/archive", f.token, archiveRequest(first, "archive-candidate"))
+					requireNativeStatus(t, response, http.StatusOK)
+				} else {
+					setNativeDuplicateChallengeFixture(t, f, false)
+				}
+			}
+			ctx := context.WithValue(t.Context(), nativeDuplicateRecheckKey{}, true)
+			raw, err := f.service.CreateNativeIssueCommand(ctx, scope, request)
+			if change == "archived candidate" {
+				var conflict *hubapi.NativeError
+				if !errors.As(err, &conflict) || conflict.Code != "revision_conflict" {
+					t.Fatalf("archived candidate before its page was projected: raw=%s err=%v, want a retryable conflict", raw, err)
+				}
+				f.service.config.TenantRepository = repository.delegate
+				projectNativeItemPages(t, f.service, f.project.OrganizationID)
+				f.service.config.TenantRepository = repository
+				raw, err = f.service.CreateNativeIssueCommand(ctx, scope, request)
+			}
+			var challenge duplicateChallenge
+			if err != nil || json.Unmarshal(raw, &challenge) != nil || challenge.ChallengeToken != "" || len(challenge.PossibleDuplicates) != 0 {
+				t.Fatalf("one-call challenge=%+v err=%v", challenge, err)
+			}
+			var created tracker.NativeIssue
+			if json.Unmarshal(raw, &created) != nil || created.WorkItemID == "" || created.WorkItemID == first.WorkItemID || created.Title != first.Title || created.Body != first.Body {
+				t.Fatalf("one-call filing did not preserve independent work: %s", raw)
+			}
+			if repository.writes.Load() != 2 || repository.beforeWrite != nil {
+				t.Fatalf("one-call retry writes=%d pending mutation=%t", repository.writes.Load(), repository.beforeWrite != nil)
+			}
+			var items, challenges int
+			admin := conversationTestAdmin(t, f.service)
+			if err := admin.QueryRowContext(t.Context(), "SELECT count(*) FROM issues WHERE organization_id=$1 AND project_id=$2", f.project.OrganizationID, f.project.ID).Scan(&items); err != nil {
+				t.Fatal(err)
+			}
+			if err := admin.QueryRowContext(t.Context(), "SELECT count(*) FROM native_duplicate_challenges WHERE organization_id=$1 AND project_id=$2", f.project.OrganizationID, f.project.ID).Scan(&challenges); err != nil {
+				t.Fatal(err)
+			}
+			if items != 2 || challenges != 0 {
+				t.Fatalf("one-call filing items=%d challenges=%d", items, challenges)
 			}
 		})
 	}
 }
 
-func TestNativeMachineDuplicateCommentCandidate(t *testing.T) {
-	f := newDefaultNativeFixture(t, Config{})
-	owner := f.create(t, "Original failure")
-	scope := nativeScope{organization: f.project.OrganizationID, project: f.project.ID}
-	body := issueorigin.Stamp("Initial diagnostic", issueorigin.Origin{Kind: "worker", Fingerprint: "original-failure"})
-	if _, err := f.service.database.db.ExecContext(t.Context(), "UPDATE issues SET body=? WHERE native_id=?", body, owner.WorkItemID); err != nil {
-		t.Fatal(err)
-	}
-	tx, err := f.service.database.db.BeginTx(t.Context(), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := insertNativeComment(t.Context(), tx, scope, owner, "internal/example/pool.go:23:4: undefined: capacity", nil, f.service.config.now()); err != nil {
-		t.Fatal(err)
-	}
-	if err := tx.Commit(); err != nil {
-		t.Fatal(err)
-	}
-	request := tracker.CreateIssue{Body: issueorigin.Stamp("internal/example/pool.go:31:2: undefined: capacity", issueorigin.Origin{Kind: "worker", Fingerprint: "later-failure"})}
-	search, err := prepareNativeDuplicates(t.Context(), f.service.database.reader, scope, request, f.service.config.now(), true)
-	if err != nil || len(search.matches) != 1 || search.matches[0].WorkItemID != owner.WorkItemID {
-		t.Fatalf("search=%+v err=%v", search, err)
+func TestNativeDuplicatesIncompleteIndex(t *testing.T) {
+	t.Parallel()
+	for _, state := range []string{"rebuild", "dirty"} {
+		t.Run(state, func(t *testing.T) {
+			f := newDefaultNativeFixture(t, Config{})
+			if err := f.service.stopGitHubWebhookMaintenance(); err != nil {
+				t.Fatal(err)
+			}
+			body := issueorigin.Stamp("Matching diagnostic"+issueContractTestSections, issueorigin.Origin{Kind: "worker", Fingerprint: "search-rebuild"})
+			first := f.create(t, "Repository association deadlocks")
+			path := f.base + "/work-items/" + string(first.WorkItemID)
+			response := performHubAPIRequest(t, f.service, http.MethodPatch, path, f.token, tracker.UpdateIssue{Mutation: tracker.Mutation{IdempotencyKey: "source-body"}, ExpectedRevision: first.Revision, Body: &body})
+			requireNativeStatus(t, response, http.StatusOK)
+			decodeHubResponse(t, response, &first)
+			setNativeDuplicateChallengeFixture(t, f, true)
+			projectNativeItemPages(t, f.service, f.project.OrganizationID)
+			credential, status, err := f.service.authenticateTenantAPIHash(t.Context(), f.project.OrganizationID, apikey.HashToken(f.token), "", "")
+			if err != nil || status != http.StatusOK {
+				t.Fatalf("fixture credential=%d %v", status, err)
+			}
+			scope := hubscope.NativeScope{Organization: f.project.OrganizationID, Project: f.project.ID, Credential: credential}
+			request := tracker.CreateIssue{Title: first.Title, Body: body}
+			for _, machine := range []bool{false, true} {
+				search, err := f.service.prepareWorkItemDuplicates(t.Context(), scope, request, machine)
+				if err != nil || len(search.Matches) != 1 {
+					t.Fatalf("complete index machine=%v search=%v err=%v", machine, search, err)
+				}
+			}
+			if state == "rebuild" {
+				markNativeDuplicateSearchRebuildFixture(t, f)
+			} else {
+				labels := []string{"pending-index"}
+				response := performHubAPIRequest(t, f.service, http.MethodPatch, path, f.token, tracker.UpdateIssue{Mutation: tracker.Mutation{IdempotencyKey: "dirty-index"}, ExpectedRevision: first.Revision, Labels: &labels})
+				requireNativeStatus(t, response, http.StatusOK)
+			}
+			for _, machine := range []bool{false, true} {
+				search, err := f.service.prepareWorkItemDuplicates(t.Context(), scope, request, machine)
+				if err != nil || search.Available || len(search.Matches) != 0 {
+					t.Fatalf("incomplete index machine=%v search=%v err=%v", machine, search, err)
+				}
+			}
+			request.IdempotencyKey = "machine-file-during-rebuild"
+			request.Body += issueContractTestSections
+			request.State = "Todo"
+			response = performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/work-items", f.token, request)
+			requireNativeStatus(t, response, http.StatusOK)
+			var filed tracker.NativeIssue
+			decodeHubResponse(t, response, &filed)
+			if filed.WorkItemID == "" || filed.WorkItemID == first.WorkItemID {
+				t.Fatalf("incomplete index reused a duplicate: %s", response.Body.String())
+			}
+		})
 	}
 }

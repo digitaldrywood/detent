@@ -2,51 +2,223 @@ package runner
 
 import (
 	"context"
-	"encoding/json"
-	"strings"
+	"errors"
+	"fmt"
+	"time"
 
-	"github.com/digitaldrywood/detent/internal/gate"
+	"github.com/digitaldrywood/detent/internal/runner/phaserecovery"
+	"github.com/digitaldrywood/detent/internal/runner/runworkspace"
+	"github.com/digitaldrywood/detent/internal/tracker"
+	"github.com/digitaldrywood/detent/internal/workspace"
 )
 
-type sourceTurnBudgetKey struct{}
-
-type sourceTurnBudget struct {
-	remaining int
-}
-
-func sourceBudgetRemaining(ctx context.Context) int {
-	if budget, ok := ctx.Value(sourceTurnBudgetKey{}).(*sourceTurnBudget); ok {
-		return budget.remaining
+func (r *Runner) sourceFinalizationContext(ctx context.Context, req RunRequest, timeout time.Duration) (context.Context, context.CancelFunc) {
+	if req.Execution == nil {
+		ctx = context.WithoutCancel(ctx)
 	}
-	return -1
+	return r.finalizationContext(ctx, timeout, NewCancellationCause(context.DeadlineExceeded, "runner.finalization"))
 }
 
-func sourceBudgetExhaustedMessage(message string) string {
-	return message + "\n\nThe shared implementation and review turn budget is exhausted; preserve the current source and review findings for Rework.\n\n```detent-status\nschema: 1\nstatus: in_progress\nblockers: []\nhuman_action: null\n```"
+func completedSourceDisposition(message string) bool {
+	disposition := NativeDispositionFromMessage(message)
+	return disposition != nil && disposition.Status == "complete" && !disposition.Blockers && !disposition.HumanAction
 }
 
 func nativeSourceRework(change *NativeChange, message string) string {
-	disposition := NativeDispositionFromMessage(message)
-	if disposition == nil || disposition.Status != "complete" || disposition.Blockers || disposition.HumanAction || disposition.ReasonCode != "" {
+	if !completedSourceDisposition(message) {
 		return ""
 	}
-	if change == nil || change.Reviewed || change.VersionID == "" || change.Error != "" || change.VersionError != "" || change.ImplementationReviewError != "" || change.Landing != nil {
+	if change == nil || change.Reviewed || change.VersionID == "" && change.NoChange == nil || change.Error != "" || change.ImplementationReviewError != "" || change.Landing != nil {
 		return ""
 	}
-	var findings []string
-	for _, result := range []*gate.ValidatorResult{change.ImplementationReview, change.Validator} {
-		if result != nil && result.Verdict == gate.ValidatorVerdictRework && result.VersionID == change.VersionID && result.HeadSHA == change.HeadSHA {
-			body, err := json.Marshal(result)
-			if err == nil {
-				findings = append(findings, string(body))
+	if change.NoChange != nil && change.VersionCode == workspace.LandRefusalBaseMoved {
+		return change.VersionError
+	}
+	if change.VersionError != "" {
+		return ""
+	}
+	version := change.VersionID
+	if change.NoChange != nil {
+		version = change.NoChange.VersionID()
+	}
+	return phaserecovery.ReworkFindings(version, change.HeadSHA, change.SecurityAudit, change.ImplementationReview, change.Validator)
+}
+
+func sourceFinalizationPrompt(status workspace.MergePrepareStatus) string {
+	if status == workspace.MergePrepareStatusConflict {
+		return "A rebase is in progress or your branch does not yet include the fetched target base. Inspect git status, resolve any conflicts, integrate the fetched target base if needed, and finish or abort any in-progress rebase with git rebase --continue or git rebase --abort."
+	}
+	return "The workspace has uncommitted changes. Inspect git status, commit or stage any remaining issue changes on this attempt branch, and discard unintended changes you produced."
+}
+
+type sourceRepair struct {
+	err        error
+	output     string
+	incomplete *workspace.SourceFinalizationIncomplete
+}
+
+func (e *sourceRepair) Error() string { return e.err.Error() }
+func (e *sourceRepair) Unwrap() error { return e.err }
+
+type PhaseReceiptExecution = runworkspace.PhaseReceiptExecution
+type itemPhaseWorkspace = runworkspace.PhasePublisher
+
+func requiresPublishedChangeRecovery(recovery tracker.NativeRecovery, continuation *tracker.NativePhaseContinuation, gateCommand string) bool {
+	if continuation == nil {
+		return false
+	}
+	if recovery.SourceVersionID != "" && (recovery.Change == nil || recovery.Change.VersionID != recovery.SourceVersionID) {
+		return true
+	}
+	change := recovery.Change
+	if change == nil {
+		return false
+	}
+	if previous := recovery.SourceAttempt(); previous != nil && previous.Checkpoint.UncertainForgeEffect() {
+		return true
+	}
+	if continuation.NextPhase == RunModeImplement && (continuation.Plan == nil || continuation.Plan.Accepted) && nativeReviewResumeAttempt(recovery, gateCommand) != nil {
+		return true
+	}
+	for _, receipt := range []*tracker.NativePhaseReceipt{continuation.LastPushed, continuation.PublishedChangeReceipt} {
+		if receipt != nil && receipt.HeadSHA == change.HeadSHA && !tracker.IsPlanPhase(receipt.Phase) {
+			return false
+		}
+	}
+	return true
+}
+
+func retainsPhaseCheckout(recovery tracker.NativeRecovery, scope workspace.AttemptWorkspace, activeAttemptID string) bool {
+	lease := recovery.Lease
+	if scope.Key() == "" || lease.ID == "" || lease.FencingToken == 0 {
+		return false
+	}
+	for _, attempt := range recovery.Attempts {
+		if attempt.AttemptID == scope.Attempt {
+			return attempt.LeaseID == lease.ID && attempt.FencingToken == lease.FencingToken && attempt.ClaimReleasedAt == nil
+		}
+	}
+	return scope.Attempt == activeAttemptID
+}
+
+func verifyItemPhaseCheckout(ctx context.Context, backend workspace.Backend, info workspace.Info, issue workspace.Issue, state *workspace.RecoveryState) error {
+	if info.Created {
+		head := info.RecoveredPhase.HeadSHA
+		if head == "" && issue.PhaseSource != nil {
+			head = issue.PhaseSource.HeadSHA
+		}
+		if head == "" || state == nil || state.HeadSHA != head {
+			return fmt.Errorf("%w: checkout after setup differs from the verified phase head or is unavailable", ErrNativeRecoveryRequired)
+		}
+	}
+	verifier, ok := backend.(interface {
+		VerifyItemPhaseCheckout(context.Context, workspace.Info, workspace.Issue) error
+	})
+	if !ok {
+		return fmt.Errorf("%w: workspace cannot verify the recorded phase after setup", ErrNativeRecoveryRequired)
+	}
+	if err := verifier.VerifyItemPhaseCheckout(ctx, info, issue); err != nil {
+		return fmt.Errorf("%w: verify the recorded phase after setup: %w", ErrNativeRecoveryRequired, err)
+	}
+	return nil
+}
+
+func (req RunRequest) verifyPhaseAuthority(ctx context.Context) error {
+	execution, ok := req.Execution.(PhaseReceiptExecution)
+	if !ok {
+		return ErrExecutionAuthorityUnavailable
+	}
+	return execution.VerifyPhaseAuthority(ctx)
+}
+
+func publishItemPhase(ctx context.Context, req RunRequest, backend workspace.Backend, info workspace.Info, issue workspace.Issue, phase, input string) error {
+	if !req.phaseReceipts {
+		return nil
+	}
+	execution, ok := req.Execution.(PhaseReceiptExecution)
+	if !ok {
+		return failedStep("publication", ErrExecutionAuthorityUnavailable)
+	}
+	if issue.ExpectedPhaseRemoteHead == "" && req.publishedPhaseSource != nil {
+		issue.ExpectedPhaseRemoteHead = req.publishedPhaseSource.HeadSHA
+	}
+	source, err := runworkspace.PublishPhase(ctx, execution, backend, info, issue, req.phaseContinuation, phase, input)
+	if req.publishedPhaseSource != nil && source.HeadSHA != "" {
+		*req.publishedPhaseSource = source
+	}
+	return failedStep("publication", err)
+}
+
+func publishReviewedPhase(ctx context.Context, req RunRequest, phase string, version *tracker.ChangeVersion) error {
+	source := req.retainedReview
+	if source == nil || !completedSourceDisposition(source.message) {
+		return nil
+	}
+	identity := ""
+	if version != nil {
+		identity = version.ID
+	}
+	return publishItemPhase(ctx, req, source.backend, source.info, source.issue, phase, identity)
+}
+
+func supportsResumeReviewWorkspace(backend workspace.Backend) bool {
+	_, ok := backend.(interface {
+		workspace.Usage
+		workspace.HeadProvider
+		workspace.ReviewTreeVerifier
+		Existing(workspace.Issue) (workspace.Info, error)
+	})
+	return ok
+}
+
+func (r *Runner) resumeReviewWorkspace(ctx context.Context, req RunRequest, backend workspace.Backend, continuation NativeReviewContinuation) (*retainedReviewWorkspace, func(), error) {
+	target, known := req.workspaceTarget(ctx, r.projectID)
+	if !known && req.AttemptWorkspace == (workspace.AttemptWorkspace{}) && workspace.AttemptWorkspaceFromContext(ctx) == (workspace.AttemptWorkspace{}) {
+		if _, hasOwner := req.Execution.(runworkspace.AttemptOwner); !hasOwner {
+			target, known = runworkspace.Issue(r.projectID, req.Issue), true
+		}
+	}
+	worktree, ok := backend.(interface {
+		workspace.Usage
+		workspace.HeadProvider
+		workspace.ReviewTreeVerifier
+		Existing(workspace.Issue) (workspace.Info, error)
+	})
+	if !known || !ok {
+		return nil, nil, fmt.Errorf("%w: held review workspace is unavailable", ErrNativeRecoveryRequired)
+	}
+	release, err := worktree.Use(ctx, target)
+	if err != nil {
+		return nil, nil, fmt.Errorf("%w: hold review workspace: %w", ErrNativeRecoveryRequired, err)
+	}
+	info, err := worktree.Existing(target)
+	if errors.Is(err, workspace.ErrMissingWorkspace) && continuation.Source.VersionID != "" && req.Execution != nil {
+		err = recoverRunChangeSource(ctx, req, backend, &target, false, true)
+		if err == nil {
+			if target.Source == nil || target.Source.Version.ChangeID != continuation.Source.ChangeID ||
+				target.Source.Version.ID != continuation.Source.VersionID || target.Source.Version.HeadSHA != continuation.Source.HeadSHA {
+				err = errors.New("recovered review source differs from the selected version")
+			} else {
+				info, err = backend.Create(ctx, target)
 			}
 		}
 	}
-	if audit := change.SecurityAudit; audit != nil && audit.Verdict == "rework" && audit.VersionID == change.VersionID && audit.Run.HeadSHA == change.HeadSHA {
-		body, err := json.Marshal(audit)
-		if err == nil {
-			findings = append(findings, string(body))
+	if err == nil {
+		var head string
+		head, err = worktree.Head(ctx, info, target)
+		if err == nil && head != continuation.Source.HeadSHA {
+			err = errors.New("held review workspace differs from the published head")
 		}
 	}
-	return strings.Join(findings, "\n\n")
+	if err == nil {
+		err = worktree.VerifyReviewTree(ctx, info, target)
+	}
+	if err == nil && req.Execution != nil {
+		err = req.Execution.Validate(ctx)
+	}
+	if err != nil {
+		release()
+		return nil, nil, fmt.Errorf("%w: verify held review workspace: %w", ErrNativeRecoveryRequired, err)
+	}
+	return &retainedReviewWorkspace{backend: backend, info: info, issue: target, message: continuation.FinalMessage}, release, nil
 }

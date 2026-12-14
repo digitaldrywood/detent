@@ -1,27 +1,22 @@
 package workspace
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"os/exec"
-	"path/filepath"
 	"strings"
-	"time"
 
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/procgroup"
 	commandshell "github.com/digitaldrywood/detent/internal/shell"
-	"github.com/digitaldrywood/detent/internal/toolcache"
 	"github.com/digitaldrywood/detent/internal/tracker"
+	"github.com/digitaldrywood/detent/internal/workspace/gitexec"
+	"github.com/digitaldrywood/detent/internal/workspace/internal/model"
+	"github.com/digitaldrywood/detent/internal/workspace/reviewcommand"
 )
 
-const defaultGitRemote = "origin"
-
-var ErrMergeResolutionInvalid = errors.New("merge resolution is invalid")
+var ErrMergeResolutionInvalid = model.ErrMergeResolutionInvalid
 
 func (l *LocalGit) PrepareMerge(
 	ctx context.Context,
@@ -65,7 +60,7 @@ func (l *LocalGit) PrepareMerge(
 			abortRebaseIfInProgress(ctx, normalized.Path),
 		)
 	}
-	branch := strings.TrimSpace(normalized.Branch)
+	branch := strings.TrimSpace(normalized.PublishBranch())
 	if branch == "" {
 		return MergePrepareResult{}, errors.New("workspace branch is required for merge fast-path push")
 	}
@@ -76,7 +71,7 @@ func (l *LocalGit) PrepareMerge(
 			abortRebaseIfInProgress(ctx, normalized.Path),
 		)
 	}
-	localHead, err := runGitAt(ctx, normalized.Path, "rev-parse", "HEAD")
+	localHead, err := readGitAt(ctx, normalized.Path, "rev-parse", "HEAD")
 	if err != nil {
 		return MergePrepareResult{}, errors.Join(
 			fmt.Errorf("inspect local branch head: %w", err),
@@ -106,7 +101,7 @@ func (l *LocalGit) PrepareMerge(
 	}
 	originalHead := strings.TrimSpace(localHead)
 	if _, err := l.runCommit(ctx, normalized.Path, nil, "rebase", targetRef); err != nil {
-		conflicts, conflictErr := runGitAt(ctx, normalized.Path, "diff", "--name-only", "--diff-filter=U", "-z")
+		conflicts, conflictErr := readGitAt(ctx, normalized.Path, "diff", "--name-only", "--diff-filter=U", "-z")
 		var conflictPaths []string
 		if conflictErr == nil && conflicts != "" {
 			conflictPaths = strings.Split(strings.TrimSuffix(conflicts, "\x00"), "\x00")
@@ -141,7 +136,7 @@ func (l *LocalGit) PrepareMerge(
 		return MergePrepareResult{Status: MergePrepareStatusDirty, DiffStat: diffStat}, nil
 	}
 
-	localHead, err = runGitAt(ctx, normalized.Path, "rev-parse", "HEAD")
+	localHead, err = readGitAt(ctx, normalized.Path, "rev-parse", "HEAD")
 	if err != nil {
 		return MergePrepareResult{}, fmt.Errorf("inspect rebased head: %w", err)
 	}
@@ -162,7 +157,7 @@ func (l *LocalGit) PrepareMerge(
 		if err != nil {
 			return MergePrepareResult{}, fmt.Errorf("wait for source repository operation: %w", err)
 		}
-		current, err := runGitAt(ctx, normalized.Path, "rev-parse", "HEAD")
+		current, err := readGitAt(ctx, normalized.Path, "rev-parse", "HEAD")
 		if err != nil {
 			return MergePrepareResult{}, fmt.Errorf("inspect validated head: %w", err)
 		}
@@ -209,65 +204,6 @@ func (l *LocalGit) restoreAfterFailedGate(ctx context.Context, info Info, origin
 	}, nil
 }
 
-func remoteDefaultBranch(ctx context.Context, workspacePath string, remote string) (string, error) {
-	output, err := runGitAt(ctx, workspacePath, remoteGitArgs("ls-remote", "--symref", remote, "HEAD")...)
-	if err != nil {
-		return "", err
-	}
-	for _, line := range strings.Split(output, "\n") {
-		fields := strings.Fields(line)
-		if len(fields) != 3 || fields[0] != "ref:" || fields[2] != "HEAD" {
-			continue
-		}
-		branch := strings.TrimPrefix(fields[1], "refs/heads/")
-		if branch != fields[1] && strings.TrimSpace(branch) != "" {
-			return branch, nil
-		}
-	}
-	return "", fmt.Errorf("remote %s HEAD is not a branch", remote)
-}
-
-func remoteDefaultBranchHead(ctx context.Context, workspacePath string, remote string) (string, string, error) {
-	branch, err := remoteDefaultBranch(ctx, workspacePath, remote)
-	if err != nil {
-		return "", "", err
-	}
-	head, exists, err := remoteBranchHead(ctx, workspacePath, remote, branch)
-	if err != nil {
-		return "", "", err
-	}
-	if !exists {
-		return "", "", fmt.Errorf("remote %s default branch %s is missing", remote, branch)
-	}
-	return branch, head, nil
-}
-
-// remoteGitArgs prefixes a git command that reads the repository remote with
-// the GitHub CLI credential helper the runner checkout clones with, so a
-// runner service without a global git credential can still reach the remote.
-func remoteGitArgs(args ...string) []string {
-	if _, err := exec.LookPath("gh"); err != nil {
-		return args
-	}
-	return append([]string{"-c", "credential.https://github.com.helper=!gh auth git-credential"}, args...)
-}
-
-func remoteBranchHead(ctx context.Context, workspacePath string, remote string, branch string) (string, bool, error) {
-	ref := "refs/heads/" + branch
-	output, err := runGitAt(ctx, workspacePath, remoteGitArgs("ls-remote", remote, ref)...)
-	if err != nil {
-		return "", false, err
-	}
-	for _, line := range strings.Split(output, "\n") {
-		fields := strings.Fields(line)
-		if len(fields) < 2 || fields[1] != ref {
-			continue
-		}
-		return fields[0], true, nil
-	}
-	return "", false, nil
-}
-
 func abortRebaseIfInProgress(ctx context.Context, workspacePath string) error {
 	inProgress, err := rebaseInProgress(ctx, workspacePath)
 	if err != nil {
@@ -283,41 +219,7 @@ func abortRebaseIfInProgress(ctx context.Context, workspacePath string) error {
 }
 
 func rebaseInProgress(ctx context.Context, workspacePath string) (bool, error) {
-	for _, gitPath := range []string{"rebase-merge", "rebase-apply"} {
-		path, err := gitPathFor(ctx, workspacePath, gitPath)
-		if err != nil {
-			return false, err
-		}
-		if _, err := os.Stat(path); err == nil {
-			return true, nil
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return false, err
-		}
-	}
-	return false, nil
-}
-
-func gitPathFor(ctx context.Context, workspacePath string, gitPath string) (string, error) {
-	output, err := runGitAt(ctx, workspacePath, "rev-parse", "--git-path", gitPath)
-	if err != nil {
-		return "", err
-	}
-	path := strings.TrimSpace(output)
-	if path == "" {
-		return "", errors.New("git path is empty")
-	}
-	if !filepath.IsAbs(path) {
-		path = filepath.Join(workspacePath, path)
-	}
-	return filepath.Clean(path), nil
-}
-
-func commandErrorOutput(err error) string {
-	var commandErr *CommandError
-	if errors.As(err, &commandErr) {
-		return strings.TrimSpace(commandErr.Output)
-	}
-	return strings.TrimSpace(err.Error())
+	return gitexec.RebaseInProgress(ctx, workspacePath)
 }
 
 func (l *LocalGit) prepareResolvedMerge(ctx context.Context, info Info, issue Issue, opts MergePrepareOptions) (MergePrepareResult, error) {
@@ -346,17 +248,6 @@ func (l *LocalGit) prepareResolvedMerge(ctx context.Context, info Info, issue Is
 		}
 		return MergePrepareResult{}, err
 	}
-	prHead := strings.TrimSpace(opts.ExpectedRemoteHead)
-	if prHead == "" {
-		prHead = remoteHead
-	}
-	findings, err := missingMergeGoDeclarations(ctx, info.Path, head, base, prHead, opts.IssueDescription)
-	if err != nil {
-		return MergePrepareResult{}, err
-	}
-	if len(findings) > 0 {
-		return MergePrepareResult{Status: MergePrepareStatusConflict, Message: "merge resolution removes unexplained Go declarations", Findings: findings}, nil
-	}
 	if err := l.validateMergeResolution(ctx, info, issue, opts.ValidationCommand); err != nil {
 		return MergePrepareResult{}, err
 	}
@@ -367,7 +258,7 @@ func (l *LocalGit) prepareResolvedMerge(ctx context.Context, info Info, issue Is
 	if currentHead != head || currentBase != base || currentRemote != remoteHead {
 		return MergePrepareResult{}, fmt.Errorf("%w: local head, target base, or remote branch changed during merge-fallback validation", ErrMergeResolutionInvalid)
 	}
-	if _, err := runGitAt(ctx, info.Path, "push", remote, head+":refs/heads/"+info.Branch); err != nil {
+	if _, err := runGitAt(ctx, info.Path, "push", remote, head+":refs/heads/"+info.PublishBranch()); err != nil {
 		return MergePrepareResult{}, fmt.Errorf("push validated merge resolution: %w", err)
 	}
 	return MergePrepareResult{Status: MergePrepareStatusClean, HeadSHA: head, HeadChanged: remoteHead != head, Validated: strings.TrimSpace(opts.ValidationCommand) != ""}, nil
@@ -379,7 +270,7 @@ func (l *LocalGit) resolvedMergeHeads(ctx context.Context, info Info, issue Issu
 		return "", "", "", err
 	}
 	defer release()
-	branch, err := runGitAt(ctx, info.Path, "symbolic-ref", "--short", "HEAD")
+	branch, err := readGitAt(ctx, info.Path, "symbolic-ref", "--short", "HEAD")
 	if err != nil {
 		return "", "", "", err
 	}
@@ -404,11 +295,11 @@ func (l *LocalGit) resolvedMergeHeads(ctx context.Context, info Info, issue Issu
 	if _, err := runGitAt(ctx, info.Path, "fetch", remote, "+refs/heads/"+target+":"+ref); err != nil {
 		return "", "", "", err
 	}
-	base, err := runGitAt(ctx, info.Path, "rev-parse", ref)
+	base, err := readGitAt(ctx, info.Path, "rev-parse", ref)
 	if err != nil {
 		return "", "", "", err
 	}
-	head, err := runGitAt(ctx, info.Path, "rev-parse", "HEAD")
+	head, err := readGitAt(ctx, info.Path, "rev-parse", "HEAD")
 	if err != nil {
 		return "", "", "", err
 	}
@@ -419,7 +310,7 @@ func (l *LocalGit) resolvedMergeHeads(ctx context.Context, info Info, issue Issu
 		}
 		return "", "", "", fmt.Errorf("merge resolution does not contain the current target branch: %w", err)
 	}
-	remoteHead, exists, err := remoteBranchHead(ctx, info.Path, remote, info.Branch)
+	remoteHead, exists, err := remoteBranchHead(ctx, info.Path, remote, info.PublishBranch())
 	if err != nil {
 		return "", "", "", err
 	}
@@ -466,137 +357,170 @@ func ValidationProcessOwnerFromContext(ctx context.Context) ValidationProcessOwn
 	return owner
 }
 
-func (l *LocalGit) runValidationCommand(ctx context.Context, info Info, issue Issue, command string) (result gate.CommandResult, resultErr error) {
-	result.Command = command
-	result.ExitCode = -1
-	ctx, release, err := toolcache.UseFromContext(ctx)
-	if err != nil {
-		return result, err
+func WithAttemptWorkspace(ctx context.Context, attempt AttemptWorkspace) context.Context {
+	if attempt == (AttemptWorkspace{}) {
+		return ctx
 	}
-	defer func() { resultErr = errors.Join(resultErr, release()) }()
-	selection, paged := ctx.Value(reviewOutputRangeKey{}).(ReviewOutputRange)
-	if paged && (selection.Offset < 0 || selection.Length < 1 || selection.Length > ReviewSourcePageBytes) {
-		return result, errors.New("invalid review output range")
-	}
-	scratch, err := PrepareWorkerScratch(ctx, info.Path)
-	if err != nil {
-		return result, err
-	}
-	var process ValidationProcess
-	var groupID int
-	defer func() {
-		cleanupCtx := context.WithoutCancel(ctx)
-		var cleanupErr error
-		if process != nil || toolcache.ManagedBuildFromContext(ctx) != "" {
-			cleanupErr = procgroup.Cleanup(groupID)
-			if groupID > 0 {
-				_, err := ReapWorkerArtifactPathProcesses(cleanupCtx, info.Path, scratch, procgroup.DefaultTerminationGrace)
-				cleanupErr = errors.Join(cleanupErr, err)
-			}
-		}
-		if cleanupErr == nil {
-			cleanupErr = CleanupWorkerScratch(info.Path, scratch)
-		}
-		resultErr = errors.Join(resultErr, cleanupErr)
-		if process != nil {
-			resultErr = errors.Join(resultErr, process.Finished(cleanupCtx, result, cleanupErr))
-		}
-	}()
-	if owner := ValidationProcessOwnerFromContext(ctx); owner != nil {
-		process, err = owner(ctx, info, issue, scratch)
-		if err != nil {
-			return result, fmt.Errorf("reserve host validation process: %w", err)
-		}
-	}
-	cmd := commandshell.Command(ctx, command, l.hooks.Shell)
-	cmd.Dir = info.Path
-	cmd.Env = hookEnv(info, issue, l.hooks.StripGitHubTokens)
-	l.applyValidationGoBudget(ctx, cmd)
-	cmd.WaitDelay = workspaceCommandWaitDelay
-	if variables := toolcache.ManagedEnvironment(ctx); len(variables) > 0 {
-		procgroup.SetEnvironment(cmd, procgroup.Environment{Variables: variables})
-	}
-	procgroup.SetTempDir(cmd, scratch)
-	procgroup.Configure(ctx, cmd)
-	result.Evidence = reviewCommandEvidence(ctx, cmd, command)
-	if !result.Evidence.Environment.Known() {
-		result.Evidence = validationEnvironment(ctx, cmd)
-	}
-	l.logger.Info("validating workspace", "workspace_path", info.Path, "command", command)
-	started := time.Now()
-	result.StartedAt = started.UTC()
-	result.Execution = "executed"
-	var output bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &output, &output
-	source := reviewOutputCapture{selection: selection}
-	diagnostics := reviewOutputCapture{selection: ReviewOutputRange{Length: 4 * 1024}}
-	if paged {
-		cmd.Stdout, cmd.Stderr = &source, &diagnostics
-	}
-	if err := cmd.Start(); err != nil {
-		return result, fmt.Errorf("start validation command: %w", err)
-	}
-	groupID = procgroup.GroupID(cmd)
-	if process != nil {
-		identity, registrationErr := procgroup.Inspect(cmd)
-		if registrationErr == nil {
-			registrationErr = process.Started(ctx, identity)
-		}
-		if registrationErr != nil {
-			return result, errors.Join(fmt.Errorf("register host validation process: %w", registrationErr), cmd.Cancel(), cmd.Wait())
-		}
-	}
-	err = cmd.Wait()
-	result.FinishedAt = time.Now().UTC()
-	result.DurationNS = time.Since(started).Nanoseconds()
-	result.Output = tracker.RedactGateOutput(output.String())
-	if paged {
-		if err == nil {
-			result.Output, result.OutputTruncated = source.result()
-			if diagnostics.total > 0 {
-				result.Output += "\n[git diagnostics]\n" + string(diagnostics.page)
-			}
-		} else {
-			result.Output = string(source.page) + string(diagnostics.page)
-			result.OutputTruncated = source.total > int64(len(source.page))
-		}
-		result.OutputTruncated = result.OutputTruncated || diagnostics.total > int64(len(diagnostics.page))
-	}
-	result.Evidence.Checks = gate.CheckObservations(result.Output)
-	if ctx.Err() != nil {
-		return result, ctx.Err()
-	}
-	if err != nil {
-		var exited *exec.ExitError
-		if errors.As(err, &exited) && exited.Exited() {
-			result.ExitCode = exited.ExitCode()
-			return result, nil
-		}
-		return result, fmt.Errorf("validation command failed: %w: %s", err, result.Output)
-	}
-	result.ExitCode = 0
-	return result, nil
+	ctx = context.WithValue(ctx, attemptWorkspaceContextKey{}, attempt)
+	return commandshell.WithCommandStarter(ctx, startAttemptCommand)
 }
 
-func validationEnvironment(ctx context.Context, command *exec.Cmd) *gate.CommandEvidence {
-	evidence := &gate.CommandEvidence{Checks: []gate.CheckObservation{}}
-	probe := validationProbe(ctx, command, "go env -json")
-	if probe == nil {
-		return evidence
+func startAttemptCommand(ctx context.Context, cmd *exec.Cmd) (func() error, error) {
+	if gitexec.IsLocalGitCommand(cmd) {
+		gitexec.ApplyLocalIsolation(cmd)
+		return procgroup.StartOwned(ctx, cmd)
 	}
-	var observed struct {
-		OS           string `json:"GOHOSTOS"`
-		Architecture string `json:"GOHOSTARCH"`
-		Version      string `json:"GOVERSION"`
+	if attempt := AttemptWorkspaceFromContext(ctx); attempt != (AttemptWorkspace{}) && attempt.Key() == "" {
+		return nil, errors.New("native command requires an exact attempt")
 	}
-	output, err := probe.Output()
-	if err == nil && json.Unmarshal(output, &observed) == nil {
-		environment := gate.CheckEnvironment{OS: observed.OS, Architecture: observed.Architecture, GoVersion: observed.Version}
-		if environment.Valid() {
-			evidence.Environment = environment
+	owner := ValidationProcessOwnerFromContext(ctx)
+	if owner == nil {
+		return nil, errors.New("native command requires a fenced session owner")
+	}
+	process, err := owner(ctx, Info{Path: cmd.Dir}, Issue{}, "")
+	if err != nil {
+		return nil, err
+	}
+	if process == nil {
+		return nil, errors.New("native command has no fenced session")
+	}
+	procgroup.Configure(ctx, cmd)
+	var identity procgroup.Identity
+	launch := procgroup.WithStartAcknowledgement(ctx, func(observed procgroup.Identity) error {
+		identity = observed
+		return process.Started(ctx, observed)
+	})
+	if err := procgroup.StartAuthorized(launch, cmd); err != nil {
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), failedWorkspacePreservationTimeout)
+		defer cancel()
+		return nil, errors.Join(err, process.Finished(cleanup, gate.CommandResult{ExitCode: -1}, procgroup.StartRollbackCleanup(err)))
+	}
+	return func() error {
+		runErr, cleanupErr := procgroup.WaitOwned(ctx, cmd, identity)
+		if errors.Is(runErr, exec.ErrWaitDelay) && ctx.Err() == nil {
+			runErr = nil
+		}
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), failedWorkspacePreservationTimeout)
+		defer cancel()
+		code := 0
+		if runErr != nil {
+			code = -1
+		}
+		return errors.Join(runErr, cleanupErr, process.Finished(cleanup, gate.CommandResult{ExitCode: code}, cleanupErr))
+	}, nil
+}
+
+const ReviewSourcePageBytes = reviewcommand.SourcePageBytes
+
+type ReviewOutputRange = reviewcommand.OutputRange
+
+func WithReviewOutputRange(ctx context.Context, selection ReviewOutputRange) context.Context {
+	return reviewcommand.WithOutputRange(ctx, selection)
+}
+
+type ReviewCommandRunner interface {
+	RunReviewCommand(context.Context, Info, Issue, string) (gate.CommandResult, error)
+}
+
+type ReviewSourceReader interface {
+	ReadReviewSource(context.Context, Info, Issue, string, []string, ReviewOutputRange) (gate.CommandResult, error)
+}
+
+type NoChangeReviewPreparer interface {
+	PrepareNoChangeReview(context.Context, Info, Issue, string) (Info, Issue, func() error, error)
+}
+
+func AttributeCommandFailure(result *gate.CommandResult, base string, reproduction gate.CommandResult, err error) {
+	reviewcommand.AttributeCommandFailure(result, base, reproduction, err)
+}
+
+func (l *LocalGit) reviewRunner(ctx context.Context, issue Issue) *reviewcommand.Runner {
+	var reserve func(context.Context, Info, string) (reviewcommand.Process, error)
+	if owner := ValidationProcessOwnerFromContext(ctx); owner != nil {
+		reserve = func(ctx context.Context, info Info, scratch string) (reviewcommand.Process, error) {
+			return owner(ctx, info, issue, scratch)
 		}
 	}
-	return evidence
+	return &reviewcommand.Runner{
+		Root:                   l.root,
+		SourceRoot:             l.sourceRoot,
+		Shell:                  l.hooks.Shell,
+		Logger:                 l.logger,
+		PreservationTimeout:    failedWorkspacePreservationTimeout,
+		NormalizeInfo:          func(info Info) (Info, error) { return l.normalizeInfo(info, issue) },
+		Head:                   func(ctx context.Context, info Info) (string, error) { return l.Head(ctx, info, issue) },
+		AcquireSourceOperation: l.acquireSourceOperation,
+		RemoveLandingWorktree:  l.removeLandingWorktree,
+		HookEnv:                func(info Info) []string { return hookEnv(info, issue, l.hooks.StripGitHubTokens) },
+		CommandEnv: func(inherited []string, info Info) []string {
+			return workspaceCommandEnvironment(inherited, info, issue, l.hooks.StripGitHubTokens)
+		},
+		ReserveProcess:        reserve,
+		PrepareExecutionRoot:  PrepareExecutionScratchRoot,
+		PrepareWorkerScratch:  prepareWorkerScratch,
+		CleanupWorkerScratch:  CleanupWorkerScratch,
+		ReapScratchProcesses:  ReapWorkerArtifactPathProcesses,
+		PrepareIsolatedVolume: PrepareIsolatedScratchVolume,
+		GitCommonDir:          gitCommonDir,
+		StartGoTestReceipts:   l.startGoTestReceipts,
+		FinishGoTestReceipts:  l.finishGoTestReceipts,
+	}
+}
+
+func reviewCommandRequest(ctx context.Context, issue Issue) reviewcommand.Request {
+	var hookOwner reviewcommand.HookOwner
+	if issue.hookOwner != nil {
+		hookOwner = issue.hookOwner
+	}
+	return reviewcommand.Request{
+		HeadSHA:               issue.PullRequestHeadSHA,
+		BaseRef:               issue.BaseRef,
+		ProgressBaseRef:       issue.ProgressBaseRef,
+		NativeRework:          issue.NativeRework,
+		IsolateReviewCommands: issue.IsolateReviewCommands,
+		NativeAttempt:         issue.AttemptWorkspace.Key() != "" || AttemptWorkspaceFromContext(ctx).Key() != "",
+		HookOwner:             hookOwner,
+	}
+}
+
+func (l *LocalGit) PrepareNoChangeReview(ctx context.Context, info Info, issue Issue, expected string) (Info, Issue, func() error, error) {
+	reviewInfo, basePath, cleanup, err := l.reviewRunner(ctx, issue).PrepareNoChangeReview(ctx, info, expected)
+	if err != nil {
+		return Info{}, Issue{}, cleanup, err
+	}
+	reviewIssue := issue
+	if basePath != "" {
+		reviewIssue.preparedValidationPath = basePath
+	}
+	return reviewInfo, reviewIssue, cleanup, nil
+}
+
+func (l *LocalGit) ReviewCommandEnvironment(ctx context.Context, info Info, issue Issue, validation string) gate.CheckEnvironment {
+	return l.ReviewCommandEvidence(ctx, info, issue, validation).Environment
+}
+
+func (l *LocalGit) ReviewCommandEvidence(ctx context.Context, info Info, issue Issue, validation string) *gate.CommandEvidence {
+	ctx = WithAttemptWorkspace(ctx, issue.AttemptWorkspace)
+	return l.reviewRunner(ctx, issue).Evidence(ctx, info, validation)
+}
+
+func (l *LocalGit) RunReviewCommand(ctx context.Context, info Info, issue Issue, command string) (gate.CommandResult, error) {
+	ctx = WithAttemptWorkspace(ctx, issue.AttemptWorkspace)
+	return l.reviewRunner(ctx, issue).RunReview(ctx, info, reviewCommandRequest(ctx, issue), command)
+}
+
+func (l *LocalGit) ReadReviewSource(ctx context.Context, info Info, issue Issue, command string, gitArgs []string, selection ReviewOutputRange) (gate.CommandResult, error) {
+	ctx = WithAttemptWorkspace(ctx, issue.AttemptWorkspace)
+	return l.reviewRunner(ctx, issue).ReadSource(ctx, info, reviewCommandRequest(ctx, issue), command, gitArgs, selection)
+}
+
+func (l *LocalGit) RunBaseCommand(ctx context.Context, info Info, issue Issue, base, command string) (gate.CommandResult, error) {
+	issue.PullRequestHeadSHA = base
+	return l.reviewRunner(ctx, issue).RunBase(ctx, info, reviewCommandRequest(ctx, issue), base, command)
+}
+
+func (l *LocalGit) runValidationCommand(ctx context.Context, info Info, issue Issue, command string) (gate.CommandResult, error) {
+	return l.reviewRunner(ctx, issue).RunValidation(ctx, info, reviewCommandRequest(ctx, issue), command)
 }
 
 // mergeRemoteAncestor applies the checkpoint path's no-dropped-commits rule.
@@ -660,3 +584,25 @@ func (e *ValidationError) Error() string {
 	return fmt.Sprintf("%s gate failed: %v", stage, e.Err)
 }
 func (e *ValidationError) Unwrap() error { return e.Err }
+
+const mergeCommitSubjectLimit = 40
+
+func mergeTargetCommitSubjects(ctx context.Context, directory, head, target string, conflicts []string) ([]string, error) {
+	if len(conflicts) == 0 {
+		return nil, nil
+	}
+	args := []string{"--literal-pathspecs", "log", "--format=%s", "--max-count=41", head + ".." + target, "--"}
+	args = append(args, conflicts...)
+	out, err := readGitAt(ctx, directory, args...)
+	if err != nil {
+		return nil, fmt.Errorf("read merge target commit subjects: %w", err)
+	}
+	if strings.TrimSpace(out) == "" {
+		return nil, nil
+	}
+	subjects := strings.Split(strings.TrimSpace(out), "\n")
+	if len(subjects) > mergeCommitSubjectLimit {
+		subjects = append(subjects[:mergeCommitSubjectLimit], "[additional target commits truncated]")
+	}
+	return subjects, nil
+}

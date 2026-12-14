@@ -16,6 +16,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/backendcapacity"
 	"github.com/digitaldrywood/detent/internal/procgroup"
 	"github.com/digitaldrywood/detent/internal/runner"
+	"github.com/digitaldrywood/detent/internal/sessiontimeout"
 )
 
 const (
@@ -28,6 +29,7 @@ const (
 	threadReadRequestID     = 7
 	accountReadRequestID    = 8
 	rateLimitsReadRequestID = 9
+	finalTurnStartRequestID = 10
 	methodNotFoundCode      = -32601
 	chromeDevToolsServer    = "chrome-devtools"
 	mcpToolApprovalKind     = "mcp_tool_call"
@@ -37,7 +39,7 @@ const (
 	defaultClientVersion = "0.1.0"
 
 	defaultReadTimeout = time.Minute
-	defaultTurnTimeout = time.Hour
+	defaultTurnTimeout = sessiontimeout.DefaultTurn
 
 	maxToolFailureDiagnosticBytes = 2048
 )
@@ -45,7 +47,7 @@ const (
 var (
 	ErrResponseError            = errors.New("codex response error")
 	ErrInvalidResponse          = errors.New("invalid codex response")
-	ErrStreamStalled            = errors.New("codex stream stalled")
+	ErrStreamStalled            = sessiontimeout.ErrIdle
 	ErrTurnFailed               = errors.New("codex turn failed")
 	ErrTransportClose           = errors.New("close codex app-server transport")
 	ErrSubscriptionAuthRequired = errors.New("codex ChatGPT subscription authentication is required")
@@ -117,9 +119,11 @@ func (e *ResponseError) BackendErrorMessage() string {
 }
 
 type TurnFailedError struct {
-	Status  string
-	Message string
-	Body    string
+	ProviderCode string
+	Operation    string
+	Status       string
+	Message      string
+	Body         string
 }
 
 func (e *TurnFailedError) Error() string {
@@ -188,7 +192,10 @@ type ClientInfo struct {
 }
 
 type RunTurnRequest struct {
+	FinalPrompt           func() string
 	TextOnly              bool
+	IsolatedTools         bool
+	DisableMCP            bool
 	Permissions           string
 	RuntimeWorkspaceRoots []string
 	Config                map[string]any
@@ -233,6 +240,7 @@ type DynamicTool struct {
 	Name        string          `json:"name"`
 	Description string          `json:"description"`
 	InputSchema json.RawMessage `json:"inputSchema"`
+	Concurrent  bool            `json:"-"`
 }
 
 type DynamicToolCall struct {
@@ -272,6 +280,7 @@ type Model struct {
 type Account struct {
 	Type               string
 	PlanType           string
+	Email              string
 	RequiresOpenAIAuth bool
 }
 
@@ -325,6 +334,7 @@ type Update struct {
 	ThreadID            string
 	TurnID              string
 	AuxiliaryTurn       bool
+	NonActivity         bool
 	ItemID              string
 	Tool                string
 	Command             string
@@ -468,9 +478,22 @@ func WithThreadPreparation(prepare func(context.Context, string) error) AppServe
 
 func (s *AppServer) RunTurn(ctx context.Context, req RunTurnRequest, onUpdate UpdateHandler) (result RunTurnResult, err error) {
 	ctx = contextOrBackground(ctx)
+	turnAuthority := ctx
 	if req.ConversationControl != nil {
 		ctx = WithConversationTurn(ctx)
 	}
+	lifetime := sessiontimeout.Start(ctx, req.StallTimeout, req.turnTimeout(s.turnTimeout), s.timeoutContext)
+	ctx = lifetime.Context()
+	defer lifetime.Close()
+	confirmedTerminal := false
+	turnError := func(err error) error {
+		if confirmedTerminal {
+			return errors.Join(err, context.Cause(turnAuthority))
+		}
+		return lifetime.Result(err)
+	}
+	defer func() { err = turnError(err) }()
+
 	prompt, cleanupPrompt, err := prepareTurnPrompt(req.Prompt, req.TempDir)
 	if err != nil {
 		now := s.now()
@@ -518,11 +541,12 @@ func (s *AppServer) RunTurn(ctx context.Context, req RunTurnRequest, onUpdate Up
 	if err := s.initialize(ctx, transport, onUpdate); err != nil {
 		return RunTurnResult{}, err
 	}
-	if req.TextOnly {
+	if req.TextOnly || req.IsolatedTools || req.DisableMCP {
 		if err := s.disableTextOnlyMCP(ctx, transport, &req); err != nil {
 			return RunTurnResult{}, err
 		}
 	}
+	lifetime.Activity()
 	authenticationMode := ""
 	if req.RequireSubscriptionAuth {
 		account, err := s.account(ctx, transport)
@@ -548,6 +572,7 @@ func (s *AppServer) RunTurn(ctx context.Context, req RunTurnRequest, onUpdate Up
 			return RunTurnResult{}, err
 		}
 	}
+	lifetime.Activity()
 	model := runtimeIdentity.Model()
 	if model == "" && strings.TrimSpace(req.Model) == "" {
 		model, err = s.resolveDefaultModel(ctx, transport, req.Workspace, onUpdate)
@@ -572,45 +597,75 @@ func (s *AppServer) RunTurn(ctx context.Context, req RunTurnRequest, onUpdate Up
 		}
 	}
 
+	turnTransport := transport
+	var tools *toolTransport
+	if req.ToolHandler != nil {
+		tools = newToolTransport(ctx, transport, req.ToolHandler, s.logger, lifetime, concurrentDynamicTools(req.DynamicTools))
+		defer func() { err = tools.finish(turnError(err)) }()
+		turnTransport = tools
+	}
 	elicitationState := newMCPElicitationState(req.MCPElicitationPolicy, onUpdate)
-	turn, err := s.startTurn(ctx, transport, req, threadID, elicitationState, onUpdate)
-	if err != nil {
-		return RunTurnResult{}, err
-	}
-	turnID := turn.ID
-
-	result = RunTurnResult{
-		ThreadID:           threadID,
-		TurnID:             turnID,
-		SessionID:          threadID + "-" + turnID,
-		AuthenticationMode: authenticationMode,
-	}
-	if !turn.StartedEmitted {
-		startedIdentity := runtimeIdentity.Merge(turn.RuntimeIdentity)
-		if turn.Model != "" {
-			startedIdentity = startedIdentity.Merge(agentidentity.RuntimeUpdate(
-				turn.Model,
-				"",
-				"",
-				"",
-				time.Time{},
-			))
+	for turnIndex := range 2 {
+		confirmedTerminal = false
+		startID := turnStartRequestID
+		if turnIndex > 0 {
+			startID = finalTurnStartRequestID
 		}
-		if err := emitUpdate(Update{
-			Type:            UpdateTurnStarted,
-			Method:          "turn/start",
-			ThreadID:        threadID,
-			TurnID:          turnID,
-			Status:          "started",
-			Model:           startedIdentity.Model(),
-			RuntimeIdentity: startedIdentity,
-		}, onUpdate); err != nil {
+		turn, err := s.startTurn(ctx, turnTransport, startID, req, threadID, elicitationState, onUpdate)
+		if err != nil {
 			return RunTurnResult{}, err
 		}
-	}
+		turnID := turn.ID
+		lifetime.Activity()
+		if tools != nil {
+			tools.observeTurn(threadID, turnID)
+		}
 
-	if err := s.streamTurn(ctx, transport, threadID, turnID, req.turnTimeout(s.turnTimeout), req.StallTimeout, req.ToolHandler, elicitationState, onUpdate); err != nil {
-		return RunTurnResult{}, err
+		result = RunTurnResult{
+			ThreadID:           threadID,
+			TurnID:             turnID,
+			SessionID:          threadID + "-" + turnID,
+			AuthenticationMode: authenticationMode,
+		}
+		if !turn.StartedEmitted {
+			startedIdentity := runtimeIdentity.Merge(turn.RuntimeIdentity)
+			if turn.Model != "" {
+				startedIdentity = startedIdentity.Merge(agentidentity.RuntimeUpdate(
+					turn.Model,
+					"",
+					"",
+					"",
+					time.Time{},
+				))
+			}
+			if err := emitUpdate(Update{
+				Type:            UpdateTurnStarted,
+				Method:          "turn/start",
+				ThreadID:        threadID,
+				TurnID:          turnID,
+				Status:          "started",
+				Model:           startedIdentity.Model(),
+				RuntimeIdentity: startedIdentity,
+			}, onUpdate); err != nil {
+				return RunTurnResult{}, err
+			}
+		}
+
+		confirmedTerminal, err = s.streamTurn(turnAuthority, lifetime, turnTransport, threadID, turnID, req.ToolHandler, elicitationState, onUpdate)
+		if err != nil {
+			return RunTurnResult{}, err
+		}
+		if tools != nil {
+			tools.observeTurn("", "")
+		}
+
+		if turnIndex == 0 && req.FinalPrompt != nil {
+			if prompt := req.FinalPrompt(); prompt != "" {
+				req.Prompt = prompt
+				continue
+			}
+		}
+		break
 	}
 
 	return result, nil
@@ -666,13 +721,16 @@ func (s *AppServer) ReadCapacity(ctx context.Context) (observation runner.Capaci
 	if err != nil {
 		return observation, err
 	}
+	observation.Billing = account.BillingBasis()
+	observation.AccountLabel = account.Email
+	observation.AccountKnown = true
 	if !account.SubscriptionBased() {
 		return observation, runner.ErrCapacityReadUnsupported
 	}
 	if err := sendRequest(ctx, transport, rateLimitsReadRequestID, "account/rateLimits/read", nil); err != nil {
 		return observation, err
 	}
-	result, err := s.awaitResponse(ctx, transport, rateLimitsReadRequestID, nil, nil, nil)
+	result, err := s.awaitResponse(ctx, transport, rateLimitsReadRequestID, "", nil, nil, nil)
 	if err != nil {
 		var responseErr *ResponseError
 		if errors.As(err, &responseErr) && responseErr.Code == methodNotFoundCode {
@@ -681,10 +739,9 @@ func (s *AppServer) ReadCapacity(ctx context.Context) (observation runner.Capaci
 		return observation, err
 	}
 	var response struct {
-		AccountID            string                              `json:"accountId"`
-		RateLimits           *rateLimitSnapshotPayload           `json:"rateLimits"`
-		RateLimitsByLimitID  map[string]rateLimitSnapshotPayload `json:"rateLimitsByLimitId"`
-		OrdinaryUsageAllowed json.RawMessage                     `json:"ordinaryUsageAllowed"`
+		AccountID           string                              `json:"accountId"`
+		RateLimits          *rateLimitSnapshotPayload           `json:"rateLimits"`
+		RateLimitsByLimitID map[string]rateLimitSnapshotPayload `json:"rateLimitsByLimitId"`
 	}
 	if err := json.Unmarshal(result, &response); err != nil {
 		return observation, fmt.Errorf("%w: decode account/rateLimits/read result: %w", ErrInvalidResponse, err)
@@ -699,18 +756,7 @@ func (s *AppServer) ReadCapacity(ctx context.Context) (observation runner.Capaci
 		observation.RateLimits = rateLimitsFromCodex(response.RateLimits.snapshot())
 		observation.Status, _ = CapacityStatus(observation.RateLimits)
 	}
-	if len(response.OrdinaryUsageAllowed) > 0 {
-		var allowed *bool
-		if err := json.Unmarshal(response.OrdinaryUsageAllowed, &allowed); err != nil {
-			return runner.CapacityObservation{}, fmt.Errorf("%w: decode ordinary usage permission: %w", ErrInvalidResponse, err)
-		}
-		observation.Status.Available = allowed != nil && *allowed
-		if allowed != nil {
-			observation.Status.Exhausted = !*allowed
-		} else {
-			observation.Status = runner.CapacityStatus{}
-		}
-	}
+
 	return observation, nil
 }
 
@@ -718,7 +764,7 @@ func (s *AppServer) account(ctx context.Context, transport Transport) (account A
 	if err := sendRequest(ctx, transport, accountReadRequestID, "account/read", map[string]any{"refreshToken": false}); err != nil {
 		return Account{}, err
 	}
-	result, err := s.awaitResponse(ctx, transport, accountReadRequestID, nil, nil, nil)
+	result, err := s.awaitResponse(ctx, transport, accountReadRequestID, "", nil, nil, nil)
 	if err != nil {
 		return Account{}, err
 	}
@@ -726,6 +772,7 @@ func (s *AppServer) account(ctx context.Context, transport Transport) (account A
 		Account *struct {
 			Type     string `json:"type"`
 			PlanType string `json:"planType"`
+			Email    string `json:"email"`
 		} `json:"account"`
 		RequiresOpenAIAuth bool `json:"requiresOpenaiAuth"`
 	}
@@ -736,6 +783,7 @@ func (s *AppServer) account(ctx context.Context, transport Transport) (account A
 	if response.Account != nil {
 		account.Type = strings.TrimSpace(response.Account.Type)
 		account.PlanType = strings.TrimSpace(response.Account.PlanType)
+		account.Email = strings.TrimSpace(response.Account.Email)
 	}
 	return account, nil
 }
@@ -777,7 +825,7 @@ func (s *AppServer) ListModels(ctx context.Context) (models []Model, err error) 
 		if err := sendRequest(ctx, transport, modelListRequestID, "model/list", params); err != nil {
 			return nil, err
 		}
-		result, err := s.awaitResponse(ctx, transport, modelListRequestID, nil, nil, nil)
+		result, err := s.awaitResponse(ctx, transport, modelListRequestID, "", nil, nil, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -874,7 +922,7 @@ func (s *AppServer) VerifyThread(ctx context.Context, threadID string) (err erro
 	if err := sendRequest(ctx, transport, threadReadRequestID, "thread/read", params); err != nil {
 		return err
 	}
-	result, err := s.awaitResponse(ctx, transport, threadReadRequestID, nil, nil, nil)
+	result, err := s.awaitResponse(ctx, transport, threadReadRequestID, "", nil, nil, nil)
 	if err != nil {
 		return err
 	}
@@ -903,7 +951,7 @@ func (s *AppServer) initialize(ctx context.Context, transport Transport, onUpdat
 	if err := sendRequest(ctx, transport, initializeRequestID, "initialize", params); err != nil {
 		return err
 	}
-	if _, err := s.awaitResponse(ctx, transport, initializeRequestID, nil, nil, onUpdate); err != nil {
+	if _, err := s.awaitResponse(ctx, transport, initializeRequestID, "", nil, nil, onUpdate); err != nil {
 		return err
 	}
 	markTransportReady(transport, s.now())
@@ -1010,7 +1058,7 @@ func (s *AppServer) startThread(
 		return "", agentidentity.Identity{}, err
 	}
 
-	result, err := s.awaitResponse(ctx, transport, threadStartRequestID, req.ToolHandler, nil, onUpdate)
+	result, err := s.awaitResponse(ctx, transport, threadStartRequestID, "", req.ToolHandler, nil, onUpdate)
 	if err != nil {
 		return "", agentidentity.Identity{}, err
 	}
@@ -1080,7 +1128,7 @@ func (s *AppServer) resumeThread(
 		return "", agentidentity.Identity{}, err
 	}
 
-	result, err := s.awaitResponse(ctx, transport, threadResumeRequestID, req.ToolHandler, nil, onUpdate)
+	result, err := s.awaitResponse(ctx, transport, threadResumeRequestID, "", req.ToolHandler, nil, onUpdate)
 	if err != nil {
 		return "", agentidentity.Identity{}, err
 	}
@@ -1123,6 +1171,7 @@ type startTurnResult struct {
 func (s *AppServer) startTurn(
 	ctx context.Context,
 	transport Transport,
+	startID int,
 	req RunTurnRequest,
 	threadID string,
 	elicitationState *mcpElicitationState,
@@ -1152,7 +1201,7 @@ func (s *AppServer) startTurn(
 		params["effort"] = req.ReasoningEffort
 	}
 
-	if err := sendRequest(ctx, transport, turnStartRequestID, "turn/start", params); err != nil {
+	if err := sendRequest(ctx, transport, startID, "turn/start", params); err != nil {
 		return startTurnResult{}, err
 	}
 
@@ -1170,7 +1219,7 @@ func (s *AppServer) startTurn(
 		return onUpdate(update)
 	}
 
-	result, err := s.awaitResponse(ctx, transport, turnStartRequestID, req.ToolHandler, elicitationState, trackTurnStarted)
+	result, err := s.awaitResponse(ctx, transport, startID, threadID, req.ToolHandler, elicitationState, trackTurnStarted)
 	if err != nil {
 		return startTurnResult{}, err
 	}
@@ -1229,7 +1278,7 @@ func (s *AppServer) resolveDefaultModel(
 	if err := sendRequest(ctx, transport, configReadRequestID, "config/read", params); err != nil {
 		return "", err
 	}
-	result, err := s.awaitResponse(ctx, transport, configReadRequestID, nil, nil, onUpdate)
+	result, err := s.awaitResponse(ctx, transport, configReadRequestID, "", nil, nil, onUpdate)
 	if err != nil {
 		var responseErr *ResponseError
 		if errors.As(err, &responseErr) {
@@ -1253,6 +1302,7 @@ func (s *AppServer) awaitResponse(
 	ctx context.Context,
 	transport Transport,
 	requestID int,
+	threadID string,
 	toolHandler DynamicToolHandler,
 	elicitationState *mcpElicitationState,
 	onUpdate UpdateHandler,
@@ -1263,6 +1313,7 @@ func (s *AppServer) awaitResponse(
 		ctx, cancel = s.timeoutContext(ctx, s.readTimeout, nil)
 		defer cancel()
 	}
+	var turnID string
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, fmt.Errorf("wait for %s response: %w", requestName(requestID), err)
@@ -1285,6 +1336,27 @@ func (s *AppServer) awaitResponse(
 				return nil, fmt.Errorf("%w: %s response missing result", ErrInvalidResponse, requestName(requestID))
 			}
 			return msg.Result, nil
+		}
+
+		if requestID == turnStartRequestID || requestID == finalTurnStartRequestID {
+			if msg.Method == "turn/started" {
+				update, ok, err := updateFromMessage(msg)
+				if err != nil {
+					return nil, err
+				}
+				if ok && (update.ThreadID == "" || update.ThreadID == threadID) {
+					turnID = update.TurnID
+					if turnID != "" {
+						if err := emitUpdate(update, onUpdate); err != nil {
+							return nil, err
+						}
+						return json.Marshal(map[string]any{"turn": map[string]string{"id": turnID}})
+					}
+				}
+			}
+			if failure := earlyTurnFailure(msg, threadID, turnID); failure != nil {
+				return nil, failure
+			}
 		}
 
 		if err := elicitationState.observe(msg); err != nil {
@@ -1311,28 +1383,73 @@ func (r RunTurnRequest) turnTimeout(fallback time.Duration) time.Duration {
 }
 
 func (s *AppServer) streamTurn(
-	ctx context.Context,
+	authority context.Context,
+	lifetime *sessiontimeout.Session,
 	transport Transport,
 	threadID string,
 	turnID string,
-	turnTimeout time.Duration,
-	stallTimeout time.Duration,
 	toolHandler DynamicToolHandler,
 	elicitationState *mcpElicitationState,
 	onUpdate UpdateHandler,
-) error {
+) (bool, error) {
+	ctx := lifetime.Context()
+	var snapshotRequested bool
 	for {
-		msg, err := receiveTurnMessage(ctx, transport, turnTimeout, stallTimeout, s.timeoutContext)
+		var msg Message
+		err := context.Cause(ctx)
+		if err == nil {
+			msg, err = transport.Receive(ctx)
+		}
 		if err != nil {
-			return fmt.Errorf("stream turn: %w", err)
+			if authority.Err() == nil {
+				if update, confirmed := s.reconcileTerminalTurn(authority, threadID, turnID); confirmed {
+					if err := emitUpdate(update, onUpdate); err != nil {
+						return false, err
+					}
+					return update.Status != "interrupted" || ctx.Err() == nil, finishProviderTurn(update)
+				}
+			}
+			return false, fmt.Errorf("stream turn: %w", err)
+		}
+
+		if legacy := legacyTurnCompletion(msg, threadID, turnID); legacy != nil {
+			if legacy.retry {
+				continue
+			}
+			if legacy.failure != nil {
+				return true, legacy.failure
+			}
+			if err := emitUpdate(legacy.update, onUpdate); err != nil {
+				return false, err
+			}
+			return legacy.update.Status != "interrupted" || ctx.Err() == nil, finishProviderTurn(legacy.update)
+		}
+
+		if !snapshotRequested && finalAnswerForTurn(msg, threadID, turnID) {
+			snapshotRequested = true
+			if err := requestTurnSnapshot(ctx, transport, threadID); err != nil {
+				s.logger.DebugContext(ctx, "request provider terminal snapshot", "error", err)
+			}
+		}
+		if snapshotRequested && msg.Method == "" && requestIDMatches(msg.ID, threadReadRequestID) {
+			if update, confirmed := terminalTurnSnapshot(msg.Result, threadID, turnID); confirmed {
+				if err := emitUpdate(update, onUpdate); err != nil {
+					return false, err
+				}
+				return update.Status != "interrupted" || ctx.Err() == nil, finishProviderTurn(update)
+			}
+		}
+
+		if failure := earlyTurnFailure(msg, threadID, turnID); msg.Method != "turn/completed" && failure != nil && failure.ProviderCode != "other" {
+			return false, failure
 		}
 
 		if err := elicitationState.observe(msg); err != nil {
-			return err
+			return false, err
 		}
 		handled, err := handleServerRequest(ctx, transport, msg, toolHandler, elicitationState, s.logger)
 		if err != nil {
-			return err
+			return false, err
 		}
 		if handled {
 			continue
@@ -1340,27 +1457,44 @@ func (s *AppServer) streamTurn(
 
 		update, ok, err := updateFromMessage(msg)
 		if err != nil {
-			return err
+			return false, err
 		}
 		if !ok {
 			continue
 		}
 		update.AuxiliaryTurn = !turnUpdateMatches(update, threadID, turnID)
+		if update.Type == UpdateTurnCompleted {
+			if update.ThreadID == "" || update.TurnID == "" || update.Status == "" {
+				if !update.AuxiliaryTurn && update.Status == "failed" && update.BackendErrorBody != "" {
+					update.NonActivity = true
+					if err := emitUpdate(update, onUpdate); err != nil {
+						return false, err
+					}
+					return false, finishProviderTurn(update)
+				}
+				continue
+			}
+			if !update.AuxiliaryTurn {
+				if failure := earlyTurnFailure(msg, threadID, turnID); failure != nil && failure.ProviderCode != "other" {
+					return true, failure
+				}
+			}
+		}
+		update.NonActivity = update.ThreadID != threadID || update.TurnID != turnID || !observeTurnActivity(lifetime, update)
 		if err := emitUpdate(update, onUpdate); err != nil {
-			return err
+			return false, err
 		}
 		if update.Type != UpdateTurnCompleted || update.AuxiliaryTurn {
 			continue
 		}
-		if update.Status == "" || update.Status == "completed" {
-			return nil
-		}
-		return &TurnFailedError{
-			Status:  update.Status,
-			Message: update.BackendErrorMessage,
-			Body:    update.BackendErrorBody,
-		}
+		return update.Status != "interrupted" || ctx.Err() == nil, finishProviderTurn(update)
 	}
+}
+
+func observeTurnActivity(lifetime *sessiontimeout.Session, update Update) bool {
+	return runner.ObserveProviderActivity(lifetime, runner.AgentUpdate{
+		Type: runner.AgentUpdateType(update.Type), ThreadID: update.ThreadID, TurnID: update.TurnID, ItemID: update.ItemID, Delta: update.Delta,
+	}, update.Type == UpdateToolStarted && update.Tool == "commandExecution" && update.Status == "inProgress")
 }
 
 func turnUpdateMatches(update Update, threadID string, turnID string) bool {
@@ -1371,28 +1505,6 @@ func turnUpdateMatches(update Update, threadID string, turnID string) bool {
 		return false
 	}
 	return true
-}
-
-func receiveTurnMessage(
-	ctx context.Context,
-	transport Transport,
-	turnTimeout time.Duration,
-	stallTimeout time.Duration,
-	timeoutContext timeoutContextFactory,
-) (Message, error) {
-	if stallTimeout <= 0 || turnTimeout > 0 && turnTimeout < stallTimeout {
-		return receiveWithTimeout(ctx, transport, turnTimeout, timeoutContext)
-	}
-
-	stallErr := fmt.Errorf("%w after %s", ErrStreamStalled, stallTimeout)
-	receiveCtx, cancel := timeoutContext(contextOrBackground(ctx), stallTimeout, stallErr)
-	defer cancel()
-
-	msg, err := transport.Receive(receiveCtx)
-	if err != nil && errors.Is(context.Cause(receiveCtx), ErrStreamStalled) {
-		return Message{}, context.Cause(receiveCtx)
-	}
-	return msg, err
 }
 
 func sendRequest(ctx context.Context, transport Transport, id int, method string, params any) error {
@@ -1436,6 +1548,9 @@ func handleServerRequest(
 		}
 	}
 
+	if ctx.Err() != nil {
+		return true, fmt.Errorf("respond to codex server request %s: %w", msg.Method, ctx.Err())
+	}
 	if err := transport.Send(ctx, response); err != nil {
 		return true, fmt.Errorf("respond to codex server request %s: %w", msg.Method, err)
 	}
@@ -2677,17 +2792,6 @@ func (p *creditsSnapshotPayload) credits() *CreditsSnapshot {
 	}
 }
 
-func receiveWithTimeout(ctx context.Context, transport Transport, timeout time.Duration, timeoutContext timeoutContextFactory) (Message, error) {
-	ctx = contextOrBackground(ctx)
-	if timeout <= 0 {
-		return transport.Receive(ctx)
-	}
-
-	receiveCtx, cancel := timeoutContext(ctx, timeout, nil)
-	defer cancel()
-	return transport.Receive(receiveCtx)
-}
-
 func setOptional(params map[string]any, key string, value any) {
 	if value == nil {
 		return
@@ -2712,7 +2816,7 @@ func requestName(id int) string {
 		return "initialize"
 	case threadStartRequestID:
 		return "thread/start"
-	case turnStartRequestID:
+	case turnStartRequestID, finalTurnStartRequestID:
 		return "turn/start"
 	case threadResumeRequestID:
 		return "thread/resume"

@@ -2,17 +2,16 @@ package cloudentry
 
 import (
 	"context"
-	"database/sql"
 	"net/url"
 
 	"github.com/digitaldrywood/detent/internal/web/templates"
 )
 
 type organizationQuerier interface {
-	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+	QueryContext(context.Context, string, ...any) (entryRows, error)
 }
 
-func (s *Service) freeSlotUsed(ctx context.Context, q organizationQuerier, session accountSession) (bool, error) {
+func (s *Service) freeSlotUsed(ctx context.Context, q organizationQuerier, session accountSession) (_ bool, resultErr error) {
 	memberships, err := s.config.Provider.Memberships(ctx, session.Subject, "")
 	if err != nil {
 		return false, err
@@ -27,7 +26,7 @@ func (s *Service) freeSlotUsed(ctx context.Context, q organizationQuerier, sessi
 	if err != nil {
 		return false, err
 	}
-	defer rows.Close()
+	defer closeEntryRows(rows, &resultErr)
 	var organizations []Organization
 	for rows.Next() {
 		organization, err := scanOrganization(rows)
@@ -60,11 +59,11 @@ func (s *Service) freeSlotUsed(ctx context.Context, q organizationQuerier, sessi
 	return false, nil
 }
 
-func (s *Service) creationPriceAllowed(id string) bool {
+func (s *Service) creationPriceAllowed(ctx context.Context, id string) bool {
 	if s.config.Allocation == nil || s.config.Billing == nil {
 		return false
 	}
-	for _, price := range s.allocationPrices() {
+	for _, price := range s.allocationPrices(ctx) {
 		if price.PriceID == id && price.Plan.ID != "free" && price.Plan.ID != "pilot_free" && price.Plan.ID != "comp_team" {
 			return true
 		}
@@ -81,8 +80,8 @@ func (s *Service) creationPlans(ctx context.Context, session accountSession) (bo
 		return false, nil, err
 	}
 	prices := []templates.HostedBillingPrice{}
-	for _, price := range s.allocationPrices() {
-		if s.creationPriceAllowed(price.PriceID) {
+	for _, price := range s.allocationPrices(ctx) {
+		if s.creationPriceAllowed(ctx, price.PriceID) {
 			prices = append(prices, templates.HostedBillingPrice{ID: price.PriceID, Label: price.Label})
 		}
 	}

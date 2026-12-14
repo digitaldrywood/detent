@@ -4,12 +4,16 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -18,6 +22,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/antigravity"
 	"github.com/digitaldrywood/detent/internal/budget"
 	"github.com/digitaldrywood/detent/internal/codex"
 	workflowconfig "github.com/digitaldrywood/detent/internal/config"
@@ -25,6 +30,14 @@ import (
 	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/gobudget"
 	"github.com/digitaldrywood/detent/internal/hub"
+	"github.com/digitaldrywood/detent/internal/hubclient"
+	"github.com/digitaldrywood/detent/internal/hubclient/api"
+	"github.com/digitaldrywood/detent/internal/hubserver"
+	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/leasestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/postgres"
+	"github.com/digitaldrywood/detent/internal/hubserver/projectstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/observability"
 	projectpkg "github.com/digitaldrywood/detent/internal/project"
 	runnerpkg "github.com/digitaldrywood/detent/internal/runner"
@@ -32,11 +45,15 @@ import (
 	"github.com/digitaldrywood/detent/internal/serviceapi"
 	"github.com/digitaldrywood/detent/internal/store"
 	"github.com/digitaldrywood/detent/internal/telemetry"
+	"github.com/digitaldrywood/detent/internal/testenv"
 	"github.com/digitaldrywood/detent/internal/testutil/fakehub"
 	"github.com/digitaldrywood/detent/internal/testutil/projectfixture"
 	"github.com/digitaldrywood/detent/internal/toolcache"
+	"github.com/digitaldrywood/detent/internal/tracker"
 	detentupdate "github.com/digitaldrywood/detent/internal/update"
 	"github.com/digitaldrywood/detent/internal/workspace"
+
+	"gopkg.in/yaml.v3"
 )
 
 var errProjectFactoryStub = errors.New("project factory stub")
@@ -196,7 +213,7 @@ func TestBuildRunnerDependenciesCarriesServiceConnection(t *testing.T) {
 
 	cfg := workflowconfig.Default()
 	cfg.Tracker.Kind = workflowconfig.TrackerHubNative
-	cfg.Workspace.Root = t.TempDir()
+	cfg.Workspace.Root = testenv.TempDir(t)
 	cfg.Workspace.Kind = workspace.KindFilesystem
 	cfg.Hooks.AfterCreate = "printf A > hook-marker"
 	connection := serviceapi.Connection{Address: "100.111.222.33:4100", DispositionToken: "worker-token"}
@@ -244,14 +261,10 @@ func TestServiceConnectionForProjectUsesScopedToken(t *testing.T) {
 }
 
 func TestBuildRunnerSupportsClaudeCodeBackendRoutes(t *testing.T) {
-	if testing.Short() {
-		t.Skip("process lifecycle integration")
-	}
-
 	t.Parallel()
 
 	source := initRunnerSourceRepo(t)
-	claudeCommand, argsPath, stdinPath := writeRunnerClaudeStub(t)
+	claudeCommand, argsPath, stdinPath, scratchRecordPath := writeRunnerClaudeStub(t)
 	sessionStore := &runnerSessionStore{sessionID: 833}
 	startedAt := time.Date(2026, 7, 2, 13, 30, 0, 0, time.UTC)
 
@@ -311,6 +324,13 @@ Prompt {{ issue.identifier }}
 	// reaper dependency rather than spawning a PATH stub under a real deadline.
 	var reapedPaths []string
 	deps.ReapWorkspaceProcesses = func(_ context.Context, path string, _ time.Duration) (int, error) {
+		info, err := os.Stat(path)
+		if err != nil {
+			return 0, fmt.Errorf("inspect reaper target: %w", err)
+		}
+		if !info.IsDir() {
+			return 0, fmt.Errorf("reaper target %q is not a directory", path)
+		}
 		reapedPaths = append(reapedPaths, path)
 		return 0, nil
 	}
@@ -337,18 +357,17 @@ Prompt {{ issue.identifier }}
 	if len(reapedPaths) == 0 {
 		t.Fatal("workspace reaper was not called")
 	}
-	workspaceRoot, err := filepath.EvalSymlinks(workflow.Config.Workspace.Root)
-	if err != nil {
-		t.Fatalf("EvalSymlinks(%q) error = %v", workflow.Config.Workspace.Root, err)
+	scratchPath := readRunnerFile(t, scratchRecordPath)
+	if !filepath.IsAbs(scratchPath) {
+		t.Fatalf("Claude scratch path = %q, want an absolute path", scratchPath)
 	}
 	for _, path := range reapedPaths {
-		resolvedPath, err := filepath.EvalSymlinks(path)
-		if err != nil {
-			t.Fatalf("EvalSymlinks(%q) error = %v", path, err)
+		if path != scratchPath {
+			t.Errorf("reaped path = %q, want Claude scratch %q", path, scratchPath)
 		}
-		if !filepath.IsAbs(resolvedPath) || !strings.HasPrefix(resolvedPath, workspaceRoot+string(os.PathSeparator)) {
-			t.Errorf("reaped path = %q, want a workspace beneath %q", path, workflow.Config.Workspace.Root)
-		}
+	}
+	if _, err := os.Lstat(scratchPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("Claude scratch cleanup: %v", err)
 	}
 
 	if result.FinalState != runnerpkg.FinalStateCompleted || result.Output != "claude streamed" {
@@ -374,10 +393,12 @@ Prompt {{ issue.identifier }}
 	}
 
 	args := readRunnerLines(t, argsPath)
+	if slices.Contains(args, "--max-turns") {
+		t.Fatalf("Claude implementation received a turn limit: %q", args)
+	}
 	wantPrefix := []string{
 		"-p", "--output-format", "stream-json", "--verbose",
 		"--model", "fable",
-		"--max-turns", "20",
 		"--effort", "high",
 		"--permission-mode", "acceptEdits",
 		"--allowedTools", "Bash", "Edit",
@@ -420,25 +441,32 @@ func TestBuildAgentBackendUnsupportedKindNamesSupportedKinds(t *testing.T) {
 func TestBuildRunnerUsesTopLevelPricingPath(t *testing.T) {
 	t.Parallel()
 
-	cfg := workflowconfig.Default()
-	cfg.Tracker.Kind = workflowconfig.TrackerHubNative
-	cfg.Workspace.Root = t.TempDir()
-	cfg.Budget.PricingPath = filepath.Join(t.TempDir(), "missing-models.yaml")
+	for _, tt := range []struct {
+		name, tracker string
+		wantLoadError bool
+	}{
+		{name: "native defers approved pricing", tracker: workflowconfig.TrackerHubNative},
+		{name: "non-native loads local pricing", tracker: workflowconfig.TrackerGitHub, wantLoadError: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := workflowconfig.Default()
+			cfg.Tracker.Kind = tt.tracker
+			cfg.Workspace.Root = t.TempDir()
+			cfg.Budget.PricingPath = filepath.Join(t.TempDir(), "missing-models.yaml")
 
-	_, err := buildRunner(workflowconfig.Workflow{Config: cfg}, "alpha", "", globalconfig.Memory{}, gobudget.Budget{}, nil, nil, serviceapi.Connection{})
-	if err == nil {
-		t.Fatal("buildRunner() error = nil, want pricing load error")
-	}
-	if !strings.Contains(err.Error(), "load pricing") {
-		t.Fatalf("buildRunner() error = %v, want load pricing error", err)
+			_, err := buildRunner(workflowconfig.Workflow{Config: cfg}, "alpha", "", globalconfig.Memory{}, gobudget.Budget{}, nil, nil, serviceapi.Connection{})
+			if tt.wantLoadError {
+				if err == nil || !strings.Contains(err.Error(), "load pricing") {
+					t.Fatalf("buildRunner() error = %v, want load pricing error", err)
+				}
+			} else if err != nil {
+				t.Fatalf("buildRunner() error = %v, want startup success", err)
+			}
+		})
 	}
 }
 
 func TestBuildBudgetDispatchGuards(t *testing.T) {
-	if testing.Short() {
-		t.Skip("durable SQLite integration")
-	}
-
 	t.Parallel()
 
 	disabled := workflowconfig.Default().Budget
@@ -473,18 +501,8 @@ func TestBuildBudgetDispatchGuards(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	storeBackend, err := store.Open(ctx, store.Config{
-		Backend: store.BackendSQLite,
-		Path:    filepath.Join(t.TempDir(), "detent.db"),
-	})
-	if err != nil {
-		t.Fatalf("store.Open() error = %v", err)
-	}
-	t.Cleanup(func() {
-		if err := storeBackend.Close(); err != nil {
-			t.Fatalf("Close() error = %v", err)
-		}
-	})
+	clients := newBudgetPostgresFixture(t, true)
+	storeBackend := clients["org_example"]["quiet"]
 
 	checker, estimator, err = buildBudgetDispatchGuards("alpha", enabled, storeBackend, nil)
 	if err != nil {
@@ -494,25 +512,6 @@ func TestBuildBudgetDispatchGuards(t *testing.T) {
 		t.Fatalf("enabled guards = %T/%T, want checker and estimator", checker, estimator)
 	}
 
-	startedAt := time.Date(2026, 8, 25, 12, 0, 0, 0, time.UTC)
-	for index, inputTokens := range []int64{10, 20, 30, 40, 50} {
-		sessionID, err := storeBackend.StartSession(ctx, store.SessionStart{
-			StartedAt: startedAt.Add(time.Duration(index) * time.Minute),
-			Model:     "gpt-history",
-		})
-		if err != nil {
-			t.Fatalf("StartSession() error = %v", err)
-		}
-		if err := storeBackend.FinishSession(ctx, sessionID, store.SessionFinish{
-			CompletedAt: startedAt.Add(time.Duration(index+1) * time.Minute),
-			InputTokens: inputTokens,
-			TotalTokens: inputTokens,
-			FinalState:  runnerpkg.FinalStateCompleted,
-			Model:       "gpt-history",
-		}); err != nil {
-			t.Fatalf("FinishSession() error = %v", err)
-		}
-	}
 	estimate, err := estimator.EstimateDispatch(ctx, "gpt-history")
 	if err != nil {
 		t.Fatalf("EstimateDispatch() error = %v", err)
@@ -523,38 +522,11 @@ func TestBuildBudgetDispatchGuards(t *testing.T) {
 }
 
 func TestBuildBudgetDispatchGuardsIsolatesProjectDailySpend(t *testing.T) {
-	if testing.Short() {
-		t.Skip("durable SQLite integration")
-	}
-
 	t.Parallel()
 
 	ctx := context.Background()
-	backend, err := store.Open(ctx, store.Config{Backend: store.BackendSQLite, Path: filepath.Join(t.TempDir(), "detent.db")})
-	if err != nil {
-		t.Fatalf("store.Open() error = %v", err)
-	}
-	t.Cleanup(func() {
-		if err := backend.Close(); err != nil {
-			t.Fatalf("Close() error = %v", err)
-		}
-	})
+	clients := newBudgetPostgresFixture(t, false)
 	now := time.Date(2026, 7, 12, 20, 0, 0, 0, time.UTC)
-	for _, session := range []struct {
-		projectID string
-		tokens    int64
-	}{
-		{projectID: "quiet", tokens: 10},
-		{projectID: "busy", tokens: 200},
-	} {
-		sessionID, err := backend.StartSession(ctx, store.SessionStart{ProjectID: session.projectID, StartedAt: now.Add(-time.Minute), Model: "gpt-test"})
-		if err != nil {
-			t.Fatalf("StartSession(%s) error = %v", session.projectID, err)
-		}
-		if err := backend.FinishSession(ctx, sessionID, store.SessionFinish{CompletedAt: now, InputTokens: session.tokens, TotalTokens: session.tokens, FinalState: "complete", Model: "gpt-test"}); err != nil {
-			t.Fatalf("FinishSession(%s) error = %v", session.projectID, err)
-		}
-	}
 
 	cfg := workflowconfig.Default().Budget
 	cfg.Enabled = true
@@ -569,7 +541,7 @@ func TestBuildBudgetDispatchGuardsIsolatesProjectDailySpend(t *testing.T) {
 		{projectID: "busy", wantAllow: false},
 	} {
 		t.Run(tt.projectID, func(t *testing.T) {
-			checker, _, err := buildBudgetDispatchGuards(tt.projectID, cfg, backend, pricing)
+			checker, _, err := buildBudgetDispatchGuards(tt.projectID, cfg, clients["org_example"][tt.projectID], pricing)
 			if err != nil {
 				t.Fatalf("buildBudgetDispatchGuards() error = %v", err)
 			}
@@ -648,10 +620,6 @@ func TestWithCodexQuestionFeature(t *testing.T) {
 }
 
 func TestBuildWorkspaceBackendUsesProjectWorkdirAsSourceRoot(t *testing.T) {
-	if testing.Short() {
-		t.Skip("process lifecycle integration")
-	}
-
 	t.Parallel()
 
 	source := initRunnerSourceRepo(t)
@@ -675,75 +643,6 @@ func TestBuildWorkspaceBackendUsesProjectWorkdirAsSourceRoot(t *testing.T) {
 	}
 	if got := readRunnerFile(t, filepath.Join(info.Path, "README.md")); got != "source repo\n" {
 		t.Fatalf("README.md = %q, want source repo", got)
-	}
-}
-
-func TestWorkspaceHookGitHubTokenInheritance(t *testing.T) {
-	if testing.Short() {
-		t.Skip("process lifecycle integration")
-	}
-
-	if runtime.GOOS == "windows" {
-		t.Skip("hook fixture uses a POSIX shell")
-	}
-	source := initRunnerSourceRepo(t)
-	// Cleanup preserves unpublished commits; publish the fixture to a local remote.
-	remote := filepath.Join(t.TempDir(), "remote.git")
-	runRunnerGit(t, source, "init", "--bare", "-b", "main", remote)
-	runRunnerGit(t, source, "remote", "add", "origin", remote)
-	runRunnerGit(t, source, "push", "-u", "origin", "main")
-	for _, key := range []string{"GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"} {
-		t.Setenv(key, "operator-secret")
-	}
-	tests := []struct {
-		name   string
-		kind   string
-		prefix string
-		want   string
-	}{
-		{name: "native", kind: workflowconfig.TrackerHubNative, want: "|||"},
-		{name: "native explicit hook credential", kind: workflowconfig.TrackerHubNative, prefix: "GH_TOKEN=hook-opt-in; ", want: "hook-opt-in|||"},
-		{name: "GitHub", kind: workflowconfig.TrackerGitHub, want: "operator-secret|operator-secret|operator-secret|operator-secret"},
-	}
-	for _, tt := range tests {
-		for _, backendKind := range []string{workspace.KindLocalGit, workspace.KindFilesystem} {
-			t.Run(tt.name+"/"+backendKind, func(t *testing.T) {
-				cfg := workflowconfig.Default()
-				cfg.Tracker.Kind = tt.kind
-				cfg.Workspace.Kind = backendKind
-				cfg.Workspace.Root = filepath.Join(t.TempDir(), "workspaces")
-				trace := filepath.Join(t.TempDir(), "tokens")
-				hook := tt.prefix + "printf '%s|%s|%s|%s\\n' \"$GH_TOKEN\" \"$GITHUB_TOKEN\" \"$GH_ENTERPRISE_TOKEN\" \"$GITHUB_ENTERPRISE_TOKEN\" >> " + runnerShellQuote(trace)
-				cfg.Hooks.AfterCreate = hook
-				cfg.Hooks.BeforeRun = hook
-				cfg.Hooks.AfterRun = hook
-				cfg.Hooks.BeforeRemove = hook
-
-				backend, err := buildWorkspaceBackend(cfg, source, nil)
-				if err != nil {
-					t.Fatal(err)
-				}
-				issue := workspace.Issue{Identifier: "DD-3187"}
-				info, err := backend.Create(t.Context(), issue)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if err := backend.BeforeRun(t.Context(), info, issue); err != nil {
-					t.Fatal(err)
-				}
-				backend.AfterRun(t.Context(), info, issue)
-				if err := backend.Cleanup(t.Context(), info.Key); err != nil {
-					t.Fatal(err)
-				}
-				data, err := os.ReadFile(trace)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if got, want := string(data), strings.Repeat(tt.want+"\n", 4); got != want {
-					t.Fatalf("hook tokens = %q, want %q", got, want)
-				}
-			})
-		}
 	}
 }
 
@@ -1503,7 +1402,7 @@ func TestPublishSnapshotOnceSurfacesPendingConnectorRetry(t *testing.T) {
 func TestPublishSnapshotOnceIsolatesInvalidWorkflowProject(t *testing.T) {
 	t.Parallel()
 
-	const validationError = "create project pyroapex: validate project workflow: schedule_ownership.enabled must be true when scheduled work is configured"
+	const validationError = "create project pyroapex: validate project workflow: tracker.kind is required"
 	now := time.Date(2026, 9, 3, 14, 0, 0, 0, time.UTC)
 	registry := projectpkg.NewRegistry()
 	healthy := startRefreshProject(t, "detent")
@@ -2261,7 +2160,6 @@ func TestMergeSnapshotStampsProjectIDOnIssueRows(t *testing.T) {
 			{Issue: telemetry.Issue{ID: "completed", Identifier: "digitaldrywood/detent#5"}, CompletedAt: completedAt},
 		},
 		CIUnavailable:      []telemetry.CICondition{{UnstartedCheckCount: 4, PullRequestCount: 2}},
-		FailureBreakers:    []telemetry.FailureBreaker{{Class: "session_token_ceiling"}},
 		DispatchRecoveries: []telemetry.DispatchRecovery{{Kind: "github_rest", Status: "ramping"}},
 	})
 
@@ -2278,7 +2176,6 @@ func TestMergeSnapshotStampsProjectIDOnIssueRows(t *testing.T) {
 		{name: "blocked", got: got.Blocked[0].ProjectID},
 		{name: "completed", got: got.Completed[0].ProjectID},
 		{name: "CI unavailable", got: got.CIUnavailable[0].ProjectID},
-		{name: "failure breaker", got: got.FailureBreakers[0].ProjectID},
 		{name: "dispatch recovery", got: got.DispatchRecoveries[0].ProjectID},
 	}
 	for _, tt := range tests {
@@ -2602,16 +2499,18 @@ func runnerStringPrefix(values []string, prefix []string) bool {
 	return true
 }
 
-func writeRunnerClaudeStub(t *testing.T) (string, string, string) {
+func writeRunnerClaudeStub(t *testing.T) (string, string, string, string) {
 	t.Helper()
 
 	dir := t.TempDir()
 	scriptPath := filepath.Join(dir, "claude-stub")
 	argsPath := filepath.Join(dir, "claude-args.txt")
 	stdinPath := filepath.Join(dir, "claude-stdin.txt")
+	scratchRecordPath := filepath.Join(dir, "claude-scratch.txt")
 	lines := []string{
 		"#!/bin/sh",
 		"printf '%s\\n' \"$@\" > " + runnerShellQuote(argsPath),
+		"printf '%s' \"$DETENT_WORKER_SCRATCH\" > " + runnerShellQuote(scratchRecordPath),
 		"cat > " + runnerShellQuote(stdinPath),
 		"printf '%s\\n' " + runnerShellQuote(`{"type":"system","subtype":"init","session_id":"session-cli","model":"fable"}`),
 		"printf '%s\\n' " + runnerShellQuote(`{"type":"stream_event","session_id":"session-cli","event":{"type":"message_start","message":{"id":"msg-cli","type":"message","role":"assistant","model":"fable","content":[]}}}`),
@@ -2623,7 +2522,7 @@ func writeRunnerClaudeStub(t *testing.T) (string, string, string) {
 	if err := os.WriteFile(scriptPath, []byte(strings.Join(lines, "\n")+"\n"), 0o700); err != nil {
 		t.Fatalf("write claude stub: %v", err)
 	}
-	return scriptPath, argsPath, stdinPath
+	return scriptPath, argsPath, stdinPath, scratchRecordPath
 }
 
 func runnerShellQuote(value string) string {
@@ -2761,17 +2660,27 @@ func TestPublishSnapshotOnceReportsHostCache(t *testing.T) {
 
 func TestHostGoBudgetUsesSharedHostLocation(t *testing.T) {
 	tests := []struct {
-		slots int
-		want  int
+		slots, jobs int
+		want, procs int
 	}{
 		{slots: 0, want: runtime.NumCPU()},
 		{slots: 6, want: 6},
+		{slots: 16, jobs: 6, want: 16, procs: 2},
 	}
 	for _, tt := range tests {
-		budget := hostGoBudget(tt.slots)
-		if budget.Slots != tt.want || budget.Dir != gobudget.HostDir() || budget.Executable == "" {
-			t.Fatalf("hostGoBudget(%d) = %+v, want %d slots in %s with an executable", tt.slots, budget, tt.want, gobudget.HostDir())
+		budget := hostGoBudget(tt.slots, tt.jobs)
+		if budget.Slots != tt.want || budget.TestProcs() != tt.procs || budget.Dir != gobudget.HostDir() || budget.Executable == "" {
+			t.Fatalf("hostGoBudget(%d, %d) = %+v, want %d slots and %d test processes in %s with an executable", tt.slots, tt.jobs, budget, tt.want, tt.procs, gobudget.HostDir())
 		}
+	}
+}
+
+func TestSSHRunnerJobSlotsReachLaterWorkerBootstraps(t *testing.T) {
+	r := &sshRunner{Runner: &runnerpkg.Runner{}}
+	r.goJobSlots.Store(1)
+	r.SetGoJobSlots(6)
+	if got := r.goJobSlots.Load(); got != 6 {
+		t.Fatalf("worker bootstrap job slots = %d, want the reloaded 6", got)
 	}
 }
 
@@ -2821,4 +2730,177 @@ func TestBuildOpenCodeBackend(t *testing.T) {
 	if _, ok := backend.(runnerpkg.AgentToolBackend); !ok {
 		t.Fatal("OpenCode backend does not expose native worker tools")
 	}
+}
+
+func TestBuildAntigravityBackend(t *testing.T) {
+	backend, err := buildAgentBackend(workflowconfig.AgentBackend{ID: "agy", Kind: workflowconfig.AgentBackendAntigravity, Protocol: "stream-json", Command: "agy", Options: antigravityHomeOptions(t)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := backend.(*antigravity.AgentBackend); !ok {
+		t.Fatalf("backend = %T, want Antigravity", backend)
+	}
+}
+
+func antigravityHomeOptions(t *testing.T) workflowconfig.BackendOptions {
+	t.Helper()
+	var options workflowconfig.BackendOptions
+	if err := yaml.Unmarshal([]byte("home: "+t.TempDir()), &options); err != nil {
+		t.Fatal(err)
+	}
+	return options
+}
+
+func newBudgetPostgresFixture(t *testing.T, history bool) map[string]map[string]*api.RunnerSessions {
+	t.Helper()
+	const token = "fixture-budget-admin"
+	var config hubserver.Config
+	seed := func(repository *postgres.Repository) error {
+		for _, organization := range []tracker.OrganizationID{"org_example", "org_other"} {
+			if err := repository.WriteTenant(t.Context(), organization, corestore.Serving, func(w tenantstore.Writer) error {
+				for _, project := range []tracker.ProjectID{"prj_quiet", "prj_busy"} {
+					if _, err := w.CreateProjectRecord(t.Context(), projectstore.Record{Core: corestore.Project{OrganizationID: organization, ID: project, Name: string(project), Slug: strings.TrimPrefix(string(project), "prj_"), Profile: "native"}, States: []tracker.NativeState{{Name: "Todo", Dispatchable: true}}}); err != nil {
+						return err
+					}
+					tokens := []int64{5, 5}
+					model := "gpt-test"
+					if project == "prj_busy" {
+						tokens = []int64{100, 100}
+					}
+					if history {
+						tokens, model = []int64{10, 20, 30, 40, 50}, "gpt-history"
+					}
+					for index, input := range tokens {
+						id := fmt.Sprintf("%s_%s_%d", organization, project, index)
+						if history && (organization == "org_other" || project == "prj_busy") {
+							input *= 100
+						}
+						item, err := w.CreateWorkItem(t.Context(), corestore.WorkItem{OrganizationID: organization, ProjectID: project, NativeID: tracker.NativeWorkItemID("wi_" + id), Number: int64(index + 1), Title: "Example"})
+						if err != nil {
+							return err
+						}
+						lease, err := w.Claim(t.Context(), leasestore.Claim{IssueID: item.ID, ExpectedRevision: item.Revision, MachineID: string(clihangBinding(organization).MachineID), SessionID: "session_" + id, LeaseID: "lease_" + id, TTL: time.Hour})
+						if err != nil {
+							return err
+						}
+						at := time.Date(2026, 7, 12, 20, 0, 0, 0, time.UTC).Add(time.Duration(index) * time.Minute)
+						fence := leasestore.Fence{LeaseID: lease.LeaseID, FencingToken: lease.FencingToken}
+						if _, err := w.RecordAttempt(t.Context(), leasestore.AttemptEvent{ID: "attempt_" + id, Fence: fence, RunID: "run_" + id, Sequence: 1, Status: "succeeded", StartedAt: at, PayloadObjectKey: "fixture/" + id, Usage: []tracker.NativeUsage{{Provider: "example", Model: model, Input: input, To: at}}}); err != nil {
+							return err
+						}
+						if _, err := w.Release(t.Context(), fence, "finished"); err != nil {
+							return err
+						}
+					}
+				}
+				return nil
+			}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	service, _ := clihangPostgresHub(t, token, nil, clihangPostgresOptions{seed: seed, config: &config})
+	open := func(service *hubserver.Service, organization string) map[string]map[string]*api.RunnerSessions {
+		server := httptest.NewServer(service.Handler())
+		t.Cleanup(server.Close)
+		credential := token
+		foreign := "org_other"
+		if organization == "org_other" {
+			credential += "-other"
+			foreign = "org_example"
+		}
+		for _, auth := range []string{"", credential} {
+			path := "/api/v2/organizations/" + foreign + "/projects/prj_quiet/runner-model-quantiles?model=gpt-history&limit=20"
+			if auth == "" {
+				path = "/api/v2/organizations/" + organization + "/projects/prj_quiet/runner-model-quantiles?model=gpt-history&limit=20"
+			}
+			request, err := http.NewRequestWithContext(t.Context(), http.MethodGet, server.URL+path, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if auth != "" {
+				request.Header.Set("Authorization", "Bearer "+auth)
+			}
+			response, err := server.Client().Do(request)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := response.Body.Close(); err != nil {
+				t.Fatal(err)
+			}
+			want := http.StatusNotFound
+			if auth == "" {
+				want = http.StatusUnauthorized
+			}
+			if response.StatusCode != want {
+				t.Fatalf("authorization status=%d, want %d", response.StatusCode, want)
+			}
+		}
+		clients := make(map[string]map[string]*api.RunnerSessions)
+		client, err := hubclient.New(hubclient.Config{URL: server.URL, HTTPClient: server.Client(), TokenSource: func() string { return credential }})
+		if err != nil {
+			t.Fatal(err)
+		}
+		clients[organization] = make(map[string]*api.RunnerSessions)
+		for _, project := range []string{"quiet", "busy"} {
+			native, err := client.Native(tracker.OrganizationID(organization), tracker.ProjectID("prj_"+project))
+			if err != nil {
+				t.Fatal(err)
+			}
+			clients[organization][project] = api.NewRunnerSessions(native)
+			if history {
+				q, err := native.RecentModelTokenQuantiles(t.Context(), store.ModelTokenQuantileQuery{Model: "gpt-history", Limit: 20})
+				want := int64(50)
+				if organization == "org_other" || project == "busy" {
+					want *= 100
+				}
+				if err != nil || q.Sessions != 5 || q.P90InputTokens != want {
+					t.Fatalf("scoped historical quantiles = %+v error=%v want=%d", q, err, want)
+				}
+			} else {
+				spend, err := native.ProjectDailyTokenSpend(t.Context(), project, time.Date(2026, 7, 12, 0, 0, 0, 0, time.UTC))
+				want := int64(10)
+				if project == "busy" {
+					want = 200
+				}
+				if err != nil || spend.InputTokens != want || spend.Sessions != 2 {
+					t.Fatalf("scoped daily spend = %+v error=%v want=%d", spend, err, want)
+				}
+			}
+		}
+		return clients
+	}
+	open(service, "org_example")
+	if err := service.Close(); err != nil {
+		t.Fatal(err)
+	}
+	otherConfig := config
+	otherHosted := *config.Hosted
+	otherHosted.OrganizationID = "org_other"
+	otherHosted.WorkOSOrganizationID = "provider_org_other"
+	otherConfig.Hosted = &otherHosted
+	other, err := hubserver.Open(t.Context(), otherConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := other.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	open(other, "org_other")
+	if err := other.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := hubserver.Open(t.Context(), config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := reopened.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	return open(reopened, "org_example")
 }

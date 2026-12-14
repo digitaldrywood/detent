@@ -23,6 +23,7 @@ func TestProjectReadiness(t *testing.T) {
 		{name: "missing provider", policy: true, doctor: true, runner: true, artifacts: "local"},
 		{name: "missing runner", policy: true, doctor: true, provider: true, artifacts: "local"},
 		{name: "missing gateway", policy: true, doctor: true, provider: true, runner: true, artifacts: "customer"},
+		{name: "default local ready without explicit artifacts", policy: true, doctor: true, provider: true, runner: true, want: true},
 		{name: "local ready", policy: true, doctor: true, provider: true, runner: true, artifacts: "local", want: true},
 		{name: "host full", policy: true, doctor: true, provider: true, runner: true, artifacts: "local", exclusions: []runnerauth.Exclusion{{Code: "host_capacity", Message: "Shared host capacity is full or paused"}}, want: true},
 		{name: "runner full", policy: true, doctor: true, provider: true, runner: true, artifacts: "local", exclusions: []runnerauth.Exclusion{{Code: "runner_capacity", Message: "Runner capacity is full or paused"}}, want: true},
@@ -49,9 +50,18 @@ func TestProjectReadiness(t *testing.T) {
 			if tt.binding {
 				p.Artifacts = []artifact.Binding{{Mode: "customer"}}
 			}
+			summary := p
+			summary.Runners = nil
+			for _, runner := range p.Runners {
+				summary.ObserveRunner(runner)
+			}
+			summary.Evaluate()
+			if summary.Ready != tt.want || len(summary.Steps) != 3 || len(summary.Runners) > 4 {
+				t.Fatalf("summarized readiness=%+v", summary)
+			}
 			p.Evaluate()
 			p.Evaluate()
-			if p.Ready != tt.want || len(p.Steps) != 4 {
+			if p.Ready != tt.want || len(p.Steps) != 3 {
 				t.Fatalf("readiness = %+v", p)
 			}
 			if tt.runner && !slices.Equal(p.Runners[0].Exclusions, tt.exclusions) {
@@ -59,6 +69,26 @@ func TestProjectReadiness(t *testing.T) {
 			}
 		})
 	}
+	t.Run("compact runner facts remain complete at ten thousand", func(t *testing.T) {
+		project := Project{Repository: "example-org/example-project", Progress: Progress{Artifacts: "local"}, Policy: &policy.Approval{}}
+		blocked := runnerauth.Eligibility{Runner: runnerauth.Runner{Routing: runnerauth.Routing{State: "active"}, Health: "online"}, Exclusions: []runnerauth.Exclusion{{Code: "selector_no_match"}}, LocalChecks: &runnerauth.LocalChecks{Checkout: "passed", Configuration: "missing", Doctor: "passed", Provider: "passed"}}
+		project.ObserveRunner(blocked)
+		checked := blocked
+		checked.LocalChecks = &runnerauth.LocalChecks{Checkout: "passed", Configuration: "passed", Doctor: "passed", Provider: "passed"}
+		project.ObserveRunner(checked)
+		matching := blocked
+		matching.LocalChecks = nil
+		matching.Exclusions = nil
+		project.ObserveRunner(matching)
+		for range 10000 {
+			project.ObserveRunner(blocked)
+		}
+		project.Evaluate()
+		if !project.Ready || len(project.Steps) != 3 || len(project.Runners) > 4 {
+			t.Fatalf("incomplete or unbounded runner summary: %+v", project)
+		}
+	})
+
 }
 
 func TestProgressValidation(t *testing.T) {

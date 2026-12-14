@@ -25,15 +25,13 @@ import (
 )
 
 func TestRestartScratchCleanupWaitsForEscapedDescendant(t *testing.T) {
-	if testing.Short() {
-		t.Skip("process lifecycle integration")
-	}
-
+	t.Parallel()
 	for _, tt := range []struct {
 		legacy  bool
 		outside bool
 	}{{legacy: true}, {}, {legacy: true, outside: true}, {outside: true}} {
 		t.Run(fmt.Sprintf("legacy=%t/outside=%t", tt.legacy, tt.outside), func(t *testing.T) {
+			t.Parallel()
 			root := t.TempDir()
 			scratch, err := workspace.PrepareWorkerScratch(t.Context(), root)
 			if err != nil {
@@ -104,7 +102,20 @@ func TestRestartScratchCleanupWaitsForEscapedDescendant(t *testing.T) {
 				CleanupRoot:           root, CleanupPath: scratch,
 			}}}
 			finished := make(chan error, 1)
-			reapCtx, cancelReap := context.WithCancel(t.Context())
+			reapCtx, cancelReap := context.WithCancel(workspace.WithProcessSource(t.Context(), func(context.Context, string) ([]int, error) {
+				identity, err := procgroup.Inspect(&exec.Cmd{Process: &os.Process{Pid: pid}})
+				if errors.Is(err, procgroup.ErrProcessNotRunning) {
+					return nil, nil
+				}
+				if err != nil {
+					return nil, err
+				}
+				alive, err := procgroup.Alive(identity)
+				if !alive {
+					return nil, err
+				}
+				return []int{pid}, err
+			}))
 			joined := false
 			t.Cleanup(func() {
 				cancelReap()
@@ -199,10 +210,6 @@ func scratchHandshakePipe(t *testing.T) (*os.File, *os.File) {
 }
 
 func TestScratchDescendantProcess(t *testing.T) {
-	if testing.Short() {
-		t.Skip("process lifecycle integration")
-	}
-
 	role := os.Getenv("DETENT_SCRATCH_HELPER")
 	if role == "" {
 		return

@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -24,12 +25,10 @@ import (
 	"github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/serviceapi"
 	"github.com/digitaldrywood/detent/internal/testutil/fakehub"
+	"github.com/digitaldrywood/detent/internal/testutil/projectfixture"
 )
 
 func TestRunnerProviderCatalogStartupRecovery(t *testing.T) {
-	if testing.Short() {
-		t.Skip("process lifecycle integration")
-	}
 	t.Parallel()
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
@@ -62,7 +61,7 @@ func TestRunnerProviderCatalogStartupRecovery(t *testing.T) {
 	}, nil)
 	tracker := fakehub.New(fakehub.Config{})
 	scheduling := &catalogStartupScheduling{startupNativeScheduling: &startupNativeScheduling{connector: tracker}, source: source}
-	factory := withRunnerFactoryWithProjectTokens(ctx, project.Dependencies{Runner: &workflowStartupRunner{started: make(chan struct{}, 1)}, Connector: tracker, Scheduling: scheduling, Logger: logger}, nil, nil, serviceapi.Connection{}, nil, nil, func(context.Context, globalconfig.Project, workflowconfig.Config) (string, error) { return "", nil }, nil)
+	factory := withRunnerFactoryWithProjectTokens(ctx, project.Dependencies{Runner: &workflowStartupRunner{started: make(chan struct{}, 1)}, Connector: tracker, Scheduling: scheduling, Logger: logger, OrchestratorFactory: projectfixture.StubHostPressure(nil)}, nil, nil, serviceapi.Connection{}, nil, nil, func(context.Context, globalconfig.Project, workflowconfig.Config) (string, error) { return "", nil }, nil, nil)
 	retry := make(chan struct{})
 	manager, err := project.NewManager(project.ManagerConfig{Projects: cfg.Projects}, project.ManagerDependencies{ProjectFactory: factory, Logger: logger, RetrySleep: func(ctx context.Context, _ time.Duration) error {
 		select {
@@ -100,7 +99,7 @@ func TestRunnerProviderCatalogStartupRecovery(t *testing.T) {
 	}
 	healthy.Store(true)
 	reports, err = source()
-	if err != nil || len(reports) != 1 || !reports[0].Supports(providercapacity.Requirement{Backend: "codex", Model: "example-model"}) || reports[0].Supports(providercapacity.Requirement{Backend: "codex", Model: "invented-model"}) || reports[0].Availability != "unknown" {
+	if err != nil || len(reports) != 1 || !reports[0].Supports(providercapacity.Requirement{Backend: "codex", Model: "example-model"}) || !slices.Contains(reports[0].Models, "example-model") || slices.Contains(reports[0].Models, "invented-model") || reports[0].Availability != "unknown" {
 		t.Fatalf("recovered provider reports = %+v %v", reports, err)
 	}
 	retry <- struct{}{}

@@ -41,12 +41,13 @@ export const SourceRecovery = Schema.Struct({
   destination_runner_id: Schema.String,
   available: Schema.Boolean, quiesced: Schema.Boolean, reason: Schema.String,
   destinations: Schema.Array(Schema.Struct({ runner_id: Schema.String, name: Schema.String })),
+  destinations_next: Schema.optional(Schema.String),
 });
 export type SourceRecovery = typeof SourceRecovery.Type;
 
 // --- Shared members ---------------------------------------------------------
 
-export const NativeActorKind = Schema.Literals(["human", "runner", "integration"]);
+export const NativeActorKind = Schema.Literals(["human", "runner", "integration", "machine", "system"]);
 
 export const NativeActor = Schema.Struct({
   kind: NativeActorKind,
@@ -217,6 +218,7 @@ export const NativeIssue = Schema.Struct({
   blocked_reason: Schema.optional(DependencyReason),
   unblocks_reason: Schema.optional(DependencyReason),
   external_references: Schema.Array(ExternalReference),
+  omitted_fields: Schema.optional(Schema.Array(Schema.String)),
 });
 export type NativeIssue = typeof NativeIssue.Type;
 
@@ -258,6 +260,7 @@ export const NativeBoardCard = Schema.Struct({
 export type NativeBoardCard = typeof NativeBoardCard.Type;
 
 export const NativeBoardFrame = Schema.Struct({
+  counts_independent: Schema.optional(Schema.Boolean),
   sequence: Schema.Number,
   grant_version: Schema.optional(Schema.String),
   gap: Schema.Boolean,
@@ -268,6 +271,8 @@ export const NativeBoardFrame = Schema.Struct({
 export type NativeBoardFrame = typeof NativeBoardFrame.Type;
 
 export const WorkItemPage = Schema.Struct({
+  projection_pending: Schema.optional(Schema.Boolean),
+  projection_oldest_pending_at: Schema.optional(Schema.String),
   change_sequence: Schema.optional(Schema.Number),
   total: Schema.optional(Schema.Number),
   items: Schema.Array(NativeIssue),

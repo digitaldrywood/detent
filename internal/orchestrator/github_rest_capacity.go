@@ -82,13 +82,7 @@ func (o *Orchestrator) syncGitHubRESTCapacityOutage(state *State, now time.Time)
 	if !exceeded {
 		if exists {
 			delete(state.BackendOutages, key)
-			o.activateDispatchRecovery(
-				state,
-				dispatchRecoveryGitHubREST,
-				existing.Reason,
-				now,
-				"",
-			)
+			delete(state.DispatchRecoveries, dispatchRecoveryGitHubREST)
 			recordStateEvent(state, telemetry.ActivityEvent{
 				At:      now,
 				Event:   "github_rest_capacity_recovered",
@@ -298,7 +292,7 @@ func (o *Orchestrator) handleGitHubRESTCapacityCompletion(
 		}
 		delete(state.Claimed, running.Issue.ID)
 	}
-	attemptCompleted := o.completeDurableWorkAttemptWithMetadata(
+	o.completeDurableWorkAttemptWithMetadata(
 		ctx,
 		state,
 		running,
@@ -314,23 +308,8 @@ func (o *Orchestrator) handleGitHubRESTCapacityCompletion(
 		o.releaseClaim(state, running.Issue.ID)
 		return true
 	}
-	var parked bool
-	running.Issue, _, parked = o.demoteTerminalAttemptRetry(
-		ctx,
-		state,
-		running.Issue,
-		running.WorkProductPushed,
-		workAttemptErrorRunner,
-		attemptCompleted,
-		running.Mode,
-		running.DiffStats,
-		event.CompletedAt,
-	)
-	if parked {
-		return true
-	}
+	running.Issue, _ = o.demoteTerminalAttemptRetry(ctx, state, running.Issue, running.WorkProductPushed, event.CompletedAt)
 	if headroom {
-		o.deferProjectFailureBreakerCanary(state, event.IssueID, event.CompletedAt, retryAt.Sub(event.CompletedAt))
 		o.scheduleGitHubRESTCapacityRetry(state, running, outage, retryAt)
 	} else {
 		o.scheduleBackendCapacityRetry(state, running, outage)

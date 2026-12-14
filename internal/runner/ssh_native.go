@@ -10,6 +10,7 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/artifact"
 	"github.com/digitaldrywood/detent/internal/gate"
+	"github.com/digitaldrywood/detent/internal/progresscheck"
 	"github.com/digitaldrywood/detent/internal/providercapacity"
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workspace"
@@ -18,9 +19,8 @@ import (
 // SSHExecutionSources exposes only the checkout bound by the remote runner.
 // Upload credentials, journals, producer tuples and lease ownership stay central.
 type SSHExecutionSources struct {
+	bindProcesses       func(context.Context) context.Context
 	reasonGenerator     DependencyReasonGenerator
-	landingAudit        func(context.Context, workspace.FileDiffs) (*tracker.SecurityAuditReview, error)
-	landingBatch        func(context.Context, []workspace.LandRequest) []sshLandingOutcome
 	mu                  sync.Mutex
 	diff                AttemptDiffSource
 	directory           string
@@ -33,17 +33,38 @@ type SSHExecutionSources struct {
 }
 
 type sshDiff struct {
-	Request tracker.AttemptDiffRequest
-	Present bool
+	Request     tracker.AttemptDiffRequest
+	Present     bool
+	CommitBound bool `json:",omitempty"`
+}
+
+func (s *SSHExecutionSources) BindWorkerProcesses(ctx context.Context, project string, sessions SessionStore, req RunRequest) context.Context {
+	if req.AttemptWorkspace == (workspace.AttemptWorkspace{}) {
+		return ctx
+	}
+	attempt := req.AttemptWorkspace
+	ctx = withValidationProcessOwner(workspace.WithAttemptWorkspace(ctx, attempt), sessions, project, req.Issue, req.WorkAttemptID)
+	owner := workspace.ValidationProcessOwnerFromContext(ctx)
+	if s != nil {
+		s.mu.Lock()
+		s.bindProcesses = func(call context.Context) context.Context {
+			return workspace.WithValidationProcessOwner(workspace.WithAttemptWorkspace(call, attempt), owner)
+		}
+		s.mu.Unlock()
+	}
+	return ctx
 }
 
 func (s *SSHExecutionSources) Handle(ctx context.Context, method string, args []json.RawMessage) (any, error) {
 	s.mu.Lock()
 	diff, directory, evidence, integration, changeSource := s.diff, s.directory, s.evidence, s.integration, s.changeSource
 	publication, publicationIdentity, publicationPeer := s.publication, s.publicationIdentity, s.publicationPeer
-	landingBatch, landingAudit := s.landingBatch, s.landingAudit
 	reasonGenerator := s.reasonGenerator
+	bind := s.bindProcesses
 	s.mu.Unlock()
+	if bind != nil {
+		ctx = bind(ctx)
+	}
 	switch method {
 	case "source.dependency_reason":
 		if reasonGenerator == nil {
@@ -70,13 +91,6 @@ func (s *SSHExecutionSources) Handle(ctx context.Context, method string, args []
 			}
 			return publication(ctx, version, opts)
 		}, "", args)
-	case "source.landing_audit":
-		return invokeSSHMethod(ctx, landingAudit, "", args)
-	case "source.landing_batch":
-		if landingBatch == nil {
-			return nil, errors.New("SSH landing batch source is unavailable")
-		}
-		return invokeSSHMethod(ctx, landingBatch, "", args)
 	case "source.change":
 		if changeSource == nil {
 			if directory == "" {
@@ -105,7 +119,7 @@ func (s *SSHExecutionSources) Handle(ctx context.Context, method string, args []
 			return sshDiff{}, nil
 		}
 		request, present := diff(ctx)
-		return sshDiff{Request: request, Present: present}, nil
+		return sshDiff{Request: request, Present: present, CommitBound: request.CommitBound}, nil
 	case "source.capture":
 		if directory == "" {
 			return nil, errors.New("SSH artifact workspace is unavailable")
@@ -123,9 +137,6 @@ func (s *SSHExecutionSources) Handle(ctx context.Context, method string, args []
 // interpreted as a local path. Finish can use the last checkpoint diff once the
 // channel closes, just as it does after a local checkout is removed.
 func (c *SSHCallbacks) BindExecutionSources(peer *SSHPeer, journalRoot string) {
-	c.mu.Lock()
-	c.batchLander = &sshBatchLander{peer: peer, callbacks: c}
-	c.mu.Unlock()
 	if source, ok := c.execution.(DependencyReasonExecution); ok {
 		source.SetDependencyReasonGenerator(func(ctx context.Context, prompt string) (string, error) {
 			var result string
@@ -184,6 +195,9 @@ func (c *SSHCallbacks) BindExecutionSources(peer *SSHPeer, journalRoot string) {
 					return err
 				}
 				actual := result
+				if kind == "git_push" && state == "pending" {
+					actual.ExpectedHeadSHA = ""
+				}
 				actual.External = tracker.ChangeExternalReference{}
 				if actual != identity || kind != "git_push" && kind != "pr_create" || state != "pending" && state != "confirmed" && state != "ambiguous" && state != "none" {
 					return errors.New("SSH publication effect differs from its bound source or checkpoint operation")
@@ -240,13 +254,14 @@ func (c *SSHCallbacks) BindExecutionSources(peer *SSHPeer, journalRoot string) {
 			if err := peer.Call(ctx, "source.diff", &result); err != nil {
 				return tracker.AttemptDiffRequest{}, false
 			}
+			result.Request.CommitBound = result.CommitBound
 			return result.Request, result.Present
 		})
 	}
 }
 
 type sshNativeExecution struct {
-	batchedLanding bool
+	spoolArtifacts bool
 	*sshExecution
 	sources  *SSHExecutionSources
 	capacity *providercapacity.Reservation
@@ -336,6 +351,18 @@ func (e *sshNativeExecution) ArtifactLog(ctx context.Context, delta string) erro
 	return e.peer.Call(ctx, "execution.ArtifactLog", nil, delta)
 }
 
+func (e *sshNativeExecution) canSpoolArtifactLog() bool {
+	return e.spoolArtifacts
+}
+
+func (e *sshNativeExecution) SpoolArtifactLog(ctx context.Context, delta string) error {
+	return e.peer.Call(ctx, "execution.SpoolArtifactLog", nil, delta)
+}
+
+func (e *sshNativeExecution) FinalizeArtifactsWithSpoolCount(ctx context.Context, directory string, expected int) error {
+	return e.peer.Call(ctx, "execution.FinalizeArtifactsWithSpoolCount", nil, directory, expected)
+}
+
 func (e *sshNativeExecution) FinalizeArtifacts(ctx context.Context, directory string) error {
 	return e.peer.Call(ctx, "execution.FinalizeArtifacts", nil, directory)
 }
@@ -376,6 +403,10 @@ func (e *sshNativeExecution) ObserveLanding(ctx context.Context, landing NativeL
 
 func (e *sshNativeExecution) PublishValidationEvidence(ctx context.Context, files []ValidationEvidence) error {
 	return e.peer.Call(ctx, "execution.PublishValidationEvidence", nil, files)
+}
+
+func (e *sshNativeExecution) PrepareMergeResolution(ctx context.Context) error {
+	return e.peer.Call(ctx, "execution.PrepareMergeResolution", nil)
 }
 
 func (e *sshNativeExecution) PrepareFinish(ctx context.Context, outcome, finalMessage string, failure *tracker.NativeTerminalFailure) error {
@@ -450,4 +481,61 @@ func (e *sshNativeExecution) ReconcileReleaseDelivery(ctx context.Context, attem
 	var result ReleaseDeliveryResult
 	err := e.peer.Call(ctx, "execution.ReconcileReleaseDelivery", &result, attempt, generation)
 	return result, err
+}
+
+func (e *sshNativeExecution) PrepareNoChange(ctx context.Context, base string) (string, bool, error) {
+	var result struct {
+		Message  string
+		Eligible bool
+	}
+	err := e.peer.Call(ctx, "execution.PrepareNoChange", &result, base)
+	return result.Message, result.Eligible, err
+}
+
+func (e *sshNativeExecution) PhaseReceipts(ctx context.Context, command string) (*tracker.NativePhaseContinuation, error) {
+	var result *tracker.NativePhaseContinuation
+	err := e.peer.Call(ctx, "execution.PhaseReceipts", &result, command)
+	return result, err
+}
+
+func (e *sshNativeExecution) StartPhased(ctx context.Context, identity tracker.NativeExecutionIdentity) error {
+	e.mu.Lock()
+	err := e.setupErr
+	e.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	return e.peer.Call(ctx, "execution.StartPhased", nil, identity)
+}
+
+func (e *sshNativeExecution) SetPhaseProvider(ctx context.Context, requirement providercapacity.Requirement) error {
+	return e.peer.Call(ctx, "execution.SetPhaseProvider", nil, requirement)
+}
+
+func (e *sshNativeExecution) VerifyPhaseAuthority(ctx context.Context) error {
+	return e.peer.Call(ctx, "execution.VerifyPhaseAuthority", nil)
+}
+
+func (e *sshNativeExecution) RecordPhaseReceipt(ctx context.Context, phase, branch, head, tree, input string) error {
+	return e.peer.Call(ctx, "execution.RecordPhaseReceipt", nil, phase, branch, head, tree, input)
+}
+
+func (e *sshNativeExecution) LatestRoundVerdict(ctx context.Context) (*progresscheck.RoundVerdict, error) {
+	var output *progresscheck.RoundVerdict
+	err := e.peer.Call(ctx, "execution.LatestRoundVerdict", &output)
+	return output, err
+}
+
+func (e *sshNativeExecution) RecordRoundVerdict(ctx context.Context, payload progresscheck.RoundInput) error {
+	return e.peer.Call(ctx, "execution.RecordRoundVerdict", nil, payload)
+}
+
+func (e *sshNativeExecution) ReconcilePublication(ctx context.Context, checkpoint tracker.NativeCheckpoint) error {
+	return e.peer.Call(ctx, "execution.ReconcilePublication", nil, checkpoint)
+}
+
+func (e *sshNativeExecution) RefreshRecovery(ctx context.Context) (tracker.NativeRecovery, error) {
+	var recovery tracker.NativeRecovery
+	err := e.peer.Call(ctx, "execution.RefreshRecovery", &recovery)
+	return recovery, err
 }

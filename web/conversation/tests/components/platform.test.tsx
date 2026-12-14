@@ -18,7 +18,47 @@ import { makeEntryRouter } from "../../src/app/entry/router.tsx";
 import { STALE_PLAN_MESSAGE } from "../../src/app/entry/ComplimentaryPlans.tsx";
 import { tenantNeedsAttention, tenantRow } from "../../src/app/entry/tenantList.ts";
 import type { PlatformOrganization } from "../../src/app/entry/api.ts";
-import userResults from "../../../../tests/visual/platform-users-data.json";
+const userResults = {
+  users: [
+    {
+      email: "sam@example.test",
+      subject: "user_01HX_sam",
+      platform_role: "support",
+      last_sign_in_at: "2026-10-06T14:02:00Z",
+      memberships: [
+        { organization_id: "org_alpha", organization_name: "Example Alpha", role: "owner", joined_at: "2026-09-28T10:00:00Z" },
+        { organization_id: "org_beta", organization_name: "Example Beta", role: "member", joined_at: "2026-10-01T10:00:00Z" },
+      ],
+      invitations: [
+        { organization_id: "org_example", organization_name: "Example Co", expires_at: "2026-10-13T12:00:00Z" },
+      ],
+    },
+    {
+      email: "alex+test@example.test",
+      subject: "user_01HX_alex",
+      platform_role: "",
+      last_sign_in_at: "2026-09-30T11:50:00Z",
+      memberships: [],
+      invitations: [],
+    },
+  ],
+  unsearched: [{ organization_id: "org_timeout", organization_name: "Slow Tenant" }],
+  total: 2,
+  total_users: 2,
+  page: 1,
+  page_size: 50,
+  counts: {
+    all: 2,
+    staff: 1,
+    no_organization: 1,
+    invited: 1,
+  },
+  organizations: [
+    { organization_id: "org_alpha", organization_name: "Example Alpha" },
+    { organization_id: "org_beta", organization_name: "Example Beta" },
+    { organization_id: "org_example", organization_name: "Example Co" },
+  ],
+};
 
 const assign = vi.fn();
 
@@ -1214,8 +1254,13 @@ describe("tenant discovery and detail", () => {
 
   it.each(["viewer", "support", "billing", "admin"])("opens a tenant page with role-gated actions for %s", async (role) => {
     const api = creditApi({ session: vi.fn(async () => ({ email: "staff@example.test", csrf: "staff-csrf", platform_role: role })) });
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal("navigator", { ...navigator, clipboard: { writeText } });
     await renderPlatform(api, "/platform/tenants/org_alpha");
     const organization = await screen.findByRole("region", { name: "Organization" });
+    await act(async () => { fireEvent.click(within(organization).getByRole("button", { name: "Copy organization ID" })); });
+    expect(writeText).toHaveBeenCalledWith("org_alpha");
+    expect(within(organization).getByRole("button", { name: "Copy organization ID" }).textContent).toBe("Copied");
     expect(within(organization).getByRole("link", { name: "member@example.test" }).getAttribute("href")).toBe("/platform/users/member%40example.test");
     expect(screen.queryByRole("dialog", { name: "Alpha" })).toBeNull();
     expect(within(screen.getByRole("region", { name: "AI credits" })).getByText("$100.00")).toBeTruthy();

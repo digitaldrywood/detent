@@ -28,7 +28,7 @@ func newGitWorktree(t *testing.T) (*workspacerunner.GitWorktree, *workspace.Loca
 		t.Fatalf("NewLocalGit() error = %v", err)
 	}
 	worktrees := &workspacerunner.GitWorktree{
-		Backend: backend, ProjectID: "dogfood",
+		Backend: backend, ProjectID: "dogfood", NativeScope: workspace.AttemptWorkspace{Organization: "org_example", Project: "prj_1"},
 		Resolve: func(_ context.Context, workItemID string) (string, error) {
 			if workItemID != "wi_0c1e9fe3" {
 				return "", fmt.Errorf("unknown work item %s", workItemID)
@@ -60,10 +60,6 @@ func worktreeDirs(t *testing.T, root string) []string {
 }
 
 func TestGitWorktreePrepareRelease(t *testing.T) {
-	if testing.Short() {
-		t.Skip("process lifecycle integration")
-	}
-
 	t.Parallel()
 
 	tests := []struct {
@@ -86,7 +82,8 @@ func TestGitWorktreePrepareRelease(t *testing.T) {
 			var attempt workspace.Info
 			if tt.worktree == workspacesession.WorktreeRetained {
 				var err error
-				attempt, err = backend.Create(t.Context(), workspace.Issue{ProjectID: "dogfood", ID: "wi_0c1e9fe3", Identifier: attemptIdentifier})
+				checkout.AttemptID = "attempt_11111111111111111111111111111111"
+				attempt, err = backend.Create(t.Context(), workspace.Issue{AttemptWorkspace: workspace.AttemptWorkspace{Organization: "org_example", Project: "prj_1", Attempt: checkout.AttemptID}, ProjectID: "dogfood", ID: "wi_0c1e9fe3", Identifier: attemptIdentifier})
 				if err != nil {
 					t.Fatalf("create attempt worktree: %v", err)
 				}
@@ -124,10 +121,6 @@ func TestGitWorktreePrepareRelease(t *testing.T) {
 }
 
 func TestGitWorktreeRetainedNeedsTheAttemptsWorktree(t *testing.T) {
-	if testing.Short() {
-		t.Skip("process lifecycle integration")
-	}
-
 	t.Parallel()
 
 	tests := []struct {
@@ -160,10 +153,6 @@ func TestGitWorktreeRetainedNeedsTheAttemptsWorktree(t *testing.T) {
 }
 
 func TestGitWorktreeFreshSessionsDoNotShareACheckout(t *testing.T) {
-	if testing.Short() {
-		t.Skip("process lifecycle integration")
-	}
-
 	t.Parallel()
 	worktrees, _, _, _ := newGitWorktree(t)
 	checkout := hubclient.WorkspaceCheckout{WorkItemID: "wi_0c1e9fe3", Worktree: workspacesession.WorktreeFresh}
@@ -188,10 +177,6 @@ func TestGitWorktreeFreshSessionsDoNotShareACheckout(t *testing.T) {
 }
 
 func TestGitWorktreeReleaseSkipsWorktreesItDidNotMake(t *testing.T) {
-	if testing.Short() {
-		t.Skip("process lifecycle integration")
-	}
-
 	t.Parallel()
 	worktrees, backend, _, _ := newGitWorktree(t)
 	info, err := backend.Create(t.Context(), workspace.Issue{ProjectID: "dogfood", Identifier: "someone-else"})
@@ -208,10 +193,6 @@ func TestGitWorktreeReleaseSkipsWorktreesItDidNotMake(t *testing.T) {
 }
 
 func TestGitWorktreePrepareRefusesAHeadThatIsNotACommitID(t *testing.T) {
-	if testing.Short() {
-		t.Skip("process lifecycle integration")
-	}
-
 	t.Parallel()
 
 	tests := []struct {
@@ -294,10 +275,6 @@ func worktreeBranches(t *testing.T, source string) string {
 // ref and on a head_sha, including ones that exist only on the remote, and
 // refuses refs git would misread.
 func TestGitWorktreeFreshSessionChecksOutWhatWasAskedFor(t *testing.T) {
-	if testing.Short() {
-		t.Skip("process lifecycle integration")
-	}
-
 	t.Parallel()
 
 	tests := []struct {
@@ -371,10 +348,6 @@ func TestGitWorktreeFreshSessionChecksOutWhatWasAskedFor(t *testing.T) {
 // residual sweep, from a backend instance of its own, while a session serves a
 // fresh worktree and again after the session released it.
 func TestGitWorktreeHoldsItsWorktreeAgainstResidualSweeps(t *testing.T) {
-	if testing.Short() {
-		t.Skip("process lifecycle integration")
-	}
-
 	t.Parallel()
 	worktrees, _, source, root := newGitWorktree(t)
 	sweeper, err := workspace.NewLocalGit(workspace.LocalGitOptions{Root: root, SourceRoot: source, AutoBranch: true})
@@ -408,5 +381,78 @@ func TestGitWorktreeHoldsItsWorktreeAgainstResidualSweeps(t *testing.T) {
 		if _, statErr := os.Stat(path); (statErr == nil) != tt.wantPresent {
 			t.Fatalf("%s: worktree present = %t, want %t", tt.name, statErr == nil, tt.wantPresent)
 		}
+	}
+}
+
+func TestIndependentRetainedAttemptSelection(t *testing.T) {
+	for _, legacy := range []bool{false, true} {
+		t.Run(fmt.Sprint("legacy=", legacy), func(t *testing.T) {
+			worktrees, backend, _, _ := newGitWorktree(t)
+			issue := workspace.Issue{ProjectID: "dogfood", ID: "wi_0c1e9fe3", Identifier: attemptIdentifier}
+			if legacy {
+				if _, err := backend.Create(t.Context(), issue); err != nil {
+					t.Fatal(err)
+				}
+			}
+			issue.AttemptWorkspace = workspace.AttemptWorkspace{Organization: "org_example", Project: "prj_1", Attempt: "attempt_11111111111111111111111111111111"}
+			want, err := backend.Create(t.Context(), issue)
+			if err != nil {
+				t.Fatal(err)
+			}
+			checkout := hubclient.WorkspaceCheckout{WorkItemID: issue.ID, AttemptID: issue.AttemptWorkspace.Attempt, Worktree: workspacesession.WorktreeRetained}
+			got, err := worktrees.Prepare(t.Context(), "ws_example", checkout)
+			if err == nil {
+				defer worktrees.Release(t.Context(), got, checkout)
+			}
+			if err != nil || got != want.Path {
+				t.Errorf("retained attempt got=%s want=%s error=%v", filepath.Base(got), filepath.Base(want.Path), err)
+			}
+		})
+	}
+}
+
+type disappearingExistingBackend struct {
+	workspace.Backend
+	existing func(workspace.Issue) (workspace.Info, error)
+}
+
+func (b disappearingExistingBackend) Existing(issue workspace.Issue) (workspace.Info, error) {
+	return b.existing(issue)
+}
+
+func TestGitWorktreeRetainedDisappearsBeforeHold(t *testing.T) {
+	t.Parallel()
+	worktrees, backend, _, _ := newGitWorktree(t)
+	issue := workspace.Issue{
+		ProjectID:        "dogfood",
+		ID:               "wi_0c1e9fe3",
+		Identifier:       attemptIdentifier,
+		AttemptWorkspace: workspace.AttemptWorkspace{Organization: "org_example", Project: "prj_1", Attempt: "attempt_22222222222222222222222222222222"},
+	}
+	if _, err := backend.Create(t.Context(), issue); err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	worktrees.Backend = disappearingExistingBackend{
+		Backend: backend,
+		existing: func(in workspace.Issue) (workspace.Info, error) {
+			calls++
+			if calls == 1 {
+				return backend.Existing(in)
+			}
+			return workspace.Info{}, fs.ErrNotExist
+		},
+	}
+	checkout := hubclient.WorkspaceCheckout{
+		WorkItemID: issue.ID,
+		AttemptID:  issue.AttemptWorkspace.Attempt,
+		Worktree:   workspacesession.WorktreeRetained,
+	}
+	path, err := worktrees.Prepare(t.Context(), "ws_disappeared", checkout)
+	if !errors.Is(err, fs.ErrNotExist) || path != "" {
+		t.Fatalf("Prepare() = (%q, %v), want empty path and fs.ErrNotExist", path, err)
+	}
+	if calls != 2 {
+		t.Fatalf("Existing() called %d times, want 2", calls)
 	}
 }

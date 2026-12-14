@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/connector"
+	"github.com/digitaldrywood/detent/internal/orchestrator/runtimehealth"
 	"github.com/digitaldrywood/detent/internal/telemetry"
 	"github.com/digitaldrywood/detent/internal/workspace"
 )
@@ -97,10 +98,10 @@ func (o *Orchestrator) reapDueWorkspacesAfterRefresh(ctx context.Context, state 
 }
 
 func (o *Orchestrator) reconcileResidualWorkspaces(ctx context.Context, state *State, now time.Time) bool {
-	timing := newRefreshTiming(o.logger, o.cfg.Project.ID, false)
-	timing.phase = "workspace_cleanup"
-	timing.step("residual_workspaces")
-	defer func() { timing.finishStep(time.Now()) }()
+	timing := runtimehealth.NewRefreshTiming(o.logger, o.cfg.Project.ID, false)
+	timing.SetPhase("workspace_cleanup")
+	timing.Step("residual_workspaces")
+	defer func() { timing.FinishStep(time.Now()) }()
 	reconciler, ok := o.reaper.(WorkspaceReconciler)
 	if !ok {
 		return true
@@ -221,10 +222,10 @@ func (o *Orchestrator) fetchWorkspaceCleanupIssueStatesByIDs(ctx context.Context
 }
 
 func (o *Orchestrator) reapWorkspaceIssueIDs(ctx context.Context, state *State, issueIDs []string, now time.Time) (bool, bool) {
-	timing := newRefreshTiming(o.logger, o.cfg.Project.ID, false)
-	timing.phase = "workspace_cleanup"
-	timing.step("fetch_cleanup_issue_ids")
-	defer func() { timing.finishStep(time.Now()) }()
+	timing := runtimehealth.NewRefreshTiming(o.logger, o.cfg.Project.ID, false)
+	timing.SetPhase("workspace_cleanup")
+	timing.Step("fetch_cleanup_issue_ids")
+	defer func() { timing.FinishStep(time.Now()) }()
 	issues, err := o.fetchWorkspaceCleanupIssueStatesByIDs(ctx, issueIDs)
 	if err != nil {
 		o.logger.Warn("fetch workspace cleanup issue IDs failed", slog.Any("error", err))
@@ -236,7 +237,7 @@ func (o *Orchestrator) reapWorkspaceIssueIDs(ctx context.Context, state *State, 
 		})
 		return false, false
 	}
-	timing.step("reap_cleanup_issue_ids")
+	timing.Step("reap_cleanup_issue_ids")
 	cleaned := false
 	for _, issue := range cleanupIssueOrder(issues, state.workspaceCleanupCursor) {
 		for _, ref := range issueIDs {
@@ -259,10 +260,10 @@ func (o *Orchestrator) reapWorkspaceIssueIDs(ctx context.Context, state *State, 
 }
 
 func (o *Orchestrator) reapWorkspaceStates(ctx context.Context, state *State, states []string, now time.Time) bool {
-	timing := newRefreshTiming(o.logger, o.cfg.Project.ID, false)
-	timing.phase = "workspace_cleanup"
-	timing.step("fetch_cleanup_candidates")
-	defer func() { timing.finishStep(time.Now()) }()
+	timing := runtimehealth.NewRefreshTiming(o.logger, o.cfg.Project.ID, false)
+	timing.SetPhase("workspace_cleanup")
+	timing.Step("fetch_cleanup_candidates")
+	defer func() { timing.FinishStep(time.Now()) }()
 	issues, err := o.fetchWorkspaceCleanupCandidates(ctx, states)
 	if err != nil {
 		o.logger.Warn("fetch workspace cleanup candidates failed", slog.Any("error", err))
@@ -274,7 +275,7 @@ func (o *Orchestrator) reapWorkspaceStates(ctx context.Context, state *State, st
 		})
 		return false
 	}
-	timing.step("reap_cleanup_candidates")
+	timing.Step("reap_cleanup_candidates")
 	for _, issue := range cleanupIssueOrder(issues, state.workspaceCleanupCursor) {
 		if !o.shouldReapWorkspaceIssue(issue, now) {
 			continue
@@ -431,13 +432,13 @@ func workspaceIssueCancelled(state string) bool {
 }
 
 func (o *Orchestrator) reapWorkspace(ctx context.Context, state *State, issue connector.Issue, reason string, now time.Time) bool {
-	timing := newRefreshTiming(o.logger, o.cfg.Project.ID, false)
-	timing.phase = "workspace_cleanup"
+	timing := runtimehealth.NewRefreshTiming(o.logger, o.cfg.Project.ID, false)
+	timing.SetPhase("workspace_cleanup")
 	if o.logger != nil {
-		timing.logger = o.logger.With("issue_id", issue.ID, "identifier", issue.Identifier)
+		timing.SetLogger(o.logger.With("issue_id", issue.ID, "identifier", issue.Identifier))
 	}
-	timing.step("reap_workspace")
-	defer func() { timing.finishStep(time.Now()) }()
+	timing.Step("reap_workspace")
+	defer func() { timing.FinishStep(time.Now()) }()
 	if o.reaper == nil {
 		recordStateEvent(state, telemetry.ActivityEvent{
 			At:      cleanupEventAt(now),

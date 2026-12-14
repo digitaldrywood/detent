@@ -44,6 +44,8 @@ type AutoStatus struct {
 }
 
 type SchedulerConfig struct {
+	ReportLifecycle    func(context.Context, runnerauth.LifecycleState, string, string, string) error
+	ReceiptStore       ReceiptStore
 	WorkerArtifacts    *WorkerArtifacts
 	WorkerPreflight    BinaryPreflight
 	RunningBuild       runnerauth.BuildEvidence
@@ -70,6 +72,7 @@ func (s *Scheduler) WorkerArtifacts() *WorkerArtifacts { return s.cfg.WorkerArti
 type Scheduler struct {
 	controlRestart     *controlRestart
 	enrolledReceipt    *runnerauth.UpdateReceipt
+	verifiedRunning    *runnerauth.BuildEvidence
 	enrolledStateValid bool
 	enrolledDiscovery  string
 	cfg                SchedulerConfig
@@ -122,10 +125,19 @@ func NewScheduler(cfg SchedulerConfig) (*Scheduler, error) {
 		cfg.MaxDeferral = defaultMaxDeferral
 	}
 	loadedState, stateFound, err := loadSchedulerState(cfg.StatePath)
+	if cfg.ReceiptStore != nil {
+		if strings.TrimSpace(cfg.StatePath) != "" {
+			return nil, errors.New("hub update receipts cannot use a local state path")
+		}
+		loadedState.EnrolledReceipt, err = cfg.ReceiptStore.Load()
+		if err != nil {
+			return nil, fmt.Errorf("load Hub update receipt: %w", err)
+		}
+	}
 	if err != nil {
 		cfg.Logger.Warn("load automatic update state failed", "path", cfg.StatePath, "error", err)
 	}
-	stateValid := err == nil && (loadedState.EnrolledReceipt == nil || !loadedState.EnrolledReceipt.AdvancedFollowHubRelease())
+	stateValid := err == nil && !needsSignedReceiptVerification(cfg, loadedState.EnrolledReceipt)
 	if receipt := loadedState.EnrolledReceipt; stateValid && receipt != nil && receipt.FailureReason == "" && cfg.RunningBuild.Validate() == nil && !receipt.ExecutionReady() && (receipt.Running == nil || !cfg.RunningBuild.VerifiedRelease) {
 		switch {
 		case receipt.Status == "draining" || receipt.Status == "applying":
@@ -136,7 +148,10 @@ func NewScheduler(cfg SchedulerConfig) (*Scheduler, error) {
 		if receipt.FailureReason != "" {
 			receipt.Status = "uncertain"
 			receipt.ObservedAt = cfg.Now().UTC()
-			if saveErr := saveSchedulerState(cfg.StatePath, loadedState); saveErr != nil {
+			if saveErr := persistSchedulerState(cfg, loadedState); saveErr != nil {
+				if cfg.ReceiptStore != nil {
+					return nil, fmt.Errorf("persist interrupted Hub update receipt: %w", saveErr)
+				}
 				cfg.Logger.Warn("persist interrupted update receipt failed", "error", saveErr)
 			}
 		}
@@ -188,6 +203,39 @@ func (s *Scheduler) PrepareWorkers(ctx context.Context) error {
 	}
 	s.operationMu.Lock()
 	defer s.operationMu.Unlock()
+	_, err := s.prepareWorkersLocked(ctx)
+	if err != nil {
+		return err
+	}
+	if s.cfg.ReportLifecycle != nil {
+		if err := s.verifyEnrolledStateLocked(ctx); err != nil {
+			checkedAt := s.cfg.Now().UTC()
+			s.cfg.Logger.Warn("verify legacy enrolled update receipt failed", "error", err)
+			s.updateStatus(func(status *AutoStatus) {
+				status.LastCheckAt = &checkedAt
+				status.LastError = "Configured release discovery is unavailable"
+				s.enrolledDiscovery = "unknown"
+			})
+		}
+		return nil
+	}
+	if receipt := s.enrolledObservation(s.cfg.RunningBuild).Receipt; receipt != nil && receipt.Applied != nil && receipt.Applied.VerifiedRelease {
+		opts := s.cfg.ApplyOptions
+		opts.ExpectedVersion = receipt.Applied.Version
+		opts.FromRelease = receipt.Request.FromRelease
+		s.installControlLocked(ctx, opts, receipt.Applied.Version)
+	}
+	return nil
+}
+
+func (s *Scheduler) prepareWorkersLocked(ctx context.Context) (Status, error) {
+	if s.cfg.ReportLifecycle != nil {
+		artifact, err := s.cfg.WorkerArtifacts.PrepareVersion(ctx, s.cfg.RunningBuild.Version, s.cfg.WorkerPreflight, nil)
+		if err != nil {
+			return Status{}, err
+		}
+		return artifact.Status, artifact.Release()
+	}
 	artifact, err := s.cfg.WorkerArtifacts.PrepareLaunch(ctx, s.cfg.WorkerPreflight, func(status Status) error {
 		if status.Critical {
 			comparison, err := CompareVersions(status.LatestVersion, status.CurrentVersion)
@@ -201,26 +249,19 @@ func (s *Scheduler) PrepareWorkers(ctx context.Context) error {
 		return nil
 	})
 	if errors.Is(err, ErrWorkerCriticalUpdate) || errors.Is(err, ErrWorkerProtocolIncompatible) {
-		_, err = s.applyExceptionalWorkerUpdateLocked(ctx, s.cfg.ApplyOptions, err)
-		return err
+		return s.applyExceptionalWorkerUpdateLocked(ctx, s.cfg.ApplyOptions, err)
 	}
 	if err != nil {
-		return err
+		return Status{}, err
 	}
 	if err := artifact.Release(); err != nil {
-		return err
+		return Status{}, err
 	}
-	if receipt := s.enrolledObservation(s.cfg.RunningBuild).Receipt; receipt != nil && receipt.Applied != nil && receipt.Applied.VerifiedRelease {
-		opts := s.cfg.ApplyOptions
-		opts.ExpectedVersion = receipt.Applied.Version
-		opts.FromRelease = receipt.Request.FromRelease
-		s.installControlLocked(ctx, opts, receipt.Applied.Version)
-	}
-	return nil
+	return artifact.Status, nil
 }
 
 func (s *Scheduler) Run(ctx context.Context) {
-	if s == nil || !s.cfg.Enabled {
+	if s == nil || s.cfg.ReportLifecycle != nil || !s.cfg.Enabled && s.cfg.WorkerArtifacts == nil {
 		return
 	}
 	if ctx == nil {
@@ -260,23 +301,31 @@ func (s *Scheduler) checkLocked(ctx context.Context) (Status, error) {
 	if err != nil {
 		return checked, err
 	}
+	return checked, s.verifyEnrolledStateLocked(ctx)
+}
+
+func (s *Scheduler) verifyEnrolledStateLocked(ctx context.Context) error {
 	s.mu.RLock()
 	valid := s.enrolledStateValid
 	receipt := cloneEnrolledReceipt(s.enrolledReceipt)
 	s.mu.RUnlock()
-	if !valid && receipt != nil && receipt.AdvancedFollowHubRelease() {
-		if err := verifyAdvancedEnrolledReceipt(ctx, s.cfg, receipt); err != nil {
-			return checked, err
+	if !valid && needsSignedReceiptVerification(s.cfg, receipt) {
+		if err := verifySignedEnrolledReceipt(ctx, s.cfg, receipt); err != nil {
+			return err
 		}
 		s.mu.Lock()
 		s.enrolledStateValid = true
+		if receipt.Applied != nil {
+			verified := *receipt.Applied
+			s.verifiedRunning = &verified
+		}
 		s.mu.Unlock()
 	}
-	return checked, nil
+	return nil
 }
 
 func (s *Scheduler) CheckNow(ctx context.Context) (Status, error) {
-	if s == nil || !s.cfg.Enabled {
+	if s == nil || !s.cfg.Enabled && s.cfg.WorkerArtifacts == nil {
 		return Status{}, nil
 	}
 	if ctx == nil {
@@ -288,13 +337,41 @@ func (s *Scheduler) CheckNow(ctx context.Context) (Status, error) {
 	if err := ctx.Err(); err != nil {
 		return Status{}, err
 	}
-	if installed, pending := s.restartBehindControlLocked(); pending {
+	if installed, pending := s.restartBehindControlLocked(ctx); pending {
 		checkedAt := s.cfg.Now()
 		s.updateStatus(func(status *AutoStatus) {
 			status.LastCheckAt = &checkedAt
 			status.NextCheckAt = nil
 		})
 		return installed, s.persistLastCheck(checkedAt)
+	}
+
+	if (!s.cfg.Enabled || !s.cfg.AutoApplyEnabled) && s.cfg.WorkerArtifacts != nil {
+		selected, err := s.prepareWorkersLocked(ctx)
+		checkedAt := s.cfg.Now().UTC()
+		if err != nil {
+			return selected, errors.Join(err, s.recordCheckFailure(checkedAt, err))
+		}
+		if err := s.verifyEnrolledStateLocked(ctx); err != nil {
+			return Status{}, errors.Join(err, s.recordCheckFailure(s.cfg.Now(), err))
+		}
+		comparison, err := CompareVersions(selected.LatestVersion, selected.CurrentVersion)
+		if err != nil {
+			return selected, err
+		}
+		selected.UpdateAvailable = comparison > 0
+		s.updateStatus(func(status *AutoStatus) {
+			status.LastCheckAt = &checkedAt
+			status.NextCheckAt = nil
+			status.LastError = ""
+			status.AvailableVersion = ""
+			s.enrolledDiscovery = "up_to_date"
+			if selected.UpdateAvailable {
+				status.AvailableVersion = selected.LatestVersion
+				s.enrolledDiscovery = "available"
+			}
+		})
+		return selected, s.persistLastCheck(checkedAt)
 	}
 
 	s.updateStatus(func(status *AutoStatus) {
@@ -456,7 +533,7 @@ func (s *Scheduler) applyWorkerReleaseLocked(ctx context.Context, opts ApplyOpti
 		return s.applyExceptionalWorkerUpdateLocked(ctx, opts, err)
 	}
 	if err != nil {
-		return Status{FailureReason: "Execution release preparation failed"}, errors.Join(err, s.recordFailure(s.cfg.Now(), err))
+		return Status{FailureReason: workerReleaseFailureReason(err)}, errors.Join(err, s.recordFailure(s.cfg.Now(), err))
 	}
 	applied := artifact.Status
 	if err := artifact.Release(); err != nil {
@@ -483,7 +560,7 @@ func (s *Scheduler) applyWorkerReleaseLocked(ctx context.Context, opts ApplyOpti
 	})
 	s.recordEnrolledApplied(applied, true)
 	persistErr := s.persistCurrentState()
-	s.restartBehindControlLocked()
+	s.restartBehindControlLocked(ctx)
 	return applied, persistErr
 }
 
@@ -517,14 +594,14 @@ func (s *Scheduler) installControlLocked(ctx context.Context, opts ApplyOptions,
 	return installed, true
 }
 
-func (s *Scheduler) restartBehindControlLocked() (Status, bool) {
+func (s *Scheduler) restartBehindControlLocked(ctx context.Context) (Status, bool) {
 	s.mu.RLock()
 	pending := s.controlRestart
 	s.mu.RUnlock()
 	if pending == nil || s.cfg.RequestRestart == nil {
 		return Status{}, false
 	}
-	if !s.cfg.RequestRestart(pending.installed.Binary) {
+	if !s.requestRestart(ctx, pending.installed) {
 		s.updateStatus(func(status *AutoStatus) {
 			status.State = "applied_restart_deferred"
 			status.LastError = "Update restart request was declined"
@@ -656,11 +733,11 @@ func (s *Scheduler) applyWithOptionsLocked(ctx context.Context, releaseIdle func
 	})
 	s.recordEnrolledApplied(applied, false)
 	persistErr := s.persistCurrentState()
-	if persistErr != nil {
+	if persistErr != nil && applyOptions.authorizeActivation == nil {
 		applied.FailureReason = "Update state persistence failed"
 		return applied, persistErr
 	}
-	restartRequested := s.cfg.RequestRestart != nil && s.cfg.RequestRestart(applied.Binary)
+	restartRequested := s.requestRestart(ctx, applied)
 	if !restartRequested {
 		s.updateStatus(func(status *AutoStatus) {
 			status.State = "applied_restart_deferred"
@@ -742,16 +819,20 @@ func (s *Scheduler) recordCheckFailure(checkedAt time.Time, err error) error {
 }
 
 func (s *Scheduler) persistLastCheck(checkedAt time.Time) error {
-	status := s.Status()
 	receipt, _ := s.enrolledState()
-	state := schedulerState{LastCheckAt: checkedAt, EnrolledReceipt: receipt}
+	return s.persistState(checkedAt, receipt)
+}
+
+func (s *Scheduler) persistState(checkedAt time.Time, receipt *runnerauth.UpdateReceipt) error {
+	status := s.Status()
+	state := schedulerState{LastCheckAt: checkedAt, EnrolledReceipt: cloneEnrolledReceipt(receipt)}
 	if status.State == "pending_idle" && status.PendingSince != nil && strings.TrimSpace(status.AvailableVersion) != "" {
 		pendingSince := *status.PendingSince
 		state.AvailableVersion = status.AvailableVersion
 		state.PendingSince = &pendingSince
 		state.Critical = status.Critical
 	}
-	if err := saveSchedulerState(s.cfg.StatePath, state); err != nil {
+	if err := persistSchedulerState(s.cfg, state); err != nil {
 		wrapped := fmt.Errorf("persist automatic update state: %w", err)
 		s.updateStatus(func(status *AutoStatus) {
 			status.LastError = wrapped.Error()
@@ -762,15 +843,19 @@ func (s *Scheduler) persistLastCheck(checkedAt time.Time) error {
 }
 
 func (s *Scheduler) persistCurrentState() error {
+	receipt, _ := s.enrolledState()
+	return s.persistStateWithReceipt(receipt)
+}
+
+func (s *Scheduler) persistStateWithReceipt(receipt *runnerauth.UpdateReceipt) error {
 	status := s.Status()
 	if status.LastCheckAt == nil {
-		receipt, at := s.enrolledState()
 		if receipt != nil {
-			return s.persistLastCheck(at)
+			return s.persistState(receipt.ObservedAt, receipt)
 		}
 		return nil
 	}
-	return s.persistLastCheck(*status.LastCheckAt)
+	return s.persistState(*status.LastCheckAt, receipt)
 }
 
 func (s *Scheduler) nextCheck() (time.Duration, time.Time) {
@@ -851,4 +936,36 @@ func waitForUpdateCheck(ctx context.Context, delay time.Duration) bool {
 	case <-timer.C:
 		return true
 	}
+}
+
+func (s *Scheduler) SetLifecycleReporter(report func(context.Context, runnerauth.LifecycleState, string, string, string) error) {
+	s.operationMu.Lock()
+	defer s.operationMu.Unlock()
+	s.cfg.ReportLifecycle = report
+}
+
+func (s *Scheduler) requestRestart(ctx context.Context, installed Status) bool {
+	if s.cfg.RequestRestart == nil {
+		return false
+	}
+	report := s.cfg.ReportLifecycle
+	if report == nil {
+		return s.cfg.RequestRestart(installed.Binary)
+	}
+	reportCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	err := report(reportCtx, runnerauth.LifecycleShuttingDown, "update", installed.LatestVersion, "")
+	cancel()
+	if err != nil {
+		s.cfg.Logger.Warn("report update shutdown", "error", err)
+		return false
+	}
+	if s.cfg.RequestRestart(installed.Binary) {
+		return true
+	}
+	revertCtx, revertCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer revertCancel()
+	if err := report(revertCtx, runnerauth.LifecycleReady, "", "", ""); err != nil {
+		s.cfg.Logger.Warn("report deferred update restart", "error", err)
+	}
+	return false
 }

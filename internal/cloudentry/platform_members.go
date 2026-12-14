@@ -64,9 +64,18 @@ func validPlatformEmail(email string) bool {
 	return address.Address == email && len(email) <= 254
 }
 
-func (s *Service) platformRole(ctx context.Context, email string) string {
+func (s *Service) readPlatformRole(ctx context.Context, email string) (string, error) {
 	var role string
-	if err := s.registry.store.db.QueryRowContext(ctx, "SELECT role FROM platform_members WHERE email=?", platformEmail(email)).Scan(&role); err != nil {
+	err := s.registry.store.db.QueryRowContext(ctx, "SELECT role FROM platform.platform_members WHERE email=$1", platformEmail(email)).Scan(&role)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return role, err
+}
+
+func (s *Service) platformRole(ctx context.Context, email string) string {
+	role, err := s.readPlatformRole(ctx, email)
+	if err != nil {
 		return ""
 	}
 	return role
@@ -79,7 +88,7 @@ func (s *Service) sessionPlatformRole(ctx context.Context, session accountSessio
 	return s.platformRole(ctx, session.Email)
 }
 
-func (r *Registry) seedPlatformMembers(ctx context.Context, cfg Config) error {
+func (r *Registry) seedPlatformMembers(ctx context.Context, cfg Config) (resultErr error) {
 	bootstrap := platformEmail(cfg.Platform.BootstrapAdminEmail)
 	if bootstrap != "" && !validPlatformEmail(bootstrap) {
 		return errors.New("platform.bootstrap_admin_email must be an email address")
@@ -88,9 +97,12 @@ func (r *Registry) seedPlatformMembers(ctx context.Context, cfg Config) error {
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer tx.cleanup(ctx, &resultErr)
+	if _, err := tx.ExecContext(ctx, "LOCK TABLE platform.platform_members IN SHARE ROW EXCLUSIVE MODE"); err != nil {
+		return err
+	}
 	var count int
-	if err := tx.QueryRowContext(ctx, "SELECT count(*) FROM platform_members").Scan(&count); err != nil {
+	if err := tx.QueryRowContext(ctx, "SELECT count(*) FROM platform.platform_members").Scan(&count); err != nil {
 		return err
 	}
 	roles := map[string]string{}
@@ -118,51 +130,51 @@ func (r *Registry) seedPlatformMembers(ctx context.Context, cfg Config) error {
 		emails = append(emails, email)
 	}
 	sort.Strings(emails)
-	now := formatTime(cfg.now())
+	now := formatTime(cfg.Now())
 	for _, email := range emails {
 		if !validPlatformEmail(email) {
 			return fmt.Errorf("invalid platform seed email %q", email)
 		}
 		var previous string
-		err := tx.QueryRowContext(ctx, "SELECT role FROM platform_members WHERE email=?", email).Scan(&previous)
+		err := tx.QueryRowContext(ctx, "SELECT role FROM platform.platform_members WHERE email=$1", email).Scan(&previous)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
 		if previous == roles[email] {
 			continue
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO platform_members(email,role,added_by,added_at,updated_at) VALUES(?,?,'bootstrap',?,?) ON CONFLICT(email) DO UPDATE SET role=excluded.role,updated_at=excluded.updated_at`, email, roles[email], now, now); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO platform.platform_members(email,role,added_by,added_at,updated_at) VALUES($1,$2,'bootstrap',$3,$4) ON CONFLICT(email) DO UPDATE SET role=excluded.role,updated_at=excluded.updated_at`, email, roles[email], now, now); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO platform_member_changes(email,action,previous_role,role,actor_email,actor_subject,reason,recorded_at) VALUES(?,'seeded',?,?,'bootstrap','','Platform startup bootstrap',?)`, email, previous, roles[email], now); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO platform.platform_member_changes(email,action,previous_role,role,actor_email,actor_subject,reason,recorded_at) VALUES($1,'seeded',$2,$3,'bootstrap','','Platform startup bootstrap',$4)`, email, previous, roles[email], now); err != nil {
 			return err
 		}
 	}
-	if err := tx.QueryRowContext(ctx, "SELECT count(*) FROM platform_members WHERE role='admin'").Scan(&count); err != nil {
+	if err := tx.QueryRowContext(ctx, "SELECT count(*) FROM platform.platform_members WHERE role='admin'").Scan(&count); err != nil {
 		return err
 	}
 	if count == 0 {
 		return errors.New("platform requires platform.bootstrap_admin_email or an existing admin member")
 	}
-	return tx.Commit()
+	return tx.Commit(ctx)
 }
 
 func platformMemberOperation(name string) bool {
 	return name == platformMemberList || name == platformMemberAdd || name == platformMemberChange || name == platformMemberRemove
 }
 
-func (s *Service) readPlatformMembers(ctx context.Context, session accountSession) (platformMembersResult, error) {
+func (s *Service) readPlatformMembers(ctx context.Context, session accountSession) (_ platformMembersResult, resultErr error) {
 	result := platformMembersResult{Members: []platformMember{}}
 	tx, err := s.registry.store.db.BeginTx(ctx, nil)
 	if err != nil {
 		return result, err
 	}
-	defer tx.Rollback()
-	rows, err := tx.QueryContext(ctx, "SELECT email,role,added_by,added_at,updated_at FROM platform_members ORDER BY email")
+	defer tx.cleanup(ctx, &resultErr)
+	rows, err := tx.QueryContext(ctx, "SELECT email,role,added_by,added_at,updated_at FROM platform.platform_members ORDER BY email")
 	if err != nil {
 		return result, err
 	}
-	defer rows.Close()
+	defer closeEntryRows(rows, &resultErr)
 	for rows.Next() {
 		var member platformMember
 		if err := rows.Scan(&member.Email, &member.Role, &member.AddedBy, &member.AddedAt, &member.UpdatedAt); err != nil {
@@ -178,13 +190,13 @@ func (s *Service) readPlatformMembers(ctx context.Context, session accountSessio
 	if err != nil {
 		return result, err
 	}
-	if err := tx.QueryRowContext(ctx, "SELECT count(*) FROM platform_member_changes").Scan(&result.Revision); err != nil {
+	if err := tx.QueryRowContext(ctx, "SELECT count(*) FROM platform.platform_member_changes").Scan(&result.Revision); err != nil {
 		return result, err
 	}
-	return result, tx.Commit()
+	return result, tx.Commit(ctx)
 }
 
-func (a entryAdministration) executePlatformMember(ctx context.Context, name string, in operatoradmin.Input, m mutation.Metadata, session accountSession) (operatoradmin.Output, error) {
+func (a entryAdministration) executePlatformMember(ctx context.Context, name string, in operatoradmin.Input, m mutation.Metadata, session accountSession) (_ operatoradmin.Output, resultErr error) {
 	s := a.service
 	if name != platformMemberAdd && name != platformMemberChange && name != platformMemberRemove || in.Email != platformEmail(in.Email) || !validPlatformEmail(in.Email) || strings.TrimSpace(in.Reason) == "" || utf8.RuneCountInString(in.Reason) > 500 || in.ExpectedRevision < 0 || name != platformMemberRemove && (in.Role == "" || !cloudassert.ValidPlatformRole(in.Role)) || name == platformMemberRemove && in.Role != "" {
 		return operatoradmin.Output{}, operatortool.ErrInvalidArguments
@@ -201,16 +213,19 @@ func (a entryAdministration) executePlatformMember(ctx context.Context, name str
 	if err != nil {
 		return operatoradmin.Output{}, err
 	}
-	defer tx.Rollback()
+	defer tx.cleanup(ctx, &resultErr)
+	if _, err := tx.ExecContext(ctx, "LOCK TABLE platform.platform_members IN SHARE ROW EXCLUSIVE MODE"); err != nil {
+		return operatoradmin.Output{}, err
+	}
 	var revision int64
-	if err := tx.QueryRowContext(ctx, "SELECT count(*) FROM platform_member_changes").Scan(&revision); err != nil {
+	if err := tx.QueryRowContext(ctx, "SELECT count(*) FROM platform.platform_member_changes").Scan(&revision); err != nil {
 		return operatoradmin.Output{}, err
 	}
 	if revision != in.ExpectedRevision {
 		return operatoradmin.Output{}, mutation.ErrConflict
 	}
 	var previous string
-	err = tx.QueryRowContext(ctx, "SELECT role FROM platform_members WHERE email=?", in.Email).Scan(&previous)
+	err = tx.QueryRowContext(ctx, "SELECT role FROM platform.platform_members WHERE email=$1", in.Email).Scan(&previous)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return operatoradmin.Output{}, err
 	}
@@ -228,35 +243,36 @@ func (a entryAdministration) executePlatformMember(ctx context.Context, name str
 	}
 	if previous == "admin" && (name == platformMemberRemove || in.Role != "admin") {
 		var admins int
-		if err := tx.QueryRowContext(ctx, "SELECT count(*) FROM platform_members WHERE role='admin'").Scan(&admins); err != nil {
+		if err := tx.QueryRowContext(ctx, "SELECT count(*) FROM platform.platform_members WHERE role='admin'").Scan(&admins); err != nil {
 			return operatoradmin.Output{}, err
 		}
 		if admins <= 1 {
 			return operatoradmin.Output{}, operatortool.ErrAccessDenied
 		}
 	}
-	if err := s.recordAdministrationReceipt(ctx, session, m, "pending", operatoradmin.Output{}); err != nil {
+	if err := s.writePostgresAdministrationReceipt(ctx, tx, session, m, "pending", operatoradmin.Output{}, "", operatortool.SignOutResult{}); err != nil {
 		return operatoradmin.Output{}, err
 	}
-	now := formatTime(s.config.now())
+
+	now := formatTime(s.config.Now())
 	action, role := "added", in.Role
 	switch name {
 	case platformMemberAdd:
-		_, err = tx.ExecContext(ctx, "INSERT INTO platform_members(email,role,added_by,added_at,updated_at) VALUES(?,?,?,?,?)", in.Email, in.Role, platformEmail(session.Email), now, now)
+		_, err = tx.ExecContext(ctx, "INSERT INTO platform.platform_members(email,role,added_by,added_at,updated_at) VALUES($1,$2,$3,$4,$5)", in.Email, in.Role, platformEmail(session.Email), now, now)
 	case platformMemberChange:
 		action = "role_changed"
-		_, err = tx.ExecContext(ctx, "UPDATE platform_members SET role=?,updated_at=? WHERE email=?", in.Role, now, in.Email)
+		_, err = tx.ExecContext(ctx, "UPDATE platform.platform_members SET role=$1,updated_at=$2 WHERE email=$3", in.Role, now, in.Email)
 	case platformMemberRemove:
 		action, role = "removed", ""
-		_, err = tx.ExecContext(ctx, "DELETE FROM platform_members WHERE email=?", in.Email)
+		_, err = tx.ExecContext(ctx, "DELETE FROM platform.platform_members WHERE email=$1", in.Email)
 	}
 	if err != nil {
 		return operatoradmin.Output{}, err
 	}
-	if _, err := tx.ExecContext(ctx, "INSERT INTO platform_member_changes(email,action,previous_role,role,actor_email,actor_subject,reason,recorded_at) VALUES(?,?,?,?,?,?,?,?)", in.Email, action, previous, role, platformEmail(session.Email), session.Subject, in.Reason, now); err != nil {
+	if _, err := tx.ExecContext(ctx, "INSERT INTO platform.platform_member_changes(email,action,previous_role,role,actor_email,actor_subject,reason,recorded_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8)", in.Email, action, previous, role, platformEmail(session.Email), session.Subject, in.Reason, now); err != nil {
 		return operatoradmin.Output{}, err
 	}
-	if err := tx.Commit(); err != nil {
+	if err := tx.Commit(ctx); err != nil {
 		return operatoradmin.Output{}, err
 	}
 	data, err := json.Marshal(map[string]any{"email": in.Email, "role": role, "revision": revision + 1})
@@ -278,7 +294,7 @@ func (s *Service) platformMembersAuthority(c echo.Context, name string) (context
 		return ctx, session, operatoradmin.ErrUnavailable
 	}
 	if err != nil {
-		return ctx, session, errNoSession
+		return ctx, session, err
 	}
 	id := operatortool.Identity{PrincipalID: session.Subject, CredentialID: session.Hash, SessionID: session.Hash, OrganizationID: "account:" + session.Subject}
 	ctx = operatortool.WithConnection(ctx, operatortool.Connection{Identity: id})
@@ -288,7 +304,7 @@ func (s *Service) platformMembersAuthority(c echo.Context, name string) (context
 func (s *Service) platformMemberFailure(c echo.Context, err error) error {
 	status, code, message := http.StatusServiceUnavailable, "unavailable", "Platform membership is temporarily unavailable"
 	switch {
-	case errors.Is(err, errNoSession):
+	case errors.Is(err, ErrNoSession):
 		status, code, message = http.StatusUnauthorized, "unauthenticated", "Sign in to continue"
 	case errors.Is(err, operatortool.ErrAccessDenied):
 		status, code, message = http.StatusForbidden, "forbidden", "This platform membership operation is not allowed"

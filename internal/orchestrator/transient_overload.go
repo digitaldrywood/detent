@@ -21,6 +21,16 @@ func (o *Orchestrator) handleTransientOverload(
 	if o.handlePreTurnFailure(ctx, state, event, running) {
 		return
 	}
+	decision, attributed := runpkg.FailureDecision(event.Err)
+	if o.nativeWorkflow() && attributed && decision.Outcome == "instance" {
+		if err := o.abandonClaim(ctx, running.Issue.ID); err != nil {
+			o.deferTrackerUnavailableCompletion(ctx, state, event, running, err)
+			return
+		}
+		delete(state.Claimed, running.Issue.ID)
+	} else {
+		o.releaseTerminalAttemptClaim(ctx, state, running.Issue, event.CompletedAt)
+	}
 	releaseBackendCapacityProbe(state, running)
 	delay := event.RetryDelay
 	if delay <= 0 {
@@ -46,17 +56,6 @@ func (o *Orchestrator) handleTransientOverload(
 			retryEvent = "backend_startup_timeout_retry"
 			retryMessage = "backend startup handshake timed out"
 		}
-		o.recordProjectAttemptOutcome(
-			state,
-			event.IssueID,
-			event.CompletedAt,
-			store.WorkAttemptTerminalTimedOut,
-			event.Err,
-			errorClass,
-			event.Err.Error(),
-		)
-	} else {
-		o.deferProjectFailureBreakerCanary(state, event.IssueID, event.CompletedAt, delay)
 	}
 	o.completeDurableWorkAttemptWithMetadata(
 		ctx,

@@ -73,6 +73,40 @@ func TestReadHostedConfig(t *testing.T) {
 	}
 }
 
+func TestReadHostedPostgresRuntime(t *testing.T) {
+	t.Parallel()
+	body := "organization_id: org_customer\nbootstrap_subject: user_customer\npublic_url: https://tenant.example.test\nworkos:\n  client_id: client_example\npostgres:\n  host: db.example.test\n  port: 5432\n  database: detent\n  user: detent_runtime\n  password_env: TENANT_DATABASE_PASSWORD\n  sslmode: verify-full\n  max_connections: 8\n  serving_connections: 4\n  background_connections: 2\n"
+	path := filepath.Join(t.TempDir(), "hosted.yaml")
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	config, ok, err := readHostedConfig(path, func(name string) string {
+		switch name {
+		case "WORKOS_API_KEY":
+			return "workos-fixture"
+		case "TENANT_DATABASE_PASSWORD":
+			return "private-database-password"
+		default:
+			t.Errorf("unexpected environment lookup %q", name)
+			return ""
+		}
+	})
+	if err != nil || !ok || config.Postgres == nil {
+		t.Fatalf("hosted PostgreSQL config = %+v, %v, %v", config, ok, err)
+	}
+	if config.Postgres.Connection.Host != "db.example.test" || config.Postgres.Connection.Port != 5432 || config.Postgres.Connection.User != "detent_runtime" || config.Postgres.Connection.Database != "detent" || config.Postgres.Connection.Password != "private-database-password" || config.Postgres.Pool.MaxConnections != 8 || config.Postgres.Pool.ServingConnections != 4 || config.Postgres.Pool.BackgroundConnections != 2 {
+		t.Fatalf("parsed PostgreSQL runtime = %+v", config.Postgres)
+	}
+	if _, ok, err := readHostedConfig(path, func(name string) string {
+		if name == "WORKOS_API_KEY" {
+			return "workos-fixture"
+		}
+		return ""
+	}); err == nil || ok || strings.Contains(err.Error(), "private-database-password") {
+		t.Fatalf("missing tenant password accepted or exposed: enabled=%v error=%v", ok, err)
+	}
+}
+
 func TestReadHostedEntitlementConfig(t *testing.T) {
 	t.Parallel()
 	for _, test := range []struct {
@@ -125,31 +159,19 @@ func TestHubServeIdentityModes(t *testing.T) {
 		app         bool
 		name        string
 		hosted      bool
-		native      bool
-		wantMode    bool
 	}{
-		{name: "local compatibility"},
-		{name: "local native", native: true, wantMode: true},
-		{name: "hosted without GitHub flag", hosted: true, wantMode: true},
-		{name: "hosted credential maintenance", hosted: true, maintenance: true, wantMode: true},
+		{name: "local PostgreSQL"},
+		{name: "hosted without GitHub flag", hosted: true},
+		{name: "hosted credential maintenance", hosted: true, maintenance: true},
 		{name: "hosted product GitHub App", hosted: true, app: true},
-		{name: "hosted product GitHub App explicitly disabled", hosted: true, app: true, native: true, wantMode: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
-			directory := t.TempDir()
-			args := []string{"serve", "--database", filepath.Join(directory, "hub.db"), "--listen", "127.0.0.1:0"}
+			body := hubServePostgresConfig
 			if test.hosted {
-				path := filepath.Join(directory, "hosted.yaml")
-				body := "organization_id: org_customer\nbootstrap_subject: user_customer\npublic_url: https://tenant.example.test\nworkos:\n  client_id: client_example\n"
-				if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
-					t.Fatal(err)
-				}
-				args = append(args, "--hosted-config", path)
+				body += "organization_id: org_example\nworkos_organization_id: org_provider\nbootstrap_subject: user_example\npublic_url: https://tenant.example.test\nworkos:\n  client_id: client_example\n"
 			}
-			if test.native {
-				args = append(args, "--github-disabled")
-			}
+			args := []string{"serve", "--hosted-config", writeHubServeConfig(t, body), "--listen", "127.0.0.1:0"}
 			if test.maintenance {
 				args = append(args, "--credential-maintenance")
 			}
@@ -157,7 +179,12 @@ func TestHubServeIdentityModes(t *testing.T) {
 			cmd := newHubCommandWithRun("test", func(name string) string {
 				switch name {
 				case "DETENT_HUB_ADMIN_TOKEN":
+					if test.hosted {
+						t.Error("hosted mode resolved a local bootstrap token")
+					}
 					return "reporter-fixture"
+				case "TEST_HUB_POSTGRES_PASSWORD":
+					return "postgres-fixture-password"
 				case "DETENT_HUB_GITHUB_APP_ID", "DETENT_HUB_GITHUB_APP_PRIVATE_KEY":
 					if test.app {
 						return "product-app-fixture"
@@ -173,8 +200,11 @@ func TestHubServeIdentityModes(t *testing.T) {
 				}
 			}, func(_ context.Context, cfg hubserver.Config) error {
 				called = true
-				if cfg.CredentialMaintenance != test.maintenance || cfg.GitHubDisabled != test.wantMode || (cfg.Hosted != nil) != test.hosted {
-					t.Errorf("mode = native %t, hosted %t", cfg.GitHubDisabled, cfg.Hosted != nil)
+				if cfg.CredentialMaintenance != test.maintenance || (cfg.Hosted != nil) != test.hosted {
+					t.Errorf("mode = maintenance %t, hosted %t", cfg.CredentialMaintenance, cfg.Hosted != nil)
+				}
+				if cfg.Postgres == nil || cfg.Hosted != nil && cfg.Hosted.Postgres != cfg.Postgres {
+					t.Error("serve did not receive the selected PostgreSQL connection")
 				}
 				return nil
 			})

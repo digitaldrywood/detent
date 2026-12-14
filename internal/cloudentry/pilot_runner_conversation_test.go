@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 	"testing/fstest"
+	"time"
 
 	"github.com/digitaldrywood/detent/internal/apikey"
 	"github.com/digitaldrywood/detent/internal/billing"
@@ -18,10 +19,7 @@ import (
 )
 
 func TestSharedOriginRunnerConversationBind(t *testing.T) {
-	if testing.Short() {
-		t.Skip("network listener integration")
-	}
-
+	t.Parallel()
 	for _, test := range []struct {
 		name    string
 		billing billing.Provider
@@ -31,11 +29,12 @@ func TestSharedOriginRunnerConversationBind(t *testing.T) {
 		{name: "conversations disabled", bind: http.StatusNotFound},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
 			store := newSpacesFixture(t, false)
 			p := newSharedOriginPilotWith(t, 1, 1, fstest.MapFS{}, test.billing, func(cfg *Config) {
-				attachments := store.config()
+				attachments := store.Config()
 				cfg.Attachments = &attachments
-				cfg.attachmentTransport = store.transport
+				cfg.AttachmentTransport = store.Transport
 			})
 			owner := p.browser(t)
 			pilotStatus(t, "sign-in", owner.login("/auth/oidc/start", "user_member:"), http.StatusSeeOther)
@@ -49,7 +48,7 @@ func TestSharedOriginRunnerConversationBind(t *testing.T) {
 			pilotStatus(t, "project", project, http.StatusSeeOther)
 			o.project = strings.TrimPrefix(project.location, "/organizations/"+o.id+"/projects/")
 
-			pilotStatus(t, "runner grant", owner.form("/organizations/"+o.id+"/organization/grants", url.Values{"user": {"user_member"}, "project": {o.project}, "write": {"true"}, "runner": {"true"}, "csrf": {o.ownerCSRF}}), http.StatusSeeOther)
+			pilotStatus(t, "owner self grant refused because the owner role already grants runner access", owner.form("/organizations/"+o.id+"/organization/grants", url.Values{"user": {"user_member"}, "project": {o.project}, "write": {"true"}, "runner": {"true"}, "csrf": {o.ownerCSRF}}), http.StatusConflict)
 			binding := runnerauth.NewBinding()
 			enrollment := owner.json(http.MethodPost, o.api()+"/runner-enrollments", o.ownerCSRF, runnerauth.EnrollmentRequest{Binding: binding, ProjectIDs: []tracker.ProjectID{tracker.ProjectID(o.project)}, Operations: []string{runnerauth.Read, runnerauth.Collaborate, runnerauth.Claim, runnerauth.Heartbeat, runnerauth.Events}, TTLSeconds: 900})
 			pilotStatus(t, "enrollment", enrollment, http.StatusCreated)
@@ -87,6 +86,8 @@ func TestSharedOriginRunnerConversationBind(t *testing.T) {
 				issue = link.Issue
 			}
 			hub := "/organizations/" + o.id + o.projectAPI()
+			heartbeat := map[string]any{"display_name": redemption.DisplayName, "capacity": 1, "version": "test", "protocol_major": 2, "backend_isolation": redemption.BackendIsolation, "capacity_configuration": runnerauth.CapacityConfig{Revision: strings.Repeat("c", 64), LocalLimit: 1, ClientLimit: 1, RuntimeLimit: 1, ObservedAt: time.Now()}}
+			pilotStatus(t, "capacity heartbeat", p.machine(t, http.MethodPost, hub+"/machines/"+string(binding.MachineID)+"/heartbeat", credential, heartbeat), http.StatusOK)
 			claim := tracker.NativeClaim{PolicyID: descriptor.ID, WorkItemID: issue.WorkItemID, MachineID: binding.MachineID, SessionID: "conversation-bind", TTLSeconds: 90, ProtocolMajor: 2, Capabilities: []string{"native_issues", "scoped_collaboration", tracker.NativeExecutionCapability}}
 			claimed := p.machine(t, http.MethodPost, hub+"/claims", credential, claim)
 			pilotStatus(t, "claim", claimed, http.StatusOK)
@@ -118,10 +119,10 @@ func TestSharedOriginRunnerConversationBind(t *testing.T) {
 			}
 			diffRequest.Generation.Seq = 3
 			diffRequest.Producer.FencingToken++
-			before := len(store.requests())
+			before := len(store.Requests())
 			denied := p.machine(t, http.MethodPost, diffPath, credential, diffRequest)
 			pilotStatus(t, "stale runner diff", denied, http.StatusConflict)
-			if !strings.Contains(denied.body, "stale_execution") || len(store.requests()) != before {
+			if !strings.Contains(denied.body, "stale_execution") || len(store.Requests()) != before {
 				t.Fatal("denied diff reached object storage or lost fencing error")
 			}
 
@@ -135,6 +136,9 @@ func TestSharedOriginRunnerConversationBind(t *testing.T) {
 				{name: "bearer unregistered route", got: p.machine(t, http.MethodPost, item+"/unregistered", credential, bind), want: http.StatusNotFound},
 				{name: "browser bind without CSRF", got: owner.json(http.MethodPost, item+"/conversation/bind", "", bind), want: http.StatusForbidden},
 			} {
+				if request.want == http.StatusNotFound && !strings.Contains(request.got.body, `"code":"not_found"`) {
+					t.Errorf("%s missing typed route refusal: %s", request.name, request.got.body)
+				}
 				if strings.Contains(request.got.body, "invalid_csrf") != (request.want == http.StatusForbidden) || request.got.status != request.want {
 					t.Errorf("%s = %d %.300s, want %d", request.name, request.got.status, request.got.body, request.want)
 				}

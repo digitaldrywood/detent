@@ -40,7 +40,7 @@ func TestDerivedHoldDispatchEquivalence(t *testing.T) {
 					issue.Identifier = "example-org/example-project#" + id
 					issue.BlockedBy = []connector.BlockedRef{{Identifier: blocker.Identifier, Source: connector.BlockedRefSourceNative}}
 					if test.human {
-						issue.WorkpadSignal = &workpad.Signal{Status: workpad.StatusBlocked, HumanAction: "Approve scope"}
+						issue.WorkpadSignal = &workpad.Signal{Source: workpad.SourceStructured, Status: workpad.StatusBlocked, HumanAction: "Approve scope"}
 					}
 					if !wipe {
 						issue.BlockerReason = firstNonBlank(test.cause, "no_progress_limit")

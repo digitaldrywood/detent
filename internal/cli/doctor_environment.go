@@ -138,32 +138,6 @@ func checkDoctorInstanceIdentity(cfg globalconfig.Config) doctorCheck {
 	}
 }
 
-func expandDoctorWorkspacePath(path string) (string, error) {
-	path = strings.TrimSpace(path)
-	if path == "~" {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return "", fmt.Errorf("resolve home directory: %w", err)
-		}
-		return filepath.Clean(home), nil
-	}
-	if strings.HasPrefix(path, "~/") {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return "", fmt.Errorf("resolve home directory: %w", err)
-		}
-		return filepath.Join(home, strings.TrimPrefix(path, "~/")), nil
-	}
-	if filepath.IsAbs(path) {
-		return filepath.Clean(path), nil
-	}
-	abs, err := filepath.Abs(path)
-	if err != nil {
-		return "", fmt.Errorf("absolute path: %w", err)
-	}
-	return filepath.Clean(abs), nil
-}
-
 func checkDoctorFilesystemWorkspace(id string, cfg workflowconfig.Config) doctorCheck {
 	name := "Project " + id + " filesystem workspace"
 	root := strings.TrimSpace(cfg.Workspace.Root)
@@ -223,25 +197,6 @@ func checkDoctorFilesystemWorkspace(id string, cfg workflowconfig.Config) doctor
 	}
 }
 
-func resolveDoctorProjectPath(project globalconfig.Project, path string) (string, error) {
-	path = strings.TrimSpace(path)
-	if path == "" {
-		return "", errors.New("path is required")
-	}
-	if filepath.IsAbs(path) || path == "~" || strings.HasPrefix(path, "~/") {
-		return expandDoctorWorkspacePath(path)
-	}
-	base := strings.TrimSpace(project.Workdir)
-	if base == "" {
-		return expandDoctorWorkspacePath(path)
-	}
-	expandedBase, err := expandDoctorWorkspacePath(base)
-	if err != nil {
-		return "", err
-	}
-	return filepath.Clean(filepath.Join(expandedBase, path)), nil
-}
-
 func doctorPathDirectoryReady(path string) error {
 	info, err := os.Stat(path)
 	if err == nil {
@@ -262,42 +217,6 @@ func doctorPathDirectoryReady(path string) error {
 		return errors.New("parent path is not a directory")
 	}
 	return nil
-}
-
-func checkDoctorSQLite(ctx context.Context, resolution globalconfig.PathResolution, deps doctorDeps) doctorCheck {
-	if strings.TrimSpace(resolution.Path) == "" {
-		return doctorCheck{
-			Name:   "SQLite database",
-			Status: doctorFail,
-			Detail: "global config path is unavailable",
-			Hint:   "Fix config resolution, then rerun detent doctor.",
-		}
-	}
-
-	dbPath := filepath.Join(filepath.Dir(resolution.Path), "detent.db")
-	db, err := deps.openSQLite(ctx, dbPath)
-	if err != nil {
-		return doctorCheck{
-			Name:   "SQLite database",
-			Status: doctorFail,
-			Detail: fmt.Sprintf("%s: %v", dbPath, err),
-			Hint:   "Check directory permissions and remove any corrupt runtime database.",
-		}
-	}
-	if err := db.Close(); err != nil {
-		return doctorCheck{
-			Name:   "SQLite database",
-			Status: doctorFail,
-			Detail: fmt.Sprintf("%s close failed: %v", dbPath, err),
-			Hint:   "Check for filesystem or SQLite errors, then rerun detent doctor.",
-		}
-	}
-
-	return doctorCheck{
-		Name:   "SQLite database",
-		Status: doctorOK,
-		Detail: dbPath + " is reachable",
-	}
 }
 
 func checkDoctorInstanceLock(resolution globalconfig.PathResolution) doctorCheck {
@@ -326,55 +245,6 @@ func checkDoctorInstanceLock(resolution globalconfig.PathResolution) doctorCheck
 	default:
 		return doctorCheck{Name: name, Status: doctorOK, Detail: lockPath + " has no active or stale holder"}
 	}
-}
-
-func checkDoctorDailyBudgetAccuracy(ctx context.Context, resolution globalconfig.PathResolution, deps doctorDeps, now time.Time) doctorCheck {
-	const name = "Daily budget attribution"
-	if strings.TrimSpace(resolution.Path) == "" {
-		return doctorCheck{Name: name, Status: doctorWarn, Detail: "daily budget accuracy is unavailable because the global config path is unavailable"}
-	}
-
-	dbPath := filepath.Join(filepath.Dir(resolution.Path), "detent.db")
-	db, err := deps.openSQLiteReadOnly(ctx, dbPath)
-	if err != nil {
-		return doctorCheck{Name: name, Status: doctorWarn, Detail: fmt.Sprintf("daily budget accuracy is unavailable: %v", err)}
-	}
-	check := inspectDoctorDailyBudgetAccuracy(ctx, db, now)
-	if err := db.Close(); err != nil {
-		return doctorCheck{Name: name, Status: doctorWarn, Detail: fmt.Sprintf("daily budget attribution database close failed: %v", err)}
-	}
-	return check
-}
-
-func inspectDoctorDailyBudgetAccuracy(ctx context.Context, db doctorTelemetryStore, now time.Time) doctorCheck {
-	const name = "Daily budget attribution"
-	var projectIDColumns int64
-	if err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM pragma_table_info('codex_sessions') WHERE name = 'project_id'").Scan(&projectIDColumns); err != nil {
-		return doctorCheck{Name: name, Status: doctorWarn, Detail: fmt.Sprintf("daily budget attribution could not be inspected: %v", err)}
-	}
-	if projectIDColumns == 0 {
-		return doctorCheck{
-			Name:   name,
-			Status: doctorWarn,
-			Detail: "daily budget accuracy is degraded because the session project migration has not been applied",
-			Hint:   "Restart Detent to apply the runtime store migration and project-registry backfill.",
-		}
-	}
-
-	date := now.UTC().Format(time.DateOnly)
-	var sessions int64
-	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM codex_sessions WHERE substr(completed_at, 1, 10) = ? AND trim(COALESCE(project_id, '')) = ''`, date).Scan(&sessions); err != nil {
-		return doctorCheck{Name: name, Status: doctorWarn, Detail: fmt.Sprintf("daily budget attribution could not be inspected: %v", err)}
-	}
-	if sessions > 0 {
-		return doctorCheck{
-			Name:   name,
-			Status: doctorWarn,
-			Detail: fmt.Sprintf("daily budget accuracy is degraded: %d completed session(s) today are unattributed and count toward every project", sessions),
-			Hint:   "Ensure each project tracker repository matches session identifiers, then restart Detent to rerun the project-registry backfill.",
-		}
-	}
-	return doctorCheck{Name: name, Status: doctorOK, Detail: "all completed sessions today have project attribution"}
 }
 
 func checkDoctorCodex(ctx context.Context, deps doctorDeps, environment doctorBinaryEnvironment) doctorCheck {
@@ -565,6 +435,10 @@ func doctorAgentBinaryCheckJobs(ctx context.Context, cfg *globalconfig.Config, d
 		case workflowconfig.AgentBackendOpenCode:
 			jobs = append(jobs, doctorCheckJob{Name: "opencode binary", Run: func(jobCtx context.Context) []doctorCheck {
 				return []doctorCheck{checkDoctorBinary(jobCtx, deps, environment, "opencode", "opencode binary", "--version", "Install OpenCode v2 and run opencode auth login. OpenCode workers require native-trusted isolation.")}
+			}})
+		case workflowconfig.AgentBackendAntigravity:
+			jobs = append(jobs, doctorCheckJob{Name: "agy binary", Run: func(jobCtx context.Context) []doctorCheck {
+				return []doctorCheck{checkDoctorBinary(jobCtx, deps, environment, "agy", "agy binary", "--version", "Install the Antigravity CLI and sign in once with HOME set to the backend's dedicated home (options.home). Antigravity workers require native-trusted isolation; resume and image attachments are not supported.")}
 			}})
 		case workflowconfig.AgentBackendPiAgent:
 			jobs = append(jobs, doctorCheckJob{Name: "pi binary", Run: func(jobCtx context.Context) []doctorCheck {
@@ -832,21 +706,20 @@ type doctorHealthProbe struct {
 type doctorHealthResponse struct {
 	CandidatesMissingVsTracker map[string]*int `json:"candidates_missing_vs_tracker"`
 
-	Status                     string                           `json:"status"`
-	Version                    string                           `json:"version"`
-	Commit                     string                           `json:"commit"`
-	Mode                       string                           `json:"mode"`
-	Checks                     map[string]string                `json:"checks"`
-	Environment                doctorHealthEnvironment          `json:"environment"`
-	Budgets                    []doctorHealthBudget             `json:"budgets"`
-	Workflows                  []doctorHealthWorkflow           `json:"workflows"`
-	LaneSignalWarnings         []telemetry.LaneSignalWarning    `json:"lane_signal_warnings"`
-	StalenessWarnings          []telemetry.StalenessWarning     `json:"staleness_warnings"`
-	StrandedIssues             []telemetry.StrandedIssue        `json:"stranded_active_issues"`
-	Dispatch                   telemetry.DispatchStatus         `json:"dispatch"`
-	DispatchStalls             []telemetry.DispatchStatus       `json:"dispatch_stalls"`
-	HealthNotificationFailures []healthnotify.Failure           `json:"health_notification_failures"`
-	OrphanedAgentProcesses     telemetry.OrphanedAgentProcesses `json:"orphaned_agent_processes"`
+	Status                     string                        `json:"status"`
+	Version                    string                        `json:"version"`
+	Commit                     string                        `json:"commit"`
+	Mode                       string                        `json:"mode"`
+	Checks                     map[string]string             `json:"checks"`
+	Environment                doctorHealthEnvironment       `json:"environment"`
+	Budgets                    []doctorHealthBudget          `json:"budgets"`
+	Workflows                  []doctorHealthWorkflow        `json:"workflows"`
+	LaneSignalWarnings         []telemetry.LaneSignalWarning `json:"lane_signal_warnings"`
+	StalenessWarnings          []telemetry.StalenessWarning  `json:"staleness_warnings"`
+	StrandedIssues             []telemetry.StrandedIssue     `json:"stranded_active_issues"`
+	Dispatch                   telemetry.DispatchStatus      `json:"dispatch"`
+	DispatchStalls             []telemetry.DispatchStatus    `json:"dispatch_stalls"`
+	HealthNotificationFailures []healthnotify.Failure        `json:"health_notification_failures"`
 }
 
 func checkDoctorDetentService(ctx context.Context, cfg BootConfig, installedBuild buildinfo.Info, deps doctorDeps) []doctorCheck {
@@ -870,9 +743,6 @@ func checkDoctorDetentService(ctx context.Context, cfg BootConfig, installedBuil
 			check.Hint = "Review the live diagnostic findings, then rerun detent doctor."
 		}
 		checks := []doctorCheck{check}
-		if probe.Health.OrphanedAgentProcesses.Count > 0 {
-			checks = append(checks, checkDoctorOrphanedAgentProcesses(probe.Health.OrphanedAgentProcesses))
-		}
 		if driftCheck, ok := checkDoctorBuildDrift(buildinfo.Info{Version: version, Commit: commit}, installedBuild); ok {
 			checks = append(checks, driftCheck)
 		}
@@ -887,55 +757,7 @@ func checkDoctorDetentService(ctx context.Context, cfg BootConfig, installedBuil
 		Detail: fmt.Sprintf("remote service at %s did not report its complete build", probe.URL),
 		Hint:   "Upgrade the running Detent service, then rerun detent doctor.",
 	}}
-	if probe.Health.OrphanedAgentProcesses.Count > 0 {
-		checks = append(checks, checkDoctorOrphanedAgentProcesses(probe.Health.OrphanedAgentProcesses))
-	}
 	return checks
-}
-
-func checkDoctorOrphanedAgentProcesses(summary telemetry.OrphanedAgentProcesses) doctorCheck {
-	check := doctorCheck{
-		Name:                   "Orphaned agent processes",
-		Status:                 doctorOK,
-		Detail:                 "no agent processes exist without a corresponding live session",
-		OrphanedAgentProcesses: &summary,
-	}
-	if summary.Count == 0 {
-		return check
-	}
-	details := make([]string, 0, len(summary.Processes))
-	for _, process := range summary.Processes {
-		identity := strings.TrimSpace(process.Identifier)
-		if identity == "" {
-			identity = fmt.Sprintf("session %d", process.SessionID)
-		}
-		details = append(details, fmt.Sprintf(
-			"%s pid=%d age=%s rss=%s",
-			identity,
-			process.PID,
-			(time.Duration(process.AgeSeconds)*time.Second).Round(time.Second),
-			formatWorkerProcessBytes(process.RSSBytes),
-		))
-	}
-	check.Status = doctorWarn
-	check.Detail = fmt.Sprintf(
-		"%d orphaned agent process(es) across %d session(s) hold %s RSS: %s",
-		summary.Count,
-		summary.SessionCount,
-		formatWorkerProcessBytes(summary.TotalRSSBytes),
-		strings.Join(details, "; "),
-	)
-	check.Hint = "Run `detent fix worker-processes --yes` to terminate the listed process groups gracefully, then force any survivors."
-	return check
-}
-
-func formatWorkerProcessBytes(value int64) string {
-	const mebibyte = int64(1024 * 1024)
-	const gibibyte = int64(1024 * 1024 * 1024)
-	if value >= gibibyte {
-		return fmt.Sprintf("%.1f GiB", float64(value)/float64(gibibyte))
-	}
-	return fmt.Sprintf("%.1f MiB", float64(value)/float64(mebibyte))
 }
 
 func checkDoctorBuildDrift(runningBuild buildinfo.Info, installedBuild buildinfo.Info) (doctorCheck, bool) {
