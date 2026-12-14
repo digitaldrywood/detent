@@ -9,12 +9,14 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/labstack/echo/v4"
 
+	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/hubserver/githubcontract"
 	"github.com/digitaldrywood/detent/internal/hubserver/githuboutbound"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
@@ -226,13 +228,17 @@ func (s *Service) Apply(ctx context.Context, scope Integration, row projectstore
 	if err != nil && !missing {
 		return err
 	}
-	unlinkedUnlabeledScheduled := missing && row.EventType == "issues" && row.Action == "unlabeled" && isScheduledReportBody(source.Body)
-	if missing && (row.EventType != "issues" || row.Action != "opened") && !unlinkedUnlabeledScheduled {
+	unlinkedRestrictiveScheduled := missing && row.EventType == "issues" && isScheduledReportBody(source.Body) && isRestrictiveScheduledWebhook(row.Action, source, payload)
+	if missing && (row.EventType != "issues" || row.Action != "opened") && !unlinkedRestrictiveScheduled {
 		return nil
 	}
 	snapshot := SnapshotFromSource(githubcontract.IssueSource{URL: canonical, NodeID: source.NodeID, Number: source.Number, Title: source.Title, Body: source.Body, AuthorID: source.AuthorID, Labels: source.Labels, CreatedAt: source.CreatedAt, UpdatedAt: source.UpdatedAt}, row.ReceivedAt)
 	if row.EventType == "issues" && row.Action == "labeled" && payload.Label != nil && payload.Label.Name != nil {
-		snapshot.AuthenticatedAddedLabel = strings.TrimSpace(*payload.Label.Name)
+		addedLabel := strings.TrimSpace(*payload.Label.Name)
+		snapshot.AuthenticatedAddedLabel = addedLabel
+		if strings.EqualFold(addedLabel, "requires-human-review") && !hasLabelFold(snapshot.Labels, "requires-human-review") {
+			snapshot.Labels = append(snapshot.Labels, addedLabel)
+		}
 	}
 	if row.EventType == "issue_comment" {
 		if row.Action != "created" || payload.Comment == nil || strings.Contains(payload.Comment.Body, "<!-- detent-summary:") {
@@ -276,6 +282,28 @@ func (s *Service) Apply(ctx context.Context, scope Integration, row projectstore
 func isScheduledReportBody(body string) bool {
 	origin, ok := issueorigin.Parse(body)
 	return ok && origin.Kind == "doctor" && origin.Instance == "github-actions"
+}
+
+func isRestrictiveScheduledWebhook(action string, source normalizedIssue, payload Payload) bool {
+	switch action {
+	case "unlabeled", "closed":
+		return true
+	case "labeled":
+		if payload.Label != nil && payload.Label.Name != nil && strings.EqualFold(strings.TrimSpace(*payload.Label.Name), "requires-human-review") {
+			return true
+		}
+		return hasLabelFold(source.Labels, "requires-human-review")
+	case "edited":
+		return connector.DispatchOptOut(source.Body) || hasLabelFold(source.Labels, "requires-human-review")
+	default:
+		return false
+	}
+}
+
+func hasLabelFold(labels []string, target string) bool {
+	return slices.ContainsFunc(labels, func(label string) bool {
+		return strings.EqualFold(strings.TrimSpace(label), target)
+	})
 }
 
 func (s *Service) applyPullRequest(ctx context.Context, scope Integration, row projectstore.GitHubWebhook, payload Payload) error {

@@ -19,7 +19,7 @@ func (s *Service) gitHubWebhookIntegration(scope hubscope.NativeScope) githubweb
 		Import: func(ctx context.Context, repository, key, eventAction string, preview tracker.GitHubIssuePreview, snapshot tracker.GitHubIssueSnapshot) error {
 			scope := scope
 			scope.IntegrationRepository = repository
-			if eventAction == "issues.unlabeled" {
+			if eventAction != "issues.opened" {
 				_, err := s.githubImportService().ImportUnadmittedSnapshotRecord(ctx, scope, key, preview, snapshot, "Triage", nil)
 				return err
 			}

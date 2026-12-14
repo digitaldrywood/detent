@@ -63,7 +63,7 @@ func TestScheduledWebhookImportEndToEnd(t *testing.T) {
 		trustedRule, author                                                                        string
 		labels                                                                                     []string
 		unavailableVerifier                                                                        bool
-		unlabeledBeforeOpened                                                                      bool
+		preOpenedAction                                                                            string
 		forgedBody, noDispatch, unauthenticated                                                    bool
 		shortContract, runOrigin                                                                   bool
 		reportIdentity                                                                             bool
@@ -71,7 +71,8 @@ func TestScheduledWebhookImportEndToEnd(t *testing.T) {
 		priority                                                                                   int
 	}{
 		{name: "trusted source override with unavailable verifier", state: "Todo", priority: 1, delegation: "New verified GitHub Actions CI repair reports enter Todo with High priority.", trustedRule: trustedRule, labels: []string{"detent:auto-fix"}, unavailableVerifier: true},
-		{name: "trusted source override label removed before opened", state: "Triage", delegation: "New verified GitHub Actions CI repair reports enter Todo with High priority.", trustedRule: trustedRule, labels: []string{"detent:auto-fix"}, unlabeledBeforeOpened: true, unavailableVerifier: true},
+		{name: "trusted source override label removed before opened", state: "Triage", delegation: "New verified GitHub Actions CI repair reports enter Todo with High priority.", trustedRule: trustedRule, labels: []string{"detent:auto-fix"}, preOpenedAction: "unlabeled", unavailableVerifier: true},
+		{name: "trusted source override requires-human-review label before opened", state: "Triage", delegation: "New verified GitHub Actions CI repair reports enter Todo with High priority.", trustedRule: trustedRule, labels: []string{"detent:auto-fix"}, preOpenedAction: "human-review-labeled", unavailableVerifier: true},
 		{name: "trusted source override wrong author", state: "Triage", delegation: "New verified GitHub Actions CI repair reports enter Todo with High priority.", trustedRule: trustedRule, author: "outside-reporter", labels: []string{"detent:auto-fix"}, unavailableVerifier: true},
 		{name: "trusted source override wrong label", state: "Triage", delegation: "New verified GitHub Actions CI repair reports enter Todo with High priority.", trustedRule: trustedRule, labels: []string{"detent:todo", "hotfix"}, unavailableVerifier: true},
 		{name: "trusted source override forged body metadata", state: "Triage", delegation: "New verified GitHub Actions CI repair reports enter Todo with High priority.", trustedRule: trustedRule, labels: []string{"detent:todo"}, forgedBody: true, unavailableVerifier: true},
@@ -147,7 +148,7 @@ func TestScheduledWebhookImportEndToEnd(t *testing.T) {
 				if test.state == "Todo" {
 					client.steps = append(client.steps, restStep{method: http.MethodGet, path: "/repos/" + repository + "/actions/jobs/456", response: map[string]any{"id": 456, "run_id": 123, "run_attempt": 1, "name": "Verify", "head_sha": sha, "status": "completed", "conclusion": "failure", "started_at": "2026-10-01T00:00:00Z", "completed_at": "2026-10-01T00:01:00Z"}})
 				}
-			} else if test.state != "Todo" && !test.unauthenticated && !test.unlabeledBeforeOpened && test.author == "" && !test.noDispatch && !strings.Contains(strings.Join(test.labels, ","), "requires-human-review") {
+			} else if test.state != "Todo" && !test.unauthenticated && test.preOpenedAction == "" && test.author == "" && !test.noDispatch && !strings.Contains(strings.Join(test.labels, ","), "requires-human-review") {
 				client.steps = append(client.steps, restStep{method: http.MethodGet, path: path, err: errors.New("actions verifier unavailable")})
 			}
 			service, err := openGitHubService(t, hubserver.Config{InitialAdminToken: []byte(token), GitHubWebhookSecret: []byte(secret), ImportBackend: hubgithub.NewImporter(client), ReconcileBackend: staticReconcileBackend{owner: owner, name: name}, WebhookMaintenanceInterval: time.Hour, Content: newContentStore(), Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
@@ -264,14 +265,26 @@ func TestScheduledWebhookImportEndToEnd(t *testing.T) {
 					service.Handler().ServeHTTP(response, request)
 					return response
 				}
-				var unlabeledPayload []byte
-				if test.unlabeledBeforeOpened {
-					unlabeledPayload, err = json.Marshal(map[string]any{"action": "unlabeled", "label": map[string]string{"name": "detent:auto-fix"}, "repository": map[string]any{"node_id": "R_example", "name": name, "full_name": repository, "owner": map[string]string{"login": owner}}, "issue": map[string]any{"node_id": "I_report", "number": 12, "title": "Scheduled Verify failure", "body": body, "html_url": "https://github.com/" + sourceRepository + "/issues/12", "state": "open", "user": map[string]string{"login": author}, "labels": []map[string]string{{"name": "hotfix"}}, "assignees": []string{}, "created_at": "2026-10-01T00:00:00Z", "updated_at": "2026-10-01T00:00:05Z"}})
+				var preOpenedPayload []byte
+				if test.preOpenedAction != "" {
+					var action, labelName string
+					var preLabels []map[string]string
+					switch test.preOpenedAction {
+					case "unlabeled":
+						action, labelName = "unlabeled", "detent:auto-fix"
+						preLabels = []map[string]string{{"name": "hotfix"}}
+					case "human-review-labeled":
+						action, labelName = "labeled", "requires-human-review"
+						preLabels = []map[string]string{{"name": "hotfix"}, {"name": "detent:auto-fix"}, {"name": "requires-human-review"}}
+					default:
+						t.Fatalf("unsupported preOpenedAction %q", test.preOpenedAction)
+					}
+					preOpenedPayload, err = json.Marshal(map[string]any{"action": action, "label": map[string]string{"name": labelName}, "repository": map[string]any{"node_id": "R_example", "name": name, "full_name": repository, "owner": map[string]string{"login": owner}}, "issue": map[string]any{"node_id": "I_report", "number": 12, "title": "Scheduled Verify failure", "body": body, "html_url": "https://github.com/" + sourceRepository + "/issues/12", "state": "open", "user": map[string]string{"login": author}, "labels": preLabels, "assignees": []string{}, "created_at": "2026-10-01T00:00:00Z", "updated_at": "2026-10-01T00:00:05Z"}})
 					if err != nil {
 						t.Fatal(err)
 					}
-					if response := deliverWebhook("scheduled-unlabeled-before-opened", unlabeledPayload); response.Code != http.StatusAccepted {
-						t.Fatalf("unlabeled webhook: %d %s", response.Code, response.Body.String())
+					if response := deliverWebhook("scheduled-pre-opened", preOpenedPayload); response.Code != http.StatusAccepted {
+						t.Fatalf("pre-opened %s webhook: %d %s", action, response.Code, response.Body.String())
 					}
 				}
 				payload, err := json.Marshal(map[string]any{"action": "opened", "repository": map[string]any{"node_id": "R_example", "name": name, "full_name": repository, "owner": map[string]string{"login": owner}}, "issue": map[string]any{"node_id": "I_report", "number": 12, "title": "Scheduled Verify failure", "body": body, "html_url": "https://github.com/" + sourceRepository + "/issues/12", "state": "open", "user": map[string]string{"login": author}, "labels": webhookLabels, "assignees": []string{}, "created_at": "2026-10-01T00:00:00Z", "updated_at": "2026-10-01T00:00:00Z"}})
@@ -289,14 +302,14 @@ func TestScheduledWebhookImportEndToEnd(t *testing.T) {
 				if response.Code != http.StatusAccepted {
 					t.Fatalf("webhook: %d %s", response.Code, response.Body.String())
 				}
-				if test.unlabeledBeforeOpened {
+				if test.preOpenedAction != "" {
 					for _, replay := range []struct {
 						id   string
 						body []byte
 					}{
-						{"scheduled-unlabeled-before-opened", unlabeledPayload},
+						{"scheduled-pre-opened", preOpenedPayload},
 						{"scheduled-import", payload},
-						{"scheduled-unlabeled-before-opened-replay", unlabeledPayload},
+						{"scheduled-pre-opened-replay", preOpenedPayload},
 						{"scheduled-import-replay", payload},
 					} {
 						if resp := deliverWebhook(replay.id, replay.body); resp.Code != http.StatusAccepted {
@@ -356,12 +369,12 @@ func TestScheduledWebhookImportEndToEnd(t *testing.T) {
 				}
 			} else if issue.Priority != nil || len(issue.IssueContract.ConfirmedSections) != 0 {
 				t.Fatalf("unauthorized admission=%+v", issue)
-			} else if test.unlabeledBeforeOpened {
+			} else if test.preOpenedAction != "" {
 				var history tracker.Page[tracker.CollaborationEvent]
 				api(http.MethodGet, base+"/work-items/"+string(issue.WorkItemID)+"/history?limit=100", nil, &history)
 				for _, event := range history.Items {
 					if event.Data.ToState == "Todo" || strings.Contains(event.Data.Reason, "Scheduled CI import admitted via ") {
-						t.Fatalf("unexpected admission transition after label removal before opened: %+v", event)
+						t.Fatalf("unexpected admission transition after %s before opened: %+v", test.preOpenedAction, event)
 					}
 				}
 			}
