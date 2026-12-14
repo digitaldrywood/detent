@@ -21,6 +21,7 @@ type providerReportProbes struct {
 	models          func(context.Context, workflowconfig.AgentBackend) ([]runner.AgentModel, error)
 	account         func(context.Context, workflowconfig.AgentBackend) (runner.AgentAccountInfo, error)
 	refreshCapacity func(context.Context, workflowconfig.AgentBackend, *runner.ProviderUsage, time.Time)
+	onBackends      func([]workflowconfig.AgentBackend)
 }
 
 func runnerProviderReports(ctx context.Context, configuration func() globalconfig.Config, account string, now func() time.Time, models func(context.Context, workflowconfig.AgentBackend) ([]runner.AgentModel, error), billing func(context.Context, workflowconfig.AgentBackend) (string, error), usage ...*runner.ProviderUsage) func() ([]providercapacity.Report, error) {
@@ -51,6 +52,9 @@ func runnerProviderReportsWithProbes(ctx context.Context, configuration func() g
 	return func() ([]providercapacity.Report, error) {
 		cfg := configuration()
 		backends, routes := runnerProviderConfigs(ctx, cfg)
+		if probes.onBackends != nil {
+			probes.onBackends(backends)
+		}
 		if cfg.Client.ProviderCapacityFile != "" {
 			reports, err := providercapacity.Load(cfg.Client.ProviderCapacityFile)
 			if err == nil {

@@ -12,6 +12,8 @@ import (
 	"github.com/digitaldrywood/detent/internal/procgroup"
 )
 
+const ForceFileTokenStorageEnv = "AGY_CLI_FORCE_FILE_TOKEN_STORAGE"
+
 func (b *AgentBackend) applyHomeEnvironment(cmd *exec.Cmd) error {
 	if b.options.Home == "" {
 		return nil
@@ -19,7 +21,10 @@ func (b *AgentBackend) applyHomeEnvironment(cmd *exec.Cmd) error {
 	if err := ensureDarwinKeychains(runtime.GOOS, b.options.Home, os.UserHomeDir); err != nil {
 		return err
 	}
-	procgroup.SetEnvironment(cmd, procgroup.Environment{Variables: map[string]string{"HOME": b.options.Home}})
+	procgroup.SetEnvironment(cmd, procgroup.Environment{Variables: map[string]string{
+		"HOME":                   b.options.Home,
+		ForceFileTokenStorageEnv: "1",
+	}})
 	return nil
 }
 

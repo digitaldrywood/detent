@@ -723,6 +723,7 @@ export const FleetRunner = Schema.Struct({
   state: Schema.String,
   os: Schema.String,
   architecture: Schema.String,
+  antigravity_home: Schema.optional(Schema.String),
   version: Schema.optional(Schema.String),
   host_capacity: Schema.Number,
   host_used: Schema.Number,

@@ -73,6 +73,7 @@ func (b *AgentBackend) RunTurnWithTools(
 			Name:        tool.Name,
 			Description: tool.Description,
 			InputSchema: tool.InputSchema,
+			Concurrent:  tool.Concurrent && req.ToolBudget == nil,
 		})
 	}
 	var dynamicHandler DynamicToolHandler
@@ -219,6 +220,7 @@ func (b *AgentBackend) runTurn(
 		ConversationControl:     req.ConversationControl,
 		TextOnly:                req.TextOnly,
 		IsolatedTools:           req.IsolatedTools,
+		DisableMCP:              req.DisableMCP,
 		Workspace:               req.Workspace,
 		Prompt:                  req.Prompt,
 		Attachments:             req.Attachments,

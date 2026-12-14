@@ -215,11 +215,11 @@ func (h *runnerHeartbeatSession) UpdateRunnerIdentity(ctx context.Context, row r
 		return err
 	}
 	if row.RunnerID == h.identity.RunnerID {
-		h.identity.DisplayName = row.DisplayName
 		h.identity.CapacityLimit = row.CapacityLimit
 		h.identity.ReportedCapacity = row.ReportedCapacity
 		h.identity.OS = row.OS
 		h.identity.Architecture = row.Architecture
+		h.identity.AntigravityHome = row.AntigravityHome
 		h.identity.LastHeartbeatAt = pgtransport.Timestamp(row.LastHeartbeatAt)
 		h.identity.ExpiresAt = pgtransport.Timestamp(row.ExpiresAt)
 	}

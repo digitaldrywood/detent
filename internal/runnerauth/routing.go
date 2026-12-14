@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/digitaldrywood/detent/internal/activehours"
 	"github.com/digitaldrywood/detent/internal/hostmetrics"
@@ -20,6 +22,32 @@ import (
 )
 
 const HeartbeatTimeout = 2 * time.Minute
+
+const MaxDisplayNameBytes = 200
+
+const InvalidDisplayName = "Runner display name must contain 1 to 200 bytes without control characters"
+
+func NormalizeDisplayName(raw string) (string, bool) {
+	return NormalizeDisplayNameForHost(raw, "")
+}
+
+func NormalizeDisplayNameForHost(raw, hostname string) (string, bool) {
+	if !validDisplayNameCharacters(raw) {
+		return "", false
+	}
+	name := strings.TrimSpace(raw)
+	if name == "" {
+		if !validDisplayNameCharacters(hostname) {
+			return "", false
+		}
+		name = strings.TrimSpace(hostname)
+	}
+	return name, name != "" && len(name) <= MaxDisplayNameBytes
+}
+
+func validDisplayNameCharacters(name string) bool {
+	return utf8.ValidString(name) && !strings.ContainsFunc(name, unicode.IsControl)
+}
 
 const MaxHostServicesEncodedBytes = 16 << 10
 
@@ -145,6 +173,11 @@ type RoutingChange struct {
 	ExpectedRevision int64 `json:"expected_revision"`
 }
 
+type RunnerNameChange struct {
+	ExpectedRevision int64  `json:"expected_revision"`
+	DisplayName      string `json:"display_name"`
+}
+
 type HostChange struct {
 	ExpectedRevision int64  `json:"expected_revision"`
 	DisplayName      string `json:"display_name"`
@@ -174,6 +207,7 @@ type Runner struct {
 	Used             int                    `json:"used"`
 	OS               string                 `json:"os"`
 	Architecture     string                 `json:"architecture"`
+	AntigravityHome  string                 `json:"antigravity_home,omitempty"`
 	Health           string                 `json:"health"`
 	ConnectionHealth string                 `json:"connection_health"`
 	LastHeartbeatAt  time.Time              `json:"last_heartbeat_at"`
@@ -247,7 +281,6 @@ func (r Routing) Normalized() Routing {
 	if r.Scope == "" {
 		r.Scope = "projects"
 	}
-	r.DisplayName = strings.TrimSpace(r.DisplayName)
 	r.Tags = (policy.Requirements{RequiredTags: r.Tags}).Normalized().RequiredTags
 	if r.Tags == nil {
 		r.Tags = []string{}
@@ -289,9 +322,6 @@ func (r Routing) Validate() error {
 		if err := r.CapacityRequest.Validate(); err != nil {
 			return err
 		}
-	}
-	if r.DisplayName == "" || len(r.DisplayName) > 200 || strings.ContainsAny(r.DisplayName, "\r\n\x00") {
-		return errors.New("runner display name must contain 1 to 200 characters on one line")
 	}
 	if err := (policy.Requirements{RequiredTags: r.Tags}).Validate(); err != nil {
 		return err

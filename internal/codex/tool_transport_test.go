@@ -192,3 +192,109 @@ func TestToolRetirementAndInterruptedTurnDeadline(t *testing.T) {
 		})
 	}
 }
+
+func TestDynamicToolConcurrencyAvoidsHeadOfLineBlocking(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		concurrentRead    bool
+		wantReadUnblocked bool
+	}{
+		{name: "concurrent read tool bypasses queued serial validations", concurrentRead: true, wantReadUnblocked: true},
+		{name: "non-concurrent tools remain strictly FIFO", concurrentRead: false, wantReadUnblocked: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				messages := []Message{
+					responseMessage(t, 1, `{"userAgent":"codex-cli/test"}`),
+					responseMessage(t, 2, `{"thread":{"id":"thread-1"}}`),
+					responseMessage(t, 3, `{"turn":{"id":"turn-1"}}`),
+					serverRequestMessage(t, 90, "item/tool/call", `{"threadId":"thread-1","turnId":"turn-1","tool":"detent_run_validation","arguments":{"command":"go test ./a"}}`),
+					serverRequestMessage(t, 91, "item/tool/call", `{"threadId":"thread-1","turnId":"turn-1","tool":"detent_run_validation","arguments":{"command":"go test ./b"}}`),
+					serverRequestMessage(t, 92, "item/tool/call", `{"threadId":"thread-1","turnId":"turn-1","tool":"detent_read_source","arguments":{"operation":"read","revision":"head","path":"main.go"}}`),
+					notificationMessage(t, "turn/completed", `{"threadId":"thread-1","turn":{"id":"turn-1","status":"completed"}}`),
+				}
+				transport := newFakeAppServerTransport(messages)
+				server, err := NewAppServer(staticTransportFactory{transport: transport}, WithReadTimeout(time.Second), WithTurnTimeout(50*time.Minute))
+				if err != nil {
+					t.Fatal(err)
+				}
+				validationStarted := make(chan struct{})
+				secondValidationStarted := make(chan struct{})
+				releaseValidation := make(chan struct{})
+				readDone := make(chan struct{})
+				var validationCount atomic.Int32
+				released := false
+				release := func() {
+					if !released {
+						released = true
+						close(releaseValidation)
+					}
+				}
+				defer func() {
+					release()
+					synctest.Wait()
+				}()
+
+				errCh := make(chan error, 1)
+				go func() {
+					_, runErr := server.RunTurn(t.Context(), RunTurnRequest{
+						Model: "example-model",
+						DynamicTools: []DynamicTool{
+							{Type: "function", Name: "detent_run_validation", InputSchema: json.RawMessage(`{"type":"object"}`)},
+							{Type: "function", Name: "detent_read_source", InputSchema: json.RawMessage(`{"type":"object"}`), Concurrent: tc.concurrentRead},
+						},
+						ToolHandler: func(ctx context.Context, call DynamicToolCall) (DynamicToolResult, error) {
+							switch call.Name {
+							case "detent_run_validation":
+								n := validationCount.Add(1)
+								if n == 1 {
+									close(validationStarted)
+									select {
+									case <-releaseValidation:
+									case <-ctx.Done():
+										return DynamicToolResult{}, ctx.Err()
+									}
+									return DynamicToolResult{Success: true, Content: "validated-1"}, nil
+								}
+								close(secondValidationStarted)
+								time.Sleep(20 * time.Minute)
+								return DynamicToolResult{Success: true, Content: "validated-2"}, nil
+							case "detent_read_source":
+								defer close(readDone)
+								return DynamicToolResult{Success: true, Content: "source"}, nil
+							default:
+								return DynamicToolResult{Success: false, Content: "unexpected"}, nil
+							}
+						},
+					}, nil)
+					errCh <- runErr
+				}()
+
+				<-validationStarted
+				time.Sleep(20 * time.Minute)
+				synctest.Wait()
+				select {
+				case <-secondValidationStarted:
+					t.Fatal("second serial validation started while first validation was still running")
+				default:
+				}
+				select {
+				case <-readDone:
+					if !tc.wantReadUnblocked {
+						t.Fatal("read tool completed while non-concurrent validation tool was still blocked")
+					}
+				default:
+					if tc.wantReadUnblocked {
+						t.Fatal("concurrent read tool was head-of-line blocked behind running validation tool")
+					}
+				}
+				release()
+				if err := <-errCh; err != nil {
+					t.Fatalf("RunTurn() error = %v", err)
+				}
+				<-readDone
+				<-secondValidationStarted
+			})
+		})
+	}
+}

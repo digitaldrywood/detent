@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httputil"
@@ -26,6 +27,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/cloudentry/oauth"
 	"github.com/digitaldrywood/detent/internal/cloudentry/origin"
 	"github.com/digitaldrywood/detent/internal/operatortool"
+	"github.com/digitaldrywood/detent/internal/runnerauth"
 )
 
 func TestOAuthEndpointAuthorityFailures(t *testing.T) {
@@ -587,7 +589,23 @@ func TestOAuthConsentBinding(t *testing.T) {
 	const retryInstructions = "It expired, was already used, or a newer sign-in replaced it. Start the connection again from where you began."
 	f := entryfixture.New(t)
 	b := harness.NewBrowser(t, f.Service.Handler())
-	client := harness.RegisterOAuth(t, b, "Assistant", "none")
+	const redirect = "https://assistant.example.test/callback?runner_name=Example+assistant&runner_name=secondary"
+	registration := harness.Request(t, b, http.MethodPost, "/oauth/register",
+		strings.NewReader(`{"client_name":"Assistant","redirect_uris":["`+redirect+`"]}`), map[string]string{"Content-Type": "application/json"})
+	var client oauth.Client
+	if registration.Code != http.StatusCreated || json.Unmarshal(registration.Body.Bytes(), &client) != nil {
+		t.Fatalf("register = %d %s", registration.Code, registration.Body.String())
+	}
+	assertRedirectQuery := func(location string) {
+		t.Helper()
+		callback, err := url.Parse(location)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if names := callback.Query()["runner_name"]; !slices.Equal(names, []string{"Example assistant", "secondary"}) {
+			t.Errorf("callback runner_name = %q, want both registered values", names)
+		}
+	}
 	q := harness.OAuthQuery(client)
 	for _, test := range []struct{ key, value string }{{"client_id", client.ID + "x"}, {"redirect_uri", "https://attacker.example.test/callback"}, {"code_challenge_method", "plain"}, {"code_challenge", "invalid"}, {"resource", "https://other.example.test/mcp"}, {"response_type", "token"}, {"scope", "admin"}} {
 		t.Run(test.key, func(t *testing.T) {
@@ -674,6 +692,7 @@ func TestOAuthConsentBinding(t *testing.T) {
 	if err != nil || denied.StatusCode != 303 || target.Query().Get("error") != "access_denied" || target.Query().Get("state") != "original-state" || target.Query().Get("iss") != harness.PublicURL {
 		t.Fatalf("deny=%+v", denied)
 	}
+	assertRedirectQuery(denied.Header.Get("Location"))
 	start = b.Do(http.MethodGet, "/oauth/authorize?"+q.Encode(), nil, nil)
 	path = start.Header.Get("Location")
 	consent = b.Do(http.MethodGet, path, nil, nil)
@@ -689,6 +708,8 @@ func TestOAuthConsentBinding(t *testing.T) {
 	})
 	if response := b.Do(http.MethodPost, path, form, nil); response.StatusCode != http.StatusSeeOther {
 		t.Fatalf("consent=%+v", response)
+	} else {
+		assertRedirectQuery(response.Header.Get("Location"))
 	}
 	base, err := url.Parse(b.Origin)
 	if err != nil {
@@ -1186,6 +1207,215 @@ func TestOAuthCLISecurityBoundary(t *testing.T) {
 	}
 }
 
+func registerRunnerNameClient(t *testing.T, browser *harness.Browser, label, name string) oauth.Client {
+	t.Helper()
+	raw, err := json.Marshal(oauth.Client{
+		Name: label, RunnerName: name,
+		RedirectURIs: []string{"http://127.0.0.1:41237/callback"}, AuthMethod: "none",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	response := harness.Request(t, browser, http.MethodPost, "/oauth/register", bytes.NewReader(raw), map[string]string{"Content-Type": "application/json"})
+	var client oauth.Client
+	if err := json.Unmarshal(response.Body.Bytes(), &client); err != nil || response.Code != http.StatusCreated {
+		t.Fatalf("registration status=%d, err=%v, body=%s", response.Code, err, response.Body.String())
+	}
+	return client
+}
+
+func assertRunnerNameConsent(t *testing.T, page harness.Page, name string, editable bool) {
+	t.Helper()
+	nameHTML := "<dd>" + html.EscapeString(name) + "</dd>"
+	if editable {
+		nameHTML = `name="runner_name" type="text" value="` + html.EscapeString(name) + `"`
+	}
+	if page.StatusCode != http.StatusOK || !strings.Contains(page.Body, nameHTML) || !editable && strings.Contains(page.Body, `name="runner_name"`) {
+		t.Errorf("consent status=%d, want name %q with editable=%t", page.StatusCode, name, editable)
+	}
+}
+
+func assertRunnerConsentRetries(t *testing.T, f entryfixture.Fixture, b *harness.Browser, path string, page harness.Page, project string) {
+	t.Helper()
+	form := url.Values{"csrf": {harness.CSRF(t, page.Body)}, "organization": {"org_alpha"}, "decision": {"allow"}}
+	form.Set("runner_scope", "projects")
+	form.Set("project", project)
+	for _, invalid := range []string{" ", strings.Repeat("é", 101), "Build\thost"} {
+		form.Set("runner_name", invalid)
+		response := b.Do(http.MethodPost, path, form, nil)
+		if response.StatusCode != http.StatusBadRequest || !strings.Contains(response.Body, "Enter a name") ||
+			!strings.Contains(response.Body, `value="projects" checked`) || !strings.Contains(response.Body, `value="`+project+`" checked`) ||
+			strings.Contains(response.Body, `value="organization" checked`) {
+			t.Errorf("invalid name returned %d, want a name error with the selected scope and project", response.StatusCode)
+		}
+	}
+
+	transport := f.Seams.TransportFunc()
+	t.Run("project removed during name redisplay", func(t *testing.T) {
+		reads := 0
+		f.Seams.SetTransport(func(org cloudentry.Organization) (http.RoundTripper, error) {
+			return entrytest.HandlerTransport{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/internal/v1/keys/context" {
+					reads++
+					if reads == 2 {
+						w.Header().Set("Content-Type", "application/json")
+						_, _ = w.Write([]byte(`{"role":"owner","projects":[]}`))
+						return
+					}
+				}
+				f.Tenants[org.Endpoint].ServeHTTP(w, r)
+			})}, nil
+		})
+		t.Cleanup(func() { f.Seams.SetTransport(transport) })
+		assertRunnerScopeRechoice(t, b.Do(http.MethodPost, path, form, nil))
+	})
+	for _, test := range []struct {
+		name, method, path string
+		form               url.Values
+		successfulReads    int
+	}{
+		{"invalid name redisplay", http.MethodPost, path, form, 1},
+		{"invalid project redisplay", http.MethodGet, path + "?organization=org_alpha&error=projects", nil, 0},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			reads := 0
+			f.Seams.SetTransport(func(org cloudentry.Organization) (http.RoundTripper, error) {
+				return entrytest.HandlerTransport{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.URL.Path == "/internal/v1/keys/context" {
+						reads++
+						if reads > test.successfulReads {
+							w.WriteHeader(http.StatusServiceUnavailable)
+							return
+						}
+					}
+					f.Tenants[org.Endpoint].ServeHTTP(w, r)
+				})}, nil
+			})
+			t.Cleanup(func() { f.Seams.SetTransport(transport) })
+			response := b.Do(test.method, test.path, test.form, nil)
+			if response.StatusCode != http.StatusServiceUnavailable || strings.Contains(response.Body, `name="runner_scope"`) ||
+				!strings.Contains(response.Body, "Please try again shortly") || reads != test.successfulReads+1 {
+				t.Errorf("project outage returned %d after %d project reads, want 503 and no approval form", response.StatusCode, reads)
+			}
+		})
+	}
+	form.Del("project")
+	form.Del("runner_name")
+	for _, scope := range []string{"organization", "projects"} {
+		form.Set("runner_scope", scope)
+		form.Set("project", "prj_removed")
+		refused := b.Do(http.MethodPost, path, form, nil)
+		assertRunnerScopeRechoice(t, refused)
+		if strings.Contains(refused.Body, `value="prj_removed"`) {
+			t.Errorf("removed project appeared in the %s retry form", scope)
+		}
+	}
+	form.Del("project")
+	form.Del("runner_scope")
+	if response := b.Do(http.MethodPost, path+"?runner_scope=organization", form, nil); response.StatusCode != http.StatusBadRequest {
+		t.Errorf("scope supplied only in query returned %d, want 400", response.StatusCode)
+		return
+	}
+	for _, scopes := range [][]string{nil, {"everything"}, {"organization", "projects"}} {
+		form["runner_scope"] = scopes
+		response := b.Do(http.MethodPost, path, form, nil)
+		if response.StatusCode != http.StatusBadRequest {
+			t.Errorf("scope %v returned %d, want 400", scopes, response.StatusCode)
+			return
+		}
+	}
+}
+
+func assertRunnerScopeRechoice(t *testing.T, page harness.Page) {
+	t.Helper()
+	if page.StatusCode != http.StatusBadRequest || !strings.Contains(page.Body, "Choose project access again") {
+		t.Errorf("scope retry returned %d, want 400 with a message asking for a new choice", page.StatusCode)
+	}
+	for _, scope := range []string{"organization", "projects"} {
+		_, attrs, found := strings.Cut(page.Body, `name="runner_scope" value="`+scope+`"`)
+		attrs, _, _ = strings.Cut(attrs, ">")
+		if !found || strings.Contains(attrs, " checked") || !strings.Contains(attrs, " required") {
+			t.Errorf("scope %s: found=%t attributes=%q, want an unchecked required radio", scope, found, attrs)
+		}
+	}
+}
+
+func TestOAuthRunnerNameRegistrationBoundary(t *testing.T) {
+	t.Parallel()
+	f := entryfixture.New(t)
+	<-f.Service.OAuthBackfillDone()
+	name := strings.Repeat("&", 197) + `<>"`
+	for _, flow := range []string{"loopback", "device"} {
+		t.Run(flow, func(t *testing.T) {
+			b := harness.NewBrowser(t, f.Service.Handler())
+			b.Login("/organizations", "user_alice:")
+			client := registerRunnerNameClient(t, b, "Detent CLI ("+name[:107]+")", name)
+			query := harness.OAuthQuery(client)
+			query.Set("resource", harness.PublicURL+"/cli")
+			query.Set("scope", oauth.ScopeCLI)
+			query.Set("runner_scope", "choose")
+			query.Set("runner_name_edit", "true")
+			var consent string
+			tokenForm := url.Values{"client_id": {client.ID}, "resource": {harness.PublicURL + "/cli"}}
+			switch flow {
+			case "loopback":
+				page := b.Do(http.MethodGet, "/oauth/authorize?"+query.Encode(), nil, nil)
+				if page.StatusCode != http.StatusSeeOther {
+					t.Fatalf("authorize returned %d: %s", page.StatusCode, page.Body)
+				}
+				consent = page.Header.Get("Location")
+			case "device":
+				now := f.Seams.NowFunc()
+				f.Seams.SetNow(func() time.Time { return now().Add(-oauth.DevicePollInterval) })
+				page := b.Do(http.MethodPost, "/oauth/device_authorization", query, nil)
+				f.Seams.SetNow(now)
+				var device oauth.DeviceAuthorization
+				if err := json.Unmarshal([]byte(page.Body), &device); err != nil || page.StatusCode != http.StatusOK {
+					t.Fatalf("device authorization returned %d: %s", page.StatusCode, page.Body)
+				}
+				path := strings.TrimPrefix(device.VerificationURIComplete, harness.PublicURL)
+				entry := b.Do(http.MethodGet, path, nil, nil)
+				confirm := b.Do(http.MethodPost, "/oauth/device", url.Values{"csrf": {harness.CSRF(t, entry.Body)}, "user_code": {device.UserCode}}, nil)
+				_, rest, _ := strings.Cut(confirm.Body, `action="/oauth/device/confirm/`)
+				id, _, _ := strings.Cut(rest, `"`)
+				if id == "" || !strings.Contains(confirm.Body, html.EscapeString(client.Name)) {
+					t.Fatal("device confirmation did not display the registered computer")
+				}
+				approved := b.Do(http.MethodPost, "/oauth/device/confirm/"+id, url.Values{"csrf": {harness.CSRF(t, confirm.Body)}, "decision": {"confirm"}}, nil)
+				if approved.StatusCode != http.StatusSeeOther {
+					t.Fatalf("device confirmation returned %d", approved.StatusCode)
+				}
+				consent = approved.Header.Get("Location")
+				tokenForm.Set("grant_type", oauth.DeviceGrantType)
+				tokenForm.Set("device_code", device.DeviceCode)
+			}
+			page := b.Do(http.MethodGet, consent+"?organization=org_alpha", nil, nil)
+			assertRunnerNameConsent(t, page, name, true)
+			approved := b.Do(http.MethodPost, consent, url.Values{
+				"csrf": {harness.CSRF(t, page.Body)}, "organization": {"org_alpha"}, "decision": {"allow"},
+				"runner_scope": {"organization"}, "runner_name": {name},
+			}, nil)
+			if flow == "loopback" {
+				callback, err := url.Parse(approved.Header.Get("Location"))
+				if err != nil || approved.StatusCode != http.StatusSeeOther || callback.Query().Get("runner_name") != name || callback.Query().Get("code") == "" {
+					t.Fatalf("loopback approval returned %d without a code and the full name", approved.StatusCode)
+				}
+				tokenForm.Set("grant_type", "authorization_code")
+				tokenForm.Set("code", callback.Query().Get("code"))
+				tokenForm.Set("redirect_uri", client.RedirectURIs[0])
+				tokenForm.Set("code_verifier", harness.OAuthVerifier)
+			} else if approved.StatusCode != http.StatusOK {
+				t.Fatalf("device approval returned %d", approved.StatusCode)
+			}
+			response := b.Do(http.MethodPost, "/oauth/token", tokenForm, nil)
+			var token oauth.TokenResponse
+			if err := json.Unmarshal([]byte(response.Body), &token); err != nil || response.StatusCode != http.StatusOK || token.RunnerName != name {
+				t.Errorf("token status=%d, issued runner name=%q, err=%v", response.StatusCode, token.RunnerName, err)
+			}
+		})
+	}
+}
+
 func TestOAuthCLIRunnerScope(t *testing.T) {
 	t.Parallel()
 	f := entryfixture.New(t, entryfixture.PostgresConfig(t, harness.PostgresDatabase(t)))
@@ -1193,31 +1423,19 @@ func TestOAuthCLIRunnerScope(t *testing.T) {
 	b := harness.NewBrowser(t, f.Service.Handler())
 	b.Login("/organizations", "user_alice:")
 
-	raw, err := json.Marshal(oauth.Client{Name: "Detent CLI (build-box)", RedirectURIs: []string{"http://127.0.0.1:41237/callback"}, AuthMethod: "none"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	req := httptest.NewRequest(http.MethodPost, "/oauth/register", bytes.NewReader(raw))
-	req.Header.Set("Content-Type", "application/json")
-	rec := httptest.NewRecorder()
-	f.Service.Handler().ServeHTTP(rec, req)
-	var client oauth.Client
-	if err := json.Unmarshal(rec.Body.Bytes(), &client); err != nil || rec.Code != http.StatusCreated {
-		t.Fatalf("register status=%d err=%v body=%s", rec.Code, err, rec.Body.String())
-	}
-	begin := func(state string) string {
+	prefill := strings.Repeat("é", 100)
+	client := registerRunnerNameClient(t, b, "Detent CLI (build-box)", prefill)
+	begin := func(state string, editable bool) string {
 		t.Helper()
-		resp := b.Do(http.MethodGet, "/oauth/authorize?"+url.Values{
-			"client_id":             {client.ID},
-			"redirect_uri":          {client.RedirectURIs[0]},
-			"response_type":         {"code"},
-			"state":                 {state},
-			"code_challenge":        {harness.OAuthChallenge},
-			"code_challenge_method": {"S256"},
-			"resource":              {harness.PublicURL + "/cli"},
-			"scope":                 {oauth.ScopeCLI},
-			"runner_scope":          {"choose"},
-		}.Encode(), nil, nil)
+		query := harness.OAuthQuery(client)
+		query.Set("state", state)
+		query.Set("resource", harness.PublicURL+"/cli")
+		query.Set("scope", oauth.ScopeCLI)
+		query.Set("runner_scope", "choose")
+		if editable {
+			query.Set("runner_name_edit", "true")
+		}
+		resp := b.Do(http.MethodGet, "/oauth/authorize?"+query.Encode(), nil, nil)
 		if resp.StatusCode != http.StatusSeeOther {
 			t.Fatalf("authorize status=%d body=%s", resp.StatusCode, resp.Body)
 		}
@@ -1257,14 +1475,29 @@ func TestOAuthCLIRunnerScope(t *testing.T) {
 		if err != nil || approval.StatusCode != http.StatusSeeOther || callback.Query().Get("code") == "" || callback.Query().Get("runner_scope") == "" {
 			t.Fatalf("approval status=%d location=%q err=%v body=%s", approval.StatusCode, approval.Header.Get("Location"), err, approval.Body)
 		}
+		wantName := strings.TrimSpace(form.Get("runner_name"))
+		if got := callback.Query().Get("runner_name"); got != wantName {
+			t.Errorf("callback runner name = %q, want %q", got, wantName)
+		}
 		token := exchange(url.Values{"grant_type": {"authorization_code"}, "code": {callback.Query().Get("code")}, "redirect_uri": {client.RedirectURIs[0]}, "code_verifier": {harness.OAuthVerifier}, "scope": {oauth.ScopeCLI}})
-		if token.RunnerScope != callback.Query().Get("runner_scope") {
-			t.Fatalf("callback runner scope=%q, token runner scope=%q", callback.Query().Get("runner_scope"), token.RunnerScope)
+		if token.RunnerScope != callback.Query().Get("runner_scope") || token.RunnerName != wantName {
+			t.Fatalf("callback scope=%q, token scope=%q and name=%q", callback.Query().Get("runner_scope"), token.RunnerScope, token.RunnerName)
+		}
+		var name string
+		err = f.DB.QueryRowContext(t.Context(), `SELECT COALESCE(g.runner_name,'') FROM platform.oauth_grants g
+			JOIN platform.oauth_refresh_tokens a ON a.grant_id=g.id AND a.organization_id=g.organization_id
+			WHERE a.token_hash=$1`, apikey.HashToken(token.RefreshToken)).Scan(&name)
+		if err != nil || name != wantName {
+			t.Errorf("stored runner name = %q, want %q, err=%v", name, wantName, err)
 		}
 		return token
 	}
 
-	consentPath := begin("state-projects")
+	legacyPath := begin("state-legacy", false)
+	legacy := b.Do(http.MethodGet, legacyPath+"?organization=org_alpha", nil, nil)
+	assertRunnerNameConsent(t, legacy, "Detent CLI ("+prefill[:106]+")", false)
+	approve(legacyPath, url.Values{"runner_scope": {"organization"}})
+	consentPath := begin("state-projects", true)
 	for _, test := range []struct {
 		name string
 		path string
@@ -1305,18 +1538,14 @@ func TestOAuthCLIRunnerScope(t *testing.T) {
 		choice.Set("organization", "org_alpha")
 		choice.Set("decision", "allow")
 		refused := b.Do(http.MethodPost, consentPath, choice, nil)
-		if refused.StatusCode != http.StatusSeeOther || !strings.HasPrefix(refused.Header.Get("Location"), consentPath+"?") {
-			t.Fatalf("%s: status=%d location=%q, want a return to the consent page", name, refused.StatusCode, refused.Header.Get("Location"))
-		}
-		if again := b.Do(http.MethodGet, refused.Header.Get("Location"), nil, nil); !strings.Contains(again.Body, "tick between 1 and 100") {
-			t.Fatalf("%s: consent after refusal body=%s", name, again.Body)
+		assertRunnerScopeRechoice(t, refused)
+		if slices.Contains(choice["project"], alphaProject) && !strings.Contains(refused.Body, `value="`+alphaProject+`" checked`) {
+			t.Errorf("%s: consent error lost the selected project", name)
 		}
 	}
-	if unknown := b.Do(http.MethodPost, consentPath, url.Values{"csrf": {harness.CSRF(t, alpha.Body)}, "organization": {"org_alpha"}, "decision": {"allow"}, "runner_scope": {"everything"}}, nil); unknown.StatusCode != http.StatusBadRequest {
-		t.Fatalf("unknown runner scope status=%d body=%s", unknown.StatusCode, unknown.Body)
-	}
-
-	selected := approve(consentPath, url.Values{"runner_scope": {"projects"}, "project": {alphaProject}})
+	assertRunnerNameConsent(t, alpha, prefill, true)
+	assertRunnerConsentRetries(t, f, b, consentPath, alpha, alphaProject)
+	selected := approve(consentPath, url.Values{"runner_scope": {"projects"}, "project": {alphaProject}, "runner_name": {" Build host "}})
 	if selected.RunnerScope != "projects" || !slices.Equal(selected.RunnerProjectIDs, []string{alphaProject}) {
 		t.Fatalf("selected token scope=%q projects=%v, want only %s", selected.RunnerScope, selected.RunnerProjectIDs, alphaProject)
 	}
@@ -1325,7 +1554,7 @@ func TestOAuthCLIRunnerScope(t *testing.T) {
 		t.Fatalf("refreshed token scope=%q projects=%v, want only %s", refreshed.RunnerScope, refreshed.RunnerProjectIDs, alphaProject)
 	}
 
-	everything := approve(begin("state-organization"), url.Values{"runner_scope": {"organization"}})
+	everything := approve(begin("state-organization", true), url.Values{"runner_scope": {"organization"}, "runner_name": {"Test host"}})
 	if everything.RunnerScope != "organization" || len(everything.RunnerProjectIDs) != 0 {
 		t.Fatalf("organization token scope=%q projects=%v, want every project", everything.RunnerScope, everything.RunnerProjectIDs)
 	}
@@ -1354,5 +1583,49 @@ func TestOAuthCLIRunnerScope(t *testing.T) {
 		if recorder.Code != test.want {
 			t.Fatalf("%s: status=%d body=%s, want %d", test.name, recorder.Code, recorder.Body.String(), test.want)
 		}
+	}
+
+	const orgPath = "/organizations/org_alpha/api/v2/organizations/org_alpha"
+	apiCall := func(method, path, bearer string, input any, status int, output any) {
+		t.Helper()
+		var body bytes.Buffer
+		if input != nil {
+			if err := json.NewEncoder(&body).Encode(input); err != nil {
+				t.Fatal(err)
+			}
+		}
+		request := httptest.NewRequest(method, harness.PublicURL+orgPath+path, &body)
+		request.Header.Set("Content-Type", "application/json")
+		request.Header.Set("Authorization", "Bearer "+bearer)
+		recorder := httptest.NewRecorder()
+		f.Service.Handler().ServeHTTP(recorder, request)
+		if recorder.Code != status {
+			t.Fatalf("%s %s returned %d, want %d: %s", method, path, recorder.Code, status, recorder.Body.String())
+		}
+		if output != nil {
+			if err := json.Unmarshal(recorder.Body.Bytes(), output); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	var enrollment runnerauth.Enrollment
+	apiCall(http.MethodPost, "/runner-enrollments", everything.AccessToken,
+		runnerauth.EnrollmentRequest{Scope: "organization", Operations: []string{runnerauth.Read, runnerauth.Heartbeat}, TTLSeconds: 900}, http.StatusCreated, &enrollment)
+	binding := runnerauth.NewBinding()
+	credential, err := apikey.GenerateToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	apiCall(http.MethodPost, "/runner-enrollments/redeem", enrollment.Token,
+		runnerauth.Redemption{Binding: binding, Credential: credential, Hostname: "example-computer", DisplayName: "Build host", Capacity: 2, Version: "example", OS: "linux", Architecture: "amd64", IsolationTier: "sandbox"}, http.StatusCreated, nil)
+	path := "/runners/" + binding.RunnerID + "/routing"
+	var runner runnerauth.Runner
+	apiCall(http.MethodGet, path, everything.AccessToken, nil, http.StatusOK, &runner)
+	change := runnerauth.RoutingChange{Routing: runner.Routing, ExpectedRevision: runner.Revision}
+	change.DisplayName = everything.RunnerName
+	apiCall(http.MethodPut, path, everything.AccessToken, change, http.StatusOK, nil)
+	apiCall(http.MethodGet, path, credential, nil, http.StatusOK, &runner)
+	if runner.DisplayName != "Test host" || runner.Revision == change.ExpectedRevision || runner.Scope != "organization" || runner.CapacityLimit != 2 {
+		t.Errorf("kept runner has name %q, revision %d, scope %q, and capacity %d", runner.DisplayName, runner.Revision, runner.Scope, runner.CapacityLimit)
 	}
 }

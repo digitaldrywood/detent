@@ -69,6 +69,7 @@ type HostedFleetRunner struct {
 	State              string                                     `json:"state"`
 	OS                 string                                     `json:"os"`
 	Architecture       string                                     `json:"architecture"`
+	AntigravityHome    string                                     `json:"antigravity_home,omitempty"`
 	ClaimRefusalReason string                                     `json:"claim_refusal_reason"`
 	Version            string                                     `json:"version"`
 	HostCapacity       int                                        `json:"host_capacity"`

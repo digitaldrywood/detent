@@ -567,11 +567,6 @@ export function makeAccountApi(options: AccountApiOptions) {
       }
     },
     runnerRouting: (runner: string) => send(Schema.Record(Schema.String, Schema.Unknown), "GET", `${base}/runners/${encodeURIComponent(runner)}/routing`),
-    /**
-     * Routing is a read-modify-write: only the tags come from the form, and
-     * the revision is re-read immediately before the write because a hosted
-     * conflict cannot be recovered from its own response.
-     */
     setRunnerRouting: (input: {
       scope?: "projects" | "organization";
       projectRanks?: Readonly<Record<string, number>>;
@@ -579,11 +574,11 @@ export function makeAccountApi(options: AccountApiOptions) {
       idempotencyKey?: string;
       runner: string;
       revision: number;
-      displayName: string;
-      tags: readonly string[];
-      state: string;
-      capacityLimit: number;
-      projectIds: readonly string[];
+      displayName?: string;
+      tags?: readonly string[];
+      state?: string;
+      capacityLimit?: number;
+      projectIds?: readonly string[];
       isolationTier?: string;
       hostServices?: readonly string[];
       availability?: RunnerRouting["availability"];
