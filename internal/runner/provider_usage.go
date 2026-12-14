@@ -74,7 +74,10 @@ func (u *ProviderUsage) RefreshCapacity(ctx context.Context, cfg config.AgentBac
 	}
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	account := strings.TrimSpace(reader.CapacityAccount())
+	account := reader.CapacityAccount()
+	if strings.TrimSpace(account) == "" {
+		account = ""
+	}
 	if u == nil || account == "" {
 		observation, err := reader.ReadCapacity(ctx)
 		u.observeCapacity(cfg.ID, observation, err)
@@ -155,8 +158,8 @@ func (u *ProviderUsage) RefreshCapacityAsync(ctx context.Context, cfg config.Age
 	if provider == "" && cfg.Kind == config.AgentBackendCodex {
 		provider = "openai"
 	}
-	account := strings.TrimSpace(reader.CapacityAccount())
-	if account == "" {
+	account := reader.CapacityAccount()
+	if strings.TrimSpace(account) == "" {
 		account = "backend:" + cfg.ID
 	}
 	owner := capacityReadKey{backendKind: cfg.Kind, provider: provider, account: "profile:" + account}

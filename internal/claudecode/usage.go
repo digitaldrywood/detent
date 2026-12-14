@@ -53,19 +53,19 @@ func (b *AgentBackend) CapacityAccount() string {
 	if b == nil {
 		return ""
 	}
-	if dir := strings.TrimSpace(b.options.ConfigDir); dir != "" {
-		return dir
+	if b.options.ConfigDir != "" {
+		return b.options.ConfigDir
 	}
-	if account := strings.TrimSpace(b.options.CapacityAccount); account != "" {
-		return account
+	if b.options.CapacityAccount != "" {
+		return b.options.CapacityAccount
 	}
 	if !b.options.IgnoreAmbientConfigDir {
-		if dir := strings.TrimSpace(os.Getenv("CLAUDE_CONFIG_DIR")); dir != "" {
+		if dir := os.Getenv("CLAUDE_CONFIG_DIR"); dir != "" {
 			return dir
 		}
 	}
-	if home := strings.TrimSpace(b.options.HomeDir); home != "" {
-		return filepath.Join(home, ".claude")
+	if b.options.HomeDir != "" {
+		return filepath.Join(b.options.HomeDir, ".claude")
 	}
 	return "default"
 }
@@ -134,23 +134,34 @@ func (b *AgentBackend) ReadCapacity(ctx context.Context) (runner.CapacityObserva
 	return obs, nil
 }
 
-func (b *AgentBackend) resolveClaudeConfigDir() (string, bool) {
-	if dir := strings.TrimSpace(b.options.ConfigDir); dir != "" {
-		return dir, true
+func (b *AgentBackend) resolveClaudeConfigDir(ctx context.Context) (string, bool) {
+	configDir := b.options.ConfigDir
+	homeDir := b.options.HomeDir
+	disableDefault := b.options.DisableDefaultConfigDir
+	ignoreAmbient := b.options.IgnoreAmbientConfigDir
+	if b.options.ResolveProfile != nil {
+		profile := b.options.ResolveProfile(ctx)
+		configDir = profile.ConfigDir
+		homeDir = profile.HomeDir
+		disableDefault = profile.DisableDefaultConfigDir
+		ignoreAmbient = profile.IgnoreAmbientConfigDir
 	}
-	if b.options.DisableDefaultConfigDir {
+	if configDir != "" {
+		return configDir, true
+	}
+	if disableDefault {
 		return "", false
 	}
-	if !b.options.IgnoreAmbientConfigDir {
-		if dir := strings.TrimSpace(os.Getenv("CLAUDE_CONFIG_DIR")); dir != "" {
+	if !ignoreAmbient {
+		if dir := os.Getenv("CLAUDE_CONFIG_DIR"); dir != "" {
 			return dir, true
 		}
 	}
-	home := strings.TrimSpace(b.options.HomeDir)
+	home := homeDir
 	if home == "" {
 		var err error
 		home, err = os.UserHomeDir()
-		if err != nil || strings.TrimSpace(home) == "" {
+		if err != nil || home == "" {
 			return "", false
 		}
 	}
@@ -166,7 +177,7 @@ func claudeKeychainServiceName(configDir string, customDir bool) string {
 }
 
 func (b *AgentBackend) readOAuthAccessToken(ctx context.Context, now time.Time) (string, error) {
-	configDir, customDir := b.resolveClaudeConfigDir()
+	configDir, customDir := b.resolveClaudeConfigDir(ctx)
 	if configDir == "" {
 		return "", errors.New("claude oauth credentials unavailable")
 	}

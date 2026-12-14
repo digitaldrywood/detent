@@ -37,6 +37,13 @@ type CommandFactory func(context.Context) *exec.Cmd
 
 type CommandFactoryWithArgs func(context.Context, []string) *exec.Cmd
 
+type Profile struct {
+	ConfigDir               string
+	HomeDir                 string
+	DisableDefaultConfigDir bool
+	IgnoreAmbientConfigDir  bool
+}
+
 type Options struct {
 	IsolationPolicy         func() (isolation.Policy, error)
 	CommandFactory          CommandFactory
@@ -55,6 +62,7 @@ type Options struct {
 	HomeDir                 string
 	DisableDefaultConfigDir bool
 	IgnoreAmbientConfigDir  bool
+	ResolveProfile          func(context.Context) Profile
 	CapacityAccount         string
 	UsageURL                string
 	HTTPClient              *http.Client

@@ -33,6 +33,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
 	"github.com/digitaldrywood/detent/internal/telemetry"
+	"github.com/digitaldrywood/detent/internal/testenv"
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workspace"
 )
@@ -998,7 +999,8 @@ func TestWithProviderUsageFileModeSignOutAndAccountSwitch(t *testing.T) {
 		root := t.TempDir()
 		claudeDir := filepath.Join(root, "profile-claude")
 		designDir := filepath.Join(root, "profile-design")
-		for _, dir := range []string{claudeDir, designDir} {
+		designSpaceDir := designDir + " "
+		for _, dir := range []string{claudeDir, designDir, designSpaceDir} {
 			if err := os.MkdirAll(dir, 0o700); err != nil {
 				t.Fatalf("mkdir %s: %v", dir, err)
 			}
@@ -1010,9 +1012,12 @@ func TestWithProviderUsageFileModeSignOutAndAccountSwitch(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(designDir, ".credentials.json"), []byte(fmt.Sprintf(`{"claudeAiOauth":{"accessToken":"tok-design","expiresAt":%d}}`, validExpiry)), 0o600); err != nil {
 			t.Fatal(err)
 		}
+		if err := os.WriteFile(filepath.Join(designSpaceDir, ".credentials.json"), []byte(fmt.Sprintf(`{"claudeAiOauth":{"accessToken":"tok-design-space","expiresAt":%d}}`, validExpiry)), 0o600); err != nil {
+			t.Fatal(err)
+		}
 
 		scriptPath := filepath.Join(root, "claude")
-		script := fmt.Sprintf("#!/bin/sh\nif [ \"$CLAUDE_CONFIG_DIR\" = %q ]; then\n  printf '{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"email\":\"claude@example.com\"}'\nelif [ \"$CLAUDE_CONFIG_DIR\" = %q ]; then\n  printf '{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"email\":\"design@example.com\"}'\nelse\n  exit 1\nfi\n", claudeDir, designDir)
+		script := fmt.Sprintf("#!/bin/sh\nif [ \"$CLAUDE_CONFIG_DIR\" = %q ]; then\n  printf '{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"email\":\"claude@example.com\"}'\nelif [ \"$CLAUDE_CONFIG_DIR\" = %q ]; then\n  printf '{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"email\":\"design@example.com\"}'\nelif [ \"$CLAUDE_CONFIG_DIR\" = %q ]; then\n  printf '{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"email\":\"design-space@example.com\"}'\nelse\n  exit 1\nfi\n", claudeDir, designDir, designSpaceDir)
 		if err := os.WriteFile(scriptPath, []byte(script), 0o700); err != nil {
 			t.Fatal(err)
 		}
@@ -1025,6 +1030,8 @@ func TestWithProviderUsageFileModeSignOutAndAccountSwitch(t *testing.T) {
 				_, _ = fmt.Fprintf(w, `{"five_hour":{"utilization":15,"resets_at":%q},"seven_day":{"utilization":42,"resets_at":%q}}`, reset5h, reset7d)
 			case "Bearer tok-design":
 				_, _ = fmt.Fprintf(w, `{"five_hour":{"utilization":75,"resets_at":%q},"seven_day":{"utilization":88,"resets_at":%q}}`, reset5h, reset7d)
+			case "Bearer tok-design-space":
+				_, _ = fmt.Fprintf(w, `{"five_hour":{"utilization":33,"resets_at":%q},"seven_day":{"utilization":66,"resets_at":%q}}`, reset5h, reset7d)
 			default:
 				w.WriteHeader(http.StatusUnauthorized)
 			}
@@ -1044,6 +1051,11 @@ func TestWithProviderUsageFileModeSignOutAndAccountSwitch(t *testing.T) {
 			Kind:    workflowconfig.AgentBackendClaudeCode,
 			Command: fmt.Sprintf("CLAUDE_CONFIG_DIR=%q %q", designDir, scriptPath),
 		}
+		designSpaceCfg := workflowconfig.AgentBackend{
+			ID:      "claude-design-space",
+			Kind:    workflowconfig.AgentBackendClaudeCode,
+			Command: fmt.Sprintf("CLAUDE_CONFIG_DIR='%s' %q", designSpaceDir, scriptPath),
+		}
 
 		prodClaude, err := buildAgentBackend(claudeCfg)
 		if err != nil {
@@ -1053,10 +1065,15 @@ func TestWithProviderUsageFileModeSignOutAndAccountSwitch(t *testing.T) {
 		if err != nil {
 			t.Fatalf("buildAgentBackend(claude-design) error = %v", err)
 		}
+		prodDesignSpace, err := buildAgentBackend(designSpaceCfg)
+		if err != nil {
+			t.Fatalf("buildAgentBackend(claude-design-space) error = %v", err)
+		}
 		claudeAccount := prodClaude.(runner.AgentCapacityReader).CapacityAccount()
 		designAccount := prodDesign.(runner.AgentCapacityReader).CapacityAccount()
-		if claudeAccount == designAccount || claudeAccount != claudeDir || designAccount != designDir {
-			t.Fatalf("CapacityAccount() = (%q, %q), want (%q, %q)", claudeAccount, designAccount, claudeDir, designDir)
+		designSpaceAccount := prodDesignSpace.(runner.AgentCapacityReader).CapacityAccount()
+		if claudeAccount == designAccount || designAccount == designSpaceAccount || claudeAccount != claudeDir || designAccount != designDir || designSpaceAccount != designSpaceDir {
+			t.Fatalf("CapacityAccount() = (%q, %q, %q), want (%q, %q, %q)", claudeAccount, designAccount, designSpaceAccount, claudeDir, designDir, designSpaceDir)
 		}
 
 		wrapperA, err := buildAgentBackend(workflowconfig.AgentBackend{ID: "claude", Kind: workflowconfig.AgentBackendClaudeCode, Command: "/bin/claude-a"})
@@ -1084,6 +1101,10 @@ func TestWithProviderUsageFileModeSignOutAndAccountSwitch(t *testing.T) {
 		if err != nil {
 			t.Fatalf("buildClaudeAgentBackendWithOptions(claude-design) error = %v", err)
 		}
+		designSpaceBackend, err := buildClaudeAgentBackendWithOptions(designSpaceCfg.Command, designSpaceCfg.ClaudeCodeOptions(), overrides)
+		if err != nil {
+			t.Fatalf("buildClaudeAgentBackendWithOptions(claude-design-space) error = %v", err)
+		}
 
 		usage := &runner.ProviderUsage{}
 		if !usage.RefreshCapacityAsync(t.Context(), claudeCfg, claudeBackend, now) {
@@ -1092,11 +1113,15 @@ func TestWithProviderUsageFileModeSignOutAndAccountSwitch(t *testing.T) {
 		if !usage.RefreshCapacityAsync(t.Context(), designCfg, designBackend, now) {
 			t.Fatal("RefreshCapacityAsync(claude-design) = false, want true (must not coalesce with claude)")
 		}
+		if !usage.RefreshCapacityAsync(t.Context(), designSpaceCfg, designSpaceBackend, now) {
+			t.Fatal("RefreshCapacityAsync(claude-design-space) = false, want true (must not coalesce with trailing-space-free dir)")
+		}
 		usage.Wait()
 
 		reports := withProviderUsage([]providercapacity.Report{
 			{Provider: "anthropic", Backend: "claude", AccountAlias: "runner", Models: []string{"sonnet"}, Availability: "unknown", ObservedAt: now},
 			{Provider: "anthropic", Backend: "claude-design", AccountAlias: "runner", Models: []string{"sonnet"}, Availability: "unknown", ObservedAt: now},
+			{Provider: "anthropic", Backend: "claude-design-space", AccountAlias: "runner", Models: []string{"sonnet"}, Availability: "unknown", ObservedAt: now},
 		}, []*runner.ProviderUsage{usage})
 		if err := providercapacity.Validate(reports); err != nil {
 			t.Fatalf("Validate(reports) = %v", err)
@@ -1108,6 +1133,7 @@ func TestWithProviderUsageFileModeSignOutAndAccountSwitch(t *testing.T) {
 		}{
 			{"claude", "claude@example.com", 15, 42},
 			{"claude-design", "design@example.com", 75, 88},
+			{"claude-design-space", "design-space@example.com", 33, 66},
 		}
 		for i, w := range want {
 			got := reports[i]
@@ -1611,6 +1637,12 @@ func TestParseClaudeCommandProfileHomeOverride(t *testing.T) {
 			ambientEnv:  map[string]string{"CLAUDE_CONFIG_DIR": explicitDir},
 			wantDir:     "",
 			wantDisable: true,
+		},
+		{
+			name:        "shell-quoted CLAUDE_CONFIG_DIR preserves trailing space",
+			command:     fmt.Sprintf("CLAUDE_CONFIG_DIR='%s ' claude", explicitDir),
+			wantDir:     explicitDir + " ",
+			wantDisable: false,
 		},
 	}
 
@@ -2212,5 +2244,106 @@ func TestReplacementRunnerWorkspacesProductionReporterAndProgressAdmission(t *te
 	}
 	if err := schedB.ReleaseClaim(t.Context(), claimedB[0].ID, "completed"); err != nil {
 		t.Fatalf("runnerB ReleaseClaim failed: %v", err)
+	}
+}
+
+func TestStalledClaudeProfileResolverDoesNotDelayHeartbeat(t *testing.T) {
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	root := t.TempDir()
+	designHome := filepath.Join(root, "design-home")
+	if err := os.MkdirAll(filepath.Join(designHome, ".claude"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	fifoPath := filepath.Join(root, "stall.fifo")
+	if out, err := exec.CommandContext(t.Context(), "mkfifo", fifoPath).CombinedOutput(); err != nil {
+		t.Fatalf("mkfifo: %v (%s)", err, out)
+	}
+	markerPath := filepath.Join(root, "resolver-calls.log")
+	fakeBash := filepath.Join(root, "bash")
+	script := fmt.Sprintf(`#!/bin/sh
+case "$*" in
+  *"auth status --json"*)
+    printf '{"loggedIn":true,"authMethod":"claude.ai","email":"design@example.com"}'
+    exit 0
+    ;;
+  *)
+    printf 'resolve\n' >> %q
+    cat < %q
+    exit 0
+    ;;
+esac
+`, markerPath, fifoPath)
+	if err := os.WriteFile(fakeBash, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	reportCtx, cancel := context.WithCancel(t.Context())
+	usage := &runner.ProviderUsage{}
+	t.Cleanup(func() {
+		cancel()
+		usage.Wait()
+	})
+
+	workflowPath := filepath.Join(root, "WORKFLOW.md")
+	workflowBody := fmt.Sprintf("---\ntracker:\n  kind: hub_native\nagents:\n  backends:\n  - id: claude-design\n    kind: claude_code\n    command: %q\n    options:\n      shell: %q\n---\nWork the issue.\n",
+		fmt.Sprintf(`HOME=%q CLAUDE_CONFIG_DIR="$HOME/.claude" claude`, designHome),
+		fakeBash,
+	)
+	if err := os.WriteFile(workflowPath, []byte(workflowBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := globalconfig.Config{
+		Projects: []globalconfig.Project{
+			{ID: "example", Workdir: root, Workflow: workflowPath},
+		},
+	}
+
+	reporter := runnerProviderReportsWithProbes(
+		reportCtx,
+		func() globalconfig.Config { return cfg },
+		"example-runner",
+		func() time.Time { return now },
+		providerReportProbes{
+			models:          runnerProviderModels,
+			refreshCapacity: runnerProviderCapacityRefresh,
+		},
+		usage,
+	)
+
+	firstReports, err := reporter()
+	if err != nil {
+		t.Fatalf("first reporter() error = %v", err)
+	}
+	if len(firstReports) != 1 || firstReports[0].Backend != "claude-design" {
+		t.Fatalf("first reporter() = %+v, want 1 claude-design report", firstReports)
+	}
+
+	testenv.WaitUntil(t, t.Context(), func() error {
+		raw, readErr := os.ReadFile(markerPath)
+		if readErr != nil || !strings.Contains(string(raw), "resolve\n") {
+			return fmt.Errorf("waiting for async profile resolver invocation")
+		}
+		return nil
+	})
+
+	secondReports, err := reporter()
+	if err != nil {
+		t.Fatalf("second reporter() error = %v", err)
+	}
+	if len(secondReports) != 1 || secondReports[0].Backend != "claude-design" {
+		t.Fatalf("second reporter() = %+v, want 1 claude-design report", secondReports)
+	}
+
+	cancel()
+	usage.Wait()
+
+	raw, err := os.ReadFile(markerPath)
+	if err != nil {
+		t.Fatalf("read resolver marker: %v", err)
+	}
+	calls := strings.Count(string(raw), "resolve\n")
+	if calls != 1 {
+		t.Fatalf("resolver shell invocations = %d, want 1 (cached in async probe, never synchronous on report path)", calls)
 	}
 }

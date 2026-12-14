@@ -751,12 +751,17 @@ type parsedShellCommand struct {
 }
 
 func parseClaudeCommandProfileWithResolver(command string, lookupEnv func(string) (string, bool), userHomeDir func() (string, error), resolveLeading leadingEnvResolver) claudeCommandProfile {
+	profile, _ := parseClaudeCommandProfile(command, lookupEnv, userHomeDir, resolveLeading)
+	return profile
+}
+
+func parseClaudeCommandProfile(command string, lookupEnv func(string) (string, bool), userHomeDir func() (string, error), resolveLeading leadingEnvResolver) (claudeCommandProfile, bool) {
 	if lookupEnv == nil {
 		lookupEnv = os.LookupEnv
 	}
 	parsed, ok := splitSimpleShellWordsWithEnv(command, lookupEnv)
 	if !ok || len(parsed.words) == 0 {
-		return claudeCommandProfile{disableDefaultConfigDir: true}
+		return claudeCommandProfile{disableDefaultConfigDir: true}, false
 	}
 	words := parsed.words
 	var (
@@ -847,7 +852,7 @@ func parseClaudeCommandProfileWithResolver(command string, lookupEnv func(string
 						break
 					}
 					if i+1 >= len(words) {
-						return claudeCommandProfile{disableDefaultConfigDir: true}
+						return claudeCommandProfile{disableDefaultConfigDir: true}, false
 					}
 					i++
 					consumedArg = true
@@ -859,7 +864,7 @@ func parseClaudeCommandProfileWithResolver(command string, lookupEnv func(string
 				}
 			}
 			if !flagOK {
-				return claudeCommandProfile{disableDefaultConfigDir: true}
+				return claudeCommandProfile{disableDefaultConfigDir: true}, false
 			}
 			i++
 		}
@@ -883,7 +888,7 @@ func parseClaudeCommandProfileWithResolver(command string, lookupEnv func(string
 				}
 				if tok == "-u" {
 					if i+1 >= len(words) {
-						return claudeCommandProfile{disableDefaultConfigDir: true}
+						return claudeCommandProfile{disableDefaultConfigDir: true}, false
 					}
 					clearVar(words[i+1].text)
 					i += 2
@@ -895,7 +900,7 @@ func parseClaudeCommandProfileWithResolver(command string, lookupEnv func(string
 					continue
 				}
 				if strings.HasPrefix(tok, "-") {
-					return claudeCommandProfile{disableDefaultConfigDir: true}
+					return claudeCommandProfile{disableDefaultConfigDir: true}, false
 				}
 			}
 			if isShellEnvAssignment(tok) {
@@ -907,20 +912,20 @@ func parseClaudeCommandProfileWithResolver(command string, lookupEnv func(string
 		}
 	}
 	if i >= len(words) {
-		return claudeCommandProfile{disableDefaultConfigDir: true}
+		return claudeCommandProfile{disableDefaultConfigDir: true}, false
 	}
 	executable := words[i].text
 	if !isDefaultClaudeExecutable(executable) {
-		return claudeCommandProfile{disableDefaultConfigDir: true}
+		return claudeCommandProfile{disableDefaultConfigDir: true}, false
 	}
 	if parsed.dependentLeadingAssignment &&
 		((leadingAssignedConfigDir && !postTouchedConfigDir) || (leadingAssignedHome && !postTouchedHome)) {
 		if resolveLeading == nil {
-			return claudeCommandProfile{disableDefaultConfigDir: true}
+			return claudeCommandProfile{disableDefaultConfigDir: true}, true
 		}
 		resolvedDir, hasResolvedDir, resolvedHome, hasResolvedHome, ok := resolveLeading(strings.TrimSpace(command[:parsed.leadingAssignmentEnd]))
 		if !ok {
-			return claudeCommandProfile{disableDefaultConfigDir: true}
+			return claudeCommandProfile{disableDefaultConfigDir: true}, false
 		}
 		if leadingAssignedConfigDir && !postTouchedConfigDir {
 			hasExplicitDir = hasResolvedDir
@@ -936,19 +941,19 @@ func parseClaudeCommandProfileWithResolver(command string, lookupEnv func(string
 		}
 	}
 	resolveDir := func(raw string, expandTilde bool) (string, bool) {
-		dir := strings.TrimSpace(raw)
+		dir := raw
 		if dir == "" {
 			return "", false
 		}
 		if expandTilde && (dir == "~" || strings.HasPrefix(dir, "~/")) {
 			home, ok := lookupEnv("HOME")
-			if !ok || strings.TrimSpace(home) == "" {
+			if !ok || home == "" {
 				if userHomeDir == nil {
 					userHomeDir = os.UserHomeDir
 				}
 				var err error
 				home, err = userHomeDir()
-				if err != nil || strings.TrimSpace(home) == "" {
+				if err != nil || home == "" {
 					return "", false
 				}
 			}
@@ -960,37 +965,37 @@ func parseClaudeCommandProfileWithResolver(command string, lookupEnv func(string
 		return filepath.Clean(dir), true
 	}
 	if hasExplicitDir {
-		if strings.TrimSpace(effectiveDir) != "" {
+		if effectiveDir != "" {
 			dir, ok := resolveDir(effectiveDir, expandDirTilde)
 			if !ok {
-				return claudeCommandProfile{disableDefaultConfigDir: true}
+				return claudeCommandProfile{disableDefaultConfigDir: true}, false
 			}
-			return claudeCommandProfile{configDir: dir}
+			return claudeCommandProfile{configDir: dir}, false
 		}
 		clearedConfigDir = true
 	}
 	if !clearedConfigDir {
-		if ambientDir, ok := lookupEnv("CLAUDE_CONFIG_DIR"); ok && strings.TrimSpace(ambientDir) != "" {
-			return claudeCommandProfile{}
+		if ambientDir, ok := lookupEnv("CLAUDE_CONFIG_DIR"); ok && ambientDir != "" {
+			return claudeCommandProfile{}, false
 		}
 	}
 	if hasExplicitHome {
 		homeDir, ok := resolveDir(effectiveHome, expandHomeTilde)
 		if !ok {
-			return claudeCommandProfile{disableDefaultConfigDir: true}
+			return claudeCommandProfile{disableDefaultConfigDir: true}, false
 		}
 		return claudeCommandProfile{
 			homeDir:                homeDir,
 			ignoreAmbientConfigDir: clearedConfigDir,
-		}
+		}, false
 	}
 	if clearedHome {
-		return claudeCommandProfile{disableDefaultConfigDir: true}
+		return claudeCommandProfile{disableDefaultConfigDir: true}, false
 	}
 	if clearedConfigDir {
-		return claudeCommandProfile{ignoreAmbientConfigDir: true}
+		return claudeCommandProfile{ignoreAmbientConfigDir: true}, false
 	}
-	return claudeCommandProfile{}
+	return claudeCommandProfile{}, false
 }
 
 func isEnvCommand(word string) bool {
@@ -1272,7 +1277,23 @@ func buildClaudeAgentBackendWithOptionsContext(ctx context.Context, command stri
 	if command == "" {
 		return nil, errors.New("claude command is required")
 	}
-	profile := parseClaudeCommandProfileWithResolver(command, os.LookupEnv, os.UserHomeDir, resolveLeadingAssignmentsWithShell(ctx, cfg.Shell))
+	profile, needsLeadingResolution := parseClaudeCommandProfile(command, os.LookupEnv, os.UserHomeDir, nil)
+	resolveProfile := overrides.ResolveProfile
+	if resolveProfile == nil && needsLeadingResolution {
+		shellName := cfg.Shell
+		resolveProfile = func(resolveCtx context.Context) claudecode.Profile {
+			if resolveCtx == nil {
+				resolveCtx = ctx
+			}
+			resolved := parseClaudeCommandProfileWithResolver(command, os.LookupEnv, os.UserHomeDir, resolveLeadingAssignmentsWithShell(resolveCtx, shellName))
+			return claudecode.Profile{
+				ConfigDir:               resolved.configDir,
+				HomeDir:                 resolved.homeDir,
+				DisableDefaultConfigDir: resolved.disableDefaultConfigDir,
+				IgnoreAmbientConfigDir:  resolved.ignoreAmbientConfigDir,
+			}
+		}
+	}
 	capacityAccount := profile.configDir
 	if capacityAccount == "" && profile.homeDir != "" {
 		capacityAccount = filepath.Join(profile.homeDir, ".claude")
@@ -1298,6 +1319,7 @@ func buildClaudeAgentBackendWithOptionsContext(ctx context.Context, command stri
 		HomeDir:                 profile.homeDir,
 		DisableDefaultConfigDir: profile.disableDefaultConfigDir,
 		IgnoreAmbientConfigDir:  profile.ignoreAmbientConfigDir,
+		ResolveProfile:          resolveProfile,
 		CapacityAccount:         capacityAccount,
 		UsageURL:                overrides.UsageURL,
 		HTTPClient:              overrides.HTTPClient,
