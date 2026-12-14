@@ -185,11 +185,12 @@ func (s *Service) reconcilePendingSelection(ctx context.Context, writer tenantst
 	if current.ExpectedBuildRevision == report.Revision {
 		return nil
 	}
-	if report.Receipt != nil && report.Receipt.Request.Matches(*current) {
-		return nil
-	}
 	sameVersion := strings.TrimPrefix(report.Running.Version, "v") == strings.TrimPrefix(current.Version, "v")
 	repair := sameVersion && current.Release && report.Running.Source == "release" && !report.Running.VerifiedRelease
+	staleRefusal := repair && report.Receipt != nil && report.Receipt.Request.Matches(*current) && report.Receipt.Status == "refused"
+	if report.Receipt != nil && report.Receipt.Request.Matches(*current) && !staleRefusal {
+		return nil
+	}
 	if sameVersion && !lifecycle && !repair {
 		return nil
 	}

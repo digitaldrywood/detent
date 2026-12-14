@@ -635,41 +635,89 @@ func TestRunnerUpdateStaleExpectedRevisionReconciliation(t *testing.T) {
 	})
 
 	t.Run("same-version repair refusal reconciliation preserved", func(t *testing.T) {
-		clock := hubtest.NewClock(now)
-		f := newUpdateHTTPFixture(t, clock)
-		f.service.deps.Version = "v0.173.0"
-		build := runnerauth.BuildEvidence{
-			Version: "0.173.0", Commit: strings.Repeat("a", 40), Source: "release",
-			SHA256: strings.Repeat("b", 64), OS: "linux", Architecture: "amd64",
-			VerifiedRelease: false, ObservedAt: now,
-		}
-		initial := &runnerauth.UpdateObservation{
-			Discovery: "up_to_date", Protocol: 1, Service: "detent", Supported: true,
-			Running: build, ObservedAt: now,
-		}
-		initial.Revision = initial.BuildRevision()
-		observePublished(t, f, initial)
-		firstView := readView(t, f)
-		if firstView.Desired == nil || firstView.Desired.Version != "0.173.0" {
-			t.Fatalf("missing initial repair offer: %+v", firstView)
-		}
+		for _, test := range []struct {
+			name   string
+			manual bool
+		}{
+			{name: "automatic offer", manual: false},
+			{name: "operator-selected repair via apply", manual: true},
+		} {
+			t.Run(test.name, func(t *testing.T) {
+				clock := hubtest.NewClock(now)
+				f := newUpdateHTTPFixture(t, clock)
+				f.service.deps.Version = "v0.173.0"
+				build := runnerauth.BuildEvidence{
+					Version: "0.173.0", Commit: strings.Repeat("a", 40), Source: "release",
+					SHA256: strings.Repeat("b", 64), OS: "linux", Architecture: "amd64",
+					VerifiedRelease: false, ObservedAt: now,
+				}
+				initial := &runnerauth.UpdateObservation{
+					Discovery: "up_to_date", Protocol: 1, Service: "detent", Supported: true,
+					Running: build, ObservedAt: now,
+				}
+				initial.Revision = initial.BuildRevision()
+				if test.manual {
+					f.observe(t, initial)
+					before := readView(t, f)
+					applyReq := Change{
+						ExpectedRevision:      before.Revision,
+						ExpectedBuildRevision: initial.Revision,
+						Service:               "detent",
+						Version:               "0.173.0",
+						Release:               true,
+						Confirm:               true,
+						IdempotencyKey:        "manual-same-version-repair",
+					}
+					resp := performHubAPIRequest(t, f.h, http.MethodPost, f.path+"/apply", f.admin.Token, applyReq)
+					requireNativeStatus(t, resp, http.StatusAccepted)
+				} else {
+					observePublished(t, f, initial)
+				}
+				firstView := readView(t, f)
+				if firstView.Desired == nil || firstView.Desired.Version != "0.173.0" || firstView.Desired.ExpectedBuildRevision != initial.Revision {
+					t.Fatalf("missing initial repair offer: %+v", firstView)
+				}
 
-		later := now.Add(time.Minute)
-		clock.Set(later)
-		nextBuild := build
-		nextBuild.SHA256 = strings.Repeat("e", 64)
-		nextBuild.ObservedAt = later
-		refused := &runnerauth.UpdateObservation{
-			Discovery: "up_to_date", Protocol: 1, Service: "detent", Supported: true,
-			Running:    nextBuild,
-			Receipt:    &runnerauth.UpdateReceipt{Request: *firstView.Desired, Status: "refused", FailureReason: "Running build changed", ObservedAt: later},
-			ObservedAt: later,
-		}
-		refused.Revision = refused.BuildRevision()
-		observePublished(t, f, refused)
-		repairedView := readView(t, f)
-		if repairedView.Desired == nil || repairedView.Desired.ID == firstView.Desired.ID || repairedView.Desired.ExpectedBuildRevision != refused.Revision {
-			t.Fatalf("same-version repair refusal did not reconcile: %+v", repairedView)
+				later := now.Add(time.Minute)
+				clock.Set(later)
+				nextBuild := build
+				nextBuild.SHA256 = strings.Repeat("e", 64)
+				nextBuild.ObservedAt = later
+				refusedReceipt := &runnerauth.UpdateReceipt{
+					Request:       *firstView.Desired,
+					Status:        "refused",
+					FailureReason: "Running build changed",
+					ObservedAt:    later,
+				}
+				refused := &runnerauth.UpdateObservation{
+					Discovery: "up_to_date", Protocol: 1, Service: "detent", Supported: true,
+					Running:    nextBuild,
+					Receipt:    refusedReceipt,
+					ObservedAt: later,
+				}
+				refused.Revision = refused.BuildRevision()
+				observePublished(t, f, refused)
+				repairedView := readView(t, f)
+				if repairedView.Desired == nil || repairedView.Desired.ID == firstView.Desired.ID || repairedView.Desired.ExpectedBuildRevision != refused.Revision || repairedView.Desired.Version != "0.173.0" {
+					t.Fatalf("same-version repair refusal did not reconcile: %+v", repairedView)
+				}
+				if repairedView.Revision != firstView.Revision+1 {
+					t.Fatalf("revision after repair reconciliation = %d, want %d", repairedView.Revision, firstView.Revision+1)
+				}
+
+				secondTime := later.Add(10 * time.Second)
+				clock.Set(secondTime)
+				repeatBuild := nextBuild
+				repeatBuild.ObservedAt = secondTime
+				repeat := *refused
+				repeat.Running = repeatBuild
+				repeat.ObservedAt = secondTime
+				observePublished(t, f, &repeat)
+				secondView := readView(t, f)
+				if secondView.Desired == nil || !secondView.Desired.Matches(*repairedView.Desired) || secondView.Revision != repairedView.Revision {
+					t.Fatalf("second delivery did not preserve reconciled repair offer: first=%+v second=%+v", repairedView, secondView)
+				}
+			})
 		}
 	})
 }
