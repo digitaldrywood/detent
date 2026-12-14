@@ -1,7 +1,9 @@
 package hubserver
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"math"
@@ -12,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/auth"
 	"github.com/digitaldrywood/detent/internal/billing"
 	"github.com/digitaldrywood/detent/internal/hubserver/billingstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
@@ -444,5 +447,84 @@ func TestHostedBillingChatUsageAutoFundAndViewerAccess(t *testing.T) {
 	}
 	if !after.AICredits.AutoEnabled || after.AICredits.ThresholdCents != 100 || after.AICredits.PriceID != "price_credit" || after.AICredits.Failure != "" {
 		t.Fatalf("persisted ai_credits = %+v", after.AICredits)
+	}
+}
+
+func TestHostedBillingBootstrapBoundProviderOrganization(t *testing.T) {
+	t.Parallel()
+	f, _ := newHostedCustomerFixtureWithService(t, withAppClientFS(appClientBundle()))
+	if f.service.config.Hosted.WorkOSOrganizationID == "" || f.service.config.Hosted.WorkOSOrganizationID == f.service.config.Hosted.OrganizationID {
+		t.Fatalf("expected distinct provider org, got config=%q org=%q", f.service.config.Hosted.WorkOSOrganizationID, f.service.config.Hosted.OrganizationID)
+	}
+	f.service.config.Hosted.WorkOSOrganizationID = ""
+
+	checkout := f.billingAPI(t, "owner", http.MethodPost, "/billing/checkout", `{"price":"price_fixture","idempotency_key":"bootstrap-k1"}`)
+	if checkout.Code != http.StatusOK {
+		t.Fatalf("API checkout with empty WorkOSOrganizationID = %d %s", checkout.Code, checkout.Body.String())
+	}
+	formCheckout := f.form(t, "owner", "/organization/billing/checkout", map[string][]string{"price": {"price_fixture"}})
+	if formCheckout.Code != http.StatusSeeOther {
+		t.Fatalf("form checkout with empty WorkOSOrganizationID = %d %s", formCheckout.Code, formCheckout.Body.String())
+	}
+	portal := f.billingAPI(t, "owner", http.MethodPost, "/billing/portal", `{"idempotency_key":"bootstrap-k2"}`)
+	if portal.Code != http.StatusOK {
+		t.Fatalf("API portal with empty WorkOSOrganizationID = %d %s", portal.Code, portal.Body.String())
+	}
+	formPortal := f.form(t, "owner", "/organization/billing/portal", map[string][]string{})
+	if formPortal.Code != http.StatusSeeOther {
+		t.Fatalf("form portal with empty WorkOSOrganizationID = %d %s", formPortal.Code, formPortal.Body.String())
+	}
+
+	internalIDAuthorizer := func(context.Context) (hubapi.APICredential, error) {
+		return hubapi.APICredential{
+			ID:         "cred_internal",
+			HostedRole: "owner",
+			Hosted:     &auth.HostedIdentity{Subject: "owner", OrganizationID: f.service.config.Hosted.OrganizationID},
+		}, nil
+	}
+	if _, err := f.service.checkoutBilling(t.Context(), internalIDAuthorizer, "price_fixture", ""); !errors.Is(err, auth.ErrHostedIdentity) {
+		t.Fatalf("checkout with internal org ID instead of bound provider ID = %v, want ErrHostedIdentity", err)
+	}
+	if _, err := f.service.portalBilling(t.Context(), internalIDAuthorizer, ""); !errors.Is(err, auth.ErrHostedIdentity) {
+		t.Fatalf("portal with internal org ID instead of bound provider ID = %v, want ErrHostedIdentity", err)
+	}
+}
+
+func TestHostedBillingAndCreditMutationsRejectAuthorizationCSRFBypass(t *testing.T) {
+	t.Parallel()
+	f, baseProvider := newHostedBillingFixture(t)
+	provider := configureTestCredits(t, f, baseProvider, billingstore.CreditAccount{PaymentMethod: "pm_example"})
+	provider.savedMethod = "pm_example"
+	if _, err := f.service.ensureHostedCustomer(t.Context(), "user_browser_owner"); err != nil {
+		t.Fatal(err)
+	}
+
+	routes := []struct {
+		name   string
+		method string
+		path   string
+		body   string
+	}{
+		{"billing checkout", http.MethodPost, "/billing/checkout", `{"price":"price_fixture","idempotency_key":"csrf-bypass-checkout"}`},
+		{"billing portal", http.MethodPost, "/billing/portal", `{"idempotency_key":"csrf-bypass-portal"}`},
+		{"credit checkout", http.MethodPost, "/billing/credits/checkout", `{"price":"price_credit","idempotency_key":"csrf-bypass-credit-checkout"}`},
+		{"credit auto-fund", http.MethodPut, "/billing/credits/auto-fund", `{"enabled":true,"threshold_cents":100,"price":"price_credit"}`},
+	}
+
+	for _, tc := range routes {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(tc.method, f.server.URL+"/api/v2/organizations/org_browser_preview"+tc.path, strings.NewReader(tc.body))
+			req.AddCookie(f.cookies["owner"])
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Authorization", "x")
+			rec := httptest.NewRecorder()
+			f.service.Handler().ServeHTTP(rec, req)
+			if rec.Code != http.StatusForbidden {
+				t.Fatalf("%s %s with session cookie and dummy Authorization header = %d %s, want %d", tc.method, tc.path, rec.Code, rec.Body.String(), http.StatusForbidden)
+			}
+		})
+	}
+	if len(baseProvider.checkouts) != 0 || len(baseProvider.portals) != 0 || len(provider.creditCheckouts) != 0 {
+		t.Fatalf("rejected requests reached provider: checkouts=%d portals=%d creditCheckouts=%d", len(baseProvider.checkouts), len(baseProvider.portals), len(provider.creditCheckouts))
 	}
 }

@@ -125,9 +125,6 @@ func (b *AgentBackend) argv(ctx context.Context, req runner.AgentTurnRequest) ([
 	if req.Resume.SessionID != "" || req.Resume.ThreadID != "" {
 		return nil, runner.ErrAgentResumeUnsupported
 	}
-	if req.ReadOnly || req.TextOnly {
-		return nil, fmt.Errorf("antigravity %w", runner.ErrReadOnlyUnsupported)
-	}
 	policy, pinned := isolation.FromContext(ctx)
 	if !pinned && b.options.IsolationPolicy != nil {
 		var err error
@@ -146,7 +143,13 @@ func (b *AgentBackend) argv(ctx context.Context, req runner.AgentTurnRequest) ([
 	if req.SupplementalTools && b.toolDirectory == "" {
 		return nil, &infrastructureError{err: errors.New("antigravity dynamic tools require RunTurnWithTools")}
 	}
-	args := []string{"--input-format", "stream-json", "--output-format", "stream-json", "--dangerously-skip-permissions", "--disable-slash-commands"}
+	args := []string{"--input-format", "stream-json", "--output-format", "stream-json"}
+	if req.ReadOnly || req.TextOnly {
+		args = append(args, "--mode", "plan")
+	} else {
+		args = append(args, "--dangerously-skip-permissions")
+	}
+	args = append(args, "--disable-slash-commands")
 	if req.Model != "" {
 		args = append(args, "--model", req.Model)
 	}

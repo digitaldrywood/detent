@@ -21,7 +21,22 @@ import (
 	"github.com/digitaldrywood/detent/internal/workspace/internal/gitfixture"
 )
 
-func runWorkspaceTests(m *testing.M) int { stubReapProcessScanner(); return gitfixture.RunTests(m) }
+func runWorkspaceTests(m *testing.M) int {
+	home, err := os.MkdirTemp("", "workspace-home-")
+	if err != nil {
+		panic(err)
+	}
+	defer func() {
+		if removeErr := os.RemoveAll(home); removeErr != nil {
+			fmt.Fprintf(os.Stderr, "remove workspace test home: %v\n", removeErr)
+		}
+	}()
+	if err := os.Setenv("HOME", home); err != nil {
+		panic(err)
+	}
+	stubReapProcessScanner()
+	return gitfixture.RunTests(m)
+}
 func privateTempDir(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()

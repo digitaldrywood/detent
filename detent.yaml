@@ -175,7 +175,7 @@ gate:
     turn_timeout_ms: 2700000
     max_inline_diff_bytes: 65536
   security_audit:
-    enabled: false
+    enabled: true
     model: ""
     block_on:
       - p1

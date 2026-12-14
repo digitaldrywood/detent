@@ -1450,3 +1450,104 @@ func TestEnrolledUpdateCoordinatorCoalescesWithoutBlockingHeartbeats(t *testing.
 		t.Fatalf("restartCalls = %d, want 2", got)
 	}
 }
+
+func TestPruneStaleControllerArtifactRoots(t *testing.T) {
+	t.Parallel()
+	type seededEntry struct {
+		name      string
+		dir       bool
+		wantExist bool
+	}
+	for _, test := range []struct {
+		name         string
+		missingRoot  bool
+		currentPID   int
+		entries      []seededEntry
+		processAlive func(int) (bool, error)
+		wantErr      string
+	}{
+		{
+			name:        "missing workers root is a no-op",
+			missingRoot: true,
+			currentPID:  100,
+			processAlive: func(int) (bool, error) {
+				t.Error("unexpected liveness check")
+				return false, nil
+			},
+		},
+		{
+			name:       "reaps dead controller roots and preserves live current and unrelated entries",
+			currentPID: 100,
+			entries: []seededEntry{
+				{name: "controller-200", dir: true, wantExist: false},
+				{name: "controller-100", dir: true, wantExist: true},
+				{name: "controller-300", dir: true, wantExist: true},
+				{name: "controller-abc", dir: true, wantExist: true},
+				{name: "controller-0", dir: true, wantExist: true},
+				{name: "controller-201", dir: false, wantExist: true},
+				{name: "worker-keep", dir: true, wantExist: true},
+			},
+			processAlive: func(pid int) (bool, error) {
+				return pid == 300, nil
+			},
+		},
+		{
+			name:       "inspection error preserves directory and returns error",
+			currentPID: 100,
+			entries: []seededEntry{
+				{name: "controller-200", dir: true, wantExist: false},
+				{name: "controller-400", dir: true, wantExist: true},
+			},
+			processAlive: func(pid int) (bool, error) {
+				if pid == 400 {
+					return false, errors.New("permission denied")
+				}
+				return false, nil
+			},
+			wantErr: "inspect controller 400",
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			workersRoot := filepath.Join(t.TempDir(), "workers")
+			if !test.missingRoot {
+				if err := os.MkdirAll(workersRoot, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				for _, entry := range test.entries {
+					path := filepath.Join(workersRoot, entry.name)
+					if entry.dir {
+						staging := filepath.Join(path, ".install-abandoned")
+						if err := os.MkdirAll(staging, 0o700); err != nil {
+							t.Fatal(err)
+						}
+						if err := os.WriteFile(filepath.Join(staging, "detent"), []byte("payload"), 0o700); err != nil {
+							t.Fatal(err)
+						}
+						continue
+					}
+					if err := os.WriteFile(path, []byte("payload"), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			err := pruneStaleControllerArtifactRoots(workersRoot, test.currentPID, test.processAlive)
+			if test.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), test.wantErr) {
+					t.Fatalf("pruneStaleControllerArtifactRoots() error = %v, want %q", err, test.wantErr)
+				}
+			} else if err != nil {
+				t.Fatalf("pruneStaleControllerArtifactRoots() unexpected error: %v", err)
+			}
+			for _, entry := range test.entries {
+				_, statErr := os.Stat(filepath.Join(workersRoot, entry.name))
+				if entry.wantExist && statErr != nil {
+					t.Fatalf("entry %s removed unexpectedly: %v", entry.name, statErr)
+				}
+				if !entry.wantExist && !errors.Is(statErr, os.ErrNotExist) {
+					t.Fatalf("stale controller root %s remained: %v", entry.name, statErr)
+				}
+			}
+		})
+	}
+}

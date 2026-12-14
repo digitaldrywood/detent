@@ -649,7 +649,7 @@ func (s *Service) ignoredPaths(ctx context.Context, paths []string) map[string]b
 	}
 	checkCtx, cancel := context.WithTimeout(ctx, gitCheckTimeout)
 	defer cancel()
-	command := exec.CommandContext(checkCtx, "git", "check-ignore", "--stdin", "-z")
+	command := exec.CommandContext(checkCtx, "git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "check-ignore", "--stdin", "-z")
 	// The worktree is the working directory rather than a -C argument: every
 	// argument then being a literal is what makes it plain, here and to a
 	// scanner, that nothing a reader sent reaches the command line.

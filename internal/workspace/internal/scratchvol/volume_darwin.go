@@ -664,6 +664,40 @@ func HasVolume(root string) (bool, error) {
 	return overflow || len(mounts) > 0, err
 }
 
+func HasMountedVolume(root string) (bool, error) {
+	if strings.TrimSpace(root) == "" {
+		return false, nil
+	}
+	root, err := workpath.CanonicalExistingPath(root)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return true, err
+	}
+	rootInfo, err := os.Lstat(root)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return true, err
+	}
+	parentInfo, err := os.Lstat(filepath.Dir(root))
+	if err != nil {
+		return true, err
+	}
+	if rootStat, ok := rootInfo.Sys().(*syscall.Stat_t); ok {
+		if parentStat, ok := parentInfo.Sys().(*syscall.Stat_t); ok && rootStat.Dev != parentStat.Dev {
+			return true, nil
+		}
+	}
+	mounts, overflow, err := listMountsWithin(root, false)
+	if err != nil || overflow {
+		return true, err
+	}
+	return len(mounts) > 0, nil
+}
+
 type attachedEntity struct {
 	Device string `json:"dev-entry"`
 	Mount  string `json:"mount-point"`
