@@ -71,7 +71,7 @@ func (s *Service) StoreObservation(ctx context.Context, writer tenantstore.Write
 	if !supportsLifecycle && !report.Supported {
 		return nil
 	}
-	return s.reconcileTarget(ctx, writer, identity, state, *report, now, supportsLifecycle, releasePublished)
+	return s.reconcileTarget(ctx, writer, identity, state, *report, now, lifecycle, releasePublished)
 }
 
 func carryValidReceipt(report *runnerauth.UpdateObservation, stored *runnerauth.UpdateObservation) *runnerauth.UpdateReceipt {
@@ -86,7 +86,8 @@ func carryValidReceipt(report *runnerauth.UpdateObservation, stored *runnerauth.
 	return stored.Receipt
 }
 
-func (s *Service) reconcileTarget(ctx context.Context, writer tenantstore.Writer, identity runnerstore.Identity, state runnerstore.UpdateState, report runnerauth.UpdateObservation, now time.Time, lifecycle bool, published bool) error {
+func (s *Service) reconcileTarget(ctx context.Context, writer tenantstore.Writer, identity runnerstore.Identity, state runnerstore.UpdateState, report runnerauth.UpdateObservation, now time.Time, lifecycle *runnerauth.Lifecycle, published bool) error {
+	supportsLifecycle := lifecycle != nil && lifecycle.MatchesBuild(report.Running)
 	policy, err := readTargetPolicy(ctx, writer, identity.RunnerID)
 	if err != nil {
 		return err
@@ -121,19 +122,19 @@ func (s *Service) reconcileTarget(ctx context.Context, writer tenantstore.Writer
 	current := state.Desired
 	if current != nil {
 		sameTarget := current.Version == strings.TrimPrefix(version, "v")
-		active := activeInstall(*current, report.Receipt)
+		active := activeInstall(*current, report.Receipt, lifecycle, report.Running)
 		if sameTarget && active {
 			return nil
 		}
 		if !state.DesiredAutomatic && sameTarget {
 			return s.reconcilePendingSelection(ctx, writer, identity, state, report, now, lifecycle, version, held)
 		}
-		staleBuild := !active && (lifecycle || strings.TrimPrefix(report.Running.Version, "v") != current.Version) && sameTarget && current.ExpectedBuildRevision != report.Revision
+		staleBuild := !active && (supportsLifecycle || strings.TrimPrefix(report.Running.Version, "v") != current.Version) && sameTarget && current.ExpectedBuildRevision != report.Revision
 		staleRefusal := repair && current.ExpectedBuildRevision != report.Revision && report.Receipt != nil && report.Receipt.Request.Matches(*current) && report.Receipt.Status == "refused"
 		if sameTarget && !staleRefusal && !staleBuild {
 			return nil
 		}
-		if !held && !staleBuild && !superseded(*current, report.Receipt, version) {
+		if !held && !staleBuild && !superseded(*current, report.Receipt, lifecycle, report.Running, version) {
 			return s.reconcilePendingSelection(ctx, writer, identity, state, report, now, lifecycle, version, held)
 		}
 	}
@@ -148,11 +149,11 @@ func (s *Service) reconcileTarget(ctx context.Context, writer tenantstore.Writer
 	if urgentAllowed && !held {
 		comparison, err := update.CompareVersions(urgent.Request.Version, report.Running.Version)
 		urgentOlderThanTarget, targetErr := update.CompareVersions(urgent.Request.Version, version)
-		if err == nil && comparison > 0 && (targetErr != nil || urgentOlderThanTarget >= 0 || !superseded(*urgent.Request, report.Receipt, version)) {
+		if err == nil && comparison > 0 && (targetErr != nil || urgentOlderThanTarget >= 0 || !superseded(*urgent.Request, report.Receipt, lifecycle, report.Running, version)) {
 			return nil
 		}
 	}
-	request := runnerauth.UpdateRequest{ID: hubapi.NewID("update"), RequestedAt: canonicalTime(now), Service: "detent", Version: strings.TrimPrefix(version, "v"), Release: true, FromRelease: true, FollowHub: !lifecycle && !held, ExpectedBuildRevision: report.Revision}
+	request := runnerauth.UpdateRequest{ID: hubapi.NewID("update"), RequestedAt: canonicalTime(now), Service: "detent", Version: strings.TrimPrefix(version, "v"), Release: true, FromRelease: true, FollowHub: !supportsLifecycle && !held, ExpectedBuildRevision: report.Revision}
 	if err := request.Validate(); err != nil {
 		return hubapi.PublicInvalid("The current runner update request is invalid")
 	}
@@ -177,12 +178,16 @@ func (s *Service) reconcileTarget(ctx context.Context, writer tenantstore.Writer
 	return writer.SetRunnerUpdateDesired(ctx, identity.RunnerID, identity.Revision, requestID)
 }
 
-func (s *Service) reconcilePendingSelection(ctx context.Context, writer tenantstore.Writer, identity runnerstore.Identity, state runnerstore.UpdateState, report runnerauth.UpdateObservation, now time.Time, lifecycle bool, target string, held bool) error {
+func (s *Service) reconcilePendingSelection(ctx context.Context, writer tenantstore.Writer, identity runnerstore.Identity, state runnerstore.UpdateState, report runnerauth.UpdateObservation, now time.Time, lifecycle *runnerauth.Lifecycle, target string, held bool) error {
+	supportsLifecycle := lifecycle != nil && lifecycle.MatchesBuild(report.Running)
 	current := state.Desired
 	if current == nil || state.DesiredAutomatic {
 		return nil
 	}
 	if current.ExpectedBuildRevision == report.Revision {
+		return nil
+	}
+	if activeInstall(*current, report.Receipt, lifecycle, report.Running) {
 		return nil
 	}
 	sameVersion := strings.TrimPrefix(report.Running.Version, "v") == strings.TrimPrefix(current.Version, "v")
@@ -191,7 +196,7 @@ func (s *Service) reconcilePendingSelection(ctx context.Context, writer tenantst
 	if report.Receipt != nil && report.Receipt.Request.Matches(*current) && !staleRefusal {
 		return nil
 	}
-	if sameVersion && !lifecycle && !repair {
+	if sameVersion && !supportsLifecycle && !repair {
 		return nil
 	}
 	allowed, err := offerAllowedForTarget(ctx, writer, current, target, held)

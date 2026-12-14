@@ -44,6 +44,7 @@ func (s *Store) RunnerUpdateState(ctx context.Context, runnerID string) (runners
  LEFT JOIN runner_update_targets t ON t.organization_id=desired.organization_id AND t.runner_id=desired.runner_id
  LEFT JOIN runner_update_observations b ON b.organization_id=desired.organization_id AND b.runner_id=desired.runner_id
  LEFT JOIN runner_update_receipts rec ON rec.organization_id=desired.organization_id AND rec.runner_id=desired.runner_id
+ LEFT JOIN runner_lifecycle l ON l.organization_id=desired.organization_id AND l.runner_id=desired.runner_id
  WHERE desired.organization_id=$1 AND desired.runner_id=$2 AND `+currentHoldOfferSQL+` AND `+currentAutomaticOfferSQL, s.organization, runnerID).Scan(&desiredID, &state.DesiredAutomatic)
 	if err == nil {
 		record, err := s.runnerUpdateRequest(ctx, desiredID)

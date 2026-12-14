@@ -90,7 +90,7 @@ func automaticOfferRetained(state runnerstore.UpdateState, receipt *runnerauth.U
 		return false
 	}
 	comparison, err := update.CompareVersions(state.Desired.Version, target)
-	return err == nil && comparison < 0 && !superseded(*state.Desired, receipt, target)
+	return err == nil && comparison < 0 && !superseded(*state.Desired, receipt, nil, runnerauth.BuildEvidence{}, target)
 }
 
 func ApplyAvailableRouting(ctx context.Context, reader tenantstore.Reader, runner *runnerauth.Runner, state runnerstore.UpdateState, urgent runnerstore.UrgentUpdate, version, hubVersion string) error {

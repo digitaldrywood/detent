@@ -95,18 +95,28 @@ func ValidateObservation(report *runnerauth.UpdateObservation, protocol int, ver
 	return nil
 }
 
-func activeInstall(current runnerauth.UpdateRequest, receipt *runnerauth.UpdateReceipt) bool {
-	if receipt == nil || !receipt.Request.Matches(current) {
+func activeLifecycleInstall(current runnerauth.UpdateRequest, lifecycle *runnerauth.Lifecycle, running runnerauth.BuildEvidence) bool {
+	if lifecycle == nil || !lifecycle.MatchesBuild(running) {
 		return false
 	}
-	if receipt.ExecutionReady() || receipt.Status == "applied" && receipt.Running != nil && receipt.Applied != nil && receipt.Running.Matches(*receipt.Applied) {
+	if lifecycle.State != runnerauth.LifecycleDraining && lifecycle.State != runnerauth.LifecycleUpdating {
 		return false
 	}
-	return !slices.Contains([]string{"running", "refused", "uncertain"}, receipt.Status)
+	return lifecycle.TargetVersion != "" && strings.TrimPrefix(lifecycle.TargetVersion, "v") == strings.TrimPrefix(current.Version, "v")
 }
 
-func superseded(current runnerauth.UpdateRequest, receipt *runnerauth.UpdateReceipt, target string) bool {
-	if activeInstall(current, receipt) {
+func activeInstall(current runnerauth.UpdateRequest, receipt *runnerauth.UpdateReceipt, lifecycle *runnerauth.Lifecycle, running runnerauth.BuildEvidence) bool {
+	if receipt != nil && receipt.Request.Matches(current) {
+		if receipt.ExecutionReady() || receipt.Status == "applied" && receipt.Running != nil && receipt.Applied != nil && receipt.Running.Matches(*receipt.Applied) {
+			return false
+		}
+		return !slices.Contains([]string{"running", "refused", "uncertain"}, receipt.Status)
+	}
+	return activeLifecycleInstall(current, lifecycle, running)
+}
+
+func superseded(current runnerauth.UpdateRequest, receipt *runnerauth.UpdateReceipt, lifecycle *runnerauth.Lifecycle, running runnerauth.BuildEvidence, target string) bool {
+	if activeInstall(current, receipt, lifecycle, running) {
 		return false
 	}
 	reported := receipt != nil && receipt.Request.Matches(current)

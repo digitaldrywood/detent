@@ -632,6 +632,113 @@ func TestRunnerUpdateStaleExpectedRevisionReconciliation(t *testing.T) {
 				requireNativeError(t, performHubAPIRequest(t, f.h, http.MethodPost, f.path+"/apply", f.admin.Token, staleWrite), http.StatusConflict, "revision_conflict")
 			})
 		}
+
+		for _, test := range []struct {
+			name   string
+			manual bool
+		}{
+			{name: "authorized lifecycle drain automatic offer", manual: false},
+			{name: "authorized lifecycle drain operator apply", manual: true},
+		} {
+			t.Run(test.name, func(t *testing.T) {
+				clock := hubtest.NewClock(now)
+				f := newUpdateHTTPFixture(t, clock)
+				f.service.deps.Version = "v0.173.1"
+				lifecyclePath := strings.TrimSuffix(f.path, "/update") + "/lifecycle"
+				build := runnerauth.BuildEvidence{
+					Version: "0.173.0", Commit: strings.Repeat("a", 40), Source: "release",
+					SHA256: strings.Repeat("b", 64), OS: "linux", Architecture: "amd64",
+					VerifiedRelease: true, ObservedAt: now,
+				}
+				lifecycle := runnerauth.LifecycleReport{
+					ProcessID: "proc-drain", Sequence: 1, State: runnerauth.LifecycleStarting,
+					Version: build.Version, BuildRevision: build.Commit,
+				}
+				requireNativeStatus(t, performHubAPIRequest(t, f.h, http.MethodPost, lifecyclePath, f.actor.Token, runnerauth.LifecycleCommand{LifecycleReport: lifecycle}), http.StatusNoContent)
+				lifecycle.Sequence, lifecycle.State = 2, runnerauth.LifecycleReady
+				requireNativeStatus(t, performHubAPIRequest(t, f.h, http.MethodPost, lifecyclePath, f.actor.Token, runnerauth.LifecycleCommand{LifecycleReport: lifecycle}), http.StatusNoContent)
+
+				initial := &runnerauth.UpdateObservation{
+					Discovery: "available", Protocol: 1, Service: "detent", Supported: true,
+					AvailableVersion: "0.173.1", AvailableObservedAt: now,
+					Pending: true, Running: build, ObservedAt: now,
+				}
+				initial.Revision = initial.BuildRevision()
+				if test.manual {
+					f.observe(t, initial)
+					before := readView(t, f)
+					applyReq := Change{
+						ExpectedRevision:      before.Revision,
+						ExpectedBuildRevision: initial.Revision,
+						Service:               "detent",
+						Version:               "0.173.1",
+						Release:               true,
+						Confirm:               true,
+						IdempotencyKey:        "lifecycle-drain-manual",
+					}
+					requireNativeStatus(t, performHubAPIRequest(t, f.h, http.MethodPost, f.path+"/apply", f.admin.Token, applyReq), http.StatusAccepted)
+				} else {
+					observePublished(t, f, initial)
+				}
+
+				firstView := readView(t, f)
+				if firstView.Desired == nil || firstView.Desired.Version != "0.173.1" || firstView.Desired.ExpectedBuildRevision != initial.Revision {
+					t.Fatalf("missing initial desired offer: %+v", firstView)
+				}
+				owner := *firstView.Desired
+
+				lifecycle.Sequence, lifecycle.State, lifecycle.TargetVersion = 3, runnerauth.LifecycleDraining, "0.173.1"
+				requireNativeStatus(t, performHubAPIRequest(t, f.h, http.MethodPost, lifecyclePath, f.actor.Token, runnerauth.LifecycleCommand{
+					LifecycleReport: lifecycle,
+					UpdateRequestID: owner.ID,
+				}), http.StatusNoContent)
+
+				for attempt := range 2 {
+					at := now.Add(time.Duration(attempt+1) * 10 * time.Second)
+					clock.Set(at)
+					nextBuild := build
+					nextBuild.ObservedAt = at
+					newer := &runnerauth.UpdateObservation{
+						Discovery: "available", Protocol: 1, Service: "detent", Supported: true,
+						AvailableVersion: "0.173.1", AvailableObservedAt: at,
+						Pending: false, Running: nextBuild, ObservedAt: at,
+					}
+					newer.Revision = newer.BuildRevision()
+					if newer.Revision == initial.Revision {
+						t.Fatal("changed observation during drain must change build revision")
+					}
+					observePublished(t, f, newer)
+
+					view := readView(t, f)
+					if view.Desired == nil || !view.Desired.Matches(owner) {
+						t.Fatalf("attempt %d: authorized lifecycle drain lost its owner: got=%+v want=%+v", attempt, view.Desired, owner)
+					}
+					if view.Revision != firstView.Revision || view.Observation == nil || view.Observation.Revision != newer.Revision {
+						t.Fatalf("attempt %d: unexpected draining view = %+v", attempt, view)
+					}
+				}
+
+				staleWrite := Change{
+					ExpectedRevision:      firstView.Revision,
+					ExpectedBuildRevision: initial.Revision,
+					Service:               "detent",
+					Version:               "0.173.1",
+					Release:               true,
+					Confirm:               true,
+					IdempotencyKey:        "lifecycle-drain-stale-write",
+				}
+				failure := requireNativeError(t, performHubAPIRequest(t, f.h, http.MethodPost, f.path+"/apply", f.admin.Token, staleWrite), http.StatusConflict, "revision_conflict")
+				if failure.CurrentRevision != tracker.Revision(firstView.Revision) {
+					t.Fatalf("stale write conflict revision = %d, want %d", failure.CurrentRevision, firstView.Revision)
+				}
+
+				lifecycle.Sequence, lifecycle.State = 4, runnerauth.LifecycleUpdating
+				requireNativeStatus(t, performHubAPIRequest(t, f.h, http.MethodPost, lifecyclePath, f.actor.Token, runnerauth.LifecycleCommand{
+					LifecycleReport: lifecycle,
+					UpdateRequestID: owner.ID,
+				}), http.StatusNoContent)
+			})
+		}
 	})
 
 	t.Run("same-version repair refusal reconciliation preserved", func(t *testing.T) {

@@ -15,7 +15,9 @@ const currentAutomaticOfferSQL = `(d.automatic_offer_slot IS NULL
  AND d.automatic_runner_revision=CASE WHEN COALESCE(o.version,'')='' THEN COALESCE(t.revision,0) ELSE 0 END
  AND (d.expected_build_revision=b.revision
   OR (d.follow_hub AND b.running_version=d.version AND b.running_verified_release)
-  OR (rec.request_id=d.request_id AND (rec.status IN ('draining','applying','restart_requested') OR (rec.status='applied' AND NOT rec.execution_artifact))))
+  OR (rec.request_id=d.request_id AND (rec.status IN ('draining','applying','restart_requested') OR (rec.status='applied' AND NOT rec.execution_artifact)))
+  OR (rec.request_id IS DISTINCT FROM d.request_id AND l.state IN ('draining','updating') AND l.target_version=d.version AND l.version=ltrim(b.running_version,'v') AND l.build_revision=b.running_commit
+   AND NOT (SELECT ` + releasePausedSQL + ` FROM (VALUES (d.organization_id,d.version,COALESCE(o.revision,0))) candidate(organization_id,version,revision))))
  AND NOT d.automatic_offer_withdrawn))`
 
 func (s *Store) EnsureAutomaticRunnerOffer(ctx context.Context, record runnerstore.UpdateRequestRecord, policy runnerstore.AutomaticOfferPolicy) (string, error) {

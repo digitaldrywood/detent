@@ -151,7 +151,16 @@ func (s *Service) authorizeLifecycleUpdate(ctx context.Context, w tenantstore.Wr
 		return runnerstore.Rollout{}, runnerstore.LifecycleUpdateNotOffered, nil
 	}
 	if !runner.UpdateRequest.Urgent && (state.Observation == nil || runner.UpdateRequest.ExpectedBuildRevision != state.Observation.Revision) {
-		return runnerstore.Rollout{}, runnerstore.LifecycleRunningBuildChanged, nil
+		var lifecycle *runnerauth.Lifecycle
+		if owner, ok := w.(runnerstore.LifecycleReader); ok {
+			lifecycle, err = owner.RunnerLifecycle(ctx, id)
+			if err != nil && !errors.Is(err, corestore.ErrNotFound) {
+				return runnerstore.Rollout{}, "", err
+			}
+		}
+		if report.State != runnerauth.LifecycleUpdating || state.Observation == nil || !activeInstall(*runner.UpdateRequest, state.Observation.Receipt, lifecycle, state.Observation.Running) {
+			return runnerstore.Rollout{}, runnerstore.LifecycleRunningBuildChanged, nil
+		}
 	}
 	policy, err := readTargetPolicy(ctx, w, "")
 	return runnerstore.Rollout{RequestID: runner.UpdateRequest.ID, Version: runner.UpdateRequest.Version, OrganizationRevision: policy.organization.Revision}, "", err
