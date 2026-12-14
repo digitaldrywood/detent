@@ -16,7 +16,6 @@ import (
 
 	"github.com/labstack/echo/v4"
 
-	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/hubserver/githubcontract"
 	"github.com/digitaldrywood/detent/internal/hubserver/githuboutbound"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
@@ -228,7 +227,7 @@ func (s *Service) Apply(ctx context.Context, scope Integration, row projectstore
 	if err != nil && !missing {
 		return err
 	}
-	unlinkedRestrictiveScheduled := missing && row.EventType == "issues" && isScheduledReportBody(source.Body) && isRestrictiveScheduledWebhook(row.Action, source, payload)
+	unlinkedRestrictiveScheduled := missing && row.EventType == "issues" && isScheduledReportWebhook(source.Body, payload) && isRestrictiveScheduledWebhook(row.Action, source, payload)
 	if missing && (row.EventType != "issues" || row.Action != "opened") && !unlinkedRestrictiveScheduled {
 		return nil
 	}
@@ -279,6 +278,13 @@ func (s *Service) Apply(ctx context.Context, scope Integration, row projectstore
 	return err
 }
 
+func isScheduledReportWebhook(body string, payload Payload) bool {
+	if isScheduledReportBody(body) {
+		return true
+	}
+	return payload.Changes != nil && payload.Changes.Body != nil && isScheduledReportBody(payload.Changes.Body.From)
+}
+
 func isScheduledReportBody(body string) bool {
 	origin, ok := issueorigin.Parse(body)
 	return ok && origin.Kind == "doctor" && origin.Instance == "github-actions"
@@ -286,15 +292,13 @@ func isScheduledReportBody(body string) bool {
 
 func isRestrictiveScheduledWebhook(action string, source normalizedIssue, payload Payload) bool {
 	switch action {
-	case "unlabeled", "closed":
+	case "unlabeled", "closed", "edited":
 		return true
 	case "labeled":
 		if payload.Label != nil && payload.Label.Name != nil && strings.EqualFold(strings.TrimSpace(*payload.Label.Name), "requires-human-review") {
 			return true
 		}
 		return hasLabelFold(source.Labels, "requires-human-review")
-	case "edited":
-		return connector.DispatchOptOut(source.Body) || hasLabelFold(source.Labels, "requires-human-review")
 	default:
 		return false
 	}

@@ -13,16 +13,25 @@ import (
 )
 
 type Payload struct {
-	Sender      *Actor       `json:"sender"`
-	Comment     *Comment     `json:"comment"`
-	Repository  *Repository  `json:"repository"`
-	Issue       *Issue       `json:"issue"`
-	Label       *Label       `json:"label"`
-	PullRequest *PullRequest `json:"pull_request"`
-	Review      *Review      `json:"review"`
-	CheckRun    *Check       `json:"check_run"`
-	CheckSuite  *Check       `json:"check_suite"`
-	SHA         *string      `json:"sha"`
+	Sender      *Actor        `json:"sender"`
+	Comment     *Comment      `json:"comment"`
+	Repository  *Repository   `json:"repository"`
+	Issue       *Issue        `json:"issue"`
+	Changes     *IssueChanges `json:"changes"`
+	Label       *Label        `json:"label"`
+	PullRequest *PullRequest  `json:"pull_request"`
+	Review      *Review       `json:"review"`
+	CheckRun    *Check        `json:"check_run"`
+	CheckSuite  *Check        `json:"check_suite"`
+	SHA         *string       `json:"sha"`
+}
+
+type IssueChanges struct {
+	Body *StringChange `json:"body"`
+}
+
+type StringChange struct {
+	From string `json:"from"`
 }
 
 type Repository struct {
