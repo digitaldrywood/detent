@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -307,7 +308,11 @@ func superviseControllers(ctx context.Context, cfg BootConfig) (runErr error) {
 	if cfg.serviceStdout != nil {
 		stdout, stderr = cfg.serviceStdout, cfg.serviceStderr
 	}
-	return runControllerSupervisor(runCtx, cfg.Shutdown, binary, os.Args[1:], stdout, stderr, &target, controllerSupervisorConfig{restart: cfg.Restart})
+	workersRoot := filepath.Join(filepath.Dir(runtimeUpdateStatePath(cfg)), "workers")
+	if err := pruneStaleControllerArtifactRoots(workersRoot, os.Getpid(), controllerProcessAlive); err != nil {
+		slog.Warn("prune stale controller execution caches", "error", err)
+	}
+	return runControllerSupervisor(runCtx, cfg.Shutdown, binary, os.Args[1:], stdout, stderr, &target, controllerSupervisorConfig{restart: cfg.Restart, workersRoot: workersRoot})
 }
 
 func controllerProxy(settings controllerSettings, target *atomic.Pointer[url.URL], transport http.RoundTripper) http.Handler {
@@ -334,6 +339,7 @@ type controllerSupervisorConfig struct {
 	start          controllerStarter
 	startupContext func(context.Context, time.Duration) (context.Context, context.CancelFunc)
 	restart        *RestartRequest
+	workersRoot    string
 }
 
 func runControllerSupervisor(ctx context.Context, shutdown *ShutdownController, binary string, args []string, stdout, stderr io.Writer, target *atomic.Pointer[url.URL], cfg controllerSupervisorConfig) error {
@@ -366,6 +372,11 @@ func runControllerSupervisor(ctx context.Context, shutdown *ShutdownController, 
 			err := process.cmd.Wait()
 			process.peer.Close()
 			err = errors.Join(err, process.input.Close(), process.output.Close())
+			if cfg.workersRoot != "" && process.cmd != nil && process.cmd.Process != nil && process.cmd.Process.Pid > 0 {
+				if removeErr := os.RemoveAll(filepath.Join(cfg.workersRoot, fmt.Sprintf("controller-%d", process.cmd.Process.Pid))); removeErr != nil {
+					slog.Warn("remove exited controller execution cache", "pid", process.cmd.Process.Pid, "error", removeErr)
+				}
+			}
 			select {
 			case events <- controllerEvent{process: process, method: "exit", err: err}:
 			case <-runCtx.Done():

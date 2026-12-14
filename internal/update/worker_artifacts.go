@@ -147,7 +147,9 @@ func (a *WorkerArtifacts) prepareVersion(ctx context.Context, version string, pr
 	if err := os.MkdirAll(a.root, 0o700); err != nil {
 		return nil, fmt.Errorf("create worker artifact cache: %w", err)
 	}
-	discardUpdateError(a.pruneStagingLocked())
+	if err := a.pruneStagingLocked(); err != nil {
+		return nil, fmt.Errorf("prune worker staging artifacts: %w", err)
+	}
 	service := *a.service
 	assets, err := SelectReleaseAssets(release, service.cfg.GOOS, service.cfg.GOARCH)
 	if err != nil {

@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -963,4 +964,30 @@ func TestWorkerArtifactsPrunesAbandonedStaging(t *testing.T) {
 			}
 		})
 	}
+	t.Run("prepare propagates staging prune failure", func(t *testing.T) {
+		t.Parallel()
+		if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+			t.Skip("requires non-root Unix permissions")
+		}
+		a, _, publish := workerArtifactFixture(t)
+		publish("1.0.0")
+		locked := filepath.Join(a.root, ".install-locked")
+		if err := os.MkdirAll(locked, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(locked, "detent"), []byte("payload"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(locked, 0o500); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if err := os.Chmod(locked, 0o700); err != nil && !errors.Is(err, os.ErrNotExist) {
+				t.Error(err)
+			}
+		})
+		if _, err := a.Acquire(t.Context(), nil); err == nil || !strings.Contains(err.Error(), "prune worker staging artifacts") {
+			t.Fatalf("Acquire() error = %v, want staging prune error", err)
+		}
+	})
 }
