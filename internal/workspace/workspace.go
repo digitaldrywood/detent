@@ -313,6 +313,7 @@ type LocalGit struct {
 	retentionCursorMu            sync.Mutex
 	attemptCheckoutCursor        string
 	attemptExecCursor            string
+	gitMaintenance               gitMaintenanceState
 	reworkAfterResetHook         func(context.Context) error
 	reworkBeforeBranchUpdateHook func(context.Context) error
 	reworkAfterRebaseHook        func(context.Context) error

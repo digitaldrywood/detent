@@ -273,6 +273,7 @@ func (l *LocalGit) SweepRetention(ctx context.Context, request RetentionRequest)
 		)
 	}
 	recordError(l.sweepLanding(ctx, root, request, &totals.Landing))
+	recordError(l.maintainSourceRepo(ctx, request.Now))
 	l.logger.Info("workspace retention sweep", "workdir", l.root, "totals", totals, "errors", len(failures))
 	return totals, errors.Join(failures...)
 }
