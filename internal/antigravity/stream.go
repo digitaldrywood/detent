@@ -39,9 +39,16 @@ type stepUpdate struct {
 }
 
 type result struct {
-	ConversationID string `json:"conversation_id"`
-	Status         string `json:"status"`
-	Error          string `json:"error"`
+	ConversationID string         `json:"conversation_id"`
+	Status         string         `json:"status"`
+	Error          string         `json:"error"`
+	Response       string         `json:"response"`
+	DeniedActions  []deniedAction `json:"denied_actions"`
+}
+
+type deniedAction struct {
+	Action      string `json:"action"`
+	DisplayName string `json:"display_name"`
 }
 
 type usage struct {
@@ -52,17 +59,18 @@ type usage struct {
 }
 
 type turnState struct {
-	lifetime      *sessiontimeout.Session
-	req           runner.AgentTurnRequest
-	emit          runner.AgentUpdateHandler
-	provider      string
-	effort        string
-	sessionID     string
-	turns         int
-	tokens        runner.AgentTokenCounts
-	toolsStarted  map[int]bool
-	usageCounted  map[int]bool
-	promptWritten bool
+	lifetime       *sessiontimeout.Session
+	req            runner.AgentTurnRequest
+	emit           runner.AgentUpdateHandler
+	provider       string
+	effort         string
+	sessionID      string
+	turns          int
+	tokens         runner.AgentTokenCounts
+	toolsStarted   map[int]bool
+	usageCounted   map[int]bool
+	promptWritten  bool
+	messageEmitted bool
 }
 
 func (s *turnState) result() runner.AgentTurnResult {
@@ -180,6 +188,18 @@ func (b *AgentBackend) exchange(ctx context.Context, records <-chan scanResult, 
 				if r.Result.ConversationID != "" && r.Result.ConversationID != s.sessionID {
 					return &infrastructureError{err: errors.New("antigravity result belongs to a different conversation")}
 				}
+				if !s.messageEmitted {
+					if r.Result.Response != "" {
+						if err := s.update(runner.AgentUpdate{Type: runner.AgentUpdateMessageDelta, Delta: r.Result.Response}); err != nil {
+							return err
+						}
+					} else if len(r.Result.DeniedActions) > 0 {
+						return &infrastructureError{
+							err:      fmt.Errorf("antigravity turn produced no output after denied actions: %s", formatDeniedActions(r.Result.DeniedActions)),
+							provider: true,
+						}
+					}
+				}
 				return nil
 			}
 		}
@@ -203,11 +223,13 @@ func (s *turnState) step(u stepUpdate) error {
 	switch u.StepType {
 	case "agent_response":
 		if u.TextDelta != "" {
+			s.messageEmitted = true
 			if err := s.update(runner.AgentUpdate{Type: runner.AgentUpdateMessageDelta, ItemID: itemID, Delta: u.TextDelta}); err != nil {
 				return err
 			}
 		}
 	case "tool":
+		s.messageEmitted = false
 		if s.toolsStarted == nil {
 			s.toolsStarted = make(map[int]bool)
 		}
@@ -274,4 +296,21 @@ func (s *turnState) reportUsage(u usage) error {
 
 func isEmptyConversationIDMessage(message string) bool {
 	return strings.Contains(strings.ToLower(message), "empty conversation id")
+}
+
+func formatDeniedActions(actions []deniedAction) string {
+	names := make([]string, 0, len(actions))
+	for _, action := range actions {
+		name := strings.TrimSpace(action.Action)
+		if name == "" {
+			name = strings.TrimSpace(action.DisplayName)
+		}
+		if name != "" {
+			names = append(names, name)
+		}
+	}
+	if len(names) == 0 {
+		return "unknown"
+	}
+	return strings.Join(names, ", ")
 }

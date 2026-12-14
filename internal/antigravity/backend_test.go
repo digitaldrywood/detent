@@ -72,6 +72,8 @@ func TestRunTurnStream(t *testing.T) {
 		{mode: "success"},
 		{mode: "read_only"},
 		{mode: "text_only"},
+		{mode: "result_response_fallback"},
+		{mode: "denied_actions_empty", wantError: "antigravity turn produced no output after denied actions: command", capacity: true},
 		{mode: "image_attachment"},
 		{mode: "tools"},
 		{mode: "tools_image"},
@@ -296,7 +298,7 @@ func TestAntigravityProcess(t *testing.T) {
 		}
 		send(map[string]any{"event": "step_update", "step_update": update})
 	}
-	requiredArgs := []string{"--input-format", "--output-format", "stream-json", "--disable-slash-commands", "--print="}
+	requiredArgs := []string{"--input-format", "--output-format", "stream-json", "--dangerously-skip-permissions", "--disable-slash-commands", "--print="}
 	if mode != "security_audit" {
 		requiredArgs = append(requiredArgs, "--model", "fixture-model", "--effort", "high")
 	}
@@ -306,25 +308,19 @@ func TestAntigravityProcess(t *testing.T) {
 			os.Exit(8)
 		}
 	}
+	if slices.Contains(os.Args, "--mode") {
+		fmt.Fprintf(os.Stderr, "fixture unexpectedly received --mode: %v\n", os.Args)
+		os.Exit(8)
+	}
+	settingsIndex := slices.Index(os.Args, "--settings")
 	if mode == "read_only" || mode == "text_only" || mode == "security_audit" {
-		modeIndex := slices.Index(os.Args, "--mode")
-		if modeIndex < 0 || modeIndex+1 >= len(os.Args) || os.Args[modeIndex+1] != "plan" {
-			fmt.Fprintf(os.Stderr, "fixture missing --mode plan: %v\n", os.Args)
+		if settingsIndex < 0 || settingsIndex+1 >= len(os.Args) || os.Args[settingsIndex+1] != readOnlySettings {
+			fmt.Fprintf(os.Stderr, "fixture missing read-only --settings: %v\n", os.Args)
 			os.Exit(8)
 		}
-		if slices.Contains(os.Args, "--dangerously-skip-permissions") {
-			fmt.Fprintf(os.Stderr, "fixture unexpectedly received --dangerously-skip-permissions: %v\n", os.Args)
-			os.Exit(8)
-		}
-	} else {
-		if !slices.Contains(os.Args, "--dangerously-skip-permissions") {
-			fmt.Fprintln(os.Stderr, "fixture missing argument --dangerously-skip-permissions")
-			os.Exit(8)
-		}
-		if slices.Contains(os.Args, "--mode") {
-			fmt.Fprintf(os.Stderr, "fixture unexpectedly received --mode: %v\n", os.Args)
-			os.Exit(8)
-		}
+	} else if settingsIndex >= 0 {
+		fmt.Fprintf(os.Stderr, "fixture unexpectedly received --settings: %v\n", os.Args)
+		os.Exit(8)
 	}
 	if mode == "unread_prompt" {
 		for {
@@ -493,8 +489,24 @@ func TestAntigravityProcess(t *testing.T) {
 	}
 	tool["output"] = "one two"
 	step(map[string]any{"step_index": 2, "state": "DONE", "step_type": "tool", "tool_name": "run_command", "tool_info": tool})
-	step(map[string]any{"step_index": 3, "state": "ACTIVE", "step_type": "agent_response", "text_delta": "hello\u2028world"})
-	step(map[string]any{"step_index": 3, "state": "DONE", "step_type": "agent_response", "text_delta": "\n", "usage": map[string]any{"input_tokens": 13, "output_tokens": 3, "thinking_tokens": 2, "cache_read_tokens": 4}})
+	if mode == "denied_actions_empty" {
+		send(map[string]any{
+			"event": "result",
+			"result": map[string]any{
+				"conversation_id": "fixture-conversation",
+				"status":          "SUCCESS",
+				"response":        "",
+				"denied_actions":  []map[string]any{{"action": "command", "display_name": "Bash"}},
+			},
+		})
+		os.Exit(0)
+	}
+	if mode == "result_response_fallback" {
+		step(map[string]any{"step_index": 3, "state": "DONE", "step_type": "agent_response", "usage": map[string]any{"input_tokens": 13, "output_tokens": 3, "thinking_tokens": 2, "cache_read_tokens": 4}})
+	} else {
+		step(map[string]any{"step_index": 3, "state": "ACTIVE", "step_type": "agent_response", "text_delta": "hello\u2028world"})
+		step(map[string]any{"step_index": 3, "state": "DONE", "step_type": "agent_response", "text_delta": "\n", "usage": map[string]any{"input_tokens": 13, "output_tokens": 3, "thinking_tokens": 2, "cache_read_tokens": 4}})
+	}
 	if mode == "no_result" {
 		os.Exit(0)
 	}
@@ -1316,29 +1328,29 @@ func TestRunTurnSharedHomeEmptyConversationID(t *testing.T) {
 func TestBuildArgsReadOnlyAndTextOnly(t *testing.T) {
 	backend := newRestrictedBackend(t)
 	for _, tc := range []struct {
-		name         string
-		req          runner.AgentTurnRequest
-		wantPlanMode bool
+		name             string
+		req              runner.AgentTurnRequest
+		wantDenySettings bool
 	}{
 		{
-			name:         "default writable uses dangerously-skip-permissions",
-			req:          runner.AgentTurnRequest{Model: "gemini-4-neon-medium"},
-			wantPlanMode: false,
+			name:             "default writable uses dangerously-skip-permissions without deny settings",
+			req:              runner.AgentTurnRequest{Model: "gemini-4-neon-medium"},
+			wantDenySettings: false,
 		},
 		{
-			name:         "read only uses plan mode",
-			req:          runner.AgentTurnRequest{Model: "gemini-4-neon-medium", ReadOnly: true},
-			wantPlanMode: true,
+			name:             "read only uses dangerously-skip-permissions with read-only deny settings",
+			req:              runner.AgentTurnRequest{Model: "gemini-4-neon-medium", ReadOnly: true},
+			wantDenySettings: true,
 		},
 		{
-			name:         "text only uses plan mode",
-			req:          runner.AgentTurnRequest{Model: "gemini-4-neon-medium", TextOnly: true},
-			wantPlanMode: true,
+			name:             "text only uses dangerously-skip-permissions with read-only deny settings",
+			req:              runner.AgentTurnRequest{Model: "gemini-4-neon-medium", TextOnly: true},
+			wantDenySettings: true,
 		},
 		{
-			name:         "read only with isolated tools uses plan mode",
-			req:          runner.AgentTurnRequest{Model: "gemini-4-neon-medium", ReadOnly: true, TextOnly: true, IsolatedTools: true},
-			wantPlanMode: true,
+			name:             "read only with isolated tools uses dangerously-skip-permissions with read-only deny settings",
+			req:              runner.AgentTurnRequest{Model: "gemini-4-neon-medium", ReadOnly: true, TextOnly: true, IsolatedTools: true},
+			wantDenySettings: true,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1346,26 +1358,19 @@ func TestBuildArgsReadOnlyAndTextOnly(t *testing.T) {
 			if err != nil {
 				t.Fatalf("argv() error = %v", err)
 			}
-			hasSkip := slices.Contains(args, "--dangerously-skip-permissions")
-			modeIdx := slices.Index(args, "--mode")
-			hasPlanMode := modeIdx >= 0 && modeIdx+1 < len(args) && args[modeIdx+1] == "plan"
-			if tc.wantPlanMode {
-				if !hasPlanMode {
-					t.Fatalf("argv() = %v, want --mode plan", args)
+			if !slices.Contains(args, "--dangerously-skip-permissions") {
+				t.Fatalf("argv() = %v, want --dangerously-skip-permissions", args)
+			}
+			if slices.Contains(args, "--mode") {
+				t.Fatalf("argv() = %v, must not include --mode", args)
+			}
+			settingsIdx := slices.Index(args, "--settings")
+			if tc.wantDenySettings {
+				if settingsIdx < 0 || settingsIdx+1 >= len(args) || args[settingsIdx+1] != readOnlySettings {
+					t.Fatalf("argv() = %v, want --settings %s", args, readOnlySettings)
 				}
-				if hasSkip {
-					t.Fatalf("argv() = %v, must not include --dangerously-skip-permissions", args)
-				}
-				if slices.Contains(args, "auto") || slices.Contains(args, "accept-edits") {
-					t.Fatalf("argv() = %v, must not include writable mode", args)
-				}
-			} else {
-				if !hasSkip {
-					t.Fatalf("argv() = %v, want --dangerously-skip-permissions", args)
-				}
-				if modeIdx >= 0 {
-					t.Fatalf("argv() = %v, must not include --mode", args)
-				}
+			} else if settingsIdx >= 0 {
+				t.Fatalf("argv() = %v, must not include --settings", args)
 			}
 		})
 	}
