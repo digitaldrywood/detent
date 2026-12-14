@@ -956,6 +956,7 @@ func (o *Orchestrator) markBackendCapacityProbeWithLease(ctx context.Context, st
 		return BackendOutage{}, false
 	}
 	if client := o.providerOutageClient(); client != nil && !isGitHubCapacityOutage(outage) {
+		requestStarted := o.clockNow()
 		writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 		response, err := client.MutateProviderOutage(writeCtx, o.cfg.Project.ID, tracker.ProviderOutageMutation{
 			Action:       "claim_probe",
@@ -975,8 +976,8 @@ func (o *Orchestrator) markBackendCapacityProbeWithLease(ctx context.Context, st
 			return BackendOutage{}, false
 		}
 		syncNow := o.clockNow()
-		state.recordProviderOutageClock(response.ServerTime, syncNow)
-		outage = backendOutageFromHub(*response.Outage, response.ServerTime, syncNow)
+		state.recordProviderOutageClock(response.ServerTime, requestStarted)
+		outage = backendOutageFromHub(*response.Outage, response.ServerTime, requestStarted)
 		state.BackendOutages[key] = outage
 		if !hubProbeGrantActive(*response.Outage, outage, issueID, leaseID, fencingToken, syncNow) {
 			return BackendOutage{}, false
@@ -1016,12 +1017,13 @@ func (o *Orchestrator) recordBackendCapacityProbeStarted(state *State, outage Ba
 	}
 }
 
-func findLeaseClaimedBackendOutage(outages map[string]BackendOutage, issueID string, leaseID string, fencingToken int64, now time.Time) (string, BackendOutage, bool) {
+func findLeaseClaimedBackendOutage(outages map[string]BackendOutage, issueID string, leaseID string, fencingToken int64, now time.Time) (string, BackendOutage, bool, bool) {
 	issueID = strings.TrimSpace(issueID)
 	leaseID = strings.TrimSpace(leaseID)
 	if leaseID == "" || fencingToken <= 0 {
-		return "", BackendOutage{}, false
+		return "", BackendOutage{}, false, false
 	}
+	matchedExpired := false
 	for _, key := range sortedKeys(outages) {
 		outage := outages[key]
 		if strings.TrimSpace(outage.ProbeLeaseID) != leaseID || outage.ProbeFencingToken != fencingToken {
@@ -1031,13 +1033,14 @@ func findLeaseClaimedBackendOutage(outages map[string]BackendOutage, issueID str
 			continue
 		}
 		if providerOutageFromBackend(outage).ProbeClaimActive(outage.evaluationTime(now)) {
-			return key, outage, true
+			return key, outage, true, false
 		}
+		matchedExpired = true
 	}
-	return "", BackendOutage{}, false
+	return "", BackendOutage{}, false, matchedExpired
 }
 
-func (o *Orchestrator) adoptLeaseClaimedBackendOutage(ctx context.Context, state *State, claim Claimed, issueID string, now time.Time) (string, BackendOutage, bool, bool) {
+func (o *Orchestrator) adoptLeaseClaimedBackendOutage(ctx context.Context, state *State, claim Claimed, issueID string) (string, BackendOutage, bool, bool) {
 	if state == nil {
 		return "", BackendOutage{}, false, false
 	}
@@ -1071,15 +1074,20 @@ func (o *Orchestrator) adoptLeaseClaimedBackendOutage(ctx context.Context, state
 	if o.providerOutageClient() == nil || leaseID == "" || claim.FencingToken <= 0 {
 		return "", BackendOutage{}, false, false
 	}
-	if key, outage, ok := findLeaseClaimedBackendOutage(state.BackendOutages, issueID, leaseID, claim.FencingToken, now); ok {
-		o.recordBackendCapacityProbeStarted(state, outage, issueID, now)
+	adoptNow := o.clockNow()
+	if key, outage, active, matchedExpired := findLeaseClaimedBackendOutage(state.BackendOutages, issueID, leaseID, claim.FencingToken, adoptNow); active {
+		o.recordBackendCapacityProbeStarted(state, outage, issueID, adoptNow)
 		return key, outage, true, false
+	} else if matchedExpired {
+		return "", BackendOutage{}, false, true
 	}
 	if !state.providerOutagesSynced && o.syncProviderOutagesFromHub(ctx, state) {
 		syncNow := o.clockNow()
-		if key, outage, ok := findLeaseClaimedBackendOutage(state.BackendOutages, issueID, leaseID, claim.FencingToken, syncNow); ok {
+		if key, outage, active, matchedExpired := findLeaseClaimedBackendOutage(state.BackendOutages, issueID, leaseID, claim.FencingToken, syncNow); active {
 			o.recordBackendCapacityProbeStarted(state, outage, issueID, syncNow)
 			return key, outage, true, false
+		} else if matchedExpired {
+			return "", BackendOutage{}, false, true
 		}
 	}
 	return "", BackendOutage{}, false, false

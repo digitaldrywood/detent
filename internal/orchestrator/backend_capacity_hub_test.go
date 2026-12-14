@@ -15,6 +15,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/providercapacity"
 	runpkg "github.com/digitaldrywood/detent/internal/runner"
+	"github.com/digitaldrywood/detent/internal/store"
 	"github.com/digitaldrywood/detent/internal/telemetry"
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workspace"
@@ -22,22 +23,23 @@ import (
 
 type memoryHubProviderOutageScheduling struct {
 	SchedulingSource
-	mu                 sync.Mutex
-	now                func() time.Time
-	outages            map[string]providercapacity.Outage
-	nextClaimSeq       int64
-	claimsByID         map[string]Claimed
-	onAdopt            func(issueID string)
-	releasedIDs        []string
-	onList             func() error
-	onReport           func(key string, mutation tracker.ProviderOutageMutation) error
-	reportNextProbeAt  func(now time.Time) time.Time
-	onClaimProbeCommit func()
-	claimProbeTTL      time.Duration
-	onObserve          func(key string, mutation tracker.ProviderOutageMutation) error
-	onRecover          func(key string, mutation tracker.ProviderOutageMutation) error
-	onClear            func(filter string) error
-	onCredentialChange func() error
+	mu                  sync.Mutex
+	now                 func() time.Time
+	outages             map[string]providercapacity.Outage
+	nextClaimSeq        int64
+	claimsByID          map[string]Claimed
+	onAdopt             func(issueID string)
+	releasedIDs         []string
+	onList              func() error
+	onReport            func(key string, mutation tracker.ProviderOutageMutation) error
+	reportNextProbeAt   func(now time.Time) time.Time
+	onClaimProbeCommit  func()
+	onClaimProbeDeliver func()
+	claimProbeTTL       time.Duration
+	onObserve           func(key string, mutation tracker.ProviderOutageMutation) error
+	onRecover           func(key string, mutation tracker.ProviderOutageMutation) error
+	onClear             func(filter string) error
+	onCredentialChange  func() error
 }
 
 func (m *memoryHubProviderOutageScheduling) HeartbeatInterval() time.Duration {
@@ -227,7 +229,11 @@ func (m *memoryHubProviderOutageScheduling) MutateProviderOutage(_ context.Conte
 		}
 		evaluatedAt := m.now()
 		claimed := outage.EvaluateProbe(evaluatedAt)
-		return tracker.ProviderOutageMutationResponse{Outage: &claimed, ServerTime: evaluatedAt}, nil
+		resp := tracker.ProviderOutageMutationResponse{Outage: &claimed, ServerTime: evaluatedAt}
+		if m.onClaimProbeDeliver != nil {
+			m.onClaimProbeDeliver()
+		}
+		return resp, nil
 	case "release_probe":
 		outage, ok := m.outages[key]
 		if !ok || !outage.ProbeClaimActive(now) {
@@ -891,6 +897,243 @@ func TestDispatchIssueHonorsRejectedProbeClaimAndNativeLeaseProbe(t *testing.T) 
 		replRunning.cancel()
 		<-replRunning.done
 	})
+
+	t.Run("cached matching-lease probe expiring during durable attempt startup refuses launch and lets replacement claim", func(t *testing.T) {
+		t.Parallel()
+
+		startAt := time.Date(2026, 12, 9, 8, 15, 0, 0, time.UTC)
+		hubSkew := 5 * time.Minute
+		hubStartAt := startAt.Add(hubSkew)
+		current := startAt
+		localClock := func() time.Time { return current }
+		hubClock := func() time.Time { return current.Add(hubSkew) }
+		scope := backendcapacity.Scope{BackendID: "codex", BackendKind: "codex", Provider: "openai"}
+		providerScope := providerScopeFromBackend(scope)
+		hubKey := providerScope.BackendID + "\x00" + providerScope.BackendKind + "\x00" + providerScope.Provider
+		issue1 := connector.Issue{ID: "issue-startup-expired", Identifier: "ISSUE-STARTUP-1", State: "Todo"}
+
+		activeProbe := providercapacity.Outage{
+			Scope:             providerScope,
+			Kind:              "http_503",
+			Reason:            "upstream 503",
+			DetectedAt:        hubStartAt.Add(-time.Minute),
+			LastObservedAt:    hubStartAt.Add(-time.Minute),
+			ResumeAt:          hubStartAt.Add(-10 * time.Second),
+			ProbeAttempts:     1,
+			ProbeClaimID:      "probe_startup_1",
+			ProbeIssueID:      issue1.ID,
+			ProbeRunnerID:     "runner-1",
+			ProbeLeaseID:      "lease-startup-1",
+			ProbeFencingToken: 41,
+			ProbeClaimedAt:    hubStartAt,
+			ProbeExpiresAt:    hubStartAt.Add(2 * time.Second),
+			UpdatedAt:         hubStartAt,
+		}.EvaluateProbe(hubStartAt)
+
+		hub := &memoryHubProviderOutageScheduling{
+			now: hubClock,
+			outages: map[string]providercapacity.Outage{
+				hubKey: activeProbe,
+			},
+			claimsByID: map[string]Claimed{
+				issue1.ID: {
+					Issue:        issue1,
+					ClaimedAt:    hubStartAt,
+					LeaseID:      "lease-startup-1",
+					FencingToken: 41,
+				},
+			},
+		}
+		attempts := &hookedWorkAttemptStore{
+			recordingWorkAttemptStore: &recordingWorkAttemptStore{},
+			onStart: func(attrs store.WorkAttemptStart) {
+				if attrs.IssueID == issue1.ID {
+					current = startAt.Add(3 * time.Second)
+				}
+			},
+		}
+		controller := backendCapacityTestController{scope: scope}
+		cfg := normalizeConfig(Config{ActiveStates: []string{"Todo", "In Progress"}, MaxConcurrentAgents: 2})
+
+		firstRunner := &probeLaunchCountingRunner{started: make(chan runpkg.RunRequest, 1), release: make(chan struct{})}
+		defer close(firstRunner.release)
+		firstDispatcher, err := New(cfg, Dependencies{
+			Connector:    &hubSchedulingConnector{},
+			Scheduling:   hub,
+			WorkAttempts: attempts,
+			Runner:       firstRunner,
+			Now:          localClock,
+		})
+		if err != nil {
+			t.Fatalf("New(firstDispatcher) error = %v", err)
+		}
+		firstDispatcher.capacityController = controller
+		firstState := newState(cfg)
+		firstDispatcher.refreshBackendCapacity(t.Context(), &firstState, startAt)
+
+		outcome := firstDispatcher.dispatchIssueWithGlobalGrant(t.Context(), &firstState, issue1, 1, startAt, "", false, false, nil, nil)
+		if outcome.reason != dispatchIssueFailureBackendCapacityPaused {
+			t.Fatalf("startup-expired cached lease probe dispatch reason = %q, want %q", outcome.reason, dispatchIssueFailureBackendCapacityPaused)
+		}
+		if firstRunner.starts.Load() != 0 || len(firstState.Running) != 0 {
+			t.Fatalf("startup-expired cached lease probe launched worker: starts=%d running=%d", firstRunner.starts.Load(), len(firstState.Running))
+		}
+		if len(hub.releasedIDs) != 1 || hub.releasedIDs[0] != issue1.ID {
+			t.Fatalf("released claims = %v, want [%s]", hub.releasedIDs, issue1.ID)
+		}
+
+		replacementRunner := &probeLaunchCountingRunner{started: make(chan runpkg.RunRequest, 1), release: make(chan struct{})}
+		defer close(replacementRunner.release)
+		replacementDispatcher, err := New(cfg, Dependencies{
+			Connector:  &hubSchedulingConnector{},
+			Scheduling: hub,
+			Runner:     replacementRunner,
+			Now:        localClock,
+		})
+		if err != nil {
+			t.Fatalf("New(replacementDispatcher) error = %v", err)
+		}
+		replacementDispatcher.capacityController = controller
+		replacementState := newState(cfg)
+		replacementDispatcher.refreshBackendCapacity(t.Context(), &replacementState, current)
+		issue2 := connector.Issue{ID: "issue-startup-replacement", Identifier: "ISSUE-STARTUP-2", State: "Todo"}
+		hub.claimsByID[issue2.ID] = Claimed{LeaseID: "lease-startup-2", FencingToken: 42}
+		replOutcome := replacementDispatcher.dispatchIssueWithGlobalGrant(t.Context(), &replacementState, issue2, 1, current, "", false, false, nil, nil)
+		if !replOutcome.dispatched {
+			t.Fatalf("replacement dispatch after startup-expired probe failed: %+v", replOutcome)
+		}
+		select {
+		case <-replacementRunner.started:
+		case <-t.Context().Done():
+			t.Fatal("replacement probe worker did not start")
+		}
+		if replacementRunner.starts.Load() != 1 {
+			t.Fatalf("replacement probe worker starts = %d, want 1", replacementRunner.starts.Load())
+		}
+		replRunning := replacementState.Running[issue2.ID]
+		if !replRunning.CapacityProbe || replRunning.CapacityProbeLeaseID != "lease-startup-2" || replRunning.CapacityProbeFencingToken != 42 || replRunning.CapacityProbeAttempt != 2 {
+			t.Fatalf("replacement running probe = %+v, want lease-startup-2 token 42 attempt 2", replRunning)
+		}
+		replRunning.cancel()
+		<-replRunning.done
+	})
+
+	t.Run("direct claim_probe expiring in transit refuses launch and lets replacement claim", func(t *testing.T) {
+		t.Parallel()
+
+		startAt := time.Date(2026, 12, 9, 8, 30, 0, 0, time.UTC)
+		hubSkew := 5 * time.Minute
+		hubStartAt := startAt.Add(hubSkew)
+		current := startAt
+		localClock := func() time.Time { return current }
+		hubClock := func() time.Time { return current.Add(hubSkew) }
+		scope := backendcapacity.Scope{BackendID: "codex", BackendKind: "codex", Provider: "openai"}
+		providerScope := providerScopeFromBackend(scope)
+		hubKey := providerScope.BackendID + "\x00" + providerScope.BackendKind + "\x00" + providerScope.Provider
+		issue1 := connector.Issue{ID: "issue-transit-expired", Identifier: "ISSUE-TRANSIT-1", State: "Todo"}
+		slowDelivery := true
+
+		hub := &memoryHubProviderOutageScheduling{
+			now:           hubClock,
+			claimProbeTTL: 2 * time.Second,
+			onClaimProbeDeliver: func() {
+				if slowDelivery {
+					slowDelivery = false
+					current = startAt.Add(3 * time.Second)
+				}
+			},
+			outages: map[string]providercapacity.Outage{
+				hubKey: {
+					Scope:          providerScope,
+					Kind:           "http_503",
+					Reason:         "upstream 503",
+					DetectedAt:     hubStartAt.Add(-time.Minute),
+					LastObservedAt: hubStartAt.Add(-time.Minute),
+					ResumeAt:       hubStartAt,
+					NextProbeAt:    hubStartAt,
+					UpdatedAt:      hubStartAt.Add(-time.Minute),
+				},
+			},
+			claimsByID: map[string]Claimed{
+				issue1.ID: {LeaseID: "lease-transit-1", FencingToken: 51},
+			},
+		}
+		controller := backendCapacityTestController{scope: scope}
+		cfg := normalizeConfig(Config{ActiveStates: []string{"Todo", "In Progress"}, MaxConcurrentAgents: 2})
+
+		firstRunner := &probeLaunchCountingRunner{started: make(chan runpkg.RunRequest, 1), release: make(chan struct{})}
+		defer close(firstRunner.release)
+		firstDispatcher, err := New(cfg, Dependencies{
+			Connector:  &hubSchedulingConnector{},
+			Scheduling: hub,
+			Runner:     firstRunner,
+			Now:        localClock,
+		})
+		if err != nil {
+			t.Fatalf("New(firstDispatcher) error = %v", err)
+		}
+		firstDispatcher.capacityController = controller
+		firstState := newState(cfg)
+		firstDispatcher.refreshBackendCapacity(t.Context(), &firstState, startAt)
+
+		outcome := firstDispatcher.dispatchIssueWithGlobalGrant(t.Context(), &firstState, issue1, 1, startAt, "", false, false, nil, nil)
+		if outcome.reason != dispatchIssueFailureBackendCapacityPaused {
+			t.Fatalf("transit-expired claim_probe dispatch reason = %q, want %q", outcome.reason, dispatchIssueFailureBackendCapacityPaused)
+		}
+		if firstRunner.starts.Load() != 0 || len(firstState.Running) != 0 {
+			t.Fatalf("transit-expired claim_probe launched worker: starts=%d running=%d", firstRunner.starts.Load(), len(firstState.Running))
+		}
+		if len(hub.releasedIDs) != 1 || hub.releasedIDs[0] != issue1.ID {
+			t.Fatalf("released claims = %v, want [%s]", hub.releasedIDs, issue1.ID)
+		}
+
+		replacementRunner := &probeLaunchCountingRunner{started: make(chan runpkg.RunRequest, 1), release: make(chan struct{})}
+		defer close(replacementRunner.release)
+		replacementDispatcher, err := New(cfg, Dependencies{
+			Connector:  &hubSchedulingConnector{},
+			Scheduling: hub,
+			Runner:     replacementRunner,
+			Now:        localClock,
+		})
+		if err != nil {
+			t.Fatalf("New(replacementDispatcher) error = %v", err)
+		}
+		replacementDispatcher.capacityController = controller
+		replacementState := newState(cfg)
+		replacementDispatcher.refreshBackendCapacity(t.Context(), &replacementState, current)
+		issue2 := connector.Issue{ID: "issue-transit-replacement", Identifier: "ISSUE-TRANSIT-2", State: "Todo"}
+		hub.claimsByID[issue2.ID] = Claimed{LeaseID: "lease-transit-2", FencingToken: 52}
+		replOutcome := replacementDispatcher.dispatchIssueWithGlobalGrant(t.Context(), &replacementState, issue2, 1, current, "", false, false, nil, nil)
+		if !replOutcome.dispatched {
+			t.Fatalf("replacement dispatch after transit-expired claim_probe failed: %+v", replOutcome)
+		}
+		select {
+		case <-replacementRunner.started:
+		case <-t.Context().Done():
+			t.Fatal("replacement probe worker did not start")
+		}
+		if replacementRunner.starts.Load() != 1 {
+			t.Fatalf("replacement probe worker starts = %d, want 1", replacementRunner.starts.Load())
+		}
+		replRunning := replacementState.Running[issue2.ID]
+		if !replRunning.CapacityProbe || replRunning.CapacityProbeLeaseID != "lease-transit-2" || replRunning.CapacityProbeFencingToken != 52 || replRunning.CapacityProbeAttempt != 2 {
+			t.Fatalf("replacement running probe = %+v, want lease-transit-2 token 52 attempt 2", replRunning)
+		}
+		replRunning.cancel()
+		<-replRunning.done
+	})
+}
+
+type hookedWorkAttemptStore struct {
+	*recordingWorkAttemptStore
+	onStart func(store.WorkAttemptStart)
+}
+
+func (s *hookedWorkAttemptStore) StartWorkAttempt(ctx context.Context, attrs store.WorkAttemptStart) (int64, error) {
+	if s.onStart != nil {
+		s.onStart(attrs)
+	}
+	return s.recordingWorkAttemptStore.StartWorkAttempt(ctx, attrs)
 }
 
 func TestStartValidatorStageHonorsRejectedProbeClaim(t *testing.T) {

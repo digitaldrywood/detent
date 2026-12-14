@@ -906,7 +906,7 @@ func (o *Orchestrator) dispatchIssueWithGlobalGrant(
 	}
 	var claimedProbe BackendOutage
 	probeRejected := false
-	if adoptedKey, adoptedProbe, adopted, rejected := o.adoptLeaseClaimedBackendOutage(ctx, state, claim, issue.ID, now); adopted {
+	if adoptedKey, adoptedProbe, adopted, rejected := o.adoptLeaseClaimedBackendOutage(ctx, state, claim, issue.ID); adopted {
 		capacityProbeKey = adoptedKey
 		claimedProbe = adoptedProbe
 	} else if rejected {
