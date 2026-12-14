@@ -634,11 +634,14 @@ func TestRunnerUpdateStaleExpectedRevisionReconciliation(t *testing.T) {
 		}
 
 		for _, test := range []struct {
-			name   string
-			manual bool
+			name       string
+			manual     bool
+			nextTarget string
 		}{
-			{name: "authorized lifecycle drain automatic offer", manual: false},
-			{name: "authorized lifecycle drain operator apply", manual: true},
+			{name: "authorized lifecycle drain automatic offer", manual: false, nextTarget: "v0.173.1"},
+			{name: "authorized lifecycle drain automatic offer after hub target advances", manual: false, nextTarget: "v0.173.2"},
+			{name: "authorized lifecycle drain operator apply", manual: true, nextTarget: "v0.173.1"},
+			{name: "authorized lifecycle drain operator apply after hub target advances", manual: true, nextTarget: "v0.173.2"},
 		} {
 			t.Run(test.name, func(t *testing.T) {
 				clock := hubtest.NewClock(now)
@@ -693,6 +696,8 @@ func TestRunnerUpdateStaleExpectedRevisionReconciliation(t *testing.T) {
 					UpdateRequestID: owner.ID,
 				}), http.StatusNoContent)
 
+				f.service.deps.Version = test.nextTarget
+
 				for attempt := range 2 {
 					at := now.Add(time.Duration(attempt+1) * 10 * time.Second)
 					clock.Set(at)
@@ -700,7 +705,7 @@ func TestRunnerUpdateStaleExpectedRevisionReconciliation(t *testing.T) {
 					nextBuild.ObservedAt = at
 					newer := &runnerauth.UpdateObservation{
 						Discovery: "available", Protocol: 1, Service: "detent", Supported: true,
-						AvailableVersion: "0.173.1", AvailableObservedAt: at,
+						AvailableVersion: strings.TrimPrefix(test.nextTarget, "v"), AvailableObservedAt: at,
 						Pending: false, Running: nextBuild, ObservedAt: at,
 					}
 					newer.Revision = newer.BuildRevision()

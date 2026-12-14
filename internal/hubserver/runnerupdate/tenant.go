@@ -93,7 +93,7 @@ func (s *Service) reconcileTarget(ctx context.Context, writer tenantstore.Writer
 		return err
 	}
 	version, held := policy.target(Target(s.deps.Version))
-	if state.AutomaticOfferIsObsolete(version) && !automaticOfferRetained(state, report.Receipt, version) {
+	if state.AutomaticOfferIsObsolete(version) && (held || !automaticOfferRetained(state, report.Receipt, lifecycle, report.Running, version)) {
 		owner, ok := writer.(runnerstore.AutomaticOfferWriter)
 		if !ok {
 			return hubapi.RunEventStorageUnavailable()
