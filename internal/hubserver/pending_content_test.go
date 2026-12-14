@@ -15,7 +15,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/digitaldrywood/detent/internal/apikey"
 	"github.com/digitaldrywood/detent/internal/artifact"
@@ -24,10 +26,12 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/billingstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/conversationstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hostedplans"
 	"github.com/digitaldrywood/detent/internal/hubserver/leasestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
+	"github.com/digitaldrywood/detent/internal/pgtransport"
 	"github.com/digitaldrywood/detent/internal/testenv"
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/usagecost"
@@ -135,6 +139,7 @@ func TestNativeEventPendingPublicationS3(t *testing.T) {
 						_, _ = io.WriteString(w, `<Error><Code>NoSuchKey</Code></Error>`)
 						return
 					}
+					w.Header().Set("Last-Modified", time.Now().UTC().Format(http.TimeFormat))
 					if r.Method == http.MethodGet {
 						_, _ = w.Write(data)
 					}
@@ -866,7 +871,7 @@ func TestRunEventArchiveProtectorInFlightAndUncertainClassification(t *testing.T
 				if len(claimed) != 1 || claimed[0].Key != expected.Key {
 					t.Fatalf("claimed uncertain=%v want [%s]", claimed, expected.Key)
 				}
-				if err := reconcileOwnedRunEventContent(t.Context(), repo, corestore.Background, store, flight, org, claimed, fixedNow, false, ""); err != nil {
+				if err := reconcileOwnedRunEventContent(t.Context(), repo, corestore.Background, store, flight, org, claimed, fixedNow, false, "", false); err != nil {
 					t.Fatalf("reconcileOwnedRunEventContent: %v", err)
 				}
 				if tc.wantRecoverDelete && len(store.deleted) != 1 {
@@ -1822,6 +1827,346 @@ func (s *memoryExternalDetailStore) DeleteContentIfPresent(_ context.Context, _ 
 	}
 	s.mu.Unlock()
 	return ok, nil
+}
+
+type lostCommitAckRepo struct {
+	*postgres.Repository
+	mu             sync.Mutex
+	eventPaused    bool
+	rollback       bool
+	txPaused       chan struct{}
+	cleanupEntered chan struct{}
+	releaseTx      chan struct{}
+	txDone         chan error
+	signalCleanup  sync.Once
+}
+
+func (r *lostCommitAckRepo) WriteRunnerEventCommand(ctx context.Context, org tracker.OrganizationID, credentialID, runnerID string, command eventstore.RunCommand, write func(context.Context, tenantstore.Writer) error) error {
+	bgCtx := context.WithoutCancel(ctx)
+	go func() {
+		r.txDone <- r.Repository.WriteRunnerEventCommand(bgCtx, org, credentialID, runnerID, command, func(txCtx context.Context, w tenantstore.Writer) error {
+			if err := write(txCtx, w); err != nil {
+				return err
+			}
+			r.mu.Lock()
+			r.eventPaused = true
+			r.mu.Unlock()
+			close(r.txPaused)
+			<-r.releaseTx
+			if r.rollback {
+				return errors.New("rolled back after lost commit ack")
+			}
+			return nil
+		})
+	}()
+	select {
+	case <-r.txPaused:
+		return corestore.ErrCommitUncertain
+	case err := <-r.txDone:
+		return err
+	}
+}
+
+func (r *lostCommitAckRepo) WriteTenant(ctx context.Context, org tracker.OrganizationID, workload corestore.Workload, fn func(tenantstore.Writer) error) error {
+	r.mu.Lock()
+	paused := r.eventPaused
+	r.mu.Unlock()
+	if paused {
+		r.signalCleanup.Do(func() { close(r.cleanupEntered) })
+	}
+	return r.Repository.WriteTenant(ctx, org, workload, fn)
+}
+
+func TestNativeEventLostCommitAckSerializesCleanupBeforeDelete(t *testing.T) {
+	t.Parallel()
+	for _, rollback := range []bool{false, true} {
+		name := "commit_succeeds_after_cleanup_starts"
+		if rollback {
+			name = "rollback_after_cleanup_starts"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			var mu sync.Mutex
+			objects := make(map[string][]byte)
+			deletes := 0
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				defer mu.Unlock()
+				if r.Header.Get("Authorization") == "" {
+					w.WriteHeader(http.StatusForbidden)
+					_, _ = io.WriteString(w, `<Error><Code>AccessDenied</Code></Error>`)
+					return
+				}
+				switch r.Method {
+				case http.MethodPut:
+					data, err := io.ReadAll(r.Body)
+					if err != nil {
+						http.Error(w, "read object", http.StatusBadRequest)
+						return
+					}
+					objects[r.URL.Path] = data
+				case http.MethodDelete:
+					deletes++
+					delete(objects, r.URL.Path)
+				case http.MethodGet, http.MethodHead:
+					data, ok := objects[r.URL.Path]
+					if !ok {
+						w.WriteHeader(http.StatusNotFound)
+						_, _ = io.WriteString(w, `<Error><Code>NoSuchKey</Code></Error>`)
+						return
+					}
+					w.Header().Set("Last-Modified", time.Now().UTC().Format(http.TimeFormat))
+					if r.Method == http.MethodGet {
+						_, _ = w.Write(data)
+					}
+				default:
+					w.WriteHeader(http.StatusMethodNotAllowed)
+				}
+			}))
+			t.Cleanup(server.Close)
+			storage, err := attachment.NewStorage(t.Context(), attachment.Config{
+				Endpoint: server.URL, Region: "test", Bucket: "private",
+				AccessKeyID: "fixture-access", SecretAccessKey: "fixture-secret",
+			}, server.Client().Transport)
+			if err != nil {
+				t.Fatal(err)
+			}
+			f := claimedAttemptDiffFixture(t, false, Config{RunDetails: s3RunDetails{ArchiveContents: attachment.ArchiveContents{Storage: storage.(attachment.ArchiveStorage)}}})
+			f.start(t)
+
+			mu.Lock()
+			blobsBefore := len(objects)
+			deletes = 0
+			mu.Unlock()
+
+			admin := usagePostgresAdmin(t, f.service)
+			poolCfg, err := f.service.config.Postgres.Connection.PoolConfig()
+			if err != nil {
+				t.Fatal(err)
+			}
+			poolCfg.MaxConns = 4
+			connectionLimit := f.service.config.Postgres.Pool.MaxConnections + int(poolCfg.MaxConns) + 2
+			if _, err := admin.ExecContext(t.Context(), "ALTER DATABASE "+pgx.Identifier{poolCfg.ConnConfig.Database}.Sanitize()+fmt.Sprintf(" CONNECTION LIMIT %d", connectionLimit)); err != nil {
+				t.Fatal(err)
+			}
+			pgtransport.Configure(poolCfg)
+			pool, err := pgxpool.NewWithConfig(t.Context(), poolCfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(pool.Close)
+			concurrentRepo, err := postgres.NewRepository(t.Context(), pool, postgres.PoolConfig{MaxConnections: 4, ServingConnections: 2, BackgroundConnections: 1})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			releaseTx := make(chan struct{})
+			var releaseOnce sync.Once
+			t.Cleanup(func() { releaseOnce.Do(func() { close(releaseTx) }) })
+
+			originalRepo := f.service.config.TenantRepository
+			lostRepo := &lostCommitAckRepo{
+				Repository:     concurrentRepo,
+				rollback:       rollback,
+				txPaused:       make(chan struct{}),
+				cleanupEntered: make(chan struct{}),
+				releaseTx:      releaseTx,
+				txDone:         make(chan error, 1),
+			}
+			f.service.config.TenantRepository = lostRepo
+			t.Cleanup(func() { f.service.config.TenantRepository = originalRepo })
+
+			event := pendingRunEvent(f, "lost-commit-ack-"+name)
+			reqDone := make(chan *httptest.ResponseRecorder, 1)
+			go func() {
+				reqDone <- performHubAPIRequest(t, f.service, http.MethodPost, pendingEventPath(f), f.worker, event)
+			}()
+
+			select {
+			case <-lostRepo.cleanupEntered:
+			case rec := <-reqDone:
+				t.Fatalf("request finished before cleanup started: status=%d body=%s", rec.Code, rec.Body.String())
+			}
+
+			testenv.WaitUntil(t, t.Context(), func() error {
+				select {
+				case rec := <-reqDone:
+					t.Fatalf("request finished before cleanup blocked on durable ownership lock: status=%d body=%s", rec.Code, rec.Body.String())
+				default:
+				}
+				var waiting bool
+				if err := admin.QueryRowContext(t.Context(), `SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND array_length(pg_blocking_pids(pid), 1) > 0)`).Scan(&waiting); err != nil {
+					return err
+				}
+				if !waiting {
+					return errors.New("waiting for cleanup transaction to block on hub_uncertain_content_objects lock")
+				}
+				return nil
+			})
+
+			releaseOnce.Do(func() { close(releaseTx) })
+
+			txErr := <-lostRepo.txDone
+			rec := <-reqDone
+			f.service.config.TenantRepository = originalRepo
+			requireNativeStatus(t, rec, http.StatusConflict)
+
+			var durableRemaining []attachment.ArchiveReference
+			if err := lostRepo.ReadTenant(t.Context(), f.project.OrganizationID, corestore.Background, func(r tenantstore.Reader) error {
+				var err error
+				durableRemaining, err = r.(uncertainContentReader).ListUncertainContentObjects(t.Context(), "", attachment.ReferenceBatchSize)
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if len(durableRemaining) != 0 {
+				t.Fatalf("expected zero remaining hub_uncertain_content_objects rows, got %v", durableRemaining)
+			}
+
+			mu.Lock()
+			gotDeletes := deletes
+			blobsAfter := len(objects)
+			mu.Unlock()
+
+			if !rollback {
+				if txErr != nil {
+					t.Fatalf("expected background event commit to succeed, got %v", txErr)
+				}
+				if gotDeletes != 0 {
+					t.Fatalf("cleanup deleted %d blobs after lost commit ack that committed; want 0", gotDeletes)
+				}
+				if got := readPublishedAttempt(t, f); got.Sequence != 2 || got.Outcome != "succeeded" {
+					t.Fatalf("expected committed referenced blob to remain readable, got sequence=%d outcome=%q", got.Sequence, got.Outcome)
+				}
+				return
+			}
+
+			if txErr == nil {
+				t.Fatal("expected background event transaction to roll back")
+			}
+			if gotDeletes == 0 {
+				t.Fatal("expected cleanup to delete uploaded blobs after rolled-back uncertain commit")
+			}
+			if blobsAfter != blobsBefore {
+				t.Fatalf("blobsAfter = %d; want %d (zero orphans after rollback)", blobsAfter, blobsBefore)
+			}
+		})
+	}
+}
+
+func TestRunEventDefiniteS3RefusalReleasesRecoveryRowWhileUncertainPutRetainsIt(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name           string
+		putStatus      int
+		putBody        string
+		wantDurableRow bool
+	}{
+		{
+			name:           "definite_s3_refusal_releases_recovery_row",
+			putStatus:      http.StatusForbidden,
+			putBody:        `<Error><Code>AccessDenied</Code></Error>`,
+			wantDurableRow: false,
+		},
+		{
+			name:           "uncertain_s3_put_retains_recovery_row",
+			putStatus:      http.StatusServiceUnavailable,
+			putBody:        `<Error><Code>ServiceUnavailable</Code></Error>`,
+			wantDurableRow: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var mu sync.Mutex
+			objects := make(map[string][]byte)
+			failPut := false
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				defer mu.Unlock()
+				if r.Header.Get("Authorization") == "" {
+					w.WriteHeader(http.StatusForbidden)
+					_, _ = io.WriteString(w, `<Error><Code>AccessDenied</Code></Error>`)
+					return
+				}
+				switch r.Method {
+				case http.MethodPut:
+					if failPut && strings.Contains(r.URL.Path, "/blobs/") {
+						w.WriteHeader(tc.putStatus)
+						_, _ = io.WriteString(w, tc.putBody)
+						return
+					}
+					data, err := io.ReadAll(r.Body)
+					if err != nil {
+						http.Error(w, "read object", http.StatusBadRequest)
+						return
+					}
+					objects[r.URL.Path] = data
+				case http.MethodDelete:
+					delete(objects, r.URL.Path)
+				case http.MethodGet, http.MethodHead:
+					data, ok := objects[r.URL.Path]
+					if !ok {
+						w.WriteHeader(http.StatusNotFound)
+						_, _ = io.WriteString(w, `<Error><Code>NoSuchKey</Code></Error>`)
+						return
+					}
+					w.Header().Set("Last-Modified", time.Now().UTC().Format(http.TimeFormat))
+					if r.Method == http.MethodGet {
+						_, _ = w.Write(data)
+					}
+				default:
+					w.WriteHeader(http.StatusMethodNotAllowed)
+				}
+			}))
+			t.Cleanup(server.Close)
+			storage, err := attachment.NewStorage(t.Context(), attachment.Config{
+				Endpoint: server.URL, Region: "test", Bucket: "private",
+				AccessKeyID: "fixture-access", SecretAccessKey: "fixture-secret",
+			}, server.Client().Transport)
+			if err != nil {
+				t.Fatal(err)
+			}
+			f := claimedAttemptDiffFixture(t, false, Config{RunDetails: s3RunDetails{ArchiveContents: attachment.ArchiveContents{Storage: storage.(attachment.ArchiveStorage)}}})
+			f.start(t)
+
+			mu.Lock()
+			failPut = true
+			mu.Unlock()
+
+			event := pendingRunEvent(f, tc.name)
+			rec := performHubAPIRequest(t, f.service, http.MethodPost, pendingEventPath(f), f.worker, event)
+			requireNativeStatus(t, rec, http.StatusServiceUnavailable)
+
+			listDurable := func() []attachment.ArchiveReference {
+				var rows []attachment.ArchiveReference
+				if err := f.service.config.TenantRepository.ReadTenant(t.Context(), f.project.OrganizationID, corestore.Background, func(r tenantstore.Reader) error {
+					var err error
+					rows, err = r.(uncertainContentReader).ListUncertainContentObjects(t.Context(), "", attachment.ReferenceBatchSize)
+					return err
+				}); err != nil {
+					t.Fatal(err)
+				}
+				return rows
+			}
+
+			rows := listDurable()
+			if tc.wantDurableRow {
+				if len(rows) == 0 {
+					t.Fatal("expected uncertain S3 PUT to retain durable recovery row")
+				}
+				if err := f.service.expireNativeRecords(t.Context(), f.service.config.Clock().UTC()); err != nil {
+					t.Fatalf("expireNativeRecords: %v", err)
+				}
+				if afterSweep := listDurable(); len(afterSweep) == 0 {
+					t.Fatal("expected retention sweep to retain recovery row while uncertain PUT is absent")
+				}
+				return
+			}
+			if len(rows) != 0 {
+				t.Fatalf("expected definite S3 refusal to release durable recovery rows, got %v", rows)
+			}
+		})
+	}
 }
 
 type pausingUncertainDeleteRepo struct {

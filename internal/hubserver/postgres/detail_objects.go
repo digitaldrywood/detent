@@ -164,6 +164,29 @@ FROM hub_uncertain_content_objects WHERE organization_id=$1 AND object_key>$2 OR
 	return refs, nil
 }
 
+func (s *session) LockUncertainContentObjects(ctx context.Context, keys []string) ([]string, error) {
+	if len(keys) == 0 {
+		return nil, nil
+	}
+	rows, err := s.db.Query(ctx, `SELECT object_key FROM hub_uncertain_content_objects WHERE organization_id=$1 AND object_key = ANY($2::text[]) ORDER BY object_key FOR UPDATE`, s.organization, keys)
+	if err != nil {
+		return nil, mapError(ctx, err)
+	}
+	defer rows.Close()
+	locked := make([]string, 0, len(keys))
+	for rows.Next() {
+		var key string
+		if err := rows.Scan(&key); err != nil {
+			return nil, mapError(ctx, err)
+		}
+		locked = append(locked, key)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, mapError(ctx, err)
+	}
+	return locked, nil
+}
+
 func (s *session) DeleteUncertainContentObjects(ctx context.Context, keys []string) error {
 	if len(keys) == 0 {
 		return nil

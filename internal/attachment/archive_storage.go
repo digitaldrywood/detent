@@ -15,6 +15,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/smithy-go"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
 
 	"github.com/digitaldrywood/detent/internal/artifact"
 )
@@ -34,6 +35,13 @@ func (s *spaces) PutArchive(ctx context.Context, ref ArchiveReference, data []by
 		options.RetryMaxAttempts = 1
 	})
 	if err != nil {
+		var response *smithyhttp.ResponseError
+		if errors.As(err, &response) {
+			status := response.HTTPStatusCode()
+			if status >= http.StatusBadRequest && status < http.StatusInternalServerError && status != http.StatusRequestTimeout && status != http.StatusConflict && status != http.StatusPreconditionFailed {
+				return errors.Join(artifact.ErrStorage, artifact.ErrWriteRejected)
+			}
+		}
 		return artifact.ErrStorage
 	}
 	return nil

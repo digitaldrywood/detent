@@ -247,6 +247,9 @@ func StoreArchive(ctx context.Context, storage ArchiveStorage, organization stri
 		if ref.ExecutionScoped(organization) && archiveStored(ctx, storage, ref) {
 			return nil
 		}
+		if errors.Is(err, artifact.ErrWriteRejected) {
+			return errors.Join(artifact.ErrStorage, artifact.ErrWriteRejected)
+		}
 		return artifact.ErrStorage
 	}
 	if !archiveStored(ctx, storage, ref) {

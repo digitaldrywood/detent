@@ -752,8 +752,9 @@ func TestPutArchiveNeverRetriesSingleCall(t *testing.T) {
 	t.Parallel()
 	for _, clientKind := range []string{"storage", "binding"} {
 		for _, tc := range []struct {
-			name     string
-			response func(*http.Request) (*http.Response, error)
+			name              string
+			response          func(*http.Request) (*http.Response, error)
+			wantWriteRejected bool
 		}{
 			{
 				name: "service_unavailable",
@@ -762,10 +763,43 @@ func TestPutArchiveNeverRetriesSingleCall(t *testing.T) {
 				},
 			},
 			{
+				name: "request_timeout",
+				response: func(*http.Request) (*http.Response, error) {
+					return storageResponse(http.StatusRequestTimeout, `<Error><Code>RequestTimeout</Code></Error>`), nil
+				},
+			},
+			{
+				name: "precondition_failed",
+				response: func(*http.Request) (*http.Response, error) {
+					return storageResponse(http.StatusPreconditionFailed, `<Error><Code>PreconditionFailed</Code></Error>`), nil
+				},
+			},
+			{
 				name: "transport_error",
 				response: func(*http.Request) (*http.Response, error) {
 					return nil, errors.New("connection reset after write")
 				},
+			},
+			{
+				name: "access_denied",
+				response: func(*http.Request) (*http.Response, error) {
+					return storageResponse(http.StatusForbidden, `<Error><Code>AccessDenied</Code></Error>`), nil
+				},
+				wantWriteRejected: true,
+			},
+			{
+				name: "bad_request",
+				response: func(*http.Request) (*http.Response, error) {
+					return storageResponse(http.StatusBadRequest, `<Error><Code>InvalidRequest</Code></Error>`), nil
+				},
+				wantWriteRejected: true,
+			},
+			{
+				name: "too_many_requests",
+				response: func(*http.Request) (*http.Response, error) {
+					return storageResponse(http.StatusTooManyRequests, `<Error><Code>TooManyRequests</Code></Error>`), nil
+				},
+				wantWriteRejected: true,
 			},
 		} {
 			t.Run(clientKind+"/"+tc.name, func(t *testing.T) {
@@ -834,8 +868,12 @@ func TestPutArchiveNeverRetriesSingleCall(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if err := StoreArchive(t.Context(), store, "org_alpha", ref, data); !errors.Is(err, artifact.ErrStorage) {
+				err = StoreArchive(t.Context(), store, "org_alpha", ref, data)
+				if !errors.Is(err, artifact.ErrStorage) {
 					t.Fatalf("StoreArchive err = %v; want ErrStorage", err)
+				}
+				if got := errors.Is(err, artifact.ErrWriteRejected); got != tc.wantWriteRejected {
+					t.Fatalf("errors.Is(%v, ErrWriteRejected) = %t; want %t", err, got, tc.wantWriteRejected)
 				}
 				if puts != 1 {
 					t.Fatalf("HTTP PUT count = %d; want 1", puts)
