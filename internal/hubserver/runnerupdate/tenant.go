@@ -121,7 +121,11 @@ func (s *Service) reconcileTarget(ctx context.Context, writer tenantstore.Writer
 	current := state.Desired
 	if current != nil {
 		sameTarget := current.Version == strings.TrimPrefix(version, "v")
-		staleBuild := (lifecycle || state.DesiredAutomatic && strings.TrimPrefix(report.Running.Version, "v") != current.Version) && sameTarget && current.ExpectedBuildRevision != report.Revision
+		active := activeInstall(*current, report.Receipt)
+		if sameTarget && active {
+			return nil
+		}
+		staleBuild := !active && (lifecycle || strings.TrimPrefix(report.Running.Version, "v") != current.Version) && sameTarget && current.ExpectedBuildRevision != report.Revision
 		staleRefusal := repair && current.ExpectedBuildRevision != report.Revision && report.Receipt != nil && report.Receipt.Request.Matches(*current) && report.Receipt.Status == "refused"
 		if sameTarget && !staleRefusal && !staleBuild {
 			return nil

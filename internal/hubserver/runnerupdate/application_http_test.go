@@ -415,3 +415,260 @@ func TestStoreObservationStaleCarriedReceipt(t *testing.T) {
 		})
 	}
 }
+
+func TestRunnerUpdateStaleExpectedRevisionReconciliation(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	readView := func(t *testing.T, f updateHTTPFixture) runnerauth.UpdateView {
+		t.Helper()
+		response := performHubAPIRequest(t, f.h, http.MethodGet, f.path, f.admin.Token, nil)
+		requireNativeStatus(t, response, http.StatusOK)
+		var view runnerauth.UpdateView
+		decodeHubResponse(t, response, &view)
+		return view
+	}
+	observePublished := func(t *testing.T, f updateHTTPFixture, report *runnerauth.UpdateObservation) {
+		t.Helper()
+		if err := f.h.Repository.WriteTenant(t.Context(), f.h.Organization, corestore.Serving, func(w tenantstore.Writer) error {
+			identity, err := w.RunnerIdentity(t.Context(), f.runner.Identity.RunnerID)
+			if err != nil {
+				return err
+			}
+			return f.service.StoreObservation(t.Context(), w, identity, report, 2, report.Running.Version, report.Running.OS, report.Running.Architecture, f.clock.Now(), true)
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("pending ordinary updates reconcile once and preserve stale-write fence", func(t *testing.T) {
+		for _, test := range []struct {
+			name   string
+			manual bool
+		}{
+			{name: "follow_hub ordinary upgrade", manual: false},
+			{name: "selected ordinary upgrade", manual: true},
+		} {
+			t.Run(test.name, func(t *testing.T) {
+				clock := hubtest.NewClock(now)
+				f := newUpdateHTTPFixture(t, clock)
+				build := runnerauth.BuildEvidence{
+					Version: "0.173.0", Commit: strings.Repeat("a", 40), Source: "release",
+					SHA256: strings.Repeat("b", 64), OS: "linux", Architecture: "amd64",
+					VerifiedRelease: true, ObservedAt: now,
+				}
+				initial := &runnerauth.UpdateObservation{
+					Discovery: "up_to_date", Protocol: 1, Service: "detent", Supported: true,
+					Running: build, ObservedAt: now,
+				}
+				if test.manual {
+					initial.Discovery = "available"
+					initial.AvailableVersion = "0.173.1"
+					initial.AvailableObservedAt = now
+				}
+				initial.Revision = initial.BuildRevision()
+
+				var manualApplyBody []byte
+				var manualApplyRequest Change
+				if test.manual {
+					f.observe(t, initial)
+					before := readView(t, f)
+					manualApplyRequest = Change{
+						ExpectedRevision:      before.Revision,
+						ExpectedBuildRevision: initial.Revision,
+						Service:               "detent",
+						Version:               "0.173.1",
+						Release:               true,
+						Confirm:               true,
+						IdempotencyKey:        "manual-ordinary-reconcile",
+					}
+					resp := performHubAPIRequest(t, f.h, http.MethodPost, f.path+"/apply", f.admin.Token, manualApplyRequest)
+					requireNativeStatus(t, resp, http.StatusAccepted)
+					manualApplyBody = resp.Body.Bytes()
+					f.service.deps.Version = "v0.173.1"
+				} else {
+					f.service.deps.Version = "v0.173.1"
+					observePublished(t, f, initial)
+				}
+
+				firstView := readView(t, f)
+				if firstView.Status != "requested" || firstView.Desired == nil || firstView.Desired.ExpectedBuildRevision != initial.Revision {
+					t.Fatalf("initial pending view = %+v", firstView)
+				}
+				staleDesired := *firstView.Desired
+
+				later := now.Add(10 * time.Second)
+				clock.Set(later)
+				newerBuild := build
+				newerBuild.ObservedAt = later
+				newer := &runnerauth.UpdateObservation{
+					Discovery: "available", Protocol: 1, Service: "detent", Supported: true,
+					AvailableVersion: "0.173.1", AvailableObservedAt: later,
+					Pending: test.manual, Running: newerBuild, ObservedAt: later,
+				}
+				newer.Revision = newer.BuildRevision()
+				if newer.Revision == initial.Revision {
+					t.Fatal("newer observation must change build revision")
+				}
+
+				observePublished(t, f, newer)
+				reconciledView := readView(t, f)
+				if reconciledView.Status != "requested" || reconciledView.Desired == nil {
+					t.Fatalf("reconciled view = %+v", reconciledView)
+				}
+				if reconciledView.Desired.ID == staleDesired.ID || reconciledView.Desired.ExpectedBuildRevision != newer.Revision || reconciledView.Desired.Version != "0.173.1" {
+					t.Fatalf("desired not reconciled to newer build revision: got=%+v stale=%+v wantRev=%s", reconciledView.Desired, staleDesired, newer.Revision)
+				}
+				if reconciledView.Revision != firstView.Revision+1 {
+					t.Fatalf("revision after first reconciliation = %d, want %d", reconciledView.Revision, firstView.Revision+1)
+				}
+
+				secondTime := later.Add(10 * time.Second)
+				clock.Set(secondTime)
+				repeatBuild := newerBuild
+				repeatBuild.ObservedAt = secondTime
+				repeat := *newer
+				repeat.Running = repeatBuild
+				repeat.ObservedAt = secondTime
+				observePublished(t, f, &repeat)
+				secondView := readView(t, f)
+				if secondView.Desired == nil || !secondView.Desired.Matches(*reconciledView.Desired) || secondView.Revision != reconciledView.Revision {
+					t.Fatalf("second delivery did not preserve reconciled offer: first=%+v second=%+v", reconciledView, secondView)
+				}
+
+				staleWrite := Change{
+					ExpectedRevision:      firstView.Revision,
+					ExpectedBuildRevision: initial.Revision,
+					Service:               "detent",
+					Version:               "0.173.1",
+					Release:               true,
+					Confirm:               true,
+					IdempotencyKey:        "stale-write-fence",
+				}
+				failure := requireNativeError(t, performHubAPIRequest(t, f.h, http.MethodPost, f.path+"/apply", f.admin.Token, staleWrite), http.StatusConflict, "revision_conflict")
+				if failure.CurrentRevision != tracker.Revision(reconciledView.Revision) {
+					t.Fatalf("stale write conflict revision = %d, want %d", failure.CurrentRevision, reconciledView.Revision)
+				}
+
+				if test.manual {
+					replay := performHubAPIRequest(t, f.h, http.MethodPost, f.path+"/apply", f.admin.Token, manualApplyRequest)
+					requireNativeStatus(t, replay, http.StatusAccepted)
+					if !bytes.Equal(replay.Body.Bytes(), manualApplyBody) {
+						t.Fatal("reconciliation broke idempotent update receipt replay")
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("active installation retains its owner across newer observations", func(t *testing.T) {
+		for _, status := range []string{"draining", "applying", "applied", "restart_requested"} {
+			t.Run(status, func(t *testing.T) {
+				clock := hubtest.NewClock(now)
+				f := newUpdateHTTPFixture(t, clock)
+				f.service.deps.Version = "v0.173.1"
+				build := runnerauth.BuildEvidence{
+					Version: "0.173.0", Commit: strings.Repeat("a", 40), Source: "release",
+					SHA256: strings.Repeat("b", 64), OS: "linux", Architecture: "amd64",
+					VerifiedRelease: true, ObservedAt: now,
+				}
+				initial := &runnerauth.UpdateObservation{
+					Discovery: "up_to_date", Protocol: 1, Service: "detent", Supported: true,
+					Running: build, ObservedAt: now,
+				}
+				initial.Revision = initial.BuildRevision()
+				observePublished(t, f, initial)
+
+				firstView := readView(t, f)
+				if firstView.Desired == nil {
+					t.Fatalf("missing initial desired offer: %+v", firstView)
+				}
+				owner := *firstView.Desired
+
+				receipt := runnerauth.UpdateReceipt{Request: owner, Status: status, ObservedAt: now}
+				if status == "applied" || status == "restart_requested" {
+					applied := build
+					applied.Version = "0.173.1"
+					applied.Commit = strings.Repeat("c", 40)
+					applied.SHA256 = strings.Repeat("d", 64)
+					receipt.Applied = &applied
+				}
+				putResp := performHubAPIRequest(t, f.h, http.MethodPut, f.path+"/receipt", f.actor.Token, ReceiptWrite{Receipt: receipt, Running: build})
+				requireNativeStatus(t, putResp, http.StatusNoContent)
+
+				for attempt := range 2 {
+					at := now.Add(time.Duration(attempt+1) * 10 * time.Second)
+					clock.Set(at)
+					nextBuild := build
+					nextBuild.ObservedAt = at
+					newer := &runnerauth.UpdateObservation{
+						Discovery: "available", Protocol: 1, Service: "detent", Supported: true,
+						AvailableVersion: "0.173.1", AvailableObservedAt: at,
+						Running: nextBuild, ObservedAt: at,
+					}
+					if attempt == 1 {
+						newer.Receipt = &receipt
+					}
+					newer.Revision = newer.BuildRevision()
+					observePublished(t, f, newer)
+
+					view := readView(t, f)
+					if view.Desired == nil || !view.Desired.Matches(owner) {
+						t.Fatalf("attempt %d: active %s installation lost its owner: got=%+v want=%+v", attempt, status, view.Desired, owner)
+					}
+					if view.Status != status || view.Revision != firstView.Revision || view.Observation == nil || view.Observation.Revision != newer.Revision {
+						t.Fatalf("attempt %d: unexpected active view = %+v", attempt, view)
+					}
+				}
+
+				staleWrite := Change{
+					ExpectedRevision:      firstView.Revision,
+					ExpectedBuildRevision: initial.Revision,
+					Service:               "detent",
+					Version:               "0.173.1",
+					Release:               true,
+					Confirm:               true,
+					IdempotencyKey:        "active-install-stale-write",
+				}
+				requireNativeError(t, performHubAPIRequest(t, f.h, http.MethodPost, f.path+"/apply", f.admin.Token, staleWrite), http.StatusConflict, "revision_conflict")
+			})
+		}
+	})
+
+	t.Run("same-version repair refusal reconciliation preserved", func(t *testing.T) {
+		clock := hubtest.NewClock(now)
+		f := newUpdateHTTPFixture(t, clock)
+		f.service.deps.Version = "v0.173.0"
+		build := runnerauth.BuildEvidence{
+			Version: "0.173.0", Commit: strings.Repeat("a", 40), Source: "release",
+			SHA256: strings.Repeat("b", 64), OS: "linux", Architecture: "amd64",
+			VerifiedRelease: false, ObservedAt: now,
+		}
+		initial := &runnerauth.UpdateObservation{
+			Discovery: "up_to_date", Protocol: 1, Service: "detent", Supported: true,
+			Running: build, ObservedAt: now,
+		}
+		initial.Revision = initial.BuildRevision()
+		observePublished(t, f, initial)
+		firstView := readView(t, f)
+		if firstView.Desired == nil || firstView.Desired.Version != "0.173.0" {
+			t.Fatalf("missing initial repair offer: %+v", firstView)
+		}
+
+		later := now.Add(time.Minute)
+		clock.Set(later)
+		nextBuild := build
+		nextBuild.SHA256 = strings.Repeat("e", 64)
+		nextBuild.ObservedAt = later
+		refused := &runnerauth.UpdateObservation{
+			Discovery: "up_to_date", Protocol: 1, Service: "detent", Supported: true,
+			Running:    nextBuild,
+			Receipt:    &runnerauth.UpdateReceipt{Request: *firstView.Desired, Status: "refused", FailureReason: "Running build changed", ObservedAt: later},
+			ObservedAt: later,
+		}
+		refused.Revision = refused.BuildRevision()
+		observePublished(t, f, refused)
+		repairedView := readView(t, f)
+		if repairedView.Desired == nil || repairedView.Desired.ID == firstView.Desired.ID || repairedView.Desired.ExpectedBuildRevision != refused.Revision {
+			t.Fatalf("same-version repair refusal did not reconcile: %+v", repairedView)
+		}
+	})
+}

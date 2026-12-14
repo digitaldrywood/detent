@@ -95,12 +95,21 @@ func ValidateObservation(report *runnerauth.UpdateObservation, protocol int, ver
 	return nil
 }
 
-func superseded(current runnerauth.UpdateRequest, receipt *runnerauth.UpdateReceipt, target string) bool {
-	reported := receipt != nil && receipt.Request.Matches(current)
-	completed := reported && (receipt.ExecutionReady() || receipt.Status == "applied" && receipt.Running != nil && receipt.Applied != nil && receipt.Running.Matches(*receipt.Applied))
-	if reported && !completed && !slices.Contains([]string{"running", "refused", "uncertain"}, receipt.Status) {
+func activeInstall(current runnerauth.UpdateRequest, receipt *runnerauth.UpdateReceipt) bool {
+	if receipt == nil || !receipt.Request.Matches(current) {
 		return false
 	}
+	if receipt.ExecutionReady() || receipt.Status == "applied" && receipt.Running != nil && receipt.Applied != nil && receipt.Running.Matches(*receipt.Applied) {
+		return false
+	}
+	return !slices.Contains([]string{"running", "refused", "uncertain"}, receipt.Status)
+}
+
+func superseded(current runnerauth.UpdateRequest, receipt *runnerauth.UpdateReceipt, target string) bool {
+	if activeInstall(current, receipt) {
+		return false
+	}
+	reported := receipt != nil && receipt.Request.Matches(current)
 	comparison, err := update.CompareVersions(current.Version, target)
 	return err != nil || comparison < 0 || reported && comparison == 0
 }

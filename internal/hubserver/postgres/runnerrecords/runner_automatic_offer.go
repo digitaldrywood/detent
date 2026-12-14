@@ -13,7 +13,10 @@ const automaticOfferSQL = `(d.automatic_offer_slot IS NOT NULL OR d.follow_hub)`
 const currentAutomaticOfferSQL = `(d.automatic_offer_slot IS NULL
  OR (d.automatic_organization_revision=COALESCE(o.revision,0)
  AND d.automatic_runner_revision=CASE WHEN COALESCE(o.version,'')='' THEN COALESCE(t.revision,0) ELSE 0 END
- AND (d.expected_build_revision=b.revision OR (d.follow_hub AND b.running_version=d.version AND b.running_verified_release)) AND NOT d.automatic_offer_withdrawn))`
+ AND (d.expected_build_revision=b.revision
+  OR (d.follow_hub AND b.running_version=d.version AND b.running_verified_release)
+  OR (rec.request_id=d.request_id AND (rec.status IN ('draining','applying','restart_requested') OR (rec.status='applied' AND NOT rec.execution_artifact))))
+ AND NOT d.automatic_offer_withdrawn))`
 
 func (s *Store) EnsureAutomaticRunnerOffer(ctx context.Context, record runnerstore.UpdateRequestRecord, policy runnerstore.AutomaticOfferPolicy) (string, error) {
 	if err := s.checkOrganization(record.OrganizationID); err != nil {
